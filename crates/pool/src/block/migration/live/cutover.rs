@@ -75,6 +75,7 @@ impl CowRelocation<'_> {
                 }
                 None => None,
             };
+            let _volume_guard = self.source.volume_locks.write(self.access.volume);
             self.source.store.transaction_wait(WRITE_WAIT, |tx| {
                 let mut state = self.source.load_state(tx.get(self.scope.key())?)?;
                 let outgoing = tx.get(&key)?;
@@ -90,8 +91,11 @@ impl CowRelocation<'_> {
         };
         boundary()?;
         self.apply_delta(&final_view)?;
-        self.source
-            .retire_donor(&self.scope, self.access.owner_epoch, dest)?;
+        {
+            let _volume_guard = self.source.volume_locks.write(self.access.volume);
+            self.source
+                .retire_donor_locked(&self.scope, self.access.owner_epoch, dest)?;
+        }
         boundary()?;
         if let Err(error) =
             self.target

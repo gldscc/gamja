@@ -5,10 +5,11 @@ use contracts::block::BlockAdmin;
 impl NativeBlockShard {
     fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
+        let _guard = self.volume_locks.write(volume);
         if self.store.get(scope.key())?.is_none() {
             return Ok(());
         }
-        self.retire(&scope, epoch, true)?;
+        self.retire_locked(&scope, epoch, true)?;
         let batch = self.store.limits().max_write_operations.min(32);
         let mut cursor_buf = [0u8; SECTOR_KEY_BYTES];
         let mut cursor_len = scope.key().len();
@@ -81,14 +82,16 @@ impl BlockAdmin for NativeBlockShard {
         Ok(())
     }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
+        attachment.validate()?;
         // An attach may have stopped before recording a grant on this shard.
         let scope = Scope::new(self.shard, volume)?;
+        let _guard = self.volume_locks.write(volume);
         let state = self.load_state(self.store.get(scope.key())?)?;
         state.check_owner(epoch)?;
         if state.status == Status::Detached && state.attachment.generation < attachment.generation {
             // Persist the fence even if the grant was never observed. A delayed grant
             // arriving after this revoke must not make the generation usable.
-            return self.change_state(
+            return self.change_state_locked(
                 volume,
                 epoch,
                 WriterTransition::Revoke,
@@ -100,14 +103,13 @@ impl BlockAdmin for NativeBlockShard {
                             "Block attachment advanced during revoke".into(),
                         ));
                     }
-                    attachment.validate()?;
                     state.attachment = attachment;
                     super::migration::revoke_live_activation(tx, scope)?;
                     Ok(true)
                 },
             );
         }
-        self.detach(volume, epoch, attachment)
+        self.detach_locked(volume, epoch, attachment)
     }
     fn verify_relocation(
         &self,

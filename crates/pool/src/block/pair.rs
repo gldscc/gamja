@@ -1,143 +1,10 @@
-//! One ready follower may join a sector write while it acquires the Store writer.
+//! Writer-acquisition sector pairing for `ReadySectorPairing::AtWriter`.
 use super::{
     Access, NativeBlockShard, SECTOR_BYTES, Scope, Transaction, WRITE_WAIT, checked_end,
     write_sector,
 };
-use bytes::Bytes;
-use contracts::block::{BlockOwner, BufferedSectorWrite, shared_approval_error};
-use model::{CachePadded, Error, Result};
-use parking_lot::{Mutex, MutexGuard};
-use std::sync::mpsc;
-
-pub(super) struct Lane {
-    cross_volume: bool,
-    slot: CachePadded<Mutex<Option<Slot>>>,
-}
-
-struct Slot {
-    access: Access,
-    offset: u64,
-    follower: Option<Follower>,
-}
-
-struct Follower {
-    access: Access,
-    offset: u64,
-    body: Bytes,
-    // Oneshot sync reply channel from the leader block writer to its coalesced follower.
-    #[allow(clippy::disallowed_types)]
-    done: mpsc::SyncSender<Result<()>>,
-}
-
-struct Offer<'a> {
-    lane: &'a Lane,
-    active: bool,
-}
-
-impl Offer<'_> {
-    fn close(&mut self) -> Option<Follower> {
-        if !self.active {
-            return None;
-        }
-        self.active = false;
-        self.lane.lock().ok()?.take().and_then(|slot| slot.follower)
-    }
-}
-
-impl Drop for Offer<'_> {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-impl Lane {
-    pub(super) fn new(cross_volume: bool) -> Self {
-        Self {
-            cross_volume,
-            slot: CachePadded::new(Mutex::new(None)),
-        }
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Option<Slot>>> {
-        Ok(self.slot.lock())
-    }
-
-    pub(super) fn same_volume_only(&self) -> bool {
-        !self.cross_volume
-    }
-
-    pub(super) fn write(
-        &self,
-        owner: &NativeBlockShard,
-        access: Access,
-        offset: u64,
-        body: Bytes,
-    ) -> Result<()> {
-        let scope = owner.access_scope(access)?;
-        checked_end(u64::MAX, offset, SECTOR_BYTES)?;
-        let mut slot = self.lock()?;
-        if let Some(first) = slot.as_mut() {
-            let separate_sectors = first.access == access && first.offset != offset;
-            let separate_volumes = self.cross_volume && first.access.volume != access.volume;
-            if first.follower.is_none() && (separate_sectors || separate_volumes) {
-                // Oneshot sync reply channel for a single coalesced block sector write.
-                #[allow(clippy::disallowed_methods)]
-                let (done, receive) = mpsc::sync_channel(1);
-                first.follower = Some(Follower {
-                    access,
-                    offset,
-                    body,
-                    done,
-                });
-                drop(slot);
-                return receive.recv().map_err(|_| {
-                    Error::OutcomeUnknown("coalesced block writer ended without a decision".into())
-                })?;
-            }
-            drop(slot);
-            return owner.write(access, offset, &body);
-        }
-        *slot = Some(Slot {
-            access,
-            offset,
-            follower: None,
-        });
-        drop(slot);
-        let mut offer = Offer {
-            lane: self,
-            active: true,
-        };
-        let mut reply = None;
-        let first = BufferedSectorWrite {
-            access,
-            offset,
-            body,
-        };
-        let (first, second) = write_cow_offered(owner, Ok(scope), first, || {
-            offer.close().map(|peer| {
-                reply = Some(peer.done);
-                BufferedSectorWrite {
-                    access: peer.access,
-                    offset: peer.offset,
-                    body: peer.body,
-                }
-            })
-        });
-        if let (Some(reply), Some(second)) = (reply, second) {
-            let _ = reply.try_send(second);
-        }
-        first
-    }
-
-    #[cfg(test)]
-    pub(super) fn waiting(&self) -> (bool, bool) {
-        let slot = self.lock().expect("block pair lane lock");
-        (
-            slot.is_some(),
-            slot.as_ref().is_some_and(|slot| slot.follower.is_some()),
-        )
-    }
-}
+use contracts::block::{BufferedSectorWrite, shared_approval_error};
+use model::{Error, Result};
 
 pub(super) fn write_cow_offered(
     owner: &NativeBlockShard,
@@ -145,6 +12,7 @@ pub(super) fn write_cow_offered(
     first: BufferedSectorWrite,
     take: impl FnOnce() -> Option<BufferedSectorWrite>,
 ) -> (Result<()>, Option<Result<()>>) {
+    let _first_guard = owner.volume_locks.read(first.access.volume);
     let started = scope.and_then(|scope| {
         owner
             .store
@@ -152,9 +20,16 @@ pub(super) fn write_cow_offered(
             .map(|tx| (scope, tx))
     });
     let peer = take();
+    let _peer_guard = peer.as_ref().and_then(|p| {
+        owner
+            .volume_locks
+            .read_if_distinct(p.access.volume, first.access.volume)
+    });
     let paired = peer.is_some();
     let decision = (|| {
         let (scope, mut tx) = started?;
+        let pinned = owner.pin_cache.has_any_pins_tx(&mut tx)?;
+        let preimage_gen = pinned.then(|| tx.generation().saturating_add(1));
         let cross_volume = peer
             .as_ref()
             .is_some_and(|peer| peer.access.volume != first.access.volume);
@@ -181,12 +56,18 @@ pub(super) fn write_cow_offered(
         });
         let first_result = capacity.and_then(|capacity| check_sector(capacity, &first));
         if first_result.is_ok() {
-            stage_sector(owner, &mut tx, &scope, &first)?;
+            stage_sector(owner, &mut tx, &scope, &first, preimage_gen)?;
         }
         drop(first);
         let second_result = match peer.zip(second) {
             Some((peer, Ok(peer_scope))) => {
-                stage_sector(owner, &mut tx, peer_scope.as_ref().unwrap_or(&scope), &peer)?;
+                stage_sector(
+                    owner,
+                    &mut tx,
+                    peer_scope.as_ref().unwrap_or(&scope),
+                    &peer,
+                    preimage_gen,
+                )?;
                 Some(Ok(()))
             }
             Some((_, Err(error))) => Some(Err(error)),
@@ -232,13 +113,14 @@ fn stage_sector(
     tx: &mut Transaction<'_>,
     scope: &Scope,
     write: &BufferedSectorWrite,
+    preimage_gen: Option<u64>,
 ) -> Result<()> {
     owner.record_access(write.access, write.offset, SECTOR_BYTES);
-    write_sector(
-        tx,
-        &scope.sector(write.offset / SECTOR_BYTES as u64),
-        &write.body,
-    )
+    let key = scope.sector(write.offset / SECTOR_BYTES as u64);
+    if let Some(write_gen) = preimage_gen {
+        crate::branch::record_main_preimage(tx, &key, write_gen)?;
+    }
+    write_sector(tx, &key, &write.body)
 }
 
 fn checked_capacity(

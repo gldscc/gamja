@@ -28,11 +28,93 @@ use contracts::{
 use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
 use io::write_sector;
 use model::{CachePadded, Error, Result};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use volume::{Store, Transaction, Value};
+
+const VOLUME_LOCK_SHARDS: usize = 64;
+const VOLUME_LOCK_MASK: usize = VOLUME_LOCK_SHARDS - 1;
+const LOCK_REGISTRY_SHARDS: usize = 16;
+const LOCK_REGISTRY_MASK: usize = LOCK_REGISTRY_SHARDS - 1;
+
+type VolumeLockShard = CachePadded<parking_lot::RwLock<()>>;
+type VolumeLocksRegistryShard =
+    CachePadded<parking_lot::RwLock<BTreeMap<[u8; 16], Weak<VolumeLocks>>>>;
+
+pub(super) struct VolumeLocks {
+    shards: [VolumeLockShard; VOLUME_LOCK_SHARDS],
+}
+
+impl VolumeLocks {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(parking_lot::RwLock::new(()))),
+        }
+    }
+
+    #[inline]
+    pub(super) fn shard_index(volume: VolumeId) -> usize {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in &volume.0 {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        ((hash ^ (hash >> 32) ^ (hash >> 6)) as usize) & VOLUME_LOCK_MASK
+    }
+
+    #[inline]
+    pub(super) fn read(&self, volume: VolumeId) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.shards[Self::shard_index(volume)].read()
+    }
+
+    #[inline]
+    pub(super) fn read_if_distinct(
+        &self,
+        volume: VolumeId,
+        already_locked: VolumeId,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        let idx = Self::shard_index(volume);
+        (idx != Self::shard_index(already_locked)).then(|| self.shards[idx].read())
+    }
+
+    #[inline]
+    pub(super) fn write(&self, volume: VolumeId) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.shards[Self::shard_index(volume)].write()
+    }
+}
+
+static VOLUME_LOCK_REGISTRY: OnceLock<[VolumeLocksRegistryShard; LOCK_REGISTRY_SHARDS]> =
+    OnceLock::new();
+
+pub(super) fn volume_locks_for_store(store_id: [u8; 16]) -> Arc<VolumeLocks> {
+    let registry = VOLUME_LOCK_REGISTRY.get_or_init(|| {
+        std::array::from_fn(|_| CachePadded::new(parking_lot::RwLock::new(BTreeMap::new())))
+    });
+    let idx = (usize::from(store_id[0]) ^ usize::from(store_id[15])) & LOCK_REGISTRY_MASK;
+    let shard = &registry[idx];
+    if let Some(existing) = shard.read().get(&store_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let mut guard = shard.write();
+    if let Some(existing) = guard.get(&store_id).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let locks = Arc::new(VolumeLocks::new());
+    guard.insert(store_id, Arc::downgrade(&locks));
+    locks
+}
+
+#[derive(Clone, Copy)]
+enum CoalescePairing {
+    SameVolume,
+    CrossVolume,
+}
 
 enum WriterTransition {
     Attach,
@@ -54,7 +136,8 @@ pub struct NativeBlockShard {
     shard: ShardId,
     scope_cache: scope::ScopeCache,
     pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
-    pairs: Option<pair::Lane>,
+    volume_locks: Arc<VolumeLocks>,
+    pairing: Option<CoalescePairing>,
     cold: Option<cold::Runtime>,
     standalone_attachment_recovery: CachePadded<AtomicBool>,
 }
@@ -62,12 +145,14 @@ pub struct NativeBlockShard {
 impl NativeBlockShard {
     pub fn new(store: Arc<Store>, shard: ShardId) -> Self {
         let pin_cache = crate::branch::pin_cache_for_store(store.id());
+        let volume_locks = volume_locks_for_store(store.id());
         Self {
             store,
             shard,
             scope_cache: scope::ScopeCache::default(),
             pin_cache,
-            pairs: None,
+            volume_locks,
+            pairing: None,
             cold: None,
             standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
         }
@@ -119,9 +204,23 @@ impl NativeBlockShard {
                     bytes: 2 * (SCOPE_BYTES + SECTOR_KEY_BYTES + SECTOR_BYTES),
                 })
                 .fits(self.store.limits().write_limit());
-            self.pairs = Some(pair::Lane::new(cross_volume));
+            self.pairing = Some(if cross_volume {
+                CoalescePairing::CrossVolume
+            } else {
+                CoalescePairing::SameVolume
+            });
         }
         self
+    }
+
+    fn has_any_pins(&self, snap: &volume::Snapshot) -> Result<bool> {
+        self.pin_cache.has_any_pins_with(|| {
+            if !snap.may_contain_prefix(::branch::keys::PIN) {
+                return Ok(false);
+            }
+            let scan = snap.scan_prefix(::branch::keys::PIN, None, 1)?;
+            Ok(!scan.entries.is_empty())
+        })
     }
 
     fn load_state(&self, value: Option<Value>) -> Result<State> {
@@ -159,21 +258,20 @@ impl NativeBlockShard {
         }
     }
 
-    fn mutate(
+    fn mutate_locked(
         &self,
+        scope: &Scope,
         access: Access,
         offset: u64,
         bytes: usize,
-        apply: impl FnOnce(&Scope, &mut Transaction<'_>) -> Result<()>,
+        apply: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
-        let scope = self.access_scope(access)?;
-        self.check_transfer(bytes)?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let state = self.load_state(tx.get(scope.key())?)?;
             state.check_access(access)?;
             checked_end(state.bytes, offset, bytes)?;
             self.record_access(access, offset, bytes);
-            apply(&scope, tx)
+            apply(tx)
         })
     }
 }

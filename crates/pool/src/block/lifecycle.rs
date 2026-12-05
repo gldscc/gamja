@@ -19,6 +19,7 @@ impl NativeBlockShard {
             ));
         }
         let scope = Scope::new(self.shard, volume)?;
+        let _guard = self.volume_locks.write(volume);
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             if let Some(value) = tx.get(scope.key())? {
                 let state = self.load_state(Some(value))?;
@@ -72,7 +73,17 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(
+        let _guard = self.volume_locks.write(volume);
+        self.detach_locked(volume, owner_epoch, attachment)
+    }
+
+    pub(super) fn detach_locked(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        attachment: Attachment,
+    ) -> Result<()> {
+        self.change_state_locked(
             volume,
             owner_epoch,
             WriterTransition::Revoke,
@@ -93,10 +104,11 @@ impl NativeBlockShard {
     /// Permanently revoke this local owner after detaching its writer.
     pub fn retire_volume(&self, volume: VolumeId, owner_epoch: OwnerEpoch) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
-        self.retire(&scope, owner_epoch, false)
+        let _guard = self.volume_locks.write(volume);
+        self.retire_locked(&scope, owner_epoch, false)
     }
 
-    pub(super) fn retire(
+    pub(super) fn retire_locked(
         &self,
         scope: &Scope,
         owner_epoch: OwnerEpoch,
@@ -123,6 +135,17 @@ impl NativeBlockShard {
     }
 
     pub(super) fn change_state(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        transition: WriterTransition,
+        update: impl FnOnce(&mut State, &Scope, &mut Transaction<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let _guard = self.volume_locks.write(volume);
+        self.change_state_locked(volume, owner_epoch, transition, update)
+    }
+
+    pub(super) fn change_state_locked(
         &self,
         volume: VolumeId,
         owner_epoch: OwnerEpoch,

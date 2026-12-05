@@ -98,6 +98,8 @@ pub fn restore_volume_cow_branch(
             "cannot restore block volume from main".into(),
         ));
     }
+    let volume_locks = crate::block::volume_locks_for_store(store.id());
+    let _volume_guard = volume_locks.write(volume);
     let info = get_block_volume(&store, shard, volume)?.ok_or(Error::NotFound)?;
     if info.status != BlockVolumeStatus::Detached {
         return Err(Error::Conflict(

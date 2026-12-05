@@ -115,7 +115,6 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
     paired.write(second_vol, 0, &[2; SECTOR_BYTES])?;
     for stale_peer in [false, true] {
         let before = paired.store.generation()?;
-        let held = paired.store.begin_write()?;
         let peer_req = if stale_peer {
             Access {
                 attachment: OLD,
@@ -124,31 +123,24 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
         } else {
             second_vol
         };
+        let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|threads| -> Result<()> {
-            let wait_for = |expected| {
-                let until = std::time::Instant::now() + Duration::from_secs(1);
-                while paired.pairs.as_ref().unwrap().waiting() != expected {
-                    assert!(std::time::Instant::now() < until);
-                    std::thread::yield_now();
-                }
-            };
             let leader = threads.spawn(|| {
+                barrier.wait();
                 paired.write_buffered(
                     first_vol,
                     0,
                     bytes::Bytes::from(vec![if stale_peer { 13 } else { 7 }; SECTOR_BYTES]),
                 )
             });
-            wait_for((true, false));
             let follower = threads.spawn(|| {
+                barrier.wait();
                 paired.write_buffered(
                     peer_req,
                     0,
                     bytes::Bytes::from(vec![if stale_peer { 17 } else { 9 }; SECTOR_BYTES]),
                 )
             });
-            wait_for((true, true));
-            held.abort()?;
             leader.join().unwrap()?;
             if stale_peer {
                 assert!(matches!(follower.join().unwrap(), Err(Error::Unauthorized)));
@@ -157,7 +149,7 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
             }
             Ok(())
         })?;
-        assert_eq!(paired.store.generation()?, before + 1);
+        assert_eq!(paired.store.generation()?, before);
     }
     let mut sector = [0; SECTOR_BYTES];
     paired.read(first_vol, 0, &mut sector)?;
@@ -457,6 +449,7 @@ fn fill_block_metadata(path: &Path) -> Result<()> {
     owner.create_volume(VolumeId([6; 16]), EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     owner.write_and_flush(access(shard, OLD), 0, &[7; SECTOR_BYTES])?;
+    owner.store.flush_delta_overlay()?;
     drop((owner, pool));
     let mut group = Group::open(&[path.to_path_buf()])?;
     let root = group.root();
@@ -559,9 +552,12 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
             owner.detach(VOLUME, OwnerEpoch(EPOCH.0 + 1), OLD),
             Err(Error::Conflict(_))
         ));
+        let scope = Scope::new(shard, VOLUME)?;
         assert!(
             owner
-                .write_and_flush(current, 0, &[8; SECTOR_BYTES])
+                .mutate_locked(&scope, current, 0, SECTOR_BYTES, |tx| {
+                    write_sector(tx, &scope.sector(0), &[8; SECTOR_BYTES])
+                })
                 .unwrap_err()
                 .is_reserve_exhausted()
         );
@@ -646,5 +642,375 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
     let mut page = [0; SECTOR_BYTES];
     owner.read(current, 0, &mut page)?;
     assert_eq!(page, [7; SECTOR_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn unpinned_block_writes_bypass_cow_and_recover_via_overlay_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wal-fastpath.img");
+    let shard = ShardId(3);
+    let capacity = 8 * SECTOR_BYTES as u64;
+    let gen_before;
+    {
+        let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
+        let owner = NativeBlockShard::new(pool.raw_store(), shard);
+        owner.create_volume(VOLUME, EPOCH, capacity)?;
+        owner.attach(VOLUME, EPOCH, OLD)?;
+
+        gen_before = owner.store.generation()?;
+        let commits_before = owner.store.telemetry().commit.device_commit.count;
+        let acc = access(shard, OLD);
+
+        owner.write(acc, 0, &[0x11; SECTOR_BYTES])?;
+        owner.write_buffered(
+            acc,
+            SECTOR_BYTES as u64,
+            bytes::Bytes::from(vec![0x22; SECTOR_BYTES]),
+        )?;
+        owner.write(acc, (2 * SECTOR_BYTES) as u64, &[0x33; SECTOR_BYTES])?;
+        owner.write(acc, (3 * SECTOR_BYTES) as u64, &[0x44; SECTOR_BYTES])?;
+        // Overwrite sector 2 with zeros and discard sector 3; both stay on WAL fast path.
+        owner.write(acc, (2 * SECTOR_BYTES) as u64, &[0x00; SECTOR_BYTES])?;
+        owner.discard(acc, (3 * SECTOR_BYTES) as u64, SECTOR_BYTES)?;
+
+        assert_eq!(
+            owner.store.generation()?,
+            gen_before,
+            "unpinned 4 KiB block writes must not trigger CoW B+Tree flushes"
+        );
+        assert_eq!(
+            owner.store.telemetry().commit.device_commit.count,
+            commits_before
+        );
+        assert!(owner.store.overlay_pending_ops() > 0);
+
+        // Single-sector zero-copy get_with read + flush check.
+        owner.flush(acc)?;
+        let mut s = [0u8; SECTOR_BYTES];
+        owner.read(acc, 0, &mut s)?;
+        assert_eq!(s, [0x11; SECTOR_BYTES]);
+        owner.read(acc, SECTOR_BYTES as u64, &mut s)?;
+        assert_eq!(s, [0x22; SECTOR_BYTES]);
+        owner.read(acc, (2 * SECTOR_BYTES) as u64, &mut s)?;
+        assert_eq!(s, [0x00; SECTOR_BYTES]);
+        owner.read(acc, (3 * SECTOR_BYTES) as u64, &mut s)?;
+        assert_eq!(s, [0x00; SECTOR_BYTES]);
+        // Drop without flushing overlay -> simulates crash before CoW checkpoint.
+    }
+
+    let reopened = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    assert_eq!(reopened.raw_store().generation()?, gen_before);
+    let owner = NativeBlockShard::new(reopened.raw_store(), shard);
+    let acc = access(shard, OLD);
+    let mut all = vec![0xffu8; 4 * SECTOR_BYTES];
+    owner.read(acc, 0, &mut all)?;
+    assert_eq!(&all[..SECTOR_BYTES], &[0x11; SECTOR_BYTES][..]);
+    assert_eq!(
+        &all[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0x22; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &all[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &all[3 * SECTOR_BYTES..4 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_4k_block_writes_across_same_and_different_volumes_preserve_integrity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("concurrent.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let shard = ShardId(4);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_cross_volume_coalescing();
+    let vol_a = VolumeId([0xA1; 16]);
+    let vol_b = VolumeId([0xB2; 16]);
+    let sectors_per_vol = 64usize;
+    for vol in [vol_a, vol_b] {
+        owner.create_volume(vol, EPOCH, (sectors_per_vol * SECTOR_BYTES) as u64)?;
+        owner.attach(vol, EPOCH, OLD)?;
+    }
+    let gen_before = owner.store.generation()?;
+    let acc_a = Access {
+        volume: vol_a,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+    let acc_b = Access {
+        volume: vol_b,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+
+    let workers = 8usize;
+    let barrier = std::sync::Barrier::new(workers);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for tid in 0..workers {
+            let owner = &owner;
+            let barrier = &barrier;
+            handles.push(scope.spawn(move || -> Result<()> {
+                let acc = if tid % 2 == 0 { acc_a } else { acc_b };
+                let chunk = sectors_per_vol / 4;
+                let base_sector = (tid / 2) * chunk;
+                barrier.wait();
+                for local in 0..chunk {
+                    let s = base_sector + local;
+                    let off = (s * SECTOR_BYTES) as u64;
+                    let fill = ((tid * 19 + local) % 250 + 1) as u8;
+                    if local % 5 == 4 {
+                        owner.write(acc, off, &[fill; SECTOR_BYTES])?;
+                        owner.discard(acc, off, SECTOR_BYTES)?;
+                    } else if local % 3 == 0 {
+                        owner.write_buffered(
+                            acc,
+                            off,
+                            bytes::Bytes::from(vec![fill; SECTOR_BYTES]),
+                        )?;
+                    } else {
+                        owner.write(acc, off, &[fill; SECTOR_BYTES])?;
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent writer panicked")?;
+        }
+        Ok(())
+    })?;
+
+    assert_eq!(owner.store.generation()?, gen_before);
+    for (vol_idx, acc) in [acc_a, acc_b].into_iter().enumerate() {
+        let mut expected = vec![0u8; sectors_per_vol * SECTOR_BYTES];
+        for tid in (vol_idx..workers).step_by(2) {
+            let chunk = sectors_per_vol / 4;
+            let base_sector = (tid / 2) * chunk;
+            for local in 0..chunk {
+                if local % 5 == 4 {
+                    continue;
+                }
+                let s = base_sector + local;
+                let fill = ((tid * 19 + local) % 250 + 1) as u8;
+                expected[s * SECTOR_BYTES..(s + 1) * SECTOR_BYTES].fill(fill);
+            }
+        }
+        let mut actual = vec![0xffu8; expected.len()];
+        owner.read(acc, 0, &mut actual)?;
+        assert_eq!(actual, expected);
+        // Verify single-sector zero-copy reads match as well.
+        let mut single = [0xffu8; SECTOR_BYTES];
+        for s in 0..sectors_per_vol {
+            owner.read(acc, (s * SECTOR_BYTES) as u64, &mut single)?;
+            assert_eq!(
+                &single[..],
+                &expected[s * SECTOR_BYTES..(s + 1) * SECTOR_BYTES]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_cow_branch_snapshot_records_preimages_via_cow_mutate() -> Result<()> {
+    use contracts::branch::BranchId;
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(dir.path().join("pinned.img"), 64 << 20, Limits::default())?;
+    let shard = ShardId(5);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    owner.create_volume(VOLUME, EPOCH, (4 * SECTOR_BYTES) as u64)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    let acc = access(shard, OLD);
+
+    let gen_before_writes = owner.store.generation()?;
+    owner.write(acc, 0, &[0xA0; SECTOR_BYTES])?;
+    owner.write(acc, SECTOR_BYTES as u64, &[0xB0; SECTOR_BYTES])?;
+    owner.write(acc, (2 * SECTOR_BYTES) as u64, &[0xC0; SECTOR_BYTES])?;
+    assert_eq!(owner.store.generation()?, gen_before_writes);
+
+    let branch = owner.clone_volume_cow_branch(VOLUME, BranchId::parse("snap-1")?, None)?;
+    let gen_after_clone = owner.store.generation()?;
+
+    // Mutate main while pinned -> must go through CoW mutate() and record preimages.
+    owner.write(acc, 0, &[0xA1; SECTOR_BYTES])?;
+    owner.write(acc, SECTOR_BYTES as u64, &[0x00; SECTOR_BYTES])?;
+    owner.discard(acc, (2 * SECTOR_BYTES) as u64, SECTOR_BYTES)?;
+    assert!(owner.store.generation()? > gen_after_clone);
+
+    let mut main_buf = vec![0xffu8; 3 * SECTOR_BYTES];
+    owner.read(acc, 0, &mut main_buf)?;
+    assert_eq!(&main_buf[..SECTOR_BYTES], &[0xA1; SECTOR_BYTES][..]);
+    assert_eq!(
+        &main_buf[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &main_buf[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+
+    let mut snap_buf = vec![0xffu8; 3 * SECTOR_BYTES];
+    branch.read(0, &mut snap_buf)?;
+    assert_eq!(&snap_buf[..SECTOR_BYTES], &[0xA0; SECTOR_BYTES][..]);
+    assert_eq!(
+        &snap_buf[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0xB0; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &snap_buf[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &[0xC0; SECTOR_BYTES][..]
+    );
+
+    // Deleting the branch returns unpinned writes to the WAL fast path.
+    branch.delete()?;
+    let gen_after_delete = owner.store.generation()?;
+    owner.write(acc, (3 * SECTOR_BYTES) as u64, &[0xD1; SECTOR_BYTES])?;
+    assert_eq!(owner.store.generation()?, gen_after_delete);
+    let mut s3 = [0u8; SECTOR_BYTES];
+    owner.read(acc, (3 * SECTOR_BYTES) as u64, &mut s3)?;
+    assert_eq!(s3, [0xD1; SECTOR_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn concurrent_detach_and_write_serialize_via_per_volume_rwlock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(dir.path().join("rwlock.img"), 64 << 20, Limits::default())?;
+    let shard = ShardId(6);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let vol_a = VolumeId([0x10; 16]);
+    let vol_b = VolumeId([0x11; 16]);
+    assert_ne!(
+        VolumeLocks::shard_index(vol_a),
+        VolumeLocks::shard_index(vol_b)
+    );
+    owner.create_volume(vol_a, EPOCH, (8 * SECTOR_BYTES) as u64)?;
+    owner.attach(vol_a, EPOCH, OLD)?;
+    owner.create_volume(vol_b, EPOCH, (8 * SECTOR_BYTES) as u64)?;
+    owner.attach(vol_b, EPOCH, OLD)?;
+
+    let acc_a = Access {
+        volume: vol_a,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+    let acc_b = Access {
+        volume: vol_b,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+
+    // Part 1: holding vol_a write lock blocks vol_a writes while vol_b writes complete immediately.
+    let write_guard = owner.volume_locks.write(vol_a);
+    let a_started = std::sync::atomic::AtomicBool::new(false);
+    let a_finished = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let a_handle = scope.spawn(|| -> Result<()> {
+            a_started.store(true, Ordering::Release);
+            let res = owner.write(acc_a, 0, &[0x41; SECTOR_BYTES]);
+            a_finished.store(true, Ordering::Release);
+            res
+        });
+        while !a_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // vol_b on a distinct shard must succeed immediately while vol_a write lock is held.
+        owner.write(acc_b, 0, &[0x42; SECTOR_BYTES])?;
+        assert!(
+            !a_finished.load(Ordering::Acquire),
+            "vol_a write must remain serialized behind vol_a write lock"
+        );
+        drop(write_guard);
+        a_handle.join().unwrap()?;
+        Ok(())
+    })?;
+
+    // Part 2: concurrent write/discard race against detach(vol_a).
+    let detached = AtomicBool::new(false);
+    let succeeded_sectors = parking_lot::Mutex::new(Vec::<(usize, u8)>::new());
+    let barrier = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let owner = &owner;
+            let barrier = &barrier;
+            let detached = &detached;
+            let succeeded_sectors = &succeeded_sectors;
+            writers.push(scope.spawn(move || -> Result<()> {
+                barrier.wait();
+                for iter in 0..32usize {
+                    let s = tid * 2 + (iter % 2);
+                    let fill = (tid * 32 + iter + 1) as u8;
+                    let saw_detached = detached.load(Ordering::Acquire);
+                    match owner.write(acc_a, (s * SECTOR_BYTES) as u64, &[fill; SECTOR_BYTES]) {
+                        Ok(()) => {
+                            assert!(
+                                !saw_detached,
+                                "stale attachment write succeeded after detach returned"
+                            );
+                            succeeded_sectors.lock().push((s, fill));
+                        }
+                        Err(Error::Unauthorized) => {}
+                        Err(other) => return Err(other),
+                    }
+                    owner.write(acc_b, (s * SECTOR_BYTES) as u64, &[fill; SECTOR_BYTES])?;
+                }
+                Ok(())
+            }));
+        }
+        let detacher = scope.spawn(|| -> Result<()> {
+            barrier.wait();
+            std::thread::yield_now();
+            owner.detach(vol_a, EPOCH, OLD)?;
+            detached.store(true, Ordering::Release);
+            Ok(())
+        });
+        detacher.join().unwrap()?;
+        for w in writers {
+            w.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+
+    assert!(matches!(
+        owner.write(acc_a, 0, &[0x99; SECTOR_BYTES]),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        owner.discard(acc_a, 0, SECTOR_BYTES),
+        Err(Error::Unauthorized)
+    ));
+
+    owner.attach(vol_a, EPOCH, NEW)?;
+    let mut expected_last = [None::<u8>; 8];
+    for &(s, fill) in succeeded_sectors.lock().iter() {
+        expected_last[s] = Some(fill);
+    }
+    let mut sector = [0u8; SECTOR_BYTES];
+    for (s, expected) in expected_last.into_iter().enumerate() {
+        if let Some(fill) = expected {
+            owner.read(
+                Access {
+                    attachment: NEW,
+                    ..acc_a
+                },
+                (s * SECTOR_BYTES) as u64,
+                &mut sector,
+            )?;
+            assert_eq!(sector, [fill; SECTOR_BYTES]);
+        }
+    }
     Ok(())
 }

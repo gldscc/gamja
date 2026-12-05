@@ -493,6 +493,7 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
         .collect();
     shard.write(access, 0, &initial)?;
 
+    store.flush_delta_overlay()?;
     let before = store.telemetry().write_bytes;
     let clone_id = BranchId::parse("vol-snap-1")?;
     let branch_vol = shard.clone_volume_cow_branch(access.volume, clone_id.clone(), None)?;
