@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{fs, sync::Arc, time::Instant};
-use volume::{OverlayOp, Store, device::Group};
+use volume::{KvOp, Store, device::Group};
 
 #[derive(Serialize)]
 pub struct KvPhaseReport {
@@ -73,10 +73,10 @@ pub fn run(args: &Args) -> Result<KvBenchReport> {
 
     for chunk_start in (0..n_keys).step_by(64) {
         let chunk_end = (chunk_start + 64).min(n_keys);
-        let ops: Vec<OverlayOp<'_>> = (chunk_start..chunk_end)
-            .map(|i| OverlayOp::Put(&hot_keys[i], &hot_vals[i]))
+        let ops: Vec<KvOp<'_>> = (chunk_start..chunk_end)
+            .map(|i| KvOp::Put(&hot_keys[i], &hot_vals[i]))
             .collect();
-        store.apply_overlay_batch(&ops)?;
+        store.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
     }
     store.flush_delta_overlay()?;
 
@@ -143,7 +143,7 @@ pub fn run(args: &Args) -> Result<KvBenchReport> {
                     let key = format!("kv/gc/{tid:02}/{op:08}").into_bytes();
                     let val = fill_pattern(seed, ((tid as u64) << 32) | (op as u64), 128);
                     let t0 = Instant::now();
-                    let ok = store_ref.put_overlay(&key, &val).is_ok();
+                    let ok = store_ref.put_kv(&key, &val).is_ok();
                     let dt = nanos(t0);
                     if !ok {
                         local_errs += 1;

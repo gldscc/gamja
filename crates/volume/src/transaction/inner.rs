@@ -72,6 +72,7 @@ pub(crate) struct Inner {
     pub cache: Arc<cache::Cache>,
     pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
     pub(crate) reclaim: ReclaimState,
+    pub(crate) read_sample_seq: model::CachePadded<AtomicU64>,
     pub changed: Condvar,
     pub fenced: AtomicBool,
     pub id: [u8; 16],

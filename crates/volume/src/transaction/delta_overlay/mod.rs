@@ -32,6 +32,7 @@ use crate::{
 pub(crate) use snapshot::OverlaySnapshot;
 use state::DeltaOverlayState;
 
+pub const DEFAULT_KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const ENTRY_OVERHEAD_BYTES: usize = 64;
 pub(super) const DELTA_COMPACT_LIMIT: usize = 64;
 pub(super) const DEFAULT_FLUSH_WAIT: Duration = Duration::from_secs(30);
@@ -62,14 +63,15 @@ pub struct OverlayFlushStats {
     pub generation: u64,
 }
 
-/// Single mutation operation admitted into the write-back delta overlay.
+/// Single KV mutation operation admitted via `Store::commit_kv_ops` into the
+/// write-back delta overlay or CoW B+Tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayOp<'a> {
+pub enum KvOp<'a> {
     Put(&'a [u8], &'a [u8]),
     Delete(&'a [u8]),
 }
 
-impl<'a> OverlayOp<'a> {
+impl<'a> KvOp<'a> {
     pub(super) fn key(self) -> &'a [u8] {
         match self {
             Self::Put(key, _) | Self::Delete(key) => key,
@@ -85,15 +87,13 @@ impl<'a> OverlayOp<'a> {
 
     pub(super) fn validate(self) -> Result<()> {
         if self.key().len() > tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument(
-                "overlay key exceeds 8192 bytes".into(),
-            ));
+            return Err(Error::InvalidArgument("kv key exceeds 8192 bytes".into()));
         }
         if let Some(value) = self.value()
             && value.len() > tree::MAX_VALUE_BYTES
         {
             return Err(Error::InvalidArgument(
-                "overlay value exceeds 65536 bytes".into(),
+                "kv value exceeds 65536 bytes".into(),
             ));
         }
         Ok(())

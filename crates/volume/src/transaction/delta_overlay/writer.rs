@@ -1,10 +1,10 @@
 //! `Store` write-admission, WAL epoch commit, and watermark-triggered flush orchestration.
 
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 
 use super::{
-    DeltaOverlayState, OverlayOp, entry_charge, group_commit, proactive_step_bytes,
-    soft_flush_watermark_bytes,
+    DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvOp, entry_charge, group_commit,
+    proactive_step_bytes, soft_flush_watermark_bytes,
 };
 use crate::{
     Error, Limits, Result,
@@ -52,8 +52,8 @@ impl Drop for OverlayWriterGuard<'_> {
 }
 
 enum EpochBatch<'a> {
-    Borrowed(&'a [OverlayOp<'a>]),
-    Owned(Vec<group_commit::OwnedOverlayOp>),
+    Borrowed(&'a [KvOp<'a>]),
+    Owned(Vec<group_commit::OwnedKvOp>),
 }
 
 impl Store {
@@ -100,36 +100,51 @@ impl Store {
             .load(Ordering::Acquire)
     }
 
-    pub fn put_overlay(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.apply_overlay_batch(&[OverlayOp::Put(key, value)])
+    /// Commit a single key-value put through the canonical [`Store::commit_kv_ops`] path.
+    pub fn put_kv(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.commit_kv_ops(&[KvOp::Put(key, value)], DEFAULT_KV_COMMIT_TIMEOUT)
     }
 
-    pub fn delete_overlay(&self, key: &[u8]) -> Result<()> {
-        self.apply_overlay_batch(&[OverlayOp::Delete(key)])
+    /// Commit a single key deletion through the canonical [`Store::commit_kv_ops`] path.
+    pub fn delete_kv(&self, key: &[u8]) -> Result<()> {
+        self.commit_kv_ops(&[KvOp::Delete(key)], DEFAULT_KV_COMMIT_TIMEOUT)
     }
 
-    pub fn apply_overlay_batch(&self, ops: &[OverlayOp<'_>]) -> Result<()> {
+    /// Canonical SSOT commit entry point for pure KV mutations.
+    ///
+    /// Batches within [`overlay_wal::MAX_WAL_FRAME_BODY`] commit via the RPO=0 delta overlay WAL
+    /// and coalesced `GroupCommitter` (one `sync_data` per epoch). Larger batches transparently
+    /// fall back to [`Store::transaction_wait`] so callers never have to split frames manually.
+    pub fn commit_kv_ops(&self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());
         }
         if ops.is_empty() {
             return Ok(());
         }
-        let mut added_bytes = 0usize;
-        let mut wal_bytes = 0usize;
+        let mut added_bytes = Some(0usize);
+        let mut wal_bytes = Some(0usize);
         for &op in ops {
             op.validate()?;
             added_bytes = added_bytes
-                .checked_add(entry_charge(op.key().len(), op.value()))
-                .ok_or_else(crate::budget::exhausted)?;
-            wal_bytes = wal_bytes
-                .checked_add(overlay_wal::wal_op_bytes(op).ok_or(Error::InvalidArgument(
-                    "delta overlay WAL batch exceeds frame limit".into(),
-                ))?)
-                .ok_or(Error::InvalidArgument(
-                    "delta overlay WAL batch exceeds frame limit".into(),
-                ))?;
+                .and_then(|total| total.checked_add(entry_charge(op.key().len(), op.value())));
+            wal_bytes = wal_bytes.and_then(|total| {
+                overlay_wal::wal_op_bytes(op).and_then(|op_len| total.checked_add(op_len))
+            });
         }
+        let Some(wal_bytes) = wal_bytes.filter(|&bytes| bytes <= overlay_wal::MAX_WAL_FRAME_BODY)
+        else {
+            return self.transaction_wait(timeout, |tx| {
+                for &op in ops {
+                    match op {
+                        KvOp::Put(key, value) => tx.put(key, value)?,
+                        KvOp::Delete(key) => tx.delete(key)?,
+                    }
+                }
+                Ok(())
+            });
+        };
+        let added_bytes = added_bytes.ok_or_else(crate::budget::exhausted)?;
         let _guard = OverlayWriterGuard::enter(&self.inner)?;
         self.inner
             .delta_overlay
@@ -152,17 +167,13 @@ impl Store {
             .store(state.charged, Ordering::Release);
     }
 
-    pub(super) fn commit_overlay_epoch(
-        &self,
-        ops: &[OverlayOp<'_>],
-        added_bytes: usize,
-    ) -> Result<()> {
+    pub(super) fn commit_overlay_epoch(&self, ops: &[KvOp<'_>], added_bytes: usize) -> Result<()> {
         self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes)
     }
 
     pub(super) fn commit_owned_overlay_epoch(
         &self,
-        ops: Vec<group_commit::OwnedOverlayOp>,
+        ops: Vec<group_commit::OwnedKvOp>,
         added_bytes: usize,
     ) -> Result<()> {
         self.commit_overlay_epoch_inner(EpochBatch::Owned(ops), added_bytes)
@@ -189,10 +200,8 @@ impl Store {
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
             EpochBatch::Owned(ops) => {
-                let wal_ops: Vec<OverlayOp<'_>> = ops
-                    .iter()
-                    .map(group_commit::OwnedOverlayOp::as_op)
-                    .collect();
+                let wal_ops: Vec<KvOp<'_>> =
+                    ops.iter().map(group_commit::OwnedKvOp::as_op).collect();
                 state.wal.append_batch(&wal_ops)
             }
         };

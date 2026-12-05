@@ -460,8 +460,8 @@ fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Resu
         )?;
     }
 
-    store.put_overlay(b"ovl/item1", b"v1")?;
-    store.delete_overlay(b"row/0001")?;
+    store.put_kv(b"ovl/item1", b"v1")?;
+    store.delete_kv(b"row/0001")?;
     {
         let snap = store.snapshot()?;
         assert!(snap.may_contain_key(b"ovl/item1") && snap.may_contain_prefix(b"ovl/"));
@@ -798,5 +798,109 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
         handle.join().unwrap();
     }
     assert_eq!(store.activity().read_views, 0);
+    Ok(())
+}
+
+#[test]
+fn snapshot_get_with_parity_zero_copy_and_sampled_timing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(
+        dir.path(),
+        "get-with-parity.img",
+        32 << 20,
+        Limits::default(),
+    );
+
+    let inline_val = b"inline-leaf-value-64b".to_vec();
+    let packed_val = vec![0x42u8; crate::PAGE_BYTES];
+    let external_val = vec![0x7Eu8; crate::PAGE_BYTES * 3];
+    store.transaction(|tx| {
+        tx.put(b"k/inline", &inline_val)?;
+        tx.put(b"k/packed", &packed_val)?;
+        tx.put(b"k/external", &external_val)?;
+        tx.put(b"k/overwrite", b"old-tree-val")?;
+        tx.put(b"k/tombstone", b"doomed-tree-val")
+    })?;
+
+    store.put_kv(b"k/overlay-new", b"overlay-fresh")?;
+    store.put_kv(b"k/overwrite", b"overlay-overwritten")?;
+    store.delete_kv(b"k/tombstone")?;
+
+    let snap = store.snapshot()?;
+    let bloom_miss_key = b"k/definitely-absent-bloom-miss";
+    assert!(!snap.may_contain_key(bloom_miss_key));
+
+    // Warm page cache for the B+Tree inline leaf so zero-copy check observes cache-resident leaf.
+    assert_eq!(snap.get(b"k/inline")?.unwrap().as_slice(), &inline_val);
+
+    let copies_before = crate::tree::node::inline_value_read_copies();
+    let used_before = store.budget_stats().used_bytes;
+    let inline_len = snap
+        .get_with(b"k/inline", |bytes| {
+            assert_eq!(bytes, inline_val.as_slice());
+            Ok(bytes.len())
+        })?
+        .expect("inline key present");
+    assert_eq!(inline_len, inline_val.len());
+    assert_eq!(
+        crate::tree::node::inline_value_read_copies(),
+        copies_before,
+        "inline B+Tree leaf hit in get_with must be zero-copy"
+    );
+    assert_eq!(store.budget_stats().used_bytes, used_before);
+
+    let ovl_len = snap
+        .get_with(b"k/overlay-new", |bytes| {
+            assert_eq!(bytes, b"overlay-fresh");
+            Ok(bytes.len())
+        })?
+        .expect("overlay key present");
+    assert_eq!(ovl_len, b"overlay-fresh".len());
+    assert_eq!(store.budget_stats().used_bytes, used_before);
+
+    let cases: [&[u8]; 7] = [
+        b"k/inline",
+        b"k/packed",
+        b"k/external",
+        b"k/overlay-new",
+        b"k/overwrite",
+        b"k/tombstone",
+        bloom_miss_key,
+    ];
+    for key in cases {
+        let expected = snap.get(key)?.map(|v| v.as_slice().to_vec());
+        let actual = snap.get_with(key, |bytes| Ok(bytes.to_vec()))?;
+        assert_eq!(actual, expected, "parity mismatch for key {:?}", key);
+    }
+
+    // Callback error propagation increments error counter and surfaces the error.
+    let err_before = store.telemetry().errors;
+    let cb_err = snap.get_with(b"k/overlay-new", |_| -> Result<()> {
+        Err(Error::InvalidArgument("callback failed".into()))
+    });
+    assert!(matches!(cb_err, Err(Error::InvalidArgument(_))));
+    assert_eq!(store.telemetry().errors, err_before + 1);
+
+    // Sampled point-read timing: 1-in-64 ops timed, 100% of reads/bytes counted.
+    let before = store.telemetry();
+    let before_lat_sum: u64 = before.latency.iter().sum();
+    for i in 0..512usize {
+        if i % 2 == 0 {
+            let v = snap.get(b"k/inline")?.unwrap();
+            assert_eq!(v.len(), inline_val.len());
+        } else {
+            let len = snap.get_with(b"k/inline", |b| Ok(b.len()))?.unwrap();
+            assert_eq!(len, inline_val.len());
+        }
+    }
+    let after = store.telemetry();
+    let after_lat_sum: u64 = after.latency.iter().sum();
+    assert_eq!(after.reads - before.reads, 512);
+    assert_eq!(
+        after.read_bytes - before.read_bytes,
+        512 * inline_val.len() as u64
+    );
+    assert_eq!(after.errors, before.errors);
+    assert_eq!(after_lat_sum - before_lat_sum, 512 / 64);
     Ok(())
 }

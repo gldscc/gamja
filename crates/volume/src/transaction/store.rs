@@ -174,6 +174,7 @@ impl Store {
                     pending_free_count: AtomicU64::new(0),
                     last_pending_free_segments: AtomicU64::new(0),
                 },
+                read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
                 id,

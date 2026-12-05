@@ -291,7 +291,7 @@ fn bench_write_approval_coalescing(args: &Args, dir: &std::path::Path) -> Result
                 for op in 0..ops_per_thread {
                     let key = format!("coalesce/{tid:02}/{op:08}").into_bytes();
                     let t0 = Instant::now();
-                    let ok = s.put_overlay(&key, &v).is_ok();
+                    let ok = s.put_kv(&key, &v).is_ok();
                     local.push((nanos(t0), ok));
                 }
                 local

@@ -212,12 +212,11 @@ impl<'a> LeafView<'a> {
     }
 }
 
-pub(super) fn get<R: PageRead + ?Sized>(
+fn descend_to_leaf<R: PageRead + ?Sized>(
     reader: &R,
     root: Address,
     target: &[u8],
-    reserve_value: impl FnOnce(usize) -> Result<()>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<(VerifiedPage, Bounds)> {
     let mut address = root;
     let mut bounds = Bounds::default();
     let mut expected = None;
@@ -234,17 +233,7 @@ pub(super) fn get<R: PageRead + ?Sized>(
             return Err(Error::corruption("child level does not follow parent"));
         }
         if header.kind == codec::LEAF {
-            let leaf = LeafView::checked(reader, &bytes, &bounds)?;
-            let Some(value) = leaf.value(reader, target)? else {
-                return Ok(None);
-            };
-            let length = match value {
-                ValueRef::Inline(bytes) => bytes.len(),
-                ValueRef::External { length, .. } => length,
-                ValueRef::Packed { .. } => crate::PAGE_BYTES,
-            };
-            reserve_value(length)?;
-            return Ok(Some(value.read(reader)?));
+            return Ok((bytes, bounds));
         }
         let branch = BranchPage::checked(reader, &bytes, &bounds)?;
         let index = branch.position(reader, target)?.saturating_sub(1);
@@ -263,6 +252,53 @@ pub(super) fn get<R: PageRead + ?Sized>(
         expected = Some(branch.header.level - 1);
     }
     Err(Error::corruption("tree depth limit or child-pointer cycle"))
+}
+
+pub(super) fn get<R: PageRead + ?Sized>(
+    reader: &R,
+    root: Address,
+    target: &[u8],
+    reserve_value: impl FnOnce(usize) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    let (bytes, bounds) = descend_to_leaf(reader, root, target)?;
+    let leaf = LeafView::checked(reader, &bytes, &bounds)?;
+    let Some(value) = leaf.value(reader, target)? else {
+        return Ok(None);
+    };
+    let length = match value {
+        ValueRef::Inline(bytes) => bytes.len(),
+        ValueRef::External { length, .. } => length,
+        ValueRef::Packed { .. } => crate::PAGE_BYTES,
+    };
+    reserve_value(length)?;
+    Ok(Some(value.read(reader)?))
+}
+
+pub(super) fn get_with<R: PageRead + ?Sized, T>(
+    reader: &R,
+    root: Address,
+    target: &[u8],
+    reserve_overflow: impl FnOnce(usize) -> Result<()>,
+    visit: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
+    let (bytes, bounds) = descend_to_leaf(reader, root, target)?;
+    let leaf = LeafView::checked(reader, &bytes, &bounds)?;
+    let Some(value) = leaf.value(reader, target)? else {
+        return Ok(None);
+    };
+    match value {
+        ValueRef::Inline(inline) => visit(inline).map(Some),
+        ValueRef::External { length, first } => {
+            reserve_overflow(length)?;
+            let payload = super::overflow::read(reader, first, length, codec::VALUE_BLOB)?;
+            visit(&payload).map(Some)
+        }
+        ValueRef::Packed { page, digest } => {
+            reserve_overflow(crate::PAGE_BYTES)?;
+            let payload = node::read_packed(reader, page, &digest)?;
+            visit(&payload).map(Some)
+        }
+    }
 }
 
 struct Lookup {

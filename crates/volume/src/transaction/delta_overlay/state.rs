@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::snapshot::OverlaySnapshot;
-use super::{DELTA_COMPACT_LIMIT, OverlayMap, OverlayOp, entry_charge, group_commit};
+use super::{DELTA_COMPACT_LIMIT, KvOp, OverlayMap, entry_charge, group_commit};
 use crate::{Result, budget::Lease, transaction::overlay_wal::OverlayWal};
 
 enum KeyInput<'a> {
@@ -77,7 +77,7 @@ impl DeltaOverlayState {
         }
     }
 
-    pub(super) fn apply_in_memory(&mut self, ops: &[OverlayOp<'_>]) {
+    pub(super) fn apply_in_memory(&mut self, ops: &[KvOp<'_>]) {
         for &op in ops {
             self.apply_entry(KeyInput::Borrowed(op.key()), op.value().map(Arc::from));
         }
@@ -86,7 +86,7 @@ impl DeltaOverlayState {
 
     /// Move pre-allocated `Arc<[u8]>` keys and values from group commit directly into `delta`/`base`
     /// without a second heap allocation or payload byte copy.
-    pub(super) fn apply_owned_batch(&mut self, ops: Vec<group_commit::OwnedOverlayOp>) {
+    pub(super) fn apply_owned_batch(&mut self, ops: Vec<group_commit::OwnedKvOp>) {
         for op in ops {
             self.apply_entry(KeyInput::Owned(op.key), op.value);
         }

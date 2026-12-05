@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use volume::{
-    Error, Limits, OverlayOp, PAGE_BYTES, Store,
+    DEFAULT_KV_COMMIT_TIMEOUT, Error, KvOp, Limits, PAGE_BYTES, Store,
     device::{FaultAction, FaultInjection, Group},
 };
 
@@ -703,20 +703,23 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         for i in 0u16..120 {
             let key = format!("k/{i:04}").into_bytes();
             if i % 5 == 0 {
-                store.delete_overlay(&key).unwrap();
+                store.delete_kv(&key).unwrap();
                 model.remove(&key);
             } else if i % 2 == 0 || i >= 100 {
                 let val = format!("overlay-{i:04}").into_bytes();
-                store.put_overlay(&key, &val).unwrap();
+                store.put_kv(&key, &val).unwrap();
                 model.insert(key, val);
             }
         }
         store
-            .apply_overlay_batch(&[
-                OverlayOp::Put(b"k/0000", b"resurrected-0000"),
-                OverlayOp::Delete(b"k/0002"),
-                OverlayOp::Put(b"k/0119", b"updated-0119"),
-            ])
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(b"k/0000", b"resurrected-0000"),
+                    KvOp::Delete(b"k/0002"),
+                    KvOp::Put(b"k/0119", b"updated-0119"),
+                ],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )
             .unwrap();
         model.insert(b"k/0000".to_vec(), b"resurrected-0000".to_vec());
         model.remove(b"k/0002".as_slice());
@@ -814,7 +817,7 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         let baseline_general = baseline.used_bytes - baseline.cache_bytes;
         for i in 0u32..4 {
             store
-                .put_overlay(format!("auto/{i:04}").as_bytes(), &payload)
+                .put_kv(format!("auto/{i:04}").as_bytes(), &payload)
                 .unwrap();
         }
         assert_eq!(
@@ -826,7 +829,7 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         );
         for i in 4u32..10 {
             store
-                .put_overlay(format!("auto/{i:04}").as_bytes(), &payload)
+                .put_kv(format!("auto/{i:04}").as_bytes(), &payload)
                 .unwrap();
         }
         assert!(store.generation().unwrap() > gen0 && store.overlay_pending_bytes() < 16 * 1024);
@@ -861,13 +864,16 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         })
         .unwrap();
     store
-        .apply_overlay_batch(&[
-            OverlayOp::Put(b"base/overwrite", b"fresh-overlay"),
-            OverlayOp::Delete(b"base/delete"),
-            OverlayOp::Put(b"wal/only-1", &[0xCD; 8192]),
-        ])
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"base/overwrite", b"fresh-overlay"),
+                KvOp::Delete(b"base/delete"),
+                KvOp::Put(b"wal/only-1", &[0xCD; 8192]),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
         .unwrap();
-    store.put_overlay(b"wal/only-2", b"second-batch").unwrap();
+    store.put_kv(b"wal/only-2", b"second-batch").unwrap();
     assert!(store.overlay_pending_ops() > 0);
     drop(store);
 
@@ -904,7 +910,7 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
         ]
     );
     reopened.flush_delta_overlay().unwrap();
-    reopened.put_overlay(b"wal/epoch-2", b"after-ckpt").unwrap();
+    reopened.put_kv(b"wal/epoch-2", b"after-ckpt").unwrap();
     drop(reopened);
 
     let reopened2 = open_store(&path, Limits::default());
@@ -950,12 +956,12 @@ fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
             format!("bulk/{step:04}").into_bytes(),
             vec![(step % 251) as u8; 48 + (step as usize % 64)],
         );
-        store.put_overlay(&k, &v).unwrap();
+        store.put_kv(&k, &v).unwrap();
         overlay.insert(k.clone(), Some(v.clone()));
         effective.insert(k, v);
         if step > 10 && step % 7 == 0 {
             let victim = format!("bulk/{:04}", step - 5).into_bytes();
-            store.delete_overlay(&victim).unwrap();
+            store.delete_kv(&victim).unwrap();
             overlay.insert(victim.clone(), None);
             effective.remove(&victim);
         }
@@ -964,7 +970,7 @@ fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
                 format!("bulk/{:04}", step - 12).into_bytes(),
                 format!("updated-{step:04}-payload").into_bytes(),
             );
-            store.put_overlay(&t, &u).unwrap();
+            store.put_kv(&t, &u).unwrap();
             overlay.insert(t.clone(), Some(u.clone()));
             effective.insert(t, u);
         }
@@ -982,13 +988,16 @@ fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
         }
     }
     store
-        .apply_overlay_batch(&[
-            OverlayOp::Put(b"bulk/0000", b"batch-first"),
-            OverlayOp::Put(b"bulk/0000", b"batch-second"),
-            OverlayOp::Delete(b"bulk/0001"),
-            OverlayOp::Put(b"bulk/0002", b"resurrect-2"),
-            OverlayOp::Delete(b"bulk/0002"),
-        ])
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"bulk/0000", b"batch-first"),
+                KvOp::Put(b"bulk/0000", b"batch-second"),
+                KvOp::Delete(b"bulk/0001"),
+                KvOp::Put(b"bulk/0002", b"resurrect-2"),
+                KvOp::Delete(b"bulk/0002"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
         .unwrap();
     overlay.insert(b"bulk/0000".to_vec(), Some(b"batch-second".to_vec()));
     effective.insert(b"bulk/0000".to_vec(), b"batch-second".to_vec());
@@ -1085,7 +1094,7 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     let baseline_general = baseline.used_bytes - baseline.cache_bytes;
     for i in 0u32..12 {
         let k = format!("swr/{i:04}").into_bytes();
-        store.put_overlay(&k, &payload).unwrap();
+        store.put_kv(&k, &payload).unwrap();
         model.insert(k, payload.clone());
     }
     assert!(
@@ -1095,11 +1104,14 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     );
 
     store
-        .apply_overlay_batch(&[
-            OverlayOp::Put(b"swr/0000", b"post-prefix-overwrite"),
-            OverlayOp::Delete(b"swr/0001"),
-            OverlayOp::Put(b"swr/0099", b"tail-new"),
-        ])
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"swr/0000", b"post-prefix-overwrite"),
+                KvOp::Delete(b"swr/0001"),
+                KvOp::Put(b"swr/0099", b"tail-new"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
         .unwrap();
     model.insert(b"swr/0000".to_vec(), b"post-prefix-overwrite".to_vec());
     model.remove(b"swr/0001".as_slice());
@@ -1140,7 +1152,7 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     );
 
     reopened
-        .put_overlay(b"swr/epoch2", b"survives-second-crash")
+        .put_kv(b"swr/epoch2", b"survives-second-crash")
         .unwrap();
     model.insert(b"swr/epoch2".to_vec(), b"survives-second-crash".to_vec());
     drop(reopened);
@@ -1173,14 +1185,17 @@ fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accu
                     if step % 4 == 3 {
                         let victim = format!("cgc/{tid:02}/{:03}", step - 1);
                         store
-                            .apply_overlay_batch(&[
-                                OverlayOp::Put(key.as_bytes(), b"batch-live"),
-                                OverlayOp::Delete(victim.as_bytes()),
-                            ])
+                            .commit_kv_ops(
+                                &[
+                                    KvOp::Put(key.as_bytes(), b"batch-live"),
+                                    KvOp::Delete(victim.as_bytes()),
+                                ],
+                                DEFAULT_KV_COMMIT_TIMEOUT,
+                            )
                             .unwrap();
                     } else {
                         store
-                            .put_overlay(key.as_bytes(), &vec![(tid * 17 + step) as u8; 768])
+                            .put_kv(key.as_bytes(), &vec![(tid * 17 + step) as u8; 768])
                             .unwrap();
                     }
                 }

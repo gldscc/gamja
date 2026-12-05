@@ -19,7 +19,11 @@ use crate::{
 pub(super) use codec::{BRANCH_MAX_CHILDREN, LEAF_MAX_ENTRIES, leaf_encoded_bytes, leaf_tags_len};
 pub(crate) use inline_bytes::InlineBytes;
 pub(super) use key::{Key, KeyData, KeyRef};
-pub(super) use value::{Value, ValueRef};
+pub(super) use value::{Value, ValueRef, read_packed};
+#[cfg(test)]
+pub(crate) fn inline_value_read_copies() -> usize {
+    Value::inline_read_copies()
+}
 #[cfg(test)]
 pub(crate) use verify::branch_structure_checks;
 pub(super) use verify::header;

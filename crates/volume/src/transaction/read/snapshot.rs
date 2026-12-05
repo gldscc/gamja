@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    Scan, Snapshot, Value, collect_scan, collect_scan_prefix, get_value, pin_expired, read_payload,
-    reserve_cursor, retain_value,
+    Scan, Snapshot, Value, collect_scan, collect_scan_prefix, get_value, get_value_with,
+    pin_expired, read_payload, reserve_cursor, retain_value,
 };
 use crate::{
     Address, Error, PAGE_BYTES, Result,
@@ -195,17 +195,48 @@ impl Snapshot {
         self.filter.may_contain_prefix(prefix)
     }
 
+    #[inline]
+    fn sample_read_start(&self) -> Option<std::time::Instant> {
+        // Sample 1 in 64 point reads to avoid two `Instant::now()` syscalls per lookup.
+        let seq = self
+            .inner
+            .read_sample_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (seq & 63 == 0).then(std::time::Instant::now)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
-        let started = std::time::Instant::now();
+        let started = self.sample_read_start();
         let result = self.get_measured(key);
         let bytes = result
             .as_ref()
             .ok()
             .and_then(|v| v.as_ref())
             .map_or(0, |v| v.len() as u64);
-        self.inner
-            .metrics
-            .observe(false, bytes, started.elapsed(), result.is_err());
+        self.inner.metrics.observe_optional(
+            false,
+            bytes,
+            started.map(|s| s.elapsed()),
+            result.is_err(),
+        );
+        result
+    }
+
+    /// Zero-copy point lookup invoking `f` directly on overlay `Arc<[u8]>` slices and
+    /// inline B+Tree leaf slices without `retain_value` or `Budget::reserve` on inline hits.
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        let started = self.sample_read_start();
+        let mut bytes = 0u64;
+        let result = self.get_with_measured(key, |slice| {
+            bytes = slice.len() as u64;
+            f(slice)
+        });
+        self.inner.metrics.observe_optional(
+            false,
+            if result.is_ok() { bytes } else { 0 },
+            started.map(|s| s.elapsed()),
+            result.is_err(),
+        );
         result
     }
 
@@ -228,6 +259,31 @@ impl Snapshot {
             Class::General,
         )?;
         get_value(&self.tree, self, &self.inner, key)
+    }
+
+    fn get_with_measured<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.check_pin()?;
+        if key.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
+        }
+        if let Some(entry) = self.overlay.get(key) {
+            return match entry {
+                Some(bytes) => f(bytes).map(Some),
+                None => Ok(None),
+            };
+        }
+        if !self.filter.may_contain_key(key) {
+            return Ok(None);
+        }
+        let _working = self.inner.reserve(
+            tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
+            Class::General,
+        )?;
+        get_value_with(&self.tree, self, &self.inner, key, f)
     }
 
     /// Read a bounded batch from this root. Values are borrowed for each callback.

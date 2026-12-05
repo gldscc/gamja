@@ -344,6 +344,19 @@ impl Tree {
         };
         super::point::get(reader, root, key, reserve_value)
     }
+    pub(crate) fn get_with_reserved<R: PageRead + ?Sized, T>(
+        &self,
+        reader: &R,
+        key: &[u8],
+        reserve_overflow: impl FnOnce(usize) -> Result<()>,
+        visit: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        validate_key(key)?;
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        super::point::get_with(reader, root, key, reserve_overflow, visit)
+    }
     pub fn cursor(&self, after: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, after, false)
     }

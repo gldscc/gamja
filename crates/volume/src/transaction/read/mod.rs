@@ -15,8 +15,8 @@ use crate::{
 };
 
 pub(super) use scan::{
-    ALLOCATION_OVERHEAD, collect_scan, collect_scan_prefix, get_value, next_row, next_row_where,
-    read_payload, retain_row, retain_value,
+    ALLOCATION_OVERHEAD, collect_scan, collect_scan_prefix, get_value, get_value_with, next_row,
+    next_row_where, read_payload, retain_row, retain_value,
 };
 pub use scan::{Scan, Value};
 
