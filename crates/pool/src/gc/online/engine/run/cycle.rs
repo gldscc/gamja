@@ -60,6 +60,10 @@ impl OnlineGcEngine {
         let (mut reclaimed_segments_total, mut reclaimed_bytes_total, mut expired_this_run) =
             self.pre_mark_reclaim(request.dry_run, initial_usage)?;
 
+        // Flush pending delta overlay mutations so Phase 1/3 B+Tree root scans observe
+        // all committed pure-KV puts and deletes.
+        self.store.flush_delta_overlay()?;
+
         // Phase 1: Non-Blocking Mark (normal Snapshot(G_mark) + OnlineMarks).
         check()?;
         let snap_mark = self.store.snapshot()?;

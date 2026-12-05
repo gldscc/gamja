@@ -66,10 +66,12 @@ impl TableEngine {
     pub(super) fn table_metrics_impl(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         let _schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
-        let counters = match snap.get(&keys::meta_key(table_id, b"counters")?)? {
-            Some(raw) => TableCounters::decode(&raw)?,
-            None => TableCounters::default(),
-        };
+        let counters = snap
+            .get_with(
+                &keys::meta_key(table_id, b"counters")?,
+                TableCounters::decode,
+            )?
+            .unwrap_or_default();
         let ops = self.ops_counter(table_id);
         Ok(TableMetricsSnapshot {
             table_id,

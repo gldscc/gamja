@@ -73,10 +73,9 @@ fn load_projected_row(
     proj: Option<&CompiledProjection>,
 ) -> Result<Option<Item>> {
     let r_key = keys::row_key(table_id, key)?;
-    let Some(raw) = snap.get(&r_key)? else {
+    let Some(doc) = snap.get_with(&r_key, |raw| decode_row_from_snapshot(snap, raw))? else {
         return Ok(None);
     };
-    let doc = decode_row_from_snapshot(snap, &raw)?;
     match proj {
         Some(p) => Ok(Some(p.apply(&doc)?)),
         None => Ok(Some(doc)),

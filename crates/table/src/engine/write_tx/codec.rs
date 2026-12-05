@@ -5,7 +5,7 @@ use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC};
 use model::{Error, Result};
 use std::time::Duration;
 use volume::{
-    PAGE_BYTES, SEGMENT_BYTES, Store,
+    KvOp, PAGE_BYTES, SEGMENT_BYTES, Store,
     extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
     tree::MAX_KEY_BYTES,
 };
@@ -58,7 +58,36 @@ impl TableWriteTx {
     }
 
     /// Applies all staged mutations atomically to `store` within `timeout`.
+    ///
+    /// Pure KV batches commit via [`Store::commit_kv_ops`] (RPO=0 delta overlay WAL);
+    /// batches containing [`StagedValue::ExtentPut`] delegate to [`Self::apply_to_store_cow`].
     pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let has_extent = self
+            .staged
+            .values()
+            .any(|v| matches!(v, StagedValue::ExtentPut { .. }));
+        if !has_extent {
+            let mut ops = Vec::with_capacity(self.staged.len());
+            for (key, val) in &self.staged {
+                match val {
+                    StagedValue::Put(bytes) => ops.push(KvOp::Put(key, bytes)),
+                    StagedValue::Delete => ops.push(KvOp::Delete(key)),
+                    StagedValue::ExtentPut { .. } => unreachable!(),
+                }
+            }
+            return store.commit_kv_ops(&ops, timeout);
+        }
+        self.apply_to_store_cow(store, timeout)
+    }
+
+    /// Applies all staged mutations via [`Store::transaction_wait`] (CoW B+Tree commit).
+    ///
+    /// Reserved for batches containing physical extents (`ExtentPut`) and DDL mutations
+    /// (`CreateTable`, `DeleteTable`) that must advance `store.generation()`.
+    pub fn apply_to_store_cow(&self, store: &Store, timeout: Duration) -> Result<()> {
         if self.staged.is_empty() {
             return Ok(());
         }

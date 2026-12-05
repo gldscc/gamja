@@ -152,12 +152,11 @@ impl AutoRagWorker {
             })?;
         }
         drop(snap);
-        self.engine.store().transaction_wait(self.tx_timeout, |tx| {
-            for k in &keys_to_del {
-                tx.delete(k)?;
-            }
-            Ok(())
-        })
+        let kv_ops: Vec<volume::KvOp<'_>> = keys_to_del
+            .iter()
+            .map(|k| volume::KvOp::Delete(k.as_slice()))
+            .collect();
+        self.engine.store().commit_kv_ops(&kv_ops, self.tx_timeout)
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.

@@ -4,7 +4,7 @@ use super::{
     TableWriteTx,
     combiner::{CombinableOpResult, QueuedWriteTask},
 };
-use crate::engine::{TableEngine, WriteContext};
+use crate::engine::{TableEngine, WriteContext, WriteOpKind};
 use contracts::table::TableId;
 use model::Result;
 use std::sync::Arc;
@@ -78,7 +78,14 @@ impl TableEngine {
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
-            wtx.apply_to_store(&self.store, self.write_timeout)?;
+            if matches!(
+                ctx.kind,
+                WriteOpKind::CreateTable | WriteOpKind::DeleteTable
+            ) {
+                wtx.apply_to_store_cow(&self.store, self.write_timeout)?;
+            } else {
+                wtx.apply_to_store(&self.store, self.write_timeout)?;
+            }
         }
         self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));

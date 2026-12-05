@@ -59,10 +59,9 @@ pub fn enforce_split_range_snapshot(
     pk: &KeyScalar,
 ) -> Result<()> {
     let key = keys::meta_key(table_id, b"split_state")?;
-    let fence = match snap.get(&key)? {
-        Some(val) => SplitFenceState::decode(&val)?,
-        None => SplitFenceState::default(),
-    };
+    let fence = snap
+        .get_with(&key, SplitFenceState::decode)?
+        .unwrap_or_default();
     check_split_range(&fence, table_id, pk)
 }
 
@@ -514,12 +513,9 @@ pub fn resolve_lsi_item_from_snap(
         Some(item) => Ok(Some(item)),
         None => {
             let r_key = keys::row_key(table_id, key)?;
-            match snap.get(&r_key)? {
-                Some(raw_row) => Ok(Some(crate::engine::codec::decode_row_from_snapshot(
-                    snap, &raw_row,
-                )?)),
-                None => Ok(None),
-            }
+            snap.get_with(&r_key, |raw_row| {
+                crate::engine::codec::decode_row_from_snapshot(snap, raw_row)
+            })
         }
     }
 }
@@ -536,13 +532,10 @@ pub fn resolve_gsi_item_from_snap(
         Some(item) => Ok(Some(item)),
         None => {
             let r_key = keys::row_key(schema.id, base_key)?;
-            match snap.get(&r_key)? {
-                Some(raw_row) => {
-                    let full = crate::engine::codec::decode_row_from_snapshot(snap, &raw_row)?;
-                    Ok(Some(project_gsi_item(&full, schema, gsi).into_owned()))
-                }
-                None => Ok(None),
-            }
+            snap.get_with(&r_key, |raw_row| {
+                let full = crate::engine::codec::decode_row_from_snapshot(snap, raw_row)?;
+                Ok(project_gsi_item(&full, schema, gsi).into_owned())
+            })
         }
     }
 }

@@ -814,3 +814,219 @@ fn combiner_leader_panic_does_not_wedge_shard_or_waiters() -> Result<()> {
     assert!(get(&engine, tid, tkey("after-panic", None), true)?.is_some());
     Ok(())
 }
+
+#[test]
+fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("rpo0-table.img");
+    let tid = TableId(901);
+
+    let item1_v1 = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("k1".into())),
+        ("v".into(), AttributeValue::S("alpha".into())),
+    ]);
+    let item2 = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("k2".into())),
+        ("v".into(), AttributeValue::S("beta".into())),
+    ]);
+    let item3 = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("k3".into())),
+        ("v".into(), AttributeValue::S("gamma".into())),
+    ]);
+
+    let (expected_total_bytes, expected_item1_v2);
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = TableEngine::new(Arc::clone(&store));
+        engine.create_table(&simple_schema(tid, "rpo0-tbl", "pk", false))?;
+
+        put(&engine, tid, item1_v1)?;
+        put(&engine, tid, item2)?;
+        put(&engine, tid, item3.clone())?;
+
+        let updated = engine.update_item(&UpdateItemReq {
+            table_id: tid,
+            key: tkey("k1", None),
+            update: UpdateExpr {
+                expression: "SET #v = :val".into(),
+                expr_attr_names: BTreeMap::from([("#v".into(), "v".into())]),
+                expr_attr_values: BTreeMap::from([(
+                    ":val".into(),
+                    AttributeValue::S("alpha-updated".into()),
+                )]),
+            },
+            condition: None,
+            return_values: ReturnValues::AllNew,
+        })?;
+        expected_item1_v2 = updated.attributes.expect("updated attributes");
+
+        engine.delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: tkey("k2", None),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        // Prove pure-KV OLTP mutations landed in the RPO=0 delta overlay WAL without CoW flush.
+        assert!(store.overlay_pending_ops() > 0);
+        let pre_metrics = engine.table_metrics(tid)?;
+        assert_eq!(pre_metrics.item_count, 2);
+        assert_eq!(pre_metrics.cdc_events_pending, 5);
+        expected_total_bytes = pre_metrics.total_bytes;
+        // Drop engine and store without explicit flush.
+    }
+
+    let reopened_store = crate::test_support::open_store(&img);
+    let reopened = TableEngine::new(Arc::clone(&reopened_store));
+
+    assert_eq!(
+        get(&reopened, tid, tkey("k1", None), true)?,
+        Some(expected_item1_v2)
+    );
+    assert_eq!(get(&reopened, tid, tkey("k2", None), true)?, None);
+    assert_eq!(get(&reopened, tid, tkey("k3", None), true)?, Some(item3));
+
+    let post_metrics = reopened.table_metrics(tid)?;
+    assert_eq!(post_metrics.item_count, 2);
+    assert_eq!(post_metrics.total_bytes, expected_total_bytes);
+    assert_eq!(post_metrics.cdc_events_pending, 5);
+
+    let snap = reopened_store.snapshot()?;
+    let seq_raw = snap
+        .get_with(&keys::meta_key(tid, b"cdc_seq")?, |b| Ok(b.to_vec()))?
+        .expect("cdc_seq survives WAL replay");
+    assert_eq!(model::binary::read_u64_be(&seq_raw)?, 5);
+
+    let mut kinds = Vec::with_capacity(5);
+    for seq in 1..=5u64 {
+        let c_key = keys::cdc_key(tid, seq)?;
+        let rec = snap
+            .get_with(&c_key, |raw| {
+                crate::engine::codec::decode_cdc_from_snapshot(&snap, raw)
+            })?
+            .expect("cdc record survives WAL replay");
+        assert_eq!(rec.sequence, seq);
+        kinds.push(rec.kind);
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            contracts::table::CdcEventKind::Insert,
+            contracts::table::CdcEventKind::Insert,
+            contracts::table::CdcEventKind::Insert,
+            contracts::table::CdcEventKind::Modify,
+            contracts::table::CdcEventKind::Remove,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn table_engine_mixed_commit_kv_ops_extent_put_large_item_and_ddl_linearizability() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("mixed-lin.img");
+    let tid_pure = TableId(902);
+    let tid_hybrid = TableId(903);
+    let tid_ddl = TableId(904);
+
+    let small_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("small".into())),
+        ("tag".into(), AttributeValue::S("v1".into())),
+    ]);
+    let big_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("big-96k".into())),
+        ("blob".into(), AttributeValue::B(vec![0xCD; 96 * 1024])),
+    ]);
+    let hyb_item = crate::test_support::make_hybrid_item(
+        "doc-1",
+        1,
+        [1.0, 0.0, 0.0, 0.0],
+        "sparse extent item",
+        vec![(1, 2.5), (7, 1.25)],
+        "cat-a",
+        100,
+        true,
+        &["t1"],
+    );
+    let post_extent_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("post-extent".into())),
+        ("tag".into(), AttributeValue::S("v2".into())),
+    ]);
+
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = TableEngine::new(Arc::clone(&store));
+        engine.create_table(&simple_schema(tid_pure, "pure-tbl", "pk", false))?;
+        engine.create_table(&crate::test_support::hybrid_schema(tid_hybrid, "hyb-tbl"))?;
+        engine.create_table(&simple_schema(tid_ddl, "ddl-ephemeral", "pk", false))?;
+
+        // 1. Pure KV inline + >64 KiB chunked item via commit_kv_ops (delta overlay WAL).
+        put(&engine, tid_pure, small_item.clone())?;
+        put(&engine, tid_pure, big_item.clone())?;
+        assert!(store.overlay_pending_ops() > 0);
+        let gen_before_extent = store.generation()?;
+
+        // 2. ExtentPut via hybrid sparse index item -> routes through transaction_wait and
+        //    linearizes by flushing the pending delta overlay first.
+        put(&engine, tid_hybrid, hyb_item.clone())?;
+        assert_eq!(store.overlay_pending_ops(), 0);
+        assert!(store.generation()? > gen_before_extent);
+
+        // 3. Subsequent pure KV write lands back in overlay WAL cleanly.
+        put(&engine, tid_pure, post_extent_item.clone())?;
+        assert!(store.overlay_pending_ops() > 0);
+
+        // 4. DDL transaction_wait (delete_table) linearizes cleanly over pending WAL writes.
+        let gen_before_ddl = store.generation()?;
+        engine.delete_table(tid_ddl)?;
+        assert_eq!(store.overlay_pending_ops(), 0);
+        assert!(store.generation()? > gen_before_ddl);
+        assert!(matches!(
+            engine.get_table_schema(tid_ddl),
+            Err(Error::NotFound)
+        ));
+
+        // 5. Final pure KV write left un-flushed in overlay.wal before simulated crash/reopen.
+        engine.update_item(&UpdateItemReq {
+            table_id: tid_pure,
+            key: tkey("small", None),
+            update: UpdateExpr {
+                expression: "SET #t = :t".into(),
+                expr_attr_names: BTreeMap::from([("#t".into(), "tag".into())]),
+                expr_attr_values: BTreeMap::from([(
+                    ":t".into(),
+                    AttributeValue::S("v1-final".into()),
+                )]),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        assert!(store.overlay_pending_ops() > 0);
+    }
+
+    let reopened = TableEngine::new(crate::test_support::open_store(&img));
+    assert!(matches!(
+        reopened.get_table_schema(tid_ddl),
+        Err(Error::NotFound)
+    ));
+    let got_small = get(&reopened, tid_pure, tkey("small", None), true)?.expect("small item");
+    assert_eq!(
+        got_small.get("tag"),
+        Some(&AttributeValue::S("v1-final".into()))
+    );
+    assert_eq!(
+        get(&reopened, tid_pure, tkey("big-96k", None), true)?,
+        Some(big_item)
+    );
+    assert_eq!(
+        get(&reopened, tid_pure, tkey("post-extent", None), true)?,
+        Some(post_extent_item)
+    );
+    assert_eq!(
+        get(&reopened, tid_hybrid, tkey("doc-1", Some(1)), true)?,
+        Some(hyb_item)
+    );
+    assert_eq!(reopened.table_metrics(tid_pure)?.item_count, 3);
+    assert_eq!(reopened.table_metrics(tid_hybrid)?.item_count, 1);
+    Ok(())
+}
