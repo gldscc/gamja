@@ -52,7 +52,7 @@ export function AutoRagPolicySheet({
         <form onSubmit={onSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-3.5">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('autorag.policy_id', undefined, locale)}
               </label>
               <Input
@@ -66,7 +66,7 @@ export function AutoRagPolicySheet({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">
+                <label className="block text-xs font-medium text-ink">
                   {t('autorag.bucket', undefined, locale)}
                 </label>
                 <Input
@@ -78,7 +78,7 @@ export function AutoRagPolicySheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">
+                <label className="block text-xs font-medium text-ink">
                   {t('autorag.prefix', undefined, locale)}
                 </label>
                 <Input
@@ -91,7 +91,7 @@ export function AutoRagPolicySheet({
             </div>
 
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('autorag.table', undefined, locale)}
               </label>
               <Input
@@ -104,7 +104,7 @@ export function AutoRagPolicySheet({
             </div>
 
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('autorag.mode', undefined, locale)}
               </label>
               <Select
@@ -125,7 +125,7 @@ export function AutoRagPolicySheet({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">
+                <label className="block text-xs font-medium text-ink">
                   {t('autorag.chunk_tokens', undefined, locale)}
                 </label>
                 <Input
@@ -138,7 +138,7 @@ export function AutoRagPolicySheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">
+                <label className="block text-xs font-medium text-ink">
                   {t('autorag.overlap', undefined, locale)}
                 </label>
                 <Input
@@ -157,7 +157,7 @@ export function AutoRagPolicySheet({
             )}
 
             <div className="flex items-center justify-between pt-1">
-              <span className="text-xs font-medium text-[#161616]">
+              <span className="text-xs font-medium text-ink">
                 {t('autorag.enabled', undefined, locale)}
               </span>
               <Switch

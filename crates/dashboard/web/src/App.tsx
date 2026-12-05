@@ -21,7 +21,7 @@ export { parseHashRoute } from '@/lib/routing';
 
 function BootStatusCard({ title, onRetry }: { title: string; onRetry?: () => void }) {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#fafafa] p-6 text-[#161616]">
+    <div className="flex min-h-screen items-center justify-center bg-canvas p-6 text-ink">
       <Card className="w-full max-w-sm">
         <CardContent className="flex flex-col items-center gap-4 p-8 text-center">
           <img src="/console/assets/brand/mark.svg" alt="Gamja" className="h-8 w-8" />

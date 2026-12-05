@@ -88,7 +88,7 @@ export function BranchListTable({
                     <Button
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                      className="h-7 w-7 text-muted hover:text-danger-strong"
                       onClick={() => onDelete(b)}
                       aria-label={`Delete branch ${b.branch_id}`}
                     >

@@ -94,7 +94,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-8 text-center text-xs text-[#666666]">
+                <TableCell colSpan={6} className="py-8 text-center text-xs text-subtle">
                   Dead-letter queue is empty.
                 </TableCell>
               </TableRow>
@@ -109,7 +109,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
                   <TableCell className="font-mono-gamja tabular-nums">
                     {number(entry.attempts)}
                   </TableCell>
-                  <TableCell className="max-w-xs truncate text-xs text-[#991b1b]">
+                  <TableCell className="max-w-xs truncate text-xs text-danger-strong">
                     {entry.last_error || '-'}
                   </TableCell>
                   <TableCell className="text-right">

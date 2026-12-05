@@ -18,9 +18,9 @@ export function MessageList({
   scrollEndRef,
 }: MessageListProps) {
   return (
-    <div className="flex-1 space-y-3 overflow-y-auto bg-[#fafafa] p-3.5">
+    <div className="flex-1 space-y-3 overflow-y-auto bg-canvas p-3.5">
       {messages.length === 0 ? (
-        <div className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] p-3 text-xs text-[#595959]">
+        <div className="rounded-lg border border-line bg-surface p-3 text-xs text-muted">
           {t('autopilot.ask_placeholder', undefined, locale)}
         </div>
       ) : (
@@ -36,15 +36,15 @@ export function MessageList({
               className={cn(
                 'max-w-[88%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap',
                 msg.role === 'user'
-                  ? 'bg-[#161616] text-[#f5f5f5]'
-                  : 'border border-[#e7e7e7] bg-[#ffffff] text-[#161616]',
+                  ? 'bg-ink text-rail-ink'
+                  : 'border border-line bg-surface text-ink',
               )}
             >
               {msg.text}
             </div>
             {msg.role === 'assistant' &&
               (msg.model || msg.auditSeq != null || msg.decisionStatus) && (
-                <span className="px-1 font-mono-gamja text-[10px] text-[#666666]">
+                <span className="px-1 font-mono-gamja text-2xs text-subtle">
                   {[
                     msg.model || null,
                     msg.escalated ? 'deep' : null,
@@ -61,7 +61,7 @@ export function MessageList({
       )}
       {loading && (
         <div className="flex items-start">
-          <div className="rounded-xl border border-[#e7e7e7] bg-[#ffffff] px-3 py-2 text-xs text-[#595959]">
+          <div className="rounded-xl border border-line bg-surface px-3 py-2 text-xs text-muted">
             Analyzing cluster state...
           </div>
         </div>

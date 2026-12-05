@@ -57,12 +57,12 @@ export function ManifestDetailView({
           <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)}>
             {t('user.registry', undefined, locale)}
           </Button>
-          <span className="text-[#595959]">/</span>
+          <span className="text-muted">/</span>
           <Button variant="secondary" size="sm" onClick={onBackToRepo}>
             {selectedRepo}
           </Button>
-          <span className="text-[#595959]">/</span>
-          <span className="font-mono-gamja font-semibold text-[#161616]">{selectedRef}</span>
+          <span className="text-muted">/</span>
+          <span className="font-mono-gamja font-semibold text-ink">{selectedRef}</span>
         </div>
         {canDelete && (
           <Button
@@ -82,22 +82,22 @@ export function ManifestDetailView({
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <div>
-            <div className="text-[#595959]">Digest</div>
-            <div className="mt-0.5 break-all font-mono-gamja text-[#161616]">{m.image.digest}</div>
+            <div className="text-muted">Digest</div>
+            <div className="mt-0.5 break-all font-mono-gamja text-ink">{m.image.digest}</div>
           </div>
           <div>
-            <div className="text-[#595959]">Media Type</div>
-            <div className="mt-0.5 font-mono-gamja text-[#161616]">{m.image.media_type}</div>
+            <div className="text-muted">Media Type</div>
+            <div className="mt-0.5 font-mono-gamja text-ink">{m.image.media_type}</div>
           </div>
           <div>
-            <div className="text-[#595959]">Image Size / Manifest Size</div>
-            <div className="mt-0.5 font-mono-gamja tabular-nums text-[#161616]">
+            <div className="text-muted">Image Size / Manifest Size</div>
+            <div className="mt-0.5 font-mono-gamja tabular-nums text-ink">
               {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
             </div>
           </div>
           <div>
-            <div className="text-[#595959]">Created</div>
-            <div className="mt-0.5 font-mono-gamja text-[#161616]">{m.created || '-'}</div>
+            <div className="text-muted">Created</div>
+            <div className="mt-0.5 font-mono-gamja text-ink">{m.created || '-'}</div>
           </div>
         </CardContent>
       </Card>
@@ -117,7 +117,7 @@ export function ManifestDetailView({
           <TableBody>
             {pagedLayers.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={3} className="py-6 text-center text-xs text-[#595959]">
+                <TableCell colSpan={3} className="py-6 text-center text-xs text-muted">
                   No layers listed.
                 </TableCell>
               </TableRow>
@@ -128,7 +128,7 @@ export function ManifestDetailView({
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
                     {byteText(layer.size)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs text-muted">
                     {layer.media_type}
                   </TableCell>
                 </TableRow>

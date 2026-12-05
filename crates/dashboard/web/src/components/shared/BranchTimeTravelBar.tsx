@@ -114,8 +114,8 @@ export function BranchTimeTravelBar({
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#e7e7e7] bg-[#fafafa] px-3 py-2">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-[#595959]">
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-canvas px-3 py-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
           <GitBranch className="h-3.5 w-3.5" />
           <span>{t('branches.branch', undefined, locale)}</span>
         </div>
@@ -137,7 +137,7 @@ export function BranchTimeTravelBar({
         </Select>
 
         <div className="flex items-center gap-1.5">
-          <Clock className="h-3.5 w-3.5 text-[#595959]" />
+          <Clock className="h-3.5 w-3.5 text-muted" />
           <Input
             value={asOfInput}
             onChange={(e) => onAsOfInputChange(e.target.value)}
@@ -174,7 +174,7 @@ export function BranchTimeTravelBar({
           </DialogHeader>
           <form onSubmit={handleCreateBranch} className="space-y-3">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('branches.branch_id', undefined, locale)}
               </label>
               <Input
@@ -186,7 +186,7 @@ export function BranchTimeTravelBar({
               />
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('branches.parent', undefined, locale)}
               </label>
               <Select value={parentBranch} onValueChange={setParentBranch}>
@@ -203,7 +203,7 @@ export function BranchTimeTravelBar({
               </Select>
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('branches.as_of', undefined, locale)}
               </label>
               <Input

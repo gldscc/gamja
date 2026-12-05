@@ -52,28 +52,28 @@ export function ErasureAndTiersSection({
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
           <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-lg border border-[#efefef] bg-[#fafafa] p-3">
-              <div className="text-[#595959]">Parity Layout</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold text-[#161616]">
+            <div className="rounded-lg border border-line-soft bg-canvas p-3">
+              <div className="text-muted">Parity Layout</div>
+              <div className="mt-1 font-mono-gamja text-sm font-semibold text-ink">
                 {resolvedErasure.parity_layout}
               </div>
             </div>
-            <div className="rounded-lg border border-[#efefef] bg-[#fafafa] p-3">
-              <div className="text-[#595959]">Fault Tolerance</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-[#161616]">
+            <div className="rounded-lg border border-line-soft bg-canvas p-3">
+              <div className="text-muted">Fault Tolerance</div>
+              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
                 {number(resolvedErasure.node_tolerance)} node(s) · Tier 1{' '}
                 {number(resolvedErasure.resolution.tier1_replicas)}x
               </div>
             </div>
           </div>
-          <div className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-3 py-2 text-[#595959]">
+          <div className="rounded-lg border border-line bg-surface px-3 py-2 text-muted">
             {resolvedErasure.resolution.upgrade_blocked_reason ||
               resolvedErasure.resolution.next_upgrade_hint ||
               'Zero-knob placement adapts stripe width automatically as healthy failure domains scale.'}
           </div>
           {preflight && (
-            <div className="flex items-center justify-between border-t border-[#efefef] pt-2.5">
-              <span className="text-[#595959]">Zero-Knob Preflight</span>
+            <div className="flex items-center justify-between border-t border-line-soft pt-2.5">
+              <span className="text-muted">Zero-Knob Preflight</span>
               <StatusPill state={preflight.ready ? 'ready' : 'warn'} />
             </div>
           )}
@@ -105,33 +105,33 @@ export function ErasureAndTiersSection({
             role="img"
             aria-label="Hot and cold tier split"
           >
-            <rect x="0" y="0" width="320" height="14" rx="4" fill="#f3f3f3" />
-            <rect x="0" y="0" width={(hotPct / 100) * 320} height="14" fill="#161616" />
+            <rect x="0" y="0" width="320" height="14" rx="4" className="fill-soft" />
+            <rect x="0" y="0" width={(hotPct / 100) * 320} height="14" className="fill-ink" />
             <rect
               x={(hotPct / 100) * 320}
               y="0"
               width={(coldPct / 100) * 320}
               height="14"
-              fill="#0f766e"
+              className="fill-accent"
             />
           </svg>
           <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-lg border border-[#efefef] bg-[#fafafa] p-3">
-              <div className="text-[#595959]">Hot Tier (Quorum)</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-[#161616]">
+            <div className="rounded-lg border border-line-soft bg-canvas p-3">
+              <div className="text-muted">Hot Tier (Quorum)</div>
+              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
                 {byteText(hotTotalBytes)} ({number(hotPct, 1)}%)
               </div>
             </div>
-            <div className="rounded-lg border border-[#efefef] bg-[#fafafa] p-3">
-              <div className="text-[#595959]">Cold Tier (EC / LRC)</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-[#161616]">
+            <div className="rounded-lg border border-line-soft bg-canvas p-3">
+              <div className="text-muted">Cold Tier (EC / LRC)</div>
+              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
                 {byteText(coldTotalBytes)} ({number(coldPct, 1)}%)
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#efefef] pt-2.5 font-mono-gamja tabular-nums">
-            <span className="inline-flex items-center gap-1.5 text-[#161616]">
-              <ShieldCheck className="h-3.5 w-3.5 text-[#0f766e]" />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2.5 font-mono-gamja tabular-nums">
+            <span className="inline-flex items-center gap-1.5 text-ink">
+              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
               Healthy {number(totalStripesHealthy)} · Repaired {number(totalStripesRepaired)} ·
               Degraded {number(totalStripesDegraded)}
             </span>

@@ -48,7 +48,7 @@ export function CreateTableSheet({
         <form onSubmit={form.handleCreateTable} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">Table Name</label>
+              <label className="block text-xs font-medium text-ink">Table Name</label>
               <Input
                 required
                 value={form.newName}
@@ -60,7 +60,7 @@ export function CreateTableSheet({
 
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2 space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">Partition Key</label>
+                <label className="block text-xs font-medium text-ink">Partition Key</label>
                 <Input
                   required
                   value={form.pkName}
@@ -69,7 +69,7 @@ export function CreateTableSheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">Type</label>
+                <label className="block text-xs font-medium text-ink">Type</label>
                 <Select value={form.pkKind} onValueChange={(v) => form.setPkKind(v as KeyKind)}>
                   <SelectTrigger aria-label="PK type">
                     <SelectValue />
@@ -85,7 +85,7 @@ export function CreateTableSheet({
 
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2 space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">
+                <label className="block text-xs font-medium text-ink">
                   Sort Key (Optional)
                 </label>
                 <Input
@@ -95,7 +95,7 @@ export function CreateTableSheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-[#161616]">Type</label>
+                <label className="block text-xs font-medium text-ink">Type</label>
                 <Select value={form.skKind} onValueChange={(v) => form.setSkKind(v as KeyKind)}>
                   <SelectTrigger aria-label="SK type">
                     <SelectValue />

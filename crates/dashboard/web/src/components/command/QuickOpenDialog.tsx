@@ -120,10 +120,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectNav('admin', view.id))}
                     >
                       <span className="flex items-center gap-2">
-                        <Icon className="h-3.5 w-3.5 text-[#595959]" />
+                        <Icon className="h-3.5 w-3.5 text-muted" />
                         <span>{view.label}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">Admin</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">Admin</span>
                     </CommandItem>
                   );
                 })}
@@ -140,10 +140,10 @@ export function QuickOpenDialog({
                     onSelect={() => runAndClose(() => onSelectNav('user', view.id))}
                   >
                     <span className="flex items-center gap-2">
-                      <Icon className="h-3.5 w-3.5 text-[#595959]" />
+                      <Icon className="h-3.5 w-3.5 text-muted" />
                       <span>{view.label}</span>
                     </span>
-                    <span className="font-mono-gamja text-[11px] text-[#666666]">User</span>
+                    <span className="font-mono-gamja text-2xs text-subtle">User</span>
                   </CommandItem>
                 );
               })}
@@ -158,17 +158,17 @@ export function QuickOpenDialog({
                     onSelect={() => runAndClose(onOpenDoctor)}
                   >
                     <span className="flex items-center gap-2">
-                      <Stethoscope className="h-3.5 w-3.5 text-[#595959]" />
+                      <Stethoscope className="h-3.5 w-3.5 text-muted" />
                       <span>Doctor Diagnostics</span>
                     </span>
-                    <span className="font-mono-gamja text-[11px] text-[#666666]">Ops</span>
+                    <span className="font-mono-gamja text-2xs text-subtle">Ops</span>
                   </CommandItem>
                   <CommandItem value="refresh reload state" onSelect={() => runAndClose(onRefresh)}>
                     <span className="flex items-center gap-2">
-                      <RefreshCw className="h-3.5 w-3.5 text-[#595959]" />
+                      <RefreshCw className="h-3.5 w-3.5 text-muted" />
                       <span>Refresh Telemetry</span>
                     </span>
-                    <span className="font-mono-gamja text-[11px] text-[#666666]">Action</span>
+                    <span className="font-mono-gamja text-2xs text-subtle">Action</span>
                   </CommandItem>
                 </CommandGroup>
               </>
@@ -185,10 +185,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectNode(agent))}
                     >
                       <span className="flex items-center gap-2">
-                        <Cpu className="h-3.5 w-3.5 text-[#595959]" />
+                        <Cpu className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{agent.node_id}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">
+                      <span className="font-mono-gamja text-2xs text-subtle">
                         {agent.node_state}
                       </span>
                     </CommandItem>
@@ -208,10 +208,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectTable(table))}
                     >
                       <span className="flex items-center gap-2">
-                        <Layers className="h-3.5 w-3.5 text-[#595959]" />
+                        <Layers className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{table.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">
+                      <span className="font-mono-gamja text-2xs text-subtle">
                         {table.partition_count} parts
                       </span>
                     </CommandItem>
@@ -231,10 +231,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectBucket(bucket))}
                     >
                       <span className="flex items-center gap-2">
-                        <HardDrive className="h-3.5 w-3.5 text-[#595959]" />
+                        <HardDrive className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{bucket}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">S3</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">S3</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -252,10 +252,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectShare(share.id))}
                     >
                       <span className="flex items-center gap-2">
-                        <FolderOpen className="h-3.5 w-3.5 text-[#595959]" />
+                        <FolderOpen className="h-3.5 w-3.5 text-muted" />
                         <span>{share.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">NFS</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">NFS</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -273,10 +273,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectRepo(repo))}
                     >
                       <span className="flex items-center gap-2">
-                        <Package className="h-3.5 w-3.5 text-[#595959]" />
+                        <Package className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{repo}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">OCI</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">OCI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -294,10 +294,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectUserTable(tbl.name))}
                     >
                       <span className="flex items-center gap-2">
-                        <Database className="h-3.5 w-3.5 text-[#595959]" />
+                        <Database className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{tbl.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">Table</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">Table</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -315,10 +315,10 @@ export function QuickOpenDialog({
                       onSelect={() => runAndClose(() => onSelectVolume(vol.id))}
                     >
                       <span className="flex items-center gap-2">
-                        <Disc className="h-3.5 w-3.5 text-[#595959]" />
+                        <Disc className="h-3.5 w-3.5 text-muted" />
                         <span className="font-mono-gamja">{vol.pvc_name || vol.id}</span>
                       </span>
-                      <span className="font-mono-gamja text-[11px] text-[#666666]">CSI</span>
+                      <span className="font-mono-gamja text-2xs text-subtle">CSI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>

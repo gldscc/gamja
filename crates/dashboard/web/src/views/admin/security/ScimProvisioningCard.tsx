@@ -33,7 +33,7 @@ export function ScimProvisioningCard({
       <CardHeader>
         <CardTitle>SCIM 2.0 Directory Provisioning</CardTitle>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-[#595959]">Enable</span>
+          <span className="text-xs text-muted">Enable</span>
           <Switch
             checked={scim.enabled}
             onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
@@ -44,12 +44,12 @@ export function ScimProvisioningCard({
       <CardContent className="space-y-3">
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">SCIM Endpoint</label>
+            <label className="block text-xs font-medium text-muted">SCIM Endpoint</label>
             <div className="flex items-center gap-2">
               <Input
                 readOnly
                 value={scim.scim_endpoint}
-                className="bg-[#fafafa] font-mono-gamja"
+                className="bg-canvas font-mono-gamja"
               />
               <Button
                 type="button"
@@ -68,12 +68,12 @@ export function ScimProvisioningCard({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">Active Bearer Token</label>
+            <label className="block text-xs font-medium text-muted">Active Bearer Token</label>
             <div className="flex items-center gap-2">
               <Input
                 readOnly
                 value={scim.token_masked || 'No active token'}
-                className="bg-[#fafafa] font-mono-gamja"
+                className="bg-canvas font-mono-gamja"
               />
               <Button
                 type="button"
@@ -90,7 +90,7 @@ export function ScimProvisioningCard({
         </div>
 
         {rotatedToken && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e]">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
             <div className="min-w-0 flex-1">
               <div className="font-semibold">One-time SCIM Bearer Token (copy now):</div>
               <div className="truncate font-mono-gamja">{rotatedToken}</div>

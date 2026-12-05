@@ -33,7 +33,7 @@ export function VectorWorkbench({
       <CardHeader className="flex-wrap">
         <CardTitle>Hybrid Vector Query Workbench</CardTitle>
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 text-xs text-[#595959]">
+          <div className="flex items-center gap-2 text-xs text-muted">
             <span>Explain</span>
             <Switch
               checked={state.explain}
@@ -62,7 +62,7 @@ export function VectorWorkbench({
         <VectorQueryForm tables={tables} state={state} />
 
         {state.error && (
-          <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+          <div className="rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
             {state.error}
           </div>
         )}

@@ -2,8 +2,8 @@ import { buildSparklineCoords, coordsToLinePath } from './svgScale';
 
 export function SparklineSvg({
   values,
-  strokeClass = 'stroke-[#161616]',
-  fillClass = 'fill-[#161616]/10',
+  strokeClass = 'stroke-ink',
+  fillClass = 'fill-ink/10',
   ariaLabel,
 }: {
   values: number[];

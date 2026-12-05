@@ -92,8 +92,8 @@ export function RepositoryImagesView({
           <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)}>
             {t('user.registry', undefined, locale)}
           </Button>
-          <span className="text-[#595959]">/</span>
-          <span className="font-mono-gamja font-semibold text-[#161616]">{selectedRepo}</span>
+          <span className="text-muted">/</span>
+          <span className="font-mono-gamja font-semibold text-ink">{selectedRepo}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -140,7 +140,7 @@ export function RepositoryImagesView({
           <TableBody>
             {pagedImages.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
                   {loadingImages ? 'Loading images...' : 'No tags or manifests found.'}
                 </TableCell>
               </TableRow>
@@ -151,16 +151,16 @@ export function RepositoryImagesView({
                     <button
                       type="button"
                       onClick={() => onSelectRef(img.reference)}
-                      className="inline-flex items-center gap-1.5 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                      className="inline-flex items-center gap-1.5 font-mono-gamja text-xs font-medium text-ink hover:underline"
                     >
                       <span>{img.reference}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                      <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
-                  <TableCell className="max-w-[200px] truncate font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="max-w-[200px] truncate font-mono-gamja text-xs text-muted">
                     {img.digest}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs text-muted">
                     {img.media_type}
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
@@ -171,7 +171,7 @@ export function RepositoryImagesView({
                       <Button
                         variant="ghost"
                         size="icon"
-                        className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                        className="h-7 w-7 text-muted hover:text-danger-strong"
                         onClick={() => onSetDeleteTarget(img)}
                         aria-label={`Delete ${img.reference}`}
                       >
@@ -220,10 +220,10 @@ export function RepositoryImagesView({
           ].map((item) => (
             <div
               key={item.label}
-              className="flex flex-col justify-between gap-2 rounded-lg border border-[#efefef] bg-[#fafafa] p-3"
+              className="flex flex-col justify-between gap-2 rounded-lg border border-line-soft bg-canvas p-3"
             >
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[#595959]">{item.label}</span>
+                <span className="text-2xs font-medium text-muted">{item.label}</span>
                 <Button
                   variant="secondary"
                   size="sm"
@@ -238,7 +238,7 @@ export function RepositoryImagesView({
                   <span>Copy</span>
                 </Button>
               </div>
-              <pre className="overflow-x-auto font-mono-gamja text-[11px] text-[#161616]">
+              <pre className="overflow-x-auto font-mono-gamja text-2xs text-ink">
                 {item.cmd}
               </pre>
             </div>

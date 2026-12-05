@@ -65,10 +65,10 @@ export function ConsoleShell({
   );
 
   return (
-    <div className="min-h-screen bg-[#fafafa] text-[#161616]">
+    <div className="min-h-screen bg-canvas text-ink">
       <aside
         aria-label="Sidebar navigation"
-        className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-[#2c2c2c] lg:bg-[#151515]"
+        className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-rail-hover lg:bg-rail"
       >
         <ConsoleSidebar
           session={session}
@@ -87,7 +87,7 @@ export function ConsoleShell({
       <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
         <SheetContent
           side="left"
-          className="w-[248px] max-w-[248px] border-r border-[#2c2c2c] bg-[#151515] p-0 text-[#f5f5f5] [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-[#b3b3b3] [&>button:hover]:bg-[#222222] [&>button:hover]:text-[#f5f5f5]"
+          className="w-[248px] max-w-[248px] border-r border-rail-hover bg-rail p-0 text-rail-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-rail-muted [&>button:hover]:bg-rail-surface [&>button:hover]:text-rail-ink"
         >
           <SheetTitle className="sr-only">Navigation</SheetTitle>
           <ConsoleSidebar
@@ -106,7 +106,7 @@ export function ConsoleShell({
       </Sheet>
 
       <div className="flex min-h-screen flex-col lg:pl-[248px]">
-        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[#e7e7e7] bg-[#ffffff] px-4 lg:px-6">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 lg:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
             <Button
               variant="secondary"
@@ -117,7 +117,7 @@ export function ConsoleShell({
             >
               <Menu className="h-4 w-4" />
             </Button>
-            <h1 className="truncate text-base font-semibold tracking-tight text-[#161616]">
+            <h1 className="truncate text-base font-semibold tracking-tight text-ink">
               {pageTitle}
             </h1>
           </div>
@@ -130,9 +130,9 @@ export function ConsoleShell({
               aria-label="Quick Open"
               className="gap-2"
             >
-              <Search className="h-3.5 w-3.5 text-[#595959]" />
+              <Search className="h-3.5 w-3.5 text-muted" />
               <span className="hidden sm:inline">Quick Open</span>
-              <kbd className="rounded border border-[#e7e7e7] bg-[#fafafa] px-1.5 py-0.5 font-mono-gamja text-[10px] text-[#595959]">
+              <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono-gamja text-2xs text-muted">
                 ⌘K
               </kbd>
             </Button>
@@ -144,7 +144,7 @@ export function ConsoleShell({
                 onClick={onOpenDoctor}
                 aria-label="Doctor diagnostics"
               >
-                <Stethoscope className="h-3.5 w-3.5 text-[#595959]" />
+                <Stethoscope className="h-3.5 w-3.5 text-muted" />
                 <span>Doctor</span>
               </Button>
             )}

@@ -66,21 +66,21 @@ export function AutoRagPolicyTable({
               return (
                 <TableRow key={policy.policy_id}>
                   <TableCell>
-                    <div className="font-mono-gamja text-xs font-semibold text-[#161616]">
+                    <div className="font-mono-gamja text-xs font-semibold text-ink">
                       {policy.policy_id}
                     </div>
                     {policy.prefix_filter && (
-                      <div className="font-mono-gamja text-[11px] text-[#595959]">
+                      <div className="font-mono-gamja text-2xs text-muted">
                         prefix: {policy.prefix_filter}
                       </div>
                     )}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#161616]">
+                  <TableCell className="font-mono-gamja text-xs text-ink">
                     {policy.source_bucket}
                   </TableCell>
                   <TableCell>
-                    <div className="inline-flex items-center gap-1 font-mono-gamja text-xs text-[#161616]">
-                      <Database className="h-3 w-3 text-[#595959]" />
+                    <div className="inline-flex items-center gap-1 font-mono-gamja text-xs text-ink">
+                      <Database className="h-3 w-3 text-muted" />
                       <span>{policy.target_table}</span>
                     </div>
                   </TableCell>
@@ -97,7 +97,7 @@ export function AutoRagPolicyTable({
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
                     {number(stats.indexed_objects)} obj / {number(stats.indexed_chunks)} chunks
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
                     {number(stats.skipped_unchanged_chunks)} cached
                   </TableCell>
                   <TableCell>
@@ -124,7 +124,7 @@ export function AutoRagPolicyTable({
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="text-[#595959] hover:text-[#991b1b]"
+                      className="text-muted hover:text-danger-strong"
                       onClick={() => onDelete(policy.policy_id)}
                       disabled={busy}
                       aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}

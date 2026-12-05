@@ -118,7 +118,7 @@ export function IlmPolicyCard({
             <TableBody>
               {pagedIlm.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={4} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={4} className="py-6 text-center text-xs text-subtle">
                     No ILM policies defined.
                   </TableCell>
                 </TableRow>
@@ -172,7 +172,7 @@ export function IlmPolicyCard({
           <form onSubmit={handleSaveIlm} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Policy ID</label>
+                <label className="block text-xs font-medium text-ink">Policy ID</label>
                 <Input
                   required
                   value={ilmPolicyId}
@@ -182,7 +182,7 @@ export function IlmPolicyCard({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Dataset / Bucket</label>
+                <label className="block text-xs font-medium text-ink">Dataset / Bucket</label>
                 <Input
                   required
                   value={ilmDataset}
@@ -192,7 +192,7 @@ export function IlmPolicyCard({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Prefix</label>
+                <label className="block text-xs font-medium text-ink">Prefix</label>
                 <Input
                   value={ilmPrefix}
                   onChange={(e) => setIlmPrefix(e.target.value)}
@@ -202,7 +202,7 @@ export function IlmPolicyCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">Action</label>
+                  <label className="block text-xs font-medium text-ink">Action</label>
                   <Select
                     value={ilmAction}
                     onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
@@ -217,7 +217,7 @@ export function IlmPolicyCard({
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">After Days</label>
+                  <label className="block text-xs font-medium text-ink">After Days</label>
                   <Input
                     type="number"
                     min={1}

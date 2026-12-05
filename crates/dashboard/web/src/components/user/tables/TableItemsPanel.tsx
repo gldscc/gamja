@@ -147,7 +147,7 @@ export function TableItemsPanel({
           <TableBody>
             {pagedItems.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={3} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={3} className="py-8 text-center text-xs text-muted">
                   {itemsLoading ? 'Loading items...' : 'No items returned.'}
                 </TableCell>
               </TableRow>
@@ -159,7 +159,7 @@ export function TableItemsPanel({
                     <TableCell className="font-mono-gamja text-xs font-medium">
                       {formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
                     </TableCell>
-                    <TableCell className="max-w-lg truncate font-mono-gamja text-xs text-[#595959]">
+                    <TableCell className="max-w-lg truncate font-mono-gamja text-xs text-muted">
                       {JSON.stringify(item)}
                     </TableCell>
                     <TableCell className="text-right">
@@ -180,7 +180,7 @@ export function TableItemsPanel({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                          className="h-7 w-7 text-muted hover:text-danger-strong"
                           onClick={() => setDeleteItemTarget(item)}
                           aria-label="Delete item"
                         >

@@ -100,7 +100,7 @@ export function PresignObjectDialog({
         <form onSubmit={handlePresignObject} className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">Method</label>
+              <label className="block text-xs font-medium text-ink">Method</label>
               <Select
                 value={method}
                 onValueChange={(v) => setMethod(v === 'PUT' ? 'PUT' : 'GET')}
@@ -115,7 +115,7 @@ export function PresignObjectDialog({
               </Select>
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">TTL (seconds)</label>
+              <label className="block text-xs font-medium text-ink">TTL (seconds)</label>
               <Input
                 type="number"
                 min={60}
@@ -128,9 +128,9 @@ export function PresignObjectDialog({
           </div>
 
           {result && (
-            <div className="space-y-2 rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3">
+            <div className="space-y-2 rounded-lg border border-line bg-canvas p-3">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-[#595959]">
+                <span className="text-2xs font-medium text-muted">
                   {result.method} URL
                 </span>
                 <Button
@@ -147,7 +147,7 @@ export function PresignObjectDialog({
                   <span>Copy URL</span>
                 </Button>
               </div>
-              <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-mono-gamja text-[11px] text-[#161616]">
+              <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-mono-gamja text-2xs text-ink">
                 {result.url}
               </pre>
             </div>

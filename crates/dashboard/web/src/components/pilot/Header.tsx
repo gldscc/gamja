@@ -41,7 +41,7 @@ export function Header({
   onClose,
 }: HeaderProps) {
   return (
-    <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#2c2c2c] bg-[#151515] px-3 py-2.5 text-[#f5f5f5]">
+    <header className="flex shrink-0 items-center justify-between gap-2 border-b border-rail-hover bg-rail px-3 py-2.5 text-rail-ink">
       <div className="flex min-w-0 items-center gap-1.5">
         <img
           src="/console/assets/brand/mark-inverse.svg"
@@ -51,25 +51,25 @@ export function Header({
         <span className="shrink-0 text-xs font-semibold">Pilot</span>
         <span
           className={cn(
-            'shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+            'shrink-0 rounded-full border px-2 py-0.5 text-2xs font-medium',
             isLlmEnabled
-              ? 'border-[#3a3a3a] bg-[#222222] text-[#f5f5f5]'
-              : 'border-[#4a4a4a] bg-[#2a2a2a] text-[#e5e5e5]',
+              ? 'border-rail-border bg-rail-surface text-rail-ink'
+              : 'border-rail-border bg-rail-hover text-rail-ink',
           )}
         >
           {modePillLabel}
         </span>
-        <span className="max-w-[84px] truncate rounded-full border border-[#3a3a3a] bg-[#222222] px-2 py-0.5 text-[10px] font-medium text-[#d4d4d4]">
+        <span className="max-w-[84px] truncate rounded-full border border-rail-border bg-rail-surface px-2 py-0.5 text-2xs font-medium text-rail-secondary">
           {activeViewLabel}
         </span>
         {attachedTarget && (
-          <span className="inline-flex max-w-[108px] items-center gap-1 rounded-full border border-[#3a3a3a] bg-[#2c2c2c] px-2 py-0.5 font-mono-gamja text-[10px] text-[#f5f5f5]">
+          <span className="inline-flex max-w-[108px] items-center gap-1 rounded-full border border-rail-border bg-rail-hover px-2 py-0.5 font-mono-gamja text-2xs text-rail-ink">
             <span className="truncate">{attachedTarget.id}</span>
             <button
               type="button"
               onClick={onClearAttachedTarget}
               aria-label="Detach target"
-              className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[#b3b3b3] hover:text-[#f5f5f5]"
+              className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-rail-muted hover:text-rail-ink"
             >
               <X className="h-2.5 w-2.5" />
             </button>
@@ -83,7 +83,7 @@ export function Header({
           disabled={busy || analyzing}
           onClick={onRunAnalyze}
           title={t('autopilot.run_native_decision', undefined, locale)}
-          className="inline-flex h-7 items-center gap-1 rounded-md border border-[#3a3a3a] bg-[#222222] px-2 text-[11px] font-medium text-[#f5f5f5] transition-gamja-fast hover:bg-[#2c2c2c] disabled:opacity-50"
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-rail-border bg-rail-surface px-2 text-2xs font-medium text-rail-ink transition-gamja-fast hover:bg-rail-hover disabled:opacity-50"
         >
           <RefreshCw className={cn('h-3 w-3', analyzing && 'animate-spin')} />
           <span>
@@ -96,7 +96,7 @@ export function Header({
           type="button"
           onClick={onClose}
           aria-label="Close Pilot"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#b3b3b3] transition-gamja-fast hover:bg-[#222222] hover:text-[#f5f5f5]"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-rail-muted transition-gamja-fast hover:bg-rail-surface hover:text-rail-ink"
         >
           <X className="h-4 w-4" />
         </button>
@@ -123,10 +123,10 @@ export function PilotDecisionBar({
   onTier2ModeChange,
 }: PilotDecisionBarProps) {
   return (
-    <div className="shrink-0 border-b border-[#e7e7e7] bg-[#f5f5f5] px-3 py-1.5">
+    <div className="shrink-0 border-b border-line bg-wash px-3 py-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <span className="text-[10px] font-semibold tracking-wide text-[#595959] uppercase">
+          <span className="text-2xs font-semibold tracking-wide text-muted uppercase">
             {t('decision_ai.brand', undefined, locale)}
           </span>
           <div className="w-[118px]">
@@ -138,7 +138,7 @@ export function PilotDecisionBar({
               <SelectTrigger
                 size="sm"
                 aria-label={t('decision_ai.tier2_mode', undefined, locale)}
-                className="h-6 px-2 text-[11px]"
+                className="h-6 px-2 text-2xs"
               >
                 <SelectValue />
               </SelectTrigger>
@@ -159,10 +159,10 @@ export function PilotDecisionBar({
         <span
           aria-label={t('decision_ai.breaker_label', undefined, locale)}
           className={cn(
-            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-gamja text-[10px] font-medium tabular-nums',
+            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-gamja text-2xs font-medium tabular-nums',
             breaker.tripped
-              ? 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]'
-              : 'border-[#e7e7e7] bg-[#ffffff] text-[#3a3a3a]',
+              ? 'border-danger-line bg-danger-bg text-danger-strong'
+              : 'border-line bg-surface text-ink-2',
           )}
         >
           <span>{t('decision_ai.breaker_label', undefined, locale)}</span>
@@ -170,7 +170,7 @@ export function PilotDecisionBar({
         </span>
       </div>
       {modeError && (
-        <div className="mt-1 text-[10px] text-[#991b1b]">{modeError}</div>
+        <div className="mt-1 text-2xs text-danger-strong">{modeError}</div>
       )}
     </div>
   );

@@ -116,7 +116,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
             <TableBody>
               {paged.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
                     No hooks configured.
                   </TableCell>
                 </TableRow>
@@ -124,8 +124,8 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                 paged.rows.map((h) => (
                   <TableRow key={h.id}>
                     <TableCell>
-                      <div className="font-medium text-[#161616]">{h.name}</div>
-                      <div className="font-mono-gamja text-[11px] text-[#595959]">{h.id}</div>
+                      <div className="font-medium text-ink">{h.name}</div>
+                      <div className="font-mono-gamja text-2xs text-muted">{h.id}</div>
                     </TableCell>
                     <TableCell className="font-mono-gamja text-xs">{h.preset}</TableCell>
                     <TableCell className="max-w-xs truncate font-mono-gamja text-xs">

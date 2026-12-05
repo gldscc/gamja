@@ -82,7 +82,7 @@ export function ProjectionPanel({
     <Card>
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-[#595959]" />
+          <Layers className="h-4 w-4 text-muted" />
           <span>{t('projections.title')}</span>
         </CardTitle>
         <Select
@@ -119,7 +119,7 @@ export function ProjectionPanel({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-6 text-center text-xs text-[#666666]">
+                <TableCell colSpan={7} className="py-6 text-center text-xs text-subtle">
                   {t('projections.empty')}
                 </TableCell>
               </TableRow>
@@ -136,7 +136,7 @@ export function ProjectionPanel({
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="h-6 w-6 text-[#595959] hover:text-[#161616]"
+                        className="h-6 w-6 text-muted hover:text-ink"
                         onClick={() =>
                           void copy(p.export_path, {
                             onSuccess: () => toast(`Copied ${p.export_path}`),
@@ -158,7 +158,7 @@ export function ProjectionPanel({
                       }
                     />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs text-muted">
                     {p.rbac.owner_principal}
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
@@ -168,7 +168,7 @@ export function ProjectionPanel({
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="text-[#595959] hover:text-[#991b1b]"
+                      className="text-muted hover:text-danger-strong"
                       onClick={() => void handleUnmount(p.projection_id)}
                       disabled={busy}
                       aria-label={`Unmount ${p.projection_id}`}

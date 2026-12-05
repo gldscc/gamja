@@ -122,7 +122,7 @@ export function ShareActionDialogs({
           </DialogHeader>
           <form onSubmit={handleCreateShare} className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-[#161616]">Name</label>
+              <label className="text-xs font-medium text-ink">Name</label>
               <Input
                 value={newShareName}
                 onChange={(e) => setNewShareName(e.target.value)}
@@ -134,7 +134,7 @@ export function ShareActionDialogs({
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div className="space-y-1">
-                <label className="text-xs font-medium text-[#161616]">UID</label>
+                <label className="text-xs font-medium text-ink">UID</label>
                 <Input
                   type="number"
                   value={newShareUid}
@@ -142,7 +142,7 @@ export function ShareActionDialogs({
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-[#161616]">GID</label>
+                <label className="text-xs font-medium text-ink">GID</label>
                 <Input
                   type="number"
                   value={newShareGid}
@@ -150,7 +150,7 @@ export function ShareActionDialogs({
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-[#161616]">Mode</label>
+                <label className="text-xs font-medium text-ink">Mode</label>
                 <Input
                   value={newShareMode}
                   onChange={(e) => setNewShareMode(e.target.value)}
@@ -158,12 +158,12 @@ export function ShareActionDialogs({
                 />
               </div>
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-[#efefef] px-3 py-2">
-              <span className="text-xs font-medium text-[#161616]">Read-only</span>
+            <div className="flex items-center justify-between rounded-lg border border-line-soft px-3 py-2">
+              <span className="text-xs font-medium text-ink">Read-only</span>
               <Switch checked={newShareReadOnly} onCheckedChange={setNewShareReadOnly} />
             </div>
             {shareError && (
-              <div className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+              <div className="rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
                 {shareError}
               </div>
             )}

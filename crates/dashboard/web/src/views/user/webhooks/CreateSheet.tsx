@@ -160,7 +160,7 @@ export function CreateSheet({
                       size="sm"
                       variant={active ? 'primary' : 'secondary'}
                       onClick={() => toggleEventToken(evName)}
-                      className="font-mono-gamja text-[11px]"
+                      className="font-mono-gamja text-2xs"
                     >
                       {evName}
                     </Button>
@@ -186,8 +186,8 @@ export function CreateSheet({
                   className="font-mono-gamja tabular-nums"
                 />
               </FormField>
-              <div className="flex items-end justify-between rounded-lg border border-[#e7e7e7] px-3 py-2">
-                <span className="text-xs font-medium text-[#161616]">Enabled</span>
+              <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
+                <span className="text-xs font-medium text-ink">Enabled</span>
                 <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="Webhook enabled" />
               </div>
             </div>

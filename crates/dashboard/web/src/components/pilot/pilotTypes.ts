@@ -52,7 +52,7 @@ export function normalizeTier2Mode(raw?: string | null): Tier2ApprovalMode {
 
 export function prescriptionStatusClass(status: string): string {
   if (status === 'pending_approval') {
-    return 'border-[#fde68a] bg-[#fffbeb] text-[#92400e]';
+    return 'border-warn-line bg-warn-bg text-warn-strong';
   }
   if (
     status === 'rolled_back' ||
@@ -60,10 +60,10 @@ export function prescriptionStatusClass(status: string): string {
     status === 'denied_by_policy' ||
     status === 'rejected'
   ) {
-    return 'border-[#fecaca] bg-[#fef2f2] text-[#991b1b]';
+    return 'border-danger-line bg-danger-bg text-danger-strong';
   }
   if (status === 'executed' || status === 'approved') {
-    return 'border-[#d4d4d4] bg-[#f3f3f3] text-[#161616]';
+    return 'border-line-strong bg-soft text-ink';
   }
-  return 'border-[#e7e7e7] bg-[#fafafa] text-[#595959]';
+  return 'border-line bg-canvas text-muted';
 }

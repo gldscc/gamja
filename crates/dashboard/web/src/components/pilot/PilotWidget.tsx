@@ -49,7 +49,7 @@ export function PilotWidget(props: PilotWidgetProps) {
           type="button"
           onClick={() => onOpenChange(true)}
           aria-label="Open Pilot"
-          className="inline-flex h-10 items-center gap-2 rounded-full border border-[#3a3a3a] bg-[#151515] px-4 text-xs font-medium text-[#f5f5f5] shadow-lg transition-gamja hover:bg-[#222222]"
+          className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:bg-rail-surface"
         >
           <img
             src="/console/assets/brand/mark-inverse.svg"
@@ -58,7 +58,7 @@ export function PilotWidget(props: PilotWidgetProps) {
           />
           <span>Pilot</span>
           {session.pendingCount > 0 && (
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[#f5f5f5] px-1.5 font-mono-gamja text-[11px] font-semibold text-[#151515] tabular-nums">
+            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-rail-ink px-1.5 font-mono-gamja text-2xs font-semibold text-rail tabular-nums">
               {session.pendingCount}
             </span>
           )}
@@ -71,7 +71,7 @@ export function PilotWidget(props: PilotWidgetProps) {
     <>
       <section
         aria-label={t('autopilot.title', undefined, locale)}
-        className="fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-[#e7e7e7] bg-[#ffffff] text-[#161616] shadow-2xl"
+        className="fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl"
       >
         <Header
           isLlmEnabled={isLlmEnabled}

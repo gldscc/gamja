@@ -47,10 +47,10 @@ export function ProjectionStatusCard({
     <Card className="overflow-hidden">
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
-          <Layers className="h-4 w-4 text-[#595959]" />
+          <Layers className="h-4 w-4 text-muted" />
           <span>{t('projections.title', undefined, locale)}</span>
         </CardTitle>
-        <div className="flex items-center gap-2 text-[11px] font-mono-gamja text-[#595959]">
+        <div className="flex items-center gap-2 text-2xs font-mono-gamja text-muted">
           {endpoints?.nfs && <span>NFS: {endpoints.nfs}</span>}
           {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
         </div>
@@ -70,7 +70,7 @@ export function ProjectionStatusCard({
         <TableBody>
           {paged.rows.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={6} className="py-6 text-center text-xs text-[#595959]">
+              <TableCell colSpan={6} className="py-6 text-center text-xs text-muted">
                 {t('projections.empty', undefined, locale)}
               </TableCell>
             </TableRow>
@@ -80,17 +80,17 @@ export function ProjectionStatusCard({
                 <TableCell className="font-mono-gamja text-xs font-semibold">
                   {p.projection_id}
                 </TableCell>
-                <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                <TableCell className="font-mono-gamja text-xs text-muted">
                   {formatProjectionSource(p.source)}
                 </TableCell>
                 <TableCell>
-                  <div className="inline-flex items-center gap-1.5 font-mono-gamja text-xs text-[#161616]">
-                    <FolderTree className="h-3.5 w-3.5 text-[#595959]" />
+                  <div className="inline-flex items-center gap-1.5 font-mono-gamja text-xs text-ink">
+                    <FolderTree className="h-3.5 w-3.5 text-muted" />
                     <span>{p.export_path}</span>
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="h-6 w-6 text-[#595959] hover:text-[#161616]"
+                      className="h-6 w-6 text-muted hover:text-ink"
                       onClick={() => onCopyExportPath(p)}
                       aria-label={`${t('projections.copy_export', undefined, locale)} ${p.projection_id}`}
                     >
@@ -113,7 +113,7 @@ export function ProjectionStatusCard({
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="text-[#595959] hover:text-[#991b1b]"
+                    className="text-muted hover:text-danger-strong"
                     onClick={() => onUnmount(p.projection_id)}
                     disabled={busy}
                     aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}

@@ -72,16 +72,16 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
     <Card>
       <CardHeader className="flex-wrap">
         <div className="flex items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 text-[#0f766e]" />
+          <ShieldCheck className="h-4 w-4 text-accent" />
           <CardTitle>BLAKE3 Tamper-Evident Audit Chain</CardTitle>
-          <span className="font-mono-gamja text-xs text-[#595959]">
+          <span className="font-mono-gamja text-xs text-muted">
             Head #{number(auditHeadSeq)} · {auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-'}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-52">
-            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#666666]" />
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
             <Input
               value={auditQuery}
               onChange={(e) => {
@@ -129,7 +129,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
           <TableBody>
             {pagedAudit.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-8 text-center text-xs text-[#666666]">
+                <TableCell colSpan={7} className="py-8 text-center text-xs text-subtle">
                   No audit entries match the current filter.
                 </TableCell>
               </TableRow>
@@ -148,7 +148,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                   <TableCell>
                     <StatusPill state={(entry.outcome ?? '').toLowerCase()} />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs text-muted">
                     {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
                   </TableCell>
                 </TableRow>

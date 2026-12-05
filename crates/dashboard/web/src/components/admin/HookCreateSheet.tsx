@@ -99,7 +99,7 @@ export function HookCreateSheet({
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1.5">
-              <label htmlFor="hook-sheet-id" className="block text-xs font-medium text-[#161616]">
+              <label htmlFor="hook-sheet-id" className="block text-xs font-medium text-ink">
                 Hook ID
               </label>
               <Input
@@ -114,7 +114,7 @@ export function HookCreateSheet({
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="hook-sheet-name" className="block text-xs font-medium text-[#161616]">
+              <label htmlFor="hook-sheet-name" className="block text-xs font-medium text-ink">
                 Display Name
               </label>
               <Input
@@ -129,7 +129,7 @@ export function HookCreateSheet({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Provider Preset</label>
+                <label className="block text-xs font-medium text-ink">Provider Preset</label>
                 <Select value={preset} onValueChange={(v) => setPreset(v as HookPreset)}>
                   <SelectTrigger aria-label="Hook preset">
                     <SelectValue />
@@ -146,7 +146,7 @@ export function HookCreateSheet({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Minimum Severity</label>
+                <label className="block text-xs font-medium text-ink">Minimum Severity</label>
                 <Select value={severity} onValueChange={(v) => setSeverity(v as HookSeverity)}>
                   <SelectTrigger aria-label="Minimum severity">
                     <SelectValue />
@@ -161,7 +161,7 @@ export function HookCreateSheet({
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="hook-sheet-url" className="block text-xs font-medium text-[#161616]">
+              <label htmlFor="hook-sheet-url" className="block text-xs font-medium text-ink">
                 Destination URL
               </label>
               <Input
@@ -177,7 +177,7 @@ export function HookCreateSheet({
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="hook-sheet-events" className="block text-xs font-medium text-[#161616]">
+              <label htmlFor="hook-sheet-events" className="block text-xs font-medium text-ink">
                 Event Filter (comma-separated, empty = all)
               </label>
               <Input
@@ -191,7 +191,7 @@ export function HookCreateSheet({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label htmlFor="hook-sheet-dedup" className="block text-xs font-medium text-[#161616]">
+                <label htmlFor="hook-sheet-dedup" className="block text-xs font-medium text-ink">
                   Dedup Window (secs)
                 </label>
                 <Input
@@ -205,14 +205,14 @@ export function HookCreateSheet({
                 />
               </div>
 
-              <div className="flex items-end justify-between rounded-lg border border-[#e7e7e7] px-3 py-2">
-                <span className="text-xs font-medium text-[#161616]">Enabled</span>
+              <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
+                <span className="text-xs font-medium text-ink">Enabled</span>
                 <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="Hook enabled" />
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="hook-sheet-secret" className="block text-xs font-medium text-[#161616]">
+              <label htmlFor="hook-sheet-secret" className="block text-xs font-medium text-ink">
                 HMAC Secret
               </label>
               <Input

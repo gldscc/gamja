@@ -103,7 +103,7 @@ export function GuardedAdminDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-[#b91c1c]" />
+            <ShieldAlert className="h-4 w-4 text-danger" />
             <AlertDialogTitle>
               {t('op.confirm')}: <span className="font-mono-gamja">{preview.action}</span>
             </AlertDialogTitle>
@@ -112,27 +112,27 @@ export function GuardedAdminDialog({
         </AlertDialogHeader>
 
         <div className="space-y-3">
-          <div className="rounded-lg border border-[#e7e7e7] bg-[#fafafa] px-3.5 py-2.5 text-xs">
-            <div className="flex items-center justify-between border-b border-[#efefef] py-1.5">
-              <span className="text-[#595959]">Target</span>
-              <span className="font-mono-gamja font-semibold text-[#161616]">{preview.target}</span>
+          <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
+            <div className="flex items-center justify-between border-b border-line-soft py-1.5">
+              <span className="text-muted">Target</span>
+              <span className="font-mono-gamja font-semibold text-ink">{preview.target}</span>
             </div>
-            <div className="flex items-center justify-between border-b border-[#efefef] py-1.5">
-              <span className="text-[#595959]">Digest</span>
-              <span className="font-mono-gamja text-[#161616]">
+            <div className="flex items-center justify-between border-b border-line-soft py-1.5">
+              <span className="text-muted">Digest</span>
+              <span className="font-mono-gamja text-ink">
                 {preview.confirmation_digest.slice(0, 16)}...
               </span>
             </div>
             <div className="flex items-center justify-between py-1.5">
-              <span className="flex items-center gap-1 text-[#595959]">
+              <span className="flex items-center gap-1 text-muted">
                 <Clock className="h-3.5 w-3.5" />
                 <span>{t('op.token_ttl')}</span>
               </span>
               <span
                 className={
                   expired
-                    ? 'font-mono-gamja font-semibold text-[#b91c1c]'
-                    : 'font-mono-gamja font-semibold text-[#161616]'
+                    ? 'font-mono-gamja font-semibold text-danger'
+                    : 'font-mono-gamja font-semibold text-ink'
                 }
               >
                 {remainingSecs}s
@@ -143,10 +143,10 @@ export function GuardedAdminDialog({
           <div className="space-y-1.5">
             <label
               htmlFor="guarded-admin-confirm-input"
-              className="block text-xs font-medium text-[#161616]"
+              className="block text-xs font-medium text-ink"
             >
               {t('op.type_target')}:{' '}
-              <code className="rounded bg-[#f3f3f3] px-1.5 py-0.5 font-mono-gamja text-[#161616]">
+              <code className="rounded bg-soft px-1.5 py-0.5 font-mono-gamja text-ink">
                 {expected}
               </code>
             </label>
@@ -164,7 +164,7 @@ export function GuardedAdminDialog({
           {(expired || error) && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]"
+              className="flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
             >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{expired ? t('op.token_expired') : error}</span>

@@ -34,7 +34,7 @@ export function VectorHybridWorkbench({
         <CardHeader className="flex-wrap">
           <CardTitle>Vector & Hybrid Workbench</CardTitle>
           <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2 text-xs text-[#595959]">
+            <div className="flex items-center gap-2 text-xs text-muted">
               <span>Explain</span>
               <Switch
                 checked={state.explain}

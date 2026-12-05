@@ -74,7 +74,7 @@ export function LoginView({
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#fafafa] px-4 py-8 text-[#161616]">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-canvas px-4 py-8 text-ink">
       <div className="w-full max-w-sm space-y-6">
         <div className="flex items-center justify-between gap-3">
           <a href="/console/" aria-label="Gamja" className="inline-flex items-center">
@@ -108,7 +108,7 @@ export function LoginView({
         <Card>
           <CardHeader>
             <CardTitle>{t('login.title', undefined, locale)}</CardTitle>
-            <Lock className="h-4 w-4 text-[#595959]" />
+            <Lock className="h-4 w-4 text-muted" />
           </CardHeader>
           <CardContent className="space-y-4">
             {ssoEnabled && (
@@ -116,7 +116,7 @@ export function LoginView({
                 {oidcEnabled && (
                   <a
                     href="/auth/oidc/start"
-                    className="inline-flex h-9 w-full items-center justify-between rounded-lg border border-[#161616] bg-[#161616] px-3.5 text-xs font-medium text-[#fafafa] transition-gamja hover:bg-[#2c2c2c]"
+                    className="inline-flex h-9 w-full items-center justify-between rounded-lg border border-ink bg-ink px-3.5 text-xs font-medium text-on-ink transition-gamja hover:bg-ink-hover"
                   >
                     <span>{t('login.oidc', undefined, locale)}</span>
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -125,14 +125,14 @@ export function LoginView({
                 {samlEnabled && (
                   <a
                     href="/auth/saml/start"
-                    className="inline-flex h-9 w-full items-center justify-between rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-3.5 text-xs font-medium text-[#161616] transition-gamja hover:bg-[#f3f3f3]"
+                    className="inline-flex h-9 w-full items-center justify-between rounded-lg border border-line bg-surface px-3.5 text-xs font-medium text-ink transition-gamja hover:bg-soft"
                   >
                     <span>
                       {authStatus?.saml_label
                         ? `Sign in with ${authStatus.saml_label}`
                         : t('login.saml', undefined, locale)}
                     </span>
-                    <ExternalLink className="h-3.5 w-3.5 text-[#595959]" />
+                    <ExternalLink className="h-3.5 w-3.5 text-muted" />
                   </a>
                 )}
               </div>
@@ -140,11 +140,11 @@ export function LoginView({
 
             {localEnabled && ssoEnabled && (
               <div className="relative flex items-center py-1">
-                <div className="h-px flex-1 bg-[#efefef]" />
-                <span className="px-2.5 text-[11px] font-medium text-[#666666] uppercase">
+                <div className="h-px flex-1 bg-line-soft" />
+                <span className="px-2.5 text-2xs font-medium text-subtle uppercase">
                   {t('login.local', undefined, locale)}
                 </span>
-                <div className="h-px flex-1 bg-[#efefef]" />
+                <div className="h-px flex-1 bg-line-soft" />
               </div>
             )}
 
@@ -153,7 +153,7 @@ export function LoginView({
                 <div className="space-y-1.5">
                   <label
                     htmlFor="login-username"
-                    className="block text-xs font-medium text-[#161616]"
+                    className="block text-xs font-medium text-ink"
                   >
                     {t('login.account', undefined, locale)}
                   </label>
@@ -163,14 +163,14 @@ export function LoginView({
                     value="admin"
                     readOnly
                     autoComplete="username"
-                    className="bg-[#fafafa] font-mono-gamja text-[#595959]"
+                    className="bg-canvas font-mono-gamja text-muted"
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label
                     htmlFor="login-password"
-                    className="block text-xs font-medium text-[#161616]"
+                    className="block text-xs font-medium text-ink"
                   >
                     {t('login.password', undefined, locale)}
                   </label>
@@ -204,7 +204,7 @@ export function LoginView({
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]"
+                className="flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
               >
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>{error}</span>
@@ -212,7 +212,7 @@ export function LoginView({
             )}
 
             {!anyEnabled && (
-              <div className="rounded-lg border border-[#e7e7e7] bg-[#fafafa] px-3 py-2.5 text-xs text-[#595959]">
+              <div className="rounded-lg border border-line bg-canvas px-3 py-2.5 text-xs text-muted">
                 {t('login.unavailable', undefined, locale)}
               </div>
             )}

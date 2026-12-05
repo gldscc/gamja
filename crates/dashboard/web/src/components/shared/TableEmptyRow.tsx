@@ -12,7 +12,7 @@ export function TableEmptyRow({ colSpan, message, className }: TableEmptyRowProp
     <TableRow>
       <TableCell
         colSpan={colSpan}
-        className={cn('py-6 text-center text-xs text-[#666666]', className)}
+        className={cn('py-6 text-center text-xs text-subtle', className)}
       >
         {message}
       </TableCell>

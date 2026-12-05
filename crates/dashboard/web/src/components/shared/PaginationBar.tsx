@@ -69,12 +69,12 @@ export function PaginationBar({
     <nav
       aria-label={ariaLabel}
       className={cn(
-        'flex flex-wrap items-center justify-between gap-3 border-t border-[#efefef] bg-[#fafafa] px-4 py-2.5 text-xs text-[#595959]',
+        'flex flex-wrap items-center justify-between gap-3 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted',
         className,
       )}
     >
       <div className="flex items-center gap-3">
-        <span className="font-mono-gamja tabular-nums text-[#161616]">{rangeLabel}</span>
+        <span className="font-mono-gamja tabular-nums text-ink">{rangeLabel}</span>
         <div className="flex items-center gap-1.5">
           <span>{t('pagination.rows')}</span>
           <Select
@@ -127,7 +127,7 @@ export function PaginationBar({
           <ChevronLeft className="h-3.5 w-3.5" />
           <span>Prev</span>
         </Button>
-        <span className="px-2 font-mono-gamja tabular-nums text-[#161616]">
+        <span className="px-2 font-mono-gamja tabular-nums text-ink">
           {t('pagination.page_of', { page: win.page, pages: win.pages })}
         </span>
         <Button

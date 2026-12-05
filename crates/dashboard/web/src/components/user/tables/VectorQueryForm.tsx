@@ -71,7 +71,7 @@ export function VectorQueryForm({
     <form onSubmit={onSubmit} className="space-y-3">
       <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">
+          <label className="block text-xs font-medium text-muted">
             {vecMode === 'colbert_maxsim' ? 'Multi-Vector Index' : 'Dense Index'}
           </label>
           {vecMode === 'colbert_maxsim' ? (
@@ -112,7 +112,7 @@ export function VectorQueryForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">Top K</label>
+          <label className="block text-xs font-medium text-muted">Top K</label>
           <Input
             type="number"
             min={1}
@@ -124,7 +124,7 @@ export function VectorQueryForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">Payload Filter</label>
+          <label className="block text-xs font-medium text-muted">Payload Filter</label>
           <Select value={payloadOp} onValueChange={(v) => onPayloadOpChange(v as PayloadOpKind)}>
             <SelectTrigger aria-label="Payload filter operator">
               <SelectValue />
@@ -149,7 +149,7 @@ export function VectorQueryForm({
 
       {vecMode === 'colbert_maxsim' ? (
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">
+          <label className="block text-xs font-medium text-muted">
             Query Token Vectors (JSON)
           </label>
           <Input
@@ -161,7 +161,7 @@ export function VectorQueryForm({
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="space-y-1 md:col-span-2">
-            <label className="block text-xs font-medium text-[#595959]">Dense Vector</label>
+            <label className="block text-xs font-medium text-muted">Dense Vector</label>
             <Input
               value={denseVecRaw}
               onChange={(e) => onDenseVecRawChange(e.target.value)}
@@ -170,14 +170,14 @@ export function VectorQueryForm({
           </div>
           {vecMode === 'bm25_rrf' ? (
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#595959]">
+              <label className="block text-xs font-medium text-muted">
                 Sparse / BM25 ({sparseIndex || 'none'})
               </label>
               <Input value={textQuery} onChange={(e) => onTextQueryChange(e.target.value)} />
             </div>
           ) : (
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#595959]">Payload Attribute</label>
+              <label className="block text-xs font-medium text-muted">Payload Attribute</label>
               <Input
                 value={payloadAttr}
                 onChange={(e) => onPayloadAttrChange(e.target.value)}

@@ -92,7 +92,7 @@ export function DecisionAiCardDrawer({
             <SheetTitle>{t('decision_ai.drawer_title', undefined, locale)}</SheetTitle>
             <StatusPill state={status} />
             {cardId && (
-              <span className="rounded border border-[#e7e7e7] bg-[#fafafa] px-2 py-0.5 font-mono-gamja text-[11px] text-[#3a3a3a]">
+              <span className="rounded border border-line bg-canvas px-2 py-0.5 font-mono-gamja text-2xs text-ink-2">
                 {cardId}
               </span>
             )}
@@ -104,21 +104,21 @@ export function DecisionAiCardDrawer({
 
         <SheetBody>
           {errorMsg && (
-            <div className="mb-3 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+            <div className="mb-3 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
               {errorMsg}
             </div>
           )}
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <section aria-label={t('decision_ai.dossier_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wide text-[#595959] uppercase">
+              <h3 className="text-xs font-semibold tracking-wide text-muted uppercase">
                 {t('decision_ai.dossier_section', undefined, locale)}
               </h3>
               <DossierPanel dossier={dossier} locale={locale} />
             </section>
 
             <section aria-label={t('decision_ai.review_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wide text-[#595959] uppercase">
+              <h3 className="text-xs font-semibold tracking-wide text-muted uppercase">
                 {t('decision_ai.review_section', undefined, locale)}
               </h3>
               <ReviewPanel review={review} card={card} locale={locale} />

@@ -53,7 +53,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     );
 
     const aside = container.querySelector('aside');
-    expect(aside).toHaveClass('lg:bg-[#151515]');
+    expect(aside).toHaveClass('lg:bg-rail');
 
     const header = container.querySelector('header');
     expect(header).not.toBeNull();

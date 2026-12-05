@@ -89,7 +89,7 @@ export function TableListCard({
           <CardTitle>{t('user.tables', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#595959]" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <Input
                 value={filter}
                 onChange={(e) => {
@@ -125,7 +125,7 @@ export function TableListCard({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
                   {loading ? 'Loading tables...' : 'No tables found in this scope.'}
                 </TableCell>
               </TableRow>
@@ -136,18 +136,18 @@ export function TableListCard({
                     <button
                       type="button"
                       onClick={() => onSelectTableName(tbl.name)}
-                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
                     >
-                      <Database className="h-3.5 w-3.5 text-[#595959]" />
+                      <Database className="h-3.5 w-3.5 text-muted" />
                       <span>{tbl.name}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                      <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs">
                     {tbl.partition_key.name} ({tbl.partition_key.kind})
                     {tbl.sort_key ? ` / ${tbl.sort_key.name} (${tbl.sort_key.kind})` : ''}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
                     {tbl.vector_indexes.length} dense · {tbl.sparse_indexes.length} sparse ·{' '}
                     {tbl.multi_vector_indexes.length} mv
                   </TableCell>
@@ -158,7 +158,7 @@ export function TableListCard({
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                      className="h-7 w-7 text-muted hover:text-danger-strong"
                       onClick={() => setDeleteTableTarget(tbl)}
                       aria-label={`Delete table ${tbl.name}`}
                     >

@@ -58,7 +58,7 @@ export function OutboxStreamCard({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-6 text-center text-xs text-[#666666]">
+                <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
                   No outbox events recorded yet.
                 </TableCell>
               </TableRow>
@@ -85,7 +85,7 @@ export function OutboxStreamCard({
                     <TableCell>
                       <StatusPill state={ev.severity || 'info'} />
                     </TableCell>
-                    <TableCell className="max-w-xs truncate text-xs text-[#595959]">
+                    <TableCell className="max-w-xs truncate text-xs text-muted">
                       {summary}
                     </TableCell>
                   </TableRow>

@@ -46,24 +46,24 @@ export function TablesVectorTab({
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Tables</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">Tables</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.tables.length)}
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Vector Segments</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">Vector Segments</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {number(tm?.vector_segments)}
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Recall R@10</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">Recall R@10</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {tm?.vector_recall_ratio != null
                 ? `${number(tm.vector_recall_ratio * 100, 1)}%`
                 : '-'}
@@ -72,8 +72,8 @@ export function TablesVectorTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">CDC Pending</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">CDC Pending</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {compact(tm?.cdc_events_pending)}
             </div>
           </CardContent>
@@ -84,7 +84,7 @@ export function TablesVectorTab({
         <CardHeader className="flex-wrap">
           <CardTitle>Tables Inventory</CardTitle>
           <div className="relative w-56">
-            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#666666]" />
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
             <Input
               value={tableQuery}
               onChange={(e) => {
@@ -113,7 +113,7 @@ export function TablesVectorTab({
             <TableBody>
               {pagedTables.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
                     No tables registered.
                   </TableCell>
                 </TableRow>

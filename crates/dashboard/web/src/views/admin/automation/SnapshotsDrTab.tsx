@@ -39,7 +39,7 @@ export function SnapshotsDrTab({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Snapshot Schedules</div>
+            <div className="text-xs text-muted">Snapshot Schedules</div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
               {number(schedules.length)}
             </div>
@@ -47,15 +47,15 @@ export function SnapshotsDrTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Incremental Chain Mode</div>
-            <div className="mt-1 font-mono-gamja text-sm font-semibold text-[#161616]">
+            <div className="text-xs text-muted">Incremental Chain Mode</div>
+            <div className="mt-1 font-mono-gamja text-sm font-semibold text-ink">
               BLAKE3 Chunk Delta + PITR
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Oldest Snapshot Pin TTL</div>
+            <div className="text-xs text-muted">Oldest Snapshot Pin TTL</div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
               {oldestPinTtlSecs != null ? duration(oldestPinTtlSecs) : '-'}
             </div>
@@ -86,7 +86,7 @@ export function SnapshotsDrTab({
             <TableBody>
               {paged.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={6} className="py-8 text-center text-xs text-subtle">
                     No backup schedules configured.
                   </TableCell>
                 </TableRow>

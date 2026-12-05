@@ -69,8 +69,8 @@ const ADMIN_VIEWS: Record<
 function ViewLoadingFallback() {
   return (
     <Card aria-busy="true">
-      <CardContent className="flex items-center gap-2.5 p-6 text-xs text-[#595959]">
-        <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#595959]" />
+      <CardContent className="flex items-center gap-2.5 p-6 text-xs text-muted">
+        <RefreshCw className="h-3.5 w-3.5 animate-spin text-muted" />
         <span>Loading view...</span>
       </CardContent>
     </Card>
@@ -114,10 +114,10 @@ export class ViewErrorBoundary extends React.Component<
         <Card role="alert">
           <CardContent className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#b91c1c]" />
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
               <div className="space-y-1">
-                <div className="text-sm font-semibold text-[#161616]">View failed to render</div>
-                <div className="font-mono-gamja text-xs text-[#595959]">
+                <div className="text-sm font-semibold text-ink">View failed to render</div>
+                <div className="font-mono-gamja text-xs text-muted">
                   {this.state.error.message || 'An unexpected error occurred while rendering this view.'}
                 </div>
               </div>
@@ -194,7 +194,7 @@ export function PageRouter({
             />
           ) : (
             <Card>
-              <CardContent className="flex items-center justify-between p-6 text-xs text-[#595959]">
+              <CardContent className="flex items-center justify-between p-6 text-xs text-muted">
                 <span>Loading cluster snapshot...</span>
                 <Button variant="secondary" size="sm" onClick={onRefreshAdmin}>
                   <RefreshCw className="h-3.5 w-3.5" />

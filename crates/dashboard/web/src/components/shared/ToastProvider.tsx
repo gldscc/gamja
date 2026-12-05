@@ -18,17 +18,17 @@ interface ToastContextValue {
 const ToastContext = React.createContext<ToastContextValue | null>(null);
 
 const TONE_CLASSES: Record<ToastTone, string> = {
-  default: 'border-[#3a3a3a] bg-[#151515] text-[#f5f5f5]',
-  success: 'border-[#2c2c2c] bg-[#151515] text-[#f5f5f5]',
-  warning: 'border-[#d97706]/40 bg-[#fffbeb] text-[#92400e]',
-  error: 'border-[#dc2626]/40 bg-[#fef2f2] text-[#991b1b]',
+  default: 'border-rail-border bg-rail text-rail-ink',
+  success: 'border-rail-hover bg-rail text-rail-ink',
+  warning: 'border-warn/40 bg-warn-bg text-warn-strong',
+  error: 'border-danger-vivid/40 bg-danger-bg text-danger-strong',
 };
 
 function ToastIcon({ tone }: { tone: ToastTone }) {
-  if (tone === 'success') return <CheckCircle2 className="h-4 w-4 shrink-0 text-[#4ade80]" />;
-  if (tone === 'error') return <AlertCircle className="h-4 w-4 shrink-0 text-[#dc2626]" />;
-  if (tone === 'warning') return <AlertCircle className="h-4 w-4 shrink-0 text-[#d97706]" />;
-  return <Info className="h-4 w-4 shrink-0 text-[#d4d4d4]" />;
+  if (tone === 'success') return <CheckCircle2 className="h-4 w-4 shrink-0 text-success-vivid" />;
+  if (tone === 'error') return <AlertCircle className="h-4 w-4 shrink-0 text-danger-vivid" />;
+  if (tone === 'warning') return <AlertCircle className="h-4 w-4 shrink-0 text-warn" />;
+  return <Info className="h-4 w-4 shrink-0 text-rail-secondary" />;
 }
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {

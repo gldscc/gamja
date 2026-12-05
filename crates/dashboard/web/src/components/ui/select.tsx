@@ -40,8 +40,8 @@ export const SelectTrigger = React.forwardRef<
         'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-xs font-medium transition-gamja-fast focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
         size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
         isObsidian
-          ? 'border-[#3a3a3a] bg-[#151515] text-[#f5f5f5] hover:bg-[#222222] focus-visible:outline-[#f5f5f5]'
-          : 'border-[#e7e7e7] bg-[#ffffff] text-[#161616] hover:bg-[#fafafa] focus-visible:outline-[#161616]',
+          ? 'border-rail-border bg-rail text-rail-ink hover:bg-rail-surface focus-visible:outline-rail-ink'
+          : 'border-line bg-surface text-ink hover:bg-canvas focus-visible:outline-ink',
         className,
       )}
       {...props}
@@ -51,7 +51,7 @@ export const SelectTrigger = React.forwardRef<
         <ChevronDown
           className={cn(
             'h-3.5 w-3.5 shrink-0',
-            isObsidian ? 'text-[#b3b3b3]' : 'text-[#595959]',
+            isObsidian ? 'text-rail-muted' : 'text-muted',
           )}
         />
       </SelectPrimitive.Icon>
@@ -77,8 +77,8 @@ export const SelectContent = React.forwardRef<
         className={cn(
           'z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg transition-gamja-fast',
           isObsidian
-            ? 'border-[#3a3a3a] bg-[#222222] text-[#f5f5f5]'
-            : 'border-[#e7e7e7] bg-[#ffffff] text-[#161616]',
+            ? 'border-rail-border bg-rail-surface text-rail-ink'
+            : 'border-line bg-surface text-ink',
           className,
         )}
         {...props}
@@ -109,8 +109,8 @@ export const SelectItem = React.forwardRef<
       className={cn(
         'relative flex w-full cursor-pointer select-none items-center rounded-md py-1.5 pr-7 pl-2.5 text-xs outline-none transition-gamja-fast data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
         isObsidian
-          ? 'text-[#f5f5f5] focus:bg-[#2c2c2c] data-[highlighted]:bg-[#2c2c2c]'
-          : 'text-[#161616] focus:bg-[#f3f3f3] data-[highlighted]:bg-[#f3f3f3]',
+          ? 'text-rail-ink focus:bg-rail-hover data-[highlighted]:bg-rail-hover'
+          : 'text-ink focus:bg-soft data-[highlighted]:bg-soft',
         className,
       )}
       {...props}

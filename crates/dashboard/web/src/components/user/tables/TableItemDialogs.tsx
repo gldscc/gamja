@@ -131,7 +131,7 @@ export function TableItemDialogs({
               value={itemJson}
               onChange={(e) => onItemJsonChange(e.target.value)}
               aria-label="Item JSON"
-              className="w-full rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 font-mono-gamja text-xs text-[#161616] focus:border-[#161616] focus:outline-none"
+              className="w-full rounded-lg border border-line bg-canvas p-3 font-mono-gamja text-xs text-ink focus:border-ink focus:outline-none"
             />
             <DialogFooter>
               <Button variant="secondary" onClick={() => onEditorOpenChange(false)}>

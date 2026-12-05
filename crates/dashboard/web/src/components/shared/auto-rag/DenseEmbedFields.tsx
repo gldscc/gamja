@@ -16,9 +16,9 @@ export function DenseEmbedFields({
   onPatch,
 }: DenseEmbedFieldsProps) {
   return (
-    <div className="space-y-3 rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3">
+    <div className="space-y-3 rounded-lg border border-line bg-canvas p-3">
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-[#161616]">
+        <label className="block text-xs font-medium text-ink">
           {t('autorag.embed_url', undefined, locale)}
         </label>
         <Input
@@ -31,7 +31,7 @@ export function DenseEmbedFields({
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#161616]">
+          <label className="block text-xs font-medium text-ink">
             {t('autorag.embed_model', undefined, locale)}
           </label>
           <Input
@@ -43,7 +43,7 @@ export function DenseEmbedFields({
           />
         </div>
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#161616]">
+          <label className="block text-xs font-medium text-ink">
             {t('autorag.embed_dims', undefined, locale)}
           </label>
           <Input
@@ -57,7 +57,7 @@ export function DenseEmbedFields({
         </div>
       </div>
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-[#161616]">
+        <label className="block text-xs font-medium text-ink">
           {t('autorag.embed_key', undefined, locale)}
         </label>
         <Input
@@ -70,7 +70,7 @@ export function DenseEmbedFields({
         />
       </div>
       <div className="flex items-center justify-between">
-        <span className="text-xs text-[#595959]">Allow local loopback</span>
+        <span className="text-xs text-muted">Allow local loopback</span>
         <Switch
           checked={form.allowLoopback}
           onCheckedChange={(allowLoopback) => onPatch({ allowLoopback })}

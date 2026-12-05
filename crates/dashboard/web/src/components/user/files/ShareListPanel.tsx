@@ -58,7 +58,7 @@ export function ShareListPanel({
           <CardTitle>{t('user.shares', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#595959]" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <Input
                 value={shareFilter}
                 onChange={(e) => {
@@ -101,7 +101,7 @@ export function ShareListPanel({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
                   {loadingShares ? 'Loading shares...' : 'No file shares available.'}
                 </TableCell>
               </TableRow>
@@ -119,18 +119,18 @@ export function ShareListPanel({
                       <button
                         type="button"
                         onClick={() => onSelectShareId(share.id)}
-                        className="inline-flex items-center gap-2 text-xs font-medium text-[#161616] hover:underline"
+                        className="inline-flex items-center gap-2 text-xs font-medium text-ink hover:underline"
                       >
-                        <FolderOpen className="h-3.5 w-3.5 text-[#595959]" />
+                        <FolderOpen className="h-3.5 w-3.5 text-muted" />
                         <span>{share.name}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                    <TableCell className="font-mono-gamja text-xs text-muted">
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
-                      <span className="inline-flex rounded-full border border-[#e7e7e7] bg-[#fafafa] px-2 py-0.5 text-[11px] font-medium text-[#161616]">
+                      <span className="inline-flex rounded-full border border-line bg-canvas px-2 py-0.5 text-2xs font-medium text-ink">
                         {share.read_only ? 'Read-only' : 'Read/Write'}
                       </span>
                     </TableCell>
@@ -142,7 +142,7 @@ export function ShareListPanel({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                          className="h-7 w-7 text-muted hover:text-danger-strong"
                           onClick={() => setDeleteShareTarget(rec)}
                           aria-label={`Delete share ${share.name}`}
                         >

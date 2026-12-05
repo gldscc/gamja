@@ -184,7 +184,7 @@ export function ObjectBrowserPanel({
             </Button>
           </CardHeader>
           <CardContent>
-            <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-xs text-[#161616]">
+            <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-xs text-ink">
               {`aws --endpoint-url '${s3Endpoint}' s3 ls 's3://${selectedBucket}/'`}
             </pre>
           </CardContent>

@@ -58,7 +58,7 @@ spec:
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-[11px] text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
             {storageClassYaml}
           </pre>
         </CardContent>
@@ -79,7 +79,7 @@ spec:
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-[11px] text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
             {pvcYaml}
           </pre>
         </CardContent>
