@@ -205,18 +205,17 @@ pub(crate) fn execute_hybrid_query_with_stats(
         return Ok((resp, stats));
     }
 
-    let pushdown_req = if req.include_item {
-        Some(HybridQueryReq {
+    let effective_req = if req.include_item {
+        HybridQueryReq {
             include_item: false,
             ..req.clone()
-        })
+        }
     } else {
-        None
+        req.clone()
     };
-    let effective_req = pushdown_req.as_ref().unwrap_or(req);
     let per_partition =
-        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
-            port.hybrid_query(effective_req)
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, move |port| {
+            port.hybrid_query(&effective_req)
         })?;
     let local_topk_merged: usize = per_partition.iter().map(|r| r.items.len()).sum();
     let mut merged = merge_hybrid_responses(per_partition, req.fusion, req.top_k);
@@ -287,18 +286,17 @@ pub(crate) fn execute_multivec_query_with_stats(
         return Ok((resp, stats));
     }
 
-    let pushdown_req = if req.include_item {
-        Some(MultiVectorQueryReq {
+    let effective_req = if req.include_item {
+        MultiVectorQueryReq {
             include_item: false,
             ..req.clone()
-        })
+        }
     } else {
-        None
+        req.clone()
     };
-    let effective_req = pushdown_req.as_ref().unwrap_or(req);
     let per_partition =
-        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
-            port.multi_vector_query(effective_req)
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, move |port| {
+            port.multi_vector_query(&effective_req)
         })?;
     let local_topk_merged: usize = per_partition.iter().map(|r| r.items.len()).sum();
     let mut merged = merge_multivec_responses(per_partition, req.top_k);

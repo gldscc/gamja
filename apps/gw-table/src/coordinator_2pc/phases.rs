@@ -6,13 +6,51 @@ use crate::error::{
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, TableId, TablePort,
-    TransactId, TransactWriteReq,
+    TransactId, TransactWriteAction, TransactWriteReq,
 };
 use contracts::table::{TableConflictReason, is_partition_moved_error};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 pub(super) struct PreparedEntry {
+    tx_id: TransactId,
+    partition_id: PartitionId,
+    port: Arc<dyn TablePort>,
+}
+
+struct PrepareJob {
+    index: usize,
+    table_id: TableId,
+    tx_id: TransactId,
+    partition_id: PartitionId,
+    port: Arc<dyn TablePort>,
+    action: TransactWriteAction,
+}
+
+impl PrepareJob {
+    fn new(base_tx: TransactId, action: &TransactWriteAction, meta: &ResolvedAction) -> Self {
+        Self {
+            index: meta.index,
+            table_id: meta.table_id,
+            tx_id: derive_sub_tx_id(base_tx, meta.index),
+            partition_id: meta.partition_id,
+            port: Arc::clone(&meta.port),
+            action: action.clone(),
+        }
+    }
+}
+
+struct CommitJob {
+    tx_id: TransactId,
+    partition_id: PartitionId,
+    port: Arc<dyn TablePort>,
+}
+
+struct AbortJob {
     tx_id: TransactId,
     partition_id: PartitionId,
     port: Arc<dyn TablePort>,
@@ -50,57 +88,61 @@ impl ExecOutcome {
     }
 }
 
+fn run_prepare_job(job: PrepareJob) -> PrepareSlot {
+    let prep_req = PrepareTransactReq {
+        tx_id: job.tx_id,
+        partition_id: job.partition_id,
+        action: job.action,
+    };
+    let entry = PreparedEntry {
+        tx_id: job.tx_id,
+        partition_id: job.partition_id,
+        port: Arc::clone(&job.port),
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        job.port.prepare_transact_item(&prep_req)
+    })) {
+        Ok(Ok(resp)) if resp.prepared => PrepareSlot::Prepared(entry),
+        Ok(Ok(_)) => PrepareSlot::Failed {
+            index: job.index,
+            failure: PrepareFailure::Cancel(
+                CancellationCode::ConditionalCheckFailed,
+                "Transaction item prepare returned false".to_owned(),
+            ),
+            entry,
+        },
+        Ok(Err(err)) if is_partition_moved_error(&err) => PrepareSlot::PartitionMoved(job.table_id),
+        Ok(Err(err)) => PrepareSlot::Failed {
+            index: job.index,
+            failure: PrepareFailure::from_error(err),
+            entry,
+        },
+        Err(_) => PrepareSlot::Panicked,
+    }
+}
+
 pub(super) fn prepare_parallel(
     base_tx: TransactId,
     req: &TransactWriteReq,
     resolved: &[ResolvedAction],
 ) -> std::result::Result<Vec<PreparedEntry>, ExecOutcome> {
-    let slots: Vec<PrepareSlot> = std::thread::scope(|scope| {
-        let handles: Vec<_> = req
+    let slots: Vec<PrepareSlot> = if resolved.len() <= 1 {
+        req.items
+            .iter()
+            .zip(resolved)
+            .map(|(item, meta)| run_prepare_job(PrepareJob::new(base_tx, item, meta)))
+            .collect()
+    } else {
+        let jobs: Vec<PrepareJob> = req
             .items
             .iter()
             .zip(resolved)
-            .map(|(item, meta)| {
-                scope.spawn(move || {
-                    let sub_tx = derive_sub_tx_id(base_tx, meta.index);
-                    let prep_req = PrepareTransactReq {
-                        tx_id: sub_tx,
-                        partition_id: meta.partition_id,
-                        action: item.clone(),
-                    };
-                    let entry = PreparedEntry {
-                        tx_id: sub_tx,
-                        partition_id: meta.partition_id,
-                        port: meta.port.clone(),
-                    };
-                    match meta.port.prepare_transact_item(&prep_req) {
-                        Ok(resp) if resp.prepared => PrepareSlot::Prepared(entry),
-                        Ok(_) => PrepareSlot::Failed {
-                            index: meta.index,
-                            failure: PrepareFailure::Cancel(
-                                CancellationCode::ConditionalCheckFailed,
-                                "Transaction item prepare returned false".to_owned(),
-                            ),
-                            entry,
-                        },
-                        Err(err) if is_partition_moved_error(&err) => {
-                            PrepareSlot::PartitionMoved(meta.table_id)
-                        }
-                        Err(err) => PrepareSlot::Failed {
-                            index: meta.index,
-                            failure: PrepareFailure::from_error(err),
-                            entry,
-                        },
-                    }
-                })
-            })
+            .map(|(item, meta)| PrepareJob::new(base_tx, item, meta))
             .collect();
-
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or(PrepareSlot::Panicked))
-            .collect()
-    });
+        model::exec::global_fanout_pool()
+            .map(jobs, run_prepare_job)
+            .unwrap_or_else(|_| vec![PrepareSlot::Panicked])
+    };
 
     let mut prepared = Vec::with_capacity(resolved.len());
     let mut indeterminate = Vec::new();
@@ -192,43 +234,35 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
             .map_err(|err| ExecOutcome::Error(commit_failure(err)));
     }
 
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .iter()
-            .map(|entry| {
-                scope.spawn(move || {
-                    entry.port.commit_transact(&CommitTransactReq {
-                        tx_id: entry.tx_id,
-                        partition_id: entry.partition_id,
-                    })
-                })
-            })
-            .collect();
+    let jobs: Vec<CommitJob> = prepared
+        .iter()
+        .map(|entry| CommitJob {
+            tx_id: entry.tx_id,
+            partition_id: entry.partition_id,
+            port: Arc::clone(&entry.port),
+        })
+        .collect();
 
-        let mut first_err: Option<ExecOutcome> = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(ExecOutcome::Error(commit_failure(err)));
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(ExecOutcome::Error(DynamoError::new(
-                            DynamoErrorCode::InternalServerError,
-                            "2PC commit worker panicked",
-                        )));
-                    }
-                }
-            }
+    let outcomes = model::exec::global_fanout_pool()
+        .map(jobs, |job| {
+            job.port.commit_transact(&CommitTransactReq {
+                tx_id: job.tx_id,
+                partition_id: job.partition_id,
+            })
+        })
+        .map_err(|_| {
+            ExecOutcome::Error(DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "2PC commit worker panicked",
+            ))
+        })?;
+
+    for outcome in outcomes {
+        if let Err(err) = outcome {
+            return Err(ExecOutcome::Error(commit_failure(err)));
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    })
+    }
+    Ok(())
 }
 
 /// Best-effort abort of prepares that definitely applied.
@@ -250,17 +284,27 @@ fn abort_all(entries: &[PreparedEntry]) -> bool {
     match entries {
         [] => true,
         [entry] => abort(entry),
-        _ => std::thread::scope(|scope| {
-            let handles: Vec<_> = entries
+        _ => {
+            let jobs: Vec<AbortJob> = entries
                 .iter()
-                .map(|entry| scope.spawn(move || abort(entry)))
+                .map(|entry| AbortJob {
+                    tx_id: entry.tx_id,
+                    partition_id: entry.partition_id,
+                    port: Arc::clone(&entry.port),
+                })
                 .collect();
-            // Every abort is already spawned; the scope joins any handle the
-            // short-circuit skips, so each participant is still aborted.
-            handles
-                .into_iter()
-                .all(|handle| handle.join().unwrap_or(false))
-        }),
+            // `FanoutPool::map` waits for every abort job to finish even if one fails or panics.
+            model::exec::global_fanout_pool()
+                .map(jobs, |job| {
+                    job.port
+                        .abort_transact(&AbortTransactReq {
+                            tx_id: job.tx_id,
+                            partition_id: job.partition_id,
+                        })
+                        .is_ok()
+                })
+                .is_ok_and(|results| results.into_iter().all(|ok| ok))
+        }
     }
 }
 
