@@ -4,6 +4,8 @@
 
 mod cache;
 mod fanout;
+#[cfg(test)]
+mod fanout_tests;
 mod ports;
 #[cfg(test)]
 mod tests;
