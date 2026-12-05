@@ -13,7 +13,7 @@ use model::{
 };
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -277,12 +277,7 @@ impl CatchupLog {
         drop(file);
         // Drop the persistent append handle before rename so subsequent appends open the new inode.
         self.append_file = None;
-        fs::rename(&tmp, &self.path)?;
-        if let Some(parent) = self.path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+        model::fs::atomic_rename(&tmp, &self.path)?;
         self.approx_bytes = total;
         Ok(())
     }
@@ -294,6 +289,7 @@ mod tests {
     use super::*;
     use contracts::replication::{ReplicaGroupId, ReplicaId, ReplicatedEntry};
     use model::ChunkId;
+    use std::fs;
     use tempfile::tempdir;
 
     fn sample_batch(order: u64) -> ReplicatedBatch {
