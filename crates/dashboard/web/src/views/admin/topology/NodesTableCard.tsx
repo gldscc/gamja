@@ -157,26 +157,26 @@ export function NodesTableCard({
                     onClick={() => onOpenDetail({ kind: 'node', agent })}
                   >
                     <TableCell>
-                      <div className="font-mono-gamja font-semibold text-ink">
+                      <div className="font-code font-semibold text-ink">
                         {agent.node_id}
                       </div>
-                      <div className="font-mono-gamja text-2xs text-muted">
+                      <div className="font-code text-2xs text-muted">
                         {agent.rpc_addr}
                       </div>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code text-xs">
                       {agent.rack || '-'} / {agent.pool_id || '-'}
                     </TableCell>
                     <TableCell>
                       <StatusLabel state={agent.node_state} />
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-xs">
                       {byteText(agent.disk.committed_bytes)} ({number(diskPct, 0)}%)
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-xs">
                       {byteText(agent.memory.used_bytes)} ({number(memPct, 0)}%)
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-xs">
                       {agent.p99_ms != null ? `${latency(agent.p99_ms)} ms` : '-'}
                     </TableCell>
                     <TableCell className="text-right">

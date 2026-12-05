@@ -56,13 +56,13 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.denseName}
             onChange={(e) => form.setDenseName(e.target.value)}
             placeholder="Index name"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             value={form.denseAttr}
             onChange={(e) => form.setDenseAttr(e.target.value)}
             placeholder="Attribute"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             type="number"
@@ -70,7 +70,7 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.denseDim}
             onChange={(e) => form.setDenseDim(e.target.value)}
             placeholder="Dimensions"
-            className="font-mono-gamja text-xs tabular-nums"
+            className="font-code text-xs tabular-nums"
           />
           <Select
             value={form.denseMetric}
@@ -98,13 +98,13 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.sparseName}
             onChange={(e) => form.setSparseName(e.target.value)}
             placeholder="Name"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             value={form.sparseAttr}
             onChange={(e) => form.setSparseAttr(e.target.value)}
             placeholder="Attr"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Select
             value={form.sparseMetric}
@@ -131,13 +131,13 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.payloadSpecName}
             onChange={(e) => form.setPayloadSpecName(e.target.value)}
             placeholder="Name"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             value={form.payloadSpecAttr}
             onChange={(e) => form.setPayloadSpecAttr(e.target.value)}
             placeholder="Attr"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Select
             value={form.payloadSpecType}
@@ -167,13 +167,13 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.mvName}
             onChange={(e) => form.setMvName(e.target.value)}
             placeholder="Name"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             value={form.mvAttr}
             onChange={(e) => form.setMvAttr(e.target.value)}
             placeholder="Attr"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             type="number"
@@ -181,7 +181,7 @@ export function TableIndexSections({ form }: TableIndexSectionsProps) {
             value={form.mvDim}
             onChange={(e) => form.setMvDim(e.target.value)}
             placeholder="Dims"
-            className="font-mono-gamja text-xs tabular-nums"
+            className="font-code text-xs tabular-nums"
           />
         </div>
       </IndexToggleSection>

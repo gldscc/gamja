@@ -119,7 +119,7 @@ export class ViewErrorBoundary extends React.Component<
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
               <div className="space-y-1">
                 <div className="text-sm font-semibold text-ink">View failed to render</div>
-                <div className="font-mono-gamja text-xs text-muted">
+                <div className="font-code text-xs text-muted">
                   {this.state.error.message || 'An unexpected error occurred while rendering this view.'}
                 </div>
               </div>

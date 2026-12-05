@@ -57,14 +57,14 @@ export function BranchListTable({
           ) : (
             paged.rows.map((b) => (
               <TableRow key={b.branch_id}>
-                <TableCell className="font-mono-gamja font-semibold">{b.branch_id}</TableCell>
-                <TableCell className="font-mono-gamja text-xs">
+                <TableCell className="font-code font-semibold">{b.branch_id}</TableCell>
+                <TableCell className="font-code text-xs">
                   {b.scope.kind}:{b.scope.target}
                 </TableCell>
-                <TableCell className="font-mono-gamja tabular-nums text-xs">
+                <TableCell className="tabular-nums text-xs">
                   g{number(b.base_generation)}
                 </TableCell>
-                <TableCell className="font-mono-gamja tabular-nums text-xs">
+                <TableCell className="tabular-nums text-xs">
                   {number(b.overlay_key_count)}
                 </TableCell>
                 <TableCell>

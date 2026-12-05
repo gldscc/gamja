@@ -105,7 +105,7 @@ export function GuardedAdminDialog({
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-danger" />
             <AlertDialogTitle>
-              {t('op.confirm')}: <span className="font-mono-gamja">{preview.action}</span>
+              {t('op.confirm')}: <span className="font-code">{preview.action}</span>
             </AlertDialogTitle>
           </div>
           <AlertDialogDescription>{preview.impact}</AlertDialogDescription>
@@ -115,11 +115,11 @@ export function GuardedAdminDialog({
           <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
             <div className="flex items-center justify-between border-b border-line-soft py-1.5">
               <span className="text-muted">Target</span>
-              <span className="font-mono-gamja font-semibold text-ink">{preview.target}</span>
+              <span className="font-code font-semibold text-ink">{preview.target}</span>
             </div>
             <div className="flex items-center justify-between border-b border-line-soft py-1.5">
               <span className="text-muted">Digest</span>
-              <span className="font-mono-gamja text-ink">
+              <span className="font-code text-ink">
                 {preview.confirmation_digest.slice(0, 16)}...
               </span>
             </div>
@@ -131,8 +131,8 @@ export function GuardedAdminDialog({
               <span
                 className={
                   expired
-                    ? 'font-mono-gamja font-semibold text-danger'
-                    : 'font-mono-gamja font-semibold text-ink'
+                    ? 'tabular-nums font-semibold text-danger'
+                    : 'tabular-nums font-semibold text-ink'
                 }
               >
                 {remainingSecs}s
@@ -146,7 +146,7 @@ export function GuardedAdminDialog({
               className="block text-xs font-medium text-ink"
             >
               {t('op.type_target')}:{' '}
-              <code className="rounded bg-soft px-1.5 py-0.5 font-mono-gamja text-ink">
+              <code className="rounded bg-soft px-1.5 py-0.5 font-code text-ink">
                 {expected}
               </code>
             </label>

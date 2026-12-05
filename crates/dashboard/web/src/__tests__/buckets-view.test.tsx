@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -79,6 +80,29 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
 
     await user.click(screen.getByRole('button', { name: 'bucket-05' }));
     expect(onSelectBucket).toHaveBeenCalledWith('bucket-05');
+  });
+
+  it('keeps the list page to buckets and opens Mount on the bucket Projections tab', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getCatalog).mockResolvedValue({ buckets: ['ml-data'], prefixes: [], objects: [] });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+
+    function Harness() {
+      const [bucket, setBucket] = React.useState<string | null>(null);
+      return <BucketsView csrfToken="csrf-user" locale="en" selectedBucket={bucket} onSelectBucket={setBucket} />;
+    }
+    wrap(<Harness />);
+
+    await user.click(await screen.findByRole('button', { name: 'Mount bucket ml-data' }));
+    expect(screen.queryByText('Auto-RAG Pipelines')).not.toBeInTheDocument();
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Projections' })).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'All buckets' }));
+    expect(await screen.findByRole('button', { name: 'Mount bucket ml-data' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
   });
 
   it('shows a persistent, retryable error instead of an empty list when buckets fail to load', async () => {

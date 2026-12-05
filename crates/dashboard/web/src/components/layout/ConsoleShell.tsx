@@ -142,7 +142,7 @@ export function ConsoleShell({
             >
               <Search className="h-3.5 w-3.5 text-muted" />
               <span className="hidden sm:inline">Quick Open</span>
-              <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono-gamja text-2xs text-muted">
+              <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-code text-2xs text-muted">
                 ⌘K
               </kbd>
             </Button>

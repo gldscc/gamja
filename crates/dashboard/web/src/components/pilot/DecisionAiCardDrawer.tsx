@@ -92,7 +92,7 @@ export function DecisionAiCardDrawer({
             <SheetTitle>{t('decision_ai.drawer_title', undefined, locale)}</SheetTitle>
             <StatusLabel state={status} />
             {cardId && (
-              <span className="font-mono-gamja text-2xs text-muted">{cardId}</span>
+              <span className="font-code text-2xs text-muted">{cardId}</span>
             )}
           </div>
           <SheetDescription>

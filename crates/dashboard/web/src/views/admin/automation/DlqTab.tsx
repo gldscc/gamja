@@ -101,12 +101,12 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
             ) : (
               paged.rows.map((entry) => (
                 <TableRow key={entry.entry_id}>
-                  <TableCell className="font-mono-gamja text-xs">{entry.entry_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{entry.hook_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">{entry.entry_id}</TableCell>
+                  <TableCell className="font-code text-xs">{entry.hook_id}</TableCell>
+                  <TableCell className="font-code text-xs">
                     {entry.event?.type || entry.event?.event_type || '-'}
                   </TableCell>
-                  <TableCell className="font-mono-gamja tabular-nums">
+                  <TableCell className="tabular-nums">
                     {number(entry.attempts)}
                   </TableCell>
                   <TableCell className="max-w-xs truncate text-xs text-danger-strong">

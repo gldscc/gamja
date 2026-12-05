@@ -129,7 +129,7 @@ export function ShieldPolicyCard({
                 max={field.max}
                 value={policyDraft[field.key]}
                 onChange={(e) => onPatchPolicy({ [field.key]: field.parse(e.target.value) })}
-                className="font-mono-gamja"
+                className="font-code"
                 aria-label={field.label}
               />
             </div>
@@ -150,7 +150,7 @@ export function ShieldPolicyCard({
               value={exemptPrincipalsText}
               onChange={(e) => onChangeExemptPrincipals(e.target.value)}
               placeholder="svc:backup, user:importer"
-              className="font-mono-gamja"
+              className="font-code"
               aria-label={t('shield.exempt_principals')}
             />
             <p className="text-2xs text-subtle">{t('shield.exempt_principals_hint')}</p>
@@ -168,7 +168,7 @@ export function ShieldPolicyCard({
               value={exemptBucketsText}
               onChange={(e) => onChangeExemptBuckets(e.target.value)}
               placeholder="cold-archive, staging-tmp"
-              className="font-mono-gamja"
+              className="font-code"
               aria-label={t('shield.exempt_buckets')}
             />
             <p className="text-2xs text-subtle">{t('shield.exempt_buckets_hint')}</p>

@@ -59,8 +59,8 @@ export function PendingUploadsCard({
         <TableBody>
           {pendingUploads.map((sess) => (
             <TableRow key={sess.id}>
-              <TableCell className="font-mono-gamja text-xs">{sess.path}</TableCell>
-              <TableCell className="font-mono-gamja text-xs tabular-nums">
+              <TableCell className="font-code text-xs">{sess.path}</TableCell>
+              <TableCell className="text-xs tabular-nums">
                 {byteText(sess.source.size)}
               </TableCell>
               <TableCell className="text-right">

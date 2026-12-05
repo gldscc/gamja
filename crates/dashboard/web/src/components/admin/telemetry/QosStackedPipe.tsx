@@ -30,7 +30,7 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
               <span className={cn('h-2 w-2 rounded-xs', lane.dotClass)} />
               <span>{lane.label}</span>
             </div>
-            <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
               {compact(lane.value)} <span className="text-2xs font-normal text-muted">({number(lane.pct, 0)}%)</span>
             </div>
           </div>
@@ -39,7 +39,7 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
 
       <div className="flex items-center justify-between border-t border-line-soft pt-2.5 text-xs">
         <span className="text-muted">QUIC Transport Share</span>
-        <span className="font-mono-gamja font-semibold tabular-nums text-ink">
+        <span className="font-semibold tabular-nums text-ink">
           {number(qos.quic_pct, 1)}%
         </span>
       </div>
@@ -47,7 +47,7 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
         <span className="text-muted">Credit Stalls</span>
         <span
           className={cn(
-            'font-mono-gamja font-semibold tabular-nums',
+            'font-semibold tabular-nums',
             qos.credit_stalls > 0 ? 'text-warn-ink' : 'text-ink',
           )}
         >

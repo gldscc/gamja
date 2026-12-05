@@ -31,7 +31,7 @@ export function ErrorState({ error, subject, onRetry, retrying, className }: Err
       <div className="max-w-md text-xs text-danger-strong">
         {loadErrorDetail(error)}
         {error instanceof ApiError && (
-          <span className="ml-1 font-mono-gamja text-2xs">(HTTP {error.status})</span>
+          <span className="ml-1 tabular-nums text-2xs">(HTTP {error.status})</span>
         )}
       </div>
       {onRetry && (

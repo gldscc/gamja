@@ -75,20 +75,20 @@ export function VectorResultsPanel({
             ) : (
               pagedVecHits.rows.map((hit, idx) => (
                 <TableRow key={`${pagedVecHits.window.start + idx}`}>
-                  <TableCell className="font-mono-gamja tabular-nums">
+                  <TableCell className="tabular-nums">
                     #{pagedVecHits.window.start + idx + 1}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">
                     {formatTableKey(hit.key, USER_TABLE_KEY_FORMAT)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
+                  <TableCell className="text-xs tabular-nums text-muted">
                     {hit.dense_rank != null ? `#${hit.dense_rank}` : '-'} /{' '}
                     {hit.sparse_rank != null ? `#${hit.sparse_rank}` : '-'}
                   </TableCell>
-                  <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-muted">
+                  <TableCell className="max-w-xs truncate font-code text-xs text-muted">
                     {hit.item ? JSON.stringify(hit.item) : '-'}
                   </TableCell>
                 </TableRow>
@@ -147,7 +147,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-code text-2xs text-ink">
             {boto3Snippet}
           </pre>
         </CardContent>
@@ -170,7 +170,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-code text-2xs text-ink">
             {ragSnippet}
           </pre>
         </CardContent>

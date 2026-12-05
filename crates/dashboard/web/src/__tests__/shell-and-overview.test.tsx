@@ -277,6 +277,17 @@ describe('PaginationBar', () => {
     expect(screen.queryByText('item-6')).toBeNull();
   });
 
+  it('hides itself when every row fits at the smallest page size', () => {
+    const noop = () => undefined;
+    const { rerender } = render(
+      <PaginationBar total={5} page={1} pageSize={10} onPageChange={noop} onPageSizeChange={noop} />,
+    );
+    expect(screen.queryByRole('navigation', { name: 'Table pagination' })).toBeNull();
+
+    rerender(<PaginationBar total={6} page={1} pageSize={10} onPageChange={noop} onPageSizeChange={noop} />);
+    expect(screen.getByRole('navigation', { name: 'Table pagination' })).toBeInTheDocument();
+  });
+
   it('ViewErrorBoundary catches view errors, retries cleanly, and resets on route key change', async () => {
     const user = userEvent.setup();
     const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});

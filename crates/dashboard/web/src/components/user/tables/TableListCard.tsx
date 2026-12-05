@@ -153,22 +153,22 @@ export function TableListCard({
                     <button
                       type="button"
                       onClick={() => onSelectTableName(tbl.name)}
-                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                      className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
                     >
                       <Database className="h-3.5 w-3.5 text-muted" />
                       <span>{tbl.name}</span>
                       <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">
                     {tbl.partition_key.name} ({tbl.partition_key.kind})
                     {tbl.sort_key ? ` / ${tbl.sort_key.name} (${tbl.sort_key.kind})` : ''}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
+                  <TableCell className="text-xs tabular-nums text-muted">
                     {tbl.vector_indexes.length} dense · {tbl.sparse_indexes.length} sparse ·{' '}
                     {tbl.multi_vector_indexes.length} mv
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {compact(tbl.metrics.item_count)} / {byteText(tbl.metrics.total_bytes)}
                   </TableCell>
                   <TableCell className="text-right">

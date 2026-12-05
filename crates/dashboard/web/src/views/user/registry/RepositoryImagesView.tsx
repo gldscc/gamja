@@ -93,7 +93,7 @@ export function RepositoryImagesView({
             {t('user.registry', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
-          <span className="font-mono-gamja font-semibold text-ink">{selectedRepo}</span>
+          <span className="font-code font-semibold text-ink">{selectedRepo}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -151,19 +151,19 @@ export function RepositoryImagesView({
                     <button
                       type="button"
                       onClick={() => onSelectRef(img.reference)}
-                      className="inline-flex items-center gap-1.5 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                      className="inline-flex items-center gap-1.5 font-code text-xs font-medium text-ink hover:underline"
                     >
                       <span>{img.reference}</span>
                       <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
-                  <TableCell className="max-w-[200px] truncate font-mono-gamja text-xs text-muted">
+                  <TableCell className="max-w-[200px] truncate font-code text-xs text-muted">
                     {img.digest}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="font-code text-xs text-muted">
                     {img.media_type}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {byteText(img.manifest_bytes)}
                   </TableCell>
                   <TableCell className="text-right">
@@ -238,7 +238,7 @@ export function RepositoryImagesView({
                   <span>Copy</span>
                 </Button>
               </div>
-              <pre className="overflow-x-auto font-mono-gamja text-2xs text-ink">
+              <pre className="overflow-x-auto font-code text-2xs text-ink">
                 {item.cmd}
               </pre>
             </div>

@@ -48,7 +48,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">S3 Buckets</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.bucket_logical_bytes)}
             </div>
           </CardContent>
@@ -56,7 +56,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">Tables</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(tm?.total_bytes)}
             </div>
           </CardContent>
@@ -64,7 +64,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">CSI Volumes</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(nodeSnap?.volume.committed_bytes)}
             </div>
           </CardContent>
@@ -72,7 +72,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">OCI Registry</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.registry_logical_bytes)}
             </div>
           </CardContent>
@@ -80,7 +80,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">NFS / WebDAV</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.share_logical_bytes)}
             </div>
           </CardContent>
@@ -88,7 +88,7 @@ export function StorageSpacesSection({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-xs text-muted">Total Logical</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.total_logical_bytes)}
             </div>
           </CardContent>
@@ -138,15 +138,15 @@ export function StorageSpacesSection({
               ) : (
                 pagedSpaces.rows.map((sp) => (
                   <TableRow key={`${sp.kind}-${sp.id}`}>
-                    <TableCell className="font-mono-gamja font-medium">{sp.name}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs uppercase">{sp.kind}</TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="font-code font-medium">{sp.name}</TableCell>
+                    <TableCell className="font-code text-xs uppercase">{sp.kind}</TableCell>
+                    <TableCell className="tabular-nums">
                       {byteText(sp.logical_bytes)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {byteText(sp.stored_bytes)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {number(sp.item_count)}
                     </TableCell>
                     <TableCell>

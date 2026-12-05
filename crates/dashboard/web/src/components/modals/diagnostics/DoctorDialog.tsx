@@ -25,7 +25,7 @@ function DoctorSummaryTile({
   return (
     <div className="rounded-lg border border-line bg-canvas p-2.5">
       <div className="text-muted">{label}</div>
-      <div className={`mt-0.5 font-mono-gamja font-semibold ${valueClassName}`}>{value}</div>
+      <div className={`mt-0.5 tabular-nums font-semibold ${valueClassName}`}>{value}</div>
     </div>
   );
 }
@@ -136,17 +136,17 @@ export function DoctorDialog({
                       ) : (
                         <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" />
                       )}
-                      <span className="font-mono-gamja font-semibold text-ink">
+                      <span className="font-code font-semibold text-ink">
                         {item.id}
                       </span>
                     </div>
-                    <span className="font-mono-gamja text-2xs uppercase text-muted">
+                    <span className="font-code text-2xs uppercase text-muted">
                       {item.category}
                     </span>
                   </div>
                   <div className="mt-1 text-ink">{item.summary}</div>
                   {item.remediation && (
-                    <div className="mt-1 font-mono-gamja text-2xs text-muted">
+                    <div className="mt-1 text-2xs text-muted">
                       {item.remediation}
                     </div>
                   )}

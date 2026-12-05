@@ -193,17 +193,17 @@ export function RepositoryListView({
                       <button
                         type="button"
                         onClick={() => onSelectRepo(repo)}
-                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                        className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
                       >
                         <Package className="h-3.5 w-3.5 text-muted" />
                         <span>{repo}</span>
                         <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums">
+                    <TableCell className="text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs text-muted">
+                    <TableCell className="font-code text-xs text-muted">
                       {repoData?.endpoint || '-'}
                     </TableCell>
                     <TableCell className="text-right">

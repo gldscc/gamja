@@ -47,7 +47,7 @@ function Stat({ label, value, bad }: { label: string; value: string; bad?: boole
   return (
     <div className="min-w-0">
       <div className="text-2xs font-medium text-muted">{label}</div>
-      <div className={cn('font-mono-gamja text-sm font-semibold tabular-nums', bad ? 'text-danger-strong' : 'text-ink')}>
+      <div className={cn('text-sm font-semibold tabular-nums', bad ? 'text-danger-strong' : 'text-ink')}>
         {value}
       </div>
     </div>

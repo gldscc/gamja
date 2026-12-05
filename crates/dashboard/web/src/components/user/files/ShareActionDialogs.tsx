@@ -154,7 +154,7 @@ export function ShareActionDialogs({
                 <Input
                   value={newShareMode}
                   onChange={(e) => setNewShareMode(e.target.value)}
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
             </div>

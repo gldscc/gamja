@@ -43,7 +43,7 @@ export function SamlProviderCard({
             value={saml.idp_metadata_url}
             onChange={(e) => onChange((prev) => ({ ...prev, idp_metadata_url: e.target.value }))}
             placeholder="https://idp.example.com/saml/metadata"
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
 
@@ -55,7 +55,7 @@ export function SamlProviderCard({
             onChange={(e) => onChange((prev) => ({ ...prev, idp_metadata_xml: e.target.value }))}
             placeholder="<EntityDescriptor ...>"
             spellCheck={false}
-            className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono-gamja text-xs text-ink placeholder:text-subtle transition-gamja-fast focus:border-ink focus:outline-none"
+            className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-code text-xs text-ink placeholder:text-subtle transition-gamja-fast focus:border-ink focus:outline-none"
           />
         </div>
 
@@ -65,7 +65,7 @@ export function SamlProviderCard({
             value={saml.sp_entity_id}
             onChange={(e) => onChange((prev) => ({ ...prev, sp_entity_id: e.target.value }))}
             placeholder="https://console.example.com/auth/saml/metadata"
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
 
@@ -75,7 +75,7 @@ export function SamlProviderCard({
             <Input
               readOnly
               value={saml.acs_url}
-              className="bg-canvas font-mono-gamja"
+              className="bg-canvas font-code"
             />
             <Button
               type="button"

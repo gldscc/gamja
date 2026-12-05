@@ -18,7 +18,7 @@ export function CapacityWaterfallSvg({ waterfall }: { waterfall: CapacityWaterfa
     <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs">
         <span className="text-muted">Data Reduction Pipeline</span>
-        <span className="font-mono-gamja font-semibold tabular-nums text-ink">
+        <span className="font-semibold tabular-nums text-ink">
           Net {reduction}
         </span>
       </div>
@@ -32,7 +32,7 @@ export function CapacityWaterfallSvg({ waterfall }: { waterfall: CapacityWaterfa
                 <rect x="0" y="1" width="260" height="10" rx="3" className="fill-soft" />
                 <rect x="0" y="1" width={widthPx} height="10" rx="3" className={stage.fillClass} />
               </svg>
-              <span className="text-right font-mono-gamja tabular-nums text-ink">
+              <span className="text-right tabular-nums text-ink">
                 {byteText(stage.value)}
               </span>
             </div>
@@ -81,13 +81,13 @@ export function DonutRingGauge({
           x="48"
           y="52"
           textAnchor="middle"
-          className="fill-ink font-mono-gamja text-sm font-semibold"
+          className="fill-ink tabular-nums text-sm font-semibold"
         >
           {centerText}
         </text>
       </svg>
       <div className="mt-1.5 text-xs font-medium text-ink">{label}</div>
-      <div className="font-mono-gamja text-2xs tabular-nums text-muted">{detailText}</div>
+      <div className="text-2xs tabular-nums text-muted">{detailText}</div>
     </div>
   );
 }
@@ -113,7 +113,7 @@ export function WorkloadMixBar({ mix }: { mix: WorkloadMix }) {
     <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs">
         <span className="font-medium text-ink">Workload Mix</span>
-        <span className="font-mono-gamja tabular-nums text-muted">
+        <span className="tabular-nums text-muted">
           {byteText(mix.s3 + mix.table + mix.csi + mix.oci_nfs)} total
         </span>
       </div>
@@ -134,7 +134,7 @@ export function WorkloadMixBar({ mix }: { mix: WorkloadMix }) {
                 </svg>
                 {it.label}
               </span>
-              <span className="font-mono-gamja tabular-nums font-medium text-ink">
+              <span className="tabular-nums font-medium text-ink">
                 {number(pct, 0)}%
               </span>
             </div>

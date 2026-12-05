@@ -82,11 +82,11 @@ export function TableCard({
               <TableRow key={h.id}>
                 <TableCell>
                   <div className="font-medium text-ink">{h.name}</div>
-                  <div className="font-mono-gamja text-2xs text-muted">{h.id}</div>
+                  <div className="font-code text-2xs text-muted">{h.id}</div>
                 </TableCell>
-                <TableCell className="font-mono-gamja text-xs">{h.preset}</TableCell>
-                <TableCell className="max-w-xs truncate font-mono-gamja text-xs">{h.url}</TableCell>
-                <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-muted">
+                <TableCell className="font-code text-xs">{h.preset}</TableCell>
+                <TableCell className="max-w-xs truncate font-code text-xs">{h.url}</TableCell>
+                <TableCell className="max-w-xs truncate font-code text-xs text-muted">
                   {h.filter?.event_types?.length ? h.filter.event_types.join(', ') : '*'}
                 </TableCell>
                 <TableCell>

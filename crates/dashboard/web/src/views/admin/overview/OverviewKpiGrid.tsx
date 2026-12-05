@@ -36,13 +36,13 @@ function OverviewKpiCard({
           </div>
           <div
             className={cn(
-              'mt-1 font-mono-gamja text-xl font-semibold tabular-nums',
+              'mt-1 text-xl font-semibold tabular-nums',
               reported ? 'text-ink' : 'text-subtle',
             )}
           >
             {reported ? value : MISSING_VALUE}
           </div>
-          <div className="mt-1 truncate font-mono-gamja text-2xs tabular-nums text-muted">
+          <div className="mt-1 truncate text-2xs tabular-nums text-muted">
             {reported ? subtitle : t('state.not_reported')}
           </div>
         </div>

@@ -61,7 +61,6 @@ export function useBucketsView({
   const [bucketSummary, setBucketSummary] = React.useState<BucketQuotaIlmSummary | null>(null);
 
   const [mountOpen, setMountOpen] = React.useState(false);
-  const [mountTargetBucket, setMountTargetBucket] = React.useState<string | null>(null);
   const bucketsReq = useLatestRequest();
   const objectsReq = useLatestRequest();
   const summaryReq = useLatestRequest();
@@ -207,11 +206,6 @@ export function useBucketsView({
     void loadObjects(selectedBucket, nextPrefix);
   }
 
-  function openMountForBucket(name: string) {
-    setMountTargetBucket(name);
-    setMountOpen(true);
-  }
-
   return {
     buckets,
     containers,
@@ -245,8 +239,6 @@ export function useBucketsView({
     bucketSummary,
     mountOpen,
     setMountOpen,
-    mountTargetBucket,
-    openMountForBucket,
     loadBuckets,
     loadObjects,
     navigatePrefix,

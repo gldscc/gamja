@@ -109,7 +109,7 @@ export function HookCreateSheet({
                 value={id}
                 onChange={(e) => setId(e.target.value)}
                 placeholder="ops-pagerduty-primary"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
 
@@ -172,7 +172,7 @@ export function HookCreateSheet({
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://hooks.example.com/services/..."
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
 
@@ -185,7 +185,7 @@ export function HookCreateSheet({
                 value={eventFilter}
                 onChange={(e) => setEventFilter(e.target.value)}
                 placeholder="io.gamja.node.fenced, io.gamja.scrub.mismatch"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
 
@@ -201,7 +201,7 @@ export function HookCreateSheet({
                   max={86400}
                   value={dedupSecs}
                   onChange={(e) => setDedupSecs(e.target.value)}
-                  className="font-mono-gamja tabular-nums"
+                  className="font-code tabular-nums"
                 />
               </div>
 

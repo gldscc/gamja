@@ -134,11 +134,11 @@ export function IlmPolicyCard({
                         : '-';
                   return (
                     <TableRow key={pol.policy_id}>
-                      <TableCell className="font-mono-gamja font-medium">
+                      <TableCell className="font-code font-medium">
                         {pol.policy_id}
                       </TableCell>
-                      <TableCell className="font-mono-gamja text-xs">{pol.dataset}</TableCell>
-                      <TableCell className="font-mono-gamja text-xs">
+                      <TableCell className="font-code text-xs">{pol.dataset}</TableCell>
+                      <TableCell className="tabular-nums text-xs">
                         {actionLabel} ({rules.length})
                       </TableCell>
                       <TableCell>
@@ -178,7 +178,7 @@ export function IlmPolicyCard({
                   value={ilmPolicyId}
                   onChange={(e) => setIlmPolicyId(e.target.value)}
                   placeholder="logs-cold-tier"
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="space-y-1.5">
@@ -188,7 +188,7 @@ export function IlmPolicyCard({
                   value={ilmDataset}
                   onChange={(e) => setIlmDataset(e.target.value)}
                   placeholder="telemetry-bucket"
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="space-y-1.5">
@@ -197,7 +197,7 @@ export function IlmPolicyCard({
                   value={ilmPrefix}
                   onChange={(e) => setIlmPrefix(e.target.value)}
                   placeholder="logs/"
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -223,7 +223,7 @@ export function IlmPolicyCard({
                     min={1}
                     value={ilmDays}
                     onChange={(e) => setIlmDays(e.target.value)}
-                    className="font-mono-gamja tabular-nums"
+                    className="font-code tabular-nums"
                   />
                 </div>
               </div>

@@ -67,7 +67,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="h-4 w-4 text-accent" />
           <CardTitle>BLAKE3 Tamper-Evident Audit Chain</CardTitle>
-          <span className="font-mono-gamja text-xs text-muted">
+          <span className="font-code text-xs text-muted">
             Head #{number(auditHeadSeq)} · {auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-'}
           </span>
         </div>
@@ -140,19 +140,19 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             ) : (
               pagedAudit.rows.map((entry) => (
                 <TableRow key={entry.seq}>
-                  <TableCell className="font-mono-gamja tabular-nums">#{entry.seq}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="tabular-nums">#{entry.seq}</TableCell>
+                  <TableCell className="tabular-nums text-xs">
                     {utcTimestamp(entry.timestamp_ms)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">
                     {entry.actor ?? '-'} ({entry.actor_role ?? '-'})
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{entry.action ?? '-'}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{entry.target ?? '-'}</TableCell>
+                  <TableCell className="font-code text-xs">{entry.action ?? '-'}</TableCell>
+                  <TableCell className="font-code text-xs">{entry.target ?? '-'}</TableCell>
                   <TableCell>
                     <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="font-code text-xs text-muted">
                     {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}
                   </TableCell>
                 </TableRow>

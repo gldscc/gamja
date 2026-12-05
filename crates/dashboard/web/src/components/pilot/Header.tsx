@@ -49,7 +49,7 @@ export function Header({
         {attachedTarget && (
           <span className="inline-flex min-w-0 items-center gap-1 text-2xs text-rail-secondary">
             <span aria-hidden className="text-rail-muted">·</span>
-            <span className="truncate font-mono-gamja">{attachedTarget.id}</span>
+            <span className="truncate font-code">{attachedTarget.id}</span>
             <button
               type="button"
               onClick={onClearAttachedTarget}
@@ -149,7 +149,7 @@ export function PilotDecisionBar({
           )}
         >
           <span>{t('decision_ai.breaker_label', undefined, locale)}</span>
-          <span className="font-mono-gamja font-medium tabular-nums text-ink-2">{`${breaker.count} / ${breaker.limit}`}</span>
+          <span className="font-medium tabular-nums text-ink-2">{`${breaker.count} / ${breaker.limit}`}</span>
         </span>
       </div>
       {modeError && (

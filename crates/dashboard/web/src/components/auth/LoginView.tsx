@@ -163,7 +163,7 @@ export function LoginView({
                     value="admin"
                     readOnly
                     autoComplete="username"
-                    className="bg-canvas font-mono-gamja text-muted"
+                    className="bg-canvas font-code text-muted"
                   />
                 </div>
 

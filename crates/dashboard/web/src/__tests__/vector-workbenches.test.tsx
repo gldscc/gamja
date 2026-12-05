@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
@@ -380,7 +380,8 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
     expect(
       screen.getByText('Run a vector or hybrid query to inspect results.'),
     ).toBeInTheDocument();
-    const pagination = screen.getByRole('navigation', { name: 'User vector hits pagination' });
-    expect(within(pagination).getByText('0 / 0')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('navigation', { name: 'User vector hits pagination' }),
+    ).not.toBeInTheDocument();
   });
 });

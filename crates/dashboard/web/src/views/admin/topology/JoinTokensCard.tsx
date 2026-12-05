@@ -51,12 +51,12 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
             ) : (
               paged.rows.map((tok) => (
                 <TableRow key={tok.token_id}>
-                  <TableCell className="font-mono-gamja">{tok.token_id}</TableCell>
-                  <TableCell className="font-mono-gamja">{tok.role}</TableCell>
-                  <TableCell className="font-mono-gamja tabular-nums">
+                  <TableCell className="font-code">{tok.token_id}</TableCell>
+                  <TableCell className="font-code">{tok.role}</TableCell>
+                  <TableCell className="tabular-nums">
                     {number(tok.used_count)} / {number(tok.max_uses)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="tabular-nums text-xs">
                     {utcTimestamp(tok.expires_at_ms)}
                   </TableCell>
                   <TableCell>

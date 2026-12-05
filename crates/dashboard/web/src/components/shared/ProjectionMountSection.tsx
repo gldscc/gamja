@@ -16,6 +16,8 @@ export interface ProjectionMountSectionProps {
   defaultTarget?: ProjectionMountTarget | null;
   mountOpen: boolean;
   onMountOpenChange: (open: boolean) => void;
+  /** Adds a Mount button for `defaultTarget` to the status card header. */
+  showMountAction?: boolean;
 }
 
 export function ProjectionMountSection({
@@ -25,6 +27,7 @@ export function ProjectionMountSection({
   defaultTarget,
   mountOpen,
   onMountOpenChange,
+  showMountAction = false,
 }: ProjectionMountSectionProps) {
   const state = useProjectionMount({
     csrfToken,
@@ -47,6 +50,7 @@ export function ProjectionMountSection({
         onPageSizeChange={state.setPageSize}
         onCopyExportPath={state.copyExportPath}
         onUnmount={(id) => void state.handleUnmount(id)}
+        onMount={showMountAction ? () => onMountOpenChange(true) : undefined}
       />
 
       <ProjectionMountDialog

@@ -72,14 +72,14 @@ export function OutboxStreamCard({
                     : ev.source || '-';
                 return (
                   <TableRow key={rec.seq}>
-                    <TableCell className="font-mono-gamja tabular-nums">#{rec.seq}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="tabular-nums">#{rec.seq}</TableCell>
+                    <TableCell className="tabular-nums text-xs">
                       {utcTimestamp(ts)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code text-xs">
                       {ev.type || ev.event_type || '-'}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code text-xs">
                       {ev.subject || '-'}
                     </TableCell>
                     <TableCell>

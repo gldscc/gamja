@@ -101,7 +101,7 @@ export function ShareDirectoryPanel({
                 <button
                   type="button"
                   onClick={() => onNavigatePath(subPath)}
-                  className="rounded px-1.5 py-0.5 font-mono-gamja text-ink hover:bg-soft"
+                  className="rounded px-1.5 py-0.5 font-code text-ink hover:bg-soft"
                 >
                   {part}
                 </button>
@@ -158,7 +158,7 @@ export function ShareDirectoryPanel({
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-medium text-ink">{uploadStatusText}</span>
               <div className="flex items-center gap-2">
-                <span className="font-mono-gamja tabular-nums text-muted">
+                <span className="tabular-nums text-muted">
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
@@ -190,7 +190,7 @@ export function ShareDirectoryPanel({
               onChange={(e) => onPathInputChange(e.target.value)}
               placeholder="Directory path..."
               aria-label="Directory path"
-              className="w-56 font-mono-gamja text-xs"
+              className="w-56 font-code text-xs"
             />
             <Button type="submit" variant="secondary" size="sm">
               Open
@@ -225,26 +225,26 @@ export function ShareDirectoryPanel({
                         <button
                           type="button"
                           onClick={() => onNavigatePath(fullPath)}
-                          className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                          className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
                         >
                           <Folder className="h-3.5 w-3.5 text-muted" />
                           <span>{entry.name}/</span>
                           <ChevronRight className="h-3.5 w-3.5 text-muted" />
                         </button>
                       ) : (
-                        <span className="inline-flex items-center gap-2 font-mono-gamja text-xs text-ink">
+                        <span className="inline-flex items-center gap-2 font-code text-xs text-ink">
                           <FileText className="h-3.5 w-3.5 text-muted" />
                           <span>{entry.name}</span>
                         </span>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums">
+                    <TableCell className="text-xs tabular-nums">
                       {entry.kind === 'directory' ? '-' : byteText(entry.size)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
+                    <TableCell className="text-xs tabular-nums text-muted">
                       {formatUnixUtc(entry.modified_unix_seconds)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
+                    <TableCell className="font-code text-xs tabular-nums text-muted">
                       {(entry.mode & 0o7777).toString(8)} / {entry.uid} / {entry.gid}
                     </TableCell>
                     <TableCell className="text-right">

@@ -60,7 +60,7 @@ export function AutoRagPolicySheet({
                 value={form.policyId}
                 onChange={(e) => onPatch({ policyId: e.target.value })}
                 placeholder="docs-bm25"
-                className="font-mono-gamja text-xs"
+                className="font-code text-xs"
               />
             </div>
 
@@ -74,7 +74,7 @@ export function AutoRagPolicySheet({
                   value={form.sourceBucket}
                   onChange={(e) => onPatch({ sourceBucket: e.target.value })}
                   placeholder="knowledge-base"
-                  className="font-mono-gamja text-xs"
+                  className="font-code text-xs"
                 />
               </div>
               <div className="space-y-1">
@@ -85,7 +85,7 @@ export function AutoRagPolicySheet({
                   value={form.prefixFilter}
                   onChange={(e) => onPatch({ prefixFilter: e.target.value })}
                   placeholder="docs/"
-                  className="font-mono-gamja text-xs"
+                  className="font-code text-xs"
                 />
               </div>
             </div>
@@ -99,7 +99,7 @@ export function AutoRagPolicySheet({
                 value={form.targetTable}
                 onChange={(e) => onPatch({ targetTable: e.target.value })}
                 placeholder="rag_chunks"
-                className="font-mono-gamja text-xs"
+                className="font-code text-xs"
               />
             </div>
 
@@ -134,7 +134,7 @@ export function AutoRagPolicySheet({
                   max={4096}
                   value={form.chunkTokens}
                   onChange={(e) => onPatch({ chunkTokens: e.target.value })}
-                  className="font-mono-gamja text-xs tabular-nums"
+                  className="font-code text-xs tabular-nums"
                 />
               </div>
               <div className="space-y-1">
@@ -147,7 +147,7 @@ export function AutoRagPolicySheet({
                   max={4095}
                   value={form.chunkOverlap}
                   onChange={(e) => onPatch({ chunkOverlap: e.target.value })}
-                  className="font-mono-gamja text-xs tabular-nums"
+                  className="font-code text-xs tabular-nums"
                 />
               </div>
             </div>

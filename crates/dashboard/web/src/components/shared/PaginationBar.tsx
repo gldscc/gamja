@@ -63,6 +63,8 @@ export function PaginationBar({
   className,
 }: PaginationBarProps) {
   const win = computePageWindow(total, page, pageSize);
+  // Nothing to page through or resize: every row fits even at the smallest page size.
+  if (win.pages === 1 && win.total <= Math.min(...pageSizeOptions)) return null;
   const rangeLabel = win.total > 0 ? `${win.start + 1}-${win.end} / ${win.total}` : '0 / 0';
 
   return (
@@ -74,7 +76,7 @@ export function PaginationBar({
       )}
     >
       <div className="flex items-center gap-3">
-        <span className="font-mono-gamja tabular-nums text-ink">{rangeLabel}</span>
+        <span className="font-code tabular-nums text-ink">{rangeLabel}</span>
         <div className="flex items-center gap-1.5">
           <span>{t('pagination.rows')}</span>
           <Select
@@ -127,7 +129,7 @@ export function PaginationBar({
           <ChevronLeft className="h-3.5 w-3.5" />
           <span>Prev</span>
         </Button>
-        <span className="px-2 font-mono-gamja tabular-nums text-ink">
+        <span className="px-2 tabular-nums text-ink">
           {t('pagination.page_of', { page: win.page, pages: win.pages })}
         </span>
         <Button

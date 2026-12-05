@@ -101,7 +101,7 @@ export function MicroStoreHeatmap({
   return (
     <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-mono-gamja tabular-nums text-muted">
+        <span className="tabular-nums text-muted">
           {activeCount} / 64 Micro-Stores active
         </span>
         <div className="flex items-center gap-2.5 text-2xs text-muted">
@@ -144,7 +144,7 @@ export function MicroStoreHeatmap({
                 />
               </TooltipTrigger>
               <TooltipContent>
-                <div className="space-y-0.5 font-mono-gamja tabular-nums">
+                <div className="space-y-0.5 font-code tabular-nums">
                   <div className="font-semibold">{cell.id}</div>
                   <div>Latency: {latency(cell.latency_ms)} ms</div>
                   <div>Pressure: {number(cell.pressure_pct, 1)}%</div>

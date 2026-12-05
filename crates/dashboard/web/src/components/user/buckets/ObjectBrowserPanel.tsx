@@ -31,8 +31,6 @@ export interface ObjectBrowserPanelProps {
   onDiscardUpload: (session: UploadSession) => Promise<void>;
   s3Endpoint: string | null;
   locale: Locale;
-  onBackToBuckets: () => void;
-  onMountBucket: () => void;
   onOpenMkdir: () => void;
   onRefresh: () => Promise<void>;
   onCopyObject: (obj: BucketObject) => void;
@@ -58,8 +56,6 @@ export function ObjectBrowserPanel({
   onDiscardUpload,
   s3Endpoint,
   locale,
-  onBackToBuckets,
-  onMountBucket,
   onOpenMkdir,
   onRefresh,
   onCopyObject,
@@ -96,9 +92,7 @@ export function ObjectBrowserPanel({
         uploadProgress={uploadProgress}
         uploadStatusText={uploadStatusText}
         locale={locale}
-        onBackToBuckets={onBackToBuckets}
         onNavigatePrefix={onNavigatePrefix}
-        onMountBucket={onMountBucket}
         onOpenMkdir={onOpenMkdir}
         onUploadFile={onUploadFile}
         onCancelUpload={onCancelUpload}
@@ -120,7 +114,7 @@ export function ObjectBrowserPanel({
               onChange={(e) => onPrefixInputChange(e.target.value)}
               placeholder="Filter by key prefix..."
               aria-label="Key prefix"
-              className="w-56 font-mono-gamja text-xs"
+              className="w-56 font-code text-xs"
             />
             <Button type="submit" variant="secondary" size="sm">
               Search
@@ -184,7 +178,7 @@ export function ObjectBrowserPanel({
             </Button>
           </CardHeader>
           <CardContent>
-            <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-xs text-ink">
+            <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-code text-xs text-ink">
               {`aws --endpoint-url '${s3Endpoint}' s3 ls 's3://${selectedBucket}/'`}
             </pre>
           </CardContent>

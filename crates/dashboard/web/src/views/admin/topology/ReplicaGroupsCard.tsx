@@ -57,17 +57,17 @@ export function ReplicaGroupsCard({
             ) : (
               paged.rows.map((grp) => (
                 <TableRow key={grp.group_id}>
-                  <TableCell className="font-mono-gamja font-medium">{grp.group_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code font-medium">{grp.group_id}</TableCell>
+                  <TableCell className="font-code text-xs">
                     {grp.leader_node_id || grp.leader_replica || '-'}
                   </TableCell>
-                  <TableCell className="font-mono-gamja tabular-nums">
+                  <TableCell className="tabular-nums">
                     {number(grp.term)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja tabular-nums">
+                  <TableCell className="tabular-nums">
                     {grp.members.filter((m) => m.reachable).length} / {number(grp.quorum_size)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">
                     {grp.erasure || defaultErasureLayout}
                   </TableCell>
                   <TableCell>

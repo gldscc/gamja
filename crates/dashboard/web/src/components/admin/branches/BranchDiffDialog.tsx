@@ -56,7 +56,7 @@ export function BranchDiffDialog({
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <Select value={target} onValueChange={onTargetChange}>
-              <SelectTrigger className="w-56 font-mono-gamja text-xs" aria-label="Diff target branch">
+              <SelectTrigger className="w-56 font-code text-xs" aria-label="Diff target branch">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -88,9 +88,9 @@ export function BranchDiffDialog({
                 <TableBody>
                   {entries.map((entry) => (
                     <TableRow key={entry.key_hex}>
-                      <TableCell className="font-mono-gamja text-xs">{entry.key_hex}</TableCell>
-                      <TableCell className="font-mono-gamja text-xs uppercase">{entry.kind}</TableCell>
-                      <TableCell className="font-mono-gamja text-xs tabular-nums">
+                      <TableCell className="font-code text-xs">{entry.key_hex}</TableCell>
+                      <TableCell className="font-code text-xs uppercase">{entry.kind}</TableCell>
+                      <TableCell className="text-xs tabular-nums">
                         {entry.source_size ?? '-'} / {entry.target_size ?? '-'}
                       </TableCell>
                     </TableRow>

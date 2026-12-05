@@ -62,7 +62,7 @@ export function ManifestDetailView({
             {selectedRepo}
           </Button>
           <span className="text-muted">/</span>
-          <span className="font-mono-gamja font-semibold text-ink">{selectedRef}</span>
+          <span className="font-code font-semibold text-ink">{selectedRef}</span>
         </div>
         {canDelete && (
           <Button
@@ -83,21 +83,21 @@ export function ManifestDetailView({
         <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <div>
             <div className="text-muted">Digest</div>
-            <div className="mt-0.5 break-all font-mono-gamja text-ink">{m.image.digest}</div>
+            <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
           </div>
           <div>
             <div className="text-muted">Media Type</div>
-            <div className="mt-0.5 font-mono-gamja text-ink">{m.image.media_type}</div>
+            <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
           </div>
           <div>
             <div className="text-muted">Image Size / Manifest Size</div>
-            <div className="mt-0.5 font-mono-gamja tabular-nums text-ink">
+            <div className="mt-0.5 tabular-nums text-ink">
               {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
             </div>
           </div>
           <div>
             <div className="text-muted">Created</div>
-            <div className="mt-0.5 font-mono-gamja text-ink">{m.created || '-'}</div>
+            <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
           </div>
         </CardContent>
       </Card>
@@ -124,11 +124,11 @@ export function ManifestDetailView({
             ) : (
               pagedLayers.rows.map((layer) => (
                 <TableRow key={layer.digest}>
-                  <TableCell className="font-mono-gamja text-xs">{layer.digest}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="font-code text-xs">{layer.digest}</TableCell>
+                  <TableCell className="text-xs tabular-nums">
                     {byteText(layer.size)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="font-code text-xs text-muted">
                     {layer.media_type}
                   </TableCell>
                 </TableRow>
