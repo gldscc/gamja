@@ -13,6 +13,7 @@ mod events_hooks;
 mod ops;
 mod projection;
 mod shield;
+mod sse_hub;
 pub mod user;
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
-    ops_proxy::OpsProxyService,
+    ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
     user_ops::UserOpsService,
 };
 use auth::{Authority, http::HttpReply};
@@ -47,6 +48,12 @@ use codec::{
     RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, parse_as_of_header,
     parse_branch_header, read_json_body, reject_as_of_for_unsupported_endpoint,
 };
+
+/// Maximum concurrent Console HTTP/1.1 TCP connections.
+///
+/// Raised from `64` to `512` so `MAX_SSE_SUBSCRIBERS = 128` (`<= 25%`) can never starve
+/// normal Console REST and login traffic.
+pub(super) const MAX_CONSOLE_CONNS: usize = 512;
 
 pub struct RouterConfig {
     pub public_origin: String,
@@ -125,12 +132,17 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, mut stopping) = watch::channel(false);
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = Arc::new(Semaphore::new(MAX_CONSOLE_CONNS));
+    let sse_hub = Arc::new(sse_hub::OutboxSseHub::new(
+        Arc::clone(&ops) as Arc<dyn OpsEventsBackend>,
+        stopping.clone(),
+    ));
     let ctx = Arc::new(RouterState {
         authority,
         auth_ops,
         autopilot,
         ops,
+        sse_hub,
         shield,
         user_ops,
         cfg,
@@ -141,7 +153,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
         loop {
             tokio::select! {
                 _ = stopping.changed() => break,
-                (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < 64 => {
+                (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < MAX_CONSOLE_CONNS => {
                     let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue };
                     let ctx = Arc::clone(&ctx);
                     let mut conn_stop = stopping.clone();
@@ -185,6 +197,7 @@ pub(super) struct RouterState {
     pub(super) auth_ops: Arc<ConsoleAuthService>,
     pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
+    sse_hub: Arc<sse_hub::OutboxSseHub>,
     pub(super) shield: Arc<ConsoleShieldService>,
     pub(super) user_ops: Arc<UserOpsService>,
     pub(super) cfg: RouterConfig,
@@ -302,7 +315,14 @@ impl RouterState {
         let path = req.uri().path().to_owned();
 
         if is_get && path == "/console/api/events/stream" {
-            return self.handle_sse(req.uri().query().unwrap_or("")).await;
+            let last_event_id = req
+                .headers()
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            return self
+                .handle_sse(req.uri().query().unwrap_or(""), last_event_id)
+                .await;
         }
         let query = if is_get
             && (matches!(

@@ -1,17 +1,14 @@
 use super::{
     RouterState,
     codec::{
-        RouterBoxBody as BoxBody, apply_security_headers, parse_json, parse_query,
-        parse_seq_limit_query, run_ops, to_val, validate_segment_id,
+        RouterBoxBody as BoxBody, parse_json, parse_query, parse_seq_limit_query, run_ops, to_val,
+        validate_segment_id,
     },
 };
 use crate::ops_proxy::HookTestRequest;
-use bytes::Bytes;
 use contracts::events::HookUpsertRequest;
-use http::{HeaderValue, Response};
-use hyper::body::Frame;
+use http::Response;
 use model::{Error, Result};
-use std::{convert::Infallible, sync::Arc, time::Duration};
 
 impl RouterState {
     pub(super) async fn handle_events_and_hooks(
@@ -68,77 +65,19 @@ impl RouterState {
         }
     }
 
-    pub(super) async fn handle_sse(&self, query: &str) -> Result<Response<BoxBody>> {
+    pub(super) async fn handle_sse(
+        &self,
+        query: &str,
+        last_event_id: Option<u64>,
+    ) -> Result<Response<BoxBody>> {
         let params = parse_query(query);
         let (initial_seq, _) = parse_seq_limit_query(&params, 32);
+        let since_seq = initial_seq.max(last_event_id.unwrap_or(0));
         let once = params.get("once").is_some_and(|v| v == "1" || v == "true");
-        let ops = Arc::clone(&self.ops);
-
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(16);
-        tokio::spawn(async move {
-            let mut cursor = initial_seq;
-            let ticks = if once { 1 } else { 12 };
-            for i in 0..ticks {
-                let ops_ref = Arc::clone(&ops);
-                let list = tokio::task::spawn_blocking(move || ops_ref.list_outbox(cursor, 32))
-                    .await
-                    .ok()
-                    .and_then(std::result::Result::ok)
-                    .unwrap_or_default();
-                if list.is_empty() && i == 0 {
-                    let ping = ": connected\n\n";
-                    if tx.send(Ok(Frame::data(Bytes::from(ping)))).await.is_err() {
-                        break;
-                    }
-                } else {
-                    for rec in list {
-                        cursor = cursor.max(rec.seq);
-                        if let Ok(json_line) = serde_json::to_string(&rec) {
-                            let frame = format!(
-                                "id: {}\nevent: cloudevent\ndata: {}\n\n",
-                                rec.seq, json_line
-                            );
-                            if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-                if once {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        });
-
-        let stream = ReceiverFrameStream { rx };
-        let mut resp = Response::new(BoxBody::new(stream));
-        resp.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream; charset=utf-8"),
-        );
-        resp.headers_mut().insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        apply_security_headers(&mut resp);
-        Ok(resp)
-    }
-}
-
-struct ReceiverFrameStream {
-    rx: tokio::sync::mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
-}
-
-impl hyper::body::Body for ReceiverFrameStream {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        self.rx.poll_recv(cx)
+        if once {
+            self.sse_hub.snapshot_once(since_seq).await
+        } else {
+            self.sse_hub.subscribe(since_seq)
+        }
     }
 }
