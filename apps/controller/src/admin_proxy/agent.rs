@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     time::Duration,
 };
-use transport::{AgentClient, ClientConfig, StateClient};
+use transport::{AgentClient, StateClient};
 
 struct AgentRpcOutcome {
     ok: bool,
@@ -351,20 +351,12 @@ fn build_agent_client(consensus: &ConsensusEngine, rpc_addr: SocketAddr) -> Resu
     build_agent_client_with_timeout(consensus, rpc_addr, Duration::from_secs(15))
 }
 
-fn mtls_client_config(rpc_addr: SocketAddr, timeout: Duration) -> ClientConfig {
-    let mut cfg = ClientConfig::mtls(rpc_addr);
-    cfg.timeout = timeout;
-    cfg
-}
-
 pub(crate) fn build_agent_client_with_timeout(
     consensus: &ConsensusEngine,
     rpc_addr: SocketAddr,
     timeout: Duration,
 ) -> Result<AgentClient> {
-    let tls = consensus.tls();
-    let cfg = mtls_client_config(rpc_addr, timeout);
-    AgentClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+    consensus.peer_pool().agent_client(rpc_addr, timeout)
 }
 
 pub(crate) fn build_agent_state_client_with_timeout(
@@ -373,9 +365,9 @@ pub(crate) fn build_agent_state_client_with_timeout(
     namespace: &str,
     timeout: Duration,
 ) -> Result<StateClient> {
-    let tls = consensus.tls();
-    let cfg = mtls_client_config(rpc_addr, timeout);
-    StateClient::with_tls(cfg, namespace, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+    consensus
+        .peer_pool()
+        .state_client(rpc_addr, namespace, timeout)
 }
 
 #[cfg(test)]
@@ -422,5 +414,111 @@ mod tests {
                 reply.error
             );
         }
+    }
+
+    #[test]
+    fn agent_and_state_client_builders_reuse_pooled_mtls_clients_and_refresh_on_reload()
+    -> Result<()> {
+        use crate::{
+            config::{
+                ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+                DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+                DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+            },
+            store::ControllerStore,
+        };
+        use contracts::replication::ReplicaGroupId;
+        use pki::{
+            CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
+            now_secs,
+        };
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            sync::Arc,
+        };
+        use tempfile::tempdir;
+        use zeroize::Zeroizing;
+
+        let dir = tempdir()?;
+        let (gid, rid) = (ReplicaGroupId([11; 16]), ReplicaId([1; 16]));
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+        let cfg = ControllerConfig {
+            cluster_id: "peer-pool-test".into(),
+            group_id: gid,
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+
+        struct TestCertBundle {
+            ca: Vec<u8>,
+            cert: Vec<u8>,
+            key: Zeroizing<Vec<u8>>,
+        }
+
+        let issue_ctrl_cert = |cluster: &str, serial: u64| -> Result<TestCertBundle> {
+            let now = now_secs();
+            let (ca_mat, ca_auth) = CaAuthority::generate(cluster, now)?;
+            let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+            let leaf = ca_auth.sign_leaf(&LeafCertSpec {
+                serial,
+                role: PeerRole::Controller,
+                node_id: "ctrl-1",
+                dns_names: &["localhost".to_owned()],
+                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })?;
+            Ok(TestCertBundle {
+                ca: ca_mat.cert_pem.into_bytes(),
+                cert: leaf.cert_pem.into_bytes(),
+                key: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
+            })
+        };
+
+        let bundle1 = issue_ctrl_cert("peer-pool-test-1", 2)?;
+        let consensus = ConsensusEngine::new(cfg, store, bundle1.ca, bundle1.cert, bundle1.key)?;
+        assert_eq!(consensus.peer_pool().generation(), 1);
+
+        let agent_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17_600));
+        let timeout = Duration::from_secs(10);
+
+        let a1 = build_agent_client_with_timeout(&consensus, agent_addr, timeout)?;
+        let a2 = build_agent_client_with_timeout(&consensus, agent_addr, timeout)?;
+        assert!(a1.shares_connection(&a2));
+
+        let s1 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        let s2 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        assert!(s1.shares_connection(&s2));
+
+        // Reloading controller TLS material must bump generation and refresh pooled clients.
+        let bundle2 = issue_ctrl_cert("peer-pool-test-2", 3)?;
+        consensus.reload_tls(bundle2.ca, bundle2.cert, bundle2.key)?;
+        assert_eq!(consensus.peer_pool().generation(), 2);
+
+        let a3 = build_agent_client_with_timeout(&consensus, agent_addr, timeout)?;
+        let a4 = build_agent_client_with_timeout(&consensus, agent_addr, timeout)?;
+        assert!(!a1.shares_connection(&a3));
+        assert!(a3.shares_connection(&a4));
+
+        let s3 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        let s4 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        assert!(!s1.shares_connection(&s3));
+        assert!(s3.shares_connection(&s4));
+        Ok(())
     }
 }

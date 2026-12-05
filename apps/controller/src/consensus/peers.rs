@@ -1,5 +1,6 @@
 use super::types::ControllerTlsMaterial;
 use crate::{config::ControllerPeerConfig, store::ControllerStore};
+use arc_swap::ArcSwap;
 use contracts::{
     controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
     replication::{AuthorityTerm, ReplicaId, ReplicateReply, ReplicatedBatch},
@@ -37,11 +38,11 @@ pub(super) trait PeerRpcTransport: Send + Sync + 'static {
 
 /// Production mTLS consensus RPC transport backed by [`ControllerClient`].
 pub(super) struct TlsPeerTransport {
-    tls: Arc<ControllerTlsMaterial>,
+    tls: Arc<ArcSwap<ControllerTlsMaterial>>,
 }
 
 impl TlsPeerTransport {
-    pub(super) fn new(tls: Arc<ControllerTlsMaterial>) -> Self {
+    pub(super) fn new(tls: Arc<ArcSwap<ControllerTlsMaterial>>) -> Self {
         Self { tls }
     }
 }
@@ -53,11 +54,12 @@ impl PeerRpcTransport for TlsPeerTransport {
         req: &VoteRequest,
         timeout: Duration,
     ) -> Result<VoteReply> {
+        let tls = self.tls.load();
         ControllerClient::request_vote_once(
             &peer.addr,
-            &self.tls.ca_pem,
-            &self.tls.cert_pem,
-            &self.tls.key_pem,
+            &tls.ca_pem,
+            &tls.cert_pem,
+            &tls.key_pem,
             req,
             timeout,
         )
@@ -69,11 +71,12 @@ impl PeerRpcTransport for TlsPeerTransport {
         hb: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
+        let tls = self.tls.load();
         ControllerClient::consensus_heartbeat_once(
             &peer.addr,
-            &self.tls.ca_pem,
-            &self.tls.cert_pem,
-            &self.tls.key_pem,
+            &tls.ca_pem,
+            &tls.cert_pem,
+            &tls.key_pem,
             hb,
             timeout,
         )
@@ -85,11 +88,12 @@ impl PeerRpcTransport for TlsPeerTransport {
         batch: &ReplicatedBatch,
         timeout: Duration,
     ) -> Result<ReplicateReply> {
+        let tls = self.tls.load();
         ControllerClient::replicate_batch_once(
             &peer.addr,
-            &self.tls.ca_pem,
-            &self.tls.cert_pem,
-            &self.tls.key_pem,
+            &tls.ca_pem,
+            &tls.cert_pem,
+            &tls.key_pem,
             batch,
             timeout,
         )

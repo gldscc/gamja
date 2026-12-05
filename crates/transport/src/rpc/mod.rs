@@ -133,6 +133,10 @@ impl RpcClient {
         }
     }
 
+    pub(crate) fn shares_transport(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_quic_active(&self) -> bool {
         self.inner.lanes.iter().any(|lane| {

@@ -48,6 +48,11 @@ impl StateClient {
         Ok(Self { connection })
     }
 
+    /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
+    pub fn shares_connection(&self, other: &Self) -> bool {
+        self.connection.shares_transport(&other.connection)
+    }
+
     /// Read a batch of inline keys from a single consistent server snapshot (`CMD 55`).
     pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
         let body = state_wire::encode_read_inline_request(keys)?;
