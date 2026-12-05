@@ -7,10 +7,16 @@ use crate::{
         seg_id,
     },
 };
-use contracts::replication::ErasureScheme;
-use model::{DatasetId, ObjectCondition};
+use contracts::replication::{ErasureScheme, ShardKey, ShardMeta};
+use model::{DatasetId, ObjectCondition, exec::global_fanout_pool};
+use parking_lot::Condvar;
 use replication::{ErasureReader, ReplState, SegmentSealer};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    sync::atomic::{AtomicBool, AtomicUsize},
+    time::{Duration, Instant},
+};
 use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
 
 fn run_repair(
@@ -325,5 +331,337 @@ fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result
         let decoded: ScrubFinding = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, finding);
     }
+    Ok(())
+}
+
+struct ConcurrentGate {
+    target: usize,
+    arrived: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ConcurrentGate {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            arrived: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn arrive_and_wait(&self, timeout: Duration) -> bool {
+        let mut arrived = self.arrived.lock();
+        *arrived += 1;
+        if *arrived >= self.target {
+            self.ready.notify_all();
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while *arrived < self.target {
+            if self.ready.wait_until(&mut arrived, deadline).timed_out() {
+                return *arrived >= self.target;
+            }
+        }
+        true
+    }
+}
+
+struct OneShotSignal {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl OneShotSignal {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut done = self.done.lock();
+        *done = true;
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut done = self.done.lock();
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            if self.ready.wait_until(&mut done, deadline).timed_out() {
+                return *done;
+            }
+        }
+        true
+    }
+}
+
+struct ParallelProbeStats {
+    gate: ConcurrentGate,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    gate_timeouts: AtomicUsize,
+    non_background_io: AtomicUsize,
+}
+
+impl ParallelProbeStats {
+    fn new(target_concurrency: usize) -> Self {
+        Self {
+            gate: ConcurrentGate::new(target_concurrency),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            gate_timeouts: AtomicUsize::new(0),
+            non_background_io: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InstrumentedShardStore {
+    inner: Arc<dyn ShardStore>,
+    stats: Arc<ParallelProbeStats>,
+    unavailable: bool,
+    wait_for_peer: Option<Arc<OneShotSignal>>,
+    signal_peer: Option<Arc<OneShotSignal>>,
+    wait_once: AtomicBool,
+}
+
+impl InstrumentedShardStore {
+    fn new(
+        inner: Arc<dyn ShardStore>,
+        stats: Arc<ParallelProbeStats>,
+        unavailable: bool,
+        wait_for_peer: Option<Arc<OneShotSignal>>,
+        signal_peer: Option<Arc<OneShotSignal>>,
+    ) -> Self {
+        let has_wait = wait_for_peer.is_some();
+        Self {
+            inner,
+            stats,
+            unavailable,
+            wait_for_peer,
+            signal_peer,
+            wait_once: AtomicBool::new(has_wait),
+        }
+    }
+
+    fn unavailable_err() -> Error {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "simulated unavailable shard store",
+        ))
+    }
+}
+
+impl ShardStore for InstrumentedShardStore {
+    fn replica_id(&self) -> ReplicaId {
+        self.inner.replica_id()
+    }
+
+    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
+        self.inner.put_shard(meta, input)
+    }
+
+    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
+        if io::current() != io::Class::Background {
+            self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
+        }
+        let current = self.stats.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _guard = InFlightGuard(&self.stats.in_flight);
+        self.stats
+            .max_in_flight
+            .fetch_max(current, Ordering::AcqRel);
+
+        if !self.stats.gate.arrive_and_wait(Duration::from_secs(5)) {
+            self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(peer) = &self.wait_for_peer
+            && self.wait_once.swap(false, Ordering::AcqRel)
+            && !peer.wait(Duration::from_secs(5))
+        {
+            self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.unavailable {
+            return Err(Self::unavailable_err());
+        }
+        let result = self.inner.get_shard(key, output);
+        if let Some(peer) = &self.signal_peer {
+            peer.signal();
+        }
+        result
+    }
+
+    fn get_shard_range(
+        &self,
+        key: ShardKey,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<ShardMeta> {
+        if self.unavailable {
+            return Err(Self::unavailable_err());
+        }
+        self.inner.get_shard_range(key, offset, length, output)
+    }
+
+    fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
+        if self.unavailable {
+            return Err(Self::unavailable_err());
+        }
+        self.inner.head_shard(key, verify_checksum)
+    }
+
+    fn delete_shard(&self, key: ShardKey) -> Result<()> {
+        self.inner.delete_shard(key)
+    }
+}
+
+#[test]
+fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = create_image(
+        dir.path(),
+        "scrub-parallel.img",
+        128 << 20,
+        volume::Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], volume::Limits::default())?;
+    let store = pool.raw_store();
+
+    let scheme = ErasureScheme::Rs {
+        data_shards: 4,
+        parity_shards: 3,
+    };
+    let total_shards = scheme.total_shards();
+    let cluster = ShardCluster::open(dir.path(), &store, total_shards as u8, 3)?;
+    let repl_state = ReplState::new(store.clone());
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let payload = pattern_bytes(256 * 1024, 42);
+    let manifest = cluster.seal(
+        &sealer,
+        grp_id(7),
+        seg_id(7),
+        scheme,
+        &payload,
+        &repl_state,
+        &BTreeSet::new(),
+    )?;
+
+    // Corrupt shards 1 and 4 on disk; mark shard 5 unavailable. With RS(4,3) (m=3),
+    // both corrupt shards must be repaired while excluding the unavailable shard.
+    for victim_idx in [1usize, 4usize] {
+        let victim = &manifest.shards[victim_idx];
+        flip_bit_on_disk(
+            &cluster.raw_stores[&victim.replica].shard_path(ShardKey {
+                segment: manifest.segment,
+                shard_index: victim.shard_index,
+            }),
+            128,
+        )?;
+    }
+
+    let expected_concurrency = (global_fanout_pool().active_workers() + 1).min(total_shards);
+    assert!(
+        expected_concurrency >= 2,
+        "global fanout pool should support at least 2 concurrent shard checks"
+    );
+
+    let stats = Arc::new(ParallelProbeStats::new(expected_concurrency));
+    // Force shard 1 to finish its verification check strictly AFTER shard 4 completes,
+    // proving repair ordering still follows deterministic placement order ([1, 4]).
+    let shard4_checked = Arc::new(OneShotSignal::new());
+    let mut wrapped_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for placement in &manifest.shards {
+        let inner = Arc::clone(&cluster.stores[&placement.replica]);
+        let unavailable = placement.shard_index == 5;
+        let wait_for_peer = (placement.shard_index == 1).then(|| Arc::clone(&shard4_checked));
+        let signal_peer = (placement.shard_index == 4).then(|| Arc::clone(&shard4_checked));
+        wrapped_stores.insert(
+            placement.replica,
+            Arc::new(InstrumentedShardStore::new(
+                inner,
+                Arc::clone(&stats),
+                unavailable,
+                wait_for_peer,
+                signal_peer,
+            )),
+        );
+    }
+
+    let scrubber = BitRotScrubber::new(store.clone())?;
+    let report = scrubber.scrub_tier2_stripes(&repl_state, &wrapped_stores)?;
+
+    assert_eq!(stats.gate_timeouts.load(Ordering::Acquire), 0);
+    assert_eq!(stats.non_background_io.load(Ordering::Relaxed), 0);
+    assert!(
+        stats.max_in_flight.load(Ordering::Acquire) >= expected_concurrency,
+        "expected >= {expected_concurrency} overlapping shard checks, saw {}",
+        stats.max_in_flight.load(Ordering::Acquire)
+    );
+    assert_eq!(
+        (
+            report.shards_checked,
+            report.corruptions_detected,
+            report.corruptions_repaired,
+        ),
+        (total_shards as u64, 2, 2)
+    );
+
+    let repaired_order: Vec<u8> = report
+        .findings
+        .iter()
+        .filter_map(|finding| match finding {
+            ScrubFinding::Tier2ShardRepaired { shard_index, .. } => Some(*shard_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repaired_order, vec![1, 4]);
+
+    // Second pass with shard 5 completely omitted from `stores` verifies missing-store
+    // placements still count as checked/unavailable while present shards run concurrently.
+    let present_shards = total_shards - 1;
+    let pass2_concurrency = (global_fanout_pool().active_workers() + 1).min(present_shards);
+    let pass2_stats = Arc::new(ParallelProbeStats::new(pass2_concurrency));
+    let mut partial_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for placement in &manifest.shards {
+        if placement.shard_index == 5 {
+            continue;
+        }
+        partial_stores.insert(
+            placement.replica,
+            Arc::new(InstrumentedShardStore::new(
+                Arc::clone(&cluster.stores[&placement.replica]),
+                Arc::clone(&pass2_stats),
+                false,
+                None,
+                None,
+            )),
+        );
+    }
+
+    let pass2_report = scrubber.scrub_tier2_stripes(&repl_state, &partial_stores)?;
+    assert_eq!(pass2_stats.gate_timeouts.load(Ordering::Acquire), 0);
+    assert!(pass2_stats.max_in_flight.load(Ordering::Acquire) >= pass2_concurrency);
+    assert_eq!(
+        (
+            pass2_report.shards_checked,
+            pass2_report.corruptions_detected,
+            pass2_report.corruptions_repaired,
+        ),
+        (total_shards as u64, 0, 0)
+    );
+
+    let (reconstructed, read_report) =
+        ErasureReader::new(store, cluster.stores).read_segment_to_vec(&manifest)?;
+    assert_eq!(reconstructed, payload);
+    assert!(!read_report.degraded && read_report.corrupted_shards.is_empty());
     Ok(())
 }
