@@ -9,6 +9,12 @@
 //! E. `table_and_pool_kv_commits_use_commit_kv_ops_ssot`: verifies both
 //!    `crates/table/src/engine/write_tx/codec.rs` and `crates/pool/src/approval/table_kv.rs`
 //!    route pure KV commits through `commit_kv_ops(`.
+//! F. Pack 13 anti-regression guards:
+//!    - `no_legacy_volume_header_cache_mutex`: forbids `type HeaderCache = Mutex<` in
+//!      `crates/volume/src/device/mod.rs` and `HeaderEntries` across `crates/volume/src/device/`.
+//!    - `no_legacy_s3_global_create_lock`: forbids `lock_upload_creation` / `create_lock` in `crates/s3/src/`.
+//!    - `no_direct_zstd_bulk_decompress_in_pool_compression`: forbids direct `zstd::bulk::decompress(`
+//!      in `crates/pool/src/blob/compression/mod.rs`.
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
@@ -623,4 +629,231 @@ fn kv_database_begin_write_uses_commit_kv_ops() {
             && begin_write_body.contains("WriterBackend::Overlay("),
         "{tx_rel}: `Database::begin_write` must use WAL-backed `OverlayWriter` instead of `begin_write_wait(`"
     );
+}
+
+const VOLUME_DEVICE_PREFIX: &str = "crates/volume/src/device/";
+const VOLUME_DEVICE_MOD_REL: &str = "crates/volume/src/device/mod.rs";
+const S3_SRC_PREFIX: &str = "crates/s3/src/";
+const S3_SERVER_MOD_REL: &str = "crates/s3/src/server/mod.rs";
+const POOL_COMPRESSION_MOD_REL: &str = "crates/pool/src/blob/compression/mod.rs";
+const LEGACY_S3_CREATE_LOCK_IDENTS: &[&str] = &["lock_upload_creation", "create_lock"];
+
+fn scan_legacy_volume_header_cache_mod(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        if trimmed.contains("type HeaderCache = Mutex<")
+            || (idents.contains(&"HeaderCache") && trimmed.contains("Mutex<"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `type HeaderCache = Mutex<...>` (use SegmentHeaderCache): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_legacy_volume_header_entries(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if rust_identifiers(&masked).contains(&"HeaderEntries") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `HeaderEntries` (use SegmentHeaderCache)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_legacy_s3_create_lock(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        for ident in rust_identifiers(&masked) {
+            if LEGACY_S3_CREATE_LOCK_IDENTS.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden legacy S3 global `{ident}` (use MultipartCreateCombiner)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_direct_zstd_bulk_decompress(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.contains("zstd::bulk::decompress(") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden direct `zstd::bulk::decompress(` (use checkout_decoder()/ZstdCodecPool): {}",
+                masked.trim()
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn no_legacy_volume_header_cache_mutex() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut device_files = 0usize;
+    let mut saw_mod_rs = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !rel.starts_with(VOLUME_DEVICE_PREFIX) {
+            continue;
+        }
+        device_files += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_legacy_volume_header_entries(rel, &content));
+        if rel == VOLUME_DEVICE_MOD_REL {
+            saw_mod_rs = true;
+            violations.extend(scan_legacy_volume_header_cache_mod(rel, &content));
+            assert!(
+                content.contains("SegmentHeaderCache"),
+                "{VOLUME_DEVICE_MOD_REL}: expected canonical `SegmentHeaderCache`"
+            );
+        }
+    }
+
+    assert!(saw_mod_rs, "missing `{VOLUME_DEVICE_MOD_REL}`");
+    assert!(
+        device_files >= 5,
+        "expected >=5 production files under `{VOLUME_DEVICE_PREFIX}`, found {device_files}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Legacy volume HeaderCache violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn no_legacy_s3_global_create_lock() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut s3_files = 0usize;
+    let mut saw_combiner = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !rel.starts_with(S3_SRC_PREFIX) {
+            continue;
+        }
+        s3_files += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_legacy_s3_create_lock(rel, &content));
+        if rel == S3_SERVER_MOD_REL && content.contains("MultipartCreateCombiner") {
+            saw_combiner = true;
+        }
+    }
+
+    assert!(
+        s3_files >= 10,
+        "expected >=10 production files under `{S3_SRC_PREFIX}`, found {s3_files}"
+    );
+    assert!(
+        saw_combiner,
+        "{S3_SERVER_MOD_REL}: expected canonical `MultipartCreateCombiner`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Legacy S3 create_lock violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn no_direct_zstd_bulk_decompress_in_pool_compression() {
+    let root = workspace_root();
+    let content = model::fs::read_text(&root.join(POOL_COMPRESSION_MOD_REL), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {POOL_COMPRESSION_MOD_REL}: {e}"));
+    let violations = scan_direct_zstd_bulk_decompress(POOL_COMPRESSION_MOD_REL, &content);
+    assert!(
+        content.contains("checkout_decoder("),
+        "{POOL_COMPRESSION_MOD_REL}: expected pooled `checkout_decoder(` SSOT"
+    );
+    assert!(
+        violations.is_empty(),
+        "Direct zstd::bulk::decompress violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn pack13_legacy_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let header_cache_sample = r#"
+        // type HeaderCache = Mutex<HeaderEntries>; in comment must be ignored.
+        type HeaderCache = Mutex<HeaderEntries>;
+        struct Bad(HeaderEntries);
+        fn strings() {
+            let _ = "type HeaderCache = Mutex<";
+            let _ = "HeaderEntries";
+        }
+        #[cfg(test)]
+        mod tests {
+            type HeaderCache = Mutex<HeaderEntries>;
+        }
+    "#;
+    let hc_mod_hits =
+        scan_legacy_volume_header_cache_mod(VOLUME_DEVICE_MOD_REL, header_cache_sample);
+    assert_eq!(hc_mod_hits.len(), 1, "unexpected hits: {hc_mod_hits:?}");
+    let hc_entry_hits = scan_legacy_volume_header_entries(
+        "crates/volume/src/device/read/access.rs",
+        header_cache_sample,
+    );
+    assert_eq!(hc_entry_hits.len(), 2, "unexpected hits: {hc_entry_hits:?}");
+
+    let s3_sample = r#"
+        // create_lock and lock_upload_creation in comments are ignored.
+        struct BadState {
+            create_lock: Arc<Mutex<()>>,
+        }
+        async fn bad_call(state: &S3State) {
+            let _g = state.lock_upload_creation().await;
+            let _ = "create_lock lock_upload_creation";
+        }
+        #[cfg(test)]
+        fn ok_in_test() {
+            let _ = create_lock;
+        }
+    "#;
+    let s3_hits = scan_legacy_s3_create_lock("crates/s3/src/server/mod.rs", s3_sample);
+    assert_eq!(s3_hits.len(), 2, "unexpected s3 hits: {s3_hits:?}");
+
+    let zstd_sample = r#"
+        // zstd::bulk::decompress(bytes, logical) in comment is ignored.
+        pub fn bad_decode(bytes: &[u8], logical: usize) -> Vec<u8> {
+            let _ = "zstd::bulk::decompress(";
+            zstd::bulk::decompress(bytes, logical).unwrap()
+        }
+        #[cfg(test)]
+        fn ok_in_test(bytes: &[u8], logical: usize) {
+            let _ = zstd::bulk::decompress(bytes, logical);
+        }
+    "#;
+    let zstd_hits = scan_direct_zstd_bulk_decompress(POOL_COMPRESSION_MOD_REL, zstd_sample);
+    assert_eq!(zstd_hits.len(), 1, "unexpected zstd hits: {zstd_hits:?}");
 }
