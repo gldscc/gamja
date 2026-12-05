@@ -2,15 +2,17 @@
 
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 
+use model::OrderedMutexGuard;
+
 use super::{
     DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvOp, entry_charge, group_commit,
-    proactive_step_bytes, soft_flush_watermark_bytes,
+    soft_flush_watermark_bytes,
 };
 use crate::{
     Error, Limits, Result,
     device::Group,
     fault::{WritePhase, must_fence},
-    transaction::{Inner, Store, fenced, overlay_wal},
+    transaction::{Inner, LOCK_LEVEL_DELTA_OVERLAY, Store, fenced, overlay_wal},
 };
 
 struct OverlayWriterGuard<'a> {
@@ -160,11 +162,11 @@ impl Store {
         self.inner
             .delta_overlay
             .pending_count
-            .store(state.unique_entries, Ordering::Release);
+            .store(state.pending_ops(), Ordering::Release);
         self.inner
             .delta_overlay
             .pending_bytes
-            .store(state.charged, Ordering::Release);
+            .store(state.charged(), Ordering::Release);
     }
 
     pub(super) fn commit_overlay_epoch(&self, ops: &[KvOp<'_>], added_bytes: usize) -> Result<()> {
@@ -179,23 +181,49 @@ impl Store {
         self.commit_overlay_epoch_inner(EpochBatch::Owned(ops), added_bytes)
     }
 
+    fn ensure_epoch_lease<'a>(
+        &'a self,
+        mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+        added_bytes: usize,
+    ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
+        let target_peak = state
+            .charged()
+            .checked_add(added_bytes)
+            .ok_or_else(crate::budget::exhausted)?;
+        if state.lease.resize(target_peak).is_ok() {
+            return Ok(state);
+        }
+        if state.flushing.is_some() {
+            drop(state);
+            let _pause = self
+                .inner
+                .delta_overlay
+                .bg_flush
+                .pause_and_wait(&self.inner)?;
+            state = self.inner.delta_overlay.lock_state(&self.inner)?;
+            let refreshed_peak = state
+                .charged()
+                .checked_add(added_bytes)
+                .ok_or_else(crate::budget::exhausted)?;
+            if state.lease.resize(refreshed_peak).is_ok() {
+                return Ok(state);
+            }
+        }
+        if !state.is_empty() {
+            self.flush_overlay_state(&mut state)?;
+            state.lease.resize(added_bytes)?;
+        } else {
+            state.lease.resize(target_peak)?;
+        }
+        Ok(state)
+    }
+
     fn commit_overlay_epoch_inner(&self, batch: EpochBatch<'_>, added_bytes: usize) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let target_peak = state
-            .charged
-            .checked_add(added_bytes)
-            .ok_or_else(crate::budget::exhausted)?;
-        if state.lease.resize(target_peak).is_err() {
-            if !state.is_empty() {
-                self.flush_overlay_state(&mut state)?;
-                state.lease.resize(added_bytes)?;
-            } else {
-                state.lease.resize(target_peak)?;
-            }
-        }
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        let mut state = self.ensure_epoch_lease(state, added_bytes)?;
 
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
@@ -206,7 +234,7 @@ impl Store {
             }
         };
         if let Err(error) = wal_res {
-            let charged = state.charged;
+            let charged = state.charged();
             let _ = state.lease.resize(charged);
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
@@ -227,26 +255,39 @@ impl Store {
         // recovery or the next epoch repeats; a failure there must not report
         // the durable write as rejected. A flush failure that leaves memory, WAL
         // and tree out of step fences the Store itself.
-        let _deferred = self.maintain_published_epoch(&mut state, added_bytes);
+        let _deferred = self.maintain_published_epoch(state);
         Ok(())
     }
 
-    /// Return the lease to the published charge and run the watermark flush.
-    fn maintain_published_epoch(
-        &self,
-        state: &mut DeltaOverlayState,
-        added_bytes: usize,
+    /// Return the lease to the published charge, notify background flusher at the 75% soft
+    /// watermark, and enforce synchronous backpressure flush only at the 100% hard threshold.
+    fn maintain_published_epoch<'a>(
+        &'a self,
+        mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
     ) -> Result<()> {
-        let charged = state.charged;
+        let charged = state.charged();
         state.lease.resize(charged)?;
         let threshold = self.overlay_flush_threshold_bytes();
         let soft_watermark = soft_flush_watermark_bytes(threshold);
-        if state.charged >= threshold {
-            self.flush_overlay_state(state)?;
-        } else if state.charged >= soft_watermark || state.proactive_draining {
-            state.proactive_draining = true;
-            let step_bytes = proactive_step_bytes(threshold, added_bytes);
-            self.flush_overlay_chunk_proactive(state, step_bytes)?;
+        if charged >= threshold {
+            if state.flushing.is_some() {
+                drop(state);
+                let _pause = self
+                    .inner
+                    .delta_overlay
+                    .bg_flush
+                    .pause_and_wait(&self.inner)?;
+                state = self.inner.delta_overlay.lock_state(&self.inner)?;
+                if state.charged() >= threshold {
+                    self.flush_overlay_state(&mut state)?;
+                } else if state.charged() >= soft_watermark {
+                    self.inner.delta_overlay.bg_flush.notify(&self.inner);
+                }
+            } else {
+                self.flush_overlay_state(&mut state)?;
+            }
+        } else if charged >= soft_watermark {
+            self.inner.delta_overlay.bg_flush.notify(&self.inner);
         }
         Ok(())
     }

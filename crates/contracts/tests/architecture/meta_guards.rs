@@ -46,6 +46,7 @@ const PROD_THREAD_SPAWN_ALLOWLIST: &[&str] = &[
     "crates/transport/src/bootstrap/strategy.rs",
     "crates/transport/src/metrics/server.rs",
     "crates/transport/src/server/listener/accept.rs",
+    "crates/volume/src/transaction/delta_overlay/bg_flush.rs",
 ];
 
 fn is_forbidden_inmemory_ident(ident: &str) -> bool {

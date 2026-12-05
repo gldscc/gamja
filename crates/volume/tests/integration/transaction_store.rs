@@ -1097,11 +1097,16 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
         store.put_kv(&k, &payload).unwrap();
         model.insert(k, payload.clone());
     }
-    assert!(
-        store.generation().unwrap() > gen0
-            && store.overlay_pending_ops() > 0
-            && store.overlay_pending_bytes() < 24 * 1024
-    );
+    // Soft watermark triggers non-blocking background flush; wait for it to advance generation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while store.overlay_pending_ops() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background flusher timed out draining soft-watermark writes"
+        );
+        thread::yield_now();
+    }
+    assert!(store.generation().unwrap() > gen0 && store.overlay_pending_bytes() == 0);
 
     store
         .commit_kv_ops(
@@ -1127,21 +1132,8 @@ fn delta_overlay_soft_watermark_distributed_flush_and_crash_recovery() {
     let expected: Vec<(Vec<u8>, Vec<u8>)> =
         model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(drain_forward(&reopened.snapshot().unwrap()), expected);
-    assert!(
-        reopened
-            .try_flush_delta_overlay_proactive()
-            .unwrap()
-            .is_none()
-    );
-    reopened
-        .set_overlay_flush_threshold_bytes(16 * 1024)
-        .unwrap();
-    while reopened.overlay_pending_ops() > 0 {
-        reopened
-            .try_flush_delta_overlay_proactive()
-            .unwrap()
-            .unwrap();
-    }
+    assert!(reopened.overlay_pending_ops() > 0);
+    reopened.flush_delta_overlay().unwrap();
     let after_drain = reopened.budget_stats();
     assert_eq!(
         (
@@ -1206,12 +1198,6 @@ fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accu
         handle.join().unwrap();
     }
 
-    let after_writes = store.budget_stats();
-    assert_eq!(
-        after_writes.used_bytes - after_writes.cache_bytes - baseline_general,
-        store.overlay_pending_bytes()
-    );
-    assert!(store.overlay_pending_bytes() < 32 * 1024);
     store.flush_delta_overlay().unwrap();
     let after_flush = store.budget_stats();
     assert_eq!(
@@ -1251,5 +1237,49 @@ fn delta_overlay_concurrent_group_commit_zero_copy_and_soft_watermark_lease_accu
     let reopened = open_store(&path, limits);
     for (k, v) in &expected {
         assert_eq!(reopened.get(k).unwrap().unwrap().as_slice(), v.as_slice());
+    }
+}
+
+#[test]
+fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay-sustained-20k.img");
+    let limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
+    let total_ops = 20_000u32;
+    {
+        let store = create_store(&path, 256 * 1024 * 1024, limits.clone());
+        store.set_overlay_flush_threshold_bytes(256 * 1024).unwrap();
+        let gen_start = store.generation().unwrap();
+        for i in 0..total_ops {
+            let key = format!("s20k/{i:05}").into_bytes();
+            let val = format!("val/{i:05}").into_bytes();
+            store.put_kv(&key, &val).unwrap();
+            if i % 2500 == 1000 {
+                let snap = store.snapshot().unwrap();
+                assert_eq!(snap.get(&key).unwrap().unwrap().as_slice(), val.as_slice());
+            }
+        }
+        assert!(
+            store.generation().unwrap() > gen_start,
+            "20k ops must trigger background/hard CoW flushes"
+        );
+        assert_eq!(
+            store.get(b"s20k/00000").unwrap().unwrap().as_slice(),
+            b"val/00000"
+        );
+        assert_eq!(
+            store.get(b"s20k/19999").unwrap().unwrap().as_slice(),
+            b"val/19999"
+        );
+        // Drop without drain while background flusher may be active; BgFlushOwner::drop joins cleanly.
+    }
+    let reopened = open_store(&path, limits);
+    for idx in [0u32, 123, 4096, 12_345, 19_999] {
+        let key = format!("s20k/{idx:05}").into_bytes();
+        let val = format!("val/{idx:05}").into_bytes();
+        assert_eq!(
+            reopened.get(&key).unwrap().unwrap().as_slice(),
+            val.as_slice()
+        );
     }
 }

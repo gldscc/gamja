@@ -1,6 +1,7 @@
-//! Approval-backed sorted write-back delta overlay with lock-free 2-tier reads,
-//! `MemoryLease`-bounded buffering, bulk COW B+Tree merge, and RPO=0 WAL recovery.
+//! Approval-backed sorted write-back delta overlay with lock-free multi-tier reads,
+//! `MemoryLease`-bounded buffering, background CoW B+Tree merge, and RPO=0 WAL recovery.
 
+mod bg_flush;
 mod flush;
 mod group_commit;
 mod snapshot;
@@ -21,7 +22,7 @@ use std::{
 use arc_swap::ArcSwap;
 use model::{LockDomain, OrderedMutex};
 
-use super::{Inner, LOCK_LEVEL_DELTA_OVERLAY, fenced, lock_error, overlay_wal::OverlayWal};
+use super::{Inner, LOCK_LEVEL_DELTA_OVERLAY, lock_error, overlay_wal::OverlayWal};
 use crate::{
     Error, Limits, Result,
     budget::{Budget, Class},
@@ -29,15 +30,17 @@ use crate::{
     tree,
 };
 
+pub(crate) use bg_flush::BgFlushOwner;
 pub(crate) use snapshot::OverlaySnapshot;
 use state::DeltaOverlayState;
 
 pub const DEFAULT_KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const ENTRY_OVERHEAD_BYTES: usize = 64;
-pub(super) const DELTA_COMPACT_LIMIT: usize = 64;
+pub(super) const HOT_CLONE_CAP: usize = 64;
+pub(super) const RUN_FANOUT: usize = 4;
+pub(super) const MAX_RUNS: usize = 6;
 pub(super) const DEFAULT_FLUSH_WAIT: Duration = Duration::from_secs(30);
 const SOFT_WATERMARK_DEN: usize = 4;
-const PROACTIVE_CHUNK_BYTES_CAP: usize = 2 * 1024 * 1024;
 
 pub(super) fn soft_flush_watermark_bytes(threshold: usize) -> usize {
     if threshold == 0 {
@@ -45,14 +48,6 @@ pub(super) fn soft_flush_watermark_bytes(threshold: usize) -> usize {
     }
     // 75% soft watermark relative to `flush_threshold_bytes`.
     (threshold - (threshold / SOFT_WATERMARK_DEN)).max(1)
-}
-
-pub(super) fn proactive_step_bytes(threshold: usize, added_bytes: usize) -> usize {
-    let base_step = (threshold / 8).max(1);
-    base_step
-        .max(added_bytes.saturating_mul(2))
-        .min(PROACTIVE_CHUNK_BYTES_CAP)
-        .min(threshold.max(1))
 }
 
 /// Statistics returned after flushing the sorted write-back delta overlay into the COW B+Tree.
@@ -114,6 +109,7 @@ pub(super) type OverlayEntry<'a> = (&'a Arc<[u8]>, &'a Option<Arc<[u8]>>);
 pub(crate) struct DeltaOverlayManager {
     state: OrderedMutex<LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
     group_committer: group_commit::GroupCommitter,
+    pub(super) bg_flush: Arc<bg_flush::BgFlusher>,
     published: ArcSwap<OverlaySnapshot>,
     pending_count: AtomicUsize,
     pending_bytes: AtomicUsize,
@@ -130,6 +126,7 @@ impl DeltaOverlayManager {
         let (control_path, is_image, group_id) = group.control_device_info();
         let (mut wal, recovered) = OverlayWal::open_and_replay(control_path, is_image, group_id)?;
         let threshold = default_flush_threshold_bytes(limits);
+        let bg_flush = Arc::new(bg_flush::BgFlusher::new());
         let mut charged = 0usize;
         if !recovered.is_empty() {
             for (key, value) in &recovered {
@@ -137,7 +134,7 @@ impl DeltaOverlayManager {
                     .checked_add(entry_charge(key.len(), value.as_deref()))
                     .ok_or_else(crate::budget::exhausted)?;
             }
-            // If recovered entries exceed the soft threshold or cannot fit in the current
+            // If recovered entries exceed the threshold or cannot fit in the current
             // MemoryLease budget (e.g. reopened with tighter Limits), flush directly into Group.
             let lease_attempt = if charged < threshold {
                 budget.reserve(charged, Class::General)
@@ -151,22 +148,27 @@ impl DeltaOverlayManager {
                         .map(|(key, value)| (Arc::from(key), value.map(Arc::from)))
                         .collect();
                     let pending_count = base_map.len();
-                    let base = Arc::new(base_map);
-                    let snapshot = OverlaySnapshot::from_parts(Arc::clone(&base), BTreeMap::new());
+                    let runs = if base_map.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Arc::new(base_map)]
+                    };
+                    let snapshot = OverlaySnapshot::from_parts(runs.clone(), BTreeMap::new());
                     return Ok(Self {
                         state: OrderedMutex::new_in(
                             lock_domain,
                             DeltaOverlayState {
-                                base,
-                                delta: BTreeMap::new(),
-                                charged,
-                                unique_entries: pending_count,
-                                proactive_draining: false,
+                                runs,
+                                hot: BTreeMap::new(),
+                                active_charged: charged,
+                                active_unique_entries: pending_count,
+                                flushing: None,
                                 lease,
                                 wal,
                             },
                         ),
                         group_committer: group_commit::GroupCommitter::new(limits),
+                        bg_flush,
                         published: ArcSwap::from(snapshot),
                         pending_count: AtomicUsize::new(pending_count),
                         pending_bytes: AtomicUsize::new(charged),
@@ -186,16 +188,17 @@ impl DeltaOverlayManager {
             state: OrderedMutex::new_in(
                 lock_domain,
                 DeltaOverlayState {
-                    base: Arc::new(BTreeMap::new()),
-                    delta: BTreeMap::new(),
-                    charged,
-                    unique_entries: 0,
-                    proactive_draining: false,
+                    runs: Vec::new(),
+                    hot: BTreeMap::new(),
+                    active_charged: charged,
+                    active_unique_entries: 0,
+                    flushing: None,
                     lease,
                     wal,
                 },
             ),
             group_committer: group_commit::GroupCommitter::new(limits),
+            bg_flush,
             published: ArcSwap::from(snapshot),
             pending_count: AtomicUsize::new(0),
             pending_bytes: AtomicUsize::new(0),
@@ -213,6 +216,10 @@ impl DeltaOverlayManager {
 
     pub(crate) fn snapshot(&self) -> Arc<OverlaySnapshot> {
         Arc::clone(&self.published.load())
+    }
+
+    pub(crate) fn shutdown_bg_flush(&self) {
+        self.bg_flush.shutdown_and_join();
     }
 
     fn lock_state(
