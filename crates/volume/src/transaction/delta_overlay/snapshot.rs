@@ -1,5 +1,7 @@
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, btree_map::Range},
+    iter::Peekable,
     ops::Bound,
     sync::Arc,
 };
@@ -107,6 +109,33 @@ impl OverlaySnapshot {
     pub(crate) fn range_scan_from<'a>(&'a self, start_inclusive: &[u8]) -> OverlayRangeIter<'a> {
         let bounds = (Bound::Included(start_inclusive), Bound::Unbounded);
         self.iter_with_bounds(bounds, false)
+    }
+
+    /// Iterate raw overlay entries (including tombstones `None`) strictly below `prefix`
+    /// (`key > prefix && key.starts_with(prefix)`) in ascending key order.
+    pub(crate) fn prefix_raw_after<'a, 'p>(
+        &'a self,
+        prefix: &'p [u8],
+    ) -> OverlayPrefixRawIter<'a, 'p> {
+        let bounds = (Bound::Excluded(prefix), Bound::Unbounded);
+        OverlayPrefixRawIter {
+            inner: self.iter_with_bounds(bounds, false),
+            prefix,
+            done: false,
+        }
+    }
+
+    /// Merge raw overlay entries strictly below `prefix` from `previous` and `self`
+    /// in ascending key order as `(key, prev_entry, curr_entry)` tuples.
+    pub(crate) fn prefix_deltas_after<'a, 'p>(
+        &'a self,
+        previous: &'a Self,
+        prefix: &'p [u8],
+    ) -> impl Iterator<Item = OverlayDeltaItem<'a>> + use<'a, 'p> {
+        OverlayPrefixDeltaIter::new(
+            previous.prefix_raw_after(prefix),
+            self.prefix_raw_after(prefix),
+        )
     }
 
     pub(crate) fn range_scan<'a>(
@@ -262,5 +291,82 @@ impl<'a> Iterator for OverlayRawIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.0.next_raw_forward()
+    }
+}
+
+/// Fused raw iterator over overlay entries (including tombstones) strictly below a prefix.
+pub(crate) struct OverlayPrefixRawIter<'a, 'p> {
+    inner: OverlayRangeIter<'a>,
+    prefix: &'p [u8],
+    done: bool,
+}
+
+impl<'a> Iterator for OverlayPrefixRawIter<'a, '_> {
+    type Item = (&'a [u8], Option<&'a [u8]>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let Some((key, value)) = self.inner.next_raw_forward() else {
+            self.done = true;
+            return None;
+        };
+        if key.starts_with(self.prefix) {
+            Some((key, value))
+        } else {
+            self.done = true;
+            None
+        }
+    }
+}
+
+pub(crate) type OverlayDeltaItem<'a> =
+    (&'a [u8], Option<Option<&'a [u8]>>, Option<Option<&'a [u8]>>);
+
+struct OverlayPrefixDeltaIter<'a, 'p> {
+    prev: Peekable<OverlayPrefixRawIter<'a, 'p>>,
+    curr: Peekable<OverlayPrefixRawIter<'a, 'p>>,
+}
+
+impl<'a, 'p> OverlayPrefixDeltaIter<'a, 'p> {
+    fn new(prev: OverlayPrefixRawIter<'a, 'p>, curr: OverlayPrefixRawIter<'a, 'p>) -> Self {
+        Self {
+            prev: prev.peekable(),
+            curr: curr.peekable(),
+        }
+    }
+}
+
+impl<'a> Iterator for OverlayPrefixDeltaIter<'a, '_> {
+    type Item = OverlayDeltaItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.prev.peek().copied(), self.curr.peek().copied()) {
+            (None, None) => None,
+            (Some((key, val)), None) => {
+                self.prev.next();
+                Some((key, Some(val), None))
+            }
+            (None, Some((key, val))) => {
+                self.curr.next();
+                Some((key, None, Some(val)))
+            }
+            (Some((pk, pv)), Some((ck, cv))) => match pk.cmp(ck) {
+                Ordering::Less => {
+                    self.prev.next();
+                    Some((pk, Some(pv), None))
+                }
+                Ordering::Greater => {
+                    self.curr.next();
+                    Some((ck, None, Some(cv)))
+                }
+                Ordering::Equal => {
+                    self.prev.next();
+                    self.curr.next();
+                    Some((pk, Some(pv), Some(cv)))
+                }
+            },
+        }
     }
 }

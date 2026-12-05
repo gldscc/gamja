@@ -1283,3 +1283,273 @@ fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
         );
     }
 }
+
+#[test]
+fn visit_inline_sorted_sees_unflushed_overlay_puts_overwrites_tombstones_and_empty_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(
+        &dir.path().join("inline-sorted-overlay.img"),
+        Limits::default(),
+    );
+    store
+        .transaction(|tx| {
+            tx.put(b"a", b"tree-a")?;
+            tx.put(b"b", b"tree-b")?;
+            tx.put(b"c", b"tree-c")?;
+            tx.put(b"e", b"tree-e")?;
+            tx.put(b"g", b"tree-g")
+        })
+        .unwrap();
+
+    let snap_empty = store.snapshot().unwrap();
+    let probe_empty: [&[u8]; 7] = [b"a", b"b", b"c", b"d", b"e", b"g", b"z"];
+    let mut seen_empty = Vec::new();
+    snap_empty
+        .visit_inline_sorted(&probe_empty, |idx, val| {
+            seen_empty.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen_empty,
+        vec![
+            (0, Some(b"tree-a".to_vec())),
+            (1, Some(b"tree-b".to_vec())),
+            (2, Some(b"tree-c".to_vec())),
+            (3, None),
+            (4, Some(b"tree-e".to_vec())),
+            (5, Some(b"tree-g".to_vec())),
+            (6, None),
+        ]
+    );
+
+    let big_overlay_val = vec![0xABu8; 512];
+    store
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"a", b"ov-a"),
+                KvOp::Delete(b"b"),
+                KvOp::Put(b"d", &big_overlay_val),
+                KvOp::Put(b"f", b"transient-f"),
+                KvOp::Delete(b"f"),
+                KvOp::Delete(b"g"),
+                KvOp::Put(b"g", b"resurrect-g"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    assert!(store.overlay_pending_ops() > 0);
+
+    let snap_overlay = store.snapshot().unwrap();
+    let probe: [&[u8]; 9] = [b"a", b"b", b"c", b"d", b"d", b"e", b"f", b"g", b"h"];
+    let mut seen = Vec::new();
+    snap_overlay
+        .visit_inline_sorted(&probe, |idx, val| {
+            seen.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (0, Some(b"ov-a".to_vec())),
+            (1, None),
+            (2, Some(b"tree-c".to_vec())),
+            (3, Some(big_overlay_val.clone())),
+            (4, Some(big_overlay_val)),
+            (5, Some(b"tree-e".to_vec())),
+            (6, None),
+            (7, Some(b"resurrect-g".to_vec())),
+            (8, None),
+        ]
+    );
+
+    // All-overlay-hits path and empty-keys / unsorted validation parity.
+    let mut all_overlay = Vec::new();
+    snap_overlay
+        .visit_inline_sorted(&[b"a", b"b", b"d"], |idx, val| {
+            all_overlay.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        all_overlay,
+        vec![
+            (0, Some(b"ov-a".to_vec())),
+            (1, None),
+            (2, Some(vec![0xABu8; 512])),
+        ]
+    );
+    snap_overlay
+        .visit_inline_sorted(&[], |_, _| panic!("empty keys must not invoke callback"))
+        .unwrap();
+    assert!(matches!(
+        snap_overlay.visit_inline_sorted(&[b"b", b"a"], |_, _| Ok(())),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Earlier empty-overlay snapshot remains isolated.
+    let mut seen_isolated = Vec::new();
+    snap_empty
+        .visit_inline_sorted(&probe_empty, |idx, val| {
+            seen_isolated.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen_isolated, seen_empty);
+
+    // Flushed empty-overlay snapshot matches inline parity for inline keys.
+    store.flush_delta_overlay().unwrap();
+    let snap_flushed = store.snapshot().unwrap();
+    let inline_probe: [&[u8]; 7] = [b"a", b"b", b"c", b"e", b"f", b"g", b"h"];
+    let mut seen_flushed = Vec::new();
+    snap_flushed
+        .visit_inline_sorted(&inline_probe, |idx, val| {
+            seen_flushed.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        seen_flushed,
+        vec![
+            (0, Some(b"ov-a".to_vec())),
+            (1, None),
+            (2, Some(b"tree-c".to_vec())),
+            (3, Some(b"tree-e".to_vec())),
+            (4, None),
+            (5, Some(b"resurrect-g".to_vec())),
+            (6, None),
+        ]
+    );
+}
+
+#[test]
+fn cached_key_absent_respects_unflushed_overlay_puts_and_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(
+        &dir.path().join("cached-absent-overlay.img"),
+        Limits::default(),
+    );
+    store
+        .transaction(|tx| {
+            tx.put(b"tree/delete-me", b"on-disk")?;
+            tx.put(b"tree/keep", b"still-here")
+        })
+        .unwrap();
+
+    // Warm the B+Tree leaf page into the page cache before mutating the overlay.
+    let warm = store.snapshot().unwrap();
+    assert_eq!(
+        warm.get(b"tree/keep").unwrap().unwrap().as_slice(),
+        b"still-here"
+    );
+    assert_eq!(
+        warm.get(b"tree/delete-me").unwrap().unwrap().as_slice(),
+        b"on-disk"
+    );
+    drop(warm);
+
+    store
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"overlay/new", b"wal-live"),
+                KvOp::Delete(b"tree/delete-me"),
+                KvOp::Put(b"overlay/put-then-del", b"temp"),
+                KvOp::Delete(b"overlay/put-then-del"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    assert!(store.overlay_pending_ops() > 0);
+
+    let snap = store.snapshot().unwrap();
+    assert!(
+        !snap.cached_key_absent(b"overlay/new"),
+        "live unflushed overlay put must never falsely report absent"
+    );
+    assert!(
+        snap.cached_key_absent(b"tree/delete-me"),
+        "unflushed overlay tombstone over cached B+Tree key must report absent"
+    );
+    assert!(snap.cached_key_absent(b"overlay/put-then-del"));
+    assert!(!snap.cached_key_absent(b"tree/keep"));
+    assert!(snap.cached_key_absent(b"tree/never-written"));
+}
+
+#[test]
+fn visit_prefix_changes_handles_wal_only_flushed_tombstones_and_noops() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(
+        &dir.path().join("prefix-changes-overlay.img"),
+        Limits::default(),
+    );
+    store
+        .transaction(|tx| {
+            tx.put(b"p", b"header-0")?;
+            tx.put(b"p/keep", b"same")?;
+            tx.put(b"p/tree-del", b"doomed")?;
+            tx.put(b"p/tree-upd", b"v1")?;
+            tx.put(b"q/other", b"outside")
+        })
+        .unwrap();
+    let snap0 = store.snapshot().unwrap();
+
+    // (1) WAL-only delta (`previous.root() == self.root()`), (3) WAL delete of B+Tree key,
+    // and (4) WAL put then WAL delete before `self` (no-op must not emit).
+    store
+        .commit_kv_ops(
+            &[
+                KvOp::Put(b"p", b"header-1"),
+                KvOp::Put(b"p/wal-add", b"wal-v1"),
+                KvOp::Put(b"p/tree-upd", b"v2-wal"),
+                KvOp::Delete(b"p/tree-del"),
+                KvOp::Put(b"p/noop", b"transient"),
+                KvOp::Delete(b"p/noop"),
+                KvOp::Put(b"q/other2", b"outside-2"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    let snap1 = store.snapshot().unwrap();
+    assert_eq!(snap1.root(), snap0.root());
+
+    let collect_changes = |curr: &volume::Snapshot, prev: &volume::Snapshot| {
+        let mut out = Vec::new();
+        curr.visit_prefix_changes(prev, b"p", |key, val| {
+            out.push((key.to_vec(), val.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+        out
+    };
+
+    let expected_0_to_1 = vec![
+        (b"p/tree-del".to_vec(), None),
+        (b"p/tree-upd".to_vec(), Some(b"v2-wal".to_vec())),
+        (b"p/wal-add".to_vec(), Some(b"wal-v1".to_vec())),
+    ];
+    assert_eq!(collect_changes(&snap1, &snap0), expected_0_to_1);
+
+    // (2) WAL put followed by flush_delta_overlay(): unchanged key must NOT emit false change.
+    store.flush_delta_overlay().unwrap();
+    let snap2 = store.snapshot().unwrap();
+    assert_ne!(snap2.root(), snap1.root());
+    assert!(collect_changes(&snap2, &snap1).is_empty());
+    assert_eq!(collect_changes(&snap2, &snap0), expected_0_to_1);
+
+    // Mixed flushed + new WAL mutations relative to earlier overlay snapshot `snap1`.
+    store
+        .commit_kv_ops(
+            &[KvOp::Delete(b"p/keep"), KvOp::Put(b"p/wal-add", b"wal-v2")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    let snap3 = store.snapshot().unwrap();
+    assert_eq!(
+        collect_changes(&snap3, &snap1),
+        vec![
+            (b"p/keep".to_vec(), None),
+            (b"p/wal-add".to_vec(), Some(b"wal-v2".to_vec())),
+        ]
+    );
+}

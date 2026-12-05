@@ -30,7 +30,10 @@ impl Snapshot {
         if self.pin.is_revoked() {
             return false;
         }
-        if !self.may_contain_key(key) {
+        if let Some(entry) = self.overlay.get(key) {
+            return entry.is_none();
+        }
+        if !self.filter.may_contain_key(key) {
             return true;
         }
         let Ok(_working) = self
