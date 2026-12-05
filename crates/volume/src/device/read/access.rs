@@ -65,18 +65,16 @@ pub(in crate::device) fn validate_range(
             ));
         }
     }
-    if address.segment >= access.free_cursor {
-        let index = (address.segment / crate::space::BITS_PER_PAGE) as usize;
-        let p = access.inventory.read(
+    if address.segment >= access.free_cursor
+        && access.inventory.is_segment_free(
             access.file,
             access.header.id,
             access.bank,
             access.bank_digest,
-            index,
-        )?;
-        if crate::space::bit(&p, address.segment % crate::space::BITS_PER_PAGE) {
-            return Err(Error::Corruption("address references free segment".into()));
-        }
+            address.segment,
+        )?
+    {
+        return Err(Error::Corruption("address references free segment".into()));
     }
     Ok(())
 }
