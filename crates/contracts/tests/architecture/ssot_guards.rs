@@ -15,6 +15,12 @@
 //!    - `no_legacy_s3_global_create_lock`: forbids `lock_upload_creation` / `create_lock` in `crates/s3/src/`.
 //!    - `no_direct_zstd_bulk_decompress_in_pool_compression`: forbids direct `zstd::bulk::decompress(`
 //!      in `crates/pool/src/blob/compression/mod.rs`.
+//!
+//! G. Pack 14/15 anti-regression guards:
+//!    - `protocol_state_store_uses_commit_kv_ops`: forbids `transaction_wait(` and `begin_write_wait(`
+//!      in production code under `crates/pool/src/protocol/state/`.
+//!    - `volume_bankcache_is_lockfree`: forbids `Mutex<Option<CachedBankPage>>` in production code
+//!      of `crates/volume/src/space/mod.rs`.
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
@@ -856,4 +862,146 @@ fn pack13_legacy_guard_detectors_catch_synthetic_violations_and_ignore_comments_
     "#;
     let zstd_hits = scan_direct_zstd_bulk_decompress(POOL_COMPRESSION_MOD_REL, zstd_sample);
     assert_eq!(zstd_hits.len(), 1, "unexpected zstd hits: {zstd_hits:?}");
+}
+
+const POOL_PROTOCOL_STATE_PREFIX: &str = "crates/pool/src/protocol/state/";
+const POOL_PROTOCOL_STATE_MOD_REL: &str = "crates/pool/src/protocol/state/mod.rs";
+const POOL_PROTOCOL_STATE_CLEANUP_REL: &str = "crates/pool/src/protocol/state/cleanup.rs";
+const VOLUME_SPACE_MOD_REL: &str = "crates/volume/src/space/mod.rs";
+
+fn scan_protocol_state_legacy_tx_waits(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("transaction_wait(") || trimmed.contains("begin_write_wait(") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `transaction_wait(` / `begin_write_wait(` in protocol StateStore (use `Store::commit_kv_ops`): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_legacy_volume_bankcache_mutex(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("Mutex<Option<CachedBankPage>>") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `Mutex<Option<CachedBankPage>>` in volume space (use lock-free `ArcSwapOption<CachedBankPage>`): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn protocol_state_store_uses_commit_kv_ops() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut state_files = 0usize;
+    let mut saw_mod_commit_kv_ops = false;
+    let mut saw_cleanup_commit_kv_ops = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !rel.starts_with(POOL_PROTOCOL_STATE_PREFIX) {
+            continue;
+        }
+        state_files += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_protocol_state_legacy_tx_waits(rel, &content));
+        if rel == POOL_PROTOCOL_STATE_MOD_REL && content.contains("commit_kv_ops(") {
+            saw_mod_commit_kv_ops = true;
+        }
+        if rel == POOL_PROTOCOL_STATE_CLEANUP_REL && content.contains("commit_kv_ops(") {
+            saw_cleanup_commit_kv_ops = true;
+        }
+    }
+
+    assert!(
+        state_files >= 3,
+        "expected >=3 production files under `{POOL_PROTOCOL_STATE_PREFIX}`, found {state_files}"
+    );
+    assert!(
+        saw_mod_commit_kv_ops,
+        "{POOL_PROTOCOL_STATE_MOD_REL}: expected canonical `commit_kv_ops(`"
+    );
+    assert!(
+        saw_cleanup_commit_kv_ops,
+        "{POOL_PROTOCOL_STATE_CLEANUP_REL}: expected canonical `commit_kv_ops(`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Protocol StateStore commit_kv_ops violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn volume_bankcache_is_lockfree() {
+    let root = workspace_root();
+    let content = model::fs::read_text(&root.join(VOLUME_SPACE_MOD_REL), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {VOLUME_SPACE_MOD_REL}: {e}"));
+    let violations = scan_legacy_volume_bankcache_mutex(VOLUME_SPACE_MOD_REL, &content);
+    assert!(
+        content.contains("ArcSwapOption<CachedBankPage>"),
+        "{VOLUME_SPACE_MOD_REL}: expected lock-free `ArcSwapOption<CachedBankPage>`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Volume BankCache lock-free violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn pack14_15_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let protocol_state_sample = r#"
+        // store.transaction_wait(w, |_| Ok(())) and store.begin_write_wait(w) in comments are ignored.
+        fn bad_writes(store: &Store) {
+            let _ = "transaction_wait( begin_write_wait(";
+            let _ = store.transaction_wait(WAIT, |_| Ok(()));
+            let _ = store.begin_write_wait(WAIT);
+        }
+        #[cfg(test)]
+        fn ok_in_test(store: &Store) {
+            let _ = store.transaction_wait(WAIT, |_| Ok(()));
+            let _ = store.begin_write_wait(WAIT);
+        }
+    "#;
+    let state_hits =
+        scan_protocol_state_legacy_tx_waits(POOL_PROTOCOL_STATE_MOD_REL, protocol_state_sample);
+    assert_eq!(state_hits.len(), 2, "unexpected state hits: {state_hits:?}");
+
+    let bank_cache_sample = r#"
+        // Mutex<Option<CachedBankPage>> in comment must be ignored.
+        struct BankCache {
+            slot: Mutex<Option<CachedBankPage>>,
+        }
+        fn strings() {
+            let _ = "Mutex<Option<CachedBankPage>>";
+        }
+        #[cfg(test)]
+        mod tests {
+            struct TestBankCache(Mutex<Option<CachedBankPage>>);
+        }
+    "#;
+    let bank_hits = scan_legacy_volume_bankcache_mutex(VOLUME_SPACE_MOD_REL, bank_cache_sample);
+    assert_eq!(bank_hits.len(), 1, "unexpected bank hits: {bank_hits:?}");
 }
