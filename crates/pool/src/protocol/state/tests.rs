@@ -160,16 +160,12 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
         });
         start.recv().unwrap();
         assert!(receive.recv_timeout(Duration::from_millis(50)).is_err());
-        store
-            .transaction(|tx| {
-                let key = pointer_records.key("value", false)?;
-                let prev = tx.get(&key)?.unwrap();
-                pointer_records.retire(tx, &key, &prev)?;
-                match replacement {
-                    Some(b) => tx.put(&key, &Records::inline(b)),
-                    None => tx.delete(&key),
-                }
-            })
+        pointer_records
+            .apply_locked(&[StateMutation {
+                key: "value".into(),
+                condition: StateCondition::Any,
+                value: replacement.map(<[u8]>::to_vec),
+            }])
             .unwrap();
         pointer_records.clean_pending().unwrap();
         drop(serial);
@@ -184,12 +180,7 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
     }
 
     pointer_records.save("revision", b"before").unwrap();
-    let mut held = store.begin_write().unwrap();
-    held.put(
-        &pointer_records.key("revision", false).unwrap(),
-        &Records::inline(b"newer"),
-    )
-    .unwrap();
+    let held = pointer_records.lock().unwrap();
     let ((started, starting), (finished, finishing)) = (mpsc::channel(), mpsc::channel());
     let wr = pointer_records.clone();
     let worker = std::thread::spawn(move || {
@@ -204,7 +195,14 @@ fn serialized_pointer_reload_cas_admission_and_large_record_cleanup_guards() {
     });
     starting.recv().unwrap();
     assert!(finishing.recv_timeout(Duration::from_millis(50)).is_err());
-    held.commit().unwrap();
+    pointer_records
+        .apply_locked(&[StateMutation {
+            key: "revision".into(),
+            condition: StateCondition::Any,
+            value: Some(b"newer".to_vec()),
+        }])
+        .unwrap();
+    drop(held);
     assert!(matches!(
         finishing.recv_timeout(Duration::from_secs(3)).unwrap(),
         Err(Error::Conflict(_))
@@ -520,4 +518,257 @@ fn returned_state_budget_admission_and_invalid_body_errors_release_leases() {
     let weak = Arc::downgrade(&store);
     drop((records, store, pool));
     assert!(weak.upgrade().is_none() && survivor.as_ref() == [7; 4]);
+}
+
+#[test]
+fn inline_apply_uses_wal_without_cow_generation_bumps_and_skips_cleanup_scans() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::Pool::create_image(
+        directory.path().join("wal-inline.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let store = pool.raw_store();
+    let records = Records::new(
+        store.clone(),
+        pool.protocol_objects("wal-inline").unwrap(),
+        "wal-inline",
+    )
+    .unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+
+    let gen_before = store.generation().unwrap();
+    for idx in 0..16u32 {
+        let key = format!("k-{idx}");
+        let initial = format!("v-{idx}-0");
+        let updated = format!("v-{idx}-1");
+        records
+            .apply(&[StateMutation {
+                key: key.clone(),
+                condition: StateCondition::Missing,
+                value: Some(initial.as_bytes().to_vec()),
+            }])
+            .unwrap();
+        assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+        records
+            .apply(&[StateMutation {
+                key: key.clone(),
+                condition: StateCondition::Revision(ChunkId::from_bytes(initial.as_bytes())),
+                value: Some(updated.as_bytes().to_vec()),
+            }])
+            .unwrap();
+        assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+    }
+    records.remove("k-0").unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+
+    assert_eq!(store.generation().unwrap(), gen_before);
+    assert!(store.overlay_pending_ops() > 0);
+    assert!(records.load("k-0").unwrap().is_none());
+    assert_eq!(records.load("k-1").unwrap().unwrap().as_ref(), b"v-1-1");
+    let page = records.list("k-", None, 32).unwrap();
+    assert_eq!(page.keys.len(), 15);
+
+    // Prove clean_pending() performs 0 B+Tree scans when has_pending_cleanup is false:
+    // a synthetic cleanup marker committed directly behind Records' back is skipped until
+    // has_pending_cleanup becomes true.
+    let sentinel = records.cleanup_key("records/deadbeef/0000000000000001");
+    let target = records.key("k-1", false).unwrap();
+    store
+        .commit_kv_ops(
+            &[volume::KvOp::Put(&sentinel, &target)],
+            crate::blob::WRITER_WAIT,
+        )
+        .unwrap();
+    records
+        .apply(&[StateMutation {
+            key: "k-1".into(),
+            condition: StateCondition::Any,
+            value: Some(b"v-1-2".to_vec()),
+        }])
+        .unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+    assert!(store.get(&sentinel).unwrap().is_some());
+}
+
+#[test]
+fn inline_apply_recovers_via_rpo0_wal_across_reopen_without_flush() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wal-rpo0.img");
+    {
+        let pool = crate::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap();
+        let store = pool.raw_store();
+        let records = pool.protocol_records("wal-rpo0").unwrap();
+        let gen_before = store.generation().unwrap();
+
+        records
+            .apply(&[
+                StateMutation {
+                    key: "alpha".into(),
+                    condition: StateCondition::Missing,
+                    value: Some(b"first".to_vec()),
+                },
+                StateMutation {
+                    key: "beta".into(),
+                    condition: StateCondition::Missing,
+                    value: Some(b"temp".to_vec()),
+                },
+            ])
+            .unwrap();
+        records
+            .apply(&[
+                StateMutation {
+                    key: "alpha".into(),
+                    condition: StateCondition::Revision(ChunkId::from_bytes(b"first")),
+                    value: Some(b"second".to_vec()),
+                },
+                StateMutation {
+                    key: "beta".into(),
+                    condition: StateCondition::Any,
+                    value: None,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.generation().unwrap(), gen_before);
+        assert!(store.overlay_pending_ops() > 0);
+        // Drop without calling pool.drain() or flushing the delta overlay.
+    }
+
+    let reopened = crate::Pool::open(&[path], volume::Limits::default()).unwrap();
+    let records = reopened.protocol_records("wal-rpo0").unwrap();
+    assert_eq!(records.load("alpha").unwrap().unwrap().as_ref(), b"second");
+    assert!(records.load("beta").unwrap().is_none());
+    let listed = records.list("", None, 16).unwrap();
+    assert_eq!(listed.keys, vec!["alpha".to_owned()]);
+}
+
+struct FailFirstDelete {
+    inner: Arc<dyn ObjectService>,
+    fail_next_delete: AtomicBool,
+    deletes: std::sync::atomic::AtomicUsize,
+}
+
+impl ObjectService for FailFirstDelete {
+    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+        self.inner.head_object(dataset, key)
+    }
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        body: &mut dyn std::io::Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.inner
+            .put_object(dataset, key, body, condition, metadata)
+    }
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()> {
+        if self.fail_next_delete.swap(false, Ordering::AcqRel) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected cleanup delete failure",
+            )));
+        }
+        self.deletes.fetch_add(1, Ordering::AcqRel);
+        self.inner.delete_object(dataset, key, condition)
+    }
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        self.inner.list_objects(dataset, prefix, after, limit)
+    }
+    fn rename_object(&self, dataset: DatasetId, from: &str, to: &str) -> Result<()> {
+        self.inner.rename_object(dataset, from, to)
+    }
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        len: u64,
+        output: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        self.inner.get_range(object, offset, len, output)
+    }
+}
+
+#[test]
+fn large_body_reserve_and_retire_toggle_has_pending_cleanup_and_drain() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::Pool::create_image(
+        directory.path().join("large-cleanup.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let store = pool.raw_store();
+    let backing = Arc::new(FailFirstDelete {
+        inner: pool.protocol_objects("large-cleanup").unwrap(),
+        fail_next_delete: AtomicBool::new(false),
+        deletes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let records = Records::new(store.clone(), backing.clone(), "large-cleanup").unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+
+    let _reserved = records
+        .reserve_body(&records.key("unpub", false).unwrap())
+        .unwrap();
+    assert!(records.has_pending_cleanup.load(Ordering::Acquire));
+    records.clean_pending().unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+
+    let large = vec![5u8; MAX_ATOMIC_STATE_BYTES + 1];
+    records.save("big", &large).unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+    assert_eq!(
+        backing
+            .list_objects(SYSTEM_DATASET, "records/", None, 16)
+            .unwrap()
+            .objects
+            .len(),
+        1
+    );
+
+    // Inject one delete failure so apply() publishes the inline replacement while
+    // leaving the retired large body queued for the next cleanup pass.
+    backing.fail_next_delete.store(true, Ordering::Release);
+    records
+        .apply(&[StateMutation {
+            key: "big".into(),
+            condition: StateCondition::Revision(ChunkId::from_bytes(&large)),
+            value: Some(b"inline-now".to_vec()),
+        }])
+        .unwrap();
+    assert!(records.has_pending_cleanup.load(Ordering::Acquire));
+    assert_eq!(
+        records.load("big").unwrap().unwrap().as_ref(),
+        b"inline-now"
+    );
+
+    // Next write triggers clean_pending() and drains the retired large body back to false.
+    records
+        .apply(&[StateMutation {
+            key: "other".into(),
+            condition: StateCondition::Missing,
+            value: Some(b"ok".to_vec()),
+        }])
+        .unwrap();
+    assert!(!records.has_pending_cleanup.load(Ordering::Acquire));
+    assert_eq!(backing.deletes.load(Ordering::Acquire), 1);
+    assert!(
+        backing
+            .list_objects(SYSTEM_DATASET, "records/", None, 16)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
 }
