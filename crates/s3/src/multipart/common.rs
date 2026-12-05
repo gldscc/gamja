@@ -10,7 +10,9 @@ use sha2::Sha256;
 
 use super::{Session, StoredPart};
 use crate::{
-    object::{reject_unsupported_headers, timestamp, validate_body, validate_metadata},
+    object::{
+        ChecksumSelection, reject_unsupported_headers, timestamp, validate_body, validate_metadata,
+    },
     server::{StagedBody, internal, safe_id},
 };
 
@@ -176,14 +178,6 @@ impl RequestChecksums {
         ]
     }
 
-    pub(super) fn any_present(&self) -> bool {
-        self.crc32.is_some()
-            || self.crc32c.is_some()
-            || self.crc64nvme.is_some()
-            || self.md5.is_some()
-            || self.sha256.is_some()
-    }
-
     pub(super) fn verify_full(&self, actual: &BTreeMap<String, String>) -> S3Result<()> {
         for (name, expected) in self.named() {
             if let Some(expected) = expected
@@ -336,11 +330,22 @@ impl CompositeEtag {
     }
 }
 
-pub(super) fn needs_full_checksums(
+/// Builds the minimal checksum selection required for multipart completion.
+pub(super) fn checksum_selection(
     session_algorithm: Option<&str>,
     request_checksums: &RequestChecksums,
-) -> bool {
-    session_algorithm.is_some() || request_checksums.any_present()
+) -> ChecksumSelection {
+    let mut selection = ChecksumSelection {
+        crc32: request_checksums.crc32.is_some(),
+        crc32c: request_checksums.crc32c.is_some(),
+        crc64nvme: request_checksums.crc64nvme.is_some(),
+        md5: request_checksums.md5.is_some(),
+        sha256: request_checksums.sha256.is_some(),
+    };
+    if let Some(algorithm) = session_algorithm {
+        selection.include_algorithm(algorithm);
+    }
+    selection
 }
 
 pub(super) fn complete_output(
@@ -465,4 +470,53 @@ pub(super) fn list_uploads_output(page: ListUploadsPage) -> S3Response<ListMulti
         upload_id_marker: page.upload_id_marker,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_selection_tracks_session_and_non_empty_request_fields() {
+        let empty_req = RequestChecksums {
+            crc32: None,
+            crc32c: None,
+            crc64nvme: None,
+            md5: None,
+            sha256: None,
+        };
+        assert!(checksum_selection(None, &empty_req).is_empty());
+
+        assert_eq!(
+            checksum_selection(Some("CRC32"), &empty_req),
+            ChecksumSelection {
+                crc32: true,
+                ..Default::default()
+            }
+        );
+
+        let sha_req = RequestChecksums {
+            crc32: None,
+            crc32c: None,
+            crc64nvme: None,
+            md5: None,
+            sha256: Some("abc".into()),
+        };
+        assert_eq!(
+            checksum_selection(None, &sha_req),
+            ChecksumSelection {
+                sha256: true,
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(
+            checksum_selection(Some("CRC64NVME"), &sha_req),
+            ChecksumSelection {
+                crc64nvme: true,
+                sha256: true,
+                ..Default::default()
+            }
+        );
+    }
 }
