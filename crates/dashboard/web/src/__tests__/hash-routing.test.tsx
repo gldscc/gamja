@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App, parseHashRoute } from '@/App';
@@ -110,25 +110,22 @@ describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
     expect(screen.queryByRole('region', { name: /AI Ops/i })).toBeNull();
   });
 
-  it('switches workspace via the sidebar switch without injecting <style> tags (strict CSP)', async () => {
+  it('switches workspace via the account menu without injecting <style> tags (strict CSP)', async () => {
     const user = userEvent.setup();
     render(<App />);
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
 
-    const workspace = screen.getByRole('radiogroup', { name: 'Workspace' });
-    expect(within(workspace).getByRole('radio', { name: 'Admin' })).toHaveAttribute('aria-checked', 'true');
-
-    // The account menu holds language and sign-out; opening it must not inject styles either.
+    // The account menu holds the workspace, language, and sign-out; opening it must not inject styles either.
     // Vitest 5 / jsdom 31 may insert an empty <style type="text/css"></style> harness element;
     // strict CSP prohibits runtime CSS rule/style text injection (e.g. react-style-singleton).
     await user.click(screen.getByRole('button', { name: 'Account menu' }));
     expect(await screen.findByRole('menuitemradio', { name: 'English' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitemradio', { name: 'Admin console' })).toHaveAttribute('aria-checked', 'true');
     expect(nonEmptyHeadStyles()).toHaveLength(0);
-    await user.keyboard('{Escape}');
 
-    await user.click(within(workspace).getByRole('radio', { name: 'User' }));
+    await user.click(screen.getByRole('menuitemradio', { name: 'User space' }));
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 1, name: 'Buckets' })).toBeInTheDocument();
