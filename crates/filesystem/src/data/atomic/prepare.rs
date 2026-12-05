@@ -186,7 +186,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     for t in first_targets() {
                         self.finish_truncate(t.inode)?;
                     }
-                    let transaction = self.begin_write()?;
+                    let transaction = self.begin_native_write()?;
                     {
                         let stages = transaction.open_table(STAGES).map_err(backend)?;
                         for t in first_targets() {

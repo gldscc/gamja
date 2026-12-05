@@ -381,6 +381,7 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
     let inode = mk(&files, "file");
     let orig = vec![7; 3 * BLOCK];
     files.write(inode, 0, &orig).unwrap();
+    store.flush_delta_overlay().unwrap();
     let before = store.generation().unwrap();
     assert_eq!(
         files
@@ -488,6 +489,7 @@ fn concurrent_disjoint_writes_and_atomic_batch_rollback() {
 
     // 3. Concurrent atomic partial + full writes + truncate preserve bytes and clean activity.
     let ai = mk(&files, "atomic");
+    store.flush_delta_overlay().unwrap();
     let files = Arc::new(files);
     let g0 = store.generation().unwrap();
     let b = Arc::new(Barrier::new(5));

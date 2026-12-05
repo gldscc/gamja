@@ -102,7 +102,7 @@ impl MetadataStore {
     ) -> Result<NativeCommit> {
         let encoded = target.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_native_write()?;
         if let Some(source) = source {
             let dataset = target.dataset;
             let source_key = object_key(dataset, &source.key)?;
@@ -145,7 +145,7 @@ impl MetadataStore {
         let first_key = first.encoded_key()?;
         let second_key = second.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_native_write()?;
         let first_previous = first.previous_generation(&tx, &first_key)?;
         let second_previous = second.previous_generation(&tx, &second_key)?;
         let [first_receipt, second_receipt] = prepare(&tx)?;

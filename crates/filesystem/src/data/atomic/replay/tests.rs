@@ -332,7 +332,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
         logical_bytes: fa.size,
     });
     node.base_visible = fa.size;
-    let tx = hole_files.database.begin_write().unwrap();
+    let tx = hole_files.database.begin_native_write().unwrap();
     save_node(&tx, &node).unwrap();
     tx.commit().unwrap();
     let is_corrupt =
@@ -360,7 +360,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
             && store.generation().unwrap() == g
     );
     node.base_visible = 0;
-    let tx = hole_files.database.begin_write().unwrap();
+    let tx = hole_files.database.begin_native_write().unwrap();
     save_node(&tx, &node).unwrap();
     tx.commit().unwrap();
     assert_eq!(
@@ -369,7 +369,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
     );
 
     // 5. Epoch overflow during stage_approved_write rolls back cleanly.
-    let tx = files.database.begin_write().unwrap();
+    let tx = files.database.begin_native_write().unwrap();
     tx.open_table(SYSTEM)
         .unwrap()
         .insert("live_epoch", u64::MAX)

@@ -1,10 +1,17 @@
 use crate::{Key, Result, TableDefinition, Value, encoding};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use volume::budget::WriteCost;
 
 pub struct Database {
     pub(crate) store: Arc<volume::Store>,
     pub(crate) namespace: Vec<u8>,
+    // Deliberate fail-closed panic fence for per-Database write serialization.
+    #[allow(clippy::disallowed_types)]
+    pub(crate) write_lock: Arc<std::sync::Mutex<()>>,
+    pub(crate) write_epoch: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -70,10 +77,19 @@ impl Database {
         self.store.clone()
     }
 
+    /// Monotonic count of committed write transactions on this `Database`.
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
     pub fn raw(store: Arc<volume::Store>, namespace: &[u8]) -> Result<Self> {
         Ok(Self {
             store,
             namespace: encoding::namespace(namespace)?,
+            // Deliberate fail-closed panic fence for per-Database write serialization.
+            #[allow(clippy::disallowed_types)]
+            write_lock: Arc::new(std::sync::Mutex::new(())),
+            write_epoch: Arc::new(AtomicU64::new(0)),
         })
     }
 }

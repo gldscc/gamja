@@ -148,6 +148,10 @@ impl<M, B> FileSystem<M, B> {
         self.database.begin_write().map_err(backend)
     }
 
+    pub(crate) fn begin_native_write(&self) -> Result<kv::WriteTransaction<'_>> {
+        self.database.begin_native_write().map_err(backend)
+    }
+
     #[inline]
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for opened-inode shards.
     pub(crate) fn opened_shard(&self, inode: u64) -> &Mutex<HashMap<u64, u32>> {
@@ -209,7 +213,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         blob: Arc<B>,
         publish: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<()>,
     ) -> Result<Self> {
-        let tx = database.begin_write().map_err(backend)?;
+        let tx = database.begin_native_write().map_err(backend)?;
         {
             let mut system = tx.open_table(SYSTEM).map_err(backend)?;
             if system.len().map_err(backend)? != 0 {

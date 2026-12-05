@@ -36,7 +36,7 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     assert!(Arc::ptr_eq(&db.raw_store(), &store));
     let init = store.generation().unwrap();
 
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     {
         let mut t = tx.open_table(TABLE).unwrap();
         t.insert("key", 1).unwrap();
@@ -74,7 +74,7 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     // Nested borrow fails without panicking; u128 keys keep numeric order.
     const LARGE: TableDefinition<u128, u64> = TableDefinition::new("large");
     let keys = [0, 1, 1u128 << 63, 1u128 << 64, 1u128 << 127, u128::MAX];
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     tx.with_native(|_| {
         assert!(matches!(
             tx.with_native(|_| Ok(())),
@@ -106,7 +106,7 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     let (left, st) = raw(&spath);
     let right = Database::raw(st.clone(), b"another-namespace").unwrap();
     let g0 = st.generation().unwrap();
-    let tx = left.begin_write().unwrap();
+    let tx = left.begin_native_write().unwrap();
     {
         let mut t = tx.open_table(TABLE).unwrap();
         t.insert("shared", 11).unwrap();
@@ -142,7 +142,7 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
 
     let stamp = left.native_read_stamp(&rl, 0).unwrap();
     assert!(right.native_read_stamp(&rl, 0).is_none());
-    let tx = right.begin_write().unwrap();
+    let tx = right.begin_native_write().unwrap();
     assert!(!tx.can_reuse_native_read(&stamp));
     tx.open_table(TABLE)
         .unwrap()
@@ -164,7 +164,7 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     assert!(
         !Database::raw(other.clone(), b"native")
             .unwrap()
-            .begin_write()
+            .begin_native_write()
             .unwrap()
             .can_reuse_native_read(&stamp)
     );
@@ -186,13 +186,13 @@ fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("err.img");
     let (db, st) = raw(&path);
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
     tx.commit().unwrap();
     let g = st.generation().unwrap();
 
     // Participant error and caught panic both poison and roll back.
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
     assert!(
         tx.with_native(|r| {
@@ -208,7 +208,7 @@ fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
     );
     assert_eq!(get_val(&db, "key"), 1);
 
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: kv::Result<()> = tx.with_native(|r| {
@@ -225,7 +225,7 @@ fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
     );
 
     // Ambiguous publication fences writer and resolves on reopen.
-    let tx = db.begin_write().unwrap();
+    let tx = db.begin_native_write().unwrap();
     tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
     tx.with_native(|r| {
         r.inject_fault(Some(FaultInjection {
@@ -299,4 +299,240 @@ fn native_hook_errors_fault_fencing_and_snapshot_isolation() {
         srx.open_table(TableDefinition::<&str, &[u8]>::new("table"))
             .is_err()
     );
+}
+
+#[test]
+fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal-fastpath.img");
+    let (db, store) = raw(&path);
+
+    let gen_before = store.generation().unwrap();
+    let epoch_before = db.write_epoch();
+
+    // Default begin_write rejects native-only hooks cleanly.
+    {
+        let wal_tx = db.begin_write().unwrap();
+        assert!(matches!(
+            wal_tx.with_native(|_| Ok(())),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            wal_tx.into_staged_native(),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    // Read stamp before WAL writes (with empty overlay) is reusable by both WAL and native writers.
+    let rd_clean = db.begin_read().unwrap();
+    let stamp_clean = db.native_read_stamp(&rd_clean, 0).unwrap();
+    assert!(
+        db.begin_write()
+            .unwrap()
+            .can_reuse_native_read(&stamp_clean)
+    );
+    assert!(
+        db.begin_native_write()
+            .unwrap()
+            .can_reuse_native_read(&stamp_clean)
+    );
+    drop(rd_clean);
+
+    // Read stamp after a WAL write is still reusable by WAL writer while write_epoch matches.
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("seed", 10).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(store.generation().unwrap(), gen_before);
+    assert_eq!(db.write_epoch(), epoch_before + 1);
+
+    let rd = db.begin_read().unwrap();
+    let stamp = db.native_read_stamp(&rd, 0).unwrap();
+    assert!(db.begin_write().unwrap().can_reuse_native_read(&stamp));
+
+    // Commit another WAL-backed write: zero CoW B+Tree flushes, bumps write_epoch, invalidates stamp.
+    for i in 0..8u64 {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE)
+            .unwrap()
+            .insert(format!("k-{i}").as_str(), i + 100)
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(store.generation().unwrap(), gen_before);
+    assert_eq!(db.write_epoch(), epoch_before + 9);
+    assert!(!db.begin_write().unwrap().can_reuse_native_read(&stamp));
+    assert!(
+        !db.begin_native_write()
+            .unwrap()
+            .can_reuse_native_read(&stamp)
+    );
+    drop((rd, db, store));
+
+    // Reopen without ever calling flush_delta_overlay: RPO=0 WAL replay restores all keys.
+    let reopened = Arc::new(Store::open(&[path], Limits::default()).unwrap());
+    let db = Database::raw(reopened, b"native").unwrap();
+    let rd = db.begin_read().unwrap();
+    let tbl = rd.open_table(TABLE).unwrap();
+    assert_eq!(tbl.len().unwrap(), 9);
+    assert_eq!(tbl.get("seed").unwrap().unwrap().value(), 10);
+    for i in 0..8u64 {
+        assert_eq!(
+            tbl.get(format!("k-{i}").as_str()).unwrap().unwrap().value(),
+            i + 100
+        );
+    }
+}
+
+#[test]
+fn overlay_tx_merges_staged_and_snapshot_for_get_scan_reverse_and_range() {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+
+    const MAP: TableDefinition<u64, u64> = TableDefinition::new("merged-map");
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&dir.path().join("merged.img"));
+
+    let mut expected = BTreeMap::new();
+    {
+        let tx = db.begin_write().unwrap();
+        let mut tbl = tx.open_table(MAP).unwrap();
+        for i in 0..150u64 {
+            let k = i * 2 + 10;
+            let v = i * 10 + 1;
+            tbl.insert(k, v).unwrap();
+            expected.insert(k, v);
+        }
+        drop(tbl);
+        tx.commit().unwrap();
+    }
+
+    let gen_before = store.generation().unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let mut tbl = tx.open_table(MAP).unwrap();
+        // Insert before, between, and after existing keys.
+        for (k, v) in [(2, 999), (15, 888), (500, 777), (502, 778)] {
+            assert!(tbl.insert(k, v).unwrap().is_none());
+            expected.insert(k, v);
+        }
+        // Overwrite snapshot keys.
+        for (k, v) in [(10, 4242), (100, 4343), (308, 4444)] {
+            let prev = tbl.insert(k, v).unwrap().unwrap().value();
+            assert_eq!(prev, expected.insert(k, v).unwrap());
+        }
+        // Delete > 64 contiguous snapshot keys so SnapshotCursor must advance across full pages.
+        for i in 20..90u64 {
+            let k = i * 2 + 10;
+            let prev = tbl.remove(k).unwrap().unwrap().value();
+            assert_eq!(prev, expected.remove(&k).unwrap());
+        }
+        // Delete a key that was staged in the same transaction.
+        assert_eq!(tbl.remove(500).unwrap().unwrap().value(), 777);
+        expected.remove(&500);
+        // Deleting missing or already-deleted keys returns None.
+        assert!(tbl.remove(500).unwrap().is_none());
+        assert!(tbl.remove(9999).unwrap().is_none());
+
+        assert_eq!(tbl.len().unwrap(), expected.len() as u64);
+        assert_eq!(tbl.get(2).unwrap().unwrap().value(), 999);
+        assert_eq!(tbl.get(10).unwrap().unwrap().value(), 4242);
+        assert!(tbl.get(20 * 2 + 10).unwrap().is_none());
+        assert!(tbl.get(500).unwrap().is_none());
+
+        let fwd: Vec<_> = tbl
+            .iter()
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (k.value(), v.value())
+            })
+            .collect();
+        let exp_fwd: Vec<_> = expected.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(fwd, exp_fwd);
+
+        let rev: Vec<_> = tbl
+            .iter()
+            .unwrap()
+            .rev()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (k.value(), v.value())
+            })
+            .collect();
+        let exp_rev: Vec<_> = exp_fwd.iter().copied().rev().collect();
+        assert_eq!(rev, exp_rev);
+
+        let bounded: Vec<_> = tbl
+            .range((Bound::Excluded(10), Bound::Included(250)))
+            .unwrap()
+            .map(|r| {
+                let (k, v) = r.unwrap();
+                (k.value(), v.value())
+            })
+            .collect();
+        let exp_bounded: Vec<_> = exp_fwd
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k > 10 && *k <= 250)
+            .collect();
+        assert_eq!(bounded, exp_bounded);
+    }
+    tx.commit().unwrap();
+    assert_eq!(store.generation().unwrap(), gen_before);
+
+    let rd = db.begin_read().unwrap();
+    let tbl = rd.open_table(MAP).unwrap();
+    let persisted: Vec<_> = tbl
+        .iter()
+        .unwrap()
+        .map(|r| {
+            let (k, v) = r.unwrap();
+            (k.value(), v.value())
+        })
+        .collect();
+    let exp: Vec<_> = expected.iter().map(|(&k, &v)| (k, v)).collect();
+    assert_eq!(persisted, exp);
+}
+
+#[test]
+fn concurrent_multi_namespace_wal_group_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_seed, store) = raw(&dir.path().join("multi-ns.img"));
+    let gen_before = store.generation().unwrap();
+
+    std::thread::scope(|scope| {
+        for ns_idx in 0..4usize {
+            let store = store.clone();
+            scope.spawn(move || {
+                let ns = format!("ns-{ns_idx}");
+                let db = Database::raw(store, ns.as_bytes()).unwrap();
+                for step in 0..8u64 {
+                    let tx = db.begin_write().unwrap();
+                    tx.open_table(TABLE)
+                        .unwrap()
+                        .insert(format!("k-{step}").as_str(), step + (ns_idx as u64) * 100)
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+        }
+    });
+
+    assert_eq!(store.generation().unwrap(), gen_before);
+    for ns_idx in 0..4usize {
+        let ns = format!("ns-{ns_idx}");
+        let db = Database::raw(store.clone(), ns.as_bytes()).unwrap();
+        let rd = db.begin_read().unwrap();
+        let tbl = rd.open_table(TABLE).unwrap();
+        assert_eq!(tbl.len().unwrap(), 8);
+        for step in 0..8u64 {
+            assert_eq!(
+                tbl.get(format!("k-{step}").as_str())
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                step + (ns_idx as u64) * 100
+            );
+        }
+    }
 }
