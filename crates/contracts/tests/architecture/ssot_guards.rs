@@ -2,7 +2,7 @@
 //! A. `hot_paths_use_bounded_fanout_pool`: forbids raw `std::thread::scope` / `std::thread::spawn`
 //!    / `thread::Builder::new` in hot-path fan-out directories (permanently locks `model::exec::FanoutPool`).
 //! B. `controller_uses_direct_peer_pool`: forbids direct `AgentClient::with_tls*` / `StateClient::with_tls*`
-//!    construction under `apps/controller/src/` (permanently locks `transport::DirectPeerPool`).
+//!    / `TableClient::with_tls*` construction under `apps/controller/src/` (permanently locks `transport::DirectPeerPool`).
 //! D. `no_legacy_overlay_write_aliases`: scans all `.rs` files under `crates/` and `apps/`
 //!    (skipping `ssot_guards.rs` itself) to guarantee `put_overlay`, `delete_overlay`,
 //!    `apply_overlay_batch`, and `OverlayOp` can never be reintroduced.
@@ -21,6 +21,13 @@
 //!      in production code under `crates/pool/src/protocol/state/`.
 //!    - `volume_bankcache_is_lockfree`: forbids `Mutex<Option<CachedBankPage>>` in production code
 //!      of `crates/volume/src/space/mod.rs`.
+//!
+//! H. Pack 17 anti-regression guards:
+//!    - `controller_uses_direct_peer_pool` also forbids `TableClient::with_tls*` under `apps/controller/src/`.
+//!    - `no_console_fallback_agent_cache`: forbids `struct FallbackAgentCache` and `fn fallback_agent_client`
+//!      in production code under `apps/console/src/`.
+//!    - `branch_overlay_write_uses_commit_kv_ops`: forbids `transaction_wait` and `begin_write_wait`
+//!      in production code of `crates/pool/src/branch/overlay/write.rs`.
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
@@ -116,9 +123,12 @@ fn scan_controller_unpooled_tls_clients(
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.contains("AgentClient::with_tls") || trimmed.contains("StateClient::with_tls") {
+        if trimmed.contains("AgentClient::with_tls")
+            || trimmed.contains("StateClient::with_tls")
+            || trimmed.contains("TableClient::with_tls")
+        {
             violations.push(format!(
-                "{rel}:{line_no}: controller must obtain AgentClient/StateClient via transport::DirectPeerPool instead of direct `with_tls*`: {trimmed}"
+                "{rel}:{line_no}: controller must obtain AgentClient/StateClient/TableClient via transport::DirectPeerPool instead of direct `with_tls*`: {trimmed}"
             ));
         }
     }
@@ -307,18 +317,21 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
         );
     }
 
-    // Guard B: direct AgentClient::with_tls* / StateClient::with_tls* in controller
+    // Guard B: direct AgentClient::with_tls* / StateClient::with_tls* / TableClient::with_tls* in controller
     let ctrl_sample = r#"
-        // AgentClient::with_tls in comment is ignored.
+        // AgentClient::with_tls and TableClient::with_tls in comment are ignored.
         fn bad() {
             let _ = AgentClient::with_tls(cfg, ca, cert, key);
             let _ = StateClient::with_tls(cfg, "ns", ca, cert, key);
             let _ = AgentClient::with_tls_config(cfg, tls);
-            let _ = "StateClient::with_tls in string";
+            let _ = TableClient::with_tls(cfg, ca, cert, key);
+            let _ = TableClient::with_tls_config(cfg, tls);
+            let _ = "StateClient::with_tls TableClient::with_tls in string";
         }
         #[cfg(test)]
         fn ok_test() {
             let _ = AgentClient::with_tls(cfg, ca, cert, key);
+            let _ = TableClient::with_tls(cfg, ca, cert, key);
         }
     "#;
     let ctrl_cleaned = strip_rust_comments(&extract_production_lines(ctrl_sample));
@@ -326,7 +339,7 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
         scan_controller_unpooled_tls_clients("apps/controller/src/foo.rs", &ctrl_cleaned);
     assert_eq!(
         ctrl_hits.len(),
-        3,
+        5,
         "unexpected controller hits: {ctrl_hits:?}"
     );
 
@@ -1326,5 +1339,162 @@ fn pack16_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_an
         gateway_hits.len(),
         5,
         "unexpected gateway hits: {gateway_hits:?}"
+    );
+}
+
+const CONSOLE_SRC_PREFIX: &str = "apps/console/src/";
+const CONSOLE_TELEMETRY_CACHE_REL: &str = "apps/console/src/provider/telemetry_cache.rs";
+const POOL_BRANCH_OVERLAY_WRITE_REL: &str = "crates/pool/src/branch/overlay/write.rs";
+
+fn scan_console_fallback_agent_cache(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(&masked);
+        if idents
+            .windows(2)
+            .any(|pair| pair == ["struct", "FallbackAgentCache"])
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `struct FallbackAgentCache` in Console (delegate to `AgentPool::agent_client_for` / `DirectPeerPool`)"
+            ));
+        }
+        if line_declares_fn(&masked, "fallback_agent_client") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `fn fallback_agent_client` in Console (delegate to `AgentPool::agent_client_for`)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_branch_overlay_legacy_tx_waits(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        for ident in rust_identifiers(&masked) {
+            if ident == "transaction_wait" || ident == "begin_write_wait" {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden legacy `{ident}` in branch overlay write path (use `Store::commit_kv_ops`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn no_console_fallback_agent_cache() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut console_files = 0usize;
+    let mut saw_telemetry_cache = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !rel.starts_with(CONSOLE_SRC_PREFIX) {
+            continue;
+        }
+        console_files += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel == CONSOLE_TELEMETRY_CACHE_REL && content.contains("agent_client_for(") {
+            saw_telemetry_cache = true;
+        }
+        violations.extend(scan_console_fallback_agent_cache(rel, &content));
+    }
+
+    assert!(
+        console_files >= 10,
+        "expected >=10 production files under `{CONSOLE_SRC_PREFIX}`, found {console_files}"
+    );
+    assert!(
+        saw_telemetry_cache,
+        "{CONSOLE_TELEMETRY_CACHE_REL}: expected `agent_client_for(` delegation to `AgentPool`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Console FallbackAgentCache violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn branch_overlay_write_uses_commit_kv_ops() {
+    let root = workspace_root();
+    let content = model::fs::read_text(&root.join(POOL_BRANCH_OVERLAY_WRITE_REL), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {POOL_BRANCH_OVERLAY_WRITE_REL}: {e}"));
+    let violations = scan_branch_overlay_legacy_tx_waits(POOL_BRANCH_OVERLAY_WRITE_REL, &content);
+    assert!(
+        content.contains("commit_kv_ops("),
+        "{POOL_BRANCH_OVERLAY_WRITE_REL}: expected canonical `commit_kv_ops(`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Branch overlay write commit_kv_ops violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn pack17_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let console_sample = r#"
+        // struct FallbackAgentCache and fn fallback_agent_client() in comments are ignored.
+        struct FallbackAgentCache {
+            generation: u64,
+        }
+        impl Resolver {
+            fn fallback_agent_client(&self, node_id: &str) -> Option<AgentClient> {
+                let _ = "struct FallbackAgentCache fn fallback_agent_client(";
+                None
+            }
+        }
+        #[cfg(test)]
+        mod tests {
+            struct FallbackAgentCache;
+            fn fallback_agent_client() {}
+        }
+    "#;
+    let console_hits =
+        scan_console_fallback_agent_cache(CONSOLE_TELEMETRY_CACHE_REL, console_sample);
+    assert_eq!(
+        console_hits.len(),
+        2,
+        "unexpected console fallback hits: {console_hits:?}"
+    );
+
+    let branch_write_sample = r#"
+        // store.transaction_wait(w, |_| Ok(())) and store.begin_write_wait(w) in comments are ignored.
+        fn write_batch(store: &Store) {
+            let guard = store.begin_overlay_write_wait(WRITE_WAIT).unwrap();
+            let _ = "transaction_wait begin_write_wait";
+            let _ = store.transaction_wait(WRITE_WAIT, |_| Ok(()));
+            let _ = store.begin_write_wait(WRITE_WAIT);
+            let _ = guard;
+        }
+        #[cfg(test)]
+        fn ok_in_test(store: &Store) {
+            let _ = store.transaction_wait(WRITE_WAIT, |_| Ok(()));
+            let _ = store.begin_write_wait(WRITE_WAIT);
+        }
+    "#;
+    let branch_hits =
+        scan_branch_overlay_legacy_tx_waits(POOL_BRANCH_OVERLAY_WRITE_REL, branch_write_sample);
+    assert_eq!(
+        branch_hits.len(),
+        2,
+        "unexpected branch overlay write hits: {branch_hits:?}"
     );
 }
