@@ -109,6 +109,7 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
     for (svc, dataset) in [(&system, pool::SYSTEM_DATASET), (&tenant, DatasetId(7))] {
         for size in [0, 65536, 65537] {
             let bytes = vec![size as u8; size];
+            pool.raw_store().flush_delta_overlay().unwrap();
             let before = pool.raw_store().generation().unwrap();
             let obj = svc
                 .put_object(
@@ -127,7 +128,7 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
                     pool.raw_store().generation().unwrap() - before,
                     read(svc.as_ref(), &obj)
                 ),
-                (if size <= 65536 { 1 } else { 6 }, bytes)
+                (if size <= 65536 { 1 } else { 3 }, bytes)
             );
             assert!(matches!(
                 pool.metadata()
@@ -241,6 +242,7 @@ fn user_objects_configurable_thresholds_enforce_commit_boundaries() {
         let svc = pool.user_objects_with_threshold(threshold).unwrap();
         for size in sizes {
             let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            pool.raw_store().flush_delta_overlay().unwrap();
             let before = pool.raw_store().generation().unwrap();
             let obj = svc
                 .put_object(

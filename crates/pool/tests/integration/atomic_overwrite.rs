@@ -168,6 +168,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
                 None,
             )
             .unwrap();
+        store.flush_delta_overlay().unwrap();
         let (pair_before, root) = (fs.getattr(pair_inode).unwrap(), store.generation().unwrap());
         assert_eq!(
             fs.write_pair(
@@ -223,6 +224,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             },
         )
         .unwrap();
+        store.flush_delta_overlay().unwrap();
         let gen_after = store.generation().unwrap();
         assert_eq!(fs.publish_prepared(prepared).unwrap(), vec![BLOCK; 4]);
         assert_eq!(
@@ -256,6 +258,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             (inodes[1], 0, update[1].as_slice()),
             (inodes[0], 0, update[0].as_slice()),
         ];
+        store.flush_delta_overlay().unwrap();
         let flushes_before = store.telemetry().commit.io.flush_calls;
         for (ino, bytes) in inodes.iter().zip(&initial) {
             fs.write(*ino, 0, bytes).unwrap();
@@ -276,6 +279,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         assert_eq!(store.generation().unwrap(), gen_deny);
 
         let prep_group = fs.prepare_write_group(&group_writes).unwrap().unwrap();
+        store.flush_delta_overlay().unwrap();
         let flushes_before = store.telemetry().commit.io.flush_calls;
         assert_eq!(fs.publish_prepared(prep_group).unwrap(), vec![BLOCK; 2]);
         assert_eq!(

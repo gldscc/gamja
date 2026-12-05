@@ -96,6 +96,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
 
         let source = put(service.as_ref(), "source", &large_body);
         assert!(chunk_count(&blob, receipt(&source)) >= 5);
+        store.flush_delta_overlay().unwrap();
         let (generation, counters) = (store.generation().unwrap(), store.telemetry());
         let first_clone = cap
             .clone_object(
