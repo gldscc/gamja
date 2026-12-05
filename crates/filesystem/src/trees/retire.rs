@@ -3,7 +3,7 @@ use crate::directory::common::*;
 use contracts::files::FileKind;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn retire_stage(&self, inode: u64) -> Result<()> {
-        let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+        let _ns = self.locks.lock_namespace_exclusive()?;
         let tx = self.begin_write()?;
         let mut node = node_in(&tx, inode)?;
         node.attrs.nlink = 0;
@@ -32,7 +32,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         let mut garbage = Vec::new();
         {
-            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.lock_namespace_exclusive()?;
             {
                 let snapshot = self.database.begin_read().map_err(backend)?;
                 let table = snapshot.open_table(RETIRED_TREES).map_err(backend)?;

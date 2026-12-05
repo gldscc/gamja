@@ -54,7 +54,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name_key(source_parent, source)?;
         name_key(target_parent, target)?;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+            let _namespace = self.locks.lock_namespace_exclusive()?;
             let tx = self.begin_write()?;
             if epoch.is_some_and(|e| crate::trees::epoch_in(&tx).ok() != Some(e)) {
                 return Err(Error::Conflict);
@@ -167,6 +167,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 save_node(&tx, &to)?;
             }
             tx.commit().map_err(uncertain)?;
+            drop(_namespace);
             if let Some(other) = replaced {
                 let _inode = self.locks.inodes[other as usize % 64]
                     .write()

@@ -17,62 +17,73 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         condition: Option<EntryCondition>,
     ) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
-            let inode = match self.lookup(parent, name) {
-                Ok(inode) => inode,
-                Err(Error::NotFound) if condition.is_some() => {
+            let mut attempt = 0usize;
+            loop {
+                let inode = match self.lookup(parent, name) {
+                    Ok(inode) => inode,
+                    Err(Error::NotFound) if condition.is_some() => {
+                        return match condition {
+                            Some(EntryCondition::Version { .. }) => Err(Error::Conflict),
+                            _ => Ok(()),
+                        };
+                    }
+                    Err(error) => return Err(error),
+                };
+                let _lock = self
+                    .locks
+                    .lock_directory_and_inode_exclusive(parent, inode)?;
+                let tx = self.begin_write()?;
+                let mut parent_node = directory(&tx, parent)?;
+                let Some((current, cookie)) = entry(&tx, parent, name)? else {
                     return match condition {
                         Some(EntryCondition::Version { .. }) => Err(Error::Conflict),
-                        _ => Ok(()),
+                        Some(_) => Ok(()),
+                        None => Err(Error::NotFound),
                     };
+                };
+                if current != inode {
+                    attempt += 1;
+                    if attempt >= 16 {
+                        return Err(Error::Stale);
+                    }
+                    continue;
                 }
-                Err(error) => return Err(error),
-            };
-            let _inode = self.locks.inodes[inode as usize % 64]
-                .write()
-                .map_err(|_| Error::Resource)?;
-            let tx = self.begin_write()?;
-            let mut parent_node = directory(&tx, parent)?;
-            let (current, cookie) = entry(&tx, parent, name)?.ok_or(Error::NotFound)?;
-            if current != inode {
-                return Err(Error::Stale);
-            }
-            let mut node = node_in(&tx, inode)?;
-            if let Some(condition) = condition {
-                crate::object::check_condition(condition, Some(&node))?;
-            }
-            if node.attrs.kind == FileKind::Directory {
-                if !is_empty(&tx, inode)? {
-                    return Err(Error::NotEmpty);
+                let mut node = node_in(&tx, inode)?;
+                if let Some(condition) = condition {
+                    crate::object::check_condition(condition, Some(&node))?;
                 }
-                node.attrs.nlink = 0;
-                parent_node.attrs.nlink = parent_node
-                    .attrs
-                    .nlink
-                    .checked_sub(1)
-                    .ok_or_else(|| corrupt("directory link count underflow"))?;
-            } else {
-                node.attrs.nlink = node
-                    .attrs
-                    .nlink
-                    .checked_sub(1)
-                    .ok_or_else(|| corrupt("inode link count underflow"))?;
+                if node.attrs.kind == FileKind::Directory {
+                    if !is_empty(&tx, inode)? {
+                        return Err(Error::NotEmpty);
+                    }
+                    node.attrs.nlink = 0;
+                    parent_node.attrs.nlink = parent_node
+                        .attrs
+                        .nlink
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("directory link count underflow"))?;
+                } else {
+                    node.attrs.nlink = node
+                        .attrs
+                        .nlink
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("inode link count underflow"))?;
+                }
+                erase_entry(&tx, parent, name, cookie)?;
+                node.touch(false)?;
+                parent_node.touch(true)?;
+                save_node(&tx, &node)?;
+                save_node(&tx, &parent_node)?;
+                tx.commit().map_err(uncertain)?;
+                return self.reclaim_unlinked(inode);
             }
-            erase_entry(&tx, parent, name, cookie)?;
-            node.touch(false)?;
-            parent_node.touch(true)?;
-            save_node(&tx, &node)?;
-            save_node(&tx, &parent_node)?;
-            tx.commit().map_err(uncertain)?;
-            self.reclaim_unlinked(inode)
         })
     }
     pub fn link(&self, inode: u64, parent: u64, name: &str) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
-            let _inode = self.locks.inodes[inode as usize % 64]
-                .write()
-                .map_err(|_| Error::Resource)?;
+            let _lock = self
+                .locks
+                .lock_directory_and_inode_exclusive(parent, inode)?;
             let tx = self.begin_write()?;
             let mut parent_node = directory(&tx, parent)?;
             let mut node = node_in(&tx, inode)?;

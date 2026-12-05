@@ -8,19 +8,35 @@ use kv::Database;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
+pub(crate) const INODE_SHARDS: usize = 64;
 pub(crate) const OPENED_SHARDS: usize = 16;
+
+/// RAII guard holding the shared namespace lock and one exclusive parent-directory shard lock.
+/// Fields drop in declaration order (inode shard first, namespace lock last).
+pub(crate) struct DirectoryLockGuard<'a> {
+    _inode: RwLockWriteGuard<'a, ()>,
+    _namespace: RwLockReadGuard<'a, ()>,
+}
+
+/// RAII guard holding the shared namespace lock and up to two unique exclusive inode shard locks
+/// acquired in strictly ascending shard order. Fields drop in reverse acquisition order.
+pub(crate) struct DirectoryAndInodeLockGuard<'a> {
+    _second_inode: Option<RwLockWriteGuard<'a, ()>>,
+    _first_inode: RwLockWriteGuard<'a, ()>,
+    _namespace: RwLockReadGuard<'a, ()>,
+}
 
 #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fences for filesystem inode/namespace locks.
 pub(crate) struct FsLocks {
-    pub(crate) inodes: [CachePadded<RwLock<()>>; 64],
+    pub(crate) inodes: [CachePadded<RwLock<()>>; INODE_SHARDS],
     pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
     pub(crate) opened_count: AtomicUsize,
-    pub(crate) namespace: Mutex<()>,
+    pub(crate) namespace: RwLock<()>,
     pub(crate) recovery: RwLock<()>,
 }
 
@@ -31,9 +47,56 @@ impl FsLocks {
             inodes: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
             opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
             opened_count: AtomicUsize::new(0),
-            namespace: Mutex::new(()),
+            namespace: RwLock::new(()),
             recovery: RwLock::new(()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn inode_shard(inode: u64) -> usize {
+        (inode as usize) % INODE_SHARDS
+    }
+
+    /// Acquire shared namespace lock followed by the exclusive shard lock for `parent`,
+    /// preserving the strict `namespace -> inodes` lock hierarchy.
+    pub(crate) fn lock_directory_exclusive(&self, parent: u64) -> Result<DirectoryLockGuard<'_>> {
+        let namespace = self.namespace.read().map_err(|_| Error::Resource)?;
+        let inode = self.inodes[Self::inode_shard(parent)]
+            .write()
+            .map_err(|_| Error::Resource)?;
+        Ok(DirectoryLockGuard {
+            _inode: inode,
+            _namespace: namespace,
+        })
+    }
+
+    /// Acquire shared namespace lock followed by exclusive shard lock(s) for `parent` and `child`
+    /// in strictly ascending shard index order without double-locking when both map to the same shard.
+    pub(crate) fn lock_directory_and_inode_exclusive(
+        &self,
+        parent: u64,
+        child: u64,
+    ) -> Result<DirectoryAndInodeLockGuard<'_>> {
+        let namespace = self.namespace.read().map_err(|_| Error::Resource)?;
+        let a = Self::inode_shard(parent);
+        let b = Self::inode_shard(child);
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        let first_inode = self.inodes[first].write().map_err(|_| Error::Resource)?;
+        let second_inode = if first != second {
+            Some(self.inodes[second].write().map_err(|_| Error::Resource)?)
+        } else {
+            None
+        };
+        Ok(DirectoryAndInodeLockGuard {
+            _second_inode: second_inode,
+            _first_inode: first_inode,
+            _namespace: namespace,
+        })
+    }
+
+    /// Acquire exclusive namespace lock for multi-parent or subtree-restructuring operations.
+    pub(crate) fn lock_namespace_exclusive(&self) -> Result<RwLockWriteGuard<'_, ()>> {
+        self.namespace.write().map_err(|_| Error::Resource)
     }
 }
 
@@ -539,5 +602,234 @@ mod tests {
         );
         assert!(fs.locks.opened.iter().all(|s| s.lock().unwrap().is_empty()));
         assert!(matches!(fs.close_inode(inodes[0]), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn distinct_directory_ops_proceed_while_another_directory_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(crate::tests::setup(dir.path()));
+        let dir_a = fs
+            .create_node(1, "dir-a", FileKind::Directory, &Default::default(), None)
+            .unwrap();
+        let dir_b = fs
+            .create_node(1, "dir-b", FileKind::Directory, &Default::default(), None)
+            .unwrap();
+        assert_ne!(FsLocks::inode_shard(dir_a), FsLocks::inode_shard(dir_b));
+
+        let locked = std::sync::Barrier::new(2);
+        let done = std::sync::Barrier::new(2);
+        thread::scope(|s| {
+            let fs_a = Arc::clone(&fs);
+            let (locked_ref, done_ref) = (&locked, &done);
+            s.spawn(move || {
+                // Hold dir_a's striped directory lock continuously while dir_b mutates.
+                let _hold_a = fs_a.locks.lock_directory_exclusive(dir_a).unwrap();
+                // Exclusive namespace lock must be blocked while a directory lock is held.
+                assert!(fs_a.locks.namespace.try_write().is_err());
+                locked_ref.wait();
+                done_ref.wait();
+            });
+
+            locked.wait();
+            // Concurrent create, publish, property patch, and remove on dir_b must NOT block
+            // on dir_a's lock (proves global namespace mutex serialization is eliminated).
+            let created = fs
+                .create_node(dir_b, "f1", FileKind::File, &Default::default(), None)
+                .unwrap();
+            assert_eq!(fs.lookup(dir_b, "f1").unwrap(), created);
+            let mut payload = std::io::Cursor::new(b"hello-striped".as_slice());
+            fs.replace_object(
+                dir_b,
+                "obj",
+                &mut payload,
+                contracts::files::EntryCondition::Missing,
+                b"",
+            )
+            .unwrap();
+            let prop = contracts::FileProperty {
+                namespace: "urn:test".into(),
+                name: "k".into(),
+                value: b"v".to_vec(),
+            };
+            fs.patch_file_properties(
+                dir_b,
+                "obj",
+                contracts::files::EntryCondition::Any,
+                &[(true, prop)],
+            )
+            .unwrap();
+            fs.remove(dir_b, "f1").unwrap();
+            fs.remove(dir_b, "obj").unwrap();
+            done.wait();
+        });
+        assert!(fs.locks.namespace.try_write().is_ok());
+    }
+
+    #[test]
+    fn publish_link_and_remove_with_same_shard_child_never_self_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::tests::setup(dir.path());
+        let parent = fs
+            .create_node(
+                1,
+                "same-shard",
+                FileKind::Directory,
+                &Default::default(),
+                None,
+            )
+            .unwrap();
+        let parent_shard = FsLocks::inode_shard(parent);
+
+        // Allocate children until one collides with `parent`'s inode lock shard.
+        let mut colliding_name = None;
+        let mut colliding_inode = None;
+        for i in 0..(INODE_SHARDS * 2) {
+            let name = format!("c-{i:03}");
+            let inode = fs
+                .create_node(parent, &name, FileKind::File, &Default::default(), None)
+                .unwrap();
+            if FsLocks::inode_shard(inode) == parent_shard {
+                colliding_name = Some(name);
+                colliding_inode = Some(inode);
+                break;
+            }
+        }
+        let name = colliding_name.expect("must hit same inode shard within 2*INODE_SHARDS");
+        let child = colliding_inode.unwrap();
+        assert_eq!(FsLocks::inode_shard(child), parent_shard);
+
+        // Verify direct lock helper handles same-shard and reversed-shard orders cleanly.
+        {
+            let _same = fs
+                .locks
+                .lock_directory_and_inode_exclusive(parent, child)
+                .unwrap();
+        }
+        {
+            let _rev = fs
+                .locks
+                .lock_directory_and_inode_exclusive(parent + 10, parent + 1)
+                .unwrap();
+        }
+
+        // Hardlink + remove on same-shard (parent, child).
+        fs.link(child, parent, "hardlink-same").unwrap();
+        fs.remove(parent, "hardlink-same").unwrap();
+
+        // Replace same-shard child via object publish (triggers reclaim_unlinked(old_id)).
+        let mut data = std::io::Cursor::new(b"replaced-same-shard".as_slice());
+        let (new_attrs, _) = fs
+            .replace_object(
+                parent,
+                &name,
+                &mut data,
+                contracts::files::EntryCondition::Any,
+                b"",
+            )
+            .unwrap();
+        assert_ne!(new_attrs.inode, child);
+        assert!(matches!(fs.getattr(child), Err(Error::Stale)));
+
+        // Remove the newly published file too.
+        fs.remove(parent, &name).unwrap();
+        assert!(matches!(fs.lookup(parent, &name), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn concurrent_multi_dir_mutations_and_renames_are_race_and_deadlock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(crate::tests::setup(dir.path()));
+        let dirs: Vec<u64> = (0..4)
+            .map(|i| {
+                fs.create_node(
+                    1,
+                    &format!("d-{i}"),
+                    FileKind::Directory,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        // Seed renameable files across directories.
+        for (i, &d) in dirs.iter().enumerate() {
+            fs.create_node(
+                d,
+                &format!("mv-{i}"),
+                FileKind::File,
+                &Default::default(),
+                None,
+            )
+            .unwrap();
+        }
+
+        let barrier = std::sync::Barrier::new(6);
+        thread::scope(|s| {
+            // 4 per-directory workers executing create / publish / replace / patch / link / remove.
+            for (worker_idx, &d) in dirs.iter().enumerate() {
+                let (fs, barrier) = (Arc::clone(&fs), &barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    for round in 0..16 {
+                        let name = format!("w{worker_idx}-r{round}");
+                        let inode = fs
+                            .create_node(d, &name, FileKind::File, &Default::default(), None)
+                            .unwrap();
+                        let link_name = format!("hl-{worker_idx}-{round}");
+                        fs.link(inode, d, &link_name).unwrap();
+                        fs.remove(d, &link_name).unwrap();
+
+                        let payload_bytes = format!("data-{worker_idx}-{round}");
+                        let mut reader = std::io::Cursor::new(payload_bytes.as_bytes());
+                        fs.replace_object(
+                            d,
+                            &name,
+                            &mut reader,
+                            contracts::files::EntryCondition::Any,
+                            b"",
+                        )
+                        .unwrap();
+                        fs.remove(d, &name).unwrap();
+                    }
+                });
+            }
+
+            // 2 concurrent rename workers moving files across directories (exclusive namespace lock).
+            for renamer in 0..2 {
+                let (fs, dirs, barrier) = (Arc::clone(&fs), &dirs, &barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    let name = format!("mv-{renamer}");
+                    let mut cur = renamer;
+                    for step in 0..24 {
+                        let next = (cur + 1 + (step % 3)) % dirs.len();
+                        fs.rename(dirs[cur], &name, dirs[next], &name).unwrap();
+                        cur = next;
+                    }
+                });
+            }
+        });
+
+        // Verify post-stress directory integrity: every live entry resolves cleanly and nlink >= 1.
+        for &d in &dirs {
+            let page = fs.readdir(d, 0, 128).unwrap();
+            for entry in page.entries {
+                let attrs = fs.getattr(entry.inode).unwrap();
+                assert!(attrs.nlink >= 1);
+            }
+        }
+        // All 4 seeded mv-* files must still exist in exactly one directory each.
+        for i in 0..4 {
+            let target = format!("mv-{i}");
+            let hits = dirs
+                .iter()
+                .filter(|&&d| fs.lookup(d, &target).is_ok())
+                .count();
+            assert_eq!(
+                hits, 1,
+                "renamed file {target} must exist in exactly one dir"
+            );
+        }
+        fs.reconcile().unwrap();
     }
 }

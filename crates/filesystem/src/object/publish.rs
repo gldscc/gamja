@@ -49,94 +49,97 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (parent, name) = target;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
-            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
-            let tx = self.begin_write()?;
-            if let Some(request) = publication
-                && let Some(object) = super::ledger::lookup_in(&tx, request)?
-            {
-                return Ok(super::StageOutcome::Replay(object));
-            }
-            if tx
-                .open_table(STAGES)
-                .map_err(backend)?
-                .get(inode)
-                .map_err(backend)?
-                .is_none()
-            {
-                return Err(Error::Stale);
-            }
-            let mut parent_node = directory(&tx, parent)?;
-            let existing = entry(&tx, parent, name)?
-                .map(|(id, cookie)| node_in(&tx, id).map(|node| (id, cookie, node)))
-                .transpose()?;
-            check_condition(condition, existing.as_ref().map(|(_, _, n)| n))?;
-            if existing
-                .as_ref()
-                .is_some_and(|(_, _, n)| n.attrs.kind != FileKind::File)
-            {
-                return Err(Error::IsDirectory);
-            }
-            let ownership = existing
-                .as_ref()
-                .map(|(_, _, n)| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
-            let mut node = node_in(&tx, inode)?;
-            if let Some(properties) = properties {
-                let bytes = crate::properties::encode(properties)?;
-                tx.open_table(PROPERTIES)
+            let (old_id, result) = {
+                let _dir = self.locks.lock_directory_exclusive(parent)?;
+                let tx = self.begin_write()?;
+                if let Some(request) = publication
+                    && let Some(object) = super::ledger::lookup_in(&tx, request)?
+                {
+                    return Ok(super::StageOutcome::Replay(object));
+                }
+                if tx
+                    .open_table(STAGES)
                     .map_err(backend)?
-                    .insert(inode, bytes.as_slice())
+                    .get(inode)
+                    .map_err(backend)?
+                    .is_none()
+                {
+                    return Err(Error::Stale);
+                }
+                let mut parent_node = directory(&tx, parent)?;
+                let existing = entry(&tx, parent, name)?
+                    .map(|(id, cookie)| node_in(&tx, id).map(|node| (id, cookie, node)))
+                    .transpose()?;
+                check_condition(condition, existing.as_ref().map(|(_, _, n)| n))?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|(_, _, n)| n.attrs.kind != FileKind::File)
+                {
+                    return Err(Error::IsDirectory);
+                }
+                let ownership = existing
+                    .as_ref()
+                    .map(|(_, _, n)| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
+                let mut node = node_in(&tx, inode)?;
+                if let Some(properties) = properties {
+                    let bytes = crate::properties::encode(properties)?;
+                    tx.open_table(PROPERTIES)
+                        .map_err(backend)?
+                        .insert(inode, bytes.as_slice())
+                        .map_err(backend)?;
+                } else if let Some((old_id, _, _)) = &existing {
+                    crate::properties::copy_in(&tx, *old_id, inode)?;
+                }
+                let old_id = existing.as_ref().map(|(id, _, _)| *id);
+                if let Some((_, cookie, mut old_node)) = existing {
+                    old_node.attrs.nlink = old_node
+                        .attrs
+                        .nlink
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("link count underflow"))?;
+                    old_node.touch(false)?;
+                    save_node(&tx, &old_node)?;
+                    erase_entry(&tx, parent, name, cookie)?;
+                }
+                node.parent = parent;
+                node.attrs.nlink = 1;
+                let (uid, gid, mode) = ownership.unwrap_or((
+                    parent_node.attrs.uid,
+                    parent_node.attrs.gid,
+                    node.attrs.mode,
+                ));
+                node.attrs.uid = uid;
+                node.attrs.gid = gid;
+                node.attrs.mode = mode & 0o777;
+                node.touch(false)?;
+                save_node(&tx, &node)?;
+                add_entry(&tx, parent, name, inode)?;
+                parent_node.touch(true)?;
+                save_node(&tx, &parent_node)?;
+                tx.open_table(STAGES)
+                    .map_err(backend)?
+                    .remove(inode)
                     .map_err(backend)?;
-            } else if let Some((old_id, _, _)) = &existing {
-                crate::properties::copy_in(&tx, *old_id, inode)?;
-            }
-            let old_id = existing.as_ref().map(|(id, _, _)| *id);
-            if let Some((_, cookie, mut old_node)) = existing {
-                old_node.attrs.nlink = old_node
-                    .attrs
-                    .nlink
-                    .checked_sub(1)
-                    .ok_or_else(|| corrupt("link count underflow"))?;
-                old_node.touch(false)?;
-                save_node(&tx, &old_node)?;
-                erase_entry(&tx, parent, name, cookie)?;
-            }
-            node.parent = parent;
-            node.attrs.nlink = 1;
-            let (uid, gid, mode) = ownership.unwrap_or((
-                parent_node.attrs.uid,
-                parent_node.attrs.gid,
-                node.attrs.mode,
-            ));
-            node.attrs.uid = uid;
-            node.attrs.gid = gid;
-            node.attrs.mode = mode & 0o777;
-            node.touch(false)?;
-            save_node(&tx, &node)?;
-            add_entry(&tx, parent, name, inode)?;
-            parent_node.touch(true)?;
-            save_node(&tx, &parent_node)?;
-            tx.open_table(STAGES)
-                .map_err(backend)?
-                .remove(inode)
-                .map_err(backend)?;
-            let meta_bytes = encode_metadata(node.data_change, hash, metadata)?;
-            tx.open_table(OBJECT_META)
-                .map_err(backend)?
-                .insert(inode, meta_bytes.as_slice())
-                .map_err(backend)?;
-            let attributes = node.attrs;
-            let result = if let Some(request) = publication {
-                super::StageOutcome::Published(super::ledger::commit_in(
-                    &tx,
-                    self.export_id()?,
-                    request,
-                    &attributes,
-                    hash,
-                )?)
-            } else {
-                super::StageOutcome::New(attributes, hash)
+                let meta_bytes = encode_metadata(node.data_change, hash, metadata)?;
+                tx.open_table(OBJECT_META)
+                    .map_err(backend)?
+                    .insert(inode, meta_bytes.as_slice())
+                    .map_err(backend)?;
+                let attributes = node.attrs;
+                let result = if let Some(request) = publication {
+                    super::StageOutcome::Published(super::ledger::commit_in(
+                        &tx,
+                        self.export_id()?,
+                        request,
+                        &attributes,
+                        hash,
+                    )?)
+                } else {
+                    super::StageOutcome::New(attributes, hash)
+                };
+                tx.commit().map_err(uncertain)?;
+                (old_id, result)
             };
-            tx.commit().map_err(uncertain)?;
             if let Some(id) = old_id {
                 let _inode = self.locks.inodes[id as usize % 64]
                     .write()
