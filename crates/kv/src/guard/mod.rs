@@ -8,16 +8,36 @@ pub struct AccessGuard<V: Value + 'static> {
 
 enum Cell {
     Value(volume::Value),
-    Row(Arc<volume::Scan>),
+    Row {
+        scan: Arc<volume::Scan>,
+        index: usize,
+    },
     Key {
-        key: Arc<volume::Value>,
+        backing: KeyBacking,
         prefix: usize,
     },
     Number {
-        _key: Arc<volume::Value>,
+        _backing: KeyBacking,
         bytes: [u8; 16],
         length: usize,
     },
+}
+
+enum KeyBacking {
+    Value(Arc<volume::Value>),
+    Scan {
+        scan: Arc<volume::Scan>,
+        index: usize,
+    },
+}
+
+impl KeyBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Value(value) => value.as_slice(),
+            Self::Scan { scan, index } => &scan.entries[*index].0,
+        }
+    }
 }
 
 impl<V: Value + 'static> AccessGuard<V> {
@@ -30,20 +50,37 @@ impl<V: Value + 'static> AccessGuard<V> {
         })
     }
 
-    pub(crate) fn raw_row(scan: Arc<volume::Scan>, kind: Kind) -> Result<Self> {
-        if scan.entries.len() != 1 {
-            return Err(Error::corruption("native range returned invalid row count"));
-        }
-        kind.validate(&scan.entries[0].1)?;
-        let _ = V::try_from_bytes(&scan.entries[0].1)?;
+    pub(crate) fn raw_row(scan: Arc<volume::Scan>, index: usize, kind: Kind) -> Result<Self> {
+        let (_, value) = scan
+            .entries
+            .get(index)
+            .ok_or_else(|| Error::corruption("native range returned invalid row index"))?;
+        kind.validate(value)?;
+        let _ = V::try_from_bytes(value)?;
         Ok(Self {
-            inner: Cell::Row(scan),
+            inner: Cell::Row { scan, index },
             _value: PhantomData,
         })
     }
 
     pub(crate) fn raw_key(key: Arc<volume::Value>, prefix: usize, kind: Kind) -> Result<Self> {
-        let raw = key
+        Self::raw_key_from_backing(KeyBacking::Value(key), prefix, kind)
+    }
+
+    pub(crate) fn raw_scan_key(
+        scan: Arc<volume::Scan>,
+        index: usize,
+        prefix: usize,
+        kind: Kind,
+    ) -> Result<Self> {
+        if index >= scan.entries.len() {
+            return Err(Error::corruption("native range returned invalid key index"));
+        }
+        Self::raw_key_from_backing(KeyBacking::Scan { scan, index }, prefix, kind)
+    }
+
+    fn raw_key_from_backing(backing: KeyBacking, prefix: usize, kind: Kind) -> Result<Self> {
+        let raw = backing
             .as_slice()
             .get(prefix..)
             .ok_or_else(|| Error::corruption("native key prefix exceeds row length"))?;
@@ -57,7 +94,7 @@ impl<V: Value + 'static> AccessGuard<V> {
             let _ = V::try_from_bytes(&bytes[..length])?;
             Ok(Self {
                 inner: Cell::Number {
-                    _key: key,
+                    _backing: backing,
                     bytes,
                     length,
                 },
@@ -66,7 +103,7 @@ impl<V: Value + 'static> AccessGuard<V> {
         } else {
             let _ = V::try_from_bytes(raw)?;
             Ok(Self {
-                inner: Cell::Key { key, prefix },
+                inner: Cell::Key { backing, prefix },
                 _value: PhantomData,
             })
         }
@@ -75,8 +112,8 @@ impl<V: Value + 'static> AccessGuard<V> {
     pub fn try_value(&self) -> Result<V::SelfType<'_>> {
         match &self.inner {
             Cell::Value(value) => V::try_from_bytes(value.as_slice()),
-            Cell::Row(scan) => V::try_from_bytes(&scan.entries[0].1),
-            Cell::Key { key, prefix } => V::try_from_bytes(&key.as_slice()[*prefix..]),
+            Cell::Row { scan, index } => V::try_from_bytes(&scan.entries[*index].1),
+            Cell::Key { backing, prefix } => V::try_from_bytes(&backing.as_slice()[*prefix..]),
             Cell::Number { bytes, length, .. } => V::try_from_bytes(&bytes[..*length]),
         }
     }
@@ -131,5 +168,32 @@ mod tests {
         let ok = AccessGuard::<u64>::raw_value(retain(&77u64.to_le_bytes()), Kind::U64).unwrap();
         assert_eq!(ok.try_value().unwrap(), 77);
         assert_eq!(ok.value(), 77);
+
+        let mut tx = store.begin_write().unwrap();
+        let mut k0 = b"p".to_vec();
+        k0.extend_from_slice(&10u64.to_be_bytes());
+        let mut k1 = b"p".to_vec();
+        k1.extend_from_slice(&20u64.to_be_bytes());
+        tx.put(&k0, b"alpha").unwrap();
+        tx.put(&k1, b"beta").unwrap();
+        tx.commit().unwrap();
+
+        let snap2 = store.snapshot().unwrap();
+        let scan = Arc::new(snap2.scan(None, 8).unwrap());
+        assert_eq!(scan.entries.len(), 2);
+        let gk0 = AccessGuard::<u64>::raw_scan_key(scan.clone(), 0, 1, Kind::U64).unwrap();
+        let gv0 = AccessGuard::<&str>::raw_row(scan.clone(), 0, Kind::String).unwrap();
+        let gk1 = AccessGuard::<u64>::raw_scan_key(scan.clone(), 1, 1, Kind::U64).unwrap();
+        let gv1 = AccessGuard::<&str>::raw_row(scan.clone(), 1, Kind::String).unwrap();
+        assert_eq!((gk0.value(), gv0.value()), (10, "alpha"));
+        assert_eq!((gk1.value(), gv1.value()), (20, "beta"));
+        assert!(matches!(
+            AccessGuard::<u64>::raw_scan_key(scan.clone(), 2, 1, Kind::U64),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            AccessGuard::<&str>::raw_row(scan, 2, Kind::String),
+            Err(Error::Corruption(_))
+        ));
     }
 }
