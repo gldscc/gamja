@@ -1,6 +1,6 @@
 //! Outbox event listing, webhook CRUD/testing, and DLQ replay proxies.
 
-use super::{HookTestRequest, OpsProxyService};
+use super::{HookTestRequest, OpsProxyService, ports::OpsEventsBackend};
 use crate::shared::now_ms;
 use contracts::events::{
     CloudEvent, EventSeverity, HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest,
@@ -88,5 +88,15 @@ impl OpsProxyService {
 
     pub async fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
         self.backend.replay_hook_dlq(entry_id).await
+    }
+}
+
+impl OpsEventsBackend for OpsProxyService {
+    fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
+        OpsProxyService::list_outbox(self, since_seq, limit)
+    }
+
+    fn record_synthetic_event(&self, event: CloudEvent) {
+        self.backend.record_synthetic_event(event);
     }
 }
