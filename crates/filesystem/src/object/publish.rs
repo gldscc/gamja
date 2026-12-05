@@ -1,7 +1,8 @@
 use super::metadata::encode_metadata;
+use super::stage::{StagedContent, new_file_node};
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use ::model::ChunkId;
-use contracts::files::{EntryCondition, FileKind};
+use contracts::files::{EntryCondition, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 
 pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>) -> Result<()> {
@@ -33,13 +34,55 @@ pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>)
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub(crate) fn publish_stage(
+    fn materialize_staged(
         &self,
-        inode: u64,
+        tx: &kv::WriteTransaction<'_>,
+        staged: &StagedContent,
+    ) -> Result<(Node, ChunkId)> {
+        match staged {
+            StagedContent::Empty => {
+                let inode = self.allocate_stage_inode(tx)?;
+                Ok((
+                    new_file_node(inode, None, FileTime::now()),
+                    ChunkId::from_bytes(&[]),
+                ))
+            }
+            StagedContent::SingleIntent { intent, receipt } => {
+                if tx
+                    .open_table(PREPARING)
+                    .map_err(backend)?
+                    .remove(intent.as_slice())
+                    .map_err(backend)?
+                    .is_none()
+                {
+                    return Err(corrupt("missing staged preparation intent"));
+                }
+                tx.open_table(DECISIONS)
+                    .map_err(backend)?
+                    .insert(intent.as_slice(), encode_receipt(receipt).as_slice())
+                    .map_err(backend)?;
+                let inode = self.allocate_stage_inode(tx)?;
+                Ok((
+                    new_file_node(inode, Some(receipt.clone()), FileTime::now()),
+                    receipt.content_hash,
+                ))
+            }
+            StagedContent::MultiBlock { inode, hash } => {
+                tx.open_table(STAGES)
+                    .map_err(backend)?
+                    .remove(*inode)
+                    .map_err(backend)?;
+                Ok((node_in(tx, *inode)?, *hash))
+            }
+        }
+    }
+
+    pub(super) fn publish_stage(
+        &self,
+        staged: &StagedContent,
         target: (u64, &str),
         condition: EntryCondition,
         metadata: &[u8],
-        hash: ChunkId,
         extra: (
             Option<&::model::PublicationRequest>,
             Option<&[contracts::FileProperty]>,
@@ -57,12 +100,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 {
                     return Ok(super::StageOutcome::Replay(object));
                 }
-                if tx
-                    .open_table(STAGES)
-                    .map_err(backend)?
-                    .get(inode)
-                    .map_err(backend)?
-                    .is_none()
+                if let StagedContent::MultiBlock { inode, .. } = staged
+                    && tx
+                        .open_table(STAGES)
+                        .map_err(backend)?
+                        .get(*inode)
+                        .map_err(backend)?
+                        .is_none()
                 {
                     return Err(Error::Stale);
                 }
@@ -80,7 +124,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 let ownership = existing
                     .as_ref()
                     .map(|(_, _, n)| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
-                let mut node = node_in(&tx, inode)?;
+                let (mut node, hash) = self.materialize_staged(&tx, staged)?;
+                let inode = node.attrs.inode;
                 if let Some(properties) = properties {
                     let bytes = crate::properties::encode(properties)?;
                     tx.open_table(PROPERTIES)
@@ -116,10 +161,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 add_entry(&tx, parent, name, inode)?;
                 parent_node.touch(true)?;
                 save_node(&tx, &parent_node)?;
-                tx.open_table(STAGES)
-                    .map_err(backend)?
-                    .remove(inode)
-                    .map_err(backend)?;
                 let meta_bytes = encode_metadata(node.data_change, hash, metadata)?;
                 tx.open_table(OBJECT_META)
                     .map_err(backend)?

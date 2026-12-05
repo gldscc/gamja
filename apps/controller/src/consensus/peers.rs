@@ -1,16 +1,17 @@
 use super::types::ControllerTlsMaterial;
 use crate::{config::ControllerPeerConfig, store::ControllerStore};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
     replication::{AuthorityTerm, ReplicaId, ReplicateReply, ReplicatedBatch},
 };
 use model::Result;
+use parking_lot::Mutex;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use transport::ControllerClient;
+use transport::ConsensusPeerClient;
 
 /// Outbound consensus RPC transport abstraction for a single peer replica.
 pub(super) trait PeerRpcTransport: Send + Sync + 'static {
@@ -36,14 +37,57 @@ pub(super) trait PeerRpcTransport: Send + Sync + 'static {
     ) -> Result<ReplicateReply>;
 }
 
-/// Production mTLS consensus RPC transport backed by [`ControllerClient`].
+struct CachedConsensusClient {
+    material: Arc<ControllerTlsMaterial>,
+    client: Arc<ConsensusPeerClient>,
+}
+
+/// Production mTLS consensus RPC transport backed by a cached keep-alive [`ConsensusPeerClient`].
+///
+/// Reuses the warm [`ConsensusPeerClient`] across steady-state Raft votes, heartbeats, and log
+/// replications with zero per-RPC PEM re-parsing or TLS handshakes, rebuilding only when
+/// `Arc::ptr_eq` detects that [`ControllerTlsMaterial`] rotated.
 pub(super) struct TlsPeerTransport {
     tls: Arc<ArcSwap<ControllerTlsMaterial>>,
+    cached: ArcSwapOption<CachedConsensusClient>,
+    rebuild_lock: Mutex<()>,
 }
 
 impl TlsPeerTransport {
     pub(super) fn new(tls: Arc<ArcSwap<ControllerTlsMaterial>>) -> Self {
-        Self { tls }
+        Self {
+            tls,
+            cached: ArcSwapOption::empty(),
+            rebuild_lock: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn client(&self) -> Result<Arc<ConsensusPeerClient>> {
+        let current = self.tls.load();
+        if let Some(entry) = &*self.cached.load()
+            && Arc::ptr_eq(&entry.material, &current)
+        {
+            return Ok(Arc::clone(&entry.client));
+        }
+
+        let _guard = self.rebuild_lock.lock();
+        let current = self.tls.load();
+        if let Some(entry) = &*self.cached.load()
+            && Arc::ptr_eq(&entry.material, &current)
+        {
+            return Ok(Arc::clone(&entry.client));
+        }
+
+        let client = Arc::new(ConsensusPeerClient::new(
+            &current.ca_pem,
+            &current.cert_pem,
+            &current.key_pem,
+        )?);
+        self.cached.store(Some(Arc::new(CachedConsensusClient {
+            material: Arc::clone(&current),
+            client: Arc::clone(&client),
+        })));
+        Ok(client)
     }
 }
 
@@ -54,15 +98,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         req: &VoteRequest,
         timeout: Duration,
     ) -> Result<VoteReply> {
-        let tls = self.tls.load();
-        ControllerClient::request_vote_once(
-            &peer.addr,
-            &tls.ca_pem,
-            &tls.cert_pem,
-            &tls.key_pem,
-            req,
-            timeout,
-        )
+        self.client()?.request_vote(&peer.addr, req, timeout)
     }
 
     fn heartbeat(
@@ -71,15 +107,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         hb: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
-        let tls = self.tls.load();
-        ControllerClient::consensus_heartbeat_once(
-            &peer.addr,
-            &tls.ca_pem,
-            &tls.cert_pem,
-            &tls.key_pem,
-            hb,
-            timeout,
-        )
+        self.client()?.consensus_heartbeat(&peer.addr, hb, timeout)
     }
 
     fn replicate_batch(
@@ -88,15 +116,7 @@ impl PeerRpcTransport for TlsPeerTransport {
         batch: &ReplicatedBatch,
         timeout: Duration,
     ) -> Result<ReplicateReply> {
-        let tls = self.tls.load();
-        ControllerClient::replicate_batch_once(
-            &peer.addr,
-            &tls.ca_pem,
-            &tls.cert_pem,
-            &tls.key_pem,
-            batch,
-            timeout,
-        )
+        self.client()?.replicate_batch(&peer.addr, batch, timeout)
     }
 }
 
@@ -215,5 +235,64 @@ pub(super) fn catch_up_peer(
         if !has_more {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::controller::PeerRole;
+    use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
+    use std::net::{IpAddr, Ipv4Addr};
+    use zeroize::Zeroizing;
+
+    fn issue_ctrl_material(cluster: &str, serial: u64) -> Result<ControllerTlsMaterial> {
+        let now = now_secs();
+        let (ca_mat, ca_auth) = CaAuthority::generate(cluster, now)?;
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let leaf = ca_auth.sign_leaf(&LeafCertSpec {
+            serial,
+            role: PeerRole::Controller,
+            node_id: "ctrl-1",
+            dns_names: &["localhost".to_owned()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        Ok(ControllerTlsMaterial {
+            ca_pem: ca_mat.cert_pem.into_bytes(),
+            cert_pem: leaf.cert_pem.into_bytes(),
+            key_pem: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
+        })
+    }
+
+    #[test]
+    fn tls_peer_transport_reuses_client_and_rebuilds_on_rotation() -> Result<()> {
+        let mat1 = issue_ctrl_material("consensus-peers-test-1", 2)?;
+        let tls = Arc::new(ArcSwap::from_pointee(mat1));
+        let transport = TlsPeerTransport::new(Arc::clone(&tls));
+
+        let c1 = transport.client()?;
+        let c2 = transport.client()?;
+        assert!(
+            Arc::ptr_eq(&c1, &c2),
+            "steady-state calls must reuse the exact same ConsensusPeerClient Arc"
+        );
+
+        let mat2 = issue_ctrl_material("consensus-peers-test-2", 3)?;
+        tls.store(Arc::new(mat2));
+
+        let c3 = transport.client()?;
+        assert!(
+            !Arc::ptr_eq(&c1, &c3),
+            "rotated ControllerTlsMaterial must trigger immediate ConsensusPeerClient rebuild"
+        );
+        let c4 = transport.client()?;
+        assert!(
+            Arc::ptr_eq(&c3, &c4),
+            "subsequent steady-state calls must reuse the rebuilt ConsensusPeerClient Arc"
+        );
+        Ok(())
     }
 }

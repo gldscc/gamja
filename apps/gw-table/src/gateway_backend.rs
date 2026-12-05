@@ -11,7 +11,7 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::{Error, ShardedCache};
+use model::Error;
 use std::sync::Arc;
 #[cfg(test)]
 use transport::DirectoryFetcher;
@@ -30,8 +30,6 @@ pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schemas_by_name: ShardedCache<Arc<str>, Arc<TableSchema>>,
-    schemas_by_id: ShardedCache<TableId, Arc<TableSchema>>,
 }
 
 impl LiveTableBackend {
@@ -50,8 +48,6 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schemas_by_name: ShardedCache::new(cap),
-            schemas_by_id: ShardedCache::new(cap),
         }
     }
 
@@ -73,7 +69,7 @@ impl LiveTableBackend {
 
     #[cfg(test)]
     pub fn schema_cache_len(&self) -> usize {
-        self.schemas_by_id.len()
+        self.pooled.schema_cache_len()
     }
 
     #[cfg(test)]
@@ -83,23 +79,14 @@ impl LiveTableBackend {
 
     #[cfg(test)]
     pub fn put_cached_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
-        self.cache_schema(schema)
-    }
-
-    fn cache_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
         let arc = Arc::new(schema);
-        self.schemas_by_name
-            .insert(Arc::from(arc.name.as_str()), Arc::clone(&arc));
-        self.schemas_by_id.insert(arc.id, Arc::clone(&arc));
-        let _ = self.pooled.put_cached_schema((*arc).clone());
+        let _ = self.pooled.put_cached_schema_arc(Arc::clone(&arc));
         arc
     }
 
-    fn invalidate_schema_name(&self, name: &str) {
-        if let Some(removed) = self.schemas_by_name.remove(name) {
-            self.schemas_by_id.remove(&removed.id);
-            self.pooled.invalidate_table(removed.id);
-        }
+    #[cfg(test)]
+    pub fn invalidate_table(&self, table_id: TableId) {
+        self.pooled.invalidate_table(table_id);
     }
 
     fn partition_range(
@@ -136,7 +123,7 @@ impl TableControlPlane for LiveTableBackend {
         let reply = ctrl
             .create_table(req)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        self.cache_schema(reply.schema.clone());
+        let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
     }
@@ -151,7 +138,7 @@ impl TableControlPlane for LiveTableBackend {
         let reply = ctrl
             .describe_table(&DescribeTableRequest::by_name(table_name))
             .map_err(DynamoErrorMapper::from_model_error)?;
-        self.cache_schema(reply.schema.clone());
+        let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
     }
@@ -174,7 +161,7 @@ impl TableControlPlane for LiveTableBackend {
         let reply = ctrl
             .delete_table(&DeleteTableRequest::by_name(table_name))
             .map_err(DynamoErrorMapper::from_model_error)?;
-        self.invalidate_schema_name(table_name);
+        self.pooled.invalidate_schema_by_name(table_name);
         Ok(reply)
     }
 }
@@ -184,45 +171,20 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-        TableName::validate_str(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        if let Some(cached) = self.schemas_by_name.get(table_name) {
-            return Ok(cached);
-        }
-        if let Some(ctrl) = &self.controller {
-            let desc = ctrl
-                .describe_table(&DescribeTableRequest::by_name(table_name))
-                .map_err(DynamoErrorMapper::from_model_error)?;
-            let _ = self.pooled.put_cached_directory(desc.directory);
-            return Ok(self.cache_schema(desc.schema));
-        }
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        let schema = self
-            .pooled
-            .get_table_schema_by_name(&parsed)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(self.cache_schema(schema))
+        self.pooled
+            .schema_by_name(&parsed)
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 
     fn resolve_schema_by_id(
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
-        if let Some(cached) = self.schemas_by_id.get(&table_id) {
-            return Ok(cached);
-        }
-        if let Some(ctrl) = &self.controller {
-            let desc = ctrl
-                .describe_table(&DescribeTableRequest::by_id(table_id))
-                .map_err(DynamoErrorMapper::from_model_error)?;
-            let _ = self.pooled.put_cached_directory(desc.directory);
-            return Ok(self.cache_schema(desc.schema));
-        }
-        let schema = self
-            .pooled
-            .get_table_schema(table_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(self.cache_schema(schema))
+        self.pooled
+            .schema_by_id(table_id)
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 
     fn directory(
@@ -322,55 +284,124 @@ impl VectorGatewayBackend for LiveTableBackend {
 }
 
 #[cfg(test)]
-mod sharded_clock_tests {
+mod tests {
     use super::*;
-    use crate::test_support::make_schema;
-    use model::cache::DEFAULT_SHARDS;
-    use std::sync::Barrier;
+    use crate::test_support::{TestTablePort, impl_table_port, make_schema, split_dir};
+    use contracts::table::{
+        AckCdcReq, PollCdcReq, PollCdcResp, StreamConsumerPort, VectorQueryReq, VectorQueryResp,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use transport::{
+        AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
+        start_multiplex,
+    };
+
+    const BACKEND_TEST_TOKEN: &str = "gw-table-backend-ssot-test-token!";
+
+    struct SchemaProbePort {
+        next_id: AtomicU64,
+        by_id_calls: AtomicUsize,
+        by_name_calls: AtomicUsize,
+    }
+
+    impl TestTablePort for SchemaProbePort {}
+    impl_table_port!(SchemaProbePort);
+
+    impl VectorSearchPort for SchemaProbePort {
+        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            Err(Error::NotFound)
+        }
+        fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+            Err(Error::NotFound)
+        }
+    }
+
+    impl StreamConsumerPort for SchemaProbePort {
+        fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
+            Err(Error::NotFound)
+        }
+        fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PartitionDirectoryPort for SchemaProbePort {
+        fn get_table_schema(&self, id: TableId) -> model::Result<TableSchema> {
+            self.by_id_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(make_schema(id.0, "orders", false, 10, 10))
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+            self.by_name_calls.fetch_add(1, Ordering::AcqRel);
+            let id = self.next_id.load(Ordering::Acquire);
+            Ok(make_schema(id, name.as_str(), false, 10, 10))
+        }
+        fn get_directory(&self, id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+            Ok(split_dir(id, 1, &[]))
+        }
+        fn route_key(&self, id: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+            self.get_directory(id)?.locate(pk).cloned()
+        }
+    }
 
     #[test]
-    fn sharded_clock_cache_distributes_across_16_padded_shards_and_bounds_capacity() {
-        let by_name: ShardedCache<Arc<str>, Arc<TableSchema>> = ShardedCache::new(64);
-        let by_id: ShardedCache<TableId, Arc<TableSchema>> = ShardedCache::new(64);
-        assert_eq!(
-            (by_name.shard_count(), by_id.shard_count()),
-            (DEFAULT_SHARDS, DEFAULT_SHARDS)
-        );
-        assert_eq!((by_name.total_capacity(), by_id.total_capacity()), (64, 64));
-
-        let barrier = Barrier::new(8);
-        std::thread::scope(|scope| {
-            for t in 0..8u64 {
-                let (n_ref, i_ref, bar) = (&by_name, &by_id, &barrier);
-                scope.spawn(move || {
-                    bar.wait();
-                    for j in 0..128u64 {
-                        let id = t * 128 + j;
-                        let schema = Arc::new(make_schema(id, &format!("tbl-{id}"), false, 0, 0));
-                        n_ref.insert(Arc::from(schema.name.as_str()), Arc::clone(&schema));
-                        i_ref.insert(schema.id, schema);
-                        if let Some(got) = n_ref.get(format!("tbl-{id}").as_str()) {
-                            assert_eq!(got.id, TableId(id));
-                        }
-                        if let Some(got) = i_ref.get(&TableId(id)) {
-                            assert_eq!(got.name, format!("tbl-{id}"));
-                        }
-                    }
-                });
-            }
+    fn live_backend_delegates_schema_cache_to_pooled_table_client_and_invalidates_cleanly() {
+        let port = Arc::new(SchemaProbePort {
+            next_id: AtomicU64::new(11),
+            by_id_calls: AtomicUsize::new(0),
+            by_name_calls: AtomicUsize::new(0),
         });
+        let srv = start_multiplex(
+            ServerConfig::loopback(0, BACKEND_TEST_TOKEN),
+            MultiplexServices::default().with_table(
+                TableServices::from_ports(port.clone(), port.clone(), port.clone())
+                    .with_directory(port.clone()),
+            ),
+        )
+        .unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(srv.address()),
+            AgentPoolConfig::loopback(BACKEND_TEST_TOKEN),
+        )
+        .unwrap();
+        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+        assert_eq!(backend.schema_cache_len(), 0);
 
-        assert_eq!((by_name.len(), by_id.len()), (64, 64));
-        for idx in 0..DEFAULT_SHARDS {
-            assert_eq!(by_name.shard_len(idx), Some(4));
-            assert_eq!(by_id.shard_len(idx), Some(4));
+        // Miss populates PooledTableClient cache; repeat by name and by id hit with 0 RPCs.
+        assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(11));
+        assert_eq!(backend.schema_cache_len(), 1);
+        for _ in 0..4 {
+            assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(11));
+            assert_eq!(
+                backend.resolve_schema_by_id(TableId(11)).unwrap().name,
+                "orders"
+            );
         }
-        for id in 0..1024u64 {
-            if let Some(rem) = by_name.remove(format!("tbl-{id}").as_str()) {
-                assert_eq!(rem.id, TableId(id));
-            }
-            let _ = by_id.remove(&TableId(id));
-        }
-        assert_eq!((by_name.len(), by_id.len()), (0, 0));
+        assert_eq!(
+            (
+                port.by_name_calls.load(Ordering::Acquire),
+                port.by_id_calls.load(Ordering::Acquire)
+            ),
+            (1, 0)
+        );
+
+        // Invalidation clears PooledTableClient cache so recreated table resolves new TableId.
+        backend.invalidate_table(TableId(11));
+        assert_eq!(backend.schema_cache_len(), 0);
+        port.next_id.store(22, Ordering::Release);
+        assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(22));
+        assert_eq!(backend.schema_cache_len(), 1);
+        assert_eq!(
+            backend.resolve_schema_by_id(TableId(22)).unwrap().name,
+            "orders"
+        );
+        assert_eq!(
+            (
+                port.by_name_calls.load(Ordering::Acquire),
+                port.by_id_calls.load(Ordering::Acquire)
+            ),
+            (2, 0)
+        );
+
+        srv.shutdown().unwrap();
     }
 }

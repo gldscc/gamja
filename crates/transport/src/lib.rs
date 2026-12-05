@@ -26,11 +26,11 @@ pub use client::{
     TableClient,
 };
 pub use control::{
-    ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest,
-    DeleteWormRequest, DescribeTableReply, DescribeTableRequest, ListTablesReply,
-    ListTablesRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
-    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest, UnquarantineReply,
-    UnquarantineRequest,
+    ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
+    DeleteTableRequest, DeleteWormRequest, DescribeTableReply, DescribeTableRequest,
+    ListTablesReply, ListTablesRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest,
+    SealWormRequest, SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest,
+    UnquarantineReply, UnquarantineRequest,
 };
 pub use http_server::{
     COMPACT_HTTP1_MAX_BUF_SIZE, COMPACT_HTTP1_MAX_HEADERS, DEFAULT_HTTP1_HEADER_READ_TIMEOUT,

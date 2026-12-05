@@ -4,6 +4,8 @@ mod delivery;
 mod enroll;
 mod rpc;
 
+pub use rpc::ConsensusPeerClient;
+
 use super::types::{
     ErasureStatusReply, LivenessDeltaReply, Owner, Placement, PlacementPolicyGetRequest,
     PromotionAuditReply, PromotionAuditRequest, TreePositionReply, TreePositionRequest,

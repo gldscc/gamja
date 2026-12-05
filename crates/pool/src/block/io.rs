@@ -216,12 +216,12 @@ impl NativeBlockShard {
     }
 }
 
-fn load_state_from_snapshot(view: &volume::Snapshot, scope: &Scope) -> Result<State> {
+pub(super) fn load_state_from_snapshot(view: &volume::Snapshot, scope: &Scope) -> Result<State> {
     view.get_with(scope.key(), State::decode)?
         .ok_or(Error::NotFound)
 }
 
-fn sector_kv_op<'a>(key: &'a [u8], sector: &'a [u8; SECTOR_BYTES]) -> volume::KvOp<'a> {
+pub(super) fn sector_kv_op<'a>(key: &'a [u8], sector: &'a [u8; SECTOR_BYTES]) -> volume::KvOp<'a> {
     if is_zero_sector(sector) {
         volume::KvOp::Delete(key)
     } else {
