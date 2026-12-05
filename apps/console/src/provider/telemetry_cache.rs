@@ -3,7 +3,7 @@
 
 use super::ClusterView;
 use contracts::agent::{AgentAdmin, AgentTelemetry};
-use model::{Result, cache::ClockCache, time::now_ms};
+use model::{Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -20,39 +20,27 @@ pub(crate) const TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// Default short TTL for coalescing overlapping Console Overview / Telemetry / Doctor requests.
 pub(crate) const CLUSTER_VIEW_CACHE_TTL_MS: u64 = 1_000;
 
-const FALLBACK_AGENT_CACHE_CAPACITY: usize = 256;
-
-struct FallbackAgentCache {
-    generation: u64,
-    clients: ClockCache<String, AgentClient>,
-}
-
 /// Resolves pooled, keep-alive [`AgentClient`] handles for Console telemetry fan-out.
 ///
-/// Prefers [`transport::DirectPeerPool`] (pre-parsed flyweight mTLS config + bounded `ClockCache`
-/// keyed by `(SocketAddr, timeout)`) when mTLS materials are available, and falls back to a
-/// generation-scoped bounded `ClockCache` over [`AgentPool`] for loopback bearer-token mode.
+/// Prefers [`transport::DirectPeerPool`] (pre-parsed flyweight mTLS config + bounded `ShardedCache`
+/// keyed by `(SocketAddr, timeout)`) when mTLS materials are available, and delegates loopback /
+/// non-direct lookups directly to [`AgentPool::agent_client_for`] (backed by `AgentPool`'s
+/// unified generation-scoped `peer_connections` cache).
 #[derive(Clone)]
 pub(super) struct TelemetryClientResolver {
     pool: AgentPool,
     primary_agent: PooledAgentClient,
     direct_peers: Option<DirectPeerPool>,
-    fallback_cache: Arc<Mutex<FallbackAgentCache>>,
     timeout: Duration,
 }
 
 impl TelemetryClientResolver {
     pub(super) fn new(pool: AgentPool, direct_peers: Option<DirectPeerPool>) -> Self {
-        let generation = pool.generation();
         let primary_agent = pool.pooled_agent();
         Self {
             pool,
             primary_agent,
             direct_peers,
-            fallback_cache: Arc::new(Mutex::new(FallbackAgentCache {
-                generation,
-                clients: ClockCache::new(FALLBACK_AGENT_CACHE_CAPACITY),
-            })),
             timeout: TELEMETRY_RPC_TIMEOUT,
         }
     }
@@ -78,7 +66,7 @@ impl TelemetryClientResolver {
             let socket_addr = addr?;
             return peers.agent_client(socket_addr, self.timeout).ok();
         }
-        self.fallback_agent_client(node_id)
+        self.pool.agent_client_for(node_id).ok()
     }
 
     /// Collect live telemetry from the primary agent using a cached keep-alive client.
@@ -93,33 +81,6 @@ impl TelemetryClientResolver {
     #[cfg(test)]
     pub(super) fn direct_peers(&self) -> Option<&DirectPeerPool> {
         self.direct_peers.as_ref()
-    }
-
-    fn fallback_agent_client(&self, node_id: &str) -> Option<AgentClient> {
-        let generation = self.pool.generation();
-        {
-            let mut cache = self.fallback_cache.lock();
-            if cache.generation != generation {
-                cache.clients.clear();
-                cache.generation = generation;
-            } else if let Some(client) = cache.clients.get(node_id) {
-                return Some(client.clone());
-            }
-        }
-        let client = self.pool.agent_client_for(node_id).ok()?;
-        let mut cache = self.fallback_cache.lock();
-        if self.pool.generation() != generation {
-            return Some(client);
-        }
-        if cache.generation != generation {
-            cache.clients.clear();
-            cache.generation = generation;
-        }
-        if let Some(existing) = cache.clients.get(node_id) {
-            return Some(existing.clone());
-        }
-        cache.clients.insert(node_id.to_owned(), client.clone());
-        Some(client)
     }
 }
 

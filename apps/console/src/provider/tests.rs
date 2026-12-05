@@ -633,19 +633,22 @@ fn telemetry_client_pool_reuses_connections_and_rotates_on_mtls_reload() -> Resu
         .expect("client v3");
     assert!(!c3.shares_connection(&c5));
 
-    // Verify fallback cache (no DirectPeerPool) also caches per AgentPool generation and invalidates on reload.
-    let fallback = TelemetryClientResolver::new(pool.clone(), None);
-    let f1 = fallback
+    // Verify non-DirectPeerPool lookups delegate directly to `AgentPool::agent_client_for`
+    // (reusing `peer_connections` per pool generation and invalidating on TLS reload).
+    let delegated = TelemetryClientResolver::new(pool.clone(), None);
+    let f1 = delegated
         .agent_client_for("node-a", Some(addr_a))
-        .expect("fallback v1");
-    let f2 = fallback
-        .agent_client_for("node-a", Some(addr_a))
-        .expect("fallback v1 cached");
+        .expect("delegated v1");
+    let f2 = delegated
+        .agent_client_for("node-a", None)
+        .expect("delegated v1 without explicit addr");
+    let pool_client = pool.agent_client_for("node-a")?;
     assert!(f1.shares_connection(&f2));
+    assert!(f1.shares_connection(&pool_client));
     pool.reload_tls(&pki_v2.ca_pem, &pki_v2.console_cert, &pki_v2.console_key)?;
-    let f3 = fallback
+    let f3 = delegated
         .agent_client_for("node-a", Some(addr_a))
-        .expect("fallback v2");
+        .expect("delegated v2");
     assert!(!f1.shares_connection(&f3));
     Ok(())
 }
