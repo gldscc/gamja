@@ -39,11 +39,18 @@ impl StateClient {
         namespace: impl AsRef<str>,
         tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
+        let connection = Connection::peer(config, tls)?;
+        Self::from_connection(connection, namespace)
+    }
+
+    pub(crate) fn from_connection(
+        mut connection: Connection,
+        namespace: impl AsRef<str>,
+    ) -> Result<Self> {
         let namespace = namespace.as_ref();
         rbac::validate_state_namespace(namespace)?;
         let header = HeaderValue::from_str(namespace)
             .map_err(|_| Error::InvalidArgument("invalid state namespace header".into()))?;
-        let mut connection = Connection::peer(config, tls)?;
         connection.state_namespace = Some(header);
         Ok(Self { connection })
     }

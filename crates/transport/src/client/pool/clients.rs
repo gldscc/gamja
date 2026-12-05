@@ -17,7 +17,9 @@ use contracts::{
     security_shield::{QUARANTINE_LIST_KEY, QuarantinedPrincipal, SHIELD_STATE_NS},
 };
 use model::{DatasetId, Error, Result};
-use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroU64, sync::Arc, time::Duration};
+
+const SHIELD_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl AgentPool {
     pub fn object_client(
@@ -25,28 +27,26 @@ impl AgentPool {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<ObjectClient> {
-        let (addr, cfg) = self.primary_target()?;
-        ObjectClient::with_tls_config(cfg.client_config(addr), epoch, scope, cfg.tls)
+        ObjectClient::from_connection(self.primary_connection()?, epoch, scope)
     }
 
     pub fn state_client(&self, namespace: &str) -> Result<StateClient> {
-        let (addr, cfg) = self.primary_target()?;
-        StateClient::with_tls_config(cfg.client_config(addr), namespace, cfg.tls)
+        StateClient::from_connection(self.primary_connection()?, namespace)
     }
 
     pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
-        let (addr, cfg) = self.primary_target()?;
-        FilesClient::with_tls_config(cfg.client_config(addr), dataset, cfg.tls)
+        Ok(FilesClient::from_connection(
+            self.primary_connection()?,
+            dataset,
+        ))
     }
 
     pub fn catalog_client(&self) -> Result<CatalogClient> {
-        let (addr, cfg) = self.primary_target()?;
-        CatalogClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(CatalogClient::from_connection(self.primary_connection()?))
     }
 
     pub fn agent_client(&self) -> Result<AgentClient> {
-        let (addr, cfg) = self.primary_target()?;
-        AgentClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(AgentClient::from_connection(self.primary_connection()?))
     }
 
     pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
@@ -55,8 +55,7 @@ impl AgentPool {
     }
 
     pub fn table_client(&self) -> Result<TableClient> {
-        let (addr, cfg) = self.primary_target()?;
-        TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(TableClient::from_connection(self.primary_connection()?))
     }
 
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
@@ -136,11 +135,28 @@ impl AgentPool {
         PooledTableClient::new(self.clone(), Some(controller))
     }
 
+    /// Resolve the lazily-initialized, generation-cached [`StateClient`] for `SHIELD_STATE_NS`.
+    ///
+    /// Shares the pool's multiplexed primary transport while capping per-poll RPC latency to
+    /// `SHIELD_SYNC_TIMEOUT` so background security polling never stalls gateway shutdown on a
+    /// silently dead peer.
+    pub(super) fn shield_state_client(&self) -> Result<Arc<StateClient>> {
+        super::resolve_cached(self, &self.inner.shield_state, || {
+            let timeout = self.pool_config().timeout.min(SHIELD_SYNC_TIMEOUT);
+            StateClient::from_connection(
+                self.primary_connection()?.with_request_timeout(timeout),
+                SHIELD_STATE_NS,
+            )
+        })
+    }
+
     /// Load the current quarantined principal list from the agent's `__gamja_shield` state namespace.
     ///
+    /// Reuses the pool's generation-cached [`StateClient`] across polls and rebuilds only when
+    /// the pool generation advances (topology update, failover, or live mTLS reload).
     /// Returns `Ok(None)` if the agent has not published a `quarantine_list` key yet.
     pub fn load_quarantine_list(&self) -> Result<Option<Vec<QuarantinedPrincipal>>> {
-        let store = self.pooled_state(SHIELD_STATE_NS)?;
+        let store = self.shield_state_client()?;
         let Some(bytes) = store.load(QUARANTINE_LIST_KEY)? else {
             return Ok(None);
         };

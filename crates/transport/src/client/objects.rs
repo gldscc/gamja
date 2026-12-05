@@ -35,7 +35,8 @@ enum UploadInput<'a> {
 
 impl ObjectClient {
     pub fn with_config(config: ClientConfig, epoch: u64) -> Result<Self> {
-        Self::connect(config, Some(wire::object_owner_epoch(epoch)?), None)
+        let epoch = wire::object_owner_epoch(epoch)?;
+        Self::from_connection(Connection::peer(config, None)?, Some(epoch), None)
     }
 
     pub fn with_tls(
@@ -47,20 +48,7 @@ impl ObjectClient {
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
         let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::connect(config, Some(epoch), Some(tls))
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        epoch: Option<NonZeroU64>,
-        scope: Option<&str>,
-        tls: Option<pki::tls::ClientTlsConfig>,
-    ) -> Result<Self> {
-        let client = Self::connect(config, epoch, tls)?;
-        match scope {
-            Some(scope) => client.with_scope(scope),
-            None => Ok(client),
-        }
+        Self::from_connection(Connection::peer(config, Some(tls))?, Some(epoch), None)
     }
 
     /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
@@ -75,17 +63,20 @@ impl ObjectClient {
         Ok(self)
     }
 
-    fn connect(
-        config: ClientConfig,
+    pub(crate) fn from_connection(
+        mut connection: Connection,
         epoch: Option<NonZeroU64>,
-        tls: Option<pki::tls::ClientTlsConfig>,
+        scope: Option<&str>,
     ) -> Result<Self> {
-        let mut connection = Connection::peer(config, tls)?;
         connection.object_owner_epoch = epoch.map(|e| e.get().into());
-        Ok(Self {
+        let client = Self {
             connection,
             clone_caps: Arc::new(ArcSwapOption::empty()),
-        })
+        };
+        match scope {
+            Some(scope) => client.with_scope(scope),
+            None => Ok(client),
+        }
     }
 
     /// Probe the server's non-destructive cloning domain & max bytes via `CMD 25` (`/v1/objects/clone`).

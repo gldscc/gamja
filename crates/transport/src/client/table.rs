@@ -41,9 +41,11 @@ impl TableClient {
         config: ClientConfig,
         tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
-        Ok(Self {
-            connection: Connection::peer(config, tls)?,
-        })
+        Ok(Self::from_connection(Connection::peer(config, tls)?))
+    }
+
+    pub(crate) fn from_connection(connection: Connection) -> Self {
+        Self { connection }
     }
 
     fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {

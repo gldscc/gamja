@@ -38,7 +38,6 @@ const PROD_THREAD_SPAWN_ALLOWLIST: &[&str] = &[
     "apps/agent/src/lifecycle/approval.rs",
     "apps/agent/src/lifecycle/promote/types.rs",
     "apps/controller/src/consensus/dispatcher.rs",
-    "apps/gw-nfs/src/gateway.rs",
     "crates/gateway-kit/src/supervisor.rs",
     "crates/model/src/exec.rs",
     "crates/model/src/io/trace/tail.rs",

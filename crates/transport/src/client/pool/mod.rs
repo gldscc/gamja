@@ -17,7 +17,7 @@ mod direct;
 mod tests;
 
 use super::ClientConfig;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
@@ -125,6 +125,8 @@ struct PoolInner {
     // Paired with std::sync::Condvar for generation change notifications.
     changed_lock: Mutex<u64>,
     changed: Condvar,
+    primary_connection: CachedClient<super::Connection>,
+    shield_state: CachedClient<crate::client::StateClient>,
 }
 
 /// Thread-safe, hot-swappable client factory for one or more `gamja-agent:7000` endpoints.
@@ -155,6 +157,8 @@ impl AgentPool {
                 #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for generation change notifications.
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
+                primary_connection: Arc::new(ArcSwapOption::empty()),
+                shield_state: Arc::new(ArcSwapOption::empty()),
             }),
         })
     }
@@ -196,7 +200,7 @@ impl AgentPool {
         endpoints: Option<Vec<AgentEndpoint>>,
         replica_groups: Option<&[ReplicaGroupRecord]>,
     ) -> Result<()> {
-        let next_gen = {
+        let (next_gen, old_primary_lost) = {
             let _write = self.inner.write_lock.lock();
             let current = self.inner.state.load();
             if let Some(ref eps) = endpoints {
@@ -205,6 +209,7 @@ impl AgentPool {
             if revision < current.revision {
                 return Ok(());
             }
+            let old_primary_addr = select_primary(&current.endpoints).ok().map(|ep| ep.address);
             let mut next = (**current).clone();
             let mut changed = false;
             next.revision = revision;
@@ -226,18 +231,25 @@ impl AgentPool {
                 }
             }
             if changed {
+                let lost = old_primary_addr.is_some_and(|addr| {
+                    !next
+                        .endpoints
+                        .iter()
+                        .any(|ep| ep.address == addr && ep.ready)
+                });
                 next.generation = next.generation.saturating_add(1);
                 let generation = next.generation;
                 self.inner.state.store(Arc::new(next));
-                Some(generation)
+                (Some(generation), lost)
             } else {
                 if next.revision != current.revision {
                     self.inner.state.store(Arc::new(next));
                 }
-                None
+                (None, false)
             }
         };
         if let Some(generation) = next_gen {
+            self.evict_stale_primary_clients(generation, old_primary_lost);
             self.notify_generation(generation);
         }
         Ok(())
@@ -260,8 +272,31 @@ impl AgentPool {
             self.inner.state.store(Arc::new(next));
             generation
         };
+        self.evict_stale_primary_clients(next_gen, false);
         self.notify_generation(next_gen);
         Ok(())
+    }
+
+    fn evict_stale_primary_clients(&self, generation: u64, close_dead_transport: bool) {
+        let prev = self.inner.primary_connection.load_full();
+        self.inner.primary_connection.rcu(|current| {
+            current
+                .as_ref()
+                .filter(|entry| entry.0 >= generation)
+                .cloned()
+        });
+        self.inner.shield_state.rcu(|current| {
+            current
+                .as_ref()
+                .filter(|entry| entry.0 >= generation)
+                .cloned()
+        });
+        if close_dead_transport
+            && let Some(old) = prev
+            && old.0 < generation
+        {
+            old.1.close_transport();
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -329,6 +364,14 @@ impl AgentPool {
 
     pub(super) fn pool_config(&self) -> AgentPoolConfig {
         self.inner.state.load().config.clone()
+    }
+
+    pub(super) fn primary_connection(&self) -> Result<super::Connection> {
+        let base = resolve_cached(self, &self.inner.primary_connection, || {
+            let (addr, cfg) = self.primary_target()?;
+            super::Connection::peer(cfg.client_config(addr), cfg.tls)
+        })?;
+        Ok((*base).clone())
     }
 
     pub(super) fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {

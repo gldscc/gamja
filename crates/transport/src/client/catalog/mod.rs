@@ -68,17 +68,25 @@ impl CatalogClient {
         Self::with_timings(config, tls, CatalogTimings::default())
     }
 
+    pub(crate) fn from_connection(connection: Connection) -> Self {
+        Self::from_connection_with_timings(connection, CatalogTimings::default())
+    }
+
     pub(super) fn with_timings(
         config: ClientConfig,
         tls: Option<pki::tls::ClientTlsConfig>,
         timings: CatalogTimings,
     ) -> Result<Self> {
         let connection = Connection::peer(config, tls)?;
+        Ok(Self::from_connection_with_timings(connection, timings))
+    }
+
+    fn from_connection_with_timings(connection: Connection, timings: CatalogTimings) -> Self {
         let shared = Arc::new(CatalogClientShared {
             resolution: ResolutionCache::new(timings.resolve_ttl),
             leases: Arc::new(SharedLeaseManager::new(timings)),
         });
-        Ok(Self { connection, shared })
+        Self { connection, shared }
     }
 
     /// Resolve a container name (`Bucket` or `Share`) to its authoritative `DatasetId`,

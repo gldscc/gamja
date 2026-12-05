@@ -37,9 +37,11 @@ impl AgentClient {
         config: ClientConfig,
         tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
-        Ok(Self {
-            connection: Connection::peer(config, tls)?,
-        })
+        Ok(Self::from_connection(Connection::peer(config, tls)?))
+    }
+
+    pub(crate) fn from_connection(connection: Connection) -> Self {
+        Self { connection }
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.

@@ -90,6 +90,7 @@ pub(crate) struct Connection {
     max_stream_bytes: u64,
     authorization: Option<HeaderValue>,
     rpc: RpcClient,
+    request_timeout: Option<Duration>,
     object_owner_epoch: Option<HeaderValue>,
     object_scope: Option<HeaderValue>,
     state_namespace: Option<HeaderValue>,
@@ -169,11 +170,21 @@ impl Connection {
             max_stream_bytes: config.max_stream_bytes,
             authorization,
             rpc,
+            request_timeout: None,
             object_owner_epoch: None,
             object_scope: None,
             state_namespace: None,
             files_dataset: None,
         })
+    }
+
+    pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn close_transport(&self) {
+        self.rpc.close_sessions();
     }
 
     pub(crate) fn shares_transport(&self, other: &Self) -> bool {
@@ -198,9 +209,13 @@ impl Connection {
     ) -> Result<RpcResponse> {
         let headers = self.build_headers()?;
         let declared = length.map(|n| n as u64);
-        let response = self
-            .rpc
-            .send(path, &headers, RpcRequestBody::Bytes(body), declared)?;
+        let response = self.rpc.send_with_timeout(
+            path,
+            &headers,
+            RpcRequestBody::Bytes(body),
+            declared,
+            self.request_timeout,
+        )?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);
         }
@@ -215,9 +230,13 @@ impl Connection {
     ) -> Result<RpcResponse> {
         let headers = self.build_headers()?;
         let declared = length.map(|n| n as u64);
-        let response = self
-            .rpc
-            .send(path, &headers, RpcRequestBody::Reader(body), declared)?;
+        let response = self.rpc.send_with_timeout(
+            path,
+            &headers,
+            RpcRequestBody::Reader(body),
+            declared,
+            self.request_timeout,
+        )?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);
         }

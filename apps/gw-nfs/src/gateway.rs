@@ -12,10 +12,11 @@ use contracts::{
     files::FilesPort,
     security_shield::QuarantinedPrincipal,
 };
-use gateway_kit::{bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics};
+use gateway_kit::{
+    SupervisedWorker, bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics,
+};
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
-use parking_lot::{Condvar, Mutex};
 use std::{
     net::SocketAddr,
     sync::{
@@ -26,6 +27,9 @@ use std::{
 };
 use transport::{BootstrapHandle, MetricsServerHandle};
 
+const COMPONENT: &str = "gamja-gw-nfs";
+const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Running `gamja-gw-nfs` server preserving NFSv4 client/lease state locally with remote persistence.
 pub struct NfsGatewayNode {
     nfs_addr: SocketAddr,
@@ -33,8 +37,7 @@ pub struct NfsGatewayNode {
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
     quarantine: Arc<QuarantineSet>,
-    sync_stop: Arc<(Mutex<bool>, Condvar)>,
-    sync_thread: Option<std::thread::JoinHandle<()>>,
+    sync_worker: Option<SupervisedWorker>,
     server: Option<nfs::RunningServer>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -146,25 +149,8 @@ impl NfsGatewayNode {
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.metrics_bind, ready.clone(), pool.clone())?;
 
-        let sync_stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let sync_stop_bg = Arc::clone(&sync_stop);
-        let sync_q_bg = Arc::clone(&quarantine);
-        let sync_thread = std::thread::Builder::new()
-            .name("gw-nfs-shield-sync".into())
-            .spawn(move || {
-                loop {
-                    let _ = pool.sync_quarantine_set(&sync_q_bg);
-                    let mut guard = sync_stop_bg.0.lock();
-                    if *guard {
-                        break;
-                    }
-                    let _ = sync_stop_bg.1.wait_for(&mut guard, Duration::from_secs(2));
-                    if *guard {
-                        break;
-                    }
-                }
-            })
-            .ok();
+        let sync_worker =
+            spawn_security_sync_worker(pool, Arc::clone(&quarantine), SECURITY_SYNC_INTERVAL)?;
 
         Ok(Self {
             nfs_addr,
@@ -172,8 +158,7 @@ impl NfsGatewayNode {
             drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
             ready,
             quarantine,
-            sync_stop,
-            sync_thread,
+            sync_worker: Some(sync_worker),
             server: Some(server),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -204,8 +189,7 @@ impl NfsGatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        let _ = boot.agent_pool().sync_quarantine_set(&self.quarantine)?;
-        Ok(())
+        sync_nfs_quarantine(boot.agent_pool(), &self.quarantine)
     }
 
     /// Graceful drain without handoff freeze.
@@ -226,13 +210,8 @@ impl NfsGatewayNode {
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
         }
-        {
-            let mut guard = self.sync_stop.0.lock();
-            *guard = true;
-            self.sync_stop.1.notify_all();
-        }
-        if let Some(handle) = self.sync_thread.take() {
-            let _ = handle.join();
+        if let Some(worker) = self.sync_worker.take() {
+            capture_error(&mut failure, worker.shutdown());
         }
         if let Some(server) = self.server.take() {
             if freeze {
@@ -253,10 +232,47 @@ impl NfsGatewayNode {
 
 impl Drop for NfsGatewayNode {
     fn drop(&mut self) {
-        if self.server.is_some() || self.metrics.is_some() || self.bootstrap.is_some() {
+        if self.sync_worker.is_some()
+            || self.server.is_some()
+            || self.metrics.is_some()
+            || self.bootstrap.is_some()
+        {
             let _ = self.shutdown_inner(false);
         }
     }
+}
+
+fn spawn_security_sync_worker(
+    pool: transport::AgentPool,
+    quarantine: Arc<QuarantineSet>,
+    interval: Duration,
+) -> Result<SupervisedWorker> {
+    SupervisedWorker::spawn("gw-nfs-shield-sync", move |signal| {
+        loop {
+            if signal.is_stopped() {
+                break;
+            }
+            if let Err(err) = sync_nfs_quarantine(&pool, &quarantine) {
+                model::log::warn(
+                    COMPONENT,
+                    "periodic background sync failed; preserving last-known state",
+                    &[
+                        model::log::Field::str("task", "security-sync"),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+            }
+            if !signal.wait_interval(interval) {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn sync_nfs_quarantine(pool: &transport::AgentPool, quarantine: &QuarantineSet) -> Result<()> {
+    let _ = pool.sync_quarantine_set(quarantine)?;
+    Ok(())
 }
 
 fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {
@@ -278,4 +294,178 @@ fn derive_export_id(dataset: u64) -> [u8; 16] {
         out[15] = 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use contracts::{
+        StateMutation, StatePage, StateStore, StateValue,
+        security_shield::{QUARANTINE_LIST_KEY, QuarantineTarget, SHIELD_STATE_NS},
+        state::RecordVisit,
+    };
+    use parking_lot::Mutex;
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Instant,
+    };
+    use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, StateServices,
+        start_multiplex,
+    };
+
+    const TEST_TOKEN: &str = "gamja-gw-nfs-sync-worker-test-32b";
+
+    #[derive(Default)]
+    struct ToggleShieldState {
+        records: Mutex<BTreeMap<String, Vec<u8>>>,
+        fail_loads: AtomicBool,
+        load_calls: AtomicUsize,
+    }
+
+    impl StateStore for ToggleShieldState {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            self.load_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_loads.load(Ordering::Acquire) {
+                return Err(Error::backend_message("transient shield store error"));
+            }
+            Ok(self.records.lock().get(key).cloned().map(Bytes::from))
+        }
+
+        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+            visit(&|key| self.load(key))
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.records.lock().insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.records.lock().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            let mut records = self.records.lock();
+            for change in changes {
+                match &change.value {
+                    Some(v) => {
+                        records.insert(change.key.clone(), v.clone());
+                    }
+                    None => {
+                        records.remove(&change.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)] // Synchronous test polling helper for OS-thread worker.
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn supervised_security_sync_preserves_state_on_transient_errors_and_shuts_down_promptly()
+    -> Result<()> {
+        let shield = Arc::new(ToggleShieldState::default());
+        let initial = vec![QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: "nfs:share:finance".into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-nfs-1".into(),
+            quarantined_at_ms: 1,
+            quarantined_by: "controller".into(),
+        }];
+        shield.save(
+            QUARANTINE_LIST_KEY,
+            &serde_json::to_vec(&initial).expect("serialize quarantine"),
+        )?;
+
+        let agent = start_multiplex(
+            ServerConfig::loopback(0, TEST_TOKEN),
+            MultiplexServices::default()
+                .with_state(StateServices::new().with_namespace(SHIELD_STATE_NS, shield.clone())),
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::loopback(TEST_TOKEN),
+        )?;
+        let quarantine = Arc::new(QuarantineSet::default());
+
+        let worker = spawn_security_sync_worker(
+            pool.clone(),
+            Arc::clone(&quarantine),
+            Duration::from_millis(20),
+        )?;
+
+        // 1. Initial tick populates quarantine set automatically.
+        assert!(wait_until(Duration::from_secs(2), || {
+            quarantine.is_quarantined("nfs:share:finance")
+        }));
+
+        // 2. Transient backend errors log warning, do NOT fail the worker, and preserve last-known state.
+        let before_err_calls = shield.load_calls.load(Ordering::Acquire);
+        shield.fail_loads.store(true, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            shield.load_calls.load(Ordering::Acquire) >= before_err_calls + 2
+        }));
+        assert!(quarantine.is_quarantined("nfs:share:finance"));
+        assert!(!worker.has_failed());
+        assert!(!worker.is_finished());
+
+        // 3. Recovery: once backend succeeds again, periodic sync applies updated quarantine state.
+        let updated = vec![QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: "nfs:default".into(),
+                reason: "escalated".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-nfs-2".into(),
+            quarantined_at_ms: 2,
+            quarantined_by: "controller".into(),
+        }];
+        shield.save(
+            QUARANTINE_LIST_KEY,
+            &serde_json::to_vec(&updated).expect("serialize updated quarantine"),
+        )?;
+        shield.fail_loads.store(false, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            quarantine.is_quarantined("nfs:default")
+                && !quarantine.is_quarantined("nfs:share:finance")
+        }));
+
+        worker.shutdown()?;
+        assert!(!worker.has_failed());
+
+        // 4. Long sync interval still exits immediately on cooperative shutdown.
+        let long_worker = spawn_security_sync_worker(pool, quarantine, Duration::from_secs(60))?;
+        let started = Instant::now();
+        long_worker.shutdown()?;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!long_worker.has_failed());
+
+        agent.shutdown()?;
+        Ok(())
+    }
 }

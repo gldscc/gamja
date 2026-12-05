@@ -176,3 +176,195 @@ fn sync_authority_quarantine(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_types)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use contracts::{
+        StateCondition, StateMutation, StatePage, StateStore, StateValue,
+        security_shield::{
+            QUARANTINE_LIST_KEY, QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS,
+        },
+        state::RecordVisit,
+    };
+    use model::Error;
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, atomic::AtomicBool},
+    };
+    use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, StateServices,
+        start_multiplex,
+    };
+
+    const TEST_TOKEN: &str = "gamja-gw-webdav-sync-unit-tok-32";
+
+    #[derive(Default)]
+    struct ToggleState {
+        records: Mutex<BTreeMap<String, Vec<u8>>>,
+        fail_loads: AtomicBool,
+    }
+
+    impl StateStore for ToggleState {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            if self.fail_loads.load(Ordering::Acquire) {
+                return Err(Error::backend_message("transient state failure"));
+            }
+            Ok(self
+                .records
+                .lock()
+                .expect("lock")
+                .get(key)
+                .cloned()
+                .map(Bytes::from))
+        }
+
+        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+            visit(&|key| self.load(key))
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.records
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.records.lock().expect("lock").remove(key);
+            Ok(())
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            let mut records = self.records.lock().expect("lock");
+            if changes.iter().any(|c| {
+                matches!(c.condition, StateCondition::Missing) && records.contains_key(&c.key)
+            }) {
+                return Err(Error::Conflict("exists".into()));
+            }
+            for change in changes {
+                match &change.value {
+                    Some(v) => {
+                        records.insert(change.key.clone(), v.clone());
+                    }
+                    None => {
+                        records.remove(&change.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_authority_security_updates_quarantine_and_revocation_epoch_resiliently()
+    -> Result<()> {
+        let identity_state = Arc::new(ToggleState::default());
+        let shield_state = Arc::new(ToggleState::default());
+        let agent = start_multiplex(
+            ServerConfig::loopback(0, TEST_TOKEN),
+            MultiplexServices::default().with_state(
+                StateServices::new()
+                    .with_namespace("identity", identity_state.clone())
+                    .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
+            ),
+        )?;
+
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::loopback(TEST_TOKEN),
+        )?;
+        let mut auth_cfg = auth::Config::new("http://127.0.0.1:8081")?;
+        auth_cfg.network.allow_insecure_loopback = true;
+        let authority =
+            auth::Authority::new(Arc::new(pool.pooled_state("identity")?), auth_cfg).await?;
+
+        assert!(!authority.is_quarantined("alice"));
+        assert_eq!(authority.local_revocation_epoch(), 0);
+
+        // 1. Publish both quarantine list and revocation epoch -> single sync updates both.
+        let records = vec![QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: "alice".into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-dav-unit-1".into(),
+            quarantined_at_ms: 10,
+            quarantined_by: "controller".into(),
+        }];
+        shield_state.save(
+            QUARANTINE_LIST_KEY,
+            &serde_json::to_vec(&records).expect("serialize"),
+        )?;
+        identity_state.save(auth::AUTH_REVOCATION_EPOCH_KEY, &3u64.to_be_bytes())?;
+
+        let sync_pool = pool.clone();
+        let sync_auth = Arc::clone(&authority);
+        tokio::task::spawn_blocking(move || sync_authority_security(&sync_pool, &sync_auth))
+            .await
+            .expect("join")?;
+        assert!(authority.is_quarantined("alice"));
+        assert_eq!(authority.local_revocation_epoch(), 3);
+
+        // 2. When quarantine sync fails transiently, last-known quarantine is preserved AND
+        //    revocation epoch sync STILL runs instead of being short-circuited.
+        shield_state.fail_loads.store(true, Ordering::Release);
+        identity_state.save(auth::AUTH_REVOCATION_EPOCH_KEY, &5u64.to_be_bytes())?;
+
+        let sync_pool2 = pool.clone();
+        let sync_auth2 = Arc::clone(&authority);
+        let err =
+            tokio::task::spawn_blocking(move || sync_authority_security(&sync_pool2, &sync_auth2))
+                .await
+                .expect("join");
+        assert!(err.is_err());
+        assert!(authority.is_quarantined("alice"));
+        assert_eq!(authority.local_revocation_epoch(), 5);
+
+        // 3. Periodic background task recovers once shield store is healthy again.
+        shield_state.save(QUARANTINE_LIST_KEY, b"[]")?;
+        shield_state.fail_loads.store(false, Ordering::Release);
+        identity_state.save(auth::AUTH_REVOCATION_EPOCH_KEY, &7u64.to_be_bytes())?;
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let bg_pool = pool.clone();
+        let bg_auth = Arc::clone(&authority);
+        let task = gateway_kit::runtime::spawn_periodic_blocking_task(
+            COMPONENT,
+            "security-sync",
+            Duration::from_millis(20),
+            stop_rx,
+            move || sync_authority_security(&bg_pool, &bg_auth),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (authority.is_quarantined("alice") || authority.local_revocation_epoch() < 7)
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!authority.is_quarantined("alice"));
+        assert_eq!(authority.local_revocation_epoch(), 7);
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("periodic task stops promptly")
+            .expect("join");
+
+        authority.quiesce(Duration::from_secs(2)).await?;
+        agent.shutdown()?;
+        Ok(())
+    }
+}

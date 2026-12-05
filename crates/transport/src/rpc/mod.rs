@@ -53,6 +53,22 @@ impl ActiveSession {
             Self::TcpMux(client) => client.is_closed(),
         }
     }
+
+    fn close(&self) {
+        match self {
+            Self::Quic { conn, .. } => conn.close(0u32.into(), b"peer-evicted"),
+            Self::TcpMux(client) => client.close(),
+        }
+    }
+}
+
+struct SendSpec {
+    lane_idx: usize,
+    session: Arc<ActiveSession>,
+    opcode: u8,
+    qos: QosTier,
+    head_bytes: Bytes,
+    timeout: Duration,
 }
 
 struct RpcLane {
@@ -137,6 +153,14 @@ impl RpcClient {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub(crate) fn close_sessions(&self) {
+        for lane in &self.inner.lanes {
+            if let Some(session) = lane.session.swap(None) {
+                session.close();
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_quic_active(&self) -> bool {
         self.inner.lanes.iter().any(|lane| {
@@ -166,11 +190,10 @@ impl RpcClient {
         }
     }
 
-    fn connect_session(&self) -> Result<ActiveSession> {
+    fn connect_session(&self, timeout: Duration) -> Result<ActiveSession> {
         let target = self.inner.target;
         let server_name = self.inner.server_name.clone();
         let tls = self.inner.tls.clone();
-        let timeout = self.inner.timeout;
         let prefer_quic = self.inner.prefer_quic;
 
         block_on_rpc(async move {
@@ -210,7 +233,7 @@ impl RpcClient {
         })
     }
 
-    fn get_or_connect(&self, lane_idx: usize) -> Result<Arc<ActiveSession>> {
+    fn get_or_connect(&self, lane_idx: usize, timeout: Duration) -> Result<Arc<ActiveSession>> {
         let lane = &self.inner.lanes[lane_idx];
         if let Some(session) = lane.session.load_full()
             && !session.is_closed()
@@ -227,12 +250,13 @@ impl RpcClient {
                 lane.session.store(None);
             }
 
-            let connected = Arc::new(self.connect_session()?);
+            let connected = Arc::new(self.connect_session(timeout)?);
             lane.session.store(Some(Arc::clone(&connected)));
             Ok(connected)
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn send(
         &self,
         path: &str,
@@ -240,8 +264,20 @@ impl RpcClient {
         body: RpcRequestBody<'_>,
         declared_len: Option<u64>,
     ) -> Result<RpcResponse> {
+        self.send_with_timeout(path, headers, body, declared_len, None)
+    }
+
+    pub(crate) fn send_with_timeout(
+        &self,
+        path: &str,
+        headers: &HeaderMap,
+        body: RpcRequestBody<'_>,
+        declared_len: Option<u64>,
+        timeout_override: Option<Duration>,
+    ) -> Result<RpcResponse> {
+        let timeout = timeout_override.unwrap_or(self.inner.timeout);
         let lane_idx = self.select_lane();
-        let session = self.get_or_connect(lane_idx)?;
+        let session = self.get_or_connect(lane_idx, timeout)?;
         let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
         let opcode = opcode_for_route(path);
 
@@ -249,30 +285,59 @@ impl RpcClient {
             RpcRequestBody::Bytes(slice) => {
                 let qos = tier_for_request(path, slice);
                 let inline = Bytes::copy_from_slice(slice);
-                self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)
+                self.send_inline(
+                    SendSpec {
+                        lane_idx,
+                        session,
+                        opcode,
+                        qos,
+                        head_bytes,
+                        timeout,
+                    },
+                    inline,
+                )
             }
             #[cfg(test)]
             RpcRequestBody::Owned(inline) => {
                 let qos = tier_for_request(path, &inline);
-                self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)
+                self.send_inline(
+                    SendSpec {
+                        lane_idx,
+                        session,
+                        opcode,
+                        qos,
+                        head_bytes,
+                        timeout,
+                    },
+                    inline,
+                )
             }
             RpcRequestBody::Reader(reader) => {
                 let qos = qos::tier_for_route(path);
-                self.send_reader(lane_idx, session, opcode, qos, head_bytes, reader)
+                self.send_reader(
+                    SendSpec {
+                        lane_idx,
+                        session,
+                        opcode,
+                        qos,
+                        head_bytes,
+                        timeout,
+                    },
+                    reader,
+                )
             }
         }
     }
 
-    fn send_inline(
-        &self,
-        lane_idx: usize,
-        session: Arc<ActiveSession>,
-        opcode: u8,
-        qos: QosTier,
-        head_bytes: Bytes,
-        inline: Bytes,
-    ) -> Result<RpcResponse> {
-        let timeout = self.inner.timeout;
+    fn send_inline(&self, spec: SendSpec, inline: Bytes) -> Result<RpcResponse> {
+        let SendSpec {
+            lane_idx,
+            session,
+            opcode,
+            qos,
+            head_bytes,
+            timeout,
+        } = spec;
         let session_call = Arc::clone(&session);
         let res = block_on_rpc(async move {
             match &*session_call {
@@ -310,17 +375,16 @@ impl RpcClient {
         )
     }
 
-    fn send_reader(
-        &self,
-        lane_idx: usize,
-        session: Arc<ActiveSession>,
-        opcode: u8,
-        qos: QosTier,
-        head_bytes: Bytes,
-        reader: &mut dyn Read,
-    ) -> Result<RpcResponse> {
+    fn send_reader(&self, spec: SendSpec, reader: &mut dyn Read) -> Result<RpcResponse> {
+        let SendSpec {
+            lane_idx,
+            session,
+            opcode,
+            qos,
+            head_bytes,
+            timeout,
+        } = spec;
         let rt = rpc_runtime()?;
-        let timeout = self.inner.timeout;
         let (tokio_tx, tokio_rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
 
         // Sync completion rendez-vous with RPC_RUNTIME task.
