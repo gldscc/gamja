@@ -5,7 +5,10 @@ use model::*;
 // Deliberate fail-closed panic fence for protocol state serialization.
 use std::{
     io::Cursor,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use volume::Store;
 mod cleanup;
@@ -20,6 +23,7 @@ pub struct Records {
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for protocol state serialization.
     serialization: Mutex<()>,
+    has_pending_cleanup: AtomicBool,
 }
 impl Records {
     pub fn new(store: Arc<Store>, backing: Arc<dyn ObjectService>, scope: &str) -> Result<Self> {
@@ -44,6 +48,7 @@ impl Records {
             prefix,
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for protocol state serialization.
             serialization: Mutex::new(()),
+            has_pending_cleanup: AtomicBool::new(true),
         };
         records.clean_pending()?;
         Ok(records)
@@ -116,6 +121,89 @@ impl Records {
         }
         Ok(Some(receipt))
     }
+    fn large_object_info(row: &[u8], receipt: PreparedReceipt) -> Result<ObjectInfo> {
+        let generation = read_u64(&row[106..114])?;
+        let key = std::str::from_utf8(&row[116..])
+            .map_err(|_| Error::Corruption("invalid protocol backing key".into()))?
+            .to_owned();
+        ObjectInfo::from_blob(
+            CommittedObject {
+                dataset_id: SYSTEM_DATASET,
+                key,
+                generation,
+                receipt,
+            },
+            Vec::new(),
+        )
+    }
+    fn fetch_large_body(
+        &self,
+        hash: ChunkId,
+        length: usize,
+        object: &ObjectInfo,
+    ) -> Result<contracts::StateValue> {
+        let mut record = value::OwnedRecord::allocate(&self.store, length)?;
+        let mut output = record.writer(length);
+        let result = self.backing.get_range(object, 0, object.size, &mut output);
+        if output.overflowed() {
+            return Err(Error::Corruption(
+                "protocol record exceeds declared length".into(),
+            ));
+        }
+        result?;
+        if record.as_ref().len() != length || ChunkId::from_bytes(record.as_ref()) != hash {
+            return Err(Error::Corruption(
+                "protocol record integrity mismatch".into(),
+            ));
+        }
+        record.finish()
+    }
+    fn decode_row(snapshot: &volume::Snapshot, row: &[u8]) -> Result<DecodedRow> {
+        let hash = Self::revision(row)?;
+        let length = read_u64(&row[34..42])? as usize;
+        let Some(receipt) = Self::root_receipt(row)? else {
+            if ChunkId::from_bytes(&row[42..]) != hash {
+                return Err(Error::Corruption(
+                    "protocol record integrity mismatch".into(),
+                ));
+            }
+            let value = if length == 0 {
+                contracts::StateValue::new()
+            } else {
+                contracts::StateValue::from_owner(snapshot.retain_bytes(&row[42..])?)
+            };
+            return Ok(DecodedRow::Inline(value));
+        };
+        let object = Self::large_object_info(row, receipt)?;
+        Ok(DecodedRow::Large {
+            hash,
+            length,
+            object: Box::new(object),
+        })
+    }
+    fn probe_inline(snapshot: &volume::Snapshot, row: &[u8]) -> Result<FirstProbe> {
+        let hash = Self::revision(row)?;
+        let length = read_u64(&row[34..42])?;
+        if row[1] == 0 && length <= MAX_ATOMIC_STATE_BYTES as u64 {
+            if Self::root_receipt(row)?.is_some() {
+                return Err(Error::Corruption(
+                    "invalid inline protocol reference".into(),
+                ));
+            }
+            if ChunkId::from_bytes(&row[42..]) != hash {
+                return Err(Error::Corruption(
+                    "protocol record integrity mismatch".into(),
+                ));
+            }
+            let value = if length == 0 {
+                contracts::StateValue::new()
+            } else {
+                contracts::StateValue::from_owner(snapshot.retain_bytes(&row[42..])?)
+            };
+            return Ok(FirstProbe::Inline(value));
+        }
+        Ok(FirstProbe::NeedsSerializedReload)
+    }
     fn load_row(&self, row: volume::Value) -> Result<contracts::StateValue> {
         let hash = Self::revision(&row)?;
         let length = read_u64(&row[34..42])? as usize;
@@ -130,35 +218,109 @@ impl Records {
             }
             return Ok(contracts::StateValue::from_owner(value::InlineOwner(row)));
         };
-        let mut record = value::OwnedRecord::allocate(&self.store, length)?;
-        let generation = read_u64(&row[106..114])?;
-        let key = std::str::from_utf8(&row[116..])
-            .map_err(|_| Error::Corruption("invalid protocol backing key".into()))?
-            .to_owned();
-        let object = ObjectInfo::from_blob(
-            CommittedObject {
-                dataset_id: SYSTEM_DATASET,
-                key,
-                generation,
-                receipt,
-            },
-            Vec::new(),
-        )?;
-        let mut output = record.writer(length);
-        let result = self.backing.get_range(&object, 0, object.size, &mut output);
-        if output.overflowed() {
-            return Err(Error::Corruption(
-                "protocol record exceeds declared length".into(),
-            ));
-        }
-        result?;
-        if record.as_ref().len() != length || ChunkId::from_bytes(record.as_ref()) != hash {
-            return Err(Error::Corruption(
-                "protocol record integrity mismatch".into(),
-            ));
-        }
-        record.finish()
+        let object = Self::large_object_info(&row, receipt)?;
+        self.fetch_large_body(hash, length, &object)
     }
+    fn prepare_mutations(&self, changes: &[StateMutation]) -> Result<Vec<PreparedMutation>> {
+        if changes.is_empty() || changes.len() > MAX_STATE_MUTATIONS {
+            return Err(Error::InvalidArgument(
+                "invalid state mutation batch".into(),
+            ));
+        }
+        let mut prepared = Vec::with_capacity(changes.len());
+        let mut size = 0usize;
+        for change in changes {
+            let key = self.key(&change.key, false)?;
+            if prepared
+                .iter()
+                .any(|(old, _, _): &PreparedMutation| old == &key)
+            {
+                return Err(Error::InvalidArgument(
+                    "duplicate state mutation key".into(),
+                ));
+            }
+            let value = change
+                .value
+                .as_ref()
+                .map(|v| {
+                    if v.len() > MAX_ATOMIC_STATE_BYTES {
+                        return Err(Error::InvalidArgument(
+                            "atomic state value exceeds 60 KiB".into(),
+                        ));
+                    }
+                    size = size
+                        .checked_add(v.len())
+                        .ok_or(Error::InvalidArgument("state batch overflow".into()))?;
+                    Ok(Self::inline(v))
+                })
+                .transpose()?;
+            prepared.push((key, change.condition, value));
+        }
+        if size > 2 * 1024 * 1024 {
+            return Err(Error::InvalidArgument(
+                "atomic state batch exceeds 2 MiB".into(),
+            ));
+        }
+        Ok(prepared)
+    }
+    pub(super) fn apply_locked(&self, changes: &[StateMutation]) -> Result<()> {
+        self.clean_pending()?;
+        let prepared = self.prepare_mutations(changes)?;
+        let retired_cleanup = {
+            let snapshot = self.store.snapshot()?;
+            let mut retired = Vec::new();
+            for (key, condition, _) in &prepared {
+                let maybe_body = snapshot.get_with(key, |current| match condition {
+                    StateCondition::Any => Ok(Self::body_key(current)?.map(str::to_owned)),
+                    StateCondition::Missing => {
+                        Err(Error::Conflict("protocol record already exists".into()))
+                    }
+                    StateCondition::Revision(expected) => {
+                        if Self::revision(current)? != *expected {
+                            return Err(Error::Conflict("protocol record revision changed".into()));
+                        }
+                        Ok(Self::body_key(current)?.map(str::to_owned))
+                    }
+                })?;
+                match (condition, maybe_body) {
+                    (StateCondition::Revision(_), None) => {
+                        return Err(Error::Conflict("protocol record revision changed".into()));
+                    }
+                    (_, Some(Some(body))) => retired.push((key.as_slice(), body)),
+                    _ => {}
+                }
+            }
+            self.prepare_retirements(&snapshot, retired)?
+        };
+        let has_retirements = !retired_cleanup.is_empty();
+        let mut ops = Vec::with_capacity(prepared.len() + retired_cleanup.op_count());
+        retired_cleanup.push_ops(&mut ops);
+        for (key, _, value) in &prepared {
+            match value {
+                Some(value) => ops.push(volume::KvOp::Put(key, value)),
+                None => ops.push(volume::KvOp::Delete(key)),
+            }
+        }
+        self.store.commit_kv_ops(&ops, crate::blob::WRITER_WAIT)?;
+        if has_retirements {
+            self.has_pending_cleanup.store(true, Ordering::Release);
+        }
+        let _ = self.clean_pending();
+        Ok(())
+    }
+}
+type PreparedMutation = (Vec<u8>, StateCondition, Option<Vec<u8>>);
+enum FirstProbe {
+    Inline(contracts::StateValue),
+    NeedsSerializedReload,
+}
+enum DecodedRow {
+    Inline(contracts::StateValue),
+    Large {
+        hash: ChunkId,
+        length: usize,
+        object: Box<ObjectInfo>,
+    },
 }
 fn read_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     bytes
@@ -177,23 +339,30 @@ fn read_u16(bytes: &[u8]) -> Result<u16> {
 impl StateStore for Records {
     fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
         let encoded = self.key(key, false)?;
-        {
-            let Some(row) = self.store.get(&encoded)? else {
-                return Ok(None);
-            };
-            Self::revision(&row)?;
-            let length = read_u64(&row[34..42])?;
-            if row[1] == 0 && length <= MAX_ATOMIC_STATE_BYTES as u64 {
-                // The complete inline value belongs to one immutable committed snapshot.
-                return self.load_row(row).map(Some);
-            }
+        let probe = {
+            let snapshot = self.store.snapshot()?;
+            snapshot.get_with(&encoded, |row| Self::probe_inline(&snapshot, row))?
+        };
+        match probe {
+            None => return Ok(None),
+            Some(FirstProbe::Inline(value)) => return Ok(Some(value)),
+            Some(FirstProbe::NeedsSerializedReload) => {}
         }
         // An earlier large-body pointer may have been retired: reload only after serialization.
         let _serial = self.lock()?;
-        self.store
-            .get(&encoded)?
-            .map(|row| self.load_row(row))
-            .transpose()
+        let decoded = {
+            let snapshot = self.store.snapshot()?;
+            snapshot.get_with(&encoded, |row| Self::decode_row(&snapshot, row))?
+        };
+        match decoded {
+            None => Ok(None),
+            Some(DecodedRow::Inline(value)) => Ok(Some(value)),
+            Some(DecodedRow::Large {
+                hash,
+                length,
+                object,
+            }) => self.fetch_large_body(hash, length, &object).map(Some),
+        }
     }
     fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
         let snapshot = self.store.snapshot()?;
@@ -250,13 +419,27 @@ impl StateStore for Records {
             model::binary::checked_u16_len(body_key.len(), "protocol_body_key")?.to_be_bytes(),
         );
         row.extend(body_key.as_bytes());
-        self.store
-            .transaction_wait(crate::blob::WRITER_WAIT, |tx| {
-                if let Some(previous) = tx.get(&encoded)? {
-                    self.retire(tx, &encoded, &previous)?;
-                }
-                tx.put(&encoded, &row)
-            })?;
+        let retired = {
+            let snapshot = self.store.snapshot()?;
+            let mut list = Vec::new();
+            if let Some(body) = snapshot
+                .get_with(&encoded, |previous| {
+                    Ok(Self::body_key(previous)?.map(str::to_owned))
+                })?
+                .flatten()
+            {
+                list.push((encoded.as_slice(), body));
+            }
+            self.prepare_retirements(&snapshot, list)?
+        };
+        let has_retirements = !retired.is_empty();
+        let mut ops = Vec::with_capacity(1 + retired.op_count());
+        retired.push_ops(&mut ops);
+        ops.push(volume::KvOp::Put(&encoded, &row));
+        self.store.commit_kv_ops(&ops, crate::blob::WRITER_WAIT)?;
+        if has_retirements {
+            self.has_pending_cleanup.store(true, Ordering::Release);
+        }
         // Publication is authoritative. Failed cleanup is durable and retried before the next write.
         let _ = self.clean_pending();
         Ok(())
@@ -280,7 +463,7 @@ impl StateStore for Records {
         let snapshot = self.store.snapshot()?;
         let lower = cursor.as_deref().unwrap_or(&start);
         let mut rows = Vec::with_capacity(limit + 1);
-        if cursor.is_none() && snapshot.get(&start)?.is_some() {
+        if cursor.is_none() && snapshot.get_with(&start, |_| Ok(()))?.is_some() {
             rows.push(prefix.to_owned());
         }
         let mut cursor = lower.to_vec();
@@ -320,86 +503,6 @@ impl StateStore for Records {
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
         let _serial = self.lock()?;
-        self.clean_pending()?;
-        if changes.is_empty() || changes.len() > MAX_STATE_MUTATIONS {
-            return Err(Error::InvalidArgument(
-                "invalid state mutation batch".into(),
-            ));
-        }
-        let mut prepared = Vec::with_capacity(changes.len());
-        let mut size = 0usize;
-        for change in changes {
-            let key = self.key(&change.key, false)?;
-            if prepared
-                .iter()
-                .any(|(old, _, _): &(Vec<u8>, StateCondition, Option<Vec<u8>>)| old == &key)
-            {
-                return Err(Error::InvalidArgument(
-                    "duplicate state mutation key".into(),
-                ));
-            }
-            let value = change
-                .value
-                .as_ref()
-                .map(|v| {
-                    if v.len() > MAX_ATOMIC_STATE_BYTES {
-                        return Err(Error::InvalidArgument(
-                            "atomic state value exceeds 60 KiB".into(),
-                        ));
-                    }
-                    size = size
-                        .checked_add(v.len())
-                        .ok_or(Error::InvalidArgument("state batch overflow".into()))?;
-                    Ok(Self::inline(v))
-                })
-                .transpose()?;
-            prepared.push((key, change.condition, value));
-        }
-        if size > 2 * 1024 * 1024 {
-            return Err(Error::InvalidArgument(
-                "atomic state batch exceeds 2 MiB".into(),
-            ));
-        }
-        self.store
-            .transaction_wait(crate::blob::WRITER_WAIT, |tx| {
-                for (key, condition, _) in &prepared {
-                    let current = tx.get(key)?;
-                    match condition {
-                        StateCondition::Any => {}
-                        StateCondition::Missing => {
-                            if current.is_some() {
-                                return Err(Error::Conflict(
-                                    "protocol record already exists".into(),
-                                ));
-                            }
-                        }
-                        StateCondition::Revision(expected) => {
-                            if current
-                                .as_ref()
-                                .map(|v| Self::revision(v))
-                                .transpose()?
-                                .as_ref()
-                                != Some(expected)
-                            {
-                                return Err(Error::Conflict(
-                                    "protocol record revision changed".into(),
-                                ));
-                            }
-                        }
-                    }
-                }
-                for (key, _, value) in &prepared {
-                    if let Some(previous) = tx.get(key)? {
-                        self.retire(tx, key, &previous)?;
-                    }
-                    match value {
-                        Some(value) => tx.put(key, value)?,
-                        None => tx.delete(key)?,
-                    }
-                }
-                Ok(())
-            })?;
-        let _ = self.clean_pending();
-        Ok(())
+        self.apply_locked(changes)
     }
 }
