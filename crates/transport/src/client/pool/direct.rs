@@ -3,15 +3,16 @@
 //! Designed for control-plane callers (such as `gamja-controller`) that target
 //! arbitrary peer `SocketAddr`s directly instead of routing through a single
 //! primary-leader `AgentPool`. Parses mTLS PEM material once into a flyweight
-//! [`pki::tls::ClientTlsConfig`] and caches keep-alive clients in bounded
-//! [`model::cache::ClockCache`] tables keyed by endpoint, namespace, and timeout.
+//! [`pki::tls::ClientTlsConfig`] and caches keep-alive clients in 16-shard
+//! cache-line-padded [`model::cache::ShardedCache`] tables keyed by TLS
+//! generation, endpoint, namespace, and timeout.
 
 use crate::client::{AgentClient, ClientConfig, StateClient};
 use arc_swap::ArcSwap;
-use model::{Error, Result, cache::ClockCache};
+use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use pki::tls::ClientTlsConfig;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 
 const DEFAULT_PEER_CACHE_CAPACITY: usize = 256;
 
@@ -26,28 +27,32 @@ struct TlsGeneration {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AgentCacheKey {
+    generation: u64,
     addr: SocketAddr,
     timeout_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StateCacheKey {
+    generation: u64,
     addr: SocketAddr,
     namespace: String,
     timeout_ms: u64,
 }
 
-#[derive(Clone)]
-struct CachedEntry<C> {
-    generation: u64,
-    client: C,
+#[derive(Default)]
+struct EndpointIndex {
+    agent_keys: HashSet<AgentCacheKey>,
+    state_keys: HashSet<StateCacheKey>,
 }
 
 struct DirectPeerPoolInner {
+    capacity: usize,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
-    agent_cache: Mutex<ClockCache<AgentCacheKey, CachedEntry<AgentClient>>>,
-    state_cache: Mutex<ClockCache<StateCacheKey, CachedEntry<StateClient>>>,
+    agent_cache: ShardedCache<AgentCacheKey, AgentClient>,
+    state_cache: ShardedCache<StateCacheKey, StateClient>,
+    endpoint_keys: ShardedCache<SocketAddr, Arc<Mutex<EndpointIndex>>>,
 }
 
 /// Thread-safe, bounded direct-peer client cache reusing pre-parsed mTLS config
@@ -73,15 +78,18 @@ impl DirectPeerPool {
     }
 
     fn with_capacity(capacity: usize, config: Option<ClientTlsConfig>) -> Self {
+        let cap = capacity.max(1);
         Self {
             inner: Arc::new(DirectPeerPoolInner {
+                capacity: cap,
                 tls: ArcSwap::from_pointee(TlsGeneration {
                     generation: 1,
                     config,
                 }),
                 reload_lock: Mutex::new(()),
-                agent_cache: Mutex::new(ClockCache::new(capacity)),
-                state_cache: Mutex::new(ClockCache::new(capacity)),
+                agent_cache: ShardedCache::new(cap),
+                state_cache: ShardedCache::new(cap),
+                endpoint_keys: ShardedCache::new(cap),
             }),
         }
     }
@@ -103,8 +111,9 @@ impl DirectPeerPool {
             generation: next_gen,
             config: Some(next_config),
         }));
-        self.inner.agent_cache.lock().clear();
-        self.inner.state_cache.lock().clear();
+        self.inner.agent_cache.clear();
+        self.inner.state_cache.clear();
+        self.inner.endpoint_keys.clear();
         Ok(())
     }
 
@@ -115,31 +124,25 @@ impl DirectPeerPool {
     pub fn agent_client(&self, addr: SocketAddr, timeout: Duration) -> Result<AgentClient> {
         let timeout_ms = validated_timeout_ms(timeout)?;
         let tls_gen = self.inner.tls.load();
-        let key = AgentCacheKey { addr, timeout_ms };
-        {
-            let cache = self.inner.agent_cache.lock();
-            if let Some(entry) = cache.get(&key)
-                && entry.generation == tls_gen.generation
-            {
-                return Ok(entry.client.clone());
-            }
+        let key = AgentCacheKey {
+            generation: tls_gen.generation,
+            addr,
+            timeout_ms,
+        };
+        if let Some(client) = self.inner.agent_cache.get(&key) {
+            return Ok(client);
         }
-        let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
-        let client = AgentClient::with_tls_config(cfg, tls_gen.config.clone())?;
-        let mut cache = self.inner.agent_cache.lock();
-        if let Some(existing) = cache.get(&key)
-            && existing.generation == tls_gen.generation
-        {
-            return Ok(existing.client.clone());
-        }
-        if self.inner.tls.load().generation == tls_gen.generation {
-            cache.insert(
-                key,
-                CachedEntry {
-                    generation: tls_gen.generation,
-                    client: client.clone(),
-                },
-            );
+        let mut inserted = false;
+        let client = self.inner.agent_cache.get_or_try_insert_with(&key, || {
+            let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
+            let client = AgentClient::with_tls_config(cfg, tls_gen.config.clone())?;
+            inserted = true;
+            Ok::<_, Error>(client)
+        })?;
+        if self.inner.tls.load().generation != tls_gen.generation {
+            self.inner.agent_cache.remove(&key);
+        } else if inserted {
+            self.record_agent_key(key);
         }
         Ok(client)
     }
@@ -157,56 +160,76 @@ impl DirectPeerPool {
         let timeout_ms = validated_timeout_ms(timeout)?;
         let tls_gen = self.inner.tls.load();
         let key = StateCacheKey {
+            generation: tls_gen.generation,
             addr,
             namespace: namespace.to_owned(),
             timeout_ms,
         };
-        {
-            let cache = self.inner.state_cache.lock();
-            if let Some(entry) = cache.get(&key)
-                && entry.generation == tls_gen.generation
-            {
-                return Ok(entry.client.clone());
-            }
+        if let Some(client) = self.inner.state_cache.get(&key) {
+            return Ok(client);
         }
-        let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
-        let client = StateClient::with_tls_config(cfg, namespace, tls_gen.config.clone())?;
-        let mut cache = self.inner.state_cache.lock();
-        if let Some(existing) = cache.get(&key)
-            && existing.generation == tls_gen.generation
-        {
-            return Ok(existing.client.clone());
-        }
-        if self.inner.tls.load().generation == tls_gen.generation {
-            cache.insert(
-                key,
-                CachedEntry {
-                    generation: tls_gen.generation,
-                    client: client.clone(),
-                },
-            );
+        let mut inserted = false;
+        let client = self.inner.state_cache.get_or_try_insert_with(&key, || {
+            let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
+            let client = StateClient::with_tls_config(cfg, namespace, tls_gen.config.clone())?;
+            inserted = true;
+            Ok::<_, Error>(client)
+        })?;
+        if self.inner.tls.load().generation != tls_gen.generation {
+            self.inner.state_cache.remove(&key);
+        } else if inserted {
+            self.record_state_key(key);
         }
         Ok(client)
     }
 
     /// Evict all cached [`AgentClient`] and [`StateClient`] handles associated with `addr`.
     pub fn evict_endpoint(&self, addr: SocketAddr) {
-        self.inner
-            .agent_cache
-            .lock()
-            .retain(|key, _| key.addr != addr);
-        self.inner
-            .state_cache
-            .lock()
-            .retain(|key, _| key.addr != addr);
+        let Some(entry) = self.inner.endpoint_keys.remove(&addr) else {
+            return;
+        };
+        let (agent_keys, state_keys) = {
+            let mut guard = entry.lock();
+            (
+                std::mem::take(&mut guard.agent_keys),
+                std::mem::take(&mut guard.state_keys),
+            )
+        };
+        for key in agent_keys {
+            self.inner.agent_cache.remove(&key);
+        }
+        for key in state_keys {
+            self.inner.state_cache.remove(&key);
+        }
+    }
+
+    fn record_agent_key(&self, key: AgentCacheKey) {
+        let entry = self
+            .inner
+            .endpoint_keys
+            .get_or_insert_with(&key.addr, || Arc::new(Mutex::new(EndpointIndex::default())));
+        let mut guard = entry.lock();
+        if guard.agent_keys.len() >= self.inner.capacity {
+            guard.agent_keys.clear();
+        }
+        guard.agent_keys.insert(key);
+    }
+
+    fn record_state_key(&self, key: StateCacheKey) {
+        let entry = self
+            .inner
+            .endpoint_keys
+            .get_or_insert_with(&key.addr, || Arc::new(Mutex::new(EndpointIndex::default())));
+        let mut guard = entry.lock();
+        if guard.state_keys.len() >= self.inner.capacity {
+            guard.state_keys.clear();
+        }
+        guard.state_keys.insert(key);
     }
 
     #[cfg(test)]
     fn cached_counts(&self) -> (usize, usize) {
-        (
-            self.inner.agent_cache.lock().len(),
-            self.inner.state_cache.lock().len(),
-        )
+        (self.inner.agent_cache.len(), self.inner.state_cache.len())
     }
 }
 
@@ -336,17 +359,29 @@ mod tests {
         let c2_rebuilt = small.agent_client(a2, timeout)?;
         assert!(!c2.shares_connection(&c2_rebuilt));
 
-        // Verify default pool never grows past DEFAULT_PEER_CACHE_CAPACITY (256).
+        // Verify default pool uses 16 shards and never grows past DEFAULT_PEER_CACHE_CAPACITY (256).
         let default_pool = DirectPeerPool::new_plaintext();
+        assert_eq!(
+            default_pool.inner.agent_cache.shard_count(),
+            model::cache::DEFAULT_SHARDS
+        );
+        assert_eq!(
+            default_pool.inner.state_cache.shard_count(),
+            model::cache::DEFAULT_SHARDS
+        );
+        let per_shard = DEFAULT_PEER_CACHE_CAPACITY / model::cache::DEFAULT_SHARDS;
         for offset in 0..300u16 {
             let addr = loopback(18_000 + offset);
             let _ = default_pool.agent_client(addr, timeout)?;
             let _ = default_pool.state_client(addr, "projection", timeout)?;
         }
-        assert_eq!(
-            default_pool.cached_counts(),
-            (DEFAULT_PEER_CACHE_CAPACITY, DEFAULT_PEER_CACHE_CAPACITY)
-        );
+        for idx in 0..model::cache::DEFAULT_SHARDS {
+            assert!(default_pool.inner.agent_cache.shard_len(idx).unwrap() <= per_shard);
+            assert!(default_pool.inner.state_cache.shard_len(idx).unwrap() <= per_shard);
+        }
+        let (agent_count, state_count) = default_pool.cached_counts();
+        assert!(agent_count > 0 && agent_count <= DEFAULT_PEER_CACHE_CAPACITY);
+        assert!(state_count > 0 && state_count <= DEFAULT_PEER_CACHE_CAPACITY);
         Ok(())
     }
 
@@ -424,6 +459,59 @@ mod tests {
         });
         assert!(agents.iter().all(|c| agents[0].shares_connection(c)));
         assert_eq!(pool.cached_counts().0, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_threaded_sharded_lookups_distribute_and_stay_consistent_across_reloads() -> Result<()>
+    {
+        let pair1 = mtls_pair("direct-mt-1", PeerRole::Agent, PeerRole::Controller)?;
+        let pair2 = mtls_pair("direct-mt-2", PeerRole::Agent, PeerRole::Controller)?;
+        let pool = DirectPeerPool::new_mtls(&pair1.ca_pem, &pair1.cli_cert, &pair1.cli_key)?;
+        let timeout = Duration::from_secs(5);
+        let endpoints: Vec<SocketAddr> = (0..64u16).map(|i| loopback(19_000 + i)).collect();
+
+        // Warm 64 endpoints and verify spread across multiple shards.
+        let initial: Vec<AgentClient> = endpoints
+            .iter()
+            .map(|&addr| pool.agent_client(addr, timeout))
+            .collect::<Result<_>>()?;
+        let non_empty_shards = (0..model::cache::DEFAULT_SHARDS)
+            .filter(|&idx| pool.inner.agent_cache.shard_len(idx).unwrap_or(0) > 0)
+            .count();
+        assert!(
+            non_empty_shards >= 8,
+            "expected >=8 active shards, got {non_empty_shards}"
+        );
+
+        let barrier = Arc::new(Barrier::new(16));
+        thread::scope(|scope| {
+            for tid in 0..16usize {
+                let (p, b, eps, init) = (pool.clone(), Arc::clone(&barrier), &endpoints, &initial);
+                scope.spawn(move || {
+                    b.wait();
+                    for round in 0..64usize {
+                        let idx = (tid * 7 + round) % eps.len();
+                        let client = p.agent_client(eps[idx], timeout).unwrap();
+                        assert!(client.shares_connection(&init[idx]));
+                        let state = p.state_client(eps[idx], "branch", timeout).unwrap();
+                        let state2 = p.state_client(eps[idx], "branch", timeout).unwrap();
+                        assert!(state.shares_connection(&state2));
+                    }
+                });
+            }
+        });
+
+        // Concurrent reload_mtls + lookups + evictions never panic or return stale clients after reload.
+        pool.reload_mtls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
+        assert_eq!(pool.generation(), 2);
+        assert_eq!(pool.cached_counts(), (0, 0));
+
+        let post_reload = pool.agent_client(endpoints[0], timeout)?;
+        assert!(!post_reload.shares_connection(&initial[0]));
+        pool.evict_endpoint(endpoints[0]);
+        let post_evict = pool.agent_client(endpoints[0], timeout)?;
+        assert!(!post_evict.shares_connection(&post_reload));
         Ok(())
     }
 }

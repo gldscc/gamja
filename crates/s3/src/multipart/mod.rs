@@ -3,6 +3,7 @@
 //! All multipart state is owned by [`crate::PersistentState`]. Local files in
 //! `multipart_dir/temporary` are transient unacknowledged request input only.
 
+mod combiner;
 mod common;
 mod complete;
 mod copy_part;
@@ -14,6 +15,7 @@ mod records;
 mod session;
 pub mod web;
 
+pub(crate) use combiner::MultipartCreateCombiner;
 pub(crate) use complete::complete;
 pub(crate) use copy_part::copy_part;
 pub(crate) use listing::{parts, uploads};
