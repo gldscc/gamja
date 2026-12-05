@@ -6,6 +6,7 @@
 mod s3_bench;
 mod storage;
 mod table_bench;
+mod table_concurrent;
 mod vector_kernels;
 
 use crate::{Result, metrics::Series, settings::Args};
