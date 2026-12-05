@@ -213,10 +213,12 @@ impl FanoutPool {
                 }
             }
             drop(queue);
-            if enqueued == 1 {
-                self.shared.work_cv.notify_one();
-            } else if enqueued > 1 {
+            if enqueued >= self.workers.len() {
                 self.shared.work_cv.notify_all();
+            } else {
+                for _ in 0..enqueued {
+                    self.shared.work_cv.notify_one();
+                }
             }
         }
 
@@ -587,5 +589,50 @@ mod tests {
             observed >= 1 && observed <= max_workers,
             "expected 1..={max_workers} distinct pool worker threads, observed {observed}"
         );
+    }
+
+    #[test]
+    fn exact_count_wakeup_runs_partial_and_full_batches_concurrently_without_lost_wakeups() {
+        let pool = Arc::new(FanoutPool::new(8));
+
+        // Partial wakeups (`enqueued < workers.len()`) and threshold wakeup (`enqueued == workers.len()`):
+        // each barrier requires the caller plus every enqueued worker to run concurrently.
+        for batch_len in [2usize, 3, 5, 9] {
+            let barrier = Arc::new(Barrier::new(batch_len));
+            let items: Vec<(usize, Arc<Barrier>)> = (0..batch_len)
+                .map(|idx| (idx, Arc::clone(&barrier)))
+                .collect();
+            let out = pool
+                .map(items, |(idx, b)| {
+                    b.wait();
+                    idx * 3 + 1
+                })
+                .expect("exact-count wakeup batch must complete concurrently");
+            let expected: Vec<usize> = (0..batch_len).map(|idx| idx * 3 + 1).collect();
+            assert_eq!(out, expected);
+        }
+
+        // Concurrent small-batch callers contending on the exact-count notify_one loop.
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(16);
+            for caller in 0..16usize {
+                let pool = Arc::clone(&pool);
+                handles.push(scope.spawn(move || {
+                    for round in 0..25usize {
+                        let width = 2 + ((caller + round) % 4);
+                        let items: Vec<usize> =
+                            (0..width).map(|i| caller * 1000 + round * 10 + i).collect();
+                        let out = pool
+                            .map(items.clone(), |v| v + 1)
+                            .expect("concurrent small batch must not lose wakeups");
+                        let expected: Vec<usize> = items.into_iter().map(|v| v + 1).collect();
+                        assert_eq!(out, expected);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("caller thread must not panic");
+            }
+        });
     }
 }
