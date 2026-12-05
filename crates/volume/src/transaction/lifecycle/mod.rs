@@ -306,6 +306,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
+        self.inner.delta_overlay.shutdown_bg_flush();
         self.flush_delta_overlay_drained()?;
         let mut group = self.inner.lock_group()?;
         self.inner.retire_published_reader();

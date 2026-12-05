@@ -1,0 +1,211 @@
+//! Bounded per-`Store` background CoW B+Tree flush coordinator for `DeltaOverlayManager`.
+//!
+//! Spawns lazily on the first soft-watermark hit (`75%` of `flush_threshold_bytes`), never inside
+//! `Drop`, and joins cleanly on `Store::drain` or last `Store` handle drop.
+
+use std::{
+    sync::{Arc, Weak, atomic::Ordering},
+    thread::{self, JoinHandle},
+};
+
+use parking_lot::{Condvar, Mutex};
+
+use crate::{
+    Error, Result,
+    transaction::{Inner, Store, fenced},
+};
+
+struct BgFlushState {
+    worker: Option<JoinHandle<()>>,
+    pending_work: bool,
+    flushing_active: bool,
+    pause_count: usize,
+    shutdown: bool,
+}
+
+pub(crate) struct BgFlusher {
+    state: Mutex<BgFlushState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+pub(crate) struct BgFlushOwner {
+    flusher: Arc<BgFlusher>,
+}
+
+impl BgFlushOwner {
+    pub(crate) fn new(flusher: Arc<BgFlusher>) -> Self {
+        Self { flusher }
+    }
+}
+
+impl Drop for BgFlushOwner {
+    fn drop(&mut self) {
+        self.flusher.shutdown_and_join();
+    }
+}
+
+pub(super) struct BgFlushPauseGuard<'a> {
+    flusher: &'a BgFlusher,
+}
+
+impl Drop for BgFlushPauseGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.flusher.state.lock();
+        guard.pause_count -= 1;
+        if guard.pause_count == 0 && guard.pending_work && !guard.shutdown {
+            self.flusher.work_cv.notify_one();
+        }
+    }
+}
+
+struct ActiveFlushGuard<'a> {
+    flusher: &'a BgFlusher,
+    more_work: bool,
+}
+
+impl Drop for ActiveFlushGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.flusher.state.lock();
+        if self.more_work && !guard.shutdown {
+            guard.pending_work = true;
+        }
+        guard.flushing_active = false;
+        self.flusher.done_cv.notify_all();
+    }
+}
+
+impl BgFlusher {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(BgFlushState {
+                worker: None,
+                pending_work: false,
+                flushing_active: false,
+                pause_count: 0,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    /// Wake the background flush worker, lazily spawning the single per-`Store` worker thread
+    /// on first soft-watermark hit.
+    pub(super) fn notify(&self, inner: &Arc<Inner>) {
+        let mut guard = self.state.lock();
+        if guard.shutdown || inner.fenced.load(Ordering::Acquire) {
+            return;
+        }
+        guard.pending_work = true;
+        if guard.worker.is_none() {
+            let weak_inner = Arc::downgrade(inner);
+            let flusher = Arc::clone(&inner.delta_overlay.bg_flush);
+            if let Ok(handle) = thread::Builder::new()
+                .name("gamja-vol-bgflush".into())
+                .spawn(move || bg_flush_loop(&weak_inner, &flusher))
+            {
+                guard.worker = Some(handle);
+            }
+        }
+        self.work_cv.notify_one();
+    }
+
+    pub(super) fn pause_and_wait(&self, inner: &Inner) -> Result<BgFlushPauseGuard<'_>> {
+        let mut guard = self.state.lock();
+        guard.pause_count += 1;
+        let pause_guard = BgFlushPauseGuard { flusher: self };
+        while guard.flushing_active {
+            if inner.fenced.load(Ordering::Acquire) {
+                return Err(fenced());
+            }
+            self.done_cv.wait(&mut guard);
+        }
+        Ok(pause_guard)
+    }
+
+    pub(crate) fn shutdown_and_join(&self) {
+        let handle = {
+            let mut guard = self.state.lock();
+            guard.shutdown = true;
+            self.work_cv.notify_all();
+            self.done_cv.notify_all();
+            guard.worker.take()
+        };
+        if let Some(handle) = handle
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn bg_flush_loop(weak_inner: &Weak<Inner>, flusher: &BgFlusher) {
+    loop {
+        {
+            let mut guard = flusher.state.lock();
+            while !guard.shutdown && (!guard.pending_work || guard.pause_count > 0) {
+                flusher.work_cv.wait(&mut guard);
+            }
+            if guard.shutdown {
+                return;
+            }
+            guard.pending_work = false;
+            guard.flushing_active = true;
+        }
+
+        let mut active = ActiveFlushGuard {
+            flusher,
+            more_work: false,
+        };
+        let Some(inner) = weak_inner.upgrade() else {
+            return;
+        };
+        let store = Store {
+            _bg_owner: None,
+            inner,
+        };
+        active.more_work = run_one_bg_flush_cycle(&store);
+    }
+}
+
+fn run_one_bg_flush_cycle(store: &Store) -> bool {
+    if store.is_fenced() {
+        return false;
+    }
+    let epoch = {
+        let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) else {
+            return false;
+        };
+        let Some(epoch) = state.begin_bg_flush() else {
+            return false;
+        };
+        store.publish_overlay_state(&state);
+        epoch
+    };
+
+    if let Err(err) = store.commit_overlay_runs(&epoch.runs, epoch.unique_entries) {
+        let is_closing = store.is_draining()
+            || matches!(&err, Error::ResourceExhausted(msg) if msg.as_ref() == "raw store is draining");
+        if !is_closing {
+            store.inner.fenced.store(true, Ordering::Release);
+        }
+        if let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) {
+            if state.restore_aborted_bg_flush(&epoch).is_err() {
+                store.inner.fenced.store(true, Ordering::Release);
+            } else {
+                store.publish_overlay_state(&state);
+            }
+        }
+        return false;
+    }
+
+    let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) else {
+        return false;
+    };
+    let Ok(more_work) = store.settle_after_tree_commit(|| state.finish_bg_flush()) else {
+        return false;
+    };
+    store.publish_overlay_state(&state);
+    more_work
+}

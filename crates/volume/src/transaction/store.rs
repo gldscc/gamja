@@ -31,6 +31,7 @@ pub struct MemoryTelemetry {
 
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) _bg_owner: Option<Arc<delta_overlay::BgFlushOwner>>,
     pub(crate) inner: Arc<Inner>,
 }
 
@@ -146,7 +147,11 @@ impl Store {
         let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
         let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
         let read_views = Arc::new(ReadViewRegistry::default());
+        let bg_owner = Arc::new(delta_overlay::BgFlushOwner::new(Arc::clone(
+            &delta_overlay.bg_flush,
+        )));
         let store = Self {
+            _bg_owner: Some(bg_owner),
             inner: Arc::new(Inner {
                 journal: JournalBackings {
                     segments: std::array::from_fn(|_| OnceLock::new()),

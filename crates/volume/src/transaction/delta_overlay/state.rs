@@ -1,9 +1,9 @@
-//! Mutable two-tier `(base, delta)` in-memory state, amortized compaction, and prefix pruning.
+//! Multi-tier immutable-run overlay state, geometric compaction, and epoch freeze/settle helpers.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
-use super::snapshot::OverlaySnapshot;
-use super::{DELTA_COMPACT_LIMIT, KvOp, OverlayMap, entry_charge, group_commit};
+use super::snapshot::{OverlayRawIter, OverlaySnapshot};
+use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge, group_commit};
 use crate::{Result, budget::Lease, transaction::overlay_wal::OverlayWal};
 
 enum KeyInput<'a> {
@@ -27,53 +27,137 @@ impl KeyInput<'_> {
     }
 }
 
-pub(super) struct DeltaOverlayState {
-    pub(super) base: Arc<OverlayMap>,
-    pub(super) delta: OverlayMap,
-    pub(super) charged: usize,
+pub(super) struct FlushingEpoch {
+    pub(super) runs: Vec<Arc<OverlayMap>>,
     pub(super) unique_entries: usize,
-    pub(super) proactive_draining: bool,
+    pub(super) charged: usize,
+}
+
+pub(super) struct DeltaOverlayState {
+    /// Immutable committed runs ordered oldest (`runs[0]`) to newest (`runs.last()`).
+    pub(super) runs: Vec<Arc<OverlayMap>>,
+    /// Hot mutable buffer strictly bounded to `< HOT_CLONE_CAP` entries for `O(1)` snapshot clone.
+    pub(super) hot: OverlayMap,
+    pub(super) active_charged: usize,
+    pub(super) active_unique_entries: usize,
+    /// Frozen older epoch currently being flushed to the CoW B+Tree by the background flusher.
+    pub(super) flushing: Option<Arc<FlushingEpoch>>,
     pub(super) lease: Lease,
     pub(super) wal: OverlayWal,
 }
 
+fn merge_runs(mut older: Arc<OverlayMap>, mut newer: Arc<OverlayMap>) -> Arc<OverlayMap> {
+    if Arc::strong_count(&older) == 1 || older.len() >= newer.len() {
+        let target = Arc::make_mut(&mut older);
+        for (k, v) in newer.iter() {
+            target.insert(Arc::clone(k), v.clone());
+        }
+        return older;
+    }
+    if Arc::strong_count(&newer) == 1 {
+        let target = Arc::make_mut(&mut newer);
+        for (k, v) in older.iter() {
+            target.entry(Arc::clone(k)).or_insert_with(|| v.clone());
+        }
+        return newer;
+    }
+    let target = Arc::make_mut(&mut older);
+    for (k, v) in newer.iter() {
+        target.insert(Arc::clone(k), v.clone());
+    }
+    older
+}
+
 impl DeltaOverlayState {
+    pub(super) fn active_is_empty(&self) -> bool {
+        self.hot.is_empty() && self.runs.iter().all(|run| run.is_empty())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
-        self.base.is_empty() && self.delta.is_empty()
+        self.flushing.is_none() && self.active_is_empty()
+    }
+
+    pub(super) fn charged(&self) -> usize {
+        self.active_charged + self.flushing.as_ref().map_or(0, |f| f.charged)
+    }
+
+    pub(super) fn pending_ops(&self) -> usize {
+        self.active_unique_entries + self.flushing.as_ref().map_or(0, |f| f.unique_entries)
     }
 
     pub(super) fn rebuild_snapshot(&self) -> Arc<OverlaySnapshot> {
-        OverlaySnapshot::from_parts(Arc::clone(&self.base), self.delta.clone())
+        let flushing_len = self.flushing.as_ref().map_or(0, |f| f.runs.len());
+        let mut runs = Vec::with_capacity(flushing_len + self.runs.len());
+        if let Some(flushing) = &self.flushing {
+            runs.extend(flushing.runs.iter().map(Arc::clone));
+        }
+        runs.extend(self.runs.iter().map(Arc::clone));
+        OverlaySnapshot::from_parts(runs, self.hot.clone())
     }
 
     fn apply_entry(&mut self, key: KeyInput<'_>, value: Option<Arc<[u8]>>) {
         let key_slice = key.as_slice();
         let key_len = key_slice.len();
         let new_charge = entry_charge(key_len, value.as_deref());
-        if let Some(slot) = self.delta.get_mut(key_slice) {
+        if let Some(slot) = self.hot.get_mut(key_slice) {
             let old_charge = entry_charge(key_len, slot.as_deref());
             *slot = value;
-            debug_assert!(self.charged >= old_charge);
-            self.charged = self.charged - old_charge + new_charge;
-        } else if let Some((existing_key, base_value)) = self.base.get_key_value(key_slice) {
-            let old_charge = entry_charge(key_len, base_value.as_deref());
-            self.delta.insert(Arc::clone(existing_key), value);
-            debug_assert!(self.charged >= old_charge);
-            self.charged = self.charged - old_charge + new_charge;
-        } else {
-            self.delta.insert(key.into_arc(), value);
-            self.charged += new_charge;
-            self.unique_entries += 1;
+            debug_assert!(self.active_charged >= old_charge);
+            self.active_charged = self.active_charged - old_charge + new_charge;
+            return;
+        }
+        for run in self.runs.iter().rev() {
+            if let Some((existing_key, prev_value)) = run.get_key_value(key_slice) {
+                let old_charge = entry_charge(key_len, prev_value.as_deref());
+                self.hot.insert(Arc::clone(existing_key), value);
+                debug_assert!(self.active_charged >= old_charge);
+                self.active_charged = self.active_charged - old_charge + new_charge;
+                return;
+            }
+        }
+        self.hot.insert(key.into_arc(), value);
+        self.active_charged += new_charge;
+        self.active_unique_entries += 1;
+    }
+
+    fn freeze_hot_into_runs(&mut self) {
+        if self.hot.is_empty() {
+            return;
+        }
+        let frozen = Arc::new(std::mem::take(&mut self.hot));
+        self.runs.push(frozen);
+        self.compact_runs();
+    }
+
+    fn compact_runs(&mut self) {
+        while self.runs.len() >= 2 {
+            let n = self.runs.len();
+            if self.runs[n - 2].len() < self.runs[n - 1].len() * RUN_FANOUT {
+                let Some(newer) = self.runs.pop() else {
+                    break;
+                };
+                let Some(older) = self.runs.pop() else {
+                    self.runs.push(newer);
+                    break;
+                };
+                self.runs.push(merge_runs(older, newer));
+            } else {
+                break;
+            }
+        }
+        while self.runs.len() > MAX_RUNS {
+            let best_idx = (0..self.runs.len() - 1)
+                .min_by_key(|&i| self.runs[i].len() + self.runs[i + 1].len())
+                .unwrap_or(0);
+            let newer = self.runs.remove(best_idx + 1);
+            let older = self.runs.remove(best_idx);
+            self.runs.insert(best_idx, merge_runs(older, newer));
         }
     }
 
-    fn maybe_compact_delta(&mut self) {
-        if self.delta.len() >= self.base.len().max(DELTA_COMPACT_LIMIT) {
-            let base_map = Arc::make_mut(&mut self.base);
-            for (k, v) in std::mem::take(&mut self.delta) {
-                base_map.insert(k, v);
-            }
-            debug_assert_eq!(base_map.len(), self.unique_entries);
+    fn maybe_compact_hot(&mut self) {
+        if self.hot.len() >= HOT_CLONE_CAP {
+            self.freeze_hot_into_runs();
         }
     }
 
@@ -81,82 +165,78 @@ impl DeltaOverlayState {
         for &op in ops {
             self.apply_entry(KeyInput::Borrowed(op.key()), op.value().map(Arc::from));
         }
-        self.maybe_compact_delta();
+        self.maybe_compact_hot();
     }
 
-    /// Move pre-allocated `Arc<[u8]>` keys and values from group commit directly into `delta`/`base`
+    /// Move pre-allocated `Arc<[u8]>` keys and values from group commit directly into `hot`/`runs`
     /// without a second heap allocation or payload byte copy.
     pub(super) fn apply_owned_batch(&mut self, ops: Vec<group_commit::OwnedKvOp>) {
         for op in ops {
             self.apply_entry(KeyInput::Owned(op.key), op.value);
         }
-        self.maybe_compact_delta();
+        self.maybe_compact_hot();
     }
 
-    /// Prune keys strictly before `split_key` after they have been durably committed to the
-    /// COW B+Tree. Preserves RPO=0: `wal.checkpoint()` only executes once `self.is_empty()`.
-    pub(super) fn prune_prefix_before(
-        &mut self,
-        split_key: &[u8],
-        flushed_ops: usize,
-        flushed_charge: usize,
-    ) -> Result<()> {
-        if self
-            .base
-            .first_key_value()
-            .is_some_and(|(k, _)| k.as_ref() < split_key)
-        {
-            if self
-                .base
-                .last_key_value()
-                .is_some_and(|(k, _)| k.as_ref() < split_key)
-            {
-                self.base = Arc::new(BTreeMap::new());
-            } else {
-                let tail: OverlayMap = self
-                    .base
-                    .range::<[u8], _>((
-                        std::ops::Bound::Included(split_key),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .map(|(k, v)| (Arc::clone(k), v.clone()))
-                    .collect();
-                self.base = Arc::new(tail);
-            }
+    pub(super) fn begin_bg_flush(&mut self) -> Option<Arc<FlushingEpoch>> {
+        if self.flushing.is_some() || self.active_is_empty() {
+            return None;
         }
-        if self
-            .delta
-            .first_key_value()
-            .is_some_and(|(k, _)| k.as_ref() < split_key)
-        {
-            if self
-                .delta
-                .last_key_value()
-                .is_some_and(|(k, _)| k.as_ref() < split_key)
-            {
-                self.delta.clear();
-            } else {
-                self.delta = self.delta.split_off(split_key);
-            }
-        }
-        debug_assert!(self.charged >= flushed_charge);
-        debug_assert!(self.unique_entries >= flushed_ops);
-        self.charged -= flushed_charge;
-        self.unique_entries -= flushed_ops;
-        self.lease.resize(self.charged)?;
+        self.freeze_hot_into_runs();
+        let epoch = Arc::new(FlushingEpoch {
+            runs: std::mem::take(&mut self.runs),
+            unique_entries: std::mem::take(&mut self.active_unique_entries),
+            charged: std::mem::take(&mut self.active_charged),
+        });
+        self.flushing = Some(Arc::clone(&epoch));
+        Some(epoch)
+    }
+
+    /// Settle a completed background CoW B+Tree flush.
+    ///
+    /// Preserves RPO=0: `wal.checkpoint()` only executes once no newer active entries remain.
+    pub(super) fn finish_bg_flush(&mut self) -> Result<bool> {
+        self.flushing = None;
+        self.lease.resize(self.charged())?;
         if self.is_empty() {
-            self.proactive_draining = false;
             self.wal.checkpoint()?;
+            Ok(false)
+        } else {
+            Ok(true)
         }
+    }
+
+    /// Restore an aborted background flush epoch (for example when `Store::drain` closed admission
+    /// before the B+Tree commit started) so `state.flushing` never remains orphaned.
+    pub(super) fn restore_aborted_bg_flush(&mut self, epoch: &FlushingEpoch) -> Result<()> {
+        self.flushing = None;
+        if self.active_is_empty() {
+            self.runs = epoch.runs.clone();
+            self.active_unique_entries = epoch.unique_entries;
+            self.active_charged = epoch.charged;
+        } else {
+            let mut combined = Vec::with_capacity(epoch.runs.len() + self.runs.len());
+            combined.extend(epoch.runs.iter().map(Arc::clone));
+            combined.append(&mut self.runs);
+            self.runs = combined;
+            self.compact_runs();
+            let (mut unique, mut charged) = (0usize, 0usize);
+            for (k, v) in OverlayRawIter::from_state(&self.runs, &self.hot, None) {
+                unique += 1;
+                charged += entry_charge(k.len(), v);
+            }
+            self.active_unique_entries = unique;
+            self.active_charged = charged;
+        }
+        self.lease.resize(self.charged())?;
         Ok(())
     }
 
     pub(super) fn clear_after_flush(&mut self) -> Result<()> {
-        self.delta.clear();
-        self.base = Arc::new(BTreeMap::new());
-        self.charged = 0;
-        self.unique_entries = 0;
-        self.proactive_draining = false;
+        self.flushing = None;
+        self.runs.clear();
+        self.hot.clear();
+        self.active_charged = 0;
+        self.active_unique_entries = 0;
         self.lease.resize(0)?;
         self.wal.checkpoint()?;
         Ok(())

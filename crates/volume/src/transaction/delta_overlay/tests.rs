@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{create_store, open_store};
+use std::time::Instant;
 
 fn expected_charge(model: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> usize {
     model
@@ -15,7 +16,7 @@ fn ptr_of(v: &Option<Arc<[u8]>>) -> Result<*const u8> {
 }
 
 #[test]
-fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
+fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::for_memory_budget(16 << 20)?;
     let store = create_store(dir.path(), "delta-overlay-unit.img", 32 << 20, limits);
@@ -38,10 +39,10 @@ fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
             (
-                s.base.len(),
-                s.delta.len(),
-                s.unique_entries,
-                s.charged,
+                s.runs.len(),
+                s.hot.len(),
+                s.active_unique_entries,
+                s.charged(),
                 s.lease.bytes()
             ),
             (0, 63, 63, expected_charge(&model), expected_charge(&model))
@@ -51,27 +52,27 @@ fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     let snap_64 = store.snapshot()?;
     let (k0_ptr, v0_ptr) = {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert_eq!((s.base.len(), s.delta.len(), s.unique_entries), (64, 0, 64));
-        let (k0, v0) = s.base.get_key_value(b"k/0000".as_slice()).unwrap();
+        assert_eq!(
+            (s.runs.len(), s.runs[0].len(), s.hot.len(), s.pending_ops()),
+            (1, 64, 0, 64)
+        );
+        let (k0, v0) = s.runs[0].get_key_value(b"k/0000".as_slice()).unwrap();
         (Arc::as_ptr(k0), ptr_of(v0)?)
     };
 
     insert_range(&mut model, 64..127)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert_eq!(
-            (s.base.len(), s.delta.len(), s.unique_entries),
-            (64, 63, 127)
-        );
+        assert_eq!((s.runs.len(), s.hot.len(), s.pending_ops()), (1, 63, 127));
     }
     insert_range(&mut model, 127..128)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
-            (s.base.len(), s.delta.len(), s.unique_entries),
-            (128, 0, 128)
+            (s.runs.len(), s.runs[0].len(), s.hot.len(), s.pending_ops()),
+            (1, 128, 0, 128)
         );
-        let (k0, v0) = s.base.get_key_value(b"k/0000".as_slice()).unwrap();
+        let (k0, v0) = s.runs[0].get_key_value(b"k/0000".as_slice()).unwrap();
         assert!(std::ptr::eq(Arc::as_ptr(k0), k0_ptr) && std::ptr::eq(ptr_of(v0)?, v0_ptr));
     }
     assert!(
@@ -79,65 +80,42 @@ fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
             && snap_64.get(b"k/0063")?.unwrap().as_slice() == b"v/0063"
     );
 
-    insert_range(&mut model, 128..255)?;
+    insert_range(&mut model, 128..320)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+        assert!(s.runs.len() <= MAX_RUNS && s.hot.len() < HOT_CLONE_CAP);
         assert_eq!(
-            (s.base.len(), s.delta.len(), s.unique_entries),
-            (128, 127, 255)
-        );
-    }
-    insert_range(&mut model, 255..256)?;
-    {
-        let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert_eq!(
-            (
-                s.base.len(),
-                s.delta.len(),
-                s.unique_entries,
-                s.charged,
-                s.lease.bytes()
-            ),
-            (
-                256,
-                0,
-                256,
-                expected_charge(&model),
-                expected_charge(&model)
-            )
+            (s.pending_ops(), s.charged(), s.lease.bytes()),
+            (320, expected_charge(&model), expected_charge(&model))
         );
     }
 
-    insert_range(&mut model, 256..258)?;
     store.commit_kv_ops(
         &[
             KvOp::Put(b"k/0001", b"base-overwrite-long-value"),
             KvOp::Put(b"k/0001", b"base-overwrite-short"),
             KvOp::Delete(b"k/0002"),
-            KvOp::Put(b"k/0256", b"delta-overwrite"),
-            KvOp::Delete(b"k/0257"),
+            KvOp::Put(b"k/0319", b"hot-overwrite"),
+            KvOp::Delete(b"k/0318"),
         ],
         DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
     model.insert(b"k/0001".to_vec(), Some(b"base-overwrite-short".to_vec()));
     model.insert(b"k/0002".to_vec(), None);
-    model.insert(b"k/0256".to_vec(), Some(b"delta-overwrite".to_vec()));
-    model.insert(b"k/0257".to_vec(), None);
+    model.insert(b"k/0319".to_vec(), Some(b"hot-overwrite".to_vec()));
+    model.insert(b"k/0318".to_vec(), None);
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+        assert!(s.hot.len() < HOT_CLONE_CAP && s.runs.len() <= MAX_RUNS);
         assert_eq!(
             (
-                s.base.len(),
-                s.delta.len(),
-                s.unique_entries,
-                s.charged,
+                s.pending_ops(),
+                s.charged(),
                 s.lease.bytes(),
                 store.overlay_pending_ops(),
                 store.overlay_pending_bytes()
             ),
             (
-                256,
-                4,
                 model.len(),
                 expected_charge(&model),
                 expected_charge(&model),
@@ -150,21 +128,21 @@ fn amortized_doubling_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     let stats = store.flush_delta_overlay()?;
     assert_eq!(
         (stats.flushed_ops, stats.flushed_bytes),
-        (258, expected_charge(&model))
+        (320, expected_charge(&model))
     );
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.is_empty() && s.unique_entries == 0 && s.charged == 0 && s.lease.bytes() == 0);
+        assert!(s.is_empty() && s.pending_ops() == 0 && s.charged() == 0 && s.lease.bytes() == 0);
     }
-    assert!(store.get(b"k/0002")?.is_none() && store.get(b"k/0257")?.is_none());
+    assert!(store.get(b"k/0002")?.is_none() && store.get(b"k/0318")?.is_none());
     assert_eq!(
         (
             store.get(b"k/0001")?.unwrap().as_slice(),
-            store.get(b"k/0256")?.unwrap().as_slice()
+            store.get(b"k/0319")?.unwrap().as_slice()
         ),
         (
             b"base-overwrite-short".as_slice(),
-            b"delta-overwrite".as_slice()
+            b"hot-overwrite".as_slice()
         )
     );
     Ok(())
@@ -204,8 +182,8 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
     store.commit_owned_overlay_epoch(vec![owned_k1, owned_k2], added)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        let (sk1, sv1) = s.delta.get_key_value(b"zc/alpha".as_slice()).unwrap();
-        let (sk2, sv2) = s.delta.get_key_value(b"zc/beta".as_slice()).unwrap();
+        let (sk1, sv1) = s.hot.get_key_value(b"zc/alpha".as_slice()).unwrap();
+        let (sk2, sv2) = s.hot.get_key_value(b"zc/beta".as_slice()).unwrap();
         assert!(
             std::ptr::eq(Arc::as_ptr(sk1), k1_ptr)
                 && std::ptr::eq(ptr_of(sv1)?, v1_ptr)
@@ -213,7 +191,7 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
                 && std::ptr::eq(ptr_of(sv2)?, v2_ptr)
         );
         assert_eq!(
-            (s.charged, s.lease.bytes(), store.overlay_pending_bytes()),
+            (s.charged(), s.lease.bytes(), store.overlay_pending_bytes()),
             (
                 expected_charge(&model),
                 expected_charge(&model),
@@ -234,10 +212,10 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
     )?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        let (sk1, sv1) = s.delta.get_key_value(b"zc/alpha".as_slice()).unwrap();
+        let (sk1, sv1) = s.hot.get_key_value(b"zc/alpha".as_slice()).unwrap();
         assert!(std::ptr::eq(Arc::as_ptr(sk1), k1_ptr) && std::ptr::eq(ptr_of(sv1)?, v1_new_ptr));
         assert_eq!(
-            (s.unique_entries, s.charged, s.lease.bytes()),
+            (s.pending_ops(), s.charged(), s.lease.bytes()),
             (2, expected_charge(&model), expected_charge(&model))
         );
     }
@@ -256,7 +234,91 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
 }
 
 #[test]
-fn soft_watermark_proactive_chunk_flush_drains_without_early_wal_checkpoint() -> Result<()> {
+fn overlay_range_iter_double_ended_and_tombstone_shadowing_across_tiers() -> Result<()> {
+    let make_map = |items: &[(&[u8], Option<&[u8]>)]| -> Arc<OverlayMap> {
+        Arc::new(
+            items
+                .iter()
+                .map(|(k, v)| (Arc::from(*k), v.map(Arc::from)))
+                .collect(),
+        )
+    };
+    let run0 = make_map(&[
+        (b"a", Some(b"a0")),
+        (b"b", Some(b"b0")),
+        (b"c", Some(b"c0")),
+        (b"d", Some(b"d0")),
+        (b"p/1", Some(b"p1-old")),
+    ]);
+    let run1 = make_map(&[
+        (b"b", None),
+        (b"c", Some(b"c1")),
+        (b"e", Some(b"e1")),
+        (b"p/1", None),
+    ]);
+    let hot: OverlayMap = [
+        (
+            Arc::from(b"b".as_slice()),
+            Some(Arc::from(b"b2".as_slice())),
+        ),
+        (Arc::from(b"d".as_slice()), None),
+        (
+            Arc::from(b"f".as_slice()),
+            Some(Arc::from(b"f2".as_slice())),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let snap = OverlaySnapshot::from_parts(vec![run0, run1], hot);
+    assert_eq!(snap.get(b"a"), Some(Some(b"a0".as_slice())));
+    assert_eq!(snap.get(b"b"), Some(Some(b"b2".as_slice())));
+    assert_eq!(snap.get(b"c"), Some(Some(b"c1".as_slice())));
+    assert_eq!(snap.get(b"d"), Some(None));
+    assert_eq!(snap.get(b"e"), Some(Some(b"e1".as_slice())));
+    assert_eq!(snap.get(b"f"), Some(Some(b"f2".as_slice())));
+    assert!(!snap.has_live_prefix(b"p/"));
+    assert!(snap.has_live_prefix(b"b"));
+    assert!(snap.contains_key(b"d"));
+
+    let expected: Vec<(&[u8], &[u8])> = vec![
+        (b"a", b"a0"),
+        (b"b", b"b2"),
+        (b"c", b"c1"),
+        (b"e", b"e1"),
+        (b"f", b"f2"),
+    ];
+    let forward: Vec<_> = snap.range_scan(None, false).collect();
+    assert_eq!(forward, expected);
+
+    let mut expected_rev = expected.clone();
+    expected_rev.reverse();
+    let reverse: Vec<_> = snap.range_scan(None, true).collect();
+    assert_eq!(reverse, expected_rev);
+
+    // Alternating front and back on DoubleEndedIterator never duplicates, drops, or un-shadows.
+    let mut de_iter = snap.range_scan(None, false);
+    assert_eq!(de_iter.next(), Some((b"a".as_slice(), b"a0".as_slice())));
+    assert_eq!(
+        de_iter.next_back(),
+        Some((b"f".as_slice(), b"f2".as_slice()))
+    );
+    assert_eq!(de_iter.next(), Some((b"b".as_slice(), b"b2".as_slice())));
+    assert_eq!(
+        de_iter.next_back(),
+        Some((b"e".as_slice(), b"e1".as_slice()))
+    );
+    assert_eq!(
+        de_iter.next_back(),
+        Some((b"c".as_slice(), b"c1".as_slice()))
+    );
+    assert_eq!(de_iter.next(), None);
+    assert_eq!(de_iter.next_back(), None);
+    Ok(())
+}
+
+#[test]
+fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_store(
         dir.path(),
@@ -278,44 +340,27 @@ fn soft_watermark_proactive_chunk_flush_drains_without_early_wal_checkpoint() ->
         store.generation()? == gen0
             && store.overlay_pending_ops() == 11
             && store.overlay_pending_bytes() < store.overlay_soft_watermark_bytes()
-            && store.try_flush_delta_overlay_proactive()?.is_none()
     );
 
+    // Crossing the 75% soft watermark notifies background flush and returns without blocking.
     store.put_kv(b"sw/00011", &payload)?;
     expected.insert(b"sw/00011".to_vec(), payload);
-    assert!(
-        store.generation()? > gen0
-            && store.overlay_pending_bytes() > 0
-            && store.overlay_pending_bytes() < 24 * 1024
-    );
 
     let wal_path = store.overlay_wal_path()?;
-    {
-        let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(
-            s.proactive_draining
-                && s.lease.bytes() == s.charged
-                && store.overlay_pending_bytes() == s.charged
-                && std::fs::metadata(&wal_path)?.len() > crate::PAGE_BYTES as u64
-        );
-    }
-    let mut steps = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
     while store.overlay_pending_ops() > 0 {
         assert!(
-            store
-                .try_flush_delta_overlay_proactive()?
-                .unwrap()
-                .flushed_ops
-                > 0
+            Instant::now() < deadline,
+            "background flusher did not drain soft-watermark overlay in time"
         );
-        steps += 1;
-        assert!(steps < 32);
+        std::thread::yield_now();
     }
+    assert!(store.generation()? > gen0);
     assert_eq!(store.overlay_pending_bytes(), 0);
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert!(
-            !s.proactive_draining
+            s.is_empty()
                 && s.lease.bytes() == 0
                 && std::fs::metadata(&wal_path)?.len() == crate::PAGE_BYTES as u64
         );
@@ -323,6 +368,7 @@ fn soft_watermark_proactive_chunk_flush_drains_without_early_wal_checkpoint() ->
     for (k, v) in &expected {
         assert_eq!(store.get(k)?.unwrap().as_slice(), v.as_slice());
     }
+    store.drain(Duration::from_secs(5))?;
     Ok(())
 }
 
