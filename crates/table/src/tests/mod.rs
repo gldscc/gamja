@@ -1,6 +1,7 @@
 mod auto_rag;
 mod batch_get;
 mod branch;
+mod gsi_batch;
 mod hybrid;
 
 use crate::{
@@ -689,8 +690,8 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     let mut seqs = Vec::new();
     let cnts = [5, 10, 10].map(|n| {
         applier
-            .apply_cdc_batch(tid3, n, |r| {
-                seqs.push(r.sequence);
+            .apply_cdc_batch(tid3, n, |recs| {
+                seqs.extend(recs.iter().map(|r| r.sequence));
                 Ok(())
             })
             .unwrap()

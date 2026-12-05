@@ -2,9 +2,10 @@ use super::decode_u64_meta;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{decode_cdc_from_snapshot, encode_lsi_value},
+        codec::{cleanup_chunked_blob_tx, decode_cdc_from_snapshot, encode_lsi_value},
         projection::{extract_gsi_keys, load_counters_tx, project_gsi_item, save_counters_tx},
         store_io::scan_snapshot_range,
+        write_tx::TableWriteTx,
     },
     keys,
 };
@@ -12,6 +13,8 @@ use contracts::table::{
     AckCdcReq, PollCdcReq, PollCdcResp, TableId, TableSchema, TableStreamRecord,
 };
 use model::Result;
+use std::collections::BTreeMap;
+use volume::Snapshot;
 
 /// Ordered CDC outbox consumer and idempotent GSI applier.
 pub struct GsiApplier<'a> {
@@ -30,14 +33,8 @@ impl<'a> GsiApplier<'a> {
         let snap = self.engine.store.snapshot()?;
         let raw_seq = snap.get(&keys::meta_key(req.table_id, b"cdc_seq")?)?;
         let high_watermark = decode_u64_meta(raw_seq.as_deref(), "invalid cdc_seq metadata")?;
-        let start = keys::cdc_key(req.table_id, req.after_sequence.saturating_add(1))?;
-        let end = keys::prefix_end(&keys::cdc_prefix(req.table_id)?);
-        let mut records = Vec::new();
-        scan_snapshot_range(&snap, &start, end.as_deref(), None, true, |_k, v| {
-            let rec = decode_cdc_from_snapshot(&snap, v)?;
-            records.push(rec);
-            Ok(records.len() < req.limit)
-        })?;
+        let records =
+            scan_cdc_after_snap(&snap, req.table_id, req.after_sequence, req.limit, None)?;
         Ok(PollCdcResp {
             records,
             high_watermark,
@@ -72,6 +69,7 @@ impl<'a> GsiApplier<'a> {
 
         let max_ops = (self.engine.store.limits().write_limit().operations / 2).max(16);
         let deleted_total = del_keys.len() as u64;
+        let first = del_keys.len().min(max_ops.saturating_sub(2));
         self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
             let latest_raw = tx.get(&ack_key)?;
             let latest_ack = decode_u64_meta(latest_raw.as_deref(), "invalid cdc_ack metadata")?;
@@ -79,28 +77,16 @@ impl<'a> GsiApplier<'a> {
                 return Ok(());
             }
             tx.put(&ack_key, &req.up_to_sequence.to_be_bytes())?;
-            let first = del_keys.len().min(max_ops.saturating_sub(2));
-            for dk in &del_keys[..first] {
-                if let Some(raw) = tx.get(dk)? {
-                    crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
-                }
-                tx.delete(dk)?;
-            }
+            delete_cdc_keys_tx(tx, &del_keys[..first])?;
             let mut counters = load_counters_tx(tx, req.table_id)?;
             counters.cdc_events_pending = counters.cdc_events_pending.saturating_sub(deleted_total);
             save_counters_tx(tx, req.table_id, &counters)?;
             Ok(())
         })?;
 
-        let first = del_keys.len().min(max_ops.saturating_sub(2));
         for chunk in del_keys[first..].chunks(max_ops) {
             self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
-                for dk in chunk {
-                    if let Some(raw) = tx.get(dk)? {
-                        crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
-                    }
-                    tx.delete(dk)?;
-                }
+                delete_cdc_keys_tx(tx, chunk)?;
                 Ok(())
             })?;
         }
@@ -110,11 +96,11 @@ impl<'a> GsiApplier<'a> {
         Ok(())
     }
 
-    /// Consumes up to `limit` unacknowledged CDC records from `table_id`, invokes `apply`, and
-    /// advances the durable ack watermark idempotently.
+    /// Consumes up to `limit` unacknowledged CDC records from `table_id`, invokes `apply` once
+    /// with the polled batch, and advances the durable ack watermark idempotently.
     pub fn apply_cdc_batch<F>(&self, table_id: TableId, limit: usize, mut apply: F) -> Result<usize>
     where
-        F: FnMut(&TableStreamRecord) -> Result<()>,
+        F: FnMut(&[TableStreamRecord]) -> Result<()>,
     {
         if limit == 0 {
             return Ok(0);
@@ -134,11 +120,8 @@ impl<'a> GsiApplier<'a> {
         if polled.records.is_empty() {
             return Ok(0);
         }
-        let mut last_seq = cur_ack;
-        for rec in &polled.records {
-            apply(rec)?;
-            last_seq = rec.sequence;
-        }
+        let last_seq = polled.records.last().map_or(cur_ack, |r| r.sequence);
+        apply(&polled.records)?;
         self.ack_cdc(&AckCdcReq {
             table_id,
             partition_id: self.engine.default_partition_id,
@@ -147,18 +130,141 @@ impl<'a> GsiApplier<'a> {
         Ok(polled.records.len())
     }
 
-    /// Atomically materializes all GSI entries for a single CDC record into `volume::Store`.
+    /// Atomically materializes all GSI entries across `records` into `volume::Store` in a
+    /// single collapsed write transaction.
     ///
-    /// Deletes stale `/gsi/` keys when GSI key attributes change or the item is removed, and
-    /// persists projected entries honoring `Projection::All | KeysOnly | Include`.
-    pub fn apply_gsi_record(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()> {
-        if schema.gsis.is_empty() {
+    /// Deletes stale `/gsi/` keys and persists projected entries in chronological sequence order,
+    /// collapsing multiple updates/removals targeting the same GSI key so later records win.
+    pub fn apply_gsi_batch(
+        &self,
+        schema: &TableSchema,
+        records: &[TableStreamRecord],
+    ) -> Result<()> {
+        let ops = collapse_gsi_ops(schema, records)?;
+        if ops.is_empty() {
             return Ok(());
         }
-        let mut deletions: Vec<Vec<u8>> = Vec::new();
-        let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for gsi in &schema.gsis {
-            let gsi_id = keys::deterministic_index_id(&gsi.name);
+        let ctx = WriteContext {
+            table_id: schema.id,
+            kind: WriteOpKind::GsiApply,
+        };
+        self.engine.bridge.before_write(&ctx)?;
+        self.engine.execute_write_tx(schema.id, &ctx, |tx| {
+            let _ = self.engine.get_table_schema_for_write(tx, schema.id)?;
+            apply_collapsed_gsi_ops_tx(tx, ops)
+        })?;
+        self.engine
+            .bridge
+            .after_commit(&ctx, self.engine.store.generation()?)?;
+        Ok(())
+    }
+
+    /// Polls up to `limit` unacknowledged CDC records for `table_id` and commits all collapsed
+    /// GSI puts/deletes, `cdc_ack` watermark advance, drained CDC key deletions, and
+    /// `counters.cdc_events_pending` decrement in one single atomic `execute_write_tx`.
+    pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let schema = self.engine.get_table_schema(table_id)?;
+        if schema.gsis.is_empty() {
+            return Ok(0);
+        }
+        let snap = self.engine.store.snapshot()?;
+        let ack_key = keys::meta_key(table_id, b"cdc_ack")?;
+        let raw_ack = snap.get(&ack_key)?;
+        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        let effective_limit = limit.min(contracts::table::MAX_CDC_POLL_LIMIT);
+        let mut cdc_keys = Vec::new();
+        let records = scan_cdc_after_snap(
+            &snap,
+            table_id,
+            cur_ack,
+            effective_limit,
+            Some(&mut cdc_keys),
+        )?;
+        drop(snap);
+        if records.is_empty() {
+            return Ok(0);
+        }
+
+        let last_seq = records.last().map_or(cur_ack, |r| r.sequence);
+        let initial_ops = collapse_gsi_ops(&schema, &records)?;
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::GsiApply,
+        };
+        self.engine.bridge.before_write(&ctx)?;
+        let applied = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+            let _ = self.engine.get_table_schema_for_write(tx, table_id)?;
+            let latest_raw = tx.get(&ack_key)?;
+            let latest_ack = decode_u64_meta(latest_raw.as_deref(), "invalid cdc_ack metadata")?;
+            if last_seq <= latest_ack {
+                return Ok(0);
+            }
+            let (ops, keys_to_delete, applied_count) = if latest_ack == cur_ack {
+                (initial_ops, cdc_keys.as_slice(), records.len())
+            } else {
+                let first_unacked = records.partition_point(|r| r.sequence <= latest_ack);
+                (
+                    collapse_gsi_ops(&schema, &records[first_unacked..])?,
+                    &cdc_keys[first_unacked..],
+                    records.len() - first_unacked,
+                )
+            };
+            apply_collapsed_gsi_ops_tx(tx, ops)?;
+            tx.put(&ack_key, &last_seq.to_be_bytes())?;
+            let deleted = delete_cdc_keys_tx(tx, keys_to_delete)?;
+            let mut counters = load_counters_tx(tx, table_id)?;
+            counters.cdc_events_pending = counters.cdc_events_pending.saturating_sub(deleted);
+            save_counters_tx(tx, table_id, &counters)?;
+            Ok(applied_count)
+        })?;
+        if applied > 0 {
+            self.engine
+                .bridge
+                .after_commit(&ctx, self.engine.store.generation()?)?;
+        }
+        Ok(applied)
+    }
+}
+
+fn scan_cdc_after_snap(
+    snap: &Snapshot,
+    table_id: TableId,
+    after_sequence: u64,
+    limit: usize,
+    mut cdc_keys: Option<&mut Vec<Vec<u8>>>,
+) -> Result<Vec<TableStreamRecord>> {
+    let start = keys::cdc_key(table_id, after_sequence.saturating_add(1))?;
+    let end = keys::prefix_end(&keys::cdc_prefix(table_id)?);
+    let mut records = Vec::new();
+    scan_snapshot_range(snap, &start, end.as_deref(), None, true, |k, v| {
+        let rec = decode_cdc_from_snapshot(snap, v)?;
+        if let Some(keys_out) = cdc_keys.as_deref_mut() {
+            keys_out.push(k.to_vec());
+        }
+        records.push(rec);
+        Ok(records.len() < limit)
+    })?;
+    Ok(records)
+}
+
+fn collapse_gsi_ops(
+    schema: &TableSchema,
+    records: &[TableStreamRecord],
+) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    let mut ops = BTreeMap::new();
+    if schema.gsis.is_empty() || records.is_empty() {
+        return Ok(ops);
+    }
+    let gsis: Vec<_> = schema
+        .gsis
+        .iter()
+        .map(|gsi| (keys::deterministic_index_id(&gsi.name), gsi))
+        .collect();
+    for record in records {
+        for &(gsi_id, gsi) in &gsis {
             let old_keys = record
                 .old_image
                 .as_ref()
@@ -190,44 +296,38 @@ impl<'a> GsiApplier<'a> {
             if let Some(ok) = old_k
                 && new_k.as_ref() != Some(&ok)
             {
-                deletions.push(ok);
+                ops.insert(ok, None);
             }
             if let (Some(nk), Some(item)) = (new_k, record.new_image.as_ref()) {
                 let projected = project_gsi_item(item, schema, gsi);
-                puts.push((nk, encode_lsi_value(&projected)?));
+                ops.insert(nk, Some(encode_lsi_value(&projected)?));
             }
         }
-        if deletions.is_empty() && puts.is_empty() {
-            return Ok(());
-        }
-        let ctx = WriteContext {
-            table_id: schema.id,
-            kind: WriteOpKind::GsiApply,
-        };
-        self.engine.bridge.before_write(&ctx)?;
-        self.engine.execute_write_tx(schema.id, &ctx, |tx| {
-            let _ = self.engine.get_table_schema_for_write(tx, schema.id)?;
-            for dk in &deletions {
-                tx.delete(dk)?;
-            }
-            for (pk, val) in &puts {
-                tx.put(pk, val)?;
-            }
-            Ok(())
-        })?;
-        self.engine
-            .bridge
-            .after_commit(&ctx, self.engine.store.generation()?)?;
-        Ok(())
     }
+    Ok(ops)
+}
 
-    /// Consumes up to `limit` unacknowledged CDC records for `table_id` and materializes all
-    /// declared GSIs locally into `volume::Store`.
-    pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<usize> {
-        let schema = self.engine.get_table_schema(table_id)?;
-        if schema.gsis.is_empty() {
-            return Ok(0);
+fn apply_collapsed_gsi_ops_tx(
+    tx: &mut TableWriteTx,
+    ops: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<()> {
+    for (key, val) in ops {
+        match val {
+            Some(encoded) => tx.put_owned(key, encoded)?,
+            None => tx.delete_owned(key)?,
         }
-        self.apply_cdc_batch(table_id, limit, |rec| self.apply_gsi_record(&schema, rec))
     }
+    Ok(())
+}
+
+fn delete_cdc_keys_tx(tx: &mut TableWriteTx, keys: &[Vec<u8>]) -> Result<u64> {
+    let mut deleted = 0u64;
+    for dk in keys {
+        if let Some(raw) = tx.get(dk)? {
+            cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
+            tx.delete(dk)?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
