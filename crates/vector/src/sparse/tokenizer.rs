@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// Returns `true` if `ch` belongs to Han, Hangul, or Kana Unicode blocks.
 #[inline]
@@ -106,7 +106,7 @@ pub fn tokenize_unicode_cjk(text: &str) -> Vec<(u32, u32)> {
 
 /// Tokenizes `text` into `(sorted (term_id, tf) pairs, total_token_count)` for BM25 indexing.
 pub fn tokenize_for_bm25(text: &str) -> (Vec<(u32, u32)>, u32) {
-    let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut counts: HashMap<u32, u32> = HashMap::with_capacity(text.len() / 8);
     let mut total_tokens = 0u32;
 
     let mut word_buf = String::new();
@@ -153,7 +153,9 @@ pub fn tokenize_for_bm25(text: &str) -> (Vec<(u32, u32)>, u32) {
         emit_cjk(&mut cjk_buf, &mut scratch, &mut emit);
     }
 
-    (counts.into_iter().collect(), total_tokens)
+    let mut pairs: Vec<(u32, u32)> = counts.into_iter().collect();
+    pairs.sort_unstable_by_key(|&(tid, _)| tid);
+    (pairs, total_tokens)
 }
 
 fn emit_cjk<F: FnMut(&str)>(cjk_buf: &mut Vec<char>, scratch: &mut String, emit: &mut F) {
@@ -170,4 +172,60 @@ fn emit_cjk<F: FnMut(&str)>(cjk_buf: &mut Vec<char>, scratch: &mut String, emit:
         }
     }
     cjk_buf.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn reference_bm25_btree(text: &str) -> (Vec<(u32, u32)>, u32) {
+        let tokens = tokenize_unicode_cjk_tokens(text);
+        let mut counts = BTreeMap::new();
+        let mut total = 0u32;
+        for tok in tokens {
+            let tid = term_id(&tok);
+            let entry = counts.entry(tid).or_insert(0u32);
+            *entry = entry.saturating_add(1);
+            total = total.saturating_add(1);
+        }
+        (counts.into_iter().collect(), total)
+    }
+
+    #[test]
+    fn tokenize_for_bm25_matches_btree_reference_and_pinned_blake3_ids() {
+        let long_doc = "Rust storage engine 데이터베이스 2026! ＡＢＣ 木 ａｂｃ \
+            データベース 数据库 vector sparse bm25 tokenization parity. "
+            .repeat(64);
+        let samples = [
+            "",
+            "   \t\n!@#$%^&*()  ",
+            "a",
+            "木",
+            "Rust rust RUST",
+            "Rust 데이터베이스 2026! データベース 数据库",
+            "ＡＢＣ　木　ａｂｃ",
+            long_doc.as_str(),
+        ];
+        for sample in samples {
+            let got = tokenize_for_bm25(sample);
+            let expected = reference_bm25_btree(sample);
+            assert_eq!(
+                got,
+                expected,
+                "parity mismatch for sample len={}",
+                sample.len()
+            );
+            assert!(got.0.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(tokenize_unicode_cjk(sample), expected.0);
+        }
+
+        // Pin BLAKE3 term_id compatibility against explicit blake3::hash LE u32 prefix.
+        for tok in ["rust", "데이", "木", "2026", "abc"] {
+            let hash = blake3::hash(tok.as_bytes());
+            let b = hash.as_bytes();
+            let expected_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            assert_eq!(term_id(tok), expected_id);
+        }
+    }
 }

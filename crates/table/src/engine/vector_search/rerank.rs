@@ -202,14 +202,27 @@ pub(super) fn resolve_shadowed_ids(
     vidx_id: u32,
     shadowed: &HashSet<TableKey>,
 ) -> Result<HashSet<VectorRecordId>> {
-    let mut ids = HashSet::with_capacity(shadowed.len());
+    if shadowed.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut map_keys: Vec<Vec<u8>> = Vec::with_capacity(shadowed.len());
     for key in shadowed {
         let comp_key = key.encode_composite_key()?;
-        let map_key = keys::spfresh_map_key(table_id, vidx_id, &comp_key)?;
-        if let Some(raw) = snap.get(&map_key)? {
-            let entry = SpfreshMapEntry::decode(&raw)?;
-            ids.insert(entry.record_id);
-        }
+        map_keys.push(keys::spfresh_map_key(table_id, vidx_id, &comp_key)?);
+    }
+    map_keys.sort_unstable();
+    map_keys.dedup();
+
+    let mut ids = HashSet::with_capacity(map_keys.len());
+    for chunk in map_keys.chunks(volume::tree::MAX_INLINE_LOOKUPS) {
+        let key_refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+        snap.visit_inline_sorted(&key_refs, |_idx, raw| {
+            if let Some(raw) = raw {
+                let entry = SpfreshMapEntry::decode(raw)?;
+                ids.insert(entry.record_id);
+            }
+            Ok(())
+        })?;
     }
     Ok(ids)
 }
@@ -225,10 +238,8 @@ pub(super) fn resolve_spfresh_key(
         return Ok(key.clone());
     }
     let id_key = keys::spfresh_id_key(table_id, vidx_id, record_id)?;
-    let raw_key = snap
-        .get(&id_key)?
-        .ok_or_else(|| Error::corruption("spfresh_id missing vector record"))?;
-    decode_spfresh_table_key(&raw_key)
+    snap.get_with(&id_key, decode_spfresh_table_key)?
+        .ok_or_else(|| Error::corruption("spfresh_id missing vector record"))
 }
 
 pub(super) struct RerankCollectCtx<'a> {
@@ -240,13 +251,98 @@ pub(super) struct RerankCollectCtx<'a> {
     pub(super) shadowed: &'a HashSet<TableKey>,
 }
 
+fn assign_resolved_slots(
+    slots: &[(VectorRecordId, usize)],
+    key: TableKey,
+    resolved: &mut [Option<TableKey>],
+) {
+    if let Some((&(_, last), rest)) = slots.split_last() {
+        for &(_, slot) in rest {
+            resolved[slot] = Some(key.clone());
+        }
+        resolved[last] = Some(key);
+    }
+}
+
+fn resolve_id_keys_batch(
+    snap: &Snapshot,
+    table_id: TableId,
+    vidx_id: u32,
+    misses: &mut [(VectorRecordId, usize)],
+    resolved: &mut [Option<TableKey>],
+) -> Result<()> {
+    misses.sort_unstable_by_key(|&(id, _)| id);
+    let mut unique_keys: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(misses.len());
+    let mut start = 0usize;
+    while start < misses.len() {
+        let record_id = misses[start].0;
+        let mut end = start + 1;
+        while end < misses.len() && misses[end].0 == record_id {
+            end += 1;
+        }
+        let id_key = keys::spfresh_id_key(table_id, vidx_id, record_id)?;
+        unique_keys.push((id_key, start, end));
+        start = end;
+    }
+    unique_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    for chunk in unique_keys.chunks(volume::tree::MAX_INLINE_LOOKUPS) {
+        let key_refs: Vec<&[u8]> = chunk.iter().map(|(k, _, _)| k.as_slice()).collect();
+        match snap.visit_inline_sorted(&key_refs, |idx, raw| {
+            let raw_key =
+                raw.ok_or_else(|| Error::corruption("spfresh_id missing vector record"))?;
+            let key = decode_spfresh_table_key(raw_key)?;
+            let (_, m_start, m_end) = chunk[idx];
+            assign_resolved_slots(&misses[m_start..m_end], key, resolved);
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(Error::Corruption(msg)) if msg.contains("overflow value") => {
+                for (id_key, m_start, m_end) in chunk {
+                    let first_slot = misses[*m_start].1;
+                    if resolved[first_slot].is_none() {
+                        let key = snap
+                            .get_with(id_key, decode_spfresh_table_key)?
+                            .ok_or_else(|| Error::corruption("spfresh_id missing vector record"))?;
+                        assign_resolved_slots(&misses[*m_start..*m_end], key, resolved);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn collect_hits(
     ctx: RerankCollectCtx<'_>,
     out: &mut Vec<(f32, TableKey)>,
 ) -> Result<()> {
+    if ctx.hits.is_empty() {
+        return Ok(());
+    }
+    let mut resolved: Vec<Option<TableKey>> = vec![None; ctx.hits.len()];
+    let mut misses: Vec<(VectorRecordId, usize)> = Vec::new();
+    for (idx, hit) in ctx.hits.iter().enumerate() {
+        if let Some(key) = ctx.cached.record_to_key.get(hit.id) {
+            resolved[idx] = Some(key.clone());
+        } else {
+            misses.push((hit.id, idx));
+        }
+    }
+    if !misses.is_empty() {
+        resolve_id_keys_batch(
+            ctx.snap,
+            ctx.table_id,
+            ctx.vidx_id,
+            &mut misses,
+            &mut resolved,
+        )?;
+    }
+
     out.reserve(ctx.hits.len());
-    for hit in ctx.hits {
-        let key = resolve_spfresh_key(ctx.snap, ctx.cached, ctx.table_id, ctx.vidx_id, hit.id)?;
+    for (hit, key_opt) in ctx.hits.iter().zip(resolved) {
+        let key = key_opt.ok_or_else(|| Error::corruption("spfresh_id missing vector record"))?;
         if !ctx.shadowed.contains(&key) {
             out.push((hit.distance, key));
         }
@@ -290,4 +386,229 @@ pub(super) fn build_allow_id(
         }
         true
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::codec::encode_spfresh_table_key, test_support::temp_store};
+    use contracts::table::KeyScalar;
+    use std::time::Duration;
+    use vector::{
+        DistanceMetric, QuantizerKind,
+        spfresh::{CentroidDirectory, SpfreshConfig},
+    };
+    use volume::KvOp;
+
+    #[test]
+    fn batched_resolve_shadowed_ids_and_collect_hits_preserve_overlay_order_and_overflow()
+    -> Result<()> {
+        let (_dir, store) = temp_store("spfresh-rerank-batch.img", 32 << 20)?;
+        let (tid, vidx) = (TableId(41), 9u32);
+        let cfg = SpfreshConfig::new(4, DistanceMetric::Cosine, QuantizerKind::RaBitQ4);
+        let dir_bytes = CentroidDirectory::new(cfg)?.encode()?;
+
+        let key_for = |i: u64| TableKey {
+            pk: KeyScalar::String(format!("pk-{i:04}")),
+            sk: Some(KeyScalar::String(format!("sk-{i:04}"))),
+        };
+        let overflow_key = TableKey {
+            pk: KeyScalar::String("o".repeat(320)),
+            sk: None,
+        };
+
+        // Phase 1: commit records 0..10 and CentroidDirectory to B-tree, then open cache.
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(&keys::spfresh_dir_key(tid, vidx)?, &dir_bytes)?;
+            for i in 0..10u64 {
+                let tk = key_for(i);
+                let comp = tk.encode_composite_key()?;
+                tx.put(
+                    &keys::spfresh_map_key(tid, vidx, &comp)?,
+                    &SpfreshMapEntry {
+                        record_id: i,
+                        list_id: 0,
+                        version: 1,
+                        pk_hash: i,
+                    }
+                    .encode(),
+                )?;
+                tx.put(
+                    &keys::spfresh_id_key(tid, vidx, i)?,
+                    &encode_spfresh_table_key(&tk)?,
+                )?;
+            }
+            Ok(())
+        })?;
+        let snap1 = store.snapshot()?;
+        let cached = CachedSpfreshIndex::open(
+            &snap1,
+            tid,
+            vidx,
+            Arc::default(),
+            1,
+            snap1.generation(),
+            Arc::default(),
+        )?
+        .expect("cached index");
+        drop(snap1);
+
+        // Phase 2: commit records 10..85 (75 items > MAX_INLINE_LOOKUPS=64) + overflow key 200.
+        for chunk_start in (10..85u64).step_by(25) {
+            store.transaction_wait(Duration::from_secs(5), |tx| {
+                for i in chunk_start..(chunk_start + 25).min(85) {
+                    let tk = key_for(i);
+                    let comp = tk.encode_composite_key()?;
+                    tx.put(
+                        &keys::spfresh_map_key(tid, vidx, &comp)?,
+                        &SpfreshMapEntry {
+                            record_id: i,
+                            list_id: 0,
+                            version: 1,
+                            pk_hash: i,
+                        }
+                        .encode(),
+                    )?;
+                    tx.put(
+                        &keys::spfresh_id_key(tid, vidx, i)?,
+                        &encode_spfresh_table_key(&tk)?,
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        store.transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(
+                &keys::spfresh_id_key(tid, vidx, 200)?,
+                &encode_spfresh_table_key(&overflow_key)?,
+            )
+        })?;
+
+        // Phase 3: write records 85..95 via unflushed WAL delta_overlay (`commit_kv_ops`)
+        // and overwrite map entry 5 in the overlay so overlay precedence is exercised too.
+        let mut overlay_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 85..95u64 {
+            let tk = key_for(i);
+            let comp = tk.encode_composite_key()?;
+            overlay_entries.push((
+                keys::spfresh_map_key(tid, vidx, &comp)?,
+                SpfreshMapEntry {
+                    record_id: i,
+                    list_id: 0,
+                    version: 1,
+                    pk_hash: i,
+                }
+                .encode()
+                .to_vec(),
+            ));
+            overlay_entries.push((
+                keys::spfresh_id_key(tid, vidx, i)?,
+                encode_spfresh_table_key(&tk)?,
+            ));
+        }
+        let comp_5 = key_for(5).encode_composite_key()?;
+        overlay_entries.push((
+            keys::spfresh_map_key(tid, vidx, &comp_5)?,
+            SpfreshMapEntry {
+                record_id: 5005,
+                list_id: 0,
+                version: 2,
+                pk_hash: 5,
+            }
+            .encode()
+            .to_vec(),
+        ));
+        let ops: Vec<KvOp<'_>> = overlay_entries
+            .iter()
+            .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+            .collect();
+        store.commit_kv_ops(&ops, Duration::from_secs(5))?;
+
+        let snap2 = store.snapshot()?;
+
+        // 1. Empty shadowed set fast-path.
+        assert!(resolve_shadowed_ids(&snap2, tid, vidx, &HashSet::new())?.is_empty());
+
+        // 2. Batched resolve_shadowed_ids across >64 B-tree keys, overlay keys, and absent keys.
+        let mut shadowed = HashSet::new();
+        for i in 12..80u64 {
+            shadowed.insert(key_for(i));
+        }
+        for i in [5u64, 86, 92, 9999] {
+            shadowed.insert(key_for(i));
+        }
+        let resolved_ids = resolve_shadowed_ids(&snap2, tid, vidx, &shadowed)?;
+        let mut expected_ids: HashSet<VectorRecordId> = (12..80u64).collect();
+        expected_ids.insert(5005); // overlay overwrite for key 5
+        expected_ids.insert(86);
+        expected_ids.insert(92);
+        assert_eq!(resolved_ids, expected_ids);
+
+        // 3. Batched collect_hits: mixes cache hits (0..10), >64 B-tree misses (10..85),
+        //    WAL overlay misses (85..95), duplicate id, overflow (>256B) TableKey, and shadowing.
+        let mut raw_hits = Vec::new();
+        // Reverse/mixed order to verify exact output ordering preservation.
+        for i in (0..95u64).rev() {
+            raw_hits.push(SearchHit {
+                id: i,
+                distance: i as f32 * 0.1,
+            });
+        }
+        raw_hits.push(SearchHit {
+            id: 200,
+            distance: 99.5,
+        });
+        raw_hits.push(SearchHit {
+            id: 2,
+            distance: 100.25,
+        });
+
+        let mut out = Vec::new();
+        collect_hits(
+            RerankCollectCtx {
+                snap: &snap2,
+                cached: &cached,
+                table_id: tid,
+                vidx_id: vidx,
+                hits: &raw_hits,
+                shadowed: &shadowed,
+            },
+            &mut out,
+        )?;
+
+        let mut expected_out = Vec::new();
+        for hit in &raw_hits {
+            let tk = if hit.id == 200 {
+                overflow_key.clone()
+            } else {
+                key_for(hit.id)
+            };
+            if !shadowed.contains(&tk) {
+                expected_out.push((hit.distance, tk));
+            }
+        }
+        assert_eq!(out, expected_out);
+
+        // 4. Missing spfresh_id fails closed with Error::Corruption.
+        let missing_err = collect_hits(
+            RerankCollectCtx {
+                snap: &snap2,
+                cached: &cached,
+                table_id: tid,
+                vidx_id: vidx,
+                hits: &[SearchHit {
+                    id: 777_777,
+                    distance: 0.5,
+                }],
+                shadowed: &HashSet::new(),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(missing_err, Error::Corruption(_)),
+            "expected Corruption for missing spfresh_id, got {missing_err:?}"
+        );
+        Ok(())
+    }
 }
