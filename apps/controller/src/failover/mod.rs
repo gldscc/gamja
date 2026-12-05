@@ -109,7 +109,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
 
     let store = consensus.store();
     let groups = store.list_replica_groups_arc()?;
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     if agents.is_empty() {
         return Ok(());
     }
@@ -195,7 +195,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
 
 fn restore_recovered_quorum_groups(
     groups: &[Arc<ReplicaGroupRecord>],
-    agents: &[AgentRecord],
+    agents: &[Arc<AgentRecord>],
     node_id: &str,
     now_ms: u64,
     mut propose: impl FnMut(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
@@ -203,7 +203,7 @@ fn restore_recovered_quorum_groups(
     let healthy_map: BTreeMap<ReplicaId, &AgentRecord> = agents
         .iter()
         .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
-        .map(|a| (a.replica_id, a))
+        .map(|a| (a.replica_id, a.as_ref()))
         .collect();
     let mut restored_count = 0usize;
     for group in groups {
@@ -362,8 +362,8 @@ mod tests {
         ReplicaGroupId([b; 16])
     }
 
-    fn mk_agent(id: u8, role: ReplicaRole, node_state: NodeState) -> AgentRecord {
-        AgentRecord {
+    fn mk_agent(id: u8, role: ReplicaRole, node_state: NodeState) -> Arc<AgentRecord> {
+        Arc::new(AgentRecord {
             replica_id: rid(id),
             pool_id: "pool-0".into(),
             node_id: format!("agent-{id}"),
@@ -379,7 +379,7 @@ mod tests {
             tier_role: None,
             labels: BTreeMap::new(),
             primary_affinity: None,
-        }
+        })
     }
 
     fn mk_group(id: u8, members: &[u8], leader: u8, sub_quorum: bool) -> Arc<ReplicaGroupRecord> {
@@ -394,7 +394,7 @@ mod tests {
         })
     }
 
-    fn three_restorable_groups() -> (Vec<Arc<ReplicaGroupRecord>>, Vec<AgentRecord>) {
+    fn three_restorable_groups() -> (Vec<Arc<ReplicaGroupRecord>>, Vec<Arc<AgentRecord>>) {
         let groups = vec![
             mk_group(1, &[1, 2, 3], 1, true),
             mk_group(2, &[4, 5, 6], 4, true),

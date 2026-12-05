@@ -252,12 +252,9 @@ fn populate_promote_peers(
     let Some(grp) = existing_group else {
         return Ok(());
     };
-    let agents_by_id: HashMap<ReplicaId, contracts::controller::AgentRecord> = consensus
-        .store()
-        .list_agents()?
-        .into_iter()
-        .map(|a| (a.replica_id, a))
-        .collect();
+    let agents = consensus.store().list_agents_arc();
+    let agents_by_id: HashMap<ReplicaId, &contracts::controller::AgentRecord> =
+        agents.iter().map(|a| (a.replica_id, a.as_ref())).collect();
     for &member_id in &grp.members {
         if member_id == target_replica {
             continue;

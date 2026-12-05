@@ -324,7 +324,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     );
     while Instant::now() < dl
         && (fstore.get_table_by_name("follower_read_tbl")?.is_none()
-            || fstore.list_agents()?.len() != n)
+            || fstore.list_agents_arc().len() != n)
     {
         thread::sleep(Duration::from_millis(25));
     }

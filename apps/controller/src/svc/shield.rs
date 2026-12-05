@@ -25,9 +25,9 @@ const WORM_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Storage-plane WORM execution port invoked by [`ShieldService`] against online storage agents.
 pub trait WormStorageExecutor: Send + Sync {
-    fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()>;
-    fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()>;
-    fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()>;
+    fn seal_worm(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()>;
+    fn restore_worm(&self, agents: &[Arc<AgentRecord>], req: &RestoreWormRequest) -> Result<()>;
+    fn delete_worm(&self, agents: &[Arc<AgentRecord>], lock_id: &str) -> Result<()>;
 }
 
 struct MtlsWormExecutor<'a> {
@@ -51,7 +51,7 @@ impl<'a> MtlsWormExecutor<'a> {
 }
 
 impl WormStorageExecutor for MtlsWormExecutor<'_> {
-    fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+    fn seal_worm(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
         let payload = serde_json::to_vec(req).map_err(Error::backend)?;
         for agent in agents {
             self.shield_client(agent)?.save(WORM_SEAL_KEY, &payload)?;
@@ -59,7 +59,7 @@ impl WormStorageExecutor for MtlsWormExecutor<'_> {
         Ok(())
     }
 
-    fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+    fn restore_worm(&self, agents: &[Arc<AgentRecord>], req: &RestoreWormRequest) -> Result<()> {
         let payload = serde_json::to_vec(req).map_err(Error::backend)?;
         for agent in agents {
             self.shield_client(agent)?
@@ -68,7 +68,7 @@ impl WormStorageExecutor for MtlsWormExecutor<'_> {
         Ok(())
     }
 
-    fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+    fn delete_worm(&self, agents: &[Arc<AgentRecord>], lock_id: &str) -> Result<()> {
         let key = format!("{WORM_DELETE_PREFIX}{lock_id}");
         for agent in agents {
             self.shield_client(agent)?.remove(&key)?;
@@ -111,25 +111,29 @@ impl<'a> ShieldService<'a> {
         }
     }
 
-    fn online_storage_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
+    fn online_storage_agents(&self, op: &str) -> Result<Vec<Arc<AgentRecord>>> {
         super::online_storage_agents(self.consensus, "WORM", op)
     }
 
-    fn execute_worm_seal(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+    fn execute_worm_seal(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
         match &self.worm_executor {
             Some(exec) => exec.seal_worm(agents, req),
             None => MtlsWormExecutor::new(self.consensus).seal_worm(agents, req),
         }
     }
 
-    fn execute_worm_restore(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+    fn execute_worm_restore(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &RestoreWormRequest,
+    ) -> Result<()> {
         match &self.worm_executor {
             Some(exec) => exec.restore_worm(agents, req),
             None => MtlsWormExecutor::new(self.consensus).restore_worm(agents, req),
         }
     }
 
-    fn execute_worm_delete(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+    fn execute_worm_delete(&self, agents: &[Arc<AgentRecord>], lock_id: &str) -> Result<()> {
         match &self.worm_executor {
             Some(exec) => exec.delete_worm(agents, lock_id),
             None => MtlsWormExecutor::new(self.consensus).delete_worm(agents, lock_id),
@@ -466,7 +470,7 @@ mod tests {
     }
 
     impl WormStorageExecutor for MockWormExecutor {
-        fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+        fn seal_worm(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
             self.calls.lock().push(format!(
                 "seal:{}:{}",
                 req.lock_id.as_deref().unwrap_or(""),
@@ -478,7 +482,11 @@ mod tests {
             Ok(())
         }
 
-        fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+        fn restore_worm(
+            &self,
+            agents: &[Arc<AgentRecord>],
+            req: &RestoreWormRequest,
+        ) -> Result<()> {
             self.calls
                 .lock()
                 .push(format!("restore:{}:{}", req.lock_id, agents.len()));
@@ -488,7 +496,7 @@ mod tests {
             Ok(())
         }
 
-        fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+        fn delete_worm(&self, agents: &[Arc<AgentRecord>], lock_id: &str) -> Result<()> {
             self.calls
                 .lock()
                 .push(format!("delete:{lock_id}:{}", agents.len()));

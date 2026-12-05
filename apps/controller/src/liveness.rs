@@ -217,19 +217,23 @@ impl LivenessLeaseTable {
             .max(self.leader_elected_at_ms.load(Ordering::Acquire))
     }
 
-    /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s.
-    pub fn merge_agents(&self, mut agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
+    /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s,
+    /// sharing unchanged `Arc<AgentRecord>` handles without cloning.
+    pub fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
         let guards: [_; LIVENESS_SHARDS] = std::array::from_fn(|idx| self.shards[idx].read());
         if guards.iter().all(|g| g.is_empty()) {
-            return agents;
-        }
-        for agent in &mut agents {
-            let idx = liveness_shard_index(agent.replica_id);
-            if let Some(entry) = guards[idx].get(&agent.replica_id) {
-                apply_entry_to_record(agent, entry);
-            }
+            return agents.to_vec();
         }
         agents
+            .iter()
+            .map(|agent| {
+                let idx = liveness_shard_index(agent.replica_id);
+                match guards[idx].get(&agent.replica_id) {
+                    Some(entry) => overlay_entry_arc(agent, entry),
+                    None => Arc::clone(agent),
+                }
+            })
+            .collect()
     }
 
     /// Merge volatile RAM heartbeat timestamp & status onto a single durable `AgentRecord`.
@@ -242,24 +246,62 @@ impl LivenessLeaseTable {
     }
 }
 
+fn compute_overlaid_status(agent: &AgentRecord, meta: &LeaseMeta) -> Option<AgentStatus> {
+    if let Some(live) = meta.last_status.as_ref() {
+        let needs_maint_fill =
+            live.in_flight_maintenance.is_empty() && !meta.in_flight_maintenance.is_empty();
+        if live.node_state == agent.node_state && live.role == agent.role && !needs_maint_fill {
+            return (agent.last_status.as_ref() != Some(live)).then(|| live.clone());
+        }
+        let mut live_status = live.clone();
+        // Durable authority remains authoritative for fenced/maintenance/role transitions.
+        live_status.node_state = agent.node_state;
+        live_status.role = agent.role;
+        if needs_maint_fill {
+            live_status.in_flight_maintenance = meta.in_flight_maintenance.clone();
+        }
+        (agent.last_status.as_ref() != Some(&live_status)).then_some(live_status)
+    } else if let Some(st) = agent.last_status.as_ref()
+        && !meta.in_flight_maintenance.is_empty()
+        && st.in_flight_maintenance != meta.in_flight_maintenance
+    {
+        let mut updated = st.clone();
+        updated.in_flight_maintenance = meta.in_flight_maintenance.clone();
+        Some(updated)
+    } else {
+        None
+    }
+}
+
+fn overlay_entry_arc(agent: &Arc<AgentRecord>, entry: &LeaseEntry) -> Arc<AgentRecord> {
+    let last_heartbeat_ms = entry.last_heartbeat_ms.load(Ordering::Acquire);
+    let new_hb = (last_heartbeat_ms > agent.last_heartbeat_ms).then_some(last_heartbeat_ms);
+    let meta = entry.meta.load();
+    let new_status = compute_overlaid_status(agent, &meta);
+    if entry.reported_degraded.load(Ordering::Acquire) && agent.node_state == NodeState::Active {
+        // Volatile signal only; durable state stays authoritative unless transitioned.
+    }
+    if new_hb.is_none() && new_status.is_none() {
+        return Arc::clone(agent);
+    }
+    let mut updated = (**agent).clone();
+    if let Some(hb) = new_hb {
+        updated.last_heartbeat_ms = hb;
+    }
+    if let Some(status) = new_status {
+        updated.last_status = Some(status);
+    }
+    Arc::new(updated)
+}
+
 fn apply_entry_to_record(agent: &mut AgentRecord, entry: &LeaseEntry) {
     let last_heartbeat_ms = entry.last_heartbeat_ms.load(Ordering::Acquire);
     if last_heartbeat_ms > agent.last_heartbeat_ms {
         agent.last_heartbeat_ms = last_heartbeat_ms;
     }
     let meta = entry.meta.load();
-    if let Some(mut live_status) = meta.last_status.clone() {
-        // Durable authority remains authoritative for fenced/maintenance/role transitions.
-        live_status.node_state = agent.node_state;
-        live_status.role = agent.role;
-        if live_status.in_flight_maintenance.is_empty() && !meta.in_flight_maintenance.is_empty() {
-            live_status.in_flight_maintenance = meta.in_flight_maintenance.clone();
-        }
-        agent.last_status = Some(live_status);
-    } else if let Some(st) = agent.last_status.as_mut()
-        && !meta.in_flight_maintenance.is_empty()
-    {
-        st.in_flight_maintenance = meta.in_flight_maintenance.clone();
+    if let Some(status) = compute_overlaid_status(agent, &meta) {
+        agent.last_status = Some(status);
     }
     if entry.reported_degraded.load(Ordering::Acquire) && agent.node_state == NodeState::Active {
         // Volatile signal only; durable state stays authoritative unless transitioned.
@@ -328,7 +370,8 @@ mod tests {
         });
 
         assert_eq!(table.lease_count(), 128);
-        let merged = table.merge_agents((1..=128).map(mk_agent).collect());
+        let inputs: Vec<Arc<AgentRecord>> = (1..=128).map(|id| Arc::new(mk_agent(id))).collect();
+        let merged = table.merge_agents(&inputs);
         assert!(merged.iter().enumerate().all(|(i, a)| {
             let exp = 3_001 + i as u64;
             a.last_heartbeat_ms == exp && table.effective_heartbeat_ms(a.replica_id, 500) == exp

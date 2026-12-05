@@ -19,7 +19,7 @@ use contracts::{
 };
 use model::Result;
 use pki::{PeerPrincipal, now_ms};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use transport::{
     ControllerHttpResponse, control::LivenessDeltaReply, control::TreePositionReply,
     control::TreePositionRequest,
@@ -49,7 +49,7 @@ pub(crate) fn build_cluster_map_epoch_from_planes(
 ) -> Result<ClusterMapEpoch> {
     let store = durable.store();
     let meta = store.raft_meta();
-    let agents = ephemeral.merge_agents(store.list_agents()?);
+    let agents = ephemeral.merge_agents(&store.list_agents_arc());
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -60,7 +60,7 @@ pub(crate) fn build_cluster_map_epoch_from_planes(
         epoch,
         revision: meta.revision,
         min_term: epoch,
-        agents,
+        agents: agents.into_iter().map(Arc::unwrap_or_clone).collect(),
         unavailable_replicas,
     })
 }

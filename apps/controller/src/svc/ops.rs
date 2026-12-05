@@ -23,7 +23,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     let now_ms = now_ms();
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let groups = store.list_replica_groups_arc()?;
     let dlq = store.list_hook_dlq()?;
     let mut checks = Vec::new();
@@ -207,7 +207,7 @@ pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<Pref
 pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<TopologyPlanReport> {
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let groups = store.list_replica_groups_arc()?;
     let raw_policies = store.list_placement_policies()?;
 
@@ -311,7 +311,7 @@ pub(crate) fn build_upgrade_plan(
 ) -> Result<UpgradePlanReport> {
     let store = consensus.store();
     let gate = store.feature_gate();
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let groups = store.list_replica_groups_arc()?;
 
     let mut versions: Vec<&str> = agents
@@ -328,11 +328,13 @@ pub(crate) fn build_upgrade_plan(
 
     let mut followers: Vec<&AgentRecord> = agents
         .iter()
+        .map(Arc::as_ref)
         .filter(|a| a.role != ReplicaRole::Primary)
         .collect();
     followers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     let mut primaries: Vec<&AgentRecord> = agents
         .iter()
+        .map(Arc::as_ref)
         .filter(|a| a.role == ReplicaRole::Primary)
         .collect();
     primaries.sort_by(|a, b| a.node_id.cmp(&b.node_id));
@@ -394,7 +396,7 @@ pub(crate) fn verify_and_activate_upgrade(
     let _ = consensus.require_leader()?;
     let store = consensus.store();
     let mut gate = (*store.feature_gate()).clone();
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let groups = store.list_replica_groups_arc()?;
 
     let mut issues = Vec::new();
@@ -487,7 +489,7 @@ pub(crate) fn verify_and_activate_upgrade(
 }
 
 fn has_group_without_spare_quorum(
-    agents: &[AgentRecord],
+    agents: &[Arc<AgentRecord>],
     groups: &[Arc<ReplicaGroupRecord>],
 ) -> bool {
     let healthy: BTreeSet<_> = agents

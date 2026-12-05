@@ -1,15 +1,66 @@
 use super::{
     ApiState,
-    response::{error_json, error_response, ok_json, propose_error_response, run_blocking},
+    response::{error_response, ok_json, propose_error_response, run_blocking},
 };
 use crate::consensus::ConsensusEngine;
-use contracts::controller::{
-    ClusterSnapshot, DiscoverReply, DiscoverRequest, WatchTopologyDeltaReply,
-    WatchTopologyDeltaRequest,
+use contracts::{
+    controller::{
+        AgentRecord, ControllerPeerStatus, DiscoverRequest, ReplicaGroupRecord,
+        WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+    },
+    replication::{AuthorityTerm, ReplicaId},
 };
 use pki::now_ms;
+use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use transport::ControllerHttpResponse;
+
+fn serialize_arc_slice<T: Serialize, S: serde::Serializer>(
+    items: &&[Arc<T>],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(items.len()))?;
+    for item in *items {
+        seq.serialize_element(item.as_ref())?;
+    }
+    seq.end()
+}
+
+#[derive(Serialize)]
+struct DiscoverReplyView<'a> {
+    revision: u64,
+    leader_id: ReplicaId,
+    leader_addr: &'a str,
+    controller_seeds: &'a [String],
+    #[serde(serialize_with = "serialize_arc_slice")]
+    agents: &'a [Arc<AgentRecord>],
+    #[serde(serialize_with = "serialize_arc_slice")]
+    replica_groups: &'a [Arc<ReplicaGroupRecord>],
+}
+
+#[derive(Serialize)]
+struct ClusterSnapshotView<'a> {
+    cluster_id: &'a str,
+    revision: u64,
+    term: AuthorityTerm,
+    committed_order: u64,
+    applied_order: u64,
+    leader_id: ReplicaId,
+    leader_addr: &'a str,
+    quorum_size: usize,
+    controllers: &'a [ControllerPeerStatus],
+    #[serde(serialize_with = "serialize_arc_slice")]
+    agents: &'a [Arc<AgentRecord>],
+    #[serde(serialize_with = "serialize_arc_slice")]
+    replica_groups: &'a [Arc<ReplicaGroupRecord>],
+    ca_sha256_pin: &'a str,
+    active_join_tokens: usize,
+    issued_certs_count: usize,
+    audit_head_seq: u64,
+    audit_head_hash: &'a str,
+    captured_at_ms: u64,
+}
 
 async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wait_timeout_ms: u64) {
     let mut rx = consensus.subscribe_revision();
@@ -58,22 +109,21 @@ pub(super) async fn handle_discover(
     let consensus = state.consensus.clone();
     let ephemeral = state.ephemeral.clone();
     run_blocking("discover worker failed", move || {
-        let meta = consensus.store().raft_meta();
-        let agents = match consensus.store().list_agents() {
-            Ok(a) => ephemeral.merge_agents(a),
-            Err(err) => return error_response(err),
-        };
-        let replica_groups = match consensus.store().list_replica_groups() {
+        let store = consensus.store();
+        let meta = store.raft_meta();
+        let agents = ephemeral.merge_agents(&store.list_agents_arc());
+        let replica_groups = match store.list_replica_groups_arc() {
             Ok(g) => g,
             Err(err) => return error_response(err),
         };
-        ok_json(&DiscoverReply {
+        let controller_seeds = consensus.config().all_seeds();
+        ok_json(&DiscoverReplyView {
             revision: meta.revision,
             leader_id,
-            leader_addr,
-            controller_seeds: consensus.config().all_seeds(),
-            agents,
-            replica_groups,
+            leader_addr: &leader_addr,
+            controller_seeds: &controller_seeds,
+            agents: &agents,
+            replica_groups: &replica_groups,
         })
     })
     .await
@@ -130,11 +180,8 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Ok(None) => [0u8; 32],
         Err(err) => return error_response(err),
     };
-    let agents = match store.list_agents() {
-        Ok(a) => state.ephemeral.merge_agents(a),
-        Err(err) => return error_response(err),
-    };
-    let replica_groups = match store.list_replica_groups() {
+    let agents = state.ephemeral.merge_agents(&store.list_agents_arc());
+    let replica_groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),
     };
@@ -142,24 +189,151 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Ok(c) => c,
         Err(err) => return error_response(err),
     };
-    let _ = error_json;
-    ok_json(&ClusterSnapshot {
-        cluster_id: state.consensus.config().cluster_id.clone(),
+    let controllers = state.consensus.controller_statuses();
+    let ca_sha256_pin = model::hex::encode(&ca_pin);
+    let audit_head_hash = model::hex::encode(&meta.audit_head_hash);
+    ok_json(&ClusterSnapshotView {
+        cluster_id: &state.consensus.config().cluster_id,
         revision: meta.revision,
-        term: contracts::replication::AuthorityTerm(meta.current_term),
+        term: AuthorityTerm(meta.current_term),
         committed_order: meta.committed_order,
         applied_order: meta.applied_order,
         leader_id,
-        leader_addr,
+        leader_addr: &leader_addr,
         quorum_size: state.consensus.config().quorum(),
-        controllers: state.consensus.controller_statuses(),
-        agents,
-        replica_groups,
-        ca_sha256_pin: ca_pin,
+        controllers: &controllers,
+        agents: &agents,
+        replica_groups: &replica_groups,
+        ca_sha256_pin: &ca_sha256_pin,
         active_join_tokens,
         issued_certs_count,
         audit_head_seq: meta.audit_head_seq,
-        audit_head_hash: meta.audit_head_hash,
+        audit_head_hash: &audit_head_hash,
         captured_at_ms: now_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        agent::NodeState,
+        controller::{ClusterSnapshot, DiscoverReply},
+        replication::{ReplicaGroupId, ReplicaRole},
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn zero_clone_discovery_views_match_contract_wire_json_byte_for_byte() {
+        let rid = ReplicaId([7; 16]);
+        let gid = ReplicaGroupId([9; 16]);
+        let agent = AgentRecord {
+            replica_id: rid,
+            pool_id: "aa".repeat(16),
+            node_id: "node-1".into(),
+            rack: "rack-a".into(),
+            rpc_addr: "127.0.0.1:7000".into(),
+            metrics_addr: Some("127.0.0.1:9100".into()),
+            role: ReplicaRole::Primary,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 42_000,
+            last_status: None,
+            zone: Some("az-1".into()),
+            media_class: None,
+            tier_role: None,
+            labels: BTreeMap::from([("tier".into(), "hot".into())]),
+            primary_affinity: Some(10),
+        };
+        let group = ReplicaGroupRecord {
+            group_id: gid,
+            leader_replica: rid,
+            term: AuthorityTerm(3),
+            members: vec![rid],
+            erasure: None,
+            last_promotion_ms: 41_000,
+            sub_quorum_fail_closed: false,
+        };
+        let seeds = vec!["https://127.0.0.1:7443".to_owned()];
+        let agent_arcs = vec![Arc::new(agent.clone())];
+        let group_arcs = vec![Arc::new(group.clone())];
+
+        let expected_discover = DiscoverReply {
+            revision: 11,
+            leader_id: rid,
+            leader_addr: "https://127.0.0.1:7443".into(),
+            controller_seeds: seeds.clone(),
+            agents: vec![agent.clone()],
+            replica_groups: vec![group.clone()],
+        };
+        let view_discover = DiscoverReplyView {
+            revision: 11,
+            leader_id: rid,
+            leader_addr: "https://127.0.0.1:7443",
+            controller_seeds: &seeds,
+            agents: &agent_arcs,
+            replica_groups: &group_arcs,
+        };
+        let discover_bytes = serde_json::to_vec(&view_discover).unwrap();
+        assert_eq!(
+            discover_bytes,
+            serde_json::to_vec(&expected_discover).unwrap()
+        );
+        let decoded_discover: DiscoverReply = serde_json::from_slice(&discover_bytes).unwrap();
+        assert_eq!(decoded_discover, expected_discover);
+
+        let controllers = vec![ControllerPeerStatus {
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            addr: "https://127.0.0.1:7443".into(),
+            is_leader: true,
+            reachable: true,
+            durable_order: 99,
+        }];
+        let ca_pin = [0xab; 32];
+        let audit_hash = [0xcd; 32];
+        let expected_snap = ClusterSnapshot {
+            cluster_id: "test-cluster".into(),
+            revision: 11,
+            term: AuthorityTerm(4),
+            committed_order: 99,
+            applied_order: 99,
+            leader_id: rid,
+            leader_addr: "https://127.0.0.1:7443".into(),
+            quorum_size: 1,
+            controllers: controllers.clone(),
+            agents: vec![agent],
+            replica_groups: vec![group],
+            ca_sha256_pin: ca_pin,
+            active_join_tokens: 2,
+            issued_certs_count: 5,
+            audit_head_seq: 17,
+            audit_head_hash: audit_hash,
+            captured_at_ms: 42_500,
+        };
+        let ca_hex = model::hex::encode(&ca_pin);
+        let audit_hex = model::hex::encode(&audit_hash);
+        let view_snap = ClusterSnapshotView {
+            cluster_id: "test-cluster",
+            revision: 11,
+            term: AuthorityTerm(4),
+            committed_order: 99,
+            applied_order: 99,
+            leader_id: rid,
+            leader_addr: "https://127.0.0.1:7443",
+            quorum_size: 1,
+            controllers: &controllers,
+            agents: &agent_arcs,
+            replica_groups: &group_arcs,
+            ca_sha256_pin: &ca_hex,
+            active_join_tokens: 2,
+            issued_certs_count: 5,
+            audit_head_seq: 17,
+            audit_head_hash: &audit_hex,
+            captured_at_ms: 42_500,
+        };
+        let snap_bytes = serde_json::to_vec(&view_snap).unwrap();
+        assert_eq!(snap_bytes, serde_json::to_vec(&expected_snap).unwrap());
+        let decoded_snap: ClusterSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+        assert_eq!(decoded_snap, expected_snap);
+    }
 }

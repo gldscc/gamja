@@ -26,16 +26,20 @@ const PROJECTION_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 pub trait ProjectionStorageExecutor: Send + Sync {
     fn create_projection(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         req: &CreateProjectionReq,
     ) -> Result<ProjectionRef>;
     fn get_projection(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         projection_id: &ProjectionId,
     ) -> Result<ProjectionRef>;
-    fn list_projections(&self, agents: &[AgentRecord]) -> Result<Vec<ProjectionRef>>;
-    fn delete_projection(&self, agents: &[AgentRecord], req: &DeleteProjectionReq) -> Result<()>;
+    fn list_projections(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<ProjectionRef>>;
+    fn delete_projection(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &DeleteProjectionReq,
+    ) -> Result<()>;
 }
 
 struct MtlsProjectionExecutor<'a> {
@@ -47,7 +51,7 @@ impl<'a> MtlsProjectionExecutor<'a> {
         Self { consensus }
     }
 
-    fn projection_client(&self, agents: &[AgentRecord]) -> Result<transport::StateClient> {
+    fn projection_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for projection operation")
         })?;
@@ -75,7 +79,7 @@ impl<'a> MtlsProjectionExecutor<'a> {
 impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
     fn create_projection(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         req: &CreateProjectionReq,
     ) -> Result<ProjectionRef> {
         let client = self.projection_client(agents)?;
@@ -86,14 +90,14 @@ impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
 
     fn get_projection(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         projection_id: &ProjectionId,
     ) -> Result<ProjectionRef> {
         let client = self.projection_client(agents)?;
         Self::get_with_client(&client, projection_id)
     }
 
-    fn list_projections(&self, agents: &[AgentRecord]) -> Result<Vec<ProjectionRef>> {
+    fn list_projections(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<ProjectionRef>> {
         let raw = self
             .projection_client(agents)?
             .load(PROJECTION_KEY_LIST)?
@@ -102,7 +106,11 @@ impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
             .map_err(|_| Error::Corruption("invalid __gamja_projection list JSON".into()))
     }
 
-    fn delete_projection(&self, agents: &[AgentRecord], req: &DeleteProjectionReq) -> Result<()> {
+    fn delete_projection(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &DeleteProjectionReq,
+    ) -> Result<()> {
         self.projection_client(agents)?.remove(&format!(
             "{PROJECTION_KEY_DELETE_ID_PREFIX}{}",
             req.projection_id
@@ -144,7 +152,7 @@ impl<'a> ProjectionService<'a> {
         }
     }
 
-    fn online_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
+    fn online_agents(&self, op: &str) -> Result<Vec<Arc<AgentRecord>>> {
         super::online_storage_agents(self.consensus, "projection", op)
     }
 
@@ -298,7 +306,7 @@ mod tests {
     impl ProjectionStorageExecutor for MockProjectionExecutor {
         fn create_projection(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             req: &CreateProjectionReq,
         ) -> Result<ProjectionRef> {
             self.calls.lock().push(format!(
@@ -329,7 +337,7 @@ mod tests {
 
         fn get_projection(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             projection_id: &ProjectionId,
         ) -> Result<ProjectionRef> {
             self.calls
@@ -343,7 +351,7 @@ mod tests {
                 .ok_or(Error::NotFound)
         }
 
-        fn list_projections(&self, agents: &[AgentRecord]) -> Result<Vec<ProjectionRef>> {
+        fn list_projections(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<ProjectionRef>> {
             self.calls.lock().push(format!("list:{}", agents.len()));
             self.maybe_fail()?;
             Ok(self.items.lock().values().cloned().collect())
@@ -351,7 +359,7 @@ mod tests {
 
         fn delete_projection(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             req: &DeleteProjectionReq,
         ) -> Result<()> {
             self.calls
