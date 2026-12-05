@@ -1553,3 +1553,85 @@ fn visit_prefix_changes_handles_wal_only_flushed_tombstones_and_noops() {
         ]
     );
 }
+
+#[test]
+fn overlay_write_guard_excludes_cow_writer_and_allows_concurrent_overlay_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overlay-guard-exclusion.img");
+    let limits = Limits::for_memory_budget(4 * 1024 * 1024).unwrap();
+    let store = Arc::new(create(&path, limits));
+    store.set_overlay_flush_threshold_bytes(2048).unwrap();
+
+    // Multiple OverlayWriteGuards run concurrently while excluding non-blocking begin_write().
+    let g1 = store
+        .begin_overlay_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)
+        .unwrap();
+    let g2 = store
+        .begin_overlay_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)
+        .unwrap();
+    assert!(matches!(store.begin_write(), Err(ref err) if Store::is_raw_writer_contention(err)));
+
+    // An awaiting CoW writer blocks until BOTH OverlayWriteGuards finish, without deadlocking
+    // even when g1/g2 trigger a hard-threshold flush into the tree!
+    let store_cow = store.clone();
+    let cow_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cow_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cow_started_bg = cow_started.clone();
+    let cow_finished_bg = cow_finished.clone();
+    let cow_handle = thread::spawn(move || {
+        cow_started_bg.store(true, std::sync::atomic::Ordering::Release);
+        store_cow
+            .transaction_wait(std::time::Duration::from_secs(5), |tx| {
+                // Must observe both overlay commits already flushed into the CoW base tree!
+                assert_eq!(tx.get(b"ov/1")?.unwrap().as_slice(), &[0x11; 1500]);
+                assert_eq!(tx.get(b"ov/2")?.unwrap().as_slice(), &[0x22; 1500]);
+                tx.put(b"cow/after", b"ok")
+            })
+            .unwrap();
+        cow_finished_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    while !cow_started.load(std::sync::atomic::Ordering::Acquire) {
+        thread::yield_now();
+    }
+    thread::sleep(std::time::Duration::from_millis(15));
+    assert!(!cow_finished.load(std::sync::atomic::Ordering::Acquire));
+
+    // A brand-new overlay session queues behind the waiting CoW writer and times out if bounded.
+    assert!(matches!(
+        store.begin_overlay_write_wait(std::time::Duration::from_millis(20)),
+        Err(ref err) if Store::is_raw_writer_contention(err)
+    ));
+
+    // Existing guards commit via commit_kv_ops_with_guard / commit_kv_ops without starving or
+    // deadlocking on the hard-threshold flush!
+    store
+        .commit_kv_ops_with_guard(
+            &g1,
+            &[KvOp::Put(b"ov/1", &[0x11; 1500])],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    drop(g1);
+    assert!(!cow_finished.load(std::sync::atomic::Ordering::Acquire));
+
+    g2.commit_kv_ops(
+        &[KvOp::Put(b"ov/2", &[0x22; 1500])],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )
+    .unwrap();
+    cow_handle.join().unwrap();
+    assert!(cow_finished.load(std::sync::atomic::Ordering::Acquire));
+
+    // While an external CoW Transaction is open, overlay sessions cannot enter.
+    let tx = store
+        .begin_write_wait(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(matches!(
+        store.begin_overlay_write_wait(std::time::Duration::from_millis(20)),
+        Err(ref err) if Store::is_raw_writer_contention(err)
+    ));
+    tx.abort().unwrap();
+
+    assert_eq!(store.get(b"cow/after").unwrap().unwrap().as_slice(), b"ok");
+}

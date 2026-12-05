@@ -7,7 +7,7 @@ use super::{
     DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
 };
 use crate::{
-    Limits, Result,
+    Error, Limits, Result,
     device::Group,
     transaction::{Store, fenced, reserve_working},
     tree::{self, Mutation, Tree},
@@ -103,6 +103,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
+        let _guard = self.begin_overlay_write_wait(DEFAULT_FLUSH_WAIT)?;
         let _pause = self
             .inner
             .delta_overlay
@@ -112,7 +113,19 @@ impl Store {
         self.flush_overlay_state(&mut state)
     }
 
-    pub(crate) fn flush_delta_overlay_if_pending(&self, nonblocking: bool) -> Result<()> {
+    pub(crate) fn with_paused_bg_flush<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _pause = self
+            .inner
+            .delta_overlay
+            .bg_flush
+            .pause_and_wait(&self.inner)?;
+        operation()
+    }
+
+    pub(crate) fn flush_delta_overlay_under_writer(&self, nonblocking: bool) -> Result<()> {
         if !self.inner.delta_overlay.has_pending() {
             return Ok(());
         }
@@ -124,10 +137,18 @@ impl Store {
                 return Err(Store::raw_writer_contention(Store::RAW_WRITER_BUSY));
             }
             if !state.is_empty() {
-                self.flush_overlay_state(&mut state)?;
+                self.flush_overlay_state_inner(&mut state, false)?;
             }
         } else {
-            self.flush_delta_overlay()?;
+            let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
+            if state.flushing.is_some() {
+                return Err(Error::Conflict(
+                    "background overlay flush active while paused".into(),
+                ));
+            }
+            if !state.is_empty() {
+                self.flush_overlay_state_inner(&mut state, false)?;
+            }
         }
         Ok(())
     }
@@ -151,6 +172,14 @@ impl Store {
         &self,
         state: &mut DeltaOverlayState,
     ) -> Result<OverlayFlushStats> {
+        self.flush_overlay_state_inner(state, true)
+    }
+
+    fn flush_overlay_state_inner(
+        &self,
+        state: &mut DeltaOverlayState,
+        acquire_flush_permit: bool,
+    ) -> Result<OverlayFlushStats> {
         if state.is_empty() {
             return Ok(OverlayFlushStats {
                 flushed_ops: 0,
@@ -169,6 +198,7 @@ impl Store {
         let generation = self.commit_overlay_iter(
             OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
             flushed_ops,
+            acquire_flush_permit,
         )?;
         self.settle_after_tree_commit(|| state.clear_after_flush())?;
         self.publish_overlay_state(state);
@@ -184,7 +214,7 @@ impl Store {
         runs: &[Arc<OverlayMap>],
         unique_entries: usize,
     ) -> Result<u64> {
-        self.commit_overlay_iter(OverlayRawIter::from_runs(runs), unique_entries)
+        self.commit_overlay_iter(OverlayRawIter::from_runs(runs), unique_entries, true)
     }
 
     /// Settle the in-memory overlay and its WAL once flushed entries reached the
@@ -212,6 +242,7 @@ impl Store {
         &self,
         entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
         unique_entries: usize,
+        acquire_flush_permit: bool,
     ) -> Result<u64> {
         let limits = self.limits();
         let max_chunk_bytes =
@@ -226,21 +257,30 @@ impl Store {
             max_chunk_ops,
             max_chunk_bytes,
             |chunk| {
-                last_generation = self.commit_overlay_chunk_adaptive(chunk)?;
+                last_generation =
+                    self.commit_overlay_chunk_adaptive(chunk, acquire_flush_permit)?;
                 Ok(())
             },
         )?;
         Ok(last_generation)
     }
 
-    fn commit_overlay_chunk_adaptive(&self, chunk: &[Mutation<'_>]) -> Result<u64> {
-        let tx = self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?;
+    fn commit_overlay_chunk_adaptive(
+        &self,
+        chunk: &[Mutation<'_>],
+        acquire_flush_permit: bool,
+    ) -> Result<u64> {
+        let tx = if acquire_flush_permit {
+            self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?
+        } else {
+            self.open_transaction_under_writer()?
+        };
         match tx.commit_overlay_batch(chunk) {
             Ok(gen_num) => Ok(gen_num),
             Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {
                 let mid = chunk.len() / 2;
-                self.commit_overlay_chunk_adaptive(&chunk[..mid])?;
-                self.commit_overlay_chunk_adaptive(&chunk[mid..])
+                self.commit_overlay_chunk_adaptive(&chunk[..mid], acquire_flush_permit)?;
+                self.commit_overlay_chunk_adaptive(&chunk[mid..], acquire_flush_permit)
             }
             Err(err) => Err(err),
         }
