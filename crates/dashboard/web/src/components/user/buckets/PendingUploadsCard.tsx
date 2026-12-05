@@ -1,6 +1,7 @@
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
-import { Trash2 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Trash2, UploadCloud } from 'lucide-react';
+import { t } from '@/lib/i18n';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -64,27 +65,27 @@ export function PendingUploadsCard({
                 {byteText(sess.source.size)}
               </TableCell>
               <TableCell className="text-right">
-                <div className="inline-flex items-center gap-1">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setResumeSessionTarget(sess);
-                      resumeInputRef.current?.click();
-                    }}
-                  >
-                    Resume
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-muted hover:text-danger-strong"
-                    onClick={() => void onDiscardUpload(sess)}
-                    aria-label={`Discard upload ${sess.path}`}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+                <RowActions
+                  rowLabel={sess.path}
+                  inline={[
+                    {
+                      label: t('op.resume'),
+                      ariaLabel: `Resume upload ${sess.path}`,
+                      icon: UploadCloud,
+                      onClick: () => {
+                        setResumeSessionTarget(sess);
+                        resumeInputRef.current?.click();
+                      },
+                    },
+                    {
+                      label: t('op.discard'),
+                      ariaLabel: `Discard upload ${sess.path}`,
+                      icon: Trash2,
+                      danger: true,
+                      onClick: () => void onDiscardUpload(sess),
+                    },
+                  ]}
+                />
               </TableCell>
             </TableRow>
           ))}

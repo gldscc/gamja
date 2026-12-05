@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -115,13 +116,11 @@ export function TableListCard({
                 className="pl-8 text-xs"
               />
             </div>
-            <Button variant="primary" size="sm" onClick={onOpenCreate}>
-              <Plus className="h-3.5 w-3.5" />
-              <span>New table</span>
+            <Button variant="primary" size="sm" onClick={onOpenCreate} icon={Plus}>
+              New table
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => void onRefresh()} disabled={loading}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t('nav.refresh', undefined, locale)}</span>
+            <Button variant="secondary" size="sm" onClick={() => void onRefresh()} disabled={loading} icon={RefreshCw}>
+              {t('nav.refresh', undefined, locale)}
             </Button>
           </div>
         </CardHeader>
@@ -172,15 +171,13 @@ export function TableListCard({
                     {compact(tbl.metrics.item_count)} / {byteText(tbl.metrics.total_bytes)}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-7 w-7 text-muted hover:text-danger-strong"
-                      onClick={() => setDeleteTableTarget(tbl)}
+                    <IconButton
+                      icon={Trash2}
+                      label={t('user.delete', undefined, locale)}
                       aria-label={`Delete table ${tbl.name}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                      onClick={() => setDeleteTableTarget(tbl)}
+                      className="hover:bg-danger-bg hover:text-danger-strong"
+                    />
                   </TableCell>
                 </TableRow>
               ))

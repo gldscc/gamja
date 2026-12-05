@@ -42,8 +42,9 @@ export function StaleNotice({ error, subject, updatedAt, onRetry, retrying, clas
           onClick={onRetry}
           disabled={retrying}
           className="ml-auto h-6 text-warn-strong hover:bg-warn-line/40 hover:text-warn-strong"
+          icon={RotateCw}
+          loading={retrying}
         >
-          <RotateCw className={cn('h-3 w-3', retrying && 'animate-spin')} />
           {t('state.try_again')}
         </Button>
       )}

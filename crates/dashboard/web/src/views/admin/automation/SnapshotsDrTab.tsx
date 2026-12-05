@@ -66,9 +66,8 @@ export function SnapshotsDrTab({
       <Card>
         <CardHeader className="flex-wrap">
           <CardTitle>Snapshot Schedules & Incremental DR</CardTitle>
-          <Button size="sm" variant="primary" onClick={() => setSheetOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add Schedule</span>
+          <Button size="sm" variant="primary" onClick={() => setSheetOpen(true)} icon={Plus}>
+            Add Schedule
           </Button>
         </CardHeader>
         <div className="overflow-hidden">

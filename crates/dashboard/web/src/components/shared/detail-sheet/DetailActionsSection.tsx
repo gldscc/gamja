@@ -1,3 +1,4 @@
+import { ArrowDownToLine, Ban, CircleCheck, Recycle, ScanSearch, Shrink, Split } from 'lucide-react';
 import type * as React from 'react';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
@@ -40,21 +41,21 @@ export function DetailActionsSection({
           variant="secondary"
           size="sm"
           onClick={() => onNodeAction('node_drain', target.agent.node_id)}
-        >
+         icon={ArrowDownToLine}>
           {t('cluster.drain')}
         </Button>
         <Button
           variant="secondary"
           size="sm"
           onClick={() => onNodeAction('gc_trigger', target.agent.node_id)}
-        >
+         icon={Recycle}>
           {t('cluster.gc')}
         </Button>
         <Button
           variant="secondary"
           size="sm"
           onClick={() => onNodeAction('scrub', target.agent.node_id)}
-        >
+         icon={ScanSearch}>
           {t('cluster.scrub')}
         </Button>
         <Button
@@ -66,7 +67,7 @@ export function DetailActionsSection({
               target.agent.node_id,
             )
           }
-        >
+         icon={target.agent.node_state === 'cordoned' ? CircleCheck : Ban}>
           {target.agent.node_state === 'cordoned' ? t('cluster.uncordon') : t('cluster.cordon')}
         </Button>
       </ActionBox>
@@ -77,10 +78,10 @@ export function DetailActionsSection({
     const targetId = target.nodeId || formatDeviceLabel(target.device.id);
     return (
       <ActionBox>
-        <Button variant="secondary" size="sm" onClick={() => onNodeAction('gc_trigger', targetId)}>
+        <Button variant="secondary" size="sm" onClick={() => onNodeAction('gc_trigger', targetId)} icon={Recycle}>
           {t('cluster.gc')}
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => onNodeAction('scrub', targetId)}>
+        <Button variant="secondary" size="sm" onClick={() => onNodeAction('scrub', targetId)} icon={ScanSearch}>
           {t('cluster.scrub')}
         </Button>
       </ActionBox>
@@ -94,7 +95,7 @@ export function DetailActionsSection({
           variant="secondary"
           size="sm"
           onClick={() => onTableAction('table_split_partition', target.table)}
-        >
+         icon={Split}>
           {t('tables.split')}
         </Button>
         {target.table.vector_indexes.length > 0 && (
@@ -102,7 +103,7 @@ export function DetailActionsSection({
             variant="secondary"
             size="sm"
             onClick={() => onTableAction('table_compact_vectors', target.table)}
-          >
+           icon={Shrink}>
             {t('tables.compact')}
           </Button>
         )}

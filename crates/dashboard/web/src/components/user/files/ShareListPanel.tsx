@@ -3,6 +3,7 @@ import { ChevronRight, FolderOpen, Plus, RefreshCw, Search, Trash2 } from 'lucid
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -96,9 +97,8 @@ export function ShareListPanel({
               />
             </div>
             {canCreateShare && (
-              <Button variant="primary" size="sm" onClick={() => setCreateShareOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t('user.new_share', undefined, locale)}</span>
+              <Button variant="primary" size="sm" onClick={() => setCreateShareOpen(true)} icon={Plus}>
+                {t('user.new_share', undefined, locale)}
               </Button>
             )}
             <Button
@@ -106,9 +106,9 @@ export function ShareListPanel({
               size="sm"
               onClick={() => void onRefresh()}
               disabled={loadingShares}
+              icon={RefreshCw}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t('nav.refresh', undefined, locale)}</span>
+              {t('nav.refresh', undefined, locale)}
             </Button>
           </div>
         </CardHeader>
@@ -165,15 +165,13 @@ export function ShareListPanel({
                     </TableCell>
                     <TableCell className="text-right">
                       {rec?.can_delete && (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 text-muted hover:text-danger-strong"
-                          onClick={() => setDeleteShareTarget(rec)}
+                        <IconButton
+                          icon={Trash2}
+                          label={t('user.delete', undefined, locale)}
                           aria-label={`Delete share ${share.name}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
+                          onClick={() => setDeleteShareTarget(rec)}
+                          className="hover:bg-danger-bg hover:text-danger-strong"
+                        />
                       )}
                     </TableCell>
                   </TableRow>

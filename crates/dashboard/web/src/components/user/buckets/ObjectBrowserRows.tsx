@@ -1,5 +1,5 @@
 import { ChevronRight, Download, Files, Folder, Link2, Trash2 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { TableCell, TableRow } from '@/components/ui/table';
 import { byteText, formatUnixUtc } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -82,36 +82,26 @@ export function ObjectBrowserRows({
                     <Download className="h-3.5 w-3.5" />
                   </a>
                 )}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-muted hover:text-ink"
-                  onClick={() => onCopyObject(row.obj)}
+                <IconButton
+                  icon={Files}
+                  label={t('user.copy', undefined, locale)}
                   aria-label={`Copy ${row.obj.key}`}
-                  title={t('user.copy', undefined, locale)}
-                >
-                  <Files className="h-3.5 w-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-muted hover:text-ink"
-                  onClick={() => onPresignObject(row.obj)}
+                  onClick={() => onCopyObject(row.obj)}
+                />
+                <IconButton
+                  icon={Link2}
+                  label={t('user.presign', undefined, locale)}
                   aria-label={`Presign ${row.obj.key}`}
-                  title={t('user.presign', undefined, locale)}
-                >
-                  <Link2 className="h-3.5 w-3.5" />
-                </Button>
+                  onClick={() => onPresignObject(row.obj)}
+                />
                 {row.obj.can_delete && (
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-muted hover:text-danger-strong"
-                    onClick={() => onDeleteObject(row.obj)}
+                  <IconButton
+                    icon={Trash2}
+                    label={t('user.delete', undefined, locale)}
                     aria-label={`Delete ${row.obj.key}`}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                    onClick={() => onDeleteObject(row.obj)}
+                    className="hover:bg-danger-bg hover:text-danger-strong"
+                  />
                 )}
               </div>
             </TableCell>

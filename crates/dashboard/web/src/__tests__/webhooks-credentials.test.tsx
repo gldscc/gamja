@@ -90,7 +90,8 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     expect(await screen.findByText('Test queued/failed for Ingest Hook.')).toBeInTheDocument();
 
     // Delete hook
-    await user.click(screen.getByRole('button', { name: 'Delete Ingest Hook' }));
+    await user.click(await screen.findByRole('button', { name: 'More actions: Ingest Hook' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete Ingest Hook' }));
     await waitFor(() =>
       expect(api.deleteUserWebhook).toHaveBeenCalledWith('hook-1', 'csrf-user'),
     );

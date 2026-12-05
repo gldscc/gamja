@@ -1,3 +1,4 @@
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -48,13 +49,11 @@ export function TableCard({
       <CardHeader className="flex-wrap">
         <CardTitle>{t('user.webhooks', undefined, locale)}</CardTitle>
         <div className="flex items-center gap-2">
-          <Button variant="primary" size="sm" onClick={onAddClick}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add webhook</span>
+          <Button variant="primary" size="sm" onClick={onAddClick} icon={Plus}>
+            Add webhook
           </Button>
-          <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t('nav.refresh', undefined, locale)}</span>
+          <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading} icon={RefreshCw}>
+            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </CardHeader>
@@ -98,27 +97,27 @@ export function TableCard({
                   />
                 </TableCell>
                 <TableCell className="text-right">
-                  <div className="inline-flex items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busyHookId === h.id}
-                      onClick={() => onTest(h)}
-                    >
-                      <Play className="h-3 w-3" />
-                      <span>Test</span>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={busyHookId === h.id}
-                      onClick={() => onDelete(h)}
-                      aria-label={`Delete ${h.name}`}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                      <span>{t('user.delete', undefined, locale)}</span>
-                    </Button>
-                  </div>
+                  <RowActions
+                    rowLabel={h.name}
+                    inline={[
+                      {
+                        label: t('op.test', undefined, locale),
+                        icon: Play,
+                        disabled: busyHookId === h.id,
+                        onClick: () => onTest(h),
+                      },
+                    ]}
+                    menu={[
+                      {
+                        label: t('user.delete', undefined, locale),
+                        ariaLabel: `Delete ${h.name}`,
+                        icon: Trash2,
+                        danger: true,
+                        disabled: busyHookId === h.id,
+                        onClick: () => onDelete(h),
+                      },
+                    ]}
+                  />
                 </TableCell>
               </TableRow>
             ))

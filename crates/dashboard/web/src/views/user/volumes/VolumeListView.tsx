@@ -94,9 +94,8 @@ export function VolumeListView({
                 className="pl-8 text-xs"
               />
             </div>
-            <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t('nav.refresh', undefined, locale)}</span>
+            <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading} icon={RefreshCw}>
+              {t('nav.refresh', undefined, locale)}
             </Button>
           </div>
         </CardHeader>

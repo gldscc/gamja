@@ -1,9 +1,10 @@
 import * as React from 'react';
-import { ChevronRight, Copy, Layers, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Layers, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -89,7 +90,7 @@ export function RepositoryImagesView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)}>
+          <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
             {t('user.registry', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
@@ -101,18 +102,18 @@ export function RepositoryImagesView({
             variant="outline"
             size="sm"
             onClick={() => onOpenMount(selectedRepo, sampleTag)}
+            icon={Layers}
           >
-            <Layers className="h-3.5 w-3.5" />
-            <span>{t('projections.mount_action', undefined, locale)}</span>
+            {t('projections.mount_action', undefined, locale)}
           </Button>
           <Button
             variant="secondary"
             size="sm"
             onClick={() => void onRefresh()}
             disabled={loadingImages}
+            icon={RefreshCw}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t('nav.refresh', undefined, locale)}</span>
+            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>
@@ -168,15 +169,13 @@ export function RepositoryImagesView({
                   </TableCell>
                   <TableCell className="text-right">
                     {repoImagesData?.can_delete && (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-muted hover:text-danger-strong"
-                        onClick={() => onSetDeleteTarget(img)}
+                      <IconButton
+                        icon={Trash2}
+                        label={t('user.delete', undefined, locale)}
                         aria-label={`Delete ${img.reference}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                        onClick={() => onSetDeleteTarget(img)}
+                        className="hover:bg-danger-bg hover:text-danger-strong"
+                      />
                     )}
                   </TableCell>
                 </TableRow>
@@ -233,9 +232,9 @@ export function RepositoryImagesView({
                         toast(`Copied docker ${(item.label ?? '').toLowerCase()} command.`),
                     })
                   }
+                  icon={Copy}
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy</span>
+                  Copy
                 </Button>
               </div>
               <pre className="overflow-x-auto font-code text-2xs text-ink">

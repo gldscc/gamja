@@ -1,9 +1,10 @@
+import { t } from '@/lib/i18n';
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
-import { Search } from 'lucide-react';
+import { Search, Shrink, Split } from 'lucide-react';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -143,35 +144,36 @@ export function TablesVectorTab({
                         className="inline-flex items-center gap-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            onTriggerAdminOp({
-                              action: 'table_split_partition',
-                              table: tbl.name,
-                              partition_id: tbl.partitions[0]?.partition_id ?? 1,
-                              expected_epoch: tbl.directory_epoch,
-                            })
-                          }
-                        >
-                          Split
-                        </Button>
-                        {tbl.vector_indexes.length > 0 && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() =>
-                              onTriggerAdminOp({
-                                action: 'table_compact_vectors',
-                                table: tbl.name,
-                                index_name: tbl.vector_indexes[0].name,
-                              })
-                            }
-                          >
-                            Compact
-                          </Button>
-                        )}
+                        <RowActions
+                          rowLabel={tbl.name}
+                          menu={[
+                            {
+                              label: t('op.split'),
+                              icon: Split,
+                              onClick: () =>
+                                onTriggerAdminOp({
+                                  action: 'table_split_partition',
+                                  table: tbl.name,
+                                  partition_id: tbl.partitions[0]?.partition_id ?? 1,
+                                  expected_epoch: tbl.directory_epoch,
+                                }),
+                            },
+                            ...(tbl.vector_indexes.length > 0
+                              ? [
+                                  {
+                                    label: t('op.compact'),
+                                    icon: Shrink,
+                                    onClick: () =>
+                                      onTriggerAdminOp({
+                                        action: 'table_compact_vectors',
+                                        table: tbl.name,
+                                        index_name: tbl.vector_indexes[0].name,
+                                      }),
+                                  },
+                                ]
+                              : []),
+                          ]}
+                        />
                       </div>
                     </TableCell>
                   </TableRow>

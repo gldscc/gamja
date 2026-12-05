@@ -174,8 +174,13 @@ export function GuardedAdminDialog({
 
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{t('op.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant="danger" disabled={!canSubmit} onClick={handleConfirm}>
-            {busy ? 'Executing...' : t('op.execute')}
+          <AlertDialogAction
+            variant="danger"
+            disabled={!canSubmit}
+            loading={busy}
+            onClick={handleConfirm}
+          >
+            {t('op.execute')}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

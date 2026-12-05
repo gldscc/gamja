@@ -74,9 +74,9 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
           variant="primary"
           disabled={dlq.length === 0 || replayingAll}
           onClick={() => void handleReplayAll()}
+          icon={RotateCcw}
         >
-          <RotateCcw className="h-3.5 w-3.5" />
-          <span>{replayingAll ? 'Replaying All...' : 'Replay All'}</span>
+          {replayingAll ? 'Replaying All...' : 'Replay All'}
         </Button>
       </CardHeader>
       <div className="overflow-hidden">
@@ -118,7 +118,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
                       variant="secondary"
                       disabled={busyDlqId === entry.entry_id || replayingAll}
                       onClick={() => void handleReplayOne(entry.entry_id)}
-                    >
+                     icon={RotateCcw}>
                       Replay
                     </Button>
                   </TableCell>

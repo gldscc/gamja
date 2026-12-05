@@ -52,9 +52,9 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
             onClick={() =>
               void copy(mountCmd, { onSuccess: () => toast('Mount command copied.') })
             }
+            icon={Copy}
           >
-            <Copy className="h-3.5 w-3.5" />
-            <span>Copy</span>
+            Copy
           </Button>
         </CardHeader>
         <CardContent>
@@ -80,13 +80,12 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
                   onSuccess: () => toast('WebDAV mount snippet copied.', 'success'),
                 });
               }}
+              icon={Copy}
             >
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy Mount</span>
+              Copy Mount
             </Button>
-            <Button variant="secondary" size="sm" onClick={() => void handleIssueDavCredentials()}>
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>Issue Password</span>
+            <Button variant="secondary" size="sm" onClick={() => void handleIssueDavCredentials()} icon={KeyRound}>
+              Issue Password
             </Button>
           </div>
         </CardHeader>
@@ -107,7 +106,7 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
                       onSuccess: () => toast('Password copied.'),
                     })
                   }
-                >
+                 icon={Copy}>
                   Copy
                 </Button>
               </div>

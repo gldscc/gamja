@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/notifications';
 import { CreateTableSheet } from '@/components/user/tables/CreateTableSheet';
@@ -183,7 +183,7 @@ export function UserTablesView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={() => onSelectTableName(null)}>
+          <Button variant="secondary" size="sm" onClick={() => onSelectTableName(null)} icon={ArrowLeft}>
             {t('user.tables', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
@@ -195,9 +195,9 @@ export function UserTablesView({
           size="sm"
           onClick={() => void loadItems(activeTable.name, itemMode, queryPk, querySk)}
           disabled={itemsLoading}
+          icon={RefreshCw}
         >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>{t('nav.refresh', undefined, locale)}</span>
+          {t('nav.refresh', undefined, locale)}
         </Button>
       </div>
 

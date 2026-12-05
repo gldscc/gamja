@@ -1,4 +1,4 @@
-import { RefreshCw, ShieldCheck } from 'lucide-react';
+import { Recycle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { ExtendedErasureStatus } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
@@ -93,9 +93,9 @@ export function ErasureAndTiersSection({
                 target_node_id: primaryNodeId,
               })
             }
+            icon={RefreshCw}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Trigger Scrub & Reconcile</span>
+            Trigger Scrub & Reconcile
           </Button>
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
@@ -146,7 +146,7 @@ export function ErasureAndTiersSection({
                   dry_run: false,
                 })
               }
-            >
+             icon={Recycle}>
               Trigger GC
             </Button>
           </div>

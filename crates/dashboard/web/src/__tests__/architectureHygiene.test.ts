@@ -181,6 +181,12 @@ const FIXED_BOTTOM_OVERLAY_RE = /\bfixed\b[^'"`\n]*\bbottom-|\bbottom-[^'"`\n]*\
 // Monospace goes through the semantic `font-code` utility (IDs, keys, paths, hashes, code);
 // numbers use the sans face with `tabular-nums`.
 const RAW_MONO_FONT_RE = /\bfont-mono(?:-gamja)?\b/;
+// Buttons own their icon and busy state: `icon={Icon}` and `loading`, never a hand-placed
+// child icon or a swapped "Saving..." label; icon-only actions go through `IconButton`,
+// which always carries a tooltip and an accessible name.
+const BUSY_LABEL_RE = /['"`][A-Z][a-z]+ing\.\.\.['"`]/;
+const ICON_SIZE_BUTTON_RE = /<Button\b[^<]*?\bsize="icon/;
+const CHILD_ICON_BUTTON_RE = /<Button\b[^<]*?>\s*<[A-Z]\w*\s+className="(?:h-|size-)/;
 const BOTTOM_DOCK_OWNERS = ['components/shared/notifications/', 'components/pilot/'];
 const UNGUARDED_THEN_SET_RE =
   /\.then\s*\(\s*(?:set[A-Z]\w*|\(\s*[A-Za-z_$][\w$]*\s*\)\s*=>\s*set[A-Z]\w*\s*\()/;
@@ -297,6 +303,21 @@ describe('Frontend Architecture Hygiene Guard', () => {
     expect(violations).toEqual([]);
   });
 
+  it('routes button icons, busy states, and icon-only actions through the Button primitives', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      if (!rel.endsWith('.tsx') || rel.startsWith('components/ui/')) continue;
+      const source = readFileSync(file, 'utf8');
+      for (const re of [BUSY_LABEL_RE, ICON_SIZE_BUTTON_RE, CHILD_ICON_BUTTON_RE]) {
+        for (const hit of findLineMatches(source, re)) {
+          violations.push(`${rel}:${hit.line}: ${hit.text}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('keeps fixed bottom overlays inside the notification dock owners', () => {
     const violations: string[] = [];
     for (const file of productionFiles) {
@@ -375,6 +396,16 @@ describe('Frontend Architecture Hygiene Guard', () => {
       findLineMatches("const a = 'font-mono text-xs';\nconst b = 'font-mono-gamja';", RAW_MONO_FONT_RE),
     ).toHaveLength(2);
     expect(findLineMatches("const a = 'font-code tabular-nums';", RAW_MONO_FONT_RE)).toHaveLength(0);
+    expect(findLineMatches("{busy ? 'Saving...' : 'Save'}", BUSY_LABEL_RE)).toHaveLength(1);
+    expect(findLineMatches('<Button loading={busy}>Save</Button>', BUSY_LABEL_RE)).toHaveLength(0);
+    expect(
+      findLineMatches('<Button\n  variant="ghost"\n  size="icon"\n  onClick={() => go()}\n/>', ICON_SIZE_BUTTON_RE),
+    ).toHaveLength(1);
+    expect(findLineMatches('<IconButton icon={Trash2} label="Delete" />', ICON_SIZE_BUTTON_RE)).toHaveLength(0);
+    expect(
+      findLineMatches('<Button onClick={() => go()}>\n  <Plus className="h-3.5 w-3.5" />\n  New\n</Button>', CHILD_ICON_BUTTON_RE),
+    ).toHaveLength(1);
+    expect(findLineMatches('<Button icon={Plus}>New</Button>', CHILD_ICON_BUTTON_RE)).toHaveLength(0);
 
     expect(
       findLineMatches(

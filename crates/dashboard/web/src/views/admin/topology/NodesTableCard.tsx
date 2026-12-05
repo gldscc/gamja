@@ -1,9 +1,10 @@
+import { t } from '@/lib/i18n';
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
-import { Search } from 'lucide-react';
+import { ArrowDownToLine, Ban, CircleCheck, Search } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -184,30 +185,32 @@ export function NodesTableCard({
                         className="inline-flex items-center gap-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            onTriggerAdminOp({
-                              action: isCordoned ? 'node_uncordon' : 'node_cordon',
-                              target_node_id: agent.node_id,
-                            })
-                          }
-                        >
-                          {isCordoned ? 'Uncordon' : 'Cordon'}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() =>
-                            onTriggerAdminOp({
-                              action: 'node_drain',
-                              target_node_id: agent.node_id,
-                            })
-                          }
-                        >
-                          Drain
-                        </Button>
+                        <RowActions
+                          rowLabel={agent.node_id}
+                          inline={[
+                            {
+                              label: t(isCordoned ? 'op.uncordon' : 'op.cordon'),
+                              icon: isCordoned ? CircleCheck : Ban,
+                              onClick: () =>
+                                onTriggerAdminOp({
+                                  action: isCordoned ? 'node_uncordon' : 'node_cordon',
+                                  target_node_id: agent.node_id,
+                                }),
+                            },
+                          ]}
+                          menu={[
+                            {
+                              label: t('op.drain_node'),
+                              icon: ArrowDownToLine,
+                              danger: true,
+                              onClick: () =>
+                                onTriggerAdminOp({
+                                  action: 'node_drain',
+                                  target_node_id: agent.node_id,
+                                }),
+                            },
+                          ]}
+                        />
                       </div>
                     </TableCell>
                   </TableRow>

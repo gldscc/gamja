@@ -231,8 +231,8 @@ export function HookCreateSheet({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
-              {busy ? 'Saving...' : 'Save Hook'}
+            <Button type="submit" variant="primary" loading={busy}>
+              Save Hook
             </Button>
           </SheetFooter>
         </form>

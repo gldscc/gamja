@@ -104,9 +104,8 @@ export function DetailSheet({
             {t('op.cancel')}
           </Button>
           {onAskPilot && (
-            <Button variant="primary" size="sm" onClick={() => onAskPilot(pilotContext)}>
-              <Bot className="h-3.5 w-3.5" />
-              <span>{t('detail.ask_pilot')}</span>
+            <Button variant="primary" size="sm" onClick={() => onAskPilot(pilotContext)} icon={Bot}>
+              {t('detail.ask_pilot')}
             </Button>
           )}
         </SheetFooter>

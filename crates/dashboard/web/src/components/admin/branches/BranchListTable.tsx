@@ -1,8 +1,8 @@
+import { RowActions } from '@/components/shared/RowActions';
 import { GitCompare, GitMerge, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { Button } from '@/components/ui/button';
 import {
   Table,
   TableBody,
@@ -74,27 +74,24 @@ export function BranchListTable({
                   />
                 </TableCell>
                 <TableCell className="text-right">
-                  <div className="inline-flex items-center gap-1.5">
-                    <Button size="sm" variant="outline" onClick={() => onDiff(b)}>
-                      <GitCompare className="h-3.5 w-3.5" />
-                      <span>{t('branches.diff')}</span>
-                    </Button>
-                    {b.status === 'active' && (
-                      <Button size="sm" variant="secondary" onClick={() => onMerge(b)}>
-                        <GitMerge className="h-3.5 w-3.5" />
-                        <span>{t('branches.merge')}</span>
-                      </Button>
-                    )}
-                    <Button
-                      size="icon"
-                      variant="ghost"
-                      className="h-7 w-7 text-muted hover:text-danger-strong"
-                      onClick={() => onDelete(b)}
-                      aria-label={`Delete branch ${b.branch_id}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
+                  <RowActions
+                    rowLabel={b.branch_id}
+                    inline={[
+                      { label: t('branches.diff'), icon: GitCompare, onClick: () => onDiff(b) },
+                      ...(b.status === 'active'
+                        ? [{ label: t('branches.merge'), icon: GitMerge, onClick: () => onMerge(b) }]
+                        : []),
+                    ]}
+                    menu={[
+                      {
+                        label: t('user.delete'),
+                        ariaLabel: `Delete branch ${b.branch_id}`,
+                        icon: Trash2,
+                        danger: true,
+                        onClick: () => onDelete(b),
+                      },
+                    ]}
+                  />
                 </TableCell>
               </TableRow>
             ))

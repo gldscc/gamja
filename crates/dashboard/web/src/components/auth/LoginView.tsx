@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, ChevronRight, ExternalLink, Lock } from 'lucide-react';
+import { AlertCircle, ExternalLink, Lock, LogIn } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -192,11 +192,12 @@ export function LoginView({
                   type="submit"
                   variant="primary"
                   size="lg"
-                  className="w-full justify-between"
-                  disabled={busy || !password}
+                  className="w-full"
+                  disabled={!password}
+                  loading={busy}
+                  icon={LogIn}
                 >
-                  <span>{busy ? 'Signing in...' : t('login.submit', undefined, locale)}</span>
-                  <ChevronRight className="h-4 w-4" />
+                  {t('login.submit', undefined, locale)}
                 </Button>
               </form>
             )}

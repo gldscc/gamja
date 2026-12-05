@@ -43,9 +43,9 @@ export function DlqCard({
           size="sm"
           disabled={dlq.length === 0 || replayingAll}
           onClick={onReplayAll}
+          icon={RotateCcw}
         >
-          <RotateCcw className="h-3.5 w-3.5" />
-          <span>{replayingAll ? 'Replaying All...' : 'Replay All'}</span>
+          {replayingAll ? 'Replaying All...' : 'Replay All'}
         </Button>
       </CardHeader>
 
@@ -87,7 +87,7 @@ export function DlqCard({
                     size="sm"
                     disabled={busyDlqId === entry.entry_id || replayingAll}
                     onClick={() => onReplayOne(entry.entry_id)}
-                  >
+                   icon={RotateCcw}>
                     Replay
                   </Button>
                 </TableCell>

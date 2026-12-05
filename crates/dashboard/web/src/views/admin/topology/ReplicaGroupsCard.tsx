@@ -1,3 +1,4 @@
+import { CircleArrowDown } from 'lucide-react';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -89,7 +90,7 @@ export function ReplicaGroupsCard({
                           expected_term: grp.term,
                         })
                       }
-                    >
+                     icon={CircleArrowDown}>
                       Step Down
                     </Button>
                   </TableCell>

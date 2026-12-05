@@ -1,7 +1,9 @@
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
+import { t } from '@/lib/i18n';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -110,9 +112,9 @@ export function TableItemsPanel({
               size="sm"
               onClick={() => void onRunQuery()}
               disabled={itemsLoading}
+              icon={Play}
             >
-              <Play className="h-3.5 w-3.5" />
-              <span>Run</span>
+              Run
             </Button>
             <Button
               variant="primary"
@@ -129,9 +131,9 @@ export function TableItemsPanel({
                 setItemJson(JSON.stringify(seed, null, 2));
                 setItemEditorOpen(true);
               }}
+              icon={Plus}
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span>PutItem</span>
+              PutItem
             </Button>
           </div>
         </CardHeader>
@@ -163,30 +165,29 @@ export function TableItemsPanel({
                       {JSON.stringify(item)}
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            setItemEditorMode('update');
-                            setEditingKey(keyObj);
-                            setItemJson(JSON.stringify(item, null, 2));
-                            setItemEditorOpen(true);
-                          }}
-                        >
-                          <FileJson className="h-3.5 w-3.5" />
-                          <span>Edit</span>
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7 text-muted hover:text-danger-strong"
-                          onClick={() => setDeleteItemTarget(item)}
-                          aria-label="Delete item"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
+                      <RowActions
+                        rowLabel={formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
+                        inline={[
+                          {
+                            label: t('op.edit', undefined, locale),
+                            ariaLabel: 'Edit item',
+                            icon: FileJson,
+                            onClick: () => {
+                              setItemEditorMode('update');
+                              setEditingKey(keyObj);
+                              setItemJson(JSON.stringify(item, null, 2));
+                              setItemEditorOpen(true);
+                            },
+                          },
+                          {
+                            label: t('user.delete', undefined, locale),
+                            ariaLabel: 'Delete item',
+                            icon: Trash2,
+                            danger: true,
+                            onClick: () => setDeleteItemTarget(item),
+                          },
+                        ]}
+                      />
                     </TableCell>
                   </TableRow>
                 );

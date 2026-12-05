@@ -56,13 +56,9 @@ export function ScimProvisioningCard({
                 variant="secondary"
                 size="sm"
                 onClick={() => onCopy('scim-url', scim.scim_endpoint)}
+                icon={copiedKey === 'scim-url' ? Check : Copy}
               >
-                {copiedKey === 'scim-url' ? (
-                  <Check className="h-3.5 w-3.5" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                <span>Copy</span>
+                Copy
               </Button>
             </div>
           </div>
@@ -79,11 +75,11 @@ export function ScimProvisioningCard({
                 type="button"
                 variant="secondary"
                 size="sm"
-                disabled={rotateBusy}
                 onClick={onRotate}
+                icon={KeyRound}
+                loading={rotateBusy}
               >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>{rotateBusy ? 'Rotating...' : 'Rotate Token'}</span>
+                Rotate Token
               </Button>
             </div>
           </div>
@@ -100,13 +96,9 @@ export function ScimProvisioningCard({
               size="sm"
               variant="secondary"
               onClick={() => onCopy('scim-tok', rotatedToken)}
+              icon={copiedKey === 'scim-tok' ? Check : Copy}
             >
-              {copiedKey === 'scim-tok' ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              <span>Copy Token</span>
+              Copy Token
             </Button>
           </div>
         )}
@@ -115,10 +107,10 @@ export function ScimProvisioningCard({
           <Button
             variant="primary"
             size="sm"
-            disabled={saving}
             onClick={onSave}
+            loading={saving}
           >
-            <span>{saving ? 'Saving...' : 'Save'}</span>
+            Save
           </Button>
         </div>
       </CardContent>

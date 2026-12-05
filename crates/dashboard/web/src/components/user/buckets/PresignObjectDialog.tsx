@@ -142,9 +142,9 @@ export function PresignObjectDialog({
                       onSuccess: () => toast('Presigned URL copied.', 'success'),
                     })
                   }
+                  icon={Copy}
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copy URL</span>
+                  Copy URL
                 </Button>
               </div>
               <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-code text-2xs text-ink">
@@ -157,8 +157,8 @@ export function PresignObjectDialog({
             <Button variant="secondary" onClick={() => onTargetChange(null)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
-              {busy ? 'Generating...' : 'Generate URL'}
+            <Button type="submit" variant="primary" loading={busy}>
+              Generate URL
             </Button>
           </DialogFooter>
         </form>

@@ -140,9 +140,8 @@ export function VectorQueryForm({
         </div>
 
         <div className="flex items-end">
-          <Button type="submit" variant="primary" className="w-full" disabled={vecBusy}>
-            <Play className="h-3.5 w-3.5" />
-            <span>{vecBusy ? 'Running...' : 'Run Search'}</span>
+          <Button type="submit" variant="primary" className="w-full" icon={Play} loading={vecBusy}>
+            Run Search
           </Button>
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { CircleX } from 'lucide-react';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -73,7 +74,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
                           token_id: tok.token_id,
                         })
                       }
-                    >
+                     icon={CircleX}>
                       Revoke
                     </Button>
                   </TableCell>

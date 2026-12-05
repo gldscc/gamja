@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Copy } from 'lucide-react';
+import { Copy, Search } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
@@ -116,7 +116,7 @@ export function ObjectBrowserPanel({
               aria-label="Key prefix"
               className="w-56 font-code text-xs"
             />
-            <Button type="submit" variant="secondary" size="sm">
+            <Button type="submit" variant="secondary" size="sm" icon={Search}>
               Search
             </Button>
           </form>
@@ -172,9 +172,9 @@ export function ObjectBrowserPanel({
                 const cmd = `aws --endpoint-url '${s3Endpoint}' s3 ls 's3://${selectedBucket}/'`;
                 void copy(cmd, { onSuccess: () => toast('Copied AWS CLI command.') });
               }}
+              icon={Copy}
             >
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy</span>
+              Copy
             </Button>
           </CardHeader>
           <CardContent>

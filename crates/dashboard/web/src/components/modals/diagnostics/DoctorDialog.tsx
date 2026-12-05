@@ -157,9 +157,8 @@ export function DoctorDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="secondary" size="sm" onClick={() => void runDiagnostics()} disabled={loading}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Re-run</span>
+          <Button variant="secondary" size="sm" onClick={() => void runDiagnostics()} disabled={loading} icon={RefreshCw}>
+            Re-run
           </Button>
           <Button variant="primary" size="sm" onClick={() => onOpenChange(false)}>
             Close

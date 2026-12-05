@@ -105,9 +105,8 @@ export function BranchPanel({
               <SelectItem value="namespace">Namespace</SelectItem>
             </SelectContent>
           </Select>
-          <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>{t('branches.new')}</span>
+          <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)} icon={Plus}>
+            {t('branches.new')}
           </Button>
         </div>
       </CardHeader>

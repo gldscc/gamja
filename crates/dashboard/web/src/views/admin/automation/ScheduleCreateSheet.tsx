@@ -132,8 +132,8 @@ export function ScheduleCreateSheet({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
-              {busy ? 'Saving...' : 'Save Schedule'}
+            <Button type="submit" variant="primary" loading={busy}>
+              Save Schedule
             </Button>
           </SheetFooter>
         </form>
