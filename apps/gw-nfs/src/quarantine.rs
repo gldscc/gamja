@@ -122,6 +122,16 @@ impl<F: FilesMetaPort> FilesMetaPort for QuarantineFilesDecorator<F> {
         self.inner.readdir(directory, after_cookie, limit)
     }
 
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        self.ensure_not_quarantined(false)?;
+        self.inner.readdir_plus(directory, after_cookie, limit)
+    }
+
     fn readdir_names(
         &self,
         directory: u64,
@@ -414,6 +424,7 @@ mod tests {
         q.set_block_reads(true);
         assert_eq!(d.getattr(2), Err(FilesError::Permission));
         assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
+        assert_eq!(d.readdir_plus(1, 0, 8), Err(FilesError::Permission));
 
         q.unquarantine("mallory");
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);

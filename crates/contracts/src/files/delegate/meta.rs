@@ -45,6 +45,7 @@ macro_rules! delegate_files_meta_port {
         $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, lookup);
         $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, parent);
         $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readdir);
+        $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readdir_plus);
         $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readdir_names);
         $crate::delegate_files_meta_port!(@emit [$($seg)::+], $this, $target, { $($prep)* }, readlink);
     };
@@ -94,6 +95,17 @@ macro_rules! delegate_files_meta_port {
         ) -> $crate::files::FilesResult<$crate::files::DirPage> {
             $($prep)*
             $crate::$($seg)::+::readdir($target, directory, after_cookie, limit)
+        }
+    };
+    (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, readdir_plus) => {
+        fn readdir_plus(
+            &$this,
+            directory: u64,
+            after_cookie: u64,
+            limit: usize,
+        ) -> $crate::files::FilesResult<$crate::files::DirPage> {
+            $($prep)*
+            $crate::$($seg)::+::readdir_plus($target, directory, after_cookie, limit)
         }
     };
     (@emit [$($seg:ident)::+], $this:ident, $target:ident, { $($prep:tt)* }, readdir_names) => {

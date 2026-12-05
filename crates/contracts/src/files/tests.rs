@@ -722,3 +722,141 @@ fn write_group_error_map_error_preserves_classification() {
     assert_eq!(failed, WriteGroupError::Failed { error: 28 });
     assert_eq!(failed.into_error(), 28);
 }
+
+#[test]
+fn dir_entry_attrs_serde_compatibility_and_readdir_plus_forwarding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bare = DirEntry {
+        cookie: 1,
+        name: "alpha".into(),
+        inode: 7,
+        attrs: None,
+    };
+    let bare_json = serde_json::to_string(&bare).unwrap();
+    assert_eq!(bare_json, r#"{"cookie":1,"name":"alpha","inode":7}"#);
+    assert_eq!(serde_json::from_str::<DirEntry>(&bare_json).unwrap(), bare);
+
+    let enriched = DirEntry {
+        attrs: Some(sample_attrs(0o644)),
+        ..bare
+    };
+    let enriched_json = serde_json::to_string(&enriched).unwrap();
+    assert!(enriched_json.contains("\"attrs\""));
+    assert_eq!(
+        serde_json::from_str::<DirEntry>(&enriched_json).unwrap(),
+        enriched
+    );
+
+    struct CountingReadPort {
+        readdir_calls: AtomicUsize,
+        readdir_plus_calls: AtomicUsize,
+    }
+    impl FilesNamespaceReadPort for CountingReadPort {
+        fn export_info(&self) -> FilesResult<FilesExportInfo> {
+            Ok(FilesExportInfo {
+                export_id: [3; 16],
+                root: 1,
+                dataset: 1,
+                write_batch_limit: None,
+            })
+        }
+        fn getattr(&self, _: u64) -> FilesResult<FileAttributes> {
+            Ok(sample_attrs(0o644))
+        }
+        fn lookup(&self, _: u64, _: &str) -> FilesResult<u64> {
+            Ok(7)
+        }
+        fn parent(&self, _: u64) -> FilesResult<u64> {
+            Ok(1)
+        }
+        fn readdir(&self, _: u64, _: u64, _: usize) -> FilesResult<DirPage> {
+            self.readdir_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(DirPage {
+                entries: vec![DirEntry {
+                    cookie: 1,
+                    name: "alpha".into(),
+                    inode: 7,
+                    attrs: None,
+                }],
+                eof: true,
+            })
+        }
+        fn readdir_plus(&self, _: u64, _: u64, _: usize) -> FilesResult<DirPage> {
+            self.readdir_plus_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(DirPage {
+                entries: vec![DirEntry {
+                    cookie: 1,
+                    name: "alpha".into(),
+                    inode: 7,
+                    attrs: Some(sample_attrs(0o644)),
+                }],
+                eof: true,
+            })
+        }
+        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
+            Ok(DirPage::default())
+        }
+        fn readlink(&self, _: u64) -> FilesResult<String> {
+            Err(FilesError::NotFound)
+        }
+    }
+    impl FilesNamespaceWritePort for CountingReadPort {
+        fn create(
+            &self,
+            _: u64,
+            _: &str,
+            _: FileKind,
+            _: &FileSetAttributes,
+            _: Option<[u8; 8]>,
+        ) -> FilesResult<u64> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove_checked(&self, _: u64, _: &str, _: EntryCondition) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename_checked(
+            &self,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: EntryCondition,
+        ) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+    }
+    impl FilesHandlePort for CountingReadPort {
+        fn open(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn close(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+    }
+
+    let composed = Arc::new(ComposedFilesPort::new(CountingReadPort {
+        readdir_calls: AtomicUsize::new(0),
+        readdir_plus_calls: AtomicUsize::new(0),
+    }));
+    let page = FilesMetaPort::readdir_plus(&composed, 1, 0, 16).unwrap();
+    assert_eq!(page.entries[0].attrs, Some(sample_attrs(0o644)));
+    assert_eq!(
+        composed.inner().readdir_plus_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(composed.inner().readdir_calls.load(Ordering::Relaxed), 0);
+}

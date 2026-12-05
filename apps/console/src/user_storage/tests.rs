@@ -318,6 +318,7 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
         cookie,
         name: name.into(),
         inode,
+        attrs: None,
     };
     let f10 = Arc::new(StubFiles {
         dataset: 10,

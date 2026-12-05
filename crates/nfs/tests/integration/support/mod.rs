@@ -317,6 +317,7 @@ impl FileSystem for MemoryFs {
                 cookie: i as u64 + 1,
                 name: name.clone(),
                 inode,
+                attrs: None,
             })
             .collect();
         let eof = entries.last().map_or(after, |e| e.cookie) >= node.children.len() as u64;

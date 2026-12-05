@@ -51,6 +51,10 @@ pub trait FileSystem: Send + Sync + 'static {
     fn parent(&self, inode: u64) -> Result<u64>;
     /// Cookies must be nonzero and stable for an unchanged directory; at most limit entries.
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage>;
+    /// Single-snapshot directory listing that populates `DirEntry::attrs` when available.
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
+        self.readdir(directory, after_cookie, limit)
+    }
     fn create(
         &self,
         directory: u64,

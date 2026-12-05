@@ -130,6 +130,12 @@ impl FileSystem for RemoteExport {
             .map_err(NfsError::from)
     }
 
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
+        self.port
+            .readdir_plus(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
+            .map_err(NfsError::from)
+    }
+
     fn create(
         &self,
         directory: u64,

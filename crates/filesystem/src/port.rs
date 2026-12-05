@@ -45,6 +45,16 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
             .map_err(FilesError::from)
     }
 
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        self.readdir_plus(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
+            .map_err(FilesError::from)
+    }
+
     fn readdir_names(
         &self,
         directory: u64,

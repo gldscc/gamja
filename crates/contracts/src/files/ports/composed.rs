@@ -50,6 +50,14 @@ impl<T: FilesNamespaceReadPort + FilesNamespaceWritePort + FilesHandlePort> File
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
         FilesNamespaceReadPort::readdir(&self.0, directory, after_cookie, limit)
     }
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        FilesNamespaceReadPort::readdir_plus(&self.0, directory, after_cookie, limit)
+    }
     fn readdir_names(
         &self,
         directory: u64,

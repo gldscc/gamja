@@ -36,6 +36,10 @@ pub trait NfsDirectoryRead: Send + Sync + 'static {
     fn parent(&self, inode: u64) -> Result<u64>;
     /// Cookies must be nonzero and stable for an unchanged directory; at most `limit` entries.
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage>;
+    /// Single-snapshot directory listing that populates `DirEntry::attrs` when available.
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
+        self.readdir(directory, after_cookie, limit)
+    }
     fn readlink(&self, inode: u64) -> Result<String>;
 }
 
@@ -176,6 +180,10 @@ impl<T: FileSystem + ?Sized> NfsDirectoryRead for T {
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         FileSystem::readdir(self, directory, after_cookie, limit)
+    }
+
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
+        FileSystem::readdir_plus(self, directory, after_cookie, limit)
     }
 
     fn readlink(&self, inode: u64) -> Result<String> {
@@ -351,6 +359,10 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         NfsDirectoryRead::readdir(&self.0, directory, after_cookie, limit)
+    }
+
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
+        NfsDirectoryRead::readdir_plus(&self.0, directory, after_cookie, limit)
     }
 
     fn create(

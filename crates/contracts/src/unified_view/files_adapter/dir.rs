@@ -76,6 +76,7 @@ impl ProjectedFilesAdapter {
                 cookie: node.inode,
                 name: node.name,
                 inode: node.inode,
+                attrs: None,
             })
             .collect();
         Ok(DirPage { entries, eof })
@@ -133,6 +134,7 @@ impl ProjectedFilesAdapter {
                 cookie,
                 name: node.name,
                 inode: node.inode,
+                attrs: None,
             });
         }
 
@@ -216,6 +218,7 @@ impl ProjectedFilesAdapter {
                 cookie: node.inode,
                 name: node.name,
                 inode: node.inode,
+                attrs: None,
             })
             .collect();
         Ok(DirPage {

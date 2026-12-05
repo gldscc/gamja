@@ -14,6 +14,7 @@ pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirEntry> {
         inode: cursor.read_u64_be()?,
         cookie: cursor.read_u64_be()?,
         name,
+        attrs: None,
     })
 }
 
@@ -91,14 +92,32 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(::model::binary::read_u64_be(&b[..8])?)
     }
     pub fn readdir(&self, inode: u64, after: u64, limit: usize) -> Result<DirPage> {
-        self.require_approval_healthy()?;
+        self.readdir_inner(inode, after, limit, false)
+    }
+
+    pub fn readdir_plus(&self, inode: u64, after: u64, limit: usize) -> Result<DirPage> {
+        self.readdir_inner(inode, after, limit, true)
+    }
+
+    fn readdir_inner(
+        &self,
+        inode: u64,
+        after: u64,
+        limit: usize,
+        include_attrs: bool,
+    ) -> Result<DirPage> {
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
         }
-        if self.node(inode)?.attrs.kind != FileKind::Directory {
+        let (tx, pending) = if include_attrs {
+            self.read_transaction_for_dataset()?
+        } else {
+            self.require_approval_healthy()?;
+            (self.database.begin_read().map_err(backend)?, None)
+        };
+        if self.node_at(&tx, inode)?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
-        let tx = self.database.begin_read().map_err(backend)?;
         let table = tx.open_table(COOKIES).map_err(backend)?;
         let start = block_key(inode, after);
         let mut entries = Vec::with_capacity(limit + 1);
@@ -127,6 +146,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 cookie,
                 name,
                 inode: child,
+                attrs: None,
             });
             if entries.len() > limit {
                 break;
@@ -135,6 +155,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let eof = entries.len() <= limit;
         if !eof {
             entries.pop();
+        }
+        if include_attrs {
+            for entry in &mut entries {
+                entry.attrs = match self.projected_node_ref_at(&tx, entry.inode, pending.as_ref()) {
+                    Ok(node) => Some(node.attrs),
+                    Err(Error::Stale | Error::NotFound) => None,
+                    Err(err) => return Err(err),
+                };
+            }
         }
         Ok(DirPage { entries, eof })
     }

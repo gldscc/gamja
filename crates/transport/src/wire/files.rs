@@ -52,13 +52,15 @@ pub(crate) struct LookupReq {
     pub name: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReaddirReq {
     pub directory: u64,
     pub after_cookie: Option<u64>,
     pub after_name: Option<String>,
     pub limit: usize,
+    #[serde(default)]
+    pub include_attrs: bool,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -107,6 +107,8 @@ pub struct DirEntry {
     pub cookie: u64,
     pub name: String,
     pub inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<FileAttributes>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
