@@ -30,8 +30,9 @@ impl<'a> ErasureReader<'a> {
             acquire_repair_window(&self.store, peers.len() + 1, shard_bytes)?;
         let stores = self.stores.as_map();
         let (peer_bufs, dst_chunk) = scratch.split_for_repair(peers.len(), window_bytes);
-        let mut peer_hashers: Vec<blake3::Hasher> =
-            (0..peers.len()).map(|_| blake3::Hasher::new()).collect();
+        let mut peer_hashers: Vec<Option<blake3::Hasher>> = (0..peers.len())
+            .map(|_| Some(blake3::Hasher::new()))
+            .collect();
         let mut target_hasher = blake3::Hasher::new();
         let mut sink = VerifiedShardBuffer::new(&self.store, shard_bytes)?;
 
@@ -62,7 +63,12 @@ impl<'a> ErasureReader<'a> {
 
         // Verify BLAKE3 of EVERY local peer BEFORE trusting reconstructed bytes.
         let mut any_peer_corrupt = false;
-        for (&peer_idx, hasher) in peers.iter().zip(peer_hashers.iter()) {
+        for (&peer_idx, hasher_slot) in peers.iter().zip(peer_hashers.iter()) {
+            let Some(hasher) = hasher_slot else {
+                tracker.mark_corrupt(peer_idx as u8);
+                any_peer_corrupt = true;
+                continue;
+            };
             let actual = ShardDigest(ChunkId(*hasher.finalize().as_bytes()));
             if actual != manifest.shards[peer_idx].digest {
                 tracker.mark_corrupt(peer_idx as u8);
@@ -84,11 +90,11 @@ impl<'a> ErasureReader<'a> {
 fn fetch_lrc_peer_window(
     ctx: LrcPeerWindow<'_>,
     peer_bufs: &mut [Vec<u8>],
-    peer_hashers: &mut [blake3::Hasher],
+    peer_hashers: &mut [Option<blake3::Hasher>],
     tracker: &mut ReportTracker,
 ) -> Result<bool> {
     if ctx.peers.len() <= 1 {
-        for ((&peer_idx, buf), hasher) in ctx
+        for ((&peer_idx, buf), hasher_slot) in ctx
             .peers
             .iter()
             .zip(peer_bufs.iter_mut())
@@ -110,7 +116,9 @@ fn fetch_lrc_peer_window(
                 buf,
             ) {
                 PeerFetchStatus::Ok => {
-                    hasher.update(buf);
+                    if let Some(hasher) = hasher_slot.as_mut() {
+                        hasher.update(buf);
+                    }
                 }
                 PeerFetchStatus::Corrupt => {
                     tracker.mark_corrupt(peer_idx as u8);
@@ -125,57 +133,56 @@ fn fetch_lrc_peer_window(
         return Ok(true);
     }
 
-    let outcomes: Vec<(usize, Result<PeerFetchStatus>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ctx.peers.len());
-        for ((&peer_idx, buf), hasher) in ctx
-            .peers
-            .iter()
-            .zip(peer_bufs.iter_mut())
-            .zip(peer_hashers.iter_mut())
-        {
-            let placement = &ctx.manifest.shards[peer_idx];
-            let client = ctx.stores.get(&placement.replica).map(Arc::as_ref);
-            let key = ShardKey {
+    let mut jobs = Vec::with_capacity(ctx.peers.len());
+    for (slot, ((&peer_idx, buf), hasher_slot)) in ctx
+        .peers
+        .iter()
+        .zip(peer_bufs.iter_mut())
+        .zip(peer_hashers.iter_mut())
+        .enumerate()
+    {
+        let placement = &ctx.manifest.shards[peer_idx];
+        let hasher = hasher_slot.take().unwrap_or_default();
+        jobs.push(LrcPeerFetchJob {
+            slot,
+            peer_idx,
+            client: ctx.stores.get(&placement.replica).cloned(),
+            key: ShardKey {
                 segment: ctx.manifest.segment,
                 shard_index: peer_idx as u8,
-            };
-            let shard_bytes = ctx.manifest.shard_bytes;
-            let expected_digest = placement.digest;
-            let offset = ctx.offset;
-            let window_len = ctx.window_len;
-            handles.push((
-                peer_idx,
-                scope.spawn(move || {
-                    let status = fetch_peer_range(
-                        client,
-                        key,
-                        offset,
-                        window_len,
-                        shard_bytes,
-                        expected_digest,
-                        buf,
-                    );
-                    if matches!(status, PeerFetchStatus::Ok) {
-                        hasher.update(buf);
-                    }
-                    status
-                }),
-            ));
-        }
-        handles
-            .into_iter()
-            .map(|(peer_idx, handle)| {
-                let res = handle.join().map_err(|_| {
-                    Error::OutcomeUnknown("Tier 2 LRC peer fetch worker panicked".into())
-                });
-                (peer_idx, res)
-            })
-            .collect()
-    });
+            },
+            offset: ctx.offset,
+            window_len: ctx.window_len,
+            shard_bytes: ctx.manifest.shard_bytes,
+            expected_digest: placement.digest,
+            buf: std::mem::take(buf),
+            hasher,
+        });
+    }
+
+    let outcomes = model::exec::global_fanout_pool()
+        .map(jobs, |mut job| {
+            let status = fetch_peer_range(
+                job.client.as_deref(),
+                job.key,
+                job.offset,
+                job.window_len,
+                job.shard_bytes,
+                job.expected_digest,
+                &mut job.buf,
+            );
+            if matches!(status, PeerFetchStatus::Ok) {
+                job.hasher.update(&job.buf);
+            }
+            (job.slot, job.peer_idx, status, job.buf, job.hasher)
+        })
+        .map_err(|_| Error::OutcomeUnknown("Tier 2 LRC peer fetch worker panicked".into()))?;
 
     let mut any_failed = false;
-    for (peer_idx, outcome) in outcomes {
-        match outcome? {
+    for (slot, peer_idx, status, buf, hasher) in outcomes {
+        peer_bufs[slot] = buf;
+        peer_hashers[slot] = Some(hasher);
+        match status {
             PeerFetchStatus::Ok => {}
             PeerFetchStatus::Corrupt => {
                 tracker.mark_corrupt(peer_idx as u8);
@@ -188,4 +195,17 @@ fn fetch_lrc_peer_window(
         }
     }
     Ok(!any_failed)
+}
+
+struct LrcPeerFetchJob {
+    slot: usize,
+    peer_idx: usize,
+    client: Option<Arc<dyn ShardStore>>,
+    key: ShardKey,
+    offset: u64,
+    window_len: usize,
+    shard_bytes: u64,
+    expected_digest: ShardDigest,
+    buf: Vec<u8>,
+    hasher: blake3::Hasher,
 }

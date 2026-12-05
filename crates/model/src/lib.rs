@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod encoding;
 pub mod env;
 pub mod error;
+pub mod exec;
 pub mod fs;
 pub mod hash;
 pub mod hex;
@@ -45,6 +46,7 @@ pub use ring::BoundedRing;
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 pub use error::{Error, ErrorKind, Message, Result};
+pub use exec::{FanoutPool, global_fanout_pool};
 
 /// Cache-friendly stripe chunk size (`64 KiB`) shared by erasure coding and replication streaming.
 pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;

@@ -1,10 +1,11 @@
 use super::{
     CountingHashingWriter, ErasureReader, HashingWriter, ReadReport, ReaderScratch, ReportTracker,
-    ShardFetchFailure, VerifiedShardBuffer,
+    ShardFetchFailure, VerifiedShardBuffer, run_verified_shard_fetch,
 };
-use contracts::replication::{ShardKey, StripeManifest};
+use contracts::replication::{ShardDigest, ShardKey, ShardStore, StripeManifest};
 use model::{Error, Result};
-use std::{collections::BTreeSet, io::Write};
+use std::{collections::BTreeSet, io::Write, sync::Arc};
+use volume::Store;
 
 const MAX_PARALLEL_RANGE_SHARDS: usize = 4;
 
@@ -88,7 +89,7 @@ impl<'a> ErasureReader<'a> {
 
         for batch_start in (first_shard..=last_shard).step_by(MAX_PARALLEL_RANGE_SHARDS) {
             let batch_end = (batch_start + MAX_PARALLEL_RANGE_SHARDS - 1).min(last_shard);
-            let mut fetched = self.fetch_verified_shard_batch(manifest, batch_start, batch_end);
+            let mut fetched = self.fetch_verified_shard_batch(manifest, batch_start, batch_end)?;
             if let Some(pos) = fetched
                 .iter()
                 .position(|(_, res)| matches!(res, Err(ShardFetchFailure::Fatal(_))))
@@ -119,30 +120,24 @@ impl<'a> ErasureReader<'a> {
         manifest: &StripeManifest,
         batch_start: usize,
         batch_end: usize,
-    ) -> Vec<(
-        usize,
-        std::result::Result<VerifiedShardBuffer, ShardFetchFailure>,
-    )> {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(batch_end - batch_start + 1);
-            for shard_idx in batch_start..=batch_end {
-                handles.push((
-                    shard_idx,
-                    scope.spawn(move || self.fetch_verified_shard(manifest, shard_idx as u8)),
-                ));
-            }
-            handles
-                .into_iter()
-                .map(|(shard_idx, handle)| {
-                    let res = handle.join().unwrap_or_else(|_| {
-                        Err(ShardFetchFailure::Fatal(Error::OutcomeUnknown(
-                            "Tier 2 shard fetch worker panicked".into(),
-                        )))
-                    });
-                    (shard_idx, res)
-                })
-                .collect()
-        })
+    ) -> Result<
+        Vec<(
+            usize,
+            std::result::Result<VerifiedShardBuffer, ShardFetchFailure>,
+        )>,
+    > {
+        let mut jobs = Vec::with_capacity(batch_end - batch_start + 1);
+        for shard_idx in batch_start..=batch_end {
+            jobs.push((
+                shard_idx,
+                self.build_verified_shard_job(manifest, shard_idx as u8),
+            ));
+        }
+        model::exec::global_fanout_pool()
+            .map(jobs, |(shard_idx, job)| {
+                (shard_idx, run_verified_shard_fetch(job))
+            })
+            .map_err(|_| Error::OutcomeUnknown("Tier 2 shard fetch worker panicked".into()))
     }
 
     fn emit_or_repair_shard(
@@ -333,66 +328,26 @@ impl<'a> ErasureReader<'a> {
 
         for batch_start in (span.first_shard..=span.last_shard).step_by(MAX_PARALLEL_RANGE_SHARDS) {
             let batch_end = (batch_start + MAX_PARALLEL_RANGE_SHARDS - 1).min(span.last_shard);
-            let batch: Vec<Result<DirectShardSlice>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(batch_end - batch_start + 1);
-                for shard_idx in batch_start..=batch_end {
-                    let slice =
-                        ShardSliceSpec::from_range(span.offset, span.end, shard_bytes, shard_idx);
-                    let placement = &span.manifest.shards[shard_idx];
-                    let client = stores.get(&placement.replica);
-                    let key = ShardKey {
+            let mut jobs = Vec::with_capacity(batch_end - batch_start + 1);
+            for shard_idx in batch_start..=batch_end {
+                let slice =
+                    ShardSliceSpec::from_range(span.offset, span.end, shard_bytes, shard_idx);
+                let placement = &span.manifest.shards[shard_idx];
+                jobs.push(DirectShardFetchJob {
+                    store: Arc::clone(&self.store),
+                    client: stores.get(&placement.replica).cloned(),
+                    key: ShardKey {
                         segment: span.manifest.segment,
                         shard_index: shard_idx as u8,
-                    };
-                    handles.push(scope.spawn(move || -> Result<DirectShardSlice> {
-                        let mut buf = VerifiedShardBuffer::new(&self.store, slice.local_len)?;
-                        let Some(client) = client else {
-                            return Ok(DirectShardSlice {
-                                shard_idx,
-                                local_len: slice.local_len,
-                                buf,
-                                fetched: 0,
-                                ok: false,
-                            });
-                        };
-                        let mut dummy_hasher = blake3::Hasher::new();
-                        let mut writer = CountingHashingWriter {
-                            inner: &mut buf,
-                            hasher: &mut dummy_hasher,
-                            written: 0,
-                        };
-                        let res = client.get_shard_range(
-                            key,
-                            slice.local_start,
-                            slice.local_len,
-                            &mut writer,
-                        );
-                        let fetched = writer.written;
-                        let ok = matches!(
-                            res,
-                            Ok(meta)
-                                if meta.len == shard_bytes
-                                    && meta.digest == placement.digest
-                                    && fetched == slice.local_len
-                        );
-                        Ok(DirectShardSlice {
-                            shard_idx,
-                            local_len: slice.local_len,
-                            buf,
-                            fetched,
-                            ok,
-                        })
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().map_err(|_| {
-                            Error::OutcomeUnknown("Tier 2 direct range worker panicked".into())
-                        })?
-                    })
-                    .collect()
-            });
+                    },
+                    slice,
+                    shard_bytes,
+                    expected_digest: placement.digest,
+                });
+            }
+            let batch = model::exec::global_fanout_pool()
+                .map(jobs, run_direct_shard_fetch)
+                .map_err(|_| Error::OutcomeUnknown("Tier 2 direct range worker panicked".into()))?;
 
             let mut batch_ok = true;
             for slice_res in batch {
@@ -418,4 +373,53 @@ impl<'a> ErasureReader<'a> {
         }
         Ok(true)
     }
+}
+
+struct DirectShardFetchJob {
+    store: Arc<Store>,
+    client: Option<Arc<dyn ShardStore>>,
+    key: ShardKey,
+    slice: ShardSliceSpec,
+    shard_bytes: u64,
+    expected_digest: ShardDigest,
+}
+
+fn run_direct_shard_fetch(job: DirectShardFetchJob) -> Result<DirectShardSlice> {
+    let mut buf = VerifiedShardBuffer::new(&job.store, job.slice.local_len)?;
+    let Some(client) = job.client else {
+        return Ok(DirectShardSlice {
+            shard_idx: job.slice.shard_idx,
+            local_len: job.slice.local_len,
+            buf,
+            fetched: 0,
+            ok: false,
+        });
+    };
+    let mut dummy_hasher = blake3::Hasher::new();
+    let mut writer = CountingHashingWriter {
+        inner: &mut buf,
+        hasher: &mut dummy_hasher,
+        written: 0,
+    };
+    let res = client.get_shard_range(
+        job.key,
+        job.slice.local_start,
+        job.slice.local_len,
+        &mut writer,
+    );
+    let fetched = writer.written;
+    let ok = matches!(
+        res,
+        Ok(meta)
+            if meta.len == job.shard_bytes
+                && meta.digest == job.expected_digest
+                && fetched == job.slice.local_len
+    );
+    Ok(DirectShardSlice {
+        shard_idx: job.slice.shard_idx,
+        local_len: job.slice.local_len,
+        buf,
+        fetched,
+        ok,
+    })
 }

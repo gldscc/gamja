@@ -178,34 +178,25 @@ impl<'a> ErasureReader<'a> {
         manifest: &StripeManifest,
         shard_index: u8,
     ) -> std::result::Result<VerifiedShardBuffer, ShardFetchFailure> {
+        run_verified_shard_fetch(self.build_verified_shard_job(manifest, shard_index))
+    }
+
+    fn build_verified_shard_job(
+        &self,
+        manifest: &StripeManifest,
+        shard_index: u8,
+    ) -> VerifiedShardFetchJob {
         let placement = &manifest.shards[usize::from(shard_index)];
-        let Some(client) = self.stores.as_map().get(&placement.replica) else {
-            return Err(ShardFetchFailure::Missing);
-        };
-        let key = ShardKey {
-            segment: manifest.segment,
-            shard_index,
-        };
-        let mut sink = VerifiedShardBuffer::new(&self.store, manifest.shard_bytes)
-            .map_err(ShardFetchFailure::Fatal)?;
-        let mut writer = HashingWriter {
-            inner: &mut sink,
-            hasher: blake3::Hasher::new(),
-        };
-        let meta = match client.get_shard(key, &mut writer) {
-            Ok(meta) => meta,
-            Err(Error::Corruption(_)) => return Err(ShardFetchFailure::Corrupt),
-            Err(_) => return Err(ShardFetchFailure::Missing),
-        };
-        let actual = ShardDigest(ChunkId(*writer.hasher.finalize().as_bytes()));
-        if meta.len != manifest.shard_bytes
-            || meta.digest != placement.digest
-            || actual != placement.digest
-            || sink.written() != manifest.shard_bytes
-        {
-            return Err(ShardFetchFailure::Corrupt);
+        VerifiedShardFetchJob {
+            store: Arc::clone(&self.store),
+            client: self.stores.as_map().get(&placement.replica).cloned(),
+            key: ShardKey {
+                segment: manifest.segment,
+                shard_index,
+            },
+            shard_bytes: manifest.shard_bytes,
+            expected_digest: placement.digest,
         }
-        Ok(sink)
     }
 
     fn reconstruct_one_shard(
@@ -260,4 +251,40 @@ impl<'a> ErasureReader<'a> {
         let codec = Codec::from_scheme(manifest.scheme)?;
         self.global_reconstruct_one(&codec, manifest, target_idx, tracker, scratch)
     }
+}
+
+struct VerifiedShardFetchJob {
+    store: Arc<Store>,
+    client: Option<Arc<dyn ShardStore>>,
+    key: ShardKey,
+    shard_bytes: u64,
+    expected_digest: ShardDigest,
+}
+
+fn run_verified_shard_fetch(
+    job: VerifiedShardFetchJob,
+) -> std::result::Result<VerifiedShardBuffer, ShardFetchFailure> {
+    let Some(client) = job.client else {
+        return Err(ShardFetchFailure::Missing);
+    };
+    let mut sink =
+        VerifiedShardBuffer::new(&job.store, job.shard_bytes).map_err(ShardFetchFailure::Fatal)?;
+    let mut writer = HashingWriter {
+        inner: &mut sink,
+        hasher: blake3::Hasher::new(),
+    };
+    let meta = match client.get_shard(job.key, &mut writer) {
+        Ok(meta) => meta,
+        Err(Error::Corruption(_)) => return Err(ShardFetchFailure::Corrupt),
+        Err(_) => return Err(ShardFetchFailure::Missing),
+    };
+    let actual = ShardDigest(ChunkId(*writer.hasher.finalize().as_bytes()));
+    if meta.len != job.shard_bytes
+        || meta.digest != job.expected_digest
+        || actual != job.expected_digest
+        || sink.written() != job.shard_bytes
+    {
+        return Err(ShardFetchFailure::Corrupt);
+    }
+    Ok(sink)
 }

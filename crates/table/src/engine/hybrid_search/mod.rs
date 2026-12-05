@@ -18,7 +18,7 @@ use contracts::table::{
     QueryPlanInfo, SparseIndexSpec, TableSchema, VectorIndexSpec,
 };
 use model::{Error, Result};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 use vector::{MultiVectorSearchScratch, WandSearchScratch};
 
 pub(crate) struct HybridSearchScratch {
@@ -81,11 +81,11 @@ impl TableEngine {
             let schema = self.get_table_schema(req.table_id)?;
             self.bridge.read_fence(req.table_id, None)?;
             let snap = self.store.snapshot()?;
-            (schema, snap)
+            (schema, Arc::new(snap))
         } else {
             let snap = self.store.snapshot()?;
             let schema = self.get_table_schema_from_snap(&snap, req.table_id)?;
-            (schema, snap)
+            (schema, Arc::new(snap))
         };
         let dense_spec = req
             .dense_index
@@ -118,7 +118,7 @@ impl TableEngine {
             .unwrap_or(4);
 
         with_hybrid_scratch(|scratch| {
-            let filter_stage = match &req.payload_filter {
+            let filter_stage = Arc::new(match &req.payload_filter {
                 Some(predicate) => execute_leg(
                     self,
                     &snap,
@@ -132,7 +132,7 @@ impl TableEngine {
                 )?
                 .into_prefilter(),
                 None => FilterStage::Unfiltered,
-            };
+            });
 
             if filter_stage.is_empty_exact() {
                 let plan = build_hybrid_plan_info(
@@ -205,11 +205,11 @@ impl TableEngine {
             let schema = self.get_table_schema(req.table_id)?;
             self.bridge.read_fence(req.table_id, None)?;
             let snap = self.store.snapshot()?;
-            (schema, snap)
+            (schema, Arc::new(snap))
         } else {
             let snap = self.store.snapshot()?;
             let schema = self.get_table_schema_from_snap(&snap, req.table_id)?;
-            (schema, snap)
+            (schema, Arc::new(snap))
         };
         let mv_spec = schema
             .multi_vector_indexes
@@ -226,7 +226,7 @@ impl TableEngine {
             }
         }
         with_hybrid_scratch(|scratch| {
-            let filter_stage = match &req.payload_filter {
+            let filter_stage = Arc::new(match &req.payload_filter {
                 Some(predicate) => execute_leg(
                     self,
                     &snap,
@@ -240,7 +240,7 @@ impl TableEngine {
                 )?
                 .into_prefilter(),
                 None => FilterStage::Unfiltered,
-            };
+            });
 
             if filter_stage.is_empty_exact() {
                 let plan = QueryPlanInfo {
@@ -329,9 +329,9 @@ struct HybridLegsInput<'a> {
 
 fn execute_dense_and_sparse(
     engine: &TableEngine,
-    snap: &volume::Snapshot,
+    snap: &Arc<volume::Snapshot>,
     input: HybridLegsInput<'_>,
-    filter_stage: &FilterStage,
+    filter_stage: &Arc<FilterStage>,
     scratch: &mut HybridSearchScratch,
     parallel: bool,
 ) -> Result<(DenseLegHits, Vec<(u64, f32)>)> {
@@ -341,49 +341,57 @@ fn execute_dense_and_sparse(
             (input.dense_spec, input.dense_vec, input.sparse_spec)
         && sparse_active
     {
+        let dense_engine = engine.clone();
+        let dense_snap = Arc::clone(snap);
+        let dense_filter = Arc::clone(filter_stage);
+        let dense_spec = d_spec.clone();
+        let dense_query = d_query.to_vec();
+        let table_id = input.table_id;
+        let leg_k = input.leg_k;
+        let nprobe = input.nprobe;
+        let oversample = input.oversample;
+        let needs_doc_ids = input.needs_doc_ids;
         let mut dense_scratch =
             HybridSearchScratch::with_vec_buf(std::mem::take(&mut scratch.vec_buf));
-        let (dense_res, sparse_res) = std::thread::scope(|scope| {
-            let dense_handle = scope.spawn(|| {
+
+        let (sparse_res, (dense_res, returned_vec_buf)) = model::exec::global_fanout_pool().join(
+            || {
                 execute_leg(
                     engine,
                     snap,
-                    input.table_id,
-                    SearchLeg::DenseSpfresh {
-                        spec: d_spec,
-                        query: d_query,
-                        leg_k: input.leg_k,
-                        nprobe: input.nprobe,
-                        oversample: input.oversample,
-                        needs_doc_ids: input.needs_doc_ids,
+                    table_id,
+                    SearchLeg::SparseBlockMaxWand {
+                        spec: s_spec,
+                        text_query: input.text_query,
+                        sparse_vector: input.sparse_vector,
+                        leg_k,
                     },
                     filter_stage,
+                    scratch,
+                )
+                .map(LegOutput::into_sparse)
+            },
+            move || {
+                let res = execute_leg(
+                    &dense_engine,
+                    &dense_snap,
+                    table_id,
+                    SearchLeg::DenseSpfresh {
+                        spec: &dense_spec,
+                        query: &dense_query,
+                        leg_k,
+                        nprobe,
+                        oversample,
+                        needs_doc_ids,
+                    },
+                    &dense_filter,
                     &mut dense_scratch,
                 )
-                .map(LegOutput::into_dense)
-            });
-            let sparse_res = execute_leg(
-                engine,
-                snap,
-                input.table_id,
-                SearchLeg::SparseBlockMaxWand {
-                    spec: s_spec,
-                    text_query: input.text_query,
-                    sparse_vector: input.sparse_vector,
-                    leg_k: input.leg_k,
-                },
-                filter_stage,
-                scratch,
-            )
-            .map(LegOutput::into_sparse);
-            let dense_res = dense_handle.join().unwrap_or_else(|_| {
-                Err(Error::Corruption(
-                    "hybrid dense search worker thread panicked".into(),
-                ))
-            });
-            (dense_res, sparse_res)
-        });
-        scratch.vec_buf = dense_scratch.vec_buf;
+                .map(LegOutput::into_dense);
+                (res, dense_scratch.vec_buf)
+            },
+        )?;
+        scratch.vec_buf = returned_vec_buf;
         return Ok((dense_res?, sparse_res?));
     }
 

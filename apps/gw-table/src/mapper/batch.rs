@@ -15,12 +15,23 @@ use contracts::table::{
     BatchWriteTableOps, PartitionId, TableId, TableKey, TablePort, TableSchema,
 };
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 struct BatchGetTask {
     table_id: TableId,
     port: Arc<dyn TablePort>,
     entry: BatchGetTableKeys,
+}
+
+enum BatchGetAttempt {
+    Ready(Vec<BatchGetTableItems>),
+    Moved {
+        table_id: TableId,
+        entry: BatchGetTableKeys,
+    },
 }
 
 struct BatchWriteTask {
@@ -91,11 +102,9 @@ pub(super) fn handle_batch_get(
         tasks.extend(build_batch_get_tasks(entry, executor)?);
     }
 
-    let task_results = fan_out_scope(tasks, "batch_get worker panicked", |task| {
-        execute_batch_get_task(task, executor)
-    })?;
+    let task_results = execute_batch_get_tasks(tasks, executor)?;
 
-    for table_items in task_results.into_iter().flatten() {
+    for table_items in task_results {
         let items_out = responses_by_table.entry(table_items.table_id).or_default();
         items_out.extend(
             table_items
@@ -196,31 +205,60 @@ fn build_batch_get_tasks(
     Ok(tasks)
 }
 
-fn execute_batch_get_task(
-    task: BatchGetTask,
+fn execute_batch_get_tasks(
+    tasks: Vec<BatchGetTask>,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<BatchGetTableItems>, DynamoError> {
+    let attempts = fan_out_pool(tasks, "batch_get worker panicked", run_batch_get_once)?;
+    let mut ready = Vec::new();
+    let mut moved = Vec::new();
+    for attempt in attempts {
+        match attempt {
+            BatchGetAttempt::Ready(tables) => ready.extend(tables),
+            BatchGetAttempt::Moved { table_id, entry } => moved.push((table_id, entry)),
+        }
+    }
+    if moved.is_empty() {
+        return Ok(ready);
+    }
+
+    let mut refreshed = BTreeSet::new();
+    for &(table_id, _) in &moved {
+        if refreshed.insert(table_id) {
+            let _ = executor.refresh_directory(table_id)?;
+        }
+    }
+    let mut retry_tasks = Vec::new();
+    for (_, entry) in moved {
+        retry_tasks.extend(build_batch_get_tasks(entry, executor)?);
+    }
+    let retried = fan_out_pool(retry_tasks, "batch_get retry worker panicked", |task| {
+        let req = BatchGetReq {
+            tables: vec![task.entry],
+        };
+        task.port
+            .batch_get(&req)
+            .map(|r| r.tables)
+            .map_err(DynamoErrorMapper::from_model_error)
+    })?;
+    ready.extend(retried.into_iter().flatten());
+    Ok(ready)
+}
+
+fn run_batch_get_once(task: BatchGetTask) -> Result<BatchGetAttempt, DynamoError> {
     let sub_req = BatchGetReq {
         tables: vec![task.entry],
     };
     match task.port.batch_get(&sub_req) {
-        Ok(resp) => Ok(resp.tables),
+        Ok(resp) => Ok(BatchGetAttempt::Ready(resp.tables)),
         Err(err) if is_partition_moved_error(&err) => {
-            let _ = executor.refresh_directory(task.table_id)?;
             let Some(entry) = sub_req.tables.into_iter().next() else {
-                return Ok(Vec::new());
+                return Ok(BatchGetAttempt::Ready(Vec::new()));
             };
-            let retry_tasks = build_batch_get_tasks(entry, executor)?;
-            let retried = fan_out_scope(retry_tasks, "batch_get retry worker panicked", |t| {
-                let req = BatchGetReq {
-                    tables: vec![t.entry],
-                };
-                t.port
-                    .batch_get(&req)
-                    .map(|r| r.tables)
-                    .map_err(DynamoErrorMapper::from_model_error)
-            })?;
-            Ok(retried.into_iter().flatten().collect())
+            Ok(BatchGetAttempt::Moved {
+                table_id: task.table_id,
+                entry,
+            })
         }
         Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
     }
@@ -336,7 +374,7 @@ pub(super) fn handle_batch_write(
         });
     }
 
-    let per_part_unprocessed = fan_out_scope(tasks, "batch_write worker panicked", |task| {
+    let per_part_unprocessed = fan_out_pool(tasks, "batch_write worker panicked", |task| {
         let sub_req = BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: task.table_id,
@@ -357,39 +395,20 @@ pub(super) fn handle_batch_write(
     ))
 }
 
-fn fan_out_scope<T, R, F>(
+fn fan_out_pool<T, R, F>(
     items: Vec<T>,
     panic_msg: &'static str,
     f: F,
 ) -> Result<Vec<R>, DynamoError>
 where
-    T: Send,
-    R: Send,
-    F: Fn(T) -> Result<R, DynamoError> + Sync,
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(T) -> Result<R, DynamoError> + Send + Sync + 'static,
 {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    if items.len() == 1 {
-        let Some(single) = items.into_iter().next() else {
-            return Ok(Vec::new());
-        };
-        return Ok(vec![f(single)?]);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .into_iter()
-            .map(|item| scope.spawn(|| f(item)))
-            .collect();
-        let mut out = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let res = handle
-                .join()
-                .map_err(|_| DynamoError::new(DynamoErrorCode::InternalServerError, panic_msg))?;
-            out.push(res?);
-        }
-        Ok(out)
-    })
+    let results = model::exec::global_fanout_pool()
+        .map(items, f)
+        .map_err(|_| DynamoError::new(DynamoErrorCode::InternalServerError, panic_msg))?;
+    results.into_iter().collect()
 }
 
 fn encode_unprocessed_writes(

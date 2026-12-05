@@ -3,7 +3,9 @@ use super::{
     acquire_repair_window, fetch_peer_range,
 };
 use crate::sealer::Codec;
-use contracts::replication::{ErasureScheme, ReplicaId, ShardKey, ShardStore, StripeManifest};
+use contracts::replication::{
+    ErasureScheme, ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest,
+};
 use erasure::{ErasureCodec, ShardHasher};
 use model::{ChunkId, Error, Result};
 use std::{collections::BTreeMap, io::Write, sync::Arc};
@@ -212,51 +214,46 @@ fn fetch_global_peer_window(
         return Ok(true);
     }
 
-    let outcomes: Vec<(usize, Result<PeerFetchStatus>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ctx.read_indices.len());
-        for (idx, buf) in shard_bufs.iter_mut().enumerate() {
-            if !ctx.read_bitmap[idx] {
-                continue;
-            }
-            let placement = &ctx.manifest.shards[idx];
-            let client = ctx.stores.get(&placement.replica).map(Arc::as_ref);
-            let key = ShardKey {
+    let mut jobs = Vec::with_capacity(ctx.read_indices.len());
+    for (idx, buf) in shard_bufs.iter_mut().enumerate() {
+        if !ctx.read_bitmap[idx] {
+            continue;
+        }
+        let placement = &ctx.manifest.shards[idx];
+        jobs.push(GlobalPeerFetchJob {
+            idx,
+            client: ctx.stores.get(&placement.replica).cloned(),
+            key: ShardKey {
                 segment: ctx.manifest.segment,
                 shard_index: idx as u8,
-            };
-            let shard_bytes = ctx.manifest.shard_bytes;
-            let expected_digest = placement.digest;
-            let offset = ctx.offset;
-            let window_len = ctx.window_len;
-            handles.push((
-                idx,
-                scope.spawn(move || {
-                    fetch_peer_range(
-                        client,
-                        key,
-                        offset,
-                        window_len,
-                        shard_bytes,
-                        expected_digest,
-                        buf,
-                    )
-                }),
-            ));
-        }
-        handles
-            .into_iter()
-            .map(|(idx, handle)| {
-                let res = handle.join().map_err(|_| {
-                    Error::OutcomeUnknown("Tier 2 global peer fetch worker panicked".into())
-                });
-                (idx, res)
-            })
-            .collect()
-    });
+            },
+            offset: ctx.offset,
+            window_len: ctx.window_len,
+            shard_bytes: ctx.manifest.shard_bytes,
+            expected_digest: placement.digest,
+            buf: std::mem::take(buf),
+        });
+    }
+
+    let outcomes = model::exec::global_fanout_pool()
+        .map(jobs, |mut job| {
+            let status = fetch_peer_range(
+                job.client.as_deref(),
+                job.key,
+                job.offset,
+                job.window_len,
+                job.shard_bytes,
+                job.expected_digest,
+                &mut job.buf,
+            );
+            (job.idx, status, job.buf)
+        })
+        .map_err(|_| Error::OutcomeUnknown("Tier 2 global peer fetch worker panicked".into()))?;
 
     let mut any_failed = false;
-    for (idx, outcome) in outcomes {
-        match outcome? {
+    for (idx, status, buf) in outcomes {
+        shard_bufs[idx] = buf;
+        match status {
             PeerFetchStatus::Ok => {}
             PeerFetchStatus::Corrupt => {
                 present[idx] = false;
@@ -278,6 +275,17 @@ fn fetch_global_peer_window(
         hasher.update_shard(idx, &shard_bufs[idx])?;
     }
     Ok(true)
+}
+
+struct GlobalPeerFetchJob {
+    idx: usize,
+    client: Option<Arc<dyn ShardStore>>,
+    key: ShardKey,
+    offset: u64,
+    window_len: usize,
+    shard_bytes: u64,
+    expected_digest: ShardDigest,
+    buf: Vec<u8>,
 }
 
 /// Helper to check whether a stripe is still recoverable given a surviving bitmap.
