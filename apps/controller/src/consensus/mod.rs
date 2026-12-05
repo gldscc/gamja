@@ -18,7 +18,7 @@ use crate::{
     planes::{EphemeralControlPlane, EphemeralRuntime, SelfReplicaView},
     store::ControllerStore,
 };
-use arc_swap::{ArcSwap, Guard};
+use arc_swap::ArcSwap;
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
@@ -239,11 +239,7 @@ impl ConsensusEngine {
         &self.ephemeral
     }
 
-    pub(crate) fn tls(&self) -> Guard<Arc<ControllerTlsMaterial>> {
-        self.tls.load()
-    }
-
-    /// Access the bounded outbound direct-peer client pool (`AgentClient` / `StateClient`).
+    /// Access the bounded outbound direct-peer client pool (`AgentClient` / `StateClient` / `TableClient`).
     pub fn peer_pool(&self) -> &DirectPeerPool {
         &self.peer_pool
     }

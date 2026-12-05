@@ -103,12 +103,8 @@ impl CertBundle {
         )
     }
     pub fn table(&self, a: SocketAddr) -> Result<transport::TableClient> {
-        transport::TableClient::with_tls(
-            transport::ClientConfig::mtls(a),
-            &self.ca_pem,
-            &self.cert_pem,
-            &self.key_pem,
-        )
+        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.cert_pem, &self.key_pem)?
+            .table_client(a, Duration::from_secs(30))
     }
     pub fn serve(
         &self,

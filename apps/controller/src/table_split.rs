@@ -28,9 +28,7 @@ use placement::{
     replication::{ReplicaTarget, plan_quorum_group},
 };
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
-use transport::{
-    ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
-};
+use transport::{SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort};
 
 const SPLIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -382,10 +380,9 @@ pub(crate) fn build_table_client(
     consensus: &ConsensusEngine,
     rpc_addr: SocketAddr,
 ) -> Result<TableClient> {
-    let tls = consensus.tls();
-    let mut cfg = ClientConfig::mtls(rpc_addr);
-    cfg.timeout = SPLIT_RPC_TIMEOUT;
-    TableClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+    consensus
+        .peer_pool()
+        .table_client(rpc_addr, SPLIT_RPC_TIMEOUT)
 }
 
 fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
@@ -469,4 +466,91 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+    };
+    use contracts::replication::ReplicaGroupId;
+    use pki::{
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn build_table_client_reuses_direct_peer_pool_and_rebuilds_on_reload_tls() -> Result<()> {
+        let dir = tempdir()?;
+        let (gid, rid) = (ReplicaGroupId([12; 16]), ReplicaId([2; 16]));
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+        let cfg = ControllerConfig {
+            cluster_id: "table-split-pool-test".into(),
+            group_id: gid,
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+
+        struct TestCertBundle {
+            ca: Vec<u8>,
+            cert: Vec<u8>,
+            key: Zeroizing<Vec<u8>>,
+        }
+
+        let issue_ctrl = |cluster: &str, serial: u64| -> Result<TestCertBundle> {
+            let now = now_secs();
+            let (ca_mat, ca_auth) = CaAuthority::generate(cluster, now)?;
+            let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+            let leaf = ca_auth.sign_leaf(&LeafCertSpec {
+                serial,
+                role: PeerRole::Controller,
+                node_id: "ctrl-1",
+                dns_names: &["localhost".to_owned()],
+                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })?;
+            Ok(TestCertBundle {
+                ca: ca_mat.cert_pem.into_bytes(),
+                cert: leaf.cert_pem.into_bytes(),
+                key: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
+            })
+        };
+
+        let b1 = issue_ctrl("split-pool-1", 2)?;
+        let consensus = ConsensusEngine::new(cfg, store, b1.ca, b1.cert, b1.key)?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17_700));
+
+        let c1 = build_table_client(&consensus, addr)?;
+        let c2 = build_table_client(&consensus, addr)?;
+        assert!(c1.shares_connection(&c2));
+
+        let b2 = issue_ctrl("split-pool-2", 3)?;
+        consensus.reload_tls(b2.ca, b2.cert, b2.key)?;
+        let c3 = build_table_client(&consensus, addr)?;
+        let c4 = build_table_client(&consensus, addr)?;
+        assert!(!c1.shares_connection(&c3));
+        assert!(c3.shares_connection(&c4));
+        Ok(())
+    }
 }

@@ -381,3 +381,95 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     mtls_srv.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_generation_and_evict()
+-> Result<()> {
+    use crate::tests::mtls_pair;
+    use pki::PeerRole;
+
+    let addr_a = SocketAddr::from((Ipv4Addr::LOCALHOST, 17_801));
+    let addr_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 17_802));
+    let group_b = ReplicaGroupId([9; 16]);
+    let pair1 = mtls_pair("peer-conn-ca-1", PeerRole::Agent, PeerRole::GatewayTable)?;
+    let pair2 = mtls_pair("peer-conn-ca-2", PeerRole::Agent, PeerRole::GatewayTable)?;
+
+    let pool = AgentPool::new(
+        vec![
+            ep("agent-a", 1, addr_a.port(), true),
+            ep("agent-b", 2, addr_b.port(), false),
+        ],
+        AgentPoolConfig::mtls(&pair1.ca_pem, &pair1.cli_cert, &pair1.cli_key)?,
+    )?;
+    pool.replace_group_leaders(
+        1,
+        &[ReplicaGroupRecord {
+            group_id: group_b,
+            leader_replica: ReplicaId([2; 16]),
+            term: contracts::replication::AuthorityTerm(1),
+            members: vec![ReplicaId([2; 16])],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        }],
+    )?;
+    let gen1 = pool.generation();
+
+    // Repeated table_client_at / table_client_for_group / agent_client_for share cached connections.
+    let ta1 = pool.table_client_at(addr_a)?;
+    let ta2 = pool.table_client_at(addr_a)?;
+    let tb1 = pool.table_client_at(addr_b)?;
+    let tb_grp = pool.table_client_for_group(group_b)?;
+    let aa1 = pool.agent_client_for("agent-a")?;
+    let aa2 = pool.agent_client_for("agent-a")?;
+    let ab1 = pool.agent_client_for("agent-b")?;
+
+    assert!(ta1.shares_connection(&ta2));
+    assert!(tb1.shares_connection(&tb_grp));
+    assert!(!ta1.shares_connection(&tb1));
+    assert!(aa1.shares_connection(&aa2));
+    assert!(!aa1.shares_connection(&ab1));
+    assert_eq!(pool.peer_connection_cache_len(), 2);
+
+    // Explicit eviction removes only the evicted peer and forces a fresh connection on next call.
+    pool.evict_peer_connection(addr_a);
+    assert_eq!(pool.peer_connection_cache_len(), 1);
+    let ta_after_evict = pool.table_client_at(addr_a)?;
+    assert!(!ta1.shares_connection(&ta_after_evict));
+    assert!(tb1.shares_connection(&pool.table_client_at(addr_b)?));
+
+    // Topology change bumps generation and refreshes peer_connections cleanly.
+    pool.replace_endpoints(
+        2,
+        vec![
+            ep("agent-a", 1, addr_a.port(), true),
+            ep("agent-b", 2, addr_b.port(), false),
+            ep("agent-c", 3, 17_803, false),
+        ],
+    )?;
+    assert!(pool.generation() > gen1);
+    assert_eq!(pool.peer_connection_cache_len(), 0);
+    let ta_topo = pool.table_client_at(addr_a)?;
+    let aa_topo = pool.agent_client_for("agent-a")?;
+    assert!(!ta_after_evict.shares_connection(&ta_topo));
+    assert!(!aa1.shares_connection(&aa_topo));
+
+    // Live mTLS reload bumps generation and refreshes peer_connections cleanly.
+    let gen_before_tls = pool.generation();
+    pool.reload_tls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
+    assert!(pool.generation() > gen_before_tls);
+    assert_eq!(pool.peer_connection_cache_len(), 0);
+    let ta_tls = pool.table_client_at(addr_a)?;
+    let aa_tls = pool.agent_client_for("agent-a")?;
+    assert!(!ta_topo.shares_connection(&ta_tls));
+    assert!(!aa_topo.shares_connection(&aa_tls));
+    assert!(ta_tls.shares_connection(&pool.table_client_at(addr_a)?));
+
+    // Peer connection cache stays bounded to DEFAULT_PEER_CONNECTION_CACHE_CAPACITY (256).
+    for offset in 0..300u16 {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + offset));
+        let _ = pool.table_client_at(addr)?;
+    }
+    assert!(pool.peer_connection_cache_len() <= DEFAULT_PEER_CONNECTION_CACHE_CAPACITY);
+    Ok(())
+}

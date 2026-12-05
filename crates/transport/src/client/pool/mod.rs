@@ -22,7 +22,7 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
 };
-use model::{Error, Result};
+use model::{Error, Result, cache::ShardedCache};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar for generation change notifications.
 use std::{
@@ -109,6 +109,8 @@ impl AgentPoolConfig {
     }
 }
 
+const DEFAULT_PEER_CONNECTION_CACHE_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 struct PoolState {
     revision: u64,
@@ -127,6 +129,8 @@ struct PoolInner {
     changed: Condvar,
     primary_connection: CachedClient<super::Connection>,
     shield_state: CachedClient<crate::client::StateClient>,
+    peer_connections: ShardedCache<SocketAddr, (u64, Arc<super::Connection>)>,
+    peer_connect_lock: parking_lot::Mutex<()>,
 }
 
 /// Thread-safe, hot-swappable client factory for one or more `gamja-agent:7000` endpoints.
@@ -159,6 +163,8 @@ impl AgentPool {
                 changed: Condvar::new(),
                 primary_connection: Arc::new(ArcSwapOption::empty()),
                 shield_state: Arc::new(ArcSwapOption::empty()),
+                peer_connections: ShardedCache::new(DEFAULT_PEER_CONNECTION_CACHE_CAPACITY),
+                peer_connect_lock: parking_lot::Mutex::new(()),
             }),
         })
     }
@@ -291,11 +297,23 @@ impl AgentPool {
                 .filter(|entry| entry.0 >= generation)
                 .cloned()
         });
+        {
+            let _peer_guard = self.inner.peer_connect_lock.lock();
+            self.inner.peer_connections.clear();
+        }
         if close_dead_transport
             && let Some(old) = prev
             && old.0 < generation
         {
             old.1.close_transport();
+        }
+    }
+
+    /// Evict any cached keep-alive peer connection for `addr` (e.g. after a failed RPC).
+    pub fn evict_peer_connection(&self, addr: SocketAddr) {
+        let _peer_guard = self.inner.peer_connect_lock.lock();
+        if let Some((_, old)) = self.inner.peer_connections.remove(&addr) {
+            old.close_transport();
         }
     }
 
@@ -380,14 +398,47 @@ impl AgentPool {
         Ok((ep.address, state.config.clone()))
     }
 
-    pub(super) fn node_target(&self, node_id: &str) -> Result<(SocketAddr, AgentPoolConfig)> {
+    pub(super) fn node_address(&self, node_id: &str) -> Result<SocketAddr> {
         let state = self.inner.state.load();
         let ep = state
             .endpoints
             .iter()
             .find(|ep| ep.node_id == node_id)
             .ok_or(Error::NotFound)?;
-        Ok((ep.address, state.config.clone()))
+        Ok(ep.address)
+    }
+
+    pub(super) fn peer_connection(&self, address: SocketAddr) -> Result<super::Connection> {
+        let state = self.inner.state.load();
+        let generation = state.generation;
+        if let Some((cached_gen, conn)) = self.inner.peer_connections.get(&address)
+            && cached_gen == generation
+        {
+            return Ok((*conn).clone());
+        }
+        let _peer_guard = self.inner.peer_connect_lock.lock();
+        let state = self.inner.state.load();
+        let generation = state.generation;
+        if let Some((cached_gen, conn)) = self.inner.peer_connections.get(&address)
+            && cached_gen == generation
+        {
+            return Ok((*conn).clone());
+        }
+        let conn = Arc::new(super::Connection::peer(
+            state.config.client_config(address),
+            state.config.tls.clone(),
+        )?);
+        if self.inner.state.load().generation == generation {
+            self.inner
+                .peer_connections
+                .insert(address, (generation, Arc::clone(&conn)));
+        }
+        Ok((*conn).clone())
+    }
+
+    #[cfg(test)]
+    pub(in crate::client) fn peer_connection_cache_len(&self) -> usize {
+        self.inner.peer_connections.len()
     }
 }
 

@@ -1,8 +1,5 @@
-//! Sharded bounded CLOCK (`RwLock<ClockCache>`) directory/schema cache (`CachePadded`)
-//! and wait-free `ArcSwap` client cache.
+//! Sharded bounded CLOCK (`RwLock<ClockCache>`) directory/schema cache (`CachePadded`).
 
-use super::TableClient;
-use arc_swap::ArcSwap;
 use contracts::table::{
     PartitionDirectorySnapshot, PartitionId, ReplicaGroupId, TableId, TableSchema,
 };
@@ -11,7 +8,7 @@ use model::{
     cache::{ClockCache, ShardedCache},
 };
 use parking_lot::{Mutex, RwLock};
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::sync::Arc;
 
 /// Default bounded capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
@@ -21,8 +18,6 @@ const TABLE_CACHE_SHARDS: usize = 16;
 /// Custom callback for refreshing a table's [`PartitionDirectorySnapshot`] on cache miss or
 /// split-fence rejection ([`contracts::table::is_partition_moved_error`]).
 pub type DirectoryFetcher = dyn Fn(TableId) -> Result<PartitionDirectorySnapshot> + Send + Sync;
-
-type CachedClientsByAddr = BTreeMap<SocketAddr, (u64, Arc<TableClient>)>;
 
 pub(super) struct ShardedBoundedLru<V> {
     total_capacity: usize,
@@ -260,45 +255,6 @@ impl TableDirectoryCache {
         self.schemas.clear();
         self.schema_ids_by_name.clear();
         self.partition_owners.clear();
-    }
-}
-
-pub(super) struct ClientCache {
-    pub(super) map: ArcSwap<CachedClientsByAddr>,
-    write_lock: Mutex<()>,
-}
-
-impl ClientCache {
-    pub(super) fn new() -> Self {
-        Self {
-            map: ArcSwap::from_pointee(BTreeMap::new()),
-            write_lock: Mutex::new(()),
-        }
-    }
-
-    pub(super) fn get_or_insert(
-        &self,
-        addr: SocketAddr,
-        generation: u64,
-        build: impl FnOnce() -> Result<TableClient>,
-    ) -> Result<Arc<TableClient>> {
-        if let Some((cached_gen, client)) = self.map.load().get(&addr)
-            && *cached_gen == generation
-        {
-            return Ok(Arc::clone(client));
-        }
-        let client = Arc::new(build()?);
-        let _write = self.write_lock.lock();
-        let current = self.map.load();
-        if let Some((cached_gen, existing)) = current.get(&addr)
-            && *cached_gen >= generation
-        {
-            return Ok(Arc::clone(existing));
-        }
-        let mut next = (**current).clone();
-        next.insert(addr, (generation, Arc::clone(&client)));
-        self.map.store(Arc::new(next));
-        Ok(client)
     }
 }
 

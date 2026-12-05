@@ -12,7 +12,7 @@ mod tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
-use self::cache::{ClientCache, TableDirectoryCache};
+use self::cache::TableDirectoryCache;
 use super::{AgentPool, TableClient};
 use crate::{
     bootstrap::agents_to_endpoints_with_groups,
@@ -38,7 +38,6 @@ pub struct PooledTableClient {
     controller: Option<ControllerClient>,
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
     cache: Arc<TableDirectoryCache>,
-    clients: Arc<ClientCache>,
 }
 
 impl PooledTableClient {
@@ -57,7 +56,6 @@ impl PooledTableClient {
             controller,
             directory_fetcher: None,
             cache: Arc::new(TableDirectoryCache::new(cap)),
-            clients: Arc::new(ClientCache::new()),
         }
     }
 
@@ -232,40 +230,86 @@ impl PooledTableClient {
         scalar.encode_order_key()
     }
 
-    pub(super) fn primary_client(&self) -> Result<Arc<TableClient>> {
+    fn primary_client_with_addr(&self) -> Result<(SocketAddr, Arc<TableClient>)> {
         let ep = self.pool.primary_endpoint()?;
-        self.client_at(ep.address)
+        Ok((ep.address, self.client_at(ep.address)?))
+    }
+
+    pub(super) fn primary_client(&self) -> Result<Arc<TableClient>> {
+        Ok(self.primary_client_with_addr()?.1)
     }
 
     fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {
-        let generation = self.pool.generation();
-        self.clients
-            .get_or_insert(addr, generation, || self.pool.table_client_at(addr))
+        Ok(Arc::new(self.pool.table_client_at(addr)?))
+    }
+
+    fn client_for_range_with_addr(
+        &self,
+        range: &PartitionRange,
+    ) -> Result<(SocketAddr, Arc<TableClient>)> {
+        let ep = self.pool.group_endpoint(range.group_id)?;
+        Ok((ep.address, self.client_at(ep.address)?))
     }
 
     pub(super) fn client_for_range(&self, range: &PartitionRange) -> Result<Arc<TableClient>> {
-        let ep = self.pool.group_endpoint(range.group_id)?;
-        self.client_at(ep.address)
+        Ok(self.client_for_range_with_addr(range)?.1)
     }
 
-    fn resolve_key_client(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<Arc<TableClient>> {
+    fn resolve_key_client_with_addr(
+        &self,
+        table_id: TableId,
+        pk_bytes: &[u8],
+    ) -> Result<(SocketAddr, Arc<TableClient>)> {
         let dir = self.directory_for(table_id)?;
         let range = dir.locate(pk_bytes)?;
-        self.client_for_range(range)
+        self.client_for_range_with_addr(range)
     }
 
-    fn resolve_partition_client(
+    fn resolve_partition_client_with_addr(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
-    ) -> Result<Arc<TableClient>> {
+    ) -> Result<(SocketAddr, Arc<TableClient>)> {
         let dir = self.directory_for(table_id)?;
         let range = dir
             .partitions
             .iter()
             .find(|p| p.id == partition_id)
             .ok_or(Error::NotFound)?;
-        self.client_for_range(range)
+        self.client_for_range_with_addr(range)
+    }
+
+    fn call_with_evict<T>(
+        &self,
+        addr: SocketAddr,
+        client: &TableClient,
+        op: impl FnOnce(&TableClient) -> Result<T>,
+    ) -> Result<T> {
+        let res = op(client);
+        if let Err(ref err) = res
+            && matches!(err, Error::OutcomeUnknown(_) | Error::Io(_))
+        {
+            self.pool.evict_peer_connection(addr);
+        }
+        res
+    }
+
+    fn execute_client_with_moved_retry<T>(
+        &self,
+        table_id: TableId,
+        initial: (SocketAddr, Arc<TableClient>),
+        retry_resolve: impl FnOnce() -> Result<(SocketAddr, Arc<TableClient>)>,
+        op: impl Fn(&TableClient) -> Result<T>,
+    ) -> Result<T> {
+        match self.call_with_evict(initial.0, &initial.1, &op) {
+            Err(err) if is_partition_moved_error(&err) => {
+                self.invalidate_directory(table_id);
+                let _ = self.refresh_directory(table_id)?;
+                let (refreshed_addr, refreshed) = retry_resolve()?;
+                self.call_with_evict(refreshed_addr, &refreshed, &op)
+            }
+            other => other,
+        }
     }
 
     pub(super) fn execute_for_partition_id<T>(
@@ -274,25 +318,22 @@ impl PooledTableClient {
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
         if let Some((table_id, group_id)) = self.cache.partition_owner(partition_id) {
-            let client = match self.resolve_partition_client(table_id, partition_id) {
+            let initial = match self.resolve_partition_client_with_addr(table_id, partition_id) {
                 Ok(c) => c,
                 Err(_) => match self.pool.group_endpoint(group_id) {
-                    Ok(ep) => self.client_at(ep.address)?,
-                    Err(_) => self.primary_client()?,
+                    Ok(ep) => (ep.address, self.client_at(ep.address)?),
+                    Err(_) => self.primary_client_with_addr()?,
                 },
             };
-            return match op(&client) {
-                Err(err) if is_partition_moved_error(&err) => {
-                    self.invalidate_directory(table_id);
-                    let _ = self.refresh_directory(table_id)?;
-                    let refreshed = self.resolve_partition_client(table_id, partition_id)?;
-                    op(&refreshed)
-                }
-                other => other,
-            };
+            return self.execute_client_with_moved_retry(
+                table_id,
+                initial,
+                || self.resolve_partition_client_with_addr(table_id, partition_id),
+                op,
+            );
         }
-        let client = self.primary_client()?;
-        op(&client)
+        let (addr, client) = self.primary_client_with_addr()?;
+        self.call_with_evict(addr, &client, op)
     }
 
     pub(super) fn execute_for_key<T>(
@@ -301,19 +342,16 @@ impl PooledTableClient {
         pk_bytes: &[u8],
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let client = match self.resolve_key_client(table_id, pk_bytes) {
+        let initial = match self.resolve_key_client_with_addr(table_id, pk_bytes) {
             Ok(c) => c,
-            Err(_) => self.primary_client()?,
+            Err(_) => self.primary_client_with_addr()?,
         };
-        match op(&client) {
-            Err(err) if is_partition_moved_error(&err) => {
-                self.invalidate_directory(table_id);
-                let _ = self.refresh_directory(table_id)?;
-                let refreshed = self.resolve_key_client(table_id, pk_bytes)?;
-                op(&refreshed)
-            }
-            other => other,
-        }
+        self.execute_client_with_moved_retry(
+            table_id,
+            initial,
+            || self.resolve_key_client_with_addr(table_id, pk_bytes),
+            op,
+        )
     }
 
     pub(super) fn execute_for_partition<T>(
@@ -322,19 +360,16 @@ impl PooledTableClient {
         partition_id: PartitionId,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let client = match self.resolve_partition_client(table_id, partition_id) {
+        let initial = match self.resolve_partition_client_with_addr(table_id, partition_id) {
             Ok(c) => c,
-            Err(_) => self.primary_client()?,
+            Err(_) => self.primary_client_with_addr()?,
         };
-        match op(&client) {
-            Err(err) if is_partition_moved_error(&err) => {
-                self.invalidate_directory(table_id);
-                let _ = self.refresh_directory(table_id)?;
-                let refreshed = self.resolve_partition_client(table_id, partition_id)?;
-                op(&refreshed)
-            }
-            other => other,
-        }
+        self.execute_client_with_moved_retry(
+            table_id,
+            initial,
+            || self.resolve_partition_client_with_addr(table_id, partition_id),
+            op,
+        )
     }
 
     pub(super) fn execute_primary_with_retry<T>(
@@ -342,16 +377,13 @@ impl PooledTableClient {
         table_id: TableId,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let client = self.primary_client()?;
-        match op(&client) {
-            Err(err) if is_partition_moved_error(&err) => {
-                self.invalidate_directory(table_id);
-                let _ = self.refresh_directory(table_id)?;
-                let refreshed = self.primary_client()?;
-                op(&refreshed)
-            }
-            other => other,
-        }
+        let initial = self.primary_client_with_addr()?;
+        self.execute_client_with_moved_retry(
+            table_id,
+            initial,
+            || self.primary_client_with_addr(),
+            op,
+        )
     }
 }
 
@@ -362,7 +394,8 @@ mod sharded_cache_tests {
     use std::{net::Ipv4Addr, sync::Barrier, thread};
 
     #[test]
-    fn pooled_table_client_arcswap_clients_cow_updates_and_concurrent_reads() -> Result<()> {
+    fn pooled_table_client_delegates_to_agent_pool_peer_connections_across_generations()
+    -> Result<()> {
         let addr1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
         let addr2 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17002));
         let pool = AgentPool::direct(
@@ -372,8 +405,9 @@ mod sharded_cache_tests {
         let table = pool.pooled_table();
 
         let initial = table.client_at(addr1)?;
-        assert_eq!(table.clients.map.load().len(), 1);
-        assert!(Arc::ptr_eq(&initial, &table.client_at(addr1)?));
+        assert_eq!(pool.peer_connection_cache_len(), 1);
+        assert!(initial.shares_connection(&*table.client_at(addr1)?));
+        assert!(initial.shares_connection(&pool.table_client_at(addr1)?));
 
         let barrier = Arc::new(Barrier::new(5));
         thread::scope(|scope| {
@@ -395,8 +429,8 @@ mod sharded_cache_tests {
         });
 
         let rotated = table.client_at(addr1)?;
-        assert!(!Arc::ptr_eq(&initial, &rotated));
-        assert!(Arc::ptr_eq(&rotated, &table.client_at(addr1)?));
+        assert!(!initial.shares_connection(&rotated));
+        assert!(rotated.shares_connection(&*table.client_at(addr1)?));
         Ok(())
     }
 }
