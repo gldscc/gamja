@@ -118,6 +118,7 @@ where
             }
         }
         Ok(cur) => {
+            // Sync-to-async completion bridge across distinct Tokio runtimes.
             #[allow(clippy::disallowed_methods)]
             let (tx, rx) = mpsc::sync_channel(1);
             handle.spawn(async move {

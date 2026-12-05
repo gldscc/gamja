@@ -64,6 +64,7 @@ fn sleep_device_ready(delay: Duration) {
     // Runs inside `Serial::run`'s `spawn_blocking` pool; wrap in `block_in_place`
     // if ever invoked on a multi-thread Tokio worker so async tasks never stall.
     let do_sleep = || {
+        // Blocking device-ready poll backoff inside spawn_blocking/block_in_place.
         #[allow(clippy::disallowed_methods)]
         std::thread::sleep(delay);
     };

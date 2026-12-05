@@ -13,7 +13,7 @@ Every workspace member is explicitly classified in `crates/contracts/tests/archi
 
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
-| `L0Foundation` | `model` | Zero-business-logic primitives, error taxonomy, binary framing/magic registry, `fs`, `time`, `cache`, `encoding`, `hex`, `env`, `lock_order` |
+| `L0Foundation` | `model` | Zero-business-logic primitives, error taxonomy, binary framing/magic registry, `fs`, `time`, `cache`, `exec`, `encoding`, `hex`, `env`, `lock_order` |
 | `L1Contracts` | `contracts`, `pki`, `erasure`, `vector`, `streaming` | Boundary ports/DTOs, PKI/mTLS primitives, Reed-Solomon erasure, SIMD vector kernels, streaming framing/net helpers |
 | `L2CoreAndTransport` | `volume`, `kv`, `metadata`, `placement`, `transport` | Single-node durable storage core (`volume`, `kv`, `metadata`), cluster placement math, and wire RPC/HTTP transport (isolated from storage engines) |
 | `L3StorageFabric` | `branch`, `replication`, `filesystem`, `objects`, `table` | Copy-on-write branching, quorum replication, POSIX filesystem, object engine, and table/Auto-RAG engine |
@@ -39,8 +39,12 @@ Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
   - Use `model::fs::read_bounded` / `model::fs::read_text` instead of `std::fs::read` / `std::fs::read_to_string`.
   - Use `model::fs::atomic_write` instead of `std::fs::write`.
   - Use `model::time::{now_ms, now_secs, now_parts, Clock}` instead of `std::time::SystemTime::now`.
-  - Use `parking_lot::{Mutex, RwLock}` instead of `std::sync::{Mutex, RwLock}` (annotate genuine fail-closed panic fences or `Condvar` bridges with `#[allow(clippy::disallowed_types)]` and a rationale comment).
+  - Use `parking_lot::{Mutex, RwLock}` instead of `std::sync::{Mutex, RwLock}` (annotate genuine fail-closed panic fences or `Condvar` bridges with `#[allow(clippy::disallowed_types)]` and a rationale comment on the same, immediately preceding, or immediately following line — enforced by `architecture.rs`).
   - Keep function arity `<= 7` (`too-many-arguments-threshold = 7`, i.e. `<= 6` explicit parameters on methods since Clippy counts `&self`); group related parameters into typed request/context structs instead of adding `#[allow(clippy::too_many_arguments)]`.
+- **v0.5.0 Scale-Out & Gateway SSOT Locks (`architecture.rs`)**:
+  - **Bounded Fan-Out Executor**: Use `model::exec::{FanoutPool, global_fanout_pool}` instead of raw `std::thread::scope` / `std::thread::spawn` / `thread::Builder::new` on hot paths (`apps/gw-table/src/mapper/`, `crates/table/src/engine/hybrid_search/`, `crates/replication/src/{reader,sealer}/`).
+  - **Pooled mTLS Peer Client Cache**: Use `transport::DirectPeerPool` in `apps/controller/src/` instead of direct `AgentClient::with_tls` / `StateClient::with_tls` construction.
+  - **Unified Periodic Blocking Sync Task**: Use `gateway_kit::runtime::spawn_periodic_blocking_task` for stateless gateway background security/revocation sync loops.
 - **Unsafe & Hygiene**:
   - `#![forbid(unsafe_code)]` everywhere except documented SIMD kernels in `crates/vector/src/simd/`.
   - Zero production `#[allow(dead_code)]` or `#[allow(clippy::too_many_arguments)]`.

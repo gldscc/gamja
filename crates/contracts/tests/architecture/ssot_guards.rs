@@ -1,0 +1,303 @@
+//! Permanent v0.5.0 anti-regression SSOT guards:
+//! A. `hot_paths_use_bounded_fanout_pool`: forbids raw `std::thread::scope` / `std::thread::spawn`
+//!    / `thread::Builder::new` in hot-path fan-out directories (permanently locks `model::exec::FanoutPool`).
+//! B. `controller_uses_direct_peer_pool`: forbids direct `AgentClient::with_tls*` / `StateClient::with_tls*`
+//!    construction under `apps/controller/src/` (permanently locks `transport::DirectPeerPool`).
+//! C. `disallowed_allow_attributes_require_rationale`: requires every production
+//!    `#[allow(clippy::disallowed_types)]` / `#[allow(clippy::disallowed_methods)]` to carry a
+//!    rationale comment (`//` or `/*`) on the same, immediately preceding, or immediately following line.
+
+use super::{
+    MAX_SOURCE_BYTES, collect_production_rs_files, extract_production_lines,
+    mask_rust_string_literals, rust_identifiers, strip_rust_comments, workspace_root,
+};
+
+/// Hot-path fan-out directories permanently locked to `model::exec::FanoutPool`.
+const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
+    "apps/gw-table/src/mapper/",
+    "crates/table/src/engine/hybrid_search/",
+    "crates/replication/src/reader/",
+    "crates/replication/src/sealer/",
+];
+
+const CONTROLLER_SRC_PREFIX: &str = "apps/controller/src/";
+
+fn line_uses_raw_hot_path_thread(masked: &str) -> bool {
+    if masked.contains("thread::scope")
+        || masked.contains("thread::spawn")
+        || masked.contains("thread::Builder::new")
+    {
+        return true;
+    }
+    let trimmed = masked.trim();
+    if trimmed.starts_with("use ")
+        && trimmed.contains("thread::")
+        && let Some((_, tail)) = trimmed.split_once("thread::")
+    {
+        let idents = rust_identifiers(tail);
+        if idents.contains(&"scope") || idents.contains(&"spawn") || idents.contains(&"Builder") {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_hot_path_raw_threads(rel: &str, cleaned_lines: &[(usize, String)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned_lines {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if line_uses_raw_hot_path_thread(trimmed) {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden raw thread spawn/scope on hot path (use model::exec::FanoutPool): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_controller_unpooled_tls_clients(
+    rel: &str,
+    cleaned_lines: &[(usize, String)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned_lines {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("AgentClient::with_tls") || trimmed.contains("StateClient::with_tls") {
+            violations.push(format!(
+                "{rel}:{line_no}: controller must obtain AgentClient/StateClient via transport::DirectPeerPool instead of direct `with_tls*`: {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+fn line_has_comment(raw_line: &str) -> bool {
+    let masked = mask_rust_string_literals(raw_line);
+    masked.contains("//") || masked.contains("/*") || masked.contains("*/")
+}
+
+fn adjacent_line_is_comment(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.ends_with("*/")
+}
+
+fn scan_disallowed_allows_without_rationale(rel: &str, content: &str) -> Vec<String> {
+    let all_lines: Vec<&str> = content.lines().collect();
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if !(masked.contains("clippy::disallowed_types")
+            || masked.contains("clippy::disallowed_methods"))
+        {
+            continue;
+        }
+        let idx = line_no.saturating_sub(1);
+        let raw_curr = all_lines.get(idx).copied().unwrap_or("");
+        let has_same = line_has_comment(raw_curr);
+        let has_prev = idx
+            .checked_sub(1)
+            .and_then(|p| all_lines.get(p))
+            .is_some_and(|l| adjacent_line_is_comment(l));
+        let has_next = all_lines
+            .get(idx + 1)
+            .is_some_and(|l| adjacent_line_is_comment(l));
+        if !(has_same || has_prev || has_next) {
+            violations.push(format!(
+                "{rel}:{line_no}: production `{}` requires a rationale comment (`//` or `/*`) on the same, immediately preceding, or immediately following line",
+                raw_curr.trim()
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn hot_paths_use_bounded_fanout_pool() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut matched_per_prefix = [0usize; BOUNDED_FANOUT_PREFIXES.len()];
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        let Some(prefix_idx) = BOUNDED_FANOUT_PREFIXES
+            .iter()
+            .position(|prefix| rel.starts_with(prefix))
+        else {
+            continue;
+        };
+        matched_per_prefix[prefix_idx] += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let prod_lines = extract_production_lines(&content);
+        let cleaned = strip_rust_comments(&prod_lines);
+        violations.extend(scan_hot_path_raw_threads(rel, &cleaned));
+    }
+
+    for (idx, &prefix) in BOUNDED_FANOUT_PREFIXES.iter().enumerate() {
+        assert!(
+            matched_per_prefix[idx] > 0,
+            "expected at least one production Rust file under `{prefix}`"
+        );
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Hot-path bounded FanoutPool violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn controller_uses_direct_peer_pool() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut controller_files = 0usize;
+    let mut saw_direct_peer_pool = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !rel.starts_with(CONTROLLER_SRC_PREFIX) {
+            continue;
+        }
+        controller_files += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let prod_lines = extract_production_lines(&content);
+        let cleaned = strip_rust_comments(&prod_lines);
+        if cleaned
+            .iter()
+            .any(|(_, line)| line.contains("DirectPeerPool"))
+        {
+            saw_direct_peer_pool = true;
+        }
+        violations.extend(scan_controller_unpooled_tls_clients(rel, &cleaned));
+    }
+
+    assert!(
+        controller_files > 10,
+        "expected >10 controller production files under `{CONTROLLER_SRC_PREFIX}`, found {controller_files}"
+    );
+    assert!(
+        saw_direct_peer_pool,
+        "expected `DirectPeerPool` usage under `{CONTROLLER_SRC_PREFIX}`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Controller DirectPeerPool violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn disallowed_allow_attributes_require_rationale() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    assert!(
+        files.len() > 100,
+        "expected >100 production Rust files, found {}",
+        files.len()
+    );
+
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_disallowed_allows_without_rationale(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Production #[allow(clippy::disallowed_*)] rationale violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    // Guard A: raw thread::scope / thread::spawn / thread::Builder::new on hot paths
+    let hot_path_sample = r#"
+        // std::thread::scope(|s| {}) in a comment must be ignored.
+        use std::thread::scope;
+        fn fanout() {
+            let _ = std::thread::scope(|_| {});
+            let _ = std::thread::spawn(|| {});
+            let _ = std::thread::Builder::new().spawn(|| {});
+            let _ = "std::thread::scope in string literal";
+        }
+        #[cfg(test)]
+        fn ok_in_test() {
+            std::thread::scope(|_| {});
+        }
+    "#;
+    let hot_cleaned = strip_rust_comments(&extract_production_lines(hot_path_sample));
+    let hot_hits = scan_hot_path_raw_threads("apps/gw-table/src/mapper/scan.rs", &hot_cleaned);
+    assert_eq!(hot_hits.len(), 4, "unexpected hot-path hits: {hot_hits:?}");
+
+    // Guard B: direct AgentClient::with_tls* / StateClient::with_tls* in controller
+    let ctrl_sample = r#"
+        // AgentClient::with_tls in comment is ignored.
+        fn bad() {
+            let _ = AgentClient::with_tls(cfg, ca, cert, key);
+            let _ = StateClient::with_tls(cfg, "ns", ca, cert, key);
+            let _ = AgentClient::with_tls_config(cfg, tls);
+            let _ = "StateClient::with_tls in string";
+        }
+        #[cfg(test)]
+        fn ok_test() {
+            let _ = AgentClient::with_tls(cfg, ca, cert, key);
+        }
+    "#;
+    let ctrl_cleaned = strip_rust_comments(&extract_production_lines(ctrl_sample));
+    let ctrl_hits =
+        scan_controller_unpooled_tls_clients("apps/controller/src/foo.rs", &ctrl_cleaned);
+    assert_eq!(
+        ctrl_hits.len(),
+        3,
+        "unexpected controller hits: {ctrl_hits:?}"
+    );
+
+    // Guard C: production #[allow(clippy::disallowed_*)] rationale check
+    let allow_sample = r#"
+        // Rationale on preceding line.
+        #[allow(clippy::disallowed_types)]
+        use std::sync::Mutex;
+
+        #[allow(clippy::disallowed_types)] // Rationale on same line.
+        struct GoodSame(Mutex<()>);
+
+        #[allow(clippy::disallowed_methods)]
+        /* Rationale on following line. */
+        fn good_next() {}
+
+        fn missing_rationale() {
+            #[allow(clippy::disallowed_methods)]
+            let _ = std::sync::mpsc::sync_channel::<()>(1);
+        }
+
+        struct MissingType {
+            #[allow(clippy::disallowed_types)]
+            lock: Mutex<()>,
+        }
+
+        #[cfg(test)]
+        #[allow(clippy::disallowed_methods)]
+        mod tests {}
+    "#;
+    let allow_hits =
+        scan_disallowed_allows_without_rationale("crates/demo/src/lib.rs", allow_sample);
+    assert_eq!(allow_hits.len(), 2, "unexpected allow hits: {allow_hits:?}");
+}
