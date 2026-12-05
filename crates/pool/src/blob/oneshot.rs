@@ -27,12 +27,12 @@ impl NativeBlob {
         let mut state: Option<Stage> = None;
         let mut position = 0u64;
         let mut hasher = blake3::Hasher::new();
-        let mut chunks = Vec::with_capacity(16);
+        let mut pending_raw: Vec<Vec<u8>> = Vec::with_capacity(16);
         let mut batch_bytes = 0usize;
         let mut compressor = None;
         chunking::stream(input, |raw| {
             hasher.update(raw);
-            if chunks.len() == 16 || batch_bytes + raw.len() > MAX_SMALL_BYTES {
+            if pending_raw.len() == 16 || batch_bytes + raw.len() > MAX_SMALL_BYTES {
                 let claimed = match &mut state {
                     Some(claimed) => claimed,
                     None => {
@@ -48,16 +48,17 @@ impl NativeBlob {
                         state.insert(claimed)
                     }
                 };
+                let mut chunks = Chunk::encode_batch(
+                    &snapshot,
+                    dataset,
+                    &mut pending_raw,
+                    &mut compressor,
+                    &self.inner.store,
+                )?;
                 self.flush_batch(dataset, operation, claimed, &mut chunks, None)?;
                 batch_bytes = 0;
             }
-            chunks.push(Chunk::encode(
-                &snapshot,
-                dataset,
-                raw,
-                &mut compressor,
-                &self.inner.store,
-            )?);
+            pending_raw.push(raw.to_vec());
             batch_bytes += raw.len();
             position = position
                 .checked_add(raw.len() as u64)
@@ -66,6 +67,13 @@ impl NativeBlob {
                 ))?;
             Ok(())
         })?;
+        let mut chunks = Chunk::encode_batch(
+            &snapshot,
+            dataset,
+            &mut pending_raw,
+            &mut compressor,
+            &self.inner.store,
+        )?;
         drop(snapshot);
         let hash = ChunkId(*hasher.finalize().as_bytes());
         if let Some(mut claimed) = state {

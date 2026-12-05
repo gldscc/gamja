@@ -1,4 +1,10 @@
+mod pool;
+
 use model::{Error, Result, cdc::MAX_BYTES};
+pub use pool::{
+    MAX_POOL_ENTRIES, MAX_RETAINED_OUTPUT_BYTES, PooledCompressor, PooledDecoder, ZstdCodecPool,
+    checkout_compressor, checkout_decoder, global_codec_pool,
+};
 
 pub const RAW: u8 = 0;
 pub const ZSTD: u8 = 1;
@@ -17,27 +23,35 @@ impl Compressor {
     }
 
     pub fn encode<'a>(&'a mut self, source: &'a [u8]) -> Result<(u8, &'a [u8])> {
-        if source.len() > MAX_BYTES {
-            return Err(Error::InvalidArgument(
-                "compression input exceeds maximum chunk size".into(),
-            ));
-        }
-        self.output.clear();
-        // Zstd writes into capacity; do not initialize an output-length buffer first.
-        // After clear, reserve's additional length is the full bound, not bound minus capacity.
-        self.output
-            .try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
-            .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
-        self.context.compress_to_buffer(source, &mut self.output)?;
-        if self.output.len() < source.len() {
-            Ok((ZSTD, &self.output))
-        } else {
-            Ok((RAW, source))
-        }
+        encode_into(&mut self.context, &mut self.output, source)
     }
 }
 
-fn validate(codec: u8, stored: usize, logical: usize) -> Result<()> {
+pub(super) fn encode_into<'a>(
+    context: &mut zstd::bulk::Compressor<'static>,
+    output: &'a mut Vec<u8>,
+    source: &'a [u8],
+) -> Result<(u8, &'a [u8])> {
+    if source.len() > MAX_BYTES {
+        return Err(Error::InvalidArgument(
+            "compression input exceeds maximum chunk size".into(),
+        ));
+    }
+    output.clear();
+    // Zstd writes into capacity; do not initialize an output-length buffer first.
+    // After clear, reserve's additional length is the full bound, not bound minus capacity.
+    output
+        .try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
+        .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
+    context.compress_to_buffer(source, output)?;
+    if output.len() < source.len() {
+        Ok((ZSTD, output.as_slice()))
+    } else {
+        Ok((RAW, source))
+    }
+}
+
+pub(super) fn validate(codec: u8, stored: usize, logical: usize) -> Result<()> {
     if logical == 0 || logical > MAX_BYTES || stored > MAX_BYTES {
         return Err(Error::Corruption(
             "chunk length exceeds configured bounds".into(),
@@ -51,7 +65,7 @@ fn validate(codec: u8, stored: usize, logical: usize) -> Result<()> {
     Ok(())
 }
 
-/// Borrow RAW bytes; compressed bytes are decoded within the logical-size bound.
+/// Borrow RAW bytes; compressed bytes are decoded via a pooled decoder within the logical-size bound.
 pub fn decode_borrowed(
     codec: u8,
     bytes: &[u8],
@@ -61,11 +75,8 @@ pub fn decode_borrowed(
     if codec == RAW {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
-    let decoded = zstd::bulk::decompress(bytes, logical)
-        .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}").into()))?;
-    if decoded.len() != logical {
-        return Err(Error::Corruption("decoded length mismatch".into()));
-    }
+    let mut decoder = checkout_decoder()?;
+    let decoded = decoder.decompress_vec(bytes, logical)?;
     Ok(std::borrow::Cow::Owned(decoded))
 }
 
@@ -85,7 +96,7 @@ pub fn decode(codec: u8, bytes: &[u8], logical: usize) -> Result<Vec<u8>> {
 /// One range-local context and decoded buffer. RAW initializes neither allocation.
 #[derive(Default)]
 pub struct Decoder {
-    context: Option<zstd::bulk::Decompressor<'static>>,
+    context: Option<PooledDecoder<'static>>,
     output: Vec<u8>,
 }
 impl Decoder {
@@ -115,22 +126,16 @@ impl Decoder {
         if codec == RAW {
             return Ok(bytes);
         }
-        let context = if let Some(context) = &mut self.context {
-            context
-        } else {
-            self.context.insert(zstd::bulk::Decompressor::new()?)
+        let decoder = match &mut self.context {
+            Some(decoder) => decoder,
+            None => self.context.insert(checkout_decoder()?),
         };
         if logical > self.output.capacity() {
             let capacity = logical.next_power_of_two().min(MAX_BYTES);
             self.output.reserve_exact(capacity - self.output.len());
         }
         self.output.resize(logical, 0);
-        let length = context
-            .decompress_to_buffer(bytes, &mut self.output[..])
-            .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}").into()))?;
-        if length != logical {
-            return Err(Error::Corruption("decoded length mismatch".into()));
-        }
+        decoder.decompress_into(bytes, &mut self.output[..], logical)?;
         Ok(&self.output)
     }
 }

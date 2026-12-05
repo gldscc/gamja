@@ -12,7 +12,7 @@ pub(super) fn created_contexts() -> usize {
 }
 
 pub(crate) struct Context {
-    codec: Option<compression::Compressor>,
+    codec: Option<compression::PooledCompressor<'static>>,
     memory: Option<MemoryLease>,
 }
 
@@ -37,11 +37,11 @@ impl Context {
     pub(super) fn encode<'a>(&'a mut self, raw: &'a [u8]) -> Result<(u8, &'a [u8])> {
         debug_assert!(self.memory.is_some());
         if self.codec.is_none() {
-            self.codec = Some(compression::Compressor::new()?);
+            self.codec = Some(compression::checkout_compressor()?);
         }
         let Some(codec) = self.codec.as_mut() else {
             return Err(Error::InvalidArgument(
-                "compressor missing after initialization".into(),
+                "pooled compressor missing after initialization".into(),
             ));
         };
         codec.encode(raw)
@@ -56,6 +56,7 @@ pub(crate) enum Payload {
 
 pub(super) enum RawInput<'a> {
     Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
     Frozen(&'a bytes::Bytes, Range<usize>),
 }
 
@@ -63,6 +64,7 @@ impl RawInput<'_> {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
             Self::Frozen(body, range) => &body[range.clone()],
         }
     }
@@ -72,6 +74,10 @@ impl RawInput<'_> {
             Self::Borrowed(bytes) => Payload::Owned {
                 codec: compression::RAW,
                 bytes: bytes.to_vec(),
+            },
+            Self::Owned(bytes) => Payload::Owned {
+                codec: compression::RAW,
+                bytes,
             },
             Self::Frozen(body, range) => Payload::SharedRaw(body.slice(range)),
         }
@@ -123,21 +129,93 @@ pub(crate) struct Chunk {
     pub journal: Option<JournalFrame>,
     pub verified: Option<Locator>,
 }
+const PARALLEL_ENCODE_THRESHOLD: usize = 4;
+
+fn encode_payload(
+    raw: RawInput<'_>,
+    try_compress: impl FnOnce(&[u8]) -> Result<Option<(u8, Vec<u8>)>>,
+) -> Result<Payload> {
+    if super::compressibility::should_try(raw.as_slice())
+        && let Some((codec, bytes)) = try_compress(raw.as_slice())?
+    {
+        return Ok(Payload::Owned { codec, bytes });
+    }
+    Ok(raw.into_payload())
+}
+
 impl Chunk {
-    pub fn encode(
+    pub(super) fn encode_batch(
         snapshot: &Snapshot,
         dataset: model::DatasetId,
-        raw: &[u8],
+        raw_chunks: &mut Vec<Vec<u8>>,
         compressor: &mut Option<Context>,
         store: &Store,
-    ) -> Result<Self> {
-        Self::encode_input(
-            snapshot,
-            dataset,
-            RawInput::Borrowed(raw),
-            compressor,
-            store,
-        )
+    ) -> Result<Vec<Self>> {
+        if raw_chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raw_chunks.len() < PARALLEL_ENCODE_THRESHOLD {
+            let mut out = Vec::with_capacity(raw_chunks.len());
+            for raw in raw_chunks.drain(..) {
+                out.push(Self::encode_input(
+                    snapshot,
+                    dataset,
+                    RawInput::Owned(raw),
+                    compressor,
+                    store,
+                )?);
+            }
+            return Ok(out);
+        }
+        // Reserve CODEC_BYTES once on the store before fanning out Zstd compression.
+        if raw_chunks
+            .iter()
+            .any(|raw| super::compressibility::should_try(raw))
+        {
+            compressor.get_or_insert_with(Context::new).reserve(store)?;
+        }
+        let batch = std::mem::take(raw_chunks);
+        let mut chunks = model::exec::global_fanout_pool()
+            .map(batch, Self::encode_raw_parallel)?
+            .into_iter()
+            .collect::<Result<Vec<Self>>>()?;
+        match read::lookup_batch(snapshot, dataset, &chunks) {
+            Ok(locations) => {
+                for (chunk, location) in chunks.iter_mut().zip(locations) {
+                    if let Some(location) = location {
+                        chunk.verify(snapshot, location)?;
+                    }
+                }
+            }
+            Err(Error::ResourceExhausted(_)) => {
+                for chunk in &mut chunks {
+                    if let Some(location) = read::lookup(snapshot, dataset, chunk.hash)? {
+                        chunk.verify(snapshot, location)?;
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(chunks)
+    }
+
+    fn encode_raw_parallel(raw: Vec<u8>) -> Result<Self> {
+        let logical = model::binary::checked_u32_len(raw.len(), "blob_chunk_logical_bytes")?;
+        let hash = ChunkId::from_bytes(&raw);
+        let payload = encode_payload(RawInput::Owned(raw), |bytes| {
+            let mut pooled = compression::checkout_compressor()?;
+            Ok(match pooled.encode(bytes)? {
+                (compression::RAW, _) => None,
+                (codec, stored) => Some((codec, stored.to_vec())),
+            })
+        })?;
+        Ok(Self {
+            hash,
+            logical,
+            journal: None,
+            payload: Some(payload),
+            verified: None,
+        })
     }
 
     pub(super) fn encode_input(
@@ -167,18 +245,13 @@ impl Chunk {
             });
         }
         let compressor = compressor.get_or_insert_with(Context::new);
-        let payload = if super::compressibility::should_try(bytes) {
+        let payload = encode_payload(raw, |bytes| {
             compressor.reserve(store)?;
-            match compressor.encode(bytes)? {
-                (compression::RAW, _) => raw.into_payload(),
-                (codec, stored) => Payload::Owned {
-                    codec,
-                    bytes: stored.to_vec(),
-                },
-            }
-        } else {
-            raw.into_payload()
-        };
+            Ok(match compressor.encode(bytes)? {
+                (compression::RAW, _) => None,
+                (codec, stored) => Some((codec, stored.to_vec())),
+            })
+        })?;
         Ok(Self {
             hash,
             logical,
