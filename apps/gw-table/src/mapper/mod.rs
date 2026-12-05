@@ -4,6 +4,7 @@ mod batch;
 mod item;
 mod scan;
 mod transact;
+mod transact_get;
 
 use crate::{
     admission::TableAdmissionController,
@@ -59,6 +60,7 @@ pub fn inspect_target_auth<'a>(
         "DynamoDB_20120810.Scan" => ("dynamodb:Scan", false),
         "DynamoDB_20120810.BatchGetItem" => ("dynamodb:BatchGetItem", false),
         "DynamoDB_20120810.BatchWriteItem" => ("dynamodb:BatchWriteItem", true),
+        "DynamoDB_20120810.TransactGetItems" => ("dynamodb:TransactGetItems", false),
         "DynamoDB_20120810.TransactWriteItems" => ("dynamodb:TransactWriteItems", true),
         "GamjaVector_20260101.QueryVectors" => ("gamjavector:QueryVectors", false),
         "GamjaVector_20260101.CompactVectors" => ("gamjavector:CompactVectors", true),
@@ -81,6 +83,20 @@ pub fn inspect_target_auth<'a>(
         "DynamoDB_20120810.BatchGetItem" | "DynamoDB_20120810.BatchWriteItem" => {
             if let Some(req_items) = body.get("RequestItems").and_then(Value::as_object) {
                 tables.extend(req_items.keys().map(String::as_str));
+            }
+        }
+        "DynamoDB_20120810.TransactGetItems" => {
+            if let Some(items) = body.get("TransactItems").and_then(Value::as_array) {
+                for entry in items {
+                    if let Some(t) = entry
+                        .get("Get")
+                        .and_then(|get| get.get("TableName"))
+                        .and_then(Value::as_str)
+                        && !tables.contains(&t)
+                    {
+                        tables.push(t);
+                    }
+                }
             }
         }
         "DynamoDB_20120810.TransactWriteItems" => {
@@ -135,6 +151,9 @@ pub fn dispatch_target(
         "DynamoDB_20120810.Scan" => scan::handle_scan(body, executor, admission),
         "DynamoDB_20120810.BatchGetItem" => batch::handle_batch_get(body, executor, admission),
         "DynamoDB_20120810.BatchWriteItem" => batch::handle_batch_write(body, executor, admission),
+        "DynamoDB_20120810.TransactGetItems" => {
+            transact_get::handle_transact_get(body, executor, admission)
+        }
         "DynamoDB_20120810.TransactWriteItems" => {
             transact::handle_transact_write(body, executor, coordinator, admission)
         }

@@ -218,6 +218,11 @@ pub fn write_cost_wcu(bytes: usize) -> f64 {
     bytes.div_ceil(1024).max(1) as f64
 }
 
+/// DynamoDB transactional read capacity cost: 2x strongly-consistent RCU per 4 KiB item.
+pub fn transact_cost_rcu(items: usize) -> f64 {
+    read_cost_rcu(true, 4096 * items.max(1)) * 2.0
+}
+
 /// DynamoDB transactional write capacity cost: 2x WCU per item.
 pub fn transact_cost_wcu(items: usize, total_bytes: usize) -> f64 {
     let base = total_bytes.div_ceil(1024).max(items).max(1) as f64;
