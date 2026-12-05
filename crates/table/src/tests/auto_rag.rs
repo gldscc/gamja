@@ -418,3 +418,102 @@ fn auto_rag_delete_policy_commits_via_kv_ops_and_survives_reopen() -> Result<()>
     assert!(worker.get_policy(pid)?.is_none());
     Ok(())
 }
+
+#[test]
+fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("rag-wal-recover.img");
+    let pid = "wal-rag-pol";
+    let pol = mk_pol(
+        pid,
+        "corpus",
+        "docs/",
+        "rag_wal_tbl",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
+            model: "bge-m3".into(),
+            api_key: Some("sk-wal".into()),
+            dimensions: 4,
+            allow_local_loopback: false,
+        }),
+    );
+    let gen_before_worker_ops;
+    let gen_after_replay;
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        ensure_rag_table(&engine, TableId(810), &pol)?;
+        store.flush_delta_overlay()?;
+        gen_before_worker_ops = store.generation()?;
+
+        let failing = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, true)));
+        failing.upsert_policy(&pol)?;
+        assert_eq!(store.generation()?, gen_before_worker_ops);
+        assert!(store.overlay_pending_ops() > 0);
+
+        let failed = failing.process_cloud_event(
+            &s3_ev(
+                "ew1",
+                "object.put",
+                1_700_000_040_000,
+                "corpus",
+                "docs/wal.md",
+                Some("et-w1"),
+            ),
+            Some(b"# WAL Recovery\n\nAuto-RAG DLQ entry must survive WAL recovery."),
+        )?;
+        assert!(!failed[0].succeeded);
+        assert_eq!(store.generation()?, gen_before_worker_ops);
+
+        let rep_fail = failing.replay_dlq(Some(pid), 16)?;
+        assert_eq!(
+            (
+                rep_fail.attempted,
+                rep_fail.recovered,
+                rep_fail.still_failing
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(store.generation()?, gen_before_worker_ops);
+    }
+
+    // Reopen without manual flush: policy, DLQ entry (retry_count == 1), and stats survive WAL replay.
+    {
+        let store = crate::test_support::open_store(&img);
+        assert_eq!(store.generation()?, gen_before_worker_ops);
+        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        let healthy = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, false)));
+        let dlq = healthy.list_dlq(Some(pid))?;
+        assert_eq!(dlq.len(), 1);
+        assert_eq!(dlq[0].retry_count, 1);
+        let st_before = healthy.stats(pid)?;
+        assert_eq!((st_before.failed_events, st_before.dlq_count), (1, 1));
+
+        let rep_ok = healthy.replay_dlq(Some(pid), 16)?;
+        assert_eq!(
+            (rep_ok.attempted, rep_ok.recovered, rep_ok.still_failing),
+            (1, 1, 0)
+        );
+        // `commit_success_and_clear_dlq` writes via WAL (pending ops > 0); reopen preserves it.
+        assert!(store.overlay_pending_ops() > 0);
+        gen_after_replay = store.generation()?;
+    }
+
+    // Reopen again after healthy replay: cleared DLQ and recovered stats survive WAL replay.
+    let store = crate::test_support::open_store(&img);
+    assert_eq!(store.generation()?, gen_after_replay);
+    let worker = AutoRagWorker::zero_egress(crate::engine::TableEngine::new(store));
+    assert!(worker.list_dlq(Some(pid))?.is_empty());
+    let st_after = worker.stats(pid)?;
+    assert_eq!(
+        (
+            st_after.dlq_count,
+            st_after.indexed_objects,
+            st_after.last_error.is_none()
+        ),
+        (0, 1, true)
+    );
+    Ok(())
+}

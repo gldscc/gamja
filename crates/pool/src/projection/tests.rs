@@ -960,3 +960,66 @@ fn cow_mount_on_inactive_branch_rolls_back_and_rollback_failure_reports_outcome_
     );
     Ok(())
 }
+
+#[test]
+fn projection_catalog_create_and_delete_commit_via_wal_zero_cow_gen_bump_and_recover() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("proj-wal.img");
+    let pid = ProjectionId::parse("wal-proj")?;
+    let gen_before_create;
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let span = prepare_span(&pool, DatasetId(14), 0xAB, 0, b"wal-projection-bytes")?;
+        pool.raw_store().flush_delta_overlay()?;
+        gen_before_create = pool.raw_store().generation()?;
+
+        let proj = pool.projection_store();
+        let created = proj.create_projection(&mount_spec(
+            "wal-proj",
+            "/wal-proj",
+            ProjectionMode::ReadOnly,
+            false,
+            vec![entry("docs/readme.txt", 20, vec![span])],
+        ))?;
+        assert_eq!(created.file_count, 1);
+        assert_eq!(pool.raw_store().generation()?, gen_before_create);
+        assert!(pool.raw_store().overlay_pending_ops() > 0);
+    }
+
+    // Reopen without manual flush: RPO=0 WAL recovery preserves mounted projection and inodes.
+    let gen_before_delete;
+    {
+        let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+        assert_eq!(pool.raw_store().generation()?, gen_before_create);
+        let proj = pool.projection_store();
+        assert_eq!(proj.get_projection(&pid)?.file_count, 1);
+        let dir_node = proj.lookup(&pid, 1, "docs", "alice", &[])?;
+        let file_node = proj.lookup(&pid, dir_node.inode, "readme.txt", "alice", &[])?;
+        let mut out = Vec::new();
+        proj.read_range(
+            &pid,
+            file_node.inode,
+            0,
+            64,
+            ProjectionActor::new("alice", &[]),
+            &mut out,
+        )?;
+        assert_eq!(out, b"wal-projection-bytes");
+
+        gen_before_delete = pool.raw_store().generation()?;
+        proj.delete_projection(&DeleteProjectionReq {
+            projection_id: pid.clone(),
+        })?;
+        assert_eq!(pool.raw_store().generation()?, gen_before_delete);
+    }
+
+    // Reopen again: RPO=0 WAL recovery preserves projection unmount/delete.
+    let reopened = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    assert_eq!(reopened.raw_store().generation()?, gen_before_delete);
+    assert!(matches!(
+        reopened.projection_store().get_projection(&pid),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
