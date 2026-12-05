@@ -43,8 +43,10 @@ pub use decision::{
     parse_tier2_review_response, verify_post_action_snapshot,
 };
 pub use engine::{
-    ApprovedCardExecution, AutopilotEngine, AutopilotError, MAX_RETAINED_CARDS, OperatorAnswer,
-    TicketOutcome, now_ms,
+    ApprovedCardExecution, AskExecutionPlan, AutopilotEngine, AutopilotError,
+    CompletedAskExecution, CompletedDecideReview, CompletedTicketReview, MAX_RETAINED_CARDS,
+    OperatorAnswer, PendingDecideReview, PendingTicketReview, PreparedAsk, PreparedDecide,
+    PreparedTicket, TicketOutcome, now_ms,
 };
 pub use playbooks::{
     BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,
