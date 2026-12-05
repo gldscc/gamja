@@ -86,12 +86,48 @@ pub struct CreateUserTableRequest {
 
 pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<TableSchema> {
     TableName::validate_str(&req.name)?;
-    let pk = KeyAttribute {
-        name: req.partition_key.name,
-        kind: parse_attr_type(&req.partition_key.kind)?,
+    let key_schema = build_key_schema(req.partition_key, req.sort_key)?;
+    let vector_indexes = build_vector_indexes(req.vector_indexes)?;
+    let sparse_indexes = build_sparse_indexes(req.sparse_indexes)?;
+    let payload_indexes = build_payload_indexes(req.payload_indexes)?;
+    let multi_vector_indexes = build_multi_vector_indexes(req.multi_vector_indexes)?;
+    let rcu = req.read_capacity_units.unwrap_or(0);
+    let wcu = req.write_capacity_units.unwrap_or(0);
+    if rcu > 1_000_000 || wcu > 1_000_000 {
+        return Err(Error::InvalidArgument(
+            "provisioned capacity exceeds 1,000,000 units".into(),
+        ));
+    }
+    let schema = TableSchema {
+        id: TableId(1),
+        name: req.name,
+        key_schema,
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes,
+        sparse_indexes,
+        payload_indexes,
+        multi_vector_indexes,
+        ttl: None,
+        throughput: ProvisionedThroughput {
+            read_capacity_units: rcu,
+            write_capacity_units: wcu,
+        },
+        created_at_ms: now_ms(),
     };
-    let sk = req
-        .sort_key
+    schema.validate()?;
+    Ok(schema)
+}
+
+fn build_key_schema(
+    partition_key: UserTableKeySpec,
+    sort_key: Option<UserTableKeySpec>,
+) -> Result<KeySchema> {
+    let pk = KeyAttribute {
+        name: partition_key.name,
+        kind: parse_attr_type(&partition_key.kind)?,
+    };
+    let sk = sort_key
         .map(|s| {
             Ok::<_, Error>(KeyAttribute {
                 name: s.name,
@@ -99,8 +135,15 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             })
         })
         .transpose()?;
-    let mut vector_indexes = Vec::with_capacity(req.vector_indexes.len());
-    for v in req.vector_indexes {
+    Ok(KeySchema {
+        partition_key: pk,
+        sort_key: sk,
+    })
+}
+
+fn build_vector_indexes(specs: Vec<UserTableVectorSpec>) -> Result<Vec<VectorIndexSpec>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for v in specs {
         if v.dimension == 0 || v.dimension > MAX_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
                 "vector dimension must be within 1..=16384".into(),
@@ -112,7 +155,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
                 "vector nlist must be within 1..=16384".into(),
             ));
         }
-        vector_indexes.push(VectorIndexSpec {
+        out.push(VectorIndexSpec {
             name: v.name,
             vector_attr: v.vector_attr,
             dimension: v.dimension,
@@ -121,8 +164,12 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             nlist,
         });
     }
-    let mut sparse_indexes = Vec::with_capacity(req.sparse_indexes.len());
-    for s in req.sparse_indexes {
+    Ok(out)
+}
+
+fn build_sparse_indexes(specs: Vec<UserTableSparseSpec>) -> Result<Vec<SparseIndexSpec>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for s in specs {
         let metric = match s.metric.to_ascii_lowercase().as_str() {
             "bm25" => SparseMetric::Bm25 {
                 k1_millis: 1200,
@@ -144,15 +191,19 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
                 ));
             }
         };
-        sparse_indexes.push(SparseIndexSpec {
+        out.push(SparseIndexSpec {
             name: s.name,
             attribute: s.attribute,
             metric,
             tokenizer,
         });
     }
-    let mut payload_indexes = Vec::with_capacity(req.payload_indexes.len());
-    for p in req.payload_indexes {
+    Ok(out)
+}
+
+fn build_payload_indexes(specs: Vec<UserTablePayloadSpec>) -> Result<Vec<PayloadIndexSpec>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for p in specs {
         let field_type = match p.field_type.to_ascii_lowercase().as_str() {
             "keyword" => PayloadFieldType::Keyword,
             "integer" | "float" | "numeric" => PayloadFieldType::Numeric,
@@ -164,14 +215,20 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
                 ));
             }
         };
-        payload_indexes.push(PayloadIndexSpec {
+        out.push(PayloadIndexSpec {
             name: p.name,
             attribute: p.attribute,
             field_type,
         });
     }
-    let mut multi_vector_indexes = Vec::with_capacity(req.multi_vector_indexes.len());
-    for mv in req.multi_vector_indexes {
+    Ok(out)
+}
+
+fn build_multi_vector_indexes(
+    specs: Vec<UserTableMultiVecSpec>,
+) -> Result<Vec<MultiVectorIndexSpec>> {
+    let mut out = Vec::with_capacity(specs.len());
+    for mv in specs {
         if mv.dimensions == 0 || mv.dimensions > MAX_MULTI_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
                 "multi-vector dimensions must be within 1..=4096".into(),
@@ -190,7 +247,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             None => QuantizationKind::RaBitQ4,
             Some(c) => c.parse::<QuantizationKind>()?,
         };
-        multi_vector_indexes.push(MultiVectorIndexSpec {
+        out.push(MultiVectorIndexSpec {
             name: mv.name,
             attribute: mv.attribute,
             dimensions: mv.dimensions,
@@ -198,35 +255,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             compression,
         });
     }
-    let rcu = req.read_capacity_units.unwrap_or(0);
-    let wcu = req.write_capacity_units.unwrap_or(0);
-    if rcu > 1_000_000 || wcu > 1_000_000 {
-        return Err(Error::InvalidArgument(
-            "provisioned capacity exceeds 1,000,000 units".into(),
-        ));
-    }
-    let schema = TableSchema {
-        id: TableId(1),
-        name: req.name,
-        key_schema: KeySchema {
-            partition_key: pk,
-            sort_key: sk,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes,
-        sparse_indexes,
-        payload_indexes,
-        multi_vector_indexes,
-        ttl: None,
-        throughput: ProvisionedThroughput {
-            read_capacity_units: rcu,
-            write_capacity_units: wcu,
-        },
-        created_at_ms: now_ms(),
-    };
-    schema.validate()?;
-    Ok(schema)
+    Ok(out)
 }
 
 fn parse_attr_type(kind: &str) -> Result<AttributeType> {
