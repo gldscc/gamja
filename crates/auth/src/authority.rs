@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 const ATTEMPT_SHARDS: usize = 16;
 const TOTAL_ATTEMPTS_CAPACITY: usize = 1024;
+const POLICY_CACHE_CAPACITY: usize = 256;
 
 pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -63,6 +64,7 @@ pub struct Authority {
     pub(crate) jwt_slots: Arc<Semaphore>,
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
+    pub(crate) policy_cache: model::cache::ShardedCache<[u8; 32], Arc<crate::policy::Policy>>,
     pub(crate) local_revocation_epoch: AtomicU64,
     closing: AtomicBool,
 }
@@ -99,6 +101,7 @@ impl Authority {
             jwt_slots: Arc::new(Semaphore::new(8)),
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
+            policy_cache: model::cache::ShardedCache::new(POLICY_CACHE_CAPACITY),
             local_revocation_epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         });
@@ -216,6 +219,21 @@ impl Authority {
 
     pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
         self.rbac_runtime.load_full()
+    }
+
+    /// Returns a cached compiled IAM [`crate::policy::Policy`] keyed by the SHA-256 digest of `policy_json`.
+    pub(crate) fn compiled_policy(&self, policy_json: &str) -> Result<Arc<crate::policy::Policy>> {
+        self.compiled_policy_with(policy_json, crate::policy::Policy::parse)
+    }
+
+    pub(crate) fn compiled_policy_with(
+        &self,
+        policy_json: &str,
+        parse: impl FnOnce(&str) -> Result<crate::policy::Policy>,
+    ) -> Result<Arc<crate::policy::Policy>> {
+        let key = digest(policy_json.as_bytes());
+        self.policy_cache
+            .get_or_try_insert_with(&key, || parse(policy_json).map(Arc::new))
     }
 
     /// Quarantine a principal in the wait-free `ArcSwap` quarantine set.
