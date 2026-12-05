@@ -1,7 +1,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        projection::{ItemTransition, apply_item_transition, load_row_tx, load_schema_tx},
+        projection::{ItemTransition, apply_item_transition, load_row_tx},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
@@ -95,7 +95,7 @@ impl<'a> TtlReaper<'a> {
         max_bytes: usize,
         now_ms: u64,
     ) -> Result<(usize, usize)> {
-        let schema = load_schema_tx(tx, table_id)?;
+        let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
         let mut processed = 0usize;
         let mut chunk_reaped = 0usize;
         for (ttl_k, key) in expired.iter().take(max_per_tx) {

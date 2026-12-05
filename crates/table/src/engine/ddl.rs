@@ -48,9 +48,11 @@ impl TableEngine {
 
         let commit_gen = {
             // Serialize global schema directory / name-pointer DDL across all tables while
-            // acquiring the target table's write shard inside `execute_write_tx` (`ddl_lock` -> shard).
+            // holding the target table's write shard across commit + catalog registration
+            // (`ddl_lock` -> shard) so writers never race ahead of `record_created`.
             let _ddl_guard = self.schema_catalog.lock_ddl();
-            self.execute_write_tx(schema.id, &ctx, |tx| {
+            let _write_guard = self.lock_write_shard(schema.id);
+            self.run_write_tx_locked(schema.id, &ctx, |tx| {
                 if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
                     return Err(TableConflict::TableAlreadyExists.into());
                 }

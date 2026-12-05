@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{SplitFenceState, decode_item_bytes, decode_row_from_snapshot},
-        projection::{ItemTransition, apply_item_transition, load_schema_tx, load_split_state_tx},
+        projection::{ItemTransition, apply_item_transition, load_split_state_tx},
         store_io::scan_snapshot_range,
     },
     keys,
@@ -141,7 +141,7 @@ impl TableEngine {
         let mut idx = 0usize;
         while idx < total {
             let next_idx = self.execute_write_tx(table_id, &ctx, |tx| {
-                let schema = load_schema_tx(tx, table_id)?;
+                let schema = self.get_table_schema_for_write(tx, table_id)?;
                 let now_ms = (self.now_ms)();
                 let mut cur = idx;
                 while cur < total {
@@ -201,7 +201,7 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
         let new_epoch = self.execute_write_tx(table_id, &ctx, |tx| {
-            let _schema = load_schema_tx(tx, table_id)?;
+            let _schema = self.get_table_schema_for_write(tx, table_id)?;
             let mut fence = load_split_state_tx(tx, table_id)?;
             fence.epoch = fence.epoch.saturating_add(1);
             fence.start_pk = start_pk.to_vec();

@@ -1,10 +1,13 @@
 //! Lock-free epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
 use crate::{
-    engine::{TableEngine, WriteContext, WriteOpKind, registry::CowMap, store_io},
+    engine::{
+        TableEngine, WriteContext, WriteOpKind, projection::load_schema_tx, registry::CowMap,
+        store_io, write_tx::TableWriteTx,
+    },
     keys,
 };
-use contracts::table::{TableId, TableName, TableSchema, decode_table_schema};
+use contracts::table::{TableConflict, TableId, TableName, TableSchema, decode_table_schema};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::{
@@ -31,6 +34,10 @@ pub(super) struct SchemaCatalog {
     known_gen: Arc<CachePadded<AtomicU64>>,
     #[cfg(test)]
     snap_lookups: Arc<CachePadded<AtomicU64>>,
+    #[cfg(test)]
+    write_lookups: Arc<CachePadded<AtomicU64>>,
+    #[cfg(test)]
+    write_hits: Arc<CachePadded<AtomicU64>>,
 }
 
 impl SchemaCatalog {
@@ -44,6 +51,10 @@ impl SchemaCatalog {
             known_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
             #[cfg(test)]
             snap_lookups: Arc::new(CachePadded::new(AtomicU64::new(0))),
+            #[cfg(test)]
+            write_lookups: Arc::new(CachePadded::new(AtomicU64::new(0))),
+            #[cfg(test)]
+            write_hits: Arc::new(CachePadded::new(AtomicU64::new(0))),
         }
     }
 
@@ -55,7 +66,6 @@ impl SchemaCatalog {
     pub(super) fn record_created(&self, schema: &TableSchema, commit_gen: u64) {
         let arc = Arc::new(schema.clone());
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
         let ddl_epoch = self
             .ddl_epoch
             .fetch_add(1, Ordering::AcqRel)
@@ -69,21 +79,28 @@ impl SchemaCatalog {
             },
         );
         self.names.insert(schema.name.clone(), schema.id);
+        // Advance `known_gen` last so concurrent callers observing `commit_gen` via
+        // Acquire-load of `known_gen` are guaranteed to observe the bumped `ddl_epoch`
+        // and updated `schemas` map.
+        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
     pub(super) fn begin_delete(&self, table_id: TableId) {
         // Bump DDL epoch and clear cached schema before committing deletion so
-        // concurrent readers cannot re-populate a stale cache entry across commit.
+        // concurrent readers/writers cannot re-populate a stale cache entry across commit.
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
     }
 
     pub(super) fn finish_delete(&self, table_id: TableId, table_name: &str, commit_gen: u64) {
+        // Advance `ddl_gen` and `ddl_epoch` and evict cached entries before advancing
+        // `known_gen` so no caller observing `known_gen >= commit_gen` can hit a stale
+        // pre-delete entry inserted during the commit window.
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
         self.names.remove_if(table_name, |_| true);
+        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
     pub(super) fn note_non_ddl_commit(&self, pre_gen: Option<u64>, post_gen: u64) {
@@ -98,6 +115,86 @@ impl SchemaCatalog {
         }
     }
 
+    fn lookup_cached(
+        &self,
+        snap_gen: u64,
+        table_id: TableId,
+    ) -> (u64, Option<CachedTableSchema>, Option<Arc<TableSchema>>) {
+        // Acquire-load `known_gen` before `ddl_epoch` and `schemas` to pair with the
+        // Release order in `record_created` / `finish_delete`.
+        let known_gen = self.known_gen.load(Ordering::Acquire);
+        let ddl_epoch = self.ddl_epoch.load(Ordering::Acquire);
+        let schemas = self.schemas.load();
+        if let Some(entry) = schemas.get(&table_id) {
+            if entry.ddl_epoch == ddl_epoch
+                && snap_gen >= entry.verified_snap_gen
+                && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
+            {
+                return (ddl_epoch, None, Some(Arc::clone(&entry.schema)));
+            }
+            return (ddl_epoch, Some(entry.clone()), None);
+        }
+        (ddl_epoch, None, None)
+    }
+
+    fn evict_on_not_found(
+        &self,
+        table_id: TableId,
+        snap_gen: u64,
+        cached: Option<CachedTableSchema>,
+    ) {
+        // Only evict when the snapshot is at least as new as the cached entry;
+        // historical `as_of` snapshots before `create_table` must not evict live schemas.
+        if let Some(entry) = cached
+            && snap_gen >= entry.verified_snap_gen
+        {
+            self.schemas
+                .remove_if(&table_id, |cur| cur.verified_snap_gen <= snap_gen);
+            self.names
+                .remove_if(&entry.schema.name, |&cur_id| cur_id == table_id);
+        }
+    }
+
+    fn populate_live_epoch(
+        &self,
+        table_id: TableId,
+        snap_gen: u64,
+        ddl_epoch: u64,
+        schema: &Arc<TableSchema>,
+    ) {
+        let is_live_epoch = self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch
+            && snap_gen >= self.ddl_gen.load(Ordering::Acquire);
+        if !is_live_epoch {
+            return;
+        }
+        let inserted = self.schemas.update_if(
+            |schemas| {
+                if self.ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
+                    return false;
+                }
+                match schemas.get(&table_id) {
+                    Some(existing) if existing.ddl_epoch == ddl_epoch => {
+                        snap_gen >= existing.verified_snap_gen
+                    }
+                    _ => true,
+                }
+            },
+            |schemas| {
+                schemas.insert(
+                    table_id,
+                    CachedTableSchema {
+                        schema: Arc::clone(schema),
+                        verified_snap_gen: snap_gen,
+                        ddl_epoch,
+                    },
+                );
+            },
+        );
+        if inserted && self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
+            self.names.insert(schema.name.clone(), table_id);
+        }
+    }
+
     pub(super) fn get_from_snap(
         &self,
         snap: &volume::Snapshot,
@@ -105,71 +202,51 @@ impl SchemaCatalog {
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
         let snap_gen = snap.generation();
-        let ddl_epoch = self.ddl_epoch.load(Ordering::Acquire);
-        let known_gen = self.known_gen.load(Ordering::Acquire);
-        let cached = {
-            let schemas = self.schemas.load();
-            if let Some(entry) = schemas.get(&table_id) {
-                if entry.ddl_epoch == ddl_epoch
-                    && snap_gen >= entry.verified_snap_gen
-                    && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
-                {
-                    return Ok(Arc::clone(&entry.schema));
-                }
-                Some(entry.clone())
-            } else {
-                None
-            }
-        };
+        let (ddl_epoch, cached, hit) = self.lookup_cached(snap_gen, table_id);
+        if let Some(schema) = hit {
+            return Ok(schema);
+        }
 
         let schema_key = keys::meta_key(table_id, b"schema")?;
         #[cfg(test)]
         self.snap_lookups.fetch_add(1, Ordering::AcqRel);
         let Some(raw) = snap.get(&schema_key)? else {
-            // Only evict when the snapshot is at least as new as the cached entry;
-            // historical `as_of` snapshots before `create_table` must not evict live schemas.
-            if let Some(entry) = cached
-                && snap_gen >= entry.verified_snap_gen
-            {
-                self.schemas
-                    .remove_if(&table_id, |cur| cur.verified_snap_gen <= snap_gen);
-                self.names
-                    .remove_if(&entry.schema.name, |&cur_id| cur_id == table_id);
-            }
+            self.evict_on_not_found(table_id, snap_gen, cached);
             return Err(Error::NotFound);
         };
 
         let schema = Arc::new(decode_table_schema(&raw)?);
-        let is_live_epoch = self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch
-            && snap_gen >= self.ddl_gen.load(Ordering::Acquire);
-        if is_live_epoch {
-            let inserted = self.schemas.update_if(
-                |schemas| {
-                    if self.ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
-                        return false;
-                    }
-                    match schemas.get(&table_id) {
-                        Some(existing) if existing.ddl_epoch == ddl_epoch => {
-                            snap_gen >= existing.verified_snap_gen
-                        }
-                        _ => true,
-                    }
-                },
-                |schemas| {
-                    schemas.insert(
-                        table_id,
-                        CachedTableSchema {
-                            schema: Arc::clone(&schema),
-                            verified_snap_gen: snap_gen,
-                            ddl_epoch,
-                        },
-                    );
-                },
-            );
-            if inserted && self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
-                self.names.insert(schema.name.clone(), table_id);
-            }
+        self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema);
+        Ok(schema)
+    }
+
+    /// Resolves `table_id`'s schema for an active write transaction at `pre_gen` via the
+    /// lock-free `CowMap`, falling back to `load_schema_tx` only on cache miss or epoch/gen mismatch.
+    pub(super) fn get_for_write(
+        &self,
+        tx: &TableWriteTx,
+        pre_gen: u64,
+        table_id: TableId,
+    ) -> Result<Arc<TableSchema>> {
+        table_id.validate()?;
+        let (ddl_epoch, cached, hit) = self.lookup_cached(pre_gen, table_id);
+        if let Some(schema) = hit {
+            #[cfg(test)]
+            self.write_hits.fetch_add(1, Ordering::AcqRel);
+            return Ok(schema);
         }
+
+        #[cfg(test)]
+        self.write_lookups.fetch_add(1, Ordering::AcqRel);
+        let schema = match load_schema_tx(tx, table_id) {
+            Ok(decoded) => Arc::new(decoded),
+            Err(Error::NotFound) => {
+                self.evict_on_not_found(table_id, pre_gen, cached);
+                return Err(Error::NotFound);
+            }
+            Err(err) => return Err(err),
+        };
+        self.populate_live_epoch(table_id, pre_gen, ddl_epoch, &schema);
         Ok(schema)
     }
 
@@ -184,6 +261,16 @@ impl SchemaCatalog {
     #[cfg(test)]
     pub(super) fn snap_lookups(&self) -> u64 {
         self.snap_lookups.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_lookups(&self) -> u64 {
+        self.write_lookups.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_hits(&self) -> u64 {
+        self.write_hits.load(Ordering::Acquire)
     }
 }
 
@@ -230,6 +317,18 @@ impl TableEngine {
         self.schema_catalog.get_from_snap(snap, table_id)
     }
 
+    pub(crate) fn get_table_schema_for_write(
+        &self,
+        tx: &TableWriteTx,
+        table_id: TableId,
+    ) -> Result<Arc<TableSchema>> {
+        let pre_gen = tx
+            .snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
+            .generation();
+        self.schema_catalog.get_for_write(tx, pre_gen, table_id)
+    }
+
     /// Looks up a table schema by validated `TableName`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
         if let Some(id) = self.schema_catalog.cached_id_by_name(name.as_str()) {
@@ -262,5 +361,266 @@ impl TableEngine {
             Ok(true)
         })?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{del, get, put, simple_schema, temp_engine, tkey};
+    use contracts::table::{
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CommitTransactReq,
+        DeleteItemReq, PartitionId, PrepareTransactReq, ReturnValues, TablePort, TransactId,
+        TransactWriteAction, TransactWriteReq, TtlSpec, UpdateExpr, UpdateItemReq,
+        encode_table_schema,
+    };
+    use std::collections::BTreeMap;
+
+    fn item_pk(pk_attr: &str, pk_val: &str, val: &str) -> contracts::table::Item {
+        BTreeMap::from([
+            (pk_attr.into(), AttributeValue::S(pk_val.into())),
+            ("val".into(), AttributeValue::S(val.into())),
+        ])
+    }
+
+    fn update_val_req(table_id: TableId, pk: &str, new_val: &str) -> UpdateItemReq {
+        UpdateItemReq {
+            table_id,
+            key: tkey(pk, None),
+            update: UpdateExpr {
+                expression: "SET #v = :v".into(),
+                expr_attr_names: BTreeMap::from([("#v".into(), "val".into())]),
+                expr_attr_values: BTreeMap::from([(
+                    ":v".into(),
+                    AttributeValue::S(new_val.into()),
+                )]),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        }
+    }
+
+    fn batch_put_req(table_id: TableId, pk_attr: &str, entries: &[(&str, &str)]) -> BatchWriteReq {
+        BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id,
+                ops: entries
+                    .iter()
+                    .map(|(k, v)| BatchWriteOp::Put(item_pk(pk_attr, k, v)))
+                    .collect(),
+            }],
+        }
+    }
+
+    fn run_all_write_ops(engine: &TableEngine, tid: TableId, tx_seed: u8) -> Result<()> {
+        for i in 0..3 {
+            put(
+                engine,
+                tid,
+                item_pk("pk", &format!("p-{tx_seed}-{i}"), "v1"),
+            )?;
+        }
+        for i in 0..2 {
+            engine.update_item(&update_val_req(tid, &format!("p-{tx_seed}-{i}"), "v2"))?;
+        }
+        del(engine, tid, tkey(&format!("p-{tx_seed}-2"), None))?;
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![
+                    BatchWriteOp::Put(item_pk("pk", &format!("b-{tx_seed}-1"), "bv1")),
+                    BatchWriteOp::Delete(tkey(&format!("p-{tx_seed}-1"), None)),
+                ],
+            }],
+        })?;
+        engine.transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: tid,
+                    item: item_pk("pk", &format!("t-{tx_seed}-1"), "tv1"),
+                    condition: None,
+                },
+                TransactWriteAction::Put {
+                    table_id: tid,
+                    item: item_pk("pk", &format!("t-{tx_seed}-2"), "tv2"),
+                    condition: None,
+                },
+            ],
+        })?;
+        let tx_id = TransactId([tx_seed; 16]);
+        let partition_id = PartitionId(1);
+        engine.prepare_transact_item(&PrepareTransactReq {
+            tx_id,
+            partition_id,
+            action: TransactWriteAction::Put {
+                table_id: tid,
+                item: item_pk("pk", &format!("2pc-{tx_seed}"), "committed"),
+                condition: None,
+            },
+        })?;
+        engine.commit_transact(&CommitTransactReq {
+            tx_id,
+            partition_id,
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_paths_hit_schema_catalog_without_btree_rereads() -> Result<()> {
+        let (_dir, store, engine) = temp_engine("schema-write-cache-hits.img")?;
+        let tid = TableId(81);
+        engine.create_table(&simple_schema(tid, "orders", "pk", false))?;
+
+        // 3 puts + 2 updates + 1 delete + 1 batch + 2 transact actions + 1 prepare + 1 commit = 11 hits.
+        run_all_write_ops(&engine, tid, 1)?;
+        assert_eq!(engine.schema_catalog.write_lookups(), 0);
+        assert_eq!(engine.schema_catalog.snap_lookups(), 0);
+        assert_eq!(engine.schema_catalog.write_hits(), 11);
+
+        // Cold reopened engine warms up on a single B-tree lookup via `batch_write`
+        // (which skips `prepare_*`), then hits the lock-free cache on every subsequent write.
+        let reopened = TableEngine::new(Arc::clone(&store));
+        reopened.batch_write(&batch_put_req(tid, "pk", &[("warm", "1")]))?;
+        assert_eq!(reopened.schema_catalog.write_lookups(), 1);
+        assert_eq!(reopened.schema_catalog.write_hits(), 0);
+
+        run_all_write_ops(&reopened, tid, 2)?;
+        assert_eq!(reopened.schema_catalog.write_lookups(), 1);
+        assert_eq!(reopened.schema_catalog.snap_lookups(), 0);
+        assert_eq!(reopened.schema_catalog.write_hits(), 11);
+
+        assert_eq!(
+            get(&reopened, tid, tkey("2pc-2", None), true)?
+                .and_then(|item| item.get("val").cloned()),
+            Some(AttributeValue::S("committed".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_paths_reflect_delete_table_and_ddl_updates_immediately() -> Result<()> {
+        let (_dir, store, engine) = temp_engine("schema-write-cache-ddl.img")?;
+        let tid = TableId(82);
+        engine.create_table(&simple_schema(tid, "items-v1", "pk_v1", false))?;
+        put(&engine, tid, item_pk("pk_v1", "k1", "v1"))?;
+        assert_eq!(engine.schema_catalog.write_lookups(), 0);
+        assert_eq!(engine.schema_catalog.write_hits(), 1);
+
+        // Warm a second independent engine on the same store to verify cross-engine staleness fencing.
+        let peer = TableEngine::new(Arc::clone(&store));
+        peer.batch_write(&batch_put_req(tid, "pk_v1", &[("k2", "v1")]))?;
+        assert_eq!(peer.schema_catalog.write_lookups(), 1);
+        peer.batch_write(&batch_put_req(tid, "pk_v1", &[("k3", "v1")]))?;
+        assert_eq!(peer.schema_catalog.write_lookups(), 1);
+        assert_eq!(peer.schema_catalog.write_hits(), 1);
+
+        // Deleting the table must immediately fail closed with NotFound across every write path.
+        engine.delete_table(tid)?;
+        assert!(matches!(
+            put(&engine, tid, item_pk("pk_v1", "k4", "v1")),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            engine.update_item(&update_val_req(tid, "k1", "v2")),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            engine.delete_item(&DeleteItemReq {
+                table_id: tid,
+                key: tkey("k1", None),
+                condition: None,
+                return_values: ReturnValues::None,
+            }),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            engine.batch_write(&batch_put_req(tid, "pk_v1", &[("k4", "v1")])),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            engine.transact_write(&TransactWriteReq {
+                client_request_token: None,
+                items: vec![TransactWriteAction::Put {
+                    table_id: tid,
+                    item: item_pk("pk_v1", "k4", "v1"),
+                    condition: None,
+                }],
+            }),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            engine.prepare_transact_item(&PrepareTransactReq {
+                tx_id: TransactId([9u8; 16]),
+                partition_id: PartitionId(1),
+                action: TransactWriteAction::Put {
+                    table_id: tid,
+                    item: item_pk("pk_v1", "k4", "v1"),
+                    condition: None,
+                },
+            }),
+            Err(Error::NotFound)
+        ));
+        // Peer engine also fails closed immediately despite having cached `tid` earlier.
+        assert!(matches!(
+            peer.batch_write(&batch_put_req(tid, "pk_v1", &[("k4", "v1")])),
+            Err(Error::NotFound)
+        ));
+
+        // Recreate with an updated schema (new PK name + TTL enabled) and verify immediate pickup.
+        let mut schema_v2 = simple_schema(tid, "items-v2", "pk_v2", false);
+        schema_v2.ttl = Some(TtlSpec {
+            attr_name: "ttl_v2".into(),
+            enabled: true,
+        });
+        engine.create_table(&schema_v2)?;
+        assert!(matches!(
+            put(&engine, tid, item_pk("pk_v1", "old", "bad")),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let lookups_before_v2 = engine.schema_catalog.write_lookups();
+        let mut item_v2 = item_pk("pk_v2", "k-v2", "ok");
+        item_v2.insert("ttl_v2".into(), AttributeValue::N("12345".into()));
+        put(&engine, tid, item_v2)?;
+        assert_eq!(engine.schema_catalog.write_lookups(), lookups_before_v2);
+        let ttl_v2_key = keys::ttl_key(tid, 12345, &tkey("k-v2", None))?;
+        assert!(store.snapshot()?.get(&ttl_v2_key)?.is_some());
+
+        // Simulate an external DDL schema update in-place on `store` (enabling `ttl_v3`).
+        let mut schema_v3 = schema_v2;
+        schema_v3.ttl = Some(TtlSpec {
+            attr_name: "ttl_v3".into(),
+            enabled: true,
+        });
+        let raw_v3 = encode_table_schema(&schema_v3)?;
+        let local_schema_key = keys::meta_key(tid, b"schema")?;
+        store.transaction(|tx| {
+            tx.put(&local_schema_key, &raw_v3)?;
+            Ok(())
+        })?;
+
+        let mut item_v3 = item_pk("pk_v2", "k-v3", "ok");
+        item_v3.insert("ttl_v3".into(), AttributeValue::N("67890".into()));
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![BatchWriteOp::Put(item_v3)],
+            }],
+        })?;
+        // Cache missed once due to external generation advance past `known_gen` and picked up `ttl_v3`.
+        assert_eq!(engine.schema_catalog.write_lookups(), lookups_before_v2 + 1);
+        let ttl_v3_key = keys::ttl_key(tid, 67890, &tkey("k-v3", None))?;
+        assert!(store.snapshot()?.get(&ttl_v3_key)?.is_some());
+
+        // A freshly reopened engine after the external DDL warms once and caches `schema_v3` across writes.
+        let fresh = TableEngine::new(Arc::clone(&store));
+        fresh.batch_write(&batch_put_req(tid, "pk_v2", &[("k-v3b", "warm")]))?;
+        assert_eq!(fresh.schema_catalog.write_lookups(), 1);
+        assert_eq!(fresh.schema_catalog.write_hits(), 0);
+        fresh.batch_write(&batch_put_req(tid, "pk_v2", &[("k-v3c", "cached")]))?;
+        assert_eq!(fresh.schema_catalog.write_lookups(), 1);
+        assert_eq!(fresh.schema_catalog.write_hits(), 1);
+        Ok(())
     }
 }
