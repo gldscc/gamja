@@ -1,0 +1,162 @@
+#![forbid(unsafe_code)]
+//! Schedule due-window evaluation, durable run-state watermarks, and retention pruning.
+
+use super::{AgentSnapshotRuntime, ScheduleEvalContext, SnapshotTickReport};
+use crate::lifecycle::dataset::{
+    LIFECYCLE_WRITE_WAIT, SCHEDULED_SNAPSHOT_SEALED_BY, scheduled_principal_id,
+    scheduled_snapshot_id, snap_sched_state_key, to_pool_schedule_policy,
+};
+use model::{Error, Result, binary::read_u64_be};
+use pool::{SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy, WormLockStore};
+
+const SNAP_SCHED_STATE_LEN: usize = 16;
+
+/// Durable per-schedule last-run watermark preventing duplicate runs across restarts/failovers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduleRunState {
+    last_run_ms: u64,
+    last_window_id: u64,
+}
+
+impl AgentSnapshotRuntime {
+    pub(super) fn evaluate_schedule_target(
+        &self,
+        ctx: &ScheduleEvalContext<'_>,
+        report: &mut SnapshotTickReport,
+    ) -> Result<()> {
+        report.schedules_evaluated += 1;
+        let sched_key = if ctx.is_wildcard {
+            format!("{}#ds{}", ctx.schedule.schedule_id, ctx.target.dataset_id.0)
+        } else {
+            ctx.schedule.schedule_id.clone()
+        };
+        let principal = scheduled_principal_id(&sched_key);
+        let interval_ms = ctx.schedule.interval_secs.saturating_mul(1000).max(1);
+        let window_id = ctx.now_ms / interval_ms;
+        let durable_state = self.load_run_state(&sched_key)?;
+
+        let mut records: Vec<SnapshotRecord> = ctx
+            .existing_locks
+            .iter()
+            .filter(|lock| {
+                lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
+                    && lock.target.principal_id == principal
+            })
+            .map(|lock| SnapshotRecord {
+                snapshot_id: lock.lock_id.clone(),
+                dataset_id: ctx.target.dataset_id.0,
+                created_at_ms: lock.sealed_at_ms,
+                generation: lock.target.base_generation,
+                size_bytes: 0,
+            })
+            .collect();
+
+        let policy = to_pool_schedule_policy(ctx.schedule, ctx.target.dataset_id);
+        let effective_last_ms = [
+            ctx.schedule.last_run_ms,
+            durable_state.map(|s| s.last_run_ms),
+            records.iter().map(|r| r.created_at_ms).max(),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+
+        let (due, _) = SnapshotScheduleEvaluator::is_due(&policy, effective_last_ms, ctx.now_ms)?;
+        let snap_id = scheduled_snapshot_id(&sched_key, window_id);
+        let already_ran_window = durable_state.is_some_and(|s| s.last_window_id == window_id)
+            || records.iter().any(|r| r.snapshot_id == snap_id);
+
+        if due && !already_ran_window {
+            if let Some(created) = self.create_scheduled_snapshot(ctx, &snap_id, &principal)? {
+                self.save_run_state(
+                    &sched_key,
+                    ScheduleRunState {
+                        last_run_ms: ctx.now_ms,
+                        last_window_id: window_id,
+                    },
+                )?;
+                records.push(SnapshotRecord {
+                    snapshot_id: created.lock_id,
+                    dataset_id: ctx.target.dataset_id.0,
+                    created_at_ms: created.sealed_at_ms,
+                    generation: created.target.base_generation,
+                    size_bytes: 0,
+                });
+                report.snapshots_created += 1;
+            } else {
+                report.skipped_already_ran += 1;
+            }
+        } else if already_ran_window {
+            report.skipped_already_ran += 1;
+        } else {
+            report.skipped_not_due += 1;
+        }
+
+        self.prune_retention(ctx.worm, &policy, &records, ctx.now_ms, report)
+    }
+
+    fn prune_retention(
+        &self,
+        worm: &WormLockStore,
+        policy: &SnapshotSchedulePolicy,
+        records: &[SnapshotRecord],
+        now_ms: u64,
+        report: &mut SnapshotTickReport,
+    ) -> Result<()> {
+        let (_, prune_ids) = SnapshotScheduleEvaluator::plan_retention(policy, records, now_ms)?;
+        for prune_id in prune_ids {
+            match worm.delete_or_expire_worm_lock(&prune_id, now_ms) {
+                Ok(_) => {
+                    report.snapshots_pruned += 1;
+                    model::log::info(
+                        "gamja-agent",
+                        "scheduled snapshot pruned by retention policy",
+                        &[
+                            model::log::Field::str("schedule_id", &policy.policy_id),
+                            model::log::Field::str("snapshot_id", &prune_id),
+                            model::log::Field::u64("dataset_id", policy.dataset_id),
+                        ],
+                    );
+                }
+                Err(Error::NotFound) | Err(Error::Unauthorized) => {}
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-agent",
+                        "scheduled snapshot retention prune skipped",
+                        &[
+                            model::log::Field::str("schedule_id", &policy.policy_id),
+                            model::log::Field::str("snapshot_id", &prune_id),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn load_run_state(&self, schedule_key: &str) -> Result<Option<ScheduleRunState>> {
+        let key = snap_sched_state_key(schedule_key);
+        let Some(raw) = self.storage.get(&key)? else {
+            return Ok(None);
+        };
+        if raw.len() != SNAP_SCHED_STATE_LEN {
+            return Err(Error::Corruption(
+                "corrupt snapshot schedule run state".into(),
+            ));
+        }
+        Ok(Some(ScheduleRunState {
+            last_run_ms: read_u64_be(&raw[..8])?,
+            last_window_id: read_u64_be(&raw[8..16])?,
+        }))
+    }
+
+    fn save_run_state(&self, schedule_key: &str, state: ScheduleRunState) -> Result<()> {
+        let key = snap_sched_state_key(schedule_key);
+        let mut buf = [0u8; SNAP_SCHED_STATE_LEN];
+        buf[..8].copy_from_slice(&state.last_run_ms.to_be_bytes());
+        buf[8..16].copy_from_slice(&state.last_window_id.to_be_bytes());
+        self.storage
+            .write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.put(&key, &buf))
+    }
+}
