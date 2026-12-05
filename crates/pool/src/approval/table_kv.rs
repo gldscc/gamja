@@ -15,6 +15,15 @@ use volume::{
 };
 
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
+const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
+const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
+
+fn is_ddl_schema_key(key: &[u8]) -> bool {
+    key.starts_with(GLOBAL_SCHEMA_TABLES_PREFIX)
+        || (key.starts_with(TABLE_KEY_PREFIX)
+            && key.len() == LOCAL_SCHEMA_KEY_LEN
+            && key.ends_with(b"/meta/schema"))
+}
 
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
@@ -224,10 +233,13 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
     if ops.is_empty() {
         return Ok(());
     }
-    let has_extent = ops
-        .iter()
-        .any(|op| matches!(op, TableKvOp::ExtentPut { .. }));
-    if !has_extent {
+    // DDL schema mutations must advance `store.generation()` on every replica so
+    // `table::SchemaCatalog` invalidates cached schemas immediately on `CreateTable`/`DeleteTable`.
+    let needs_cow = ops.iter().any(|op| match op {
+        TableKvOp::ExtentPut { .. } => true,
+        TableKvOp::Put(k, _) | TableKvOp::Delete(k) => is_ddl_schema_key(k),
+    });
+    if !needs_cow {
         let mut kv_ops = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
@@ -702,6 +714,20 @@ mod tests {
             )?;
             assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
             assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
+
+            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
+            assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
+
+            // Replicated DDL schema mutation must advance generation on primary and follower.
+            let schema_k = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x07/meta/schema";
+            let gen_p_before = rt_p.pool().raw_store().generation()?;
+            let gen_f_before = rt_f.pool().raw_store().generation()?;
+            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Delete(schema_k)]))?;
+            assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
+            assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
+            assert!(rt_p.pool().raw_store().generation()? > gen_p_before);
+            assert!(rt_f.pool().raw_store().generation()? > gen_f_before);
 
             rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
