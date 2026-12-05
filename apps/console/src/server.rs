@@ -8,7 +8,7 @@ use crate::{
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     ops_proxy::OpsProxyService,
-    provider::{ClusterProvider, ConsoleUsageProvider},
+    provider::{ClusterProvider, ConsoleUsageProvider, TelemetryPeerReloader},
     registry_view::RemoteRegistryView,
     router::{ConsoleHttpServer, RouterConfig, start_router},
     uploads::RemoteUploads,
@@ -18,10 +18,7 @@ use crate::{
 use auth::http::console::{ConsoleAsset, ConsoleUi};
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
-use gateway_kit::{
-    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
-    start_gateway_metrics,
-};
+use gateway_kit::{capture_error, remaining_drain, shutdown_runtime_async, start_gateway_metrics};
 use model::{DatasetId, Error, Result};
 use serde::Serialize;
 use std::{
@@ -34,7 +31,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use transport::{BootstrapHandle, MetricsServerHandle};
+use transport::{
+    ActiveBootstrapMode, BootstrapConfig, BootstrapHandle, DirectPeerPool, MetricsServerHandle,
+};
 
 struct ConsoleApp {
     dashboard: Arc<Dashboard>,
@@ -122,10 +121,13 @@ impl ConsoleUi for ConsoleApp {
         bytes: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         let admin = Arc::clone(&self.admin);
+        let provider = Arc::clone(&self.provider);
         spawn_json_blocking("admin op execute worker failed", move || {
             let req: AdminOpExecuteRequest = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::InvalidArgument("invalid admin op execute JSON".into()))?;
-            admin.execute(&actor, &session_id, req)
+            let reply = admin.execute(&actor, &session_id, req)?;
+            provider.invalidate_cluster_view_cache();
+            Ok(reply)
         })
     }
 
@@ -225,13 +227,17 @@ struct ControlServices {
 async fn build_control_services(
     pool: &transport::AgentPool,
     controller: Option<transport::ControllerClient>,
+    telemetry_peers: Option<DirectPeerPool>,
     usage_provider: Arc<ConsoleUsageProvider>,
     config: &ConsoleConfig,
 ) -> Result<ControlServices> {
-    let provider = Arc::new(
+    let mut provider =
         ClusterProvider::new(pool.clone(), controller.clone(), config.allow_direct_admin)
-            .with_usage(usage_provider as _),
-    );
+            .with_usage(usage_provider as _);
+    if let Some(peers) = telemetry_peers {
+        provider = provider.with_telemetry_peers(peers);
+    }
+    let provider = Arc::new(provider);
     let dashboard = Dashboard::new(
         Arc::clone(&provider) as _,
         DashboardSettings {
@@ -376,6 +382,24 @@ async fn start_console_http_server(
     Ok((router, auth_sync))
 }
 
+async fn bootstrap_console_async(
+    boot_cfg: BootstrapConfig,
+    wait_timeout: Duration,
+) -> Result<(BootstrapHandle, Option<DirectPeerPool>)> {
+    tokio::task::spawn_blocking(move || {
+        let reloader = TelemetryPeerReloader::new();
+        let on_tls_reload = reloader.reload_callback();
+        let handle = transport::bootstrap(boot_cfg, Some(on_tls_reload))?;
+        if handle.mode() == ActiveBootstrapMode::Cluster {
+            handle.agent_pool().wait_ready(wait_timeout)?;
+        }
+        let telemetry_peers = reloader.bind_from_pki(handle.pki().as_ref())?;
+        Ok((handle, telemetry_peers))
+    })
+    .await
+    .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))?
+}
+
 impl ConsoleNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire stateless remote console/storage
     /// providers + 4-layer guarded admin ops, and start `:8080` HTTP + optional `:9090` probes.
@@ -388,7 +412,8 @@ impl ConsoleNode {
         let router_cfg = RouterConfig::from_console(&config)?;
 
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, telemetry_peers) =
+            bootstrap_console_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let controller = bootstrap_handle.controller().cloned();
@@ -397,6 +422,7 @@ impl ConsoleNode {
         let services = build_control_services(
             &pool,
             controller.clone(),
+            telemetry_peers,
             Arc::clone(&backends.usage_provider),
             &config,
         )
