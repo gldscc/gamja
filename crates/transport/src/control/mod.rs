@@ -7,7 +7,7 @@ pub mod shield;
 mod tables;
 mod types;
 
-pub use client::ControllerClient;
+pub use client::{ConsensusPeerClient, ControllerClient};
 pub use ops::{
     HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
     RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
