@@ -55,13 +55,12 @@ impl StagedValue {
 /// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key` if present,
 /// returning `Ok(None)` when the key does not exist.
 pub fn try_load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<Option<(ExtentRef, Vec<u8>)>> {
-    let Some(raw) = snap.get(key)? else {
-        return Ok(None);
-    };
-    let ext = ExtentRef::decode(&raw)?;
-    let mut buf = vec![0u8; ext.byte_len as usize];
-    snap.read_bytes(ext.address, &mut buf)?;
-    Ok(Some((ext, buf)))
+    snap.get_with(key, |raw| {
+        let ext = ExtentRef::decode(raw)?;
+        let mut buf = vec![0u8; ext.byte_len as usize];
+        snap.read_bytes(ext.address, &mut buf)?;
+        Ok((ext, buf))
+    })
 }
 
 /// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key`, returning `(ExtentRef, payload)`.
@@ -143,16 +142,15 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        let Some(raw) = snap.get(key)? else {
-            return Ok(None);
-        };
-        if key.starts_with(EXTENT_REF_PREFIX) {
-            let ext = ExtentRef::decode(&raw)?;
-            let mut buf = vec![0u8; ext.byte_len as usize];
-            snap.read_bytes(ext.address, &mut buf)?;
-            return Ok(Some(buf));
-        }
-        Ok(Some(raw.to_vec()))
+        snap.get_with(key, |raw| {
+            if key.starts_with(EXTENT_REF_PREFIX) {
+                let ext = ExtentRef::decode(raw)?;
+                let mut buf = vec![0u8; ext.byte_len as usize];
+                snap.read_bytes(ext.address, &mut buf)?;
+                return Ok(buf);
+            }
+            Ok(raw.to_vec())
+        })
     }
 
     /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
@@ -171,16 +169,15 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        let Some(raw) = snap.get(key)? else {
-            return Ok(None);
-        };
-        if key.starts_with(EXTENT_REF_PREFIX) {
-            let ext = ExtentRef::decode(&raw)?;
-            let mut buf = vec![0u8; ext.byte_len as usize];
-            snap.read_bytes(ext.address, &mut buf)?;
-            return Ok(Some(f(&buf)?));
-        }
-        Ok(Some(f(&raw)?))
+        snap.get_with(key, |raw| {
+            if key.starts_with(EXTENT_REF_PREFIX) {
+                let ext = ExtentRef::decode(raw)?;
+                let mut buf = vec![0u8; ext.byte_len as usize];
+                snap.read_bytes(ext.address, &mut buf)?;
+                return f(&buf);
+            }
+            f(raw)
+        })
     }
 
     /// Checks whether `key` currently has a live value (staged or snapshot) without copying it.
@@ -192,7 +189,7 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        Ok(snap.get(key)?.is_some())
+        Ok(snap.get_with(key, |_| Ok(()))?.is_some())
     }
 
     /// Compares the current live value at `key` against `expected` without cloning inline bytes.
@@ -216,11 +213,7 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        let Some(raw) = snap.get(key)? else {
-            return Ok(None);
-        };
-        let ext = ExtentRef::decode(&raw)?;
-        Ok(Some(u64::from(ext.byte_len)))
+        snap.get_with(key, |raw| Ok(u64::from(ExtentRef::decode(raw)?.byte_len)))
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {

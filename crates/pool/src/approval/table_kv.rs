@@ -4,7 +4,7 @@ use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use volume::{
-    PAGE_BYTES, SEGMENT_BYTES, Store, Transaction,
+    KvOp, PAGE_BYTES, SEGMENT_BYTES, Store, Transaction,
     budget::{MemoryLease, WriteCost},
     extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
     journal::{
@@ -223,6 +223,20 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
 pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
+    }
+    let has_extent = ops
+        .iter()
+        .any(|op| matches!(op, TableKvOp::ExtentPut { .. }));
+    if !has_extent {
+        let mut kv_ops = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                TableKvOp::Put(k, v) => kv_ops.push(KvOp::Put(k, v)),
+                TableKvOp::Delete(k) => kv_ops.push(KvOp::Delete(k)),
+                TableKvOp::ExtentPut { .. } => unreachable!(),
+            }
+        }
+        return store.commit_kv_ops(&kv_ops, Duration::from_secs(10));
     }
     store.transaction_wait(Duration::from_secs(10), |tx| {
         for op in ops {
@@ -583,6 +597,138 @@ mod tests {
         let mut out_v = vec![0u8; payload_vec.len()];
         snap_f.read_bytes(ev.address, &mut out_v)?;
         assert_eq!(out_v, payload_vec);
+        Ok(())
+    }
+
+    #[test]
+    fn tkv1_pure_kv_uses_commit_kv_ops_wal_replay_and_linearizes_with_extent_put() -> Result<()> {
+        use crate::test_support::{DispatchWorkers, create_image, grp_id, rep_id};
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::default();
+        let (img_sa, img_p, img_f) = (
+            create_image(dir.path(), "kv-sa.img", 384 << 20, limits.clone())?,
+            create_image(dir.path(), "kv-p.img", 384 << 20, limits.clone())?,
+            create_image(dir.path(), "kv-f.img", 384 << 20, limits.clone())?,
+        );
+
+        let k1 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/r/k1";
+        let k2 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/r/k2";
+        let k3 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/r/k3";
+        let ext_key =
+            b"\x82ext/vec/\x00\x00\x00\x00\x00\x00\x00\x01/\x00\x00\x00\x01/\x00\x00\x00\x00";
+        let ext_payload = vec![0x3Eu8; 16 * 1024];
+
+        // 1. Standalone: empty no-op + pure KV commit_kv_ops + drop without flush + WAL replay.
+        {
+            let rt_sa = Runtime::open(std::slice::from_ref(&img_sa), limits.clone())?;
+            apply_ops_to_store(&rt_sa.pool().raw_store(), &[])?;
+            rt_sa.commit_table_kv_batch(
+                1,
+                encode_batch(&[BatchOp::Put(k1, b"v1"), BatchOp::Put(k2, b"v2")]),
+            )?;
+            rt_sa.commit_table_kv_batch(
+                1,
+                encode_batch(&[
+                    BatchOp::Put(k1, b"v1-next"),
+                    BatchOp::Delete(k2),
+                    BatchOp::Put(k3, b"v3"),
+                ]),
+            )?;
+            assert!(rt_sa.pool().raw_store().overlay_pending_ops() > 0);
+        }
+        let reopened_sa = Runtime::open(std::slice::from_ref(&img_sa), limits.clone())?;
+        let snap_sa = reopened_sa.pool().raw_store().snapshot()?;
+        assert_eq!(
+            snap_sa.get_with(k1, |v| Ok(v.to_vec()))?,
+            Some(b"v1-next".to_vec())
+        );
+        assert!(snap_sa.get(k2)?.is_none());
+        assert_eq!(
+            snap_sa.get_with(k3, |v| Ok(v.to_vec()))?,
+            Some(b"v3".to_vec())
+        );
+        drop((snap_sa, reopened_sa));
+
+        // 2. Replicated quorum: pure KV -> overlay WAL on primary & follower, ExtentPut -> CoW
+        //    linearization, then another pure KV -> overlay WAL, drop without flush & reopen both.
+        {
+            let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
+            let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits.clone())?;
+            rt_f.set_follower_mode();
+            let (group, rep_p, rep_f) = (grp_id(22), rep_id(1), rep_id(2));
+            let applier_f = Arc::new(ReplicaApplier::new(
+                group,
+                rep_f,
+                rt_f.clone(),
+                Arc::new(ReplState::new(rt_f.pool().raw_store())),
+                Arc::new(CatchupLog::open(
+                    dir.path().join("cl-kv-f"),
+                    rt_f.pool().raw_store(),
+                    DEFAULT_MAX_CATCHUP_BYTES,
+                )?),
+            )?);
+            let coord = QuorumCoordinator::new(
+                QuorumConfig::new(group, rep_p, AuthorityTerm(1)),
+                vec![QuorumPeer {
+                    replica: rep_f,
+                    node: "follower".into(),
+                    client: applier_f,
+                }],
+                Arc::new(ReplState::new(rt_p.pool().raw_store())),
+                Arc::new(CatchupLog::open(
+                    dir.path().join("cl-kv-p"),
+                    rt_p.pool().raw_store(),
+                    DEFAULT_MAX_CATCHUP_BYTES,
+                )?),
+                0,
+                AuthorityTerm::ZERO,
+            )?;
+            rt_p.attach_quorum(coord.clone())?;
+            let workers = DispatchWorkers::start(&rt_p, 1);
+
+            rt_p.commit_table_kv_batch(
+                7,
+                encode_batch(&[BatchOp::Put(k1, b"rep-v1"), BatchOp::Put(k2, b"rep-v2")]),
+            )?;
+            assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
+            assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
+
+            rt_p.commit_table_kv_batch(
+                7,
+                encode_batch(&[
+                    BatchOp::ExtentPut(ext_key, 9, &ext_payload),
+                    BatchOp::Delete(k2),
+                ]),
+            )?;
+            assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
+            assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
+
+            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
+            assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
+
+            workers.shutdown()?;
+            coord.shutdown();
+        }
+
+        for img in [&img_p, &img_f] {
+            let reopened = Runtime::open(std::slice::from_ref(img), limits.clone())?;
+            let snap = reopened.pool().raw_store().snapshot()?;
+            assert_eq!(
+                snap.get_with(k1, |v| Ok(v.to_vec()))?,
+                Some(b"rep-v1".to_vec())
+            );
+            assert!(snap.get(k2)?.is_none());
+            assert_eq!(
+                snap.get_with(k3, |v| Ok(v.to_vec()))?,
+                Some(b"post-extent".to_vec())
+            );
+            let ext = ExtentRef::decode(&snap.get(ext_key)?.unwrap())?;
+            assert_eq!(ext.flags, 9);
+            let mut got = vec![0u8; ext_payload.len()];
+            snap.read_bytes(ext.address, &mut got)?;
+            assert_eq!(got, ext_payload);
+        }
         Ok(())
     }
 }

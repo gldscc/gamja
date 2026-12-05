@@ -317,8 +317,7 @@ impl Store {
                     value: v.as_deref(),
                 })
                 .collect();
-            let tx = self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?;
-            tx.commit_overlay_batch(&mutations)?
+            self.commit_overlay_chunk_adaptive(&mutations)?
         };
 
         // Prune only the durably committed prefix `< split_key`; `OverlayWal` keeps the epoch
@@ -373,12 +372,24 @@ impl Store {
             max_chunk_ops,
             max_chunk_bytes,
             |chunk| {
-                let tx = self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?;
-                last_generation = tx.commit_overlay_batch(chunk)?;
+                last_generation = self.commit_overlay_chunk_adaptive(chunk)?;
                 Ok(())
             },
         )?;
         Ok(last_generation)
+    }
+
+    fn commit_overlay_chunk_adaptive(&self, chunk: &[Mutation<'_>]) -> Result<u64> {
+        let tx = self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?;
+        match tx.commit_overlay_batch(chunk) {
+            Ok(gen_num) => Ok(gen_num),
+            Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {
+                let mid = chunk.len() / 2;
+                self.commit_overlay_chunk_adaptive(&chunk[..mid])?;
+                self.commit_overlay_chunk_adaptive(&chunk[mid..])
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

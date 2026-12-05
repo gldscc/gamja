@@ -396,3 +396,25 @@ fn auto_rag_store_rejects_legacy_json_records_fail_closed() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn auto_rag_delete_policy_commits_via_kv_ops_and_survives_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("rag-del-pol.img");
+    let pid = "del-pol-wal";
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        let worker = AutoRagWorker::zero_egress(engine);
+        worker.upsert_policy(&mk_pol(pid, "kb", "docs/", "rag_del", 64, 8, None))?;
+        assert!(worker.get_policy(pid)?.is_some());
+
+        worker.delete_policy(pid)?;
+        assert!(store.overlay_pending_ops() > 0);
+        assert!(worker.get_policy(pid)?.is_none());
+    }
+    let reopened = crate::engine::TableEngine::new(crate::test_support::open_store(&img));
+    let worker = AutoRagWorker::zero_egress(reopened);
+    assert!(worker.get_policy(pid)?.is_none());
+    Ok(())
+}
