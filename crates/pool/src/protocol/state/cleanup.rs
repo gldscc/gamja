@@ -4,6 +4,31 @@
 use super::*;
 const MAX_PENDING: u64 = 128;
 
+pub(super) struct PendingRetirements<'a> {
+    entries: Vec<(Vec<u8>, &'a [u8])>,
+    count_key: Option<Vec<u8>>,
+    next_count: [u8; 8],
+}
+
+impl<'a> PendingRetirements<'a> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn op_count(&self) -> usize {
+        self.entries.len() + usize::from(self.count_key.is_some())
+    }
+
+    pub(super) fn push_ops<'b>(&'b self, ops: &mut Vec<volume::KvOp<'b>>) {
+        for (key, target) in &self.entries {
+            ops.push(volume::KvOp::Put(key, target));
+        }
+        if let Some(count_key) = &self.count_key {
+            ops.push(volume::KvOp::Put(count_key, &self.next_count));
+        }
+    }
+}
+
 impl Records {
     fn cleanup_prefix(&self) -> Vec<u8> {
         let mut prefix = self.prefix.clone();
@@ -25,49 +50,117 @@ impl Records {
         key[0] = 0x84;
         key
     }
-    fn counter(tx: &mut volume::Transaction<'_>, key: &[u8]) -> Result<u64> {
-        match tx.get(key)? {
-            None => Ok(0),
-            Some(value) if value.len() == 8 => model::binary::read_u64_be(value.as_ref()),
-            Some(_) => Err(Error::Corruption("invalid protocol cleanup counter".into())),
-        }
+    fn read_counter(snapshot: &volume::Snapshot, key: &[u8]) -> Result<u64> {
+        snapshot
+            .get_with(key, |value| {
+                if value.len() == 8 {
+                    model::binary::read_u64_be(value)
+                } else {
+                    Err(Error::Corruption("invalid protocol cleanup counter".into()))
+                }
+            })
+            .map(Option::unwrap_or_default)
     }
-    fn enqueue(&self, tx: &mut volume::Transaction<'_>, target: &[u8], body: &str) -> Result<()> {
-        let key = self.cleanup_key(body);
-        if let Some(previous) = tx.get(&key)? {
-            if previous.as_ref() != target {
+    fn check_cleanup_target(
+        snapshot: &volume::Snapshot,
+        cleanup_key: &[u8],
+        target: &[u8],
+    ) -> Result<bool> {
+        if let Some(matches_target) =
+            snapshot.get_with(cleanup_key, |previous| Ok(previous == target))?
+        {
+            if !matches_target {
                 return Err(Error::Corruption("protocol cleanup target changed".into()));
             }
-            return Ok(());
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub(super) fn prepare_retirements<'a>(
+        &self,
+        snapshot: &volume::Snapshot,
+        retired: Vec<(&'a [u8], String)>,
+    ) -> Result<PendingRetirements<'a>> {
+        if retired.is_empty() {
+            return Ok(PendingRetirements {
+                entries: Vec::new(),
+                count_key: None,
+                next_count: [0; 8],
+            });
+        }
+        let mut entries: Vec<(Vec<u8>, &[u8])> = Vec::with_capacity(retired.len());
+        for (target, body) in retired {
+            let cleanup_key = self.cleanup_key(&body);
+            if let Some((_, existing_target)) = entries.iter().find(|(k, _)| k == &cleanup_key) {
+                if *existing_target != target {
+                    return Err(Error::Corruption("protocol cleanup target changed".into()));
+                }
+                continue;
+            }
+            if Self::check_cleanup_target(snapshot, &cleanup_key, target)? {
+                continue;
+            }
+            entries.push((cleanup_key, target));
+        }
+        if entries.is_empty() {
+            return Ok(PendingRetirements {
+                entries,
+                count_key: None,
+                next_count: [0; 8],
+            });
         }
         let count_key = self.count_key();
-        let count = Self::counter(tx, &count_key)?;
-        if count >= MAX_PENDING {
-            return Err(Error::ResourceExhausted(
-                "protocol body cleanup backlog is full".into(),
-            ));
-        }
-        tx.put(&key, target)?;
-        tx.put(&count_key, &(count + 1).to_be_bytes())
+        let count = Self::read_counter(snapshot, &count_key)?;
+        let next = count
+            .checked_add(entries.len() as u64)
+            .filter(|&n| n <= MAX_PENDING)
+            .ok_or_else(|| {
+                Error::ResourceExhausted("protocol body cleanup backlog is full".into())
+            })?;
+        Ok(PendingRetirements {
+            entries,
+            count_key: Some(count_key),
+            next_count: next.to_be_bytes(),
+        })
     }
     pub(super) fn reserve_body(&self, target: &[u8]) -> Result<String> {
-        let mut tx = self
-            .store
-            .begin_write_wait(std::time::Duration::from_secs(2))?;
+        let snapshot = self.store.snapshot()?;
         let counter_key = self.counter_key();
-        let next = Self::counter(&mut tx, &counter_key)?
+        let next = Self::read_counter(&snapshot, &counter_key)?
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("protocol body identities exhausted".into()))?;
         let body = format!(
             "records/{}/{next:016x}",
             ObjectVersion(ChunkId::from_bytes(target).0)
         );
-        self.enqueue(&mut tx, target, &body)?;
-        tx.put(&counter_key, &next.to_be_bytes())?;
-        tx.commit()?;
+        let cleanup_key = self.cleanup_key(&body);
+        let already_enqueued = Self::check_cleanup_target(&snapshot, &cleanup_key, target)?;
+        let count_key = self.count_key();
+        let mut next_count_bytes = [0u8; 8];
+        if !already_enqueued {
+            let count = Self::read_counter(&snapshot, &count_key)?;
+            if count >= MAX_PENDING {
+                return Err(Error::ResourceExhausted(
+                    "protocol body cleanup backlog is full".into(),
+                ));
+            }
+            next_count_bytes = (count + 1).to_be_bytes();
+        }
+        drop(snapshot);
+        let next_bytes = next.to_be_bytes();
+        let mut ops = Vec::with_capacity(3);
+        if !already_enqueued {
+            ops.push(volume::KvOp::Put(&cleanup_key, target));
+            ops.push(volume::KvOp::Put(&count_key, &next_count_bytes));
+        }
+        ops.push(volume::KvOp::Put(&counter_key, &next_bytes));
+        self.store.commit_kv_ops(&ops, crate::blob::WRITER_WAIT)?;
+        if !already_enqueued {
+            self.has_pending_cleanup.store(true, Ordering::Release);
+        }
         Ok(body)
     }
-    fn body_key(row: &[u8]) -> Result<Option<&str>> {
+    pub(super) fn body_key(row: &[u8]) -> Result<Option<&str>> {
         if Records::root_receipt(row)?.is_none() {
             return Ok(None);
         }
@@ -75,18 +168,55 @@ impl Records {
             .map(Some)
             .map_err(|_| Error::Corruption("invalid protocol body key".into()))
     }
-    pub(super) fn retire(
+    fn validate_cleanup_entry<'a>(
         &self,
-        tx: &mut volume::Transaction<'_>,
+        prefix: &[u8],
+        key: &'a [u8],
         target: &[u8],
-        row: &[u8],
-    ) -> Result<()> {
-        if let Some(body) = Self::body_key(row)? {
-            self.enqueue(tx, target, body)?;
+    ) -> Result<&'a str> {
+        if !target.starts_with(&self.prefix) || target.len() == self.prefix.len() {
+            return Err(Error::Corruption("invalid protocol cleanup target".into()));
         }
-        Ok(())
+        let body = std::str::from_utf8(&key[prefix.len()..])
+            .map_err(|_| Error::Corruption("invalid protocol cleanup key".into()))?;
+        let bound_prefix = format!("records/{}/", ObjectVersion(ChunkId::from_bytes(target).0));
+        if body.len() > 512 || !body.starts_with(&bound_prefix) {
+            return Err(Error::Corruption("invalid protocol cleanup body".into()));
+        }
+        Ok(body)
+    }
+    fn delete_stale_body(&self, body: &str) -> Result<()> {
+        match self.backing.head_object(SYSTEM_DATASET, body) {
+            Ok(object) => self.backing.delete_object(
+                SYSTEM_DATASET,
+                body,
+                ObjectCondition::Version(object.version),
+            ),
+            Err(Error::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    fn remove_cleanup_entry(&self, key: &[u8]) -> Result<()> {
+        let count_key = self.count_key();
+        let count_snap = self.store.snapshot()?;
+        let count = Self::read_counter(&count_snap, &count_key)?;
+        let Some(next) = count.checked_sub(1) else {
+            return Err(Error::Corruption("protocol cleanup count underflow".into()));
+        };
+        drop(count_snap);
+        let next_bytes = next.to_be_bytes();
+        self.store.commit_kv_ops(
+            &[
+                volume::KvOp::Delete(key),
+                volume::KvOp::Put(&count_key, &next_bytes),
+            ],
+            crate::blob::WRITER_WAIT,
+        )
     }
     pub(super) fn clean_pending(&self) -> Result<()> {
+        if !self.has_pending_cleanup.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let prefix = self.cleanup_prefix();
         {
             let snapshot = self.store.snapshot()?;
@@ -96,6 +226,7 @@ impl Records {
                 .first()
                 .is_none_or(|(key, _)| !key.starts_with(&prefix))
             {
+                self.has_pending_cleanup.store(false, Ordering::Release);
                 return Ok(());
             }
         }
@@ -108,6 +239,7 @@ impl Records {
             }
             for (key, target) in &page.entries {
                 if !key.starts_with(&prefix) {
+                    self.has_pending_cleanup.store(false, Ordering::Release);
                     return Ok(());
                 }
                 scanned += 1;
@@ -116,52 +248,23 @@ impl Records {
                         "protocol cleanup backlog exceeds capacity".into(),
                     ));
                 }
-                if !target.starts_with(&self.prefix) || target.len() == self.prefix.len() {
-                    return Err(Error::Corruption("invalid protocol cleanup target".into()));
-                }
-                let body = std::str::from_utf8(&key[prefix.len()..])
-                    .map_err(|_| Error::Corruption("invalid protocol cleanup key".into()))?;
-                let bound_prefix =
-                    format!("records/{}/", ObjectVersion(ChunkId::from_bytes(target).0));
-                if body.len() > 512 || !body.starts_with(&bound_prefix) {
-                    return Err(Error::Corruption("invalid protocol cleanup body".into()));
-                }
-                let current = self.store.get(target)?;
-                let live = current
-                    .as_deref()
-                    .map(Self::body_key)
-                    .transpose()?
-                    .flatten()
-                    == Some(body);
+                let body = self.validate_cleanup_entry(&prefix, key, target)?;
+                let live = self
+                    .store
+                    .snapshot()?
+                    .get_with(target, |row| Ok(Self::body_key(row)? == Some(body)))?
+                    .unwrap_or(false);
                 if !live {
-                    match self.backing.head_object(SYSTEM_DATASET, body) {
-                        Ok(object) => self.backing.delete_object(
-                            SYSTEM_DATASET,
-                            body,
-                            ObjectCondition::Version(object.version),
-                        )?,
-                        Err(Error::NotFound) => {}
-                        Err(error) => return Err(error),
-                    }
+                    self.delete_stale_body(body)?;
                 }
-                self.store
-                    .transaction_wait(crate::blob::WRITER_WAIT, |tx| {
-                        let count_key = self.count_key();
-                        let count = Self::counter(tx, &count_key)?;
-                        if count == 0 {
-                            return Err(Error::Corruption(
-                                "protocol cleanup count underflow".into(),
-                            ));
-                        }
-                        tx.delete(key)?;
-                        tx.put(&count_key, &(count - 1).to_be_bytes())
-                    })?;
+                self.remove_cleanup_entry(key)?;
                 after.clone_from(key);
             }
             if page.next_cursor.is_none() {
                 break;
             }
         }
+        self.has_pending_cleanup.store(false, Ordering::Release);
         Ok(())
     }
 }
