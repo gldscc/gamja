@@ -86,6 +86,12 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<UploadPartOutput>> {
         crate::multipart::upload(self, req).await
     }
+    async fn upload_part_copy(
+        &self,
+        req: S3Request<UploadPartCopyInput>,
+    ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        crate::multipart::copy_part(self, req).await
+    }
     async fn complete_multipart_upload(
         &self,
         req: S3Request<CompleteMultipartUploadInput>,

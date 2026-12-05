@@ -5,6 +5,7 @@
 
 mod common;
 mod complete;
+mod copy_part;
 mod listing;
 mod part;
 mod quota;
@@ -14,6 +15,7 @@ mod session;
 pub mod web;
 
 pub(crate) use complete::complete;
+pub(crate) use copy_part::copy_part;
 pub(crate) use listing::{parts, uploads};
 pub(crate) use part::upload;
 pub(crate) use records::initialize;

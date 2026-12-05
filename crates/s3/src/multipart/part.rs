@@ -11,16 +11,16 @@ use crate::{
     server::{StagedBody, State, random_id},
 };
 
-struct PartCommit {
-    id: String,
-    bucket: String,
-    key: String,
-    principal: String,
-    part_number: i32,
-    bytes: u64,
-    etag: String,
-    checksums: BTreeMap<String, String>,
-    staged: StagedBody,
+pub(super) struct PartCommit {
+    pub(super) id: String,
+    pub(super) bucket: String,
+    pub(super) key: String,
+    pub(super) principal: String,
+    pub(super) part_number: i32,
+    pub(super) bytes: u64,
+    pub(super) etag: String,
+    pub(super) checksums: BTreeMap<String, String>,
+    pub(super) staged: StagedBody,
 }
 
 pub(crate) async fn upload(
@@ -74,7 +74,7 @@ pub(crate) async fn upload(
 }
 
 /// Recover a prior unacknowledged reservation before accepting another potentially large body.
-async fn recover_before_stage(
+pub(super) async fn recover_before_stage(
     gateway: &Gateway,
     upload_id: &str,
     bucket: &str,
@@ -108,7 +108,7 @@ async fn recover_before_stage(
         .await
 }
 
-fn commit_part_blocking(state: &State, mut commit: PartCommit) -> S3Result<()> {
+pub(super) fn commit_part_blocking(state: &State, mut commit: PartCommit) -> S3Result<()> {
     let mut upload = load_upload(
         state,
         &commit.id,
