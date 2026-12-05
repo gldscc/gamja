@@ -36,7 +36,6 @@ const VALIDATION_SSOT_PATH: &str = "crates/contracts/src/validation.rs";
 /// Request handlers, protocol adapters, and `Drop` impls MUST NEVER be added here.
 const PROD_THREAD_SPAWN_ALLOWLIST: &[&str] = &[
     "apps/agent/src/lifecycle/approval.rs",
-    "apps/agent/src/lifecycle/promote/types.rs",
     "apps/controller/src/consensus/dispatcher.rs",
     "crates/gateway-kit/src/supervisor.rs",
     "crates/model/src/exec.rs",

@@ -10,7 +10,7 @@ use contracts::{
 use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport, SealRequest};
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{collections::BTreeMap, sync::Arc};
 
 const PROBE_KEY: ShardKey = ShardKey {
     segment: SegmentId([0xff; 16]),
@@ -197,28 +197,21 @@ impl ReplicationCluster {
         let local_capacity = pool_capacity.max(MAX_SEGMENT_BYTES.saturating_mul(2));
         let local_unavailable = local_shard_bytes.min(local_capacity.saturating_sub(1));
 
-        let reachability: Vec<bool> = thread::scope(|scope| {
-            let handles: Vec<_> = peers
-                .iter()
-                .map(|peer| {
-                    let statically_unhealthy = peer.config.unhealthy;
-                    let client = peer.client.clone();
-                    scope.spawn(move || {
-                        if statically_unhealthy {
-                            return false;
-                        }
-                        matches!(
-                            client.head_shard(PROBE_KEY, false),
-                            Ok(_) | Err(Error::NotFound)
-                        )
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or(false))
-                .collect()
-        });
+        let probe_targets: Vec<_> = peers
+            .iter()
+            .map(|peer| (peer.config.unhealthy, peer.client.clone()))
+            .collect();
+        let reachability = model::exec::global_fanout_pool()
+            .map(probe_targets, |(statically_unhealthy, client)| {
+                if statically_unhealthy {
+                    return false;
+                }
+                matches!(
+                    client.head_shard(PROBE_KEY, false),
+                    Ok(_) | Err(Error::NotFound)
+                )
+            })
+            .unwrap_or_else(|_| vec![false; peers.len()]);
 
         let mut targets = Vec::with_capacity(1 + peers.len());
         let mut stores = BTreeMap::<_, Arc<dyn ShardStore>>::new();

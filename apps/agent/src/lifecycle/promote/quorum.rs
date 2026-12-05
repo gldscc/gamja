@@ -5,7 +5,7 @@ use contracts::replication::{
     AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId, quorum_size,
 };
 use model::{Error, Result};
-use std::{collections::BTreeSet, thread};
+use std::collections::BTreeSet;
 
 enum ProbeOutcome {
     Confirmed {
@@ -42,30 +42,20 @@ impl ReplicationCluster {
             leader: self.meta.config.replica_id,
             read_order: local_order,
         };
-        let probe_results: Vec<ProbeOutcome> = thread::scope(|scope| {
-            let handles: Vec<_> = quorum_peers
-                .iter()
-                .map(|peer| {
-                    let peer_cloned = peer.clone();
-                    scope.spawn(move || match peer_cloned.client.read_fence(fence_req) {
-                        Ok(ReadFenceReply::Confirmed { durable_order, .. }) => {
-                            ProbeOutcome::Confirmed {
-                                peer: peer_cloned,
-                                durable_order,
-                            }
-                        }
-                        Ok(ReadFenceReply::StaleTerm { current_term }) => {
-                            ProbeOutcome::StaleTerm(current_term)
-                        }
-                        Err(_) => ProbeOutcome::Unreachable,
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(ProbeOutcome::Unreachable))
-                .collect()
-        });
+        let peers_owned = quorum_peers.to_vec();
+        let probe_results: Vec<ProbeOutcome> = model::exec::global_fanout_pool().map(
+            peers_owned,
+            move |peer_cloned| match peer_cloned.client.read_fence(fence_req) {
+                Ok(ReadFenceReply::Confirmed { durable_order, .. }) => ProbeOutcome::Confirmed {
+                    peer: peer_cloned,
+                    durable_order,
+                },
+                Ok(ReadFenceReply::StaleTerm { current_term }) => {
+                    ProbeOutcome::StaleTerm(current_term)
+                }
+                Err(_) => ProbeOutcome::Unreachable,
+            },
+        )?;
 
         let mut max_higher_term: Option<AuthorityTerm> = None;
         let mut confirmed_peers: Vec<(PeerEndpoint, u64)> = Vec::new();
