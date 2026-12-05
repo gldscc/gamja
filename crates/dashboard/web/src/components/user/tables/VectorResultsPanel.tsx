@@ -45,14 +45,14 @@ export function VectorResultsPanel({
   return (
     <>
       {vecError && (
-        <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+        <div className="rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
           {vecError}
         </div>
       )}
 
       {vecResult?.plan && <QueryPlanBanner plan={vecResult.plan} />}
 
-      <div className="overflow-hidden rounded-lg border border-[#e7e7e7]">
+      <div className="overflow-hidden rounded-lg border border-line">
         <Table>
           <TableHeader>
             <TableRow>
@@ -67,7 +67,7 @@ export function VectorResultsPanel({
             {pagedVecHits.rows.length === 0 ? (
               <TableEmptyRow
                 colSpan={5}
-                className="text-[#595959]"
+                className="text-muted"
                 message={
                   vecResult ? 'No hits.' : 'Run a vector or hybrid query to inspect results.'
                 }
@@ -84,11 +84,11 @@ export function VectorResultsPanel({
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
                     {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
                     {hit.dense_rank != null ? `#${hit.dense_rank}` : '-'} /{' '}
                     {hit.sparse_rank != null ? `#${hit.sparse_rank}` : '-'}
                   </TableCell>
-                  <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-muted">
                     {hit.item ? JSON.stringify(hit.item) : '-'}
                   </TableCell>
                 </TableRow>
@@ -147,7 +147,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-[11px] text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
             {boto3Snippet}
           </pre>
         </CardContent>
@@ -170,7 +170,7 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-[11px] text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-2xs text-ink">
             {ragSnippet}
           </pre>
         </CardContent>

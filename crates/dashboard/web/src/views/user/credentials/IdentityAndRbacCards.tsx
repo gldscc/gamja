@@ -39,7 +39,7 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <UserCheck className="h-4 w-4 text-[#595959]" />
+            <UserCheck className="h-4 w-4 text-muted" />
             <span>Principal Identity</span>
           </CardTitle>
         </CardHeader>
@@ -90,7 +90,7 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-[#595959]" />
+            <Shield className="h-4 w-4 text-muted" />
             <span>RBAC Scopes & Permissions</span>
           </CardTitle>
         </CardHeader>

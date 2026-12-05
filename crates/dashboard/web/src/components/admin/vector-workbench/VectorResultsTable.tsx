@@ -32,7 +32,7 @@ export function VectorResultsTable({
   const pagedHits = paginateSlice(hits, page, pageSize);
 
   return (
-    <div className="overflow-hidden rounded-lg border border-[#e7e7e7]">
+    <div className="overflow-hidden rounded-lg border border-line">
       <Table>
         <TableHeader>
           <TableRow>
@@ -70,7 +70,7 @@ export function VectorResultsTable({
                 <TableCell className="font-mono-gamja tabular-nums">
                   {hit.sparse_rank != null ? `#${number(hit.sparse_rank)}` : '-'}
                 </TableCell>
-                <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-[#595959]">
+                <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-muted">
                   {formatItemPreview(hit.item)}
                 </TableCell>
               </TableRow>

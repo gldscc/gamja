@@ -22,7 +22,7 @@ export function BucketMetricsCards({
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <Card>
         <CardContent className="p-3.5">
-          <div className="text-[11px] font-medium text-[#595959]">Bucket Usage</div>
+          <div className="text-2xs font-medium text-muted">Bucket Usage</div>
           <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
             {formatUsageBytes(effectiveUsedBytes, bucketSpace?.truncated)}
           </div>
@@ -30,7 +30,7 @@ export function BucketMetricsCards({
       </Card>
       <Card>
         <CardContent className="p-3.5">
-          <div className="text-[11px] font-medium text-[#595959]">Objects</div>
+          <div className="text-2xs font-medium text-muted">Objects</div>
           <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
             {effectiveObjCount != null ? number(effectiveObjCount) : '-'}
           </div>
@@ -38,7 +38,7 @@ export function BucketMetricsCards({
       </Card>
       <Card>
         <CardContent className="p-3.5">
-          <div className="text-[11px] font-medium text-[#595959]">Quota (Soft / Hard)</div>
+          <div className="text-2xs font-medium text-muted">Quota (Soft / Hard)</div>
           <div className="mt-1 font-mono-gamja text-xs font-semibold tabular-nums">
             {bucketSummary?.soft_bytes != null || bucketSummary?.hard_bytes != null
               ? `${byteText(bucketSummary?.soft_bytes)} / ${byteText(bucketSummary?.hard_bytes)}`
@@ -48,7 +48,7 @@ export function BucketMetricsCards({
       </Card>
       <Card>
         <CardContent className="p-3.5">
-          <div className="text-[11px] font-medium text-[#595959]">ILM Lifecycle</div>
+          <div className="text-2xs font-medium text-muted">ILM Lifecycle</div>
           <div className="mt-1 font-mono-gamja text-xs font-semibold tabular-nums">
             {ilmRules.length > 0
               ? `${ilmRules.filter((r) => r.enabled).length}/${ilmRules.length} active`

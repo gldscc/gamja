@@ -44,7 +44,7 @@ export function OidcProviderCard({
       <CardHeader>
         <CardTitle>OIDC Identity Provider</CardTitle>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-[#595959]">Enable</span>
+          <span className="text-xs text-muted">Enable</span>
           <Switch
             checked={oidc.enabled}
             onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
@@ -55,7 +55,7 @@ export function OidcProviderCard({
       <CardContent className="space-y-3">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">Provider Preset</label>
+            <label className="block text-xs font-medium text-muted">Provider Preset</label>
             <Select
               value={oidc.preset}
               onValueChange={(v) => onChange((prev) => ({ ...prev, preset: v as OidcPreset }))}
@@ -74,7 +74,7 @@ export function OidcProviderCard({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">Client ID</label>
+            <label className="block text-xs font-medium text-muted">Client ID</label>
             <Input
               value={oidc.client_id}
               onChange={(e) => onChange((prev) => ({ ...prev, client_id: e.target.value }))}
@@ -85,7 +85,7 @@ export function OidcProviderCard({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">Issuer URL</label>
+          <label className="block text-xs font-medium text-muted">Issuer URL</label>
           <Input
             type="url"
             value={oidc.issuer_url}
@@ -96,7 +96,7 @@ export function OidcProviderCard({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">Client Secret</label>
+          <label className="block text-xs font-medium text-muted">Client Secret</label>
           <Input
             type="password"
             autoComplete="new-password"
@@ -109,7 +109,7 @@ export function OidcProviderCard({
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">Admin Claim</label>
+            <label className="block text-xs font-medium text-muted">Admin Claim</label>
             <Input
               value={oidc.admin_claim}
               onChange={(e) => onChange((prev) => ({ ...prev, admin_claim: e.target.value }))}
@@ -118,7 +118,7 @@ export function OidcProviderCard({
             />
           </div>
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#595959]">Admin Claim Value</label>
+            <label className="block text-xs font-medium text-muted">Admin Claim Value</label>
             <Input
               value={oidc.admin_value}
               onChange={(e) => onChange((prev) => ({ ...prev, admin_value: e.target.value }))}
@@ -132,8 +132,8 @@ export function OidcProviderCard({
           <div
             className={
               discoveryResult.ok
-                ? 'rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] p-2.5 text-xs text-[#166534]'
-                : 'rounded-lg border border-[#fecaca] bg-[#fef2f2] p-2.5 text-xs text-[#991b1b]'
+                ? 'rounded-lg border border-success-line bg-success-bg p-2.5 text-xs text-success-strong'
+                : 'rounded-lg border border-danger-line bg-danger-bg p-2.5 text-xs text-danger-strong'
             }
           >
             {discoveryResult.ok ? (

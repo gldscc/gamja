@@ -168,8 +168,8 @@ export function UserTablesView({
           <Button variant="secondary" size="sm" onClick={() => onSelectTableName(null)}>
             {t('user.tables', undefined, locale)}
           </Button>
-          <span className="text-[#595959]">/</span>
-          <span className="font-mono-gamja font-semibold text-[#161616]">{activeTable.name}</span>
+          <span className="text-muted">/</span>
+          <span className="font-mono-gamja font-semibold text-ink">{activeTable.name}</span>
         </div>
 
         <Button

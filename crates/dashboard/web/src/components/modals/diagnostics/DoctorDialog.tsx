@@ -23,8 +23,8 @@ function DoctorSummaryTile({
   valueClassName: string;
 }) {
   return (
-    <div className="rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-2.5">
-      <div className="text-[#595959]">{label}</div>
+    <div className="rounded-lg border border-line bg-canvas p-2.5">
+      <div className="text-muted">{label}</div>
       <div className={`mt-0.5 font-mono-gamja font-semibold ${valueClassName}`}>{value}</div>
     </div>
   );
@@ -79,7 +79,7 @@ export function DoctorDialog({
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Stethoscope className="h-4 w-4 text-[#595959]" />
+            <Stethoscope className="h-4 w-4 text-muted" />
             <span>Cluster Doctor & Preflight</span>
           </DialogTitle>
         </DialogHeader>
@@ -90,63 +90,63 @@ export function DoctorDialog({
               <DoctorSummaryTile
                 label="Overall"
                 value={doctor.overall}
-                valueClassName="uppercase text-[#161616]"
+                valueClassName="uppercase text-ink"
               />
               <DoctorSummaryTile
                 label="Pass"
                 value={doctor.passed}
-                valueClassName="tabular-nums text-[#161616]"
+                valueClassName="tabular-nums text-ink"
               />
               <DoctorSummaryTile
                 label="Warn"
                 value={doctor.warned}
-                valueClassName="tabular-nums text-[#92400e]"
+                valueClassName="tabular-nums text-warn-strong"
               />
               <DoctorSummaryTile
                 label="Fail"
                 value={doctor.failed}
-                valueClassName="tabular-nums text-[#991b1b]"
+                valueClassName="tabular-nums text-danger-strong"
               />
             </div>
           )}
 
           {error && (
-            <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+            <div className="rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
               {error}
             </div>
           )}
 
           <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
             {loading && checks.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#595959]">Running diagnostics...</div>
+              <div className="py-6 text-center text-xs text-muted">Running diagnostics...</div>
             ) : checks.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#595959]">No checks returned.</div>
+              <div className="py-6 text-center text-xs text-muted">No checks returned.</div>
             ) : (
               checks.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] p-3 text-xs"
+                  className="rounded-lg border border-line bg-surface p-3 text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       {item.status === 'pass' ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#15803d]" />
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
                       ) : item.status === 'warn' ? (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#b45309]" />
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn-ink" />
                       ) : (
-                        <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#b91c1c]" />
+                        <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" />
                       )}
-                      <span className="font-mono-gamja font-semibold text-[#161616]">
+                      <span className="font-mono-gamja font-semibold text-ink">
                         {item.id}
                       </span>
                     </div>
-                    <span className="font-mono-gamja text-[11px] uppercase text-[#595959]">
+                    <span className="font-mono-gamja text-2xs uppercase text-muted">
                       {item.category}
                     </span>
                   </div>
-                  <div className="mt-1 text-[#161616]">{item.summary}</div>
+                  <div className="mt-1 text-ink">{item.summary}</div>
                   {item.remediation && (
-                    <div className="mt-1 font-mono-gamja text-[11px] text-[#595959]">
+                    <div className="mt-1 font-mono-gamja text-2xs text-muted">
                       {item.remediation}
                     </div>
                   )}

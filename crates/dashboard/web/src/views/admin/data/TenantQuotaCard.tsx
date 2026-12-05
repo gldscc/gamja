@@ -103,7 +103,7 @@ export function TenantQuotaCard({
             <TableBody>
               {pagedQuotas.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={4} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={4} className="py-6 text-center text-xs text-subtle">
                     No tenant quotas configured.
                   </TableCell>
                 </TableRow>
@@ -145,7 +145,7 @@ export function TenantQuotaCard({
           <form onSubmit={handleSaveQuota} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Tenant ID</label>
+                <label className="block text-xs font-medium text-ink">Tenant ID</label>
                 <Input
                   required
                   value={qTenant}
@@ -156,7 +156,7 @@ export function TenantQuotaCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">Soft Limit (GiB)</label>
+                  <label className="block text-xs font-medium text-ink">Soft Limit (GiB)</label>
                   <Input
                     type="number"
                     min={0}
@@ -166,7 +166,7 @@ export function TenantQuotaCard({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">Hard Limit (GiB)</label>
+                  <label className="block text-xs font-medium text-ink">Hard Limit (GiB)</label>
                   <Input
                     type="number"
                     min={0}
@@ -178,7 +178,7 @@ export function TenantQuotaCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">Max IOPS</label>
+                  <label className="block text-xs font-medium text-ink">Max IOPS</label>
                   <Input
                     type="number"
                     min={0}
@@ -188,7 +188,7 @@ export function TenantQuotaCard({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#161616]">Max BW (MB/s)</label>
+                  <label className="block text-xs font-medium text-ink">Max BW (MB/s)</label>
                   <Input
                     type="number"
                     min={0}

@@ -58,7 +58,7 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
           </Button>
         </CardHeader>
         <CardContent>
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-xs text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-xs text-ink">
             {mountCmd}
           </pre>
         </CardContent>
@@ -91,11 +91,11 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
           </div>
         </CardHeader>
         <CardContent className="space-y-2">
-          <pre className="overflow-x-auto rounded-lg border border-[#efefef] bg-[#fafafa] p-3 font-mono-gamja text-xs text-[#161616]">
+          <pre className="overflow-x-auto rounded-lg border border-line-soft bg-canvas p-3 font-mono-gamja text-xs text-ink">
             {davUrl}
           </pre>
           {davCreds && (
-            <div className="rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 text-xs">
+            <div className="rounded-lg border border-line bg-canvas p-3 text-xs">
               <div className="font-mono-gamja">User: {davCreds.username}</div>
               <div className="mt-1 flex items-center justify-between gap-2 font-mono-gamja">
                 <span className="truncate">Pass: {davCreds.password}</span>

@@ -78,15 +78,15 @@ export function buildHeatmapSlots(
 
 function cellColorClass(cell: MicroStoreCell): string {
   if (cell.pressure_pct >= 85 || cell.latency_ms >= 20) {
-    return 'bg-[#b91c1c] border-[#991b1b] text-[#ffffff]';
+    return 'bg-danger border-danger-strong text-on-solid';
   }
   if (cell.pressure_pct >= 65 || cell.in_flight_maintenance.length > 0) {
-    return 'bg-[#d97706] border-[#b45309] text-[#ffffff]';
+    return 'bg-warn border-warn-ink text-on-solid';
   }
   if (cell.pressure_pct >= 30) {
-    return 'bg-[#161616] border-[#161616] text-[#ffffff]';
+    return 'bg-ink border-ink text-on-solid';
   }
-  return 'bg-[#525252] border-[#404040] text-[#ffffff]';
+  return 'bg-series-3 border-series-2 text-on-solid';
 }
 
 export function MicroStoreHeatmap({
@@ -101,18 +101,18 @@ export function MicroStoreHeatmap({
   return (
     <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-mono-gamja tabular-nums text-[#595959]">
+        <span className="font-mono-gamja tabular-nums text-muted">
           {activeCount} / 64 Micro-Stores active
         </span>
-        <div className="flex items-center gap-2.5 text-[11px] text-[#595959]">
+        <div className="flex items-center gap-2.5 text-2xs text-muted">
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#161616]" /> Normal
+            <span className="h-2.5 w-2.5 rounded-xs bg-ink" /> Normal
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#d97706]" /> Warm
+            <span className="h-2.5 w-2.5 rounded-xs bg-warn" /> Warm
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#b91c1c]" /> Hot
+            <span className="h-2.5 w-2.5 rounded-xs bg-danger" /> Hot
           </span>
         </div>
       </div>
@@ -123,7 +123,7 @@ export function MicroStoreHeatmap({
             return (
               <div
                 key={slot.slotIndex}
-                className="aspect-square rounded-md border border-[#efefef] bg-[#f5f5f5]"
+                className="aspect-square rounded-md border border-line-soft bg-wash"
                 aria-hidden="true"
               />
             );
@@ -138,7 +138,7 @@ export function MicroStoreHeatmap({
                   onClick={() => onSelectSlot(device, slot.nodeId)}
                   aria-label={`Inspect ${cell.id}`}
                   className={cn(
-                    'aspect-square w-full rounded-md border transition-gamja-fast hover:scale-105 focus-visible:outline-2 focus-visible:outline-[#161616]',
+                    'aspect-square w-full rounded-md border transition-gamja-fast hover:scale-105 focus-visible:outline-2 focus-visible:outline-ink',
                     cellColorClass(cell),
                   )}
                 />

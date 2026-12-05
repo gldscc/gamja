@@ -71,11 +71,11 @@ export function BranchDiffDialog({
               </SelectContent>
             </Select>
           </div>
-          <div className="max-h-64 overflow-y-auto rounded-lg border border-[#e7e7e7]">
+          <div className="max-h-64 overflow-y-auto rounded-lg border border-line">
             {loading ? (
-              <div className="p-4 text-center text-xs text-[#595959]">Computing diff...</div>
+              <div className="p-4 text-center text-xs text-muted">Computing diff...</div>
             ) : entries.length === 0 ? (
-              <div className="p-4 text-center text-xs text-[#595959]">{t('branches.no_diffs')}</div>
+              <div className="p-4 text-center text-xs text-muted">{t('branches.no_diffs')}</div>
             ) : (
               <Table>
                 <TableHeader>

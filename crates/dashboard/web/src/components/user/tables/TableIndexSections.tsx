@@ -29,9 +29,9 @@ function IndexToggleSection({
   children,
 }: IndexToggleSectionProps) {
   return (
-    <div className="space-y-2 rounded-lg border border-[#e7e7e7] p-3">
+    <div className="space-y-2 rounded-lg border border-line p-3">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-[#161616]">{title}</span>
+        <span className="text-xs font-medium text-ink">{title}</span>
         <Switch checked={enabled} onCheckedChange={onEnabledChange} />
       </div>
       {enabled && children}

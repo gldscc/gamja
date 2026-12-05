@@ -139,7 +139,7 @@ export function BucketListPanel({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">
+            <div className="text-2xs font-medium text-muted">
               {t('user.buckets', undefined, locale)}
             </div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
@@ -149,7 +149,7 @@ export function BucketListPanel({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">
+            <div className="text-2xs font-medium text-muted">
               {t('usage.buckets_logical', undefined, locale)}
             </div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
@@ -159,8 +159,8 @@ export function BucketListPanel({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">S3 Endpoint</div>
-            <div className="mt-1 truncate font-mono-gamja text-xs font-medium text-[#161616]">
+            <div className="text-2xs font-medium text-muted">S3 Endpoint</div>
+            <div className="mt-1 truncate font-mono-gamja text-xs font-medium text-ink">
               {s3Endpoint || '-'}
             </div>
           </CardContent>
@@ -172,7 +172,7 @@ export function BucketListPanel({
           <CardTitle>{t('user.buckets', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#595959]" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <Input
                 value={bucketFilter}
                 onChange={(e) => {
@@ -214,7 +214,7 @@ export function BucketListPanel({
           <TableBody>
             {pagedBuckets.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
                   {loadingBuckets ? 'Loading buckets...' : 'No accessible buckets found.'}
                 </TableCell>
               </TableRow>
@@ -228,11 +228,11 @@ export function BucketListPanel({
                       <button
                         type="button"
                         onClick={() => onSelectBucket(name)}
-                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
                       >
-                        <HardDrive className="h-3.5 w-3.5 text-[#595959]" />
+                        <HardDrive className="h-3.5 w-3.5 text-muted" />
                         <span>{name}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
                     <TableCell className="font-mono-gamja text-xs tabular-nums">
@@ -256,7 +256,7 @@ export function BucketListPanel({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                            className="h-7 w-7 text-muted hover:text-danger-strong"
                             onClick={() => setDeleteBucketTarget(rec)}
                             aria-label={`Delete bucket ${name}`}
                           >
@@ -299,7 +299,7 @@ export function BucketListPanel({
               autoComplete="off"
             />
             {bucketError && (
-              <div className="rounded-md border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#991b1b]">
+              <div className="rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
                 {bucketError}
               </div>
             )}

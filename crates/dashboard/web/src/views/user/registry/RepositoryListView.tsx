@@ -99,7 +99,7 @@ export function RepositoryListView({
               className="flex items-center gap-2"
             >
               <div className="relative w-56">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#595959]" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                 <Input
                   value={prefixInput}
                   onChange={(e) => onPrefixInputChange(e.target.value)}
@@ -146,13 +146,13 @@ export function RepositoryListView({
           <TableBody>
             {repoData && !repoData.configured ? (
               <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
                   OCI Registry is not configured on this cluster.
                 </TableCell>
               </TableRow>
             ) : pagedRepos.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
                   {loadingRepos ? 'Loading repositories...' : 'No accessible repositories.'}
                 </TableCell>
               </TableRow>
@@ -165,17 +165,17 @@ export function RepositoryListView({
                       <button
                         type="button"
                         onClick={() => onSelectRepo(repo)}
-                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
                       >
-                        <Package className="h-3.5 w-3.5 text-[#595959]" />
+                        <Package className="h-3.5 w-3.5 text-muted" />
                         <span>{repo}</span>
-                        <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
                     <TableCell className="font-mono-gamja text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                    <TableCell className="font-mono-gamja text-xs text-muted">
                       {repoData?.endpoint || '-'}
                     </TableCell>
                     <TableCell className="text-right">

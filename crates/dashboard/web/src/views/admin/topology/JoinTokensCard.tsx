@@ -44,7 +44,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={6} className="py-6 text-center text-xs text-[#666666]">
+                <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
                   No join tokens issued.
                 </TableCell>
               </TableRow>

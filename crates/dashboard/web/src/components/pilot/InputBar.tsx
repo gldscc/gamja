@@ -28,7 +28,7 @@ export function InputBar({
   }
 
   return (
-    <div className="shrink-0 space-y-2 border-t border-[#efefef] bg-[#ffffff] p-3">
+    <div className="shrink-0 space-y-2 border-t border-line-soft bg-surface p-3">
       <div className="flex flex-wrap gap-1.5">
         {suggestedChips.slice(0, 4).map((chip) => (
           <button
@@ -36,7 +36,7 @@ export function InputBar({
             type="button"
             disabled={disabled}
             onClick={() => onSendPrompt(chip)}
-            className="rounded-full border border-[#e7e7e7] bg-[#fafafa] px-2.5 py-1 text-[11px] font-medium text-[#161616] transition-gamja-fast hover:border-[#d4d4d4] hover:bg-[#f3f3f3] disabled:opacity-50"
+            className="rounded-full border border-line bg-canvas px-2.5 py-1 text-2xs font-medium text-ink transition-gamja-fast hover:border-line-strong hover:bg-soft disabled:opacity-50"
           >
             {chip}
           </button>

@@ -50,7 +50,7 @@ export function ReplicaGroupsCard({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-6 text-center text-xs text-[#666666]">
+                <TableCell colSpan={7} className="py-6 text-center text-xs text-subtle">
                   No replica groups reported.
                 </TableCell>
               </TableRow>

@@ -11,17 +11,17 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-[#161616] text-[#fafafa] border border-[#161616] hover:bg-[#2c2c2c] hover:border-[#2c2c2c]',
+    'bg-ink text-on-ink border border-ink hover:bg-ink-hover hover:border-ink-hover',
   secondary:
-    'bg-[#ffffff] text-[#161616] border border-[#e7e7e7] hover:bg-[#f3f3f3] hover:border-[#d4d4d4]',
+    'bg-surface text-ink border border-line hover:bg-soft hover:border-line-strong',
   outline:
-    'bg-transparent text-[#161616] border border-[#949494] hover:bg-[#f3f3f3]',
+    'bg-transparent text-ink border border-control hover:bg-soft',
   ghost:
-    'bg-transparent text-[#595959] border border-transparent hover:bg-[#f3f3f3] hover:text-[#161616]',
+    'bg-transparent text-muted border border-transparent hover:bg-soft hover:text-ink',
   danger:
-    'bg-[#b91c1c] text-[#ffffff] border border-[#b91c1c] hover:bg-[#991b1b] hover:border-[#991b1b]',
+    'bg-danger text-on-solid border border-danger hover:bg-danger-strong hover:border-danger-strong',
   rail:
-    'bg-[#222222] text-[#f5f5f5] border border-[#3a3a3a] hover:bg-[#2c2c2c]',
+    'bg-rail-surface text-rail-ink border border-rail-border hover:bg-rail-hover',
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {

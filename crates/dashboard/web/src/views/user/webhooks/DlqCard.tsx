@@ -65,7 +65,7 @@ export function DlqCard({
             <TableEmptyRow
               colSpan={6}
               message="Dead-letter queue is empty."
-              className="py-8 text-[#595959]"
+              className="py-8 text-muted"
             />
           ) : (
             pagedDlq.rows.map((entry) => (
@@ -78,7 +78,7 @@ export function DlqCard({
                 <TableCell className="font-mono-gamja text-xs tabular-nums">
                   {number(entry.attempts)}
                 </TableCell>
-                <TableCell className="max-w-xs truncate text-xs text-[#991b1b]">
+                <TableCell className="max-w-xs truncate text-xs text-danger-strong">
                   {entry.last_error || '-'}
                 </TableCell>
                 <TableCell className="text-right">

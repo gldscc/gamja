@@ -62,7 +62,7 @@ export function UsageBreakdownSection({
         {summaryCards.map((item) => (
           <Card key={item.label}>
             <CardContent className="p-4">
-              <div className="text-[11px] font-medium text-[#595959]">{item.label}</div>
+              <div className="text-2xs font-medium text-muted">{item.label}</div>
               <div className="mt-1 font-mono-gamja text-lg font-semibold tabular-nums">
                 {item.value}
               </div>
@@ -94,7 +94,7 @@ export function UsageBreakdownSection({
               <TableEmptyRow
                 colSpan={5}
                 message={loading ? 'Loading usage...' : 'No storage spaces recorded.'}
-                className="py-8 text-[#595959]"
+                className="py-8 text-muted"
               />
             ) : (
               pagedSpaces.rows.map((sp) => {
@@ -107,7 +107,7 @@ export function UsageBreakdownSection({
                     <TableCell className="font-mono-gamja text-xs font-medium">
                       {sp.name || sp.id}
                     </TableCell>
-                    <TableCell className="text-xs uppercase text-[#595959]">{sp.kind}</TableCell>
+                    <TableCell className="text-xs uppercase text-muted">{sp.kind}</TableCell>
                     <TableCell className="font-mono-gamja text-xs tabular-nums">
                       {formatUsageBytes(sp.logical_bytes, sp.truncated)}
                     </TableCell>

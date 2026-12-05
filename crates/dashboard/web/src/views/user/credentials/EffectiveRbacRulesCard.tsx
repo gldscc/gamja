@@ -45,7 +45,7 @@ export function EffectiveRbacRulesCard({ rules }: EffectiveRbacRulesCardProps) {
               <TableCell className="font-mono-gamja text-xs">{rule.action}</TableCell>
               <TableCell className="font-mono-gamja text-xs">{rule.object}</TableCell>
               <TableCell className="font-mono-gamja text-xs uppercase">{rule.effect}</TableCell>
-              <TableCell className="font-mono-gamja text-xs text-[#595959]">
+              <TableCell className="font-mono-gamja text-xs text-muted">
                 {rule.source || '-'}
               </TableCell>
             </TableRow>

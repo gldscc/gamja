@@ -30,13 +30,13 @@ function OverviewKpiCard({
     <Card>
       <CardContent className="flex items-center justify-between gap-3 p-4">
         <div className="min-w-0">
-          <div className="text-xs font-medium text-[#595959]">{title}</div>
-          <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+          <div className="text-xs font-medium text-muted">{title}</div>
+          <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
             {value}
           </div>
           <div
             className={cn(
-              'mt-1 font-mono-gamja text-[11px] tabular-nums text-[#595959]',
+              'mt-1 font-mono-gamja text-2xs tabular-nums text-muted',
               subtitleClassName,
             )}
           >
@@ -101,7 +101,7 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         title="Cluster IOPS"
         value={
           <>
-            {compact(totalIops)} <span className="text-xs font-normal text-[#595959]">ops/s</span>
+            {compact(totalIops)} <span className="text-xs font-normal text-muted">ops/s</span>
           </>
         }
         subtitle={`${compact(readIops)} Read · ${compact(writeIops)} Write`}
@@ -121,13 +121,13 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         title="GJRPC01 p99 Latency"
         value={
           <>
-            {latency(p99Ms)} <span className="text-xs font-normal text-[#595959]">ms</span>
+            {latency(p99Ms)} <span className="text-xs font-normal text-muted">ms</span>
           </>
         }
         subtitle={`P0/P1 ${compact(qos.p0)}/${compact(qos.p1)} · ${number(qos.quic_pct, 0)}% QUIC`}
         sparkValues={latSpark}
-        strokeClass="stroke-[#0f766e]"
-        fillClass="fill-[#0f766e]/10"
+        strokeClass="stroke-accent"
+        fillClass="fill-accent/10"
         sparkAriaLabel="GJRPC01 latency trend"
       />
 
@@ -136,8 +136,8 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         value={`${number(s3HitRate, 1)}%`}
         subtitle={`${byteText(memBudget)} RAM · 0ms GC`}
         sparkValues={[s3HitRate * 0.96, s3HitRate * 0.99, s3HitRate * 0.98, s3HitRate]}
-        strokeClass="stroke-[#0f766e]"
-        fillClass="fill-[#0f766e]/10"
+        strokeClass="stroke-accent"
+        fillClass="fill-accent/10"
         sparkAriaLabel="S3-FIFO hit rate trend"
       />
 

@@ -5,7 +5,7 @@ import type { DeviceInfo, TableOverviewView } from '@/lib/types';
 export function MicroStoreDetailBody({ device, nodeId }: { device: DeviceInfo; nodeId?: string }) {
   const usedPct = percent(device.committed_bytes, device.capacity_bytes);
   return (
-    <div className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-3.5 py-2">
+    <div className="rounded-lg border border-line bg-surface px-3.5 py-2">
       {nodeId && <KeyValueRow label="Node" value={nodeId} mono />}
       <KeyValueRow label="Kind" value={device.kind} mono />
       {device.path && <KeyValueRow label="Path" value={device.path} mono />}
@@ -31,7 +31,7 @@ export function TableDetailBody({ table }: { table: TableOverviewView }) {
   const pk = `${table.partition_key.name} (${table.partition_key.kind})`;
   const sk = table.sort_key ? ` / ${table.sort_key.name} (${table.sort_key.kind})` : '';
   return (
-    <div className="rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-3.5 py-2">
+    <div className="rounded-lg border border-line bg-surface px-3.5 py-2">
       <KeyValueRow label="Primary key" value={`${pk}${sk}`} mono />
       <KeyValueRow
         label="Items / Size"

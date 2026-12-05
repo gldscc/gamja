@@ -50,11 +50,11 @@ export function ObjectBrowserToolbar({
           <Button variant="secondary" size="sm" onClick={onBackToBuckets}>
             {t('user.buckets', undefined, locale)}
           </Button>
-          <span className="text-[#595959]">/</span>
+          <span className="text-muted">/</span>
           <button
             type="button"
             onClick={() => onNavigatePrefix('')}
-            className="rounded px-1.5 py-0.5 font-mono-gamja font-semibold text-[#161616] hover:bg-[#f3f3f3]"
+            className="rounded px-1.5 py-0.5 font-mono-gamja font-semibold text-ink hover:bg-soft"
           >
             {selectedBucket}
           </button>
@@ -62,11 +62,11 @@ export function ObjectBrowserToolbar({
             const partPath = `${prefixParts.slice(0, idx + 1).join('/')}/`;
             return (
               <React.Fragment key={partPath}>
-                <span className="text-[#595959]">/</span>
+                <span className="text-muted">/</span>
                 <button
                   type="button"
                   onClick={() => onNavigatePrefix(partPath)}
-                  className="rounded px-1.5 py-0.5 font-mono-gamja text-[#161616] hover:bg-[#f3f3f3]"
+                  className="rounded px-1.5 py-0.5 font-mono-gamja text-ink hover:bg-soft"
                 >
                   {part}
                 </button>
@@ -125,9 +125,9 @@ export function ObjectBrowserToolbar({
         <Card>
           <CardContent className="space-y-2 p-4">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-[#161616]">{uploadStatusText}</span>
+              <span className="font-medium text-ink">{uploadStatusText}</span>
               <div className="flex items-center gap-2">
-                <span className="font-mono-gamja tabular-nums text-[#595959]">
+                <span className="font-mono-gamja tabular-nums text-muted">
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
@@ -138,7 +138,7 @@ export function ObjectBrowserToolbar({
             <progress
               value={uploadProgress}
               max={100}
-              className="h-1.5 w-full overflow-hidden rounded-full bg-[#e7e7e7] [&::-moz-progress-bar]:bg-[#161616] [&::-webkit-progress-bar]:bg-[#e7e7e7] [&::-webkit-progress-value]:bg-[#161616]"
+              className="h-1.5 w-full overflow-hidden rounded-full bg-line [&::-moz-progress-bar]:bg-ink [&::-webkit-progress-bar]:bg-line [&::-webkit-progress-value]:bg-ink"
             />
           </CardContent>
         </Card>

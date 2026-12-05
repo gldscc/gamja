@@ -64,7 +64,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <KeyRound className="h-4 w-4 text-[#595959]" />
+          <KeyRound className="h-4 w-4 text-muted" />
           <span>STS Temporary Credentials (S3 / DynamoDB)</span>
         </CardTitle>
       </CardHeader>
@@ -109,9 +109,9 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
         />
 
         {stsCreds && (
-          <div className="space-y-2 rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 text-xs">
+          <div className="space-y-2 rounded-lg border border-line bg-canvas p-3 text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-[#161616]">Issued Credentials</span>
+              <span className="font-medium text-ink">Issued Credentials</span>
               <Button
                 type="button"
                 variant="secondary"
@@ -126,11 +126,11 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
                 <span>Copy Env</span>
               </Button>
             </div>
-            <div className="space-y-1 font-mono-gamja text-[11px]">
+            <div className="space-y-1 font-mono-gamja text-2xs">
               <div className="truncate">AccessKeyId: {stsCreds.access_key_id}</div>
               <div className="truncate">SecretAccessKey: {stsCreds.secret_access_key}</div>
               <div className="truncate">SessionToken: {stsCreds.session_token}</div>
-              <div className="text-[#595959]">
+              <div className="text-muted">
                 Expires:{' '}
                 {typeof stsCreds.expiration === 'number'
                   ? utcTimestamp(stsCreds.expiration * 1000)

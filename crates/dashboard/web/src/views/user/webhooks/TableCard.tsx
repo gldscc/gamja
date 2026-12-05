@@ -75,18 +75,18 @@ export function TableCard({
             <TableEmptyRow
               colSpan={6}
               message={loading ? 'Loading webhooks...' : 'No resource webhooks configured.'}
-              className="py-8 text-[#595959]"
+              className="py-8 text-muted"
             />
           ) : (
             pagedHooks.rows.map((h) => (
               <TableRow key={h.id}>
                 <TableCell>
-                  <div className="font-medium text-[#161616]">{h.name}</div>
-                  <div className="font-mono-gamja text-[11px] text-[#595959]">{h.id}</div>
+                  <div className="font-medium text-ink">{h.name}</div>
+                  <div className="font-mono-gamja text-2xs text-muted">{h.id}</div>
                 </TableCell>
                 <TableCell className="font-mono-gamja text-xs">{h.preset}</TableCell>
                 <TableCell className="max-w-xs truncate font-mono-gamja text-xs">{h.url}</TableCell>
-                <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-[#595959]">
+                <TableCell className="max-w-xs truncate font-mono-gamja text-xs text-muted">
                   {h.filter?.event_types?.length ? h.filter.event_types.join(', ') : '*'}
                 </TableCell>
                 <TableCell>

@@ -69,7 +69,7 @@ export function NodesTableCard({
         <CardTitle>Storage & Compute Nodes</CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-52">
-            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#666666]" />
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
             <Input
               value={query}
               onChange={(e) => {
@@ -141,7 +141,7 @@ export function NodesTableCard({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-8 text-center text-xs text-[#666666]">
+                <TableCell colSpan={7} className="py-8 text-center text-xs text-subtle">
                   No matching nodes found.
                 </TableCell>
               </TableRow>
@@ -157,10 +157,10 @@ export function NodesTableCard({
                     onClick={() => onOpenDetail({ kind: 'node', agent })}
                   >
                     <TableCell>
-                      <div className="font-mono-gamja font-semibold text-[#161616]">
+                      <div className="font-mono-gamja font-semibold text-ink">
                         {agent.node_id}
                       </div>
-                      <div className="font-mono-gamja text-[11px] text-[#595959]">
+                      <div className="font-mono-gamja text-2xs text-muted">
                         {agent.rpc_addr}
                       </div>
                     </TableCell>

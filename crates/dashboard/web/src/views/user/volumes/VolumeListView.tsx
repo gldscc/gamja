@@ -53,7 +53,7 @@ export function VolumeListView({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">CSI Volumes</div>
+            <div className="text-2xs font-medium text-muted">CSI Volumes</div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
               {number(volumes.length)}
             </div>
@@ -61,7 +61,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">Total Provisioned</div>
+            <div className="text-2xs font-medium text-muted">Total Provisioned</div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
               {byteText(volumes.reduce((acc, v) => acc + (v.capacity_bytes || 0), 0))}
             </div>
@@ -69,7 +69,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-[11px] font-medium text-[#595959]">Mounted</div>
+            <div className="text-2xs font-medium text-muted">Mounted</div>
             <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
               {number(mountedCount)}
             </div>
@@ -82,7 +82,7 @@ export function VolumeListView({
           <CardTitle>{t('user.volumes', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#595959]" />
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
               <Input
                 value={filter}
                 onChange={(e) => {
@@ -114,7 +114,7 @@ export function VolumeListView({
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
                   {loading ? 'Loading volumes...' : 'No CSI volumes found in this scope.'}
                 </TableCell>
               </TableRow>
@@ -125,23 +125,23 @@ export function VolumeListView({
                     <button
                       type="button"
                       onClick={() => onSelectVolumeId(vol.id)}
-                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
                     >
-                      <Disc className="h-3.5 w-3.5 text-[#595959]" />
+                      <Disc className="h-3.5 w-3.5 text-muted" />
                       <span>{vol.pvc_name || vol.id}</span>
-                      <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                      <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs tabular-nums">
                     {byteText(vol.capacity_bytes)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs uppercase text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs uppercase text-muted">
                     {vol.tier || '-'}
                   </TableCell>
                   <TableCell>
                     <MountBadge state={vol.mount_state} />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-[#595959]">
+                  <TableCell className="font-mono-gamja text-xs text-muted">
                     {vol.attached_node || '-'}
                   </TableCell>
                 </TableRow>

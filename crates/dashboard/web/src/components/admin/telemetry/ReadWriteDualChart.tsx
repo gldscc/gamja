@@ -50,29 +50,29 @@ export function ReadWriteDualChart({
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-4 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-[#161616]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-ink">
             <svg viewBox="0 0 18 6" className="h-1.5 w-4" aria-hidden="true">
-              <line x1="0" y1="3" x2="18" y2="3" stroke="#161616" strokeWidth="2" />
+              <line x1="0" y1="3" x2="18" y2="3" className="stroke-ink" strokeWidth="2" />
             </svg>
             <span>Read</span>
-            <span className="font-mono-gamja tabular-nums text-[#595959]">
+            <span className="font-mono-gamja tabular-nums text-muted">
               {latest ? (useIops ? `${compact(latest.read_iops)} ops/s` : `${byteText(latest.read_bps, true)}/s`) : '-'}
             </span>
           </span>
-          <span className="inline-flex items-center gap-1.5 font-medium text-[#595959]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-muted">
             <svg viewBox="0 0 18 6" className="h-1.5 w-4" aria-hidden="true">
               <line
                 x1="0"
                 y1="3"
                 x2="18"
                 y2="3"
-                stroke="#737373"
+                className="stroke-series-4"
                 strokeWidth="2"
                 strokeDasharray="4 3"
               />
             </svg>
             <span>Write</span>
-            <span className="font-mono-gamja tabular-nums text-[#595959]">
+            <span className="font-mono-gamja tabular-nums text-muted">
               {latest ? (useIops ? `${compact(latest.write_iops)} ops/s` : `${byteText(latest.write_bps, true)}/s`) : '-'}
             </span>
           </span>
@@ -80,13 +80,13 @@ export function ReadWriteDualChart({
 
         <Tabs value={range} onValueChange={(v) => setRange(v as '15m' | '1h' | '6h')}>
           <TabsList className="h-8">
-            <TabsTrigger value="15m" className="px-2.5 text-[11px]">
+            <TabsTrigger value="15m" className="px-2.5 text-2xs">
               15m
             </TabsTrigger>
-            <TabsTrigger value="1h" className="px-2.5 text-[11px]">
+            <TabsTrigger value="1h" className="px-2.5 text-2xs">
               1h
             </TabsTrigger>
-            <TabsTrigger value="6h" className="px-2.5 text-[11px]">
+            <TabsTrigger value="6h" className="px-2.5 text-2xs">
               6h
             </TabsTrigger>
           </TabsList>
@@ -94,7 +94,7 @@ export function ReadWriteDualChart({
       </div>
 
       {points.length === 0 ? (
-        <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-[#e7e7e7] bg-[#fafafa] text-xs text-[#666666]">
+        <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-line bg-canvas text-xs text-subtle">
           No telemetry samples in {range} window
         </div>
       ) : (
@@ -106,14 +106,14 @@ export function ReadWriteDualChart({
                 y1={tick.y}
                 x2={w - padR}
                 y2={tick.y}
-                stroke="#efefef"
+                className="stroke-line-soft"
                 strokeWidth="1"
               />
               <text
                 x={padL - 6}
                 y={tick.y + 3}
                 textAnchor="end"
-                className="fill-[#666666] font-mono-gamja text-[9px]"
+                className="fill-subtle font-mono-gamja text-2xs"
               >
                 {tick.label}
               </text>
@@ -133,7 +133,7 @@ export function ReadWriteDualChart({
                 x={x}
                 y={h - 6}
                 textAnchor={anchor}
-                className="fill-[#666666] font-mono-gamja text-[9px]"
+                className="fill-subtle font-mono-gamja text-2xs"
               >
                 {timeLabel(pt.ts_ms)}
               </text>
@@ -143,7 +143,7 @@ export function ReadWriteDualChart({
             <path
               d={writePath}
               fill="none"
-              stroke="#737373"
+              className="stroke-series-4"
               strokeWidth="1.75"
               strokeDasharray="5 3"
               strokeLinecap="round"
@@ -154,7 +154,7 @@ export function ReadWriteDualChart({
             <path
               d={readPath}
               fill="none"
-              stroke="#161616"
+              className="stroke-ink"
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"

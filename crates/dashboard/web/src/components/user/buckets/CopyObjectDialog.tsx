@@ -91,7 +91,7 @@ export function CopyObjectDialog({
         </DialogHeader>
         <form onSubmit={handleCopyObject} className="space-y-3">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#161616]">Destination Bucket</label>
+            <label className="block text-xs font-medium text-ink">Destination Bucket</label>
             <Select value={destBucket} onValueChange={setDestBucket}>
               <SelectTrigger aria-label="Destination bucket">
                 <SelectValue />
@@ -106,7 +106,7 @@ export function CopyObjectDialog({
             </Select>
           </div>
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#161616]">Destination Key</label>
+            <label className="block text-xs font-medium text-ink">Destination Key</label>
             <Input
               value={destKey}
               onChange={(e) => setDestKey(e.target.value)}

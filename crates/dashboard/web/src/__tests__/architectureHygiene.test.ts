@@ -155,6 +155,9 @@ function findLineMatches(source: string, pattern: RegExp): Array<{ line: number;
 const ANY_USAGE_RE = /(?::\s*any\b|\bas\s+any\b)/;
 const DIRECT_FETCH_RE = /(?<![.\w$])fetch\s*\(/;
 const DIRECT_CLIPBOARD_RE = /\bnavigator\s*\.\s*clipboard\b/;
+// Design tokens live only in styles/globals.css `@theme`; TS/TSX must use token utilities.
+const RAW_HEX_COLOR_RE = /#[0-9a-fA-F]{3,8}\b/;
+const ARBITRARY_PX_TEXT_SIZE_RE = /\btext-\[\d+(?:\.\d+)?px\]/;
 const UNGUARDED_THEN_SET_RE =
   /\.then\s*\(\s*(?:set[A-Z]\w*|\(\s*[A-Za-z_$][\w$]*\s*\)\s*=>\s*set[A-Z]\w*\s*\()/;
 
@@ -218,6 +221,30 @@ describe('Frontend Architecture Hygiene Guard', () => {
     expect(violations).toEqual([]);
   });
 
+  it('forbids raw hex colors outside the `@theme` design tokens in styles/globals.css', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      const source = readFileSync(file, 'utf8');
+      for (const hit of findLineMatches(source, RAW_HEX_COLOR_RE)) {
+        violations.push(`${rel}:${hit.line}: ${hit.text}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids arbitrary `text-[Npx]` sizes outside the `@theme` type scale', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      const source = readFileSync(file, 'utf8');
+      for (const hit of findLineMatches(source, ARBITRARY_PX_TEXT_SIZE_RE)) {
+        violations.push(`${rel}:${hit.line}: ${hit.text}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('enforces Web <-> Rust x-gamja-* header parity with crates/contracts/src/headers.rs', () => {
     const rustHeadersSrc = readFileSync(RUST_HEADERS_SSOT_PATH, 'utf8');
     const canonicalHeaders = parseCanonicalRustGamjaHeaders(rustHeadersSrc);
@@ -265,6 +292,20 @@ describe('Frontend Architecture Hygiene Guard', () => {
         UNGUARDED_THEN_SET_RE,
       ),
     ).toHaveLength(0);
+
+    expect(
+      findLineMatches(
+        "const a = 'bg-[#161616]';\nconst b = { fill: '#fff' };\n<rect fill=\"#0f766e80\" />",
+        RAW_HEX_COLOR_RE,
+      ),
+    ).toHaveLength(3);
+    expect(
+      findLineMatches("// #161616\nconst a = 'bg-ink text-2xs';", RAW_HEX_COLOR_RE),
+    ).toHaveLength(0);
+    expect(
+      findLineMatches("const a = 'text-[11px]';\nconst b = 'text-[10.5px] w-[248px]';", ARBITRARY_PX_TEXT_SIZE_RE),
+    ).toHaveLength(2);
+    expect(findLineMatches("const a = 'w-[248px] text-2xs';", ARBITRARY_PX_TEXT_SIZE_RE)).toHaveLength(0);
 
     const parsedHeaders = parseCanonicalRustGamjaHeaders(
       'pub const BRANCH: &str = "x-gamja-branch";\npub const AS_OF: &str = "x-gamja-as-of";\n',

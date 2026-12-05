@@ -108,21 +108,21 @@ export function OverviewChartsGrid({
                 percentValue={memPct}
                 centerText={`${number(memPct, 0)}%`}
                 detailText={`${byteText(memUsed)} / ${byteText(memBudget)}`}
-                strokeColor={memPct >= 85 ? '#b91c1c' : '#161616'}
+                strokeClass={memPct >= 85 ? 'stroke-danger' : 'stroke-ink'}
               />
               <DonutRingGauge
                 label="Delta Overlay"
                 percentValue={deltaOverlayPct}
                 centerText={`${number(deltaOverlayPct, 1)}%`}
                 detailText="Compaction pressure"
-                strokeColor={deltaOverlayPct >= 80 ? '#d97706' : '#0f766e'}
+                strokeClass={deltaOverlayPct >= 80 ? 'stroke-warn' : 'stroke-accent'}
               />
               <DonutRingGauge
                 label="Durability & Scrub"
                 percentValue={scrubPct}
                 centerText={`${number(scrubPct, 0)}%`}
                 detailText={`Quorum ${quorumSize} · LRC`}
-                strokeColor="#0f766e"
+                strokeClass="stroke-accent"
               />
             </div>
           </CardContent>

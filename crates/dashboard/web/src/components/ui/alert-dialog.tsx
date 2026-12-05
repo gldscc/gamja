@@ -13,7 +13,7 @@ const AlertDialogOverlay = React.forwardRef<
   <AlertDialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'fixed inset-0 z-50 bg-[#151515]/55 backdrop-blur-[1px] transition-gamja-fast',
+      'fixed inset-0 z-50 bg-rail/55 backdrop-blur-[1px] transition-gamja-fast',
       className,
     )}
     {...props}
@@ -30,7 +30,7 @@ export const AlertDialogContent = React.forwardRef<
     <AlertDialogPrimitive.Content
       ref={ref}
       className={cn(
-        'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl border border-[#e7e7e7] bg-[#ffffff] p-6 text-[#161616] shadow-xl transition-gamja focus:outline-none',
+        'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl border border-line bg-surface p-6 text-ink shadow-xl transition-gamja focus:outline-none',
         className,
       )}
       {...props}
@@ -58,7 +58,7 @@ export const AlertDialogTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <AlertDialogPrimitive.Title
     ref={ref}
-    className={cn('text-base font-semibold tracking-tight text-[#161616]', className)}
+    className={cn('text-base font-semibold tracking-tight text-ink', className)}
     {...props}
   />
 ));
@@ -70,7 +70,7 @@ export const AlertDialogDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <AlertDialogPrimitive.Description
     ref={ref}
-    className={cn('text-sm text-[#595959]', className)}
+    className={cn('text-sm text-muted', className)}
     {...props}
   />
 ));

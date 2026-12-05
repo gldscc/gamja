@@ -10,7 +10,7 @@ export interface FormFieldProps {
 export function FormField({ label, children, className }: FormFieldProps) {
   return (
     <div className={cn('space-y-1.5', className)}>
-      <label className="block text-xs font-medium text-[#161616]">{label}</label>
+      <label className="block text-xs font-medium text-ink">{label}</label>
       {children}
     </div>
   );

@@ -76,7 +76,7 @@ export function ScheduleCreateSheet({
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#161616]">Schedule ID</label>
+              <label className="block text-xs font-medium text-ink">Schedule ID</label>
               <Input
                 required
                 value={schedId}
@@ -86,7 +86,7 @@ export function ScheduleCreateSheet({
               />
             </div>
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#161616]">Dataset</label>
+              <label className="block text-xs font-medium text-ink">Dataset</label>
               <Input
                 required
                 value={schedDataset}
@@ -97,7 +97,7 @@ export function ScheduleCreateSheet({
             </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Interval (s)</label>
+                <label className="block text-xs font-medium text-ink">Interval (s)</label>
                 <Input
                   type="number"
                   min={60}
@@ -107,7 +107,7 @@ export function ScheduleCreateSheet({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Keep Last</label>
+                <label className="block text-xs font-medium text-ink">Keep Last</label>
                 <Input
                   type="number"
                   min={1}
@@ -117,7 +117,7 @@ export function ScheduleCreateSheet({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#161616]">Max Age (s)</label>
+                <label className="block text-xs font-medium text-ink">Max Age (s)</label>
                 <Input
                   type="number"
                   min={60}

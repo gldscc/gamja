@@ -33,7 +33,7 @@ export function ObjectBrowserRows({
   if (rows.length === 0) {
     return (
       <TableRow>
-        <TableCell colSpan={4} className="py-8 text-center text-xs text-[#595959]">
+        <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
           {loadingObjects ? 'Loading objects...' : 'No objects in this prefix.'}
         </TableCell>
       </TableRow>
@@ -49,11 +49,11 @@ export function ObjectBrowserRows({
               <button
                 type="button"
                 onClick={() => onNavigatePrefix(row.fullPrefix)}
-                className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
               >
-                <Folder className="h-3.5 w-3.5 text-[#595959]" />
+                <Folder className="h-3.5 w-3.5 text-muted" />
                 <span>{row.name}</span>
-                <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                <ChevronRight className="h-3.5 w-3.5 text-muted" />
               </button>
             </TableCell>
           </TableRow>
@@ -63,7 +63,7 @@ export function ObjectBrowserRows({
             <TableCell className="font-mono-gamja text-xs tabular-nums">
               {byteText(row.obj.size)}
             </TableCell>
-            <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+            <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
               {formatUnixUtc(row.obj.modified_unix_seconds)}
             </TableCell>
             <TableCell className="text-right">
@@ -77,7 +77,7 @@ export function ObjectBrowserRows({
                     }).toString()}`}
                     download
                     aria-label={`Download ${row.obj.key}`}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#595959] transition-gamja-fast hover:bg-[#f3f3f3] hover:text-[#161616]"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                   >
                     <Download className="h-3.5 w-3.5" />
                   </a>
@@ -85,7 +85,7 @@ export function ObjectBrowserRows({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7 text-[#595959] hover:text-[#161616]"
+                  className="h-7 w-7 text-muted hover:text-ink"
                   onClick={() => onCopyObject(row.obj)}
                   aria-label={`Copy ${row.obj.key}`}
                   title={t('user.copy', undefined, locale)}
@@ -95,7 +95,7 @@ export function ObjectBrowserRows({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7 text-[#595959] hover:text-[#161616]"
+                  className="h-7 w-7 text-muted hover:text-ink"
                   onClick={() => onPresignObject(row.obj)}
                   aria-label={`Presign ${row.obj.key}`}
                   title={t('user.presign', undefined, locale)}
@@ -106,7 +106,7 @@ export function ObjectBrowserRows({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                    className="h-7 w-7 text-muted hover:text-danger-strong"
                     onClick={() => onDeleteObject(row.obj)}
                     aria-label={`Delete ${row.obj.key}`}
                   >

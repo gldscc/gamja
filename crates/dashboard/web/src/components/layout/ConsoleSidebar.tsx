@@ -48,15 +48,15 @@ export function ConsoleSidebar({
   const roleLabel = session.role || (session.is_admin ? 'Admin' : 'User');
 
   return (
-    <div className="flex h-full flex-col bg-[#151515] text-[#f5f5f5]">
-      <div className="flex h-14 shrink-0 items-center border-b border-[#222222] px-4">
+    <div className="flex h-full flex-col bg-rail text-rail-ink">
+      <div className="flex h-14 shrink-0 items-center border-b border-rail-surface px-4">
         <button
           type="button"
           onClick={() =>
             onNavigate(workspace === 'admin' && session.is_admin ? 'overview' : 'buckets')
           }
           aria-label="Gamja home"
-          className="inline-flex items-center rounded-md focus-visible:outline-[#f5f5f5]"
+          className="inline-flex items-center rounded-md focus-visible:outline-rail-ink"
         >
           <img
             src={brandSrc}
@@ -68,7 +68,7 @@ export function ConsoleSidebar({
       </div>
 
       <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto px-3 py-4">
-        <div className="mb-2 px-2.5 text-[10px] font-semibold tracking-wider text-[#b3b3b3] uppercase">
+        <div className="mb-2 px-2.5 text-2xs font-semibold tracking-wider text-rail-muted uppercase">
           {workspace === 'admin' && session.is_admin
             ? t('space.admin', undefined, locale)
             : t('space.user', undefined, locale)}
@@ -84,10 +84,10 @@ export function ConsoleSidebar({
                   onClick={() => onNavigate(item.id)}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
-                    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-gamja-fast focus-visible:outline-[#f5f5f5]',
+                    'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition-gamja-fast focus-visible:outline-rail-ink',
                     active
-                      ? 'bg-[#2c2c2c] text-[#f5f5f5]'
-                      : 'text-[#d4d4d4] hover:bg-[#222222] hover:text-[#f5f5f5]',
+                      ? 'bg-rail-hover text-rail-ink'
+                      : 'text-rail-secondary hover:bg-rail-surface hover:text-rail-ink',
                   )}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
@@ -101,10 +101,10 @@ export function ConsoleSidebar({
         </ul>
       </nav>
 
-      <div className="shrink-0 space-y-3 border-t border-[#222222] p-3">
+      <div className="shrink-0 space-y-3 border-t border-rail-surface p-3">
         <div className="space-y-2">
           <div className="space-y-1">
-            <span className="block px-1 text-[10px] font-semibold tracking-wider text-[#b3b3b3] uppercase">
+            <span className="block px-1 text-2xs font-semibold tracking-wider text-rail-muted uppercase">
               Workspace
             </span>
             <Select
@@ -129,7 +129,7 @@ export function ConsoleSidebar({
           </div>
 
           <div className="space-y-1">
-            <span className="block px-1 text-[10px] font-semibold tracking-wider text-[#b3b3b3] uppercase">
+            <span className="block px-1 text-2xs font-semibold tracking-wider text-rail-muted uppercase">
               Language
             </span>
             <Select
@@ -148,7 +148,7 @@ export function ConsoleSidebar({
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-[#2c2c2c] bg-[#222222] px-2.5 py-2">
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-rail-hover bg-rail-surface px-2.5 py-2">
           <button
             type="button"
             onClick={() => {
@@ -157,24 +157,24 @@ export function ConsoleSidebar({
               }
               onNavigate('credentials');
             }}
-            className="flex min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-[#f5f5f5]"
+            className="flex min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-rail-ink"
             aria-label={t('nav.credentials', undefined, locale)}
           >
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#2c2c2c] text-xs font-semibold text-[#f5f5f5]">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rail-hover text-xs font-semibold text-rail-ink">
               {avatarChar}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-xs font-medium text-[#f5f5f5]">
+              <span className="block truncate text-xs font-medium text-rail-ink">
                 {displayName}
               </span>
-              <span className="block truncate text-[11px] text-[#b3b3b3]">{roleLabel}</span>
+              <span className="block truncate text-2xs text-rail-muted">{roleLabel}</span>
             </span>
           </button>
 
           <Button
             variant="rail"
             size="icon"
-            className="h-7 w-7 shrink-0 border-transparent bg-transparent text-[#b3b3b3] hover:bg-[#2c2c2c] hover:text-[#f5f5f5]"
+            className="h-7 w-7 shrink-0 border-transparent bg-transparent text-rail-muted hover:bg-rail-hover hover:text-rail-ink"
             onClick={onSignOut}
             aria-label={t('nav.sign_out', undefined, locale)}
             title={t('nav.sign_out', undefined, locale)}

@@ -27,7 +27,7 @@ export function SamlProviderCard({
       <CardHeader>
         <CardTitle>SAML 2.0 Service Provider</CardTitle>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-[#595959]">Enable</span>
+          <span className="text-xs text-muted">Enable</span>
           <Switch
             checked={saml.enabled}
             onCheckedChange={(enabled) => onChange((prev) => ({ ...prev, enabled }))}
@@ -37,7 +37,7 @@ export function SamlProviderCard({
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">IdP Metadata URL</label>
+          <label className="block text-xs font-medium text-muted">IdP Metadata URL</label>
           <Input
             type="url"
             value={saml.idp_metadata_url}
@@ -48,19 +48,19 @@ export function SamlProviderCard({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">IdP Metadata XML</label>
+          <label className="block text-xs font-medium text-muted">IdP Metadata XML</label>
           <textarea
             rows={4}
             value={saml.idp_metadata_xml}
             onChange={(e) => onChange((prev) => ({ ...prev, idp_metadata_xml: e.target.value }))}
             placeholder="<EntityDescriptor ...>"
             spellCheck={false}
-            className="w-full rounded-lg border border-[#e7e7e7] bg-[#ffffff] px-3 py-2 font-mono-gamja text-xs text-[#161616] placeholder:text-[#666666] transition-gamja-fast focus:border-[#161616] focus:outline-none"
+            className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono-gamja text-xs text-ink placeholder:text-subtle transition-gamja-fast focus:border-ink focus:outline-none"
           />
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">SP Entity ID</label>
+          <label className="block text-xs font-medium text-muted">SP Entity ID</label>
           <Input
             value={saml.sp_entity_id}
             onChange={(e) => onChange((prev) => ({ ...prev, sp_entity_id: e.target.value }))}
@@ -70,12 +70,12 @@ export function SamlProviderCard({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-[#595959]">ACS URL</label>
+          <label className="block text-xs font-medium text-muted">ACS URL</label>
           <div className="flex items-center gap-2">
             <Input
               readOnly
               value={saml.acs_url}
-              className="bg-[#fafafa] font-mono-gamja"
+              className="bg-canvas font-mono-gamja"
             />
             <Button
               type="button"

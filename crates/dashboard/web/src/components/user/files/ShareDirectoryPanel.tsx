@@ -85,11 +85,11 @@ export function ShareDirectoryPanel({
           <Button variant="secondary" size="sm" onClick={onBackToShares}>
             {t('user.shares', undefined, locale)}
           </Button>
-          <span className="text-[#595959]">/</span>
+          <span className="text-muted">/</span>
           <button
             type="button"
             onClick={() => onNavigatePath('')}
-            className="rounded px-1.5 py-0.5 font-semibold text-[#161616] hover:bg-[#f3f3f3]"
+            className="rounded px-1.5 py-0.5 font-semibold text-ink hover:bg-soft"
           >
             {share.name}
           </button>
@@ -97,11 +97,11 @@ export function ShareDirectoryPanel({
             const subPath = pathParts.slice(0, idx + 1).join('/');
             return (
               <React.Fragment key={subPath}>
-                <span className="text-[#595959]">/</span>
+                <span className="text-muted">/</span>
                 <button
                   type="button"
                   onClick={() => onNavigatePath(subPath)}
-                  className="rounded px-1.5 py-0.5 font-mono-gamja text-[#161616] hover:bg-[#f3f3f3]"
+                  className="rounded px-1.5 py-0.5 font-mono-gamja text-ink hover:bg-soft"
                 >
                   {part}
                 </button>
@@ -156,9 +156,9 @@ export function ShareDirectoryPanel({
         <Card>
           <CardContent className="space-y-2 p-4">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-[#161616]">{uploadStatusText}</span>
+              <span className="font-medium text-ink">{uploadStatusText}</span>
               <div className="flex items-center gap-2">
-                <span className="font-mono-gamja tabular-nums text-[#595959]">
+                <span className="font-mono-gamja tabular-nums text-muted">
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
@@ -169,7 +169,7 @@ export function ShareDirectoryPanel({
             <progress
               value={uploadProgress}
               max={100}
-              className="h-1.5 w-full overflow-hidden rounded-full bg-[#e7e7e7] [&::-moz-progress-bar]:bg-[#161616] [&::-webkit-progress-bar]:bg-[#e7e7e7] [&::-webkit-progress-value]:bg-[#161616]"
+              className="h-1.5 w-full overflow-hidden rounded-full bg-line [&::-moz-progress-bar]:bg-ink [&::-webkit-progress-bar]:bg-line [&::-webkit-progress-value]:bg-ink"
             />
           </CardContent>
         </Card>
@@ -211,7 +211,7 @@ export function ShareDirectoryPanel({
           <TableBody>
             {pagedEntries.rows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-[#595959]">
+                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
                   {loadingEntries ? 'Loading directory...' : 'This directory is empty.'}
                 </TableCell>
               </TableRow>
@@ -225,15 +225,15 @@ export function ShareDirectoryPanel({
                         <button
                           type="button"
                           onClick={() => onNavigatePath(fullPath)}
-                          className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-[#161616] hover:underline"
+                          className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
                         >
-                          <Folder className="h-3.5 w-3.5 text-[#595959]" />
+                          <Folder className="h-3.5 w-3.5 text-muted" />
                           <span>{entry.name}/</span>
-                          <ChevronRight className="h-3.5 w-3.5 text-[#595959]" />
+                          <ChevronRight className="h-3.5 w-3.5 text-muted" />
                         </button>
                       ) : (
-                        <span className="inline-flex items-center gap-2 font-mono-gamja text-xs text-[#161616]">
-                          <FileText className="h-3.5 w-3.5 text-[#595959]" />
+                        <span className="inline-flex items-center gap-2 font-mono-gamja text-xs text-ink">
+                          <FileText className="h-3.5 w-3.5 text-muted" />
                           <span>{entry.name}</span>
                         </span>
                       )}
@@ -241,10 +241,10 @@ export function ShareDirectoryPanel({
                     <TableCell className="font-mono-gamja text-xs tabular-nums">
                       {entry.kind === 'directory' ? '-' : byteText(entry.size)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+                    <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
                       {formatUnixUtc(entry.modified_unix_seconds)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums text-[#595959]">
+                    <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
                       {(entry.mode & 0o7777).toString(8)} / {entry.uid} / {entry.gid}
                     </TableCell>
                     <TableCell className="text-right">
@@ -258,7 +258,7 @@ export function ShareDirectoryPanel({
                             }).toString()}`}
                             download
                             aria-label={`Download ${entry.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#595959] transition-gamja-fast hover:bg-[#f3f3f3] hover:text-[#161616]"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                           >
                             <Download className="h-3.5 w-3.5" />
                           </a>
@@ -267,7 +267,7 @@ export function ShareDirectoryPanel({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-7 w-7 text-[#595959] hover:text-[#161616]"
+                            className="h-7 w-7 text-muted hover:text-ink"
                             onClick={() => onRenameEntry(entry)}
                             aria-label={`Rename ${entry.name}`}
                             title={t('user.rename', undefined, locale)}
@@ -279,7 +279,7 @@ export function ShareDirectoryPanel({
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-7 w-7 text-[#595959] hover:text-[#991b1b]"
+                            className="h-7 w-7 text-muted hover:text-danger-strong"
                             onClick={() => onDeleteEntry(entry)}
                             aria-label={`Delete ${entry.name}`}
                           >

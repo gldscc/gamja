@@ -82,7 +82,7 @@ export function AutoRagPanel({
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-[#595959]" />
+            <Sparkles className="h-4 w-4 text-muted" />
             <span>{t('autorag.title', undefined, locale)}</span>
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">

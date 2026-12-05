@@ -27,24 +27,24 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">P-256 CA SHA-256 Pin</div>
-            <div className="mt-1 truncate font-mono-gamja text-sm font-semibold text-[#161616]">
+            <div className="text-xs text-muted">P-256 CA SHA-256 Pin</div>
+            <div className="mt-1 truncate font-mono-gamja text-sm font-semibold text-ink">
               {snapshot.ca_sha256_pin || '-'}
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Issued mTLS Certs</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">Issued mTLS Certs</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.issued_certs_count)}
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-[#595959]">Active Join Tokens</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-[#161616]">
+            <div className="text-xs text-muted">Active Join Tokens</div>
+            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.active_join_tokens)}
             </div>
           </CardContent>
@@ -69,7 +69,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             <TableBody>
               {pagedPeers.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={5} className="py-6 text-center text-xs text-subtle">
                     No controller peers reported.
                   </TableCell>
                 </TableRow>
@@ -121,7 +121,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             <TableBody>
               {pagedSpiffe.rows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="py-6 text-center text-xs text-[#666666]">
+                  <TableCell colSpan={5} className="py-6 text-center text-xs text-subtle">
                     No node identities registered.
                   </TableCell>
                 </TableRow>

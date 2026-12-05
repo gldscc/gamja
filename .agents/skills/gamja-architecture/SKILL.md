@@ -60,6 +60,7 @@ Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
 - **Console Web (`crates/dashboard/web/src/`)**:
   - Use `useLatestRequest` for async state updates and `useCopyToClipboard` for clipboard writes.
   - Route all HTTP calls through `src/lib/api`; avoid `: any` / `as any`.
+  - Colors and the type scale come only from the `@theme` design tokens in `src/styles/globals.css` (`bg-surface`, `text-ink`, `bg-rail`, `text-2xs`, `fill-series-2`, ...); never use raw hex colors or `text-[Npx]` sizes in TS/TSX (enforced by `architectureHygiene.test.ts`).
 
 ## 3. Binary Magic Registry & Codec Contract Helper
 

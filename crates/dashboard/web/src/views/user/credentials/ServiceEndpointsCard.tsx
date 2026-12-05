@@ -25,15 +25,15 @@ export function ServiceEndpointsCard({ endpoints }: ServiceEndpointsCardProps) {
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
-          <Globe className="h-4 w-4 text-[#595959]" />
+          <Globe className="h-4 w-4 text-muted" />
           <span>Service Endpoints</span>
         </CardTitle>
       </CardHeader>
-      <CardContent className="divide-y divide-[#efefef] py-1 text-xs">
+      <CardContent className="divide-y divide-line-soft py-1 text-xs">
         {endpointRows.map((ep) => (
           <div key={ep.key} className="flex items-center justify-between gap-3 py-2">
-            <span className="w-20 shrink-0 font-medium text-[#595959]">{ep.key}</span>
-            <span className="min-w-0 flex-1 truncate font-mono-gamja text-[#161616]">
+            <span className="w-20 shrink-0 font-medium text-muted">{ep.key}</span>
+            <span className="min-w-0 flex-1 truncate font-mono-gamja text-ink">
               {ep.value}
             </span>
             <Button

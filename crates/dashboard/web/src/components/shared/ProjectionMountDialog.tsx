@@ -71,7 +71,7 @@ export function ProjectionMountDialog({
         </DialogHeader>
         <form onSubmit={onSubmit} className="space-y-3">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#161616]">
+            <label className="block text-xs font-medium text-ink">
               {t('projections.id', undefined, locale)}
             </label>
             <Input
@@ -85,7 +85,7 @@ export function ProjectionMountDialog({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {sourceKind === 's3_bucket' ? 'Bucket' : 'Repository'}
               </label>
               <Input
@@ -97,7 +97,7 @@ export function ProjectionMountDialog({
               />
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {sourceKind === 's3_bucket' ? 'Prefix' : 'Tag / Reference'}
               </label>
               <Input
@@ -111,7 +111,7 @@ export function ProjectionMountDialog({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#161616]">
+            <label className="block text-xs font-medium text-ink">
               {t('projections.export_path', undefined, locale)}
             </label>
             <Input
@@ -124,7 +124,7 @@ export function ProjectionMountDialog({
           </div>
 
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-[#161616]">
+            <label className="block text-xs font-medium text-ink">
               {t('projections.mode', undefined, locale)}
             </label>
             <Select
@@ -149,7 +149,7 @@ export function ProjectionMountDialog({
 
           {modeKind === 'cow_branch_overlay' && (
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-[#161616]">
+              <label className="block text-xs font-medium text-ink">
                 {t('projections.branch', undefined, locale)}
               </label>
               <Input

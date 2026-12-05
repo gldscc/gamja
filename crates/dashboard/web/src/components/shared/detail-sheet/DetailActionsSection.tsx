@@ -10,8 +10,8 @@ import {
 
 function ActionBox({ children }: { children: React.ReactNode }) {
   return (
-    <div className="space-y-2 rounded-lg border border-[#e7e7e7] bg-[#ffffff] p-3">
-      <div className="text-[11px] font-semibold tracking-wider text-[#595959] uppercase">
+    <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+      <div className="text-2xs font-semibold tracking-wider text-muted uppercase">
         {t('detail.actions')}
       </div>
       <div className="flex flex-wrap gap-2">{children}</div>
