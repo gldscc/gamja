@@ -14,7 +14,7 @@ use contracts::{
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
 use pool::{IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl AgentIlmRuntime {
     /// Execute one bounded deterministic ILM sweep at `now_ms`, honoring optional `signal`.
@@ -27,13 +27,17 @@ impl AgentIlmRuntime {
 
         let policies = self.policies.load();
         if policies.is_empty() {
+            self.cursors.lock().clear();
             self.counters.record_tick(now_ms, &report);
             return Ok(report);
         }
 
         let active_worm_locks = load_active_worm_locks(&self.storage, now_ms)?;
+        let mut active_keys: BTreeSet<(String, u64)> = BTreeSet::new();
+        let mut stopped = false;
         for policy in policies.iter() {
             if signal.is_some_and(ShutdownSignal::is_stopped) {
+                stopped = true;
                 break;
             }
             if policy.validate().is_err() || policy.rules.is_empty() {
@@ -47,17 +51,27 @@ impl AgentIlmRuntime {
             let pool_rules: Vec<IlmRule> = policy.rules.iter().map(to_pool_rule).collect();
             for target in &targets {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
+                    stopped = true;
                     break;
                 }
-                self.evaluate_target_batch(
+                if self.evaluate_target_batch(
                     policy,
                     &pool_rules,
                     target,
                     &active_worm_locks,
                     now_ms,
                     &mut report,
-                )?;
+                )? {
+                    active_keys.insert((policy.policy_id.clone(), target.dataset_id.0));
+                }
             }
+            if stopped {
+                break;
+            }
+        }
+
+        if !stopped {
+            self.cursors.lock().retain(|k, _| active_keys.contains(k));
         }
 
         self.counters.record_tick(now_ms, &report);
@@ -72,7 +86,7 @@ impl AgentIlmRuntime {
         active_worm_locks: &[WormLockRecord],
         now_ms: u64,
         report: &mut IlmTickReport,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let cursor_key = (policy.policy_id.clone(), target.dataset_id.0);
         let mut after = self.cursors.lock().get(&cursor_key).cloned().flatten();
 
@@ -85,7 +99,7 @@ impl AgentIlmRuntime {
                     .list_objects(target.dataset_id, "", after.as_deref(), page_limit)
                 {
                     Ok(page) => page,
-                    Err(Error::NotFound) => return Ok(()),
+                    Err(Error::NotFound) => return Ok(false),
                     Err(err) => return Err(err),
                 };
             listed.extend(page.objects);
@@ -144,7 +158,7 @@ impl AgentIlmRuntime {
 
         self.execute_expirations(policy, target, &plan.to_expire, &versions, report);
         self.execute_transitions(policy, target, &plan.to_cold, &versions, now_ms, report);
-        Ok(())
+        Ok(true)
     }
 
     fn resolve_storage_class(
@@ -163,5 +177,167 @@ impl AgentIlmRuntime {
             return Ok(IlmStorageClass::Cold);
         }
         Ok(IlmStorageClass::Hot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, StateUploadActivity};
+    use contracts::{
+        containers::{Create, Directory, Kind},
+        ops::{IlmAction as WireIlmAction, IlmRule as WireIlmRule},
+    };
+    use model::{DatasetId, ObjectCondition};
+    use pool::IntoPoolStorageAccess;
+    use std::sync::Arc;
+
+    fn test_policy(policy_id: &str, dataset: &str) -> IlmPolicy {
+        IlmPolicy {
+            policy_id: policy_id.into(),
+            dataset: dataset.into(),
+            rules: vec![WireIlmRule {
+                id: "expire-old".into(),
+                prefix: "logs/".into(),
+                action: WireIlmAction::Expire { after_days: 30 },
+                enabled: true,
+            }],
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn tick_prunes_deleted_policy_and_bucket_cursors_while_preserving_active_ones() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("ilm-cursor-prune.img");
+        drop(pool::Pool::create_image(
+            &image,
+            16 << 20,
+            volume::Limits::default(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            &[image],
+            None,
+            volume::Limits::default(),
+        )?);
+        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        let catalog = Catalog::open(
+            owner.clone(),
+            &toml::from_str("devices = []").unwrap(),
+            None,
+            uploads,
+        )?;
+        let objects = owner.pool().user_objects();
+        let runtime = AgentIlmRuntime::new(
+            owner.raw_store().into_storage_access(),
+            owner.runtime().clone(),
+            catalog.clone(),
+            objects.clone(),
+            2,
+        );
+
+        let keep = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "keep".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+        let ephemeral = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "ephemeral".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+
+        // Populate 3 keys per bucket so batch_size=2 yields an active pagination cursor.
+        for i in 0..3 {
+            let key = format!("data/obj-{i}.bin");
+            objects.put_object_bytes(
+                DatasetId(keep.dataset),
+                &key,
+                b"v",
+                ObjectCondition::Missing,
+                b"",
+            )?;
+            objects.put_object_bytes(
+                DatasetId(ephemeral.dataset),
+                &key,
+                b"v",
+                ObjectCondition::Missing,
+                b"",
+            )?;
+        }
+
+        let p_all = test_policy("p-all", "*");
+        let p_temp = test_policy("p-temp", "ephemeral");
+        runtime.sync_policies(&[p_all.clone(), p_temp])?;
+
+        let now_ms = 1_700_000_000_000;
+        runtime.tick_at(now_ms, None)?;
+
+        {
+            let cursors = runtime.cursors.lock();
+            assert_eq!(cursors.len(), 3);
+            assert!(cursors.contains_key(&("p-all".into(), keep.dataset)));
+            assert!(cursors.contains_key(&("p-all".into(), ephemeral.dataset)));
+            assert!(cursors.contains_key(&("p-temp".into(), ephemeral.dataset)));
+            assert!(
+                cursors
+                    .get(&("p-all".into(), keep.dataset))
+                    .and_then(|c| c.as_ref())
+                    .is_some(),
+                "active bucket should retain a pagination cursor after first partial batch"
+            );
+        }
+
+        // Remove all objects from `ephemeral` and delete the bucket; also inject a stale entry
+        // directly to confirm `tick_at` prunes keys not covered by active policies/datasets.
+        for i in 0..3 {
+            objects.delete_object(
+                DatasetId(ephemeral.dataset),
+                &format!("data/obj-{i}.bin"),
+                ObjectCondition::Any,
+            )?;
+        }
+        catalog.delete(Kind::Bucket, "ephemeral", ephemeral.revision)?;
+        runtime
+            .cursors
+            .lock()
+            .insert(("ghost-policy".into(), 9999), Some("stale".into()));
+
+        // Keep wildcard `p-all` active (only `keep` remains in catalog) and drop `p-temp`.
+        runtime.sync_policies(&[p_all])?;
+        // Re-inject a stale cursor for a deleted policy to verify `tick_at` itself prunes it too.
+        runtime
+            .cursors
+            .lock()
+            .insert(("deleted-policy".into(), 8888), Some("stale".into()));
+
+        runtime.tick_at(now_ms, None)?;
+
+        {
+            let cursors = runtime.cursors.lock();
+            assert_eq!(
+                cursors.len(),
+                1,
+                "stale policy and deleted bucket cursors must be pruned: {cursors:?}"
+            );
+            assert!(cursors.contains_key(&("p-all".into(), keep.dataset)));
+        }
+
+        // When no policies remain active, the next tick clears all cursors.
+        runtime.sync_policies(&[])?;
+        runtime
+            .cursors
+            .lock()
+            .insert(("orphan".into(), keep.dataset), Some("stale".into()));
+        runtime.tick_at(now_ms, None)?;
+        assert!(runtime.cursors.lock().is_empty());
+
+        Ok(())
     }
 }
