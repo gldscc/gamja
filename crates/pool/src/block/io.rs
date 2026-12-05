@@ -1,8 +1,9 @@
 //! `BlockOwner` data-plane I/O implementation and sector read/write helpers.
 
 use super::{
-    Access, BlockOwner, Error, MAX_BLOCK_IO_BYTES, NativeBlockShard, Result, SCOPE_BYTES,
-    SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, Transaction, checked_end, cold, pair,
+    Access, BlockOwner, CoalescePairing, Error, MAX_BLOCK_IO_BYTES, NativeBlockShard, Result,
+    SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, State, Transaction, WRITE_WAIT,
+    checked_end, cold, pair,
 };
 use contracts::block::{BufferedSectorWrite, ReadySectorPairing};
 use std::time::Duration;
@@ -24,15 +25,11 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn coalesces_sector_writes(&self) -> bool {
-        self.pairs.is_some()
+        self.pairing.is_some()
     }
 
     fn ready_sector_pairing(&self) -> ReadySectorPairing {
-        if self
-            .pairs
-            .as_ref()
-            .is_some_and(pair::Lane::same_volume_only)
-        {
+        if matches!(self.pairing, Some(CoalescePairing::SameVolume)) {
             ReadySectorPairing::AtWriter
         } else {
             ReadySectorPairing::Disabled
@@ -55,10 +52,7 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn write_buffered(&self, access: Access, offset: u64, input: bytes::Bytes) -> Result<()> {
-        match &self.pairs {
-            Some(lane) if input.len() == SECTOR_BYTES => lane.write(self, access, offset, input),
-            _ => self.write(access, offset, &input),
-        }
+        self.write(access, offset, &input)
     }
 
     fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
@@ -89,7 +83,7 @@ impl BlockOwner for NativeBlockShard {
         let scope = self.access_scope(access)?;
         self.check_transfer(output.len())?;
         let view = self.store.snapshot()?;
-        let state = self.load_state(view.get(scope.key())?)?;
+        let state = load_state_from_snapshot(&view, &scope)?;
         state.check_access(access)?;
         checked_end(state.bytes, offset, output.len())?;
         if let Some(cold) = &self.cold {
@@ -100,10 +94,16 @@ impl BlockOwner for NativeBlockShard {
         let limit = state.bytes / SECTOR_BYTES as u64;
         let (sectors, _) = output.as_chunks_mut::<SECTOR_BYTES>();
         if let [sector] = sectors {
-            match view.get(&scope.sector(first))? {
-                Some(data) if data.len() == SECTOR_BYTES => sector.copy_from_slice(&data),
-                Some(data) => cold.sector(&view, &scope, first, limit, &data, sector)?,
-                None => sector.fill(0),
+            let hit = view.get_with(&scope.sector(first), |data| {
+                if data.len() == SECTOR_BYTES {
+                    sector.copy_from_slice(data);
+                    Ok(())
+                } else {
+                    cold.sector(&view, &scope, first, limit, data, sector)
+                }
+            })?;
+            if hit.is_none() {
+                sector.fill(0);
             }
         } else {
             read_multi_sector(&view, &scope, first, limit, sectors, &mut cold)?;
@@ -112,42 +112,120 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        self.mutate(access, offset, input.len(), |scope, tx| {
-            let pinned = self.pin_cache.has_any_pins_tx(tx)?;
-            let write_gen = tx.generation().saturating_add(1);
-            for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
-                let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
-                if pinned {
-                    crate::branch::record_main_preimage(tx, &key, write_gen)?;
+        match self.prepare_write_route(access, offset, input.len())? {
+            WriteRoute::Unpinned(scope, _guard) => {
+                let first = offset / SECTOR_BYTES as u64;
+                let (sectors, _) = input.as_chunks::<SECTOR_BYTES>();
+                if let [sector] = sectors {
+                    let key = scope.sector(first);
+                    let op = sector_kv_op(&key, sector);
+                    return self
+                        .store
+                        .commit_kv_ops(std::slice::from_ref(&op), WRITE_WAIT);
                 }
-                write_sector(tx, &key, sector)?;
+                let keys: Vec<_> = (0..sectors.len())
+                    .map(|i| scope.sector(first + i as u64))
+                    .collect();
+                let ops: Vec<_> = keys
+                    .iter()
+                    .zip(sectors.iter())
+                    .map(|(key, sector)| sector_kv_op(key, sector))
+                    .collect();
+                self.store.commit_kv_ops(&ops, WRITE_WAIT)
             }
-            Ok(())
-        })
+            WriteRoute::Pinned(scope, _guard) => {
+                self.mutate_locked(&scope, access, offset, input.len(), |tx| {
+                    let write_gen = tx.generation().saturating_add(1);
+                    let first = offset / SECTOR_BYTES as u64;
+                    for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
+                        let key = scope.sector(first + index as u64);
+                        crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                        write_sector(tx, &key, sector)?;
+                    }
+                    Ok(())
+                })
+            }
+        }
     }
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
-        self.mutate(access, offset, bytes, |scope, tx| {
-            let pinned = self.pin_cache.has_any_pins_tx(tx)?;
-            let write_gen = tx.generation().saturating_add(1);
-            let first = offset / SECTOR_BYTES as u64;
-            for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
-                let key = scope.sector(sector);
-                if pinned {
-                    crate::branch::record_main_preimage(tx, &key, write_gen)?;
+        match self.prepare_write_route(access, offset, bytes)? {
+            WriteRoute::Unpinned(scope, _guard) => {
+                let first = offset / SECTOR_BYTES as u64;
+                let count = bytes / SECTOR_BYTES;
+                if count == 1 {
+                    let key = scope.sector(first);
+                    let op = volume::KvOp::Delete(&key);
+                    return self
+                        .store
+                        .commit_kv_ops(std::slice::from_ref(&op), WRITE_WAIT);
                 }
-                tx.delete(&key)?;
+                let keys: Vec<_> = (0..count).map(|i| scope.sector(first + i as u64)).collect();
+                let ops: Vec<_> = keys.iter().map(|key| volume::KvOp::Delete(key)).collect();
+                self.store.commit_kv_ops(&ops, WRITE_WAIT)
             }
-            Ok(())
-        })
+            WriteRoute::Pinned(scope, _guard) => {
+                self.mutate_locked(&scope, access, offset, bytes, |tx| {
+                    let write_gen = tx.generation().saturating_add(1);
+                    let first = offset / SECTOR_BYTES as u64;
+                    for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
+                        let key = scope.sector(sector);
+                        crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                        tx.delete(&key)?;
+                    }
+                    Ok(())
+                })
+            }
+        }
     }
 
     fn flush(&self, access: Access) -> Result<()> {
         let scope = self.access_scope(access)?;
         // Callers finish earlier shard requests first. Their durable commits precede this view.
         let view = self.store.snapshot()?;
-        self.load_state(view.get(scope.key())?)?
-            .check_access(access)
+        load_state_from_snapshot(&view, &scope)?.check_access(access)
+    }
+}
+
+enum WriteRoute<'a> {
+    Unpinned(Scope, parking_lot::RwLockReadGuard<'a, ()>),
+    Pinned(Scope, parking_lot::RwLockReadGuard<'a, ()>),
+}
+
+impl NativeBlockShard {
+    fn prepare_write_route(
+        &self,
+        access: Access,
+        offset: u64,
+        bytes: usize,
+    ) -> Result<WriteRoute<'_>> {
+        let scope = self.access_scope(access)?;
+        self.check_transfer(bytes)?;
+        let guard = self.volume_locks.read(access.volume);
+        let snap = self.store.snapshot()?;
+        if self.has_any_pins(&snap)? {
+            drop(snap);
+            return Ok(WriteRoute::Pinned(scope, guard));
+        }
+        let state = load_state_from_snapshot(&snap, &scope)?;
+        state.check_access(access)?;
+        checked_end(state.bytes, offset, bytes)?;
+        drop(snap);
+        self.record_access(access, offset, bytes);
+        Ok(WriteRoute::Unpinned(scope, guard))
+    }
+}
+
+fn load_state_from_snapshot(view: &volume::Snapshot, scope: &Scope) -> Result<State> {
+    view.get_with(scope.key(), State::decode)?
+        .ok_or(Error::NotFound)
+}
+
+fn sector_kv_op<'a>(key: &'a [u8], sector: &'a [u8; SECTOR_BYTES]) -> volume::KvOp<'a> {
+    if is_zero_sector(sector) {
+        volume::KvOp::Delete(key)
+    } else {
+        volume::KvOp::Put(key, sector)
     }
 }
 

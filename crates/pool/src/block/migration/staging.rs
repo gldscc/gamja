@@ -190,6 +190,7 @@ impl NativeBlockShard {
 impl BlockImport for NativeBlockShard {
     fn begin_import(&self, import: RelocationImport, resume: bool) -> Result<RelocationTicket> {
         let scope = self.import_scope(import)?;
+        let _guard = self.volume_locks.write(import.volume);
         let batch_sectors = self.import_limit();
         if batch_sectors == 0 {
             return Err(Error::ResourceExhausted("no Block import budget".into()));
@@ -335,12 +336,13 @@ impl BlockImport for NativeBlockShard {
 
     fn publish_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {
         let scope = self.import_scope(import)?;
+        let _guard = self.volume_locks.write(import.volume);
         let view = self.store.snapshot()?;
         let progress = self
             .import_progress(&scope, import, |key| view.get(key))?
             .verify_cursor(revision, sequence)?;
         drop(view);
-        self.publish_relocation(
+        self.publish_relocation_locked(
             &scope,
             import.epoch,
             import.source_pool,

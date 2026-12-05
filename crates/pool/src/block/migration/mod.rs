@@ -120,6 +120,8 @@ impl NativeBlockShard {
                 "block destination has unowned sector or move records",
             ));
         }
+        let _source_guard = self.volume_locks.write(volume);
+        let _dest_guard = destination.volume_locks.write(volume);
         let stage = destination.store.transaction_wait(WRITE_WAIT, |tx| {
             if let Some(value) = tx.get(scope.key())? {
                 let target = destination.load_state(Some(value))?;
@@ -179,13 +181,19 @@ impl NativeBlockShard {
             Sectors::open(destination, &scope, source.bytes)?,
         )?;
 
-        self.retire_donor(&scope, owner_epoch, target_id)?;
+        self.retire_donor_locked(&scope, owner_epoch, target_id)?;
         boundary()?;
-        destination.publish_relocation(&scope, successor, source_id, source.attachment, None)?;
+        destination.publish_relocation_locked(
+            &scope,
+            successor,
+            source_id,
+            source.attachment,
+            None,
+        )?;
         Ok(successor)
     }
 
-    fn retire_donor(
+    pub(super) fn retire_donor_locked(
         &self,
         scope: &Scope,
         owner_epoch: OwnerEpoch,
@@ -207,7 +215,7 @@ impl NativeBlockShard {
         })
     }
 
-    fn publish_relocation(
+    pub(super) fn publish_relocation_locked(
         &self,
         scope: &Scope,
         successor: OwnerEpoch,
@@ -252,6 +260,7 @@ impl NativeBlockShard {
             ));
         }
         let scope = Scope::new(self.shard, volume)?;
+        let _guard = self.volume_locks.write(volume);
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             if state.owner_epoch != epoch

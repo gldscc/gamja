@@ -40,6 +40,8 @@ pub fn clone_volume_cow_branch(
     branch_id: BranchId,
     as_of: Option<AsOfPoint>,
 ) -> Result<BlockBranchVolume> {
+    let volume_locks = crate::block::volume_locks_for_store(store.id());
+    let _volume_guard = volume_locks.write(source_volume);
     let scope = Scope::new(shard, source_volume)?;
     let snap = store.snapshot()?;
     let state = load(snap.get(scope.key())?)?;
