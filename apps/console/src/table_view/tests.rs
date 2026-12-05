@@ -347,3 +347,325 @@ fn table_overview_view_preserves_dashboard_web_json_wire_shape() {
         serde_json::json!({"table": "docs_rag", "table_id": 7, "items": [], "plan": null})
     );
 }
+
+#[test]
+fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table() {
+    use contracts::{controller::ReplicaGroupRecord, replication::ReplicaGroupId};
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
+        start_multiplex,
+    };
+
+    const TOKEN: &str = "console-table-view-fanout-token!";
+
+    struct SearchPart {
+        tid: TableId,
+        split_dir: PartitionDirectorySnapshot,
+        hybrid_hits: Vec<HybridScoredItem>,
+        multivec_hits: Vec<ScoredTableItem>,
+        hybrid_calls: AtomicUsize,
+        multivec_calls: AtomicUsize,
+    }
+
+    impl TablePort for SearchPart {
+        fn put_item(&self, _: &PutItemReq) -> model::Result<PutItemResp> {
+            Err(model::Error::NotFound)
+        }
+        fn get_item(&self, _: &GetItemReq) -> model::Result<GetItemResp> {
+            Err(model::Error::NotFound)
+        }
+        fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+            Err(model::Error::NotFound)
+        }
+        fn delete_item(&self, _: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+            Err(model::Error::NotFound)
+        }
+        fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
+            Err(model::Error::NotFound)
+        }
+        fn scan(&self, _: &ScanReq) -> model::Result<ScanResp> {
+            Err(model::Error::NotFound)
+        }
+        fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
+            Err(model::Error::NotFound)
+        }
+        fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+            Err(model::Error::NotFound)
+        }
+        fn transact_write(&self, _: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+            Err(model::Error::NotFound)
+        }
+        fn prepare_transact_item(
+            &self,
+            _: &PrepareTransactReq,
+        ) -> model::Result<PrepareTransactResp> {
+            Err(model::Error::NotFound)
+        }
+        fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
+            Ok(())
+        }
+        fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
+            Ok(())
+        }
+        fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
+            Err(model::Error::NotFound)
+        }
+    }
+
+    impl VectorSearchPort for SearchPart {
+        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            Err(model::Error::NotFound)
+        }
+        fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+            Err(model::Error::NotFound)
+        }
+        fn hybrid_query(&self, _: &HybridQueryReq) -> model::Result<HybridQueryResp> {
+            self.hybrid_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(HybridQueryResp {
+                items: self.hybrid_hits.clone(),
+                plan: None,
+            })
+        }
+        fn multi_vector_query(
+            &self,
+            _: &MultiVectorQueryReq,
+        ) -> model::Result<MultiVectorQueryResp> {
+            self.multivec_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(MultiVectorQueryResp {
+                items: self.multivec_hits.clone(),
+                plan: None,
+            })
+        }
+    }
+
+    impl StreamConsumerPort for SearchPart {
+        fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
+            Err(model::Error::NotFound)
+        }
+        fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PartitionDirectoryPort for SearchPart {
+        fn get_table_schema(&self, _: TableId) -> model::Result<TableSchema> {
+            Ok(TableSchema {
+                id: self.tid,
+                name: "docs_rag".into(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "pk".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                lsis: vec![],
+                gsis: vec![],
+                vector_indexes: vec![],
+                sparse_indexes: vec![],
+                payload_indexes: vec![],
+                multi_vector_indexes: vec![],
+                ttl: None,
+                throughput: ProvisionedThroughput::default(),
+                created_at_ms: 1_700_000_000_000,
+            })
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+            let mut s = self.get_table_schema(self.tid)?;
+            s.name = name.as_str().into();
+            Ok(s)
+        }
+        fn get_directory(&self, _: TableId) -> model::Result<PartitionDirectorySnapshot> {
+            Ok(self.split_dir.clone())
+        }
+        fn route_key(&self, tid: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+            self.get_directory(tid)?.locate(pk).cloned()
+        }
+    }
+
+    let tid = TableId(77);
+    let group1 = ReplicaGroupId([1; 16]);
+    let group2 = ReplicaGroupId([2; 16]);
+    let rep1 = ReplicaId([11; 16]);
+    let rep2 = ReplicaId([22; 16]);
+    let split_key = KeyScalar::String("m".into()).encode_order_key().unwrap();
+    let split_dir = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![
+            PartitionRange {
+                id: PartitionId(1),
+                table_id: tid,
+                start_key: vec![],
+                end_key: Some(split_key.clone()),
+                group_id: group1,
+                epoch: 1,
+            },
+            PartitionRange {
+                id: PartitionId(2),
+                table_id: tid,
+                start_key: split_key,
+                end_key: None,
+                group_id: group2,
+                epoch: 1,
+            },
+        ],
+    };
+
+    let h_hit = |pk: &str, score: f32| HybridScoredItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        item: Some(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(pk.into()),
+        )])),
+        score,
+        dense_rank: None,
+        sparse_rank: None,
+    };
+    let mv_hit = |pk: &str, score: f32| ScoredTableItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        item: Some(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(pk.into()),
+        )])),
+        score,
+    };
+
+    let part_a = Arc::new(SearchPart {
+        tid,
+        split_dir: split_dir.clone(),
+        hybrid_hits: vec![h_hit("alpha", 0.6), h_hit("beta", 0.4)],
+        multivec_hits: vec![mv_hit("alpha", 0.6), mv_hit("beta", 0.4)],
+        hybrid_calls: AtomicUsize::new(0),
+        multivec_calls: AtomicUsize::new(0),
+    });
+    let part_b = Arc::new(SearchPart {
+        tid,
+        split_dir,
+        hybrid_hits: vec![h_hit("zeta", 0.95), h_hit("mango", 0.75)],
+        multivec_hits: vec![mv_hit("zeta", 0.95), mv_hit("mango", 0.75)],
+        hybrid_calls: AtomicUsize::new(0),
+        multivec_calls: AtomicUsize::new(0),
+    });
+
+    let srv_a = start_multiplex(
+        ServerConfig::loopback(0, TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(part_a.clone(), part_a.clone(), part_a.clone())
+                .with_directory(part_a.clone()),
+        ),
+    )
+    .unwrap();
+    let srv_b = start_multiplex(
+        ServerConfig::loopback(0, TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(part_b.clone(), part_b.clone(), part_b.clone())
+                .with_directory(part_b.clone()),
+        ),
+    )
+    .unwrap();
+
+    let ep = |node_id: &str, replica_id: ReplicaId, address: SocketAddr, is_primary: bool| {
+        AgentEndpoint {
+            node_id: node_id.into(),
+            replica_id: Some(replica_id),
+            address,
+            is_primary,
+            ready: true,
+        }
+    };
+    let ep_a = ep("a", rep1, srv_a.address(), true);
+    let ep_b = ep("b", rep2, srv_b.address(), false);
+    let groups = vec![
+        ReplicaGroupRecord {
+            group_id: group1,
+            leader_replica: rep1,
+            term: AuthorityTerm(1),
+            members: vec![rep1],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        },
+        ReplicaGroupRecord {
+            group_id: group2,
+            leader_replica: rep2,
+            term: AuthorityTerm(1),
+            members: vec![rep2],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        },
+    ];
+    let pool = AgentPool::new(
+        vec![ep_a.clone(), ep_b.clone()],
+        AgentPoolConfig::loopback(TOKEN),
+    )
+    .unwrap();
+    pool.replace_topology(1, vec![ep_a, ep_b], &groups).unwrap();
+
+    let hreq: HybridSearchReq = serde_json::from_str(
+        r#"{"dense_index":"emb_idx","dense_vector":[1.0,0.0],"fusion":{"type":"weighted_linear","dense_weight":0.7,"sparse_weight":0.3},"top_k":3}"#,
+    )
+    .unwrap();
+    let hresp = execute_hybrid_search(&pool, None, "docs_rag", hreq).unwrap();
+    let hpks: Vec<&str> = hresp
+        .result
+        .items
+        .iter()
+        .map(|h| match &h.key.pk {
+            KeyScalar::String(s) => s.as_str(),
+            _ => panic!("expected String pk"),
+        })
+        .collect();
+    assert_eq!(hresp.table, "docs_rag");
+    assert_eq!(hresp.table_id, 77);
+    assert_eq!(hpks, vec!["zeta", "mango", "alpha"]);
+    assert_eq!(
+        (
+            part_a.hybrid_calls.load(Ordering::Acquire),
+            part_b.hybrid_calls.load(Ordering::Acquire)
+        ),
+        (1, 1)
+    );
+
+    let mreq: MultiVecSearchReq = serde_json::from_str(
+        r#"{"index_name":"colbert_idx","query_vectors":[[1.0,0.0]],"top_k":3}"#,
+    )
+    .unwrap();
+    let mresp = execute_multivec_search(&pool, None, "docs_rag", mreq).unwrap();
+    let mpks: Vec<&str> = mresp
+        .result
+        .items
+        .iter()
+        .map(|h| match &h.key.pk {
+            KeyScalar::String(s) => s.as_str(),
+            _ => panic!("expected String pk"),
+        })
+        .collect();
+    assert_eq!(mresp.table, "docs_rag");
+    assert_eq!(mresp.table_id, 77);
+    assert_eq!(mpks, vec!["zeta", "mango", "alpha"]);
+    assert_eq!(
+        (
+            part_a.multivec_calls.load(Ordering::Acquire),
+            part_b.multivec_calls.load(Ordering::Acquire)
+        ),
+        (1, 1)
+    );
+
+    srv_a.shutdown().unwrap();
+    srv_b.shutdown().unwrap();
+}

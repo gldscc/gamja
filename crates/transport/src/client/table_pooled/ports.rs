@@ -136,14 +136,13 @@ impl StreamConsumerPort for PooledTableClient {
 
 impl PartitionDirectoryPort for PooledTableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        let schema = self.schema_for(table_id)?;
+        let schema = self.schema_by_id(table_id)?;
         Ok((*schema).clone())
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        let schema = self.primary_client()?.get_table_schema_by_name(name)?;
-        let _ = self.put_cached_schema(schema.clone());
-        Ok(schema)
+        let schema = self.schema_by_name(name)?;
+        Ok((*schema).clone())
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
