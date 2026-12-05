@@ -77,9 +77,8 @@ impl Authority {
             max_users,
         )
         .await?;
-        if !record.active {
-            self.bump_revocation_epoch_async().await?;
-        }
+        self.invalidate_scim_cache();
+        self.bump_revocation_epoch_async().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(201, &user_to_scim(&record, &groups))
     }
@@ -105,6 +104,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &user_to_scim(&record, &groups))
@@ -209,6 +209,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &user_to_scim(&record, &groups))
@@ -222,6 +223,7 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         self.delete_counted(Kind::ScimUser, &key, &raw).await?;
+        self.invalidate_scim_cache();
         self.revoke_sts_for_scim_user(&user).await?;
         self.revoke_service_accounts_for_scim_user(&user).await?;
         self.bump_revocation_epoch_async().await?;

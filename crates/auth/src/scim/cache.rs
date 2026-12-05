@@ -1,0 +1,753 @@
+//! Epoch-synced, wait-free `ArcSwapOption` cache for SCIM directory lookups and bearer tokens.
+//!
+//! Eliminates O(N) serial `StateStore` scans on `scim_enrichment()`, `scim_enrichment_by_id()`,
+//! and `verify_scim_bearer()` hot paths while guaranteeing immediate local invalidation on every
+//! SCIM mutation and sub-second cross-gateway invalidation via `Authority::sync_revocation_epoch()`.
+
+use super::types::{ScimEnrichment, ScimGroupRecord, ScimUserRecord};
+use crate::{Authority, identity::Identity};
+use arc_swap::ArcSwapOption;
+use model::Result;
+use parking_lot::RwLock;
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Safety TTL for cached SCIM directory snapshots (matches `STS_SESSION_CACHE_TTL`).
+/// Local SCIM mutations and remote `sync_revocation_epoch()` bumps invalidate immediately.
+pub(crate) const SCIM_DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+const USE_DEFAULT_TTL: u64 = u64::MAX;
+
+/// Immutable point-in-time snapshot of SCIM users, precomputed effective groups, and active
+/// bearer token hashes for O(1) wait-free lookups on authentication hot paths.
+pub(crate) struct CachedScimDirectory {
+    epoch: u64,
+    loaded_at: Instant,
+    users: Vec<Arc<ScimUserRecord>>,
+    by_id: HashMap<String, usize>,
+    by_external_id: HashMap<String, usize>,
+    by_user_name: HashMap<String, usize>,
+    by_email: HashMap<String, usize>,
+    effective_groups: Vec<Vec<String>>,
+    active_token_hashes: Vec<String>,
+}
+
+impl fmt::Debug for CachedScimDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedScimDirectory")
+            .field("epoch", &self.epoch)
+            .field("loaded_at", &self.loaded_at)
+            .field("users", &self.users.len())
+            .field("active_tokens", &self.active_token_hashes.len())
+            .finish()
+    }
+}
+
+impl CachedScimDirectory {
+    pub(crate) fn build(
+        epoch: u64,
+        users: Vec<ScimUserRecord>,
+        groups: &[ScimGroupRecord],
+        active_token_hashes: Vec<String>,
+    ) -> Self {
+        let len = users.len();
+        let mut member_to_groups: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (group_idx, grp) in groups.iter().enumerate() {
+            for member in &grp.members {
+                member_to_groups
+                    .entry(member.value.as_str())
+                    .or_default()
+                    .push(group_idx);
+            }
+        }
+
+        let mut arc_users = Vec::with_capacity(len);
+        let mut by_id = HashMap::with_capacity(len);
+        let mut by_external_id = HashMap::with_capacity(len);
+        let mut by_user_name = HashMap::with_capacity(len);
+        let mut by_email = HashMap::with_capacity(len);
+        let mut effective_groups = Vec::with_capacity(len);
+        let mut matched_group_indices = Vec::new();
+
+        for (idx, user) in users.into_iter().enumerate() {
+            by_id.entry(user.id.clone()).or_insert(idx);
+            if let Some(ext) = &user.external_id {
+                by_external_id.entry(ext.clone()).or_insert(idx);
+            }
+            by_user_name.entry(user.user_name.clone()).or_insert(idx);
+            if let Some(email) = &user.email {
+                by_email.entry(email.clone()).or_insert(idx);
+            }
+
+            matched_group_indices.clear();
+            if let Some(indices) = member_to_groups.get(user.id.as_str()) {
+                matched_group_indices.extend_from_slice(indices);
+            }
+            if user.user_name != user.id
+                && let Some(indices) = member_to_groups.get(user.user_name.as_str())
+            {
+                matched_group_indices.extend_from_slice(indices);
+            }
+            matched_group_indices.sort_unstable();
+            matched_group_indices.dedup();
+
+            let mut eff = user.groups.clone();
+            for &group_idx in &matched_group_indices {
+                let display_name = &groups[group_idx].display_name;
+                if !eff.contains(display_name) {
+                    eff.push(display_name.clone());
+                }
+            }
+            effective_groups.push(eff);
+            arc_users.push(Arc::new(user));
+        }
+
+        Self {
+            epoch,
+            loaded_at: Instant::now(),
+            users: arc_users,
+            by_id,
+            by_external_id,
+            by_user_name,
+            by_email,
+            effective_groups,
+            active_token_hashes,
+        }
+    }
+
+    pub(crate) fn is_fresh(&self, current_epoch: u64, ttl: Duration) -> bool {
+        self.is_fresh_at(current_epoch, ttl, Instant::now())
+    }
+
+    fn is_fresh_at(&self, current_epoch: u64, ttl: Duration, now: Instant) -> bool {
+        self.epoch == current_epoch && now.saturating_duration_since(self.loaded_at) < ttl
+    }
+
+    /// O(1) lookup by `external_id` -> `user_name` -> `email`, preserving exact matching and
+    /// active-status semantics of [`super::matches_scim_user`].
+    pub(crate) fn enrichment(&self, identity: &Identity) -> Option<ScimEnrichment> {
+        let idx = self
+            .by_external_id
+            .get(identity.subject.as_str())
+            .or_else(|| self.by_user_name.get(identity.subject.as_str()))
+            .or_else(|| {
+                identity
+                    .email
+                    .as_deref()
+                    .and_then(|email| self.by_email.get(email))
+            })
+            .copied()?;
+        Some(self.enrichment_at(idx))
+    }
+
+    pub(crate) fn enrichment_by_id(
+        &self,
+        user_id: &str,
+    ) -> Option<(ScimUserRecord, ScimEnrichment)> {
+        let idx = *self.by_id.get(user_id)?;
+        Some(((*self.users[idx]).clone(), self.enrichment_at(idx)))
+    }
+
+    fn enrichment_at(&self, idx: usize) -> ScimEnrichment {
+        let user = &self.users[idx];
+        ScimEnrichment {
+            user_id: user.id.clone(),
+            active: user.active,
+            display_name: user.display_name.clone(),
+            email: user.email.clone(),
+            groups: self.effective_groups[idx].clone(),
+            roles: user.roles.clone(),
+        }
+    }
+
+    /// Constant-time membership check across all non-revoked SCIM bearer token hashes.
+    pub(crate) fn verify_token_hash(&self, candidate_hash: &str) -> bool {
+        let mut matched = false;
+        for hash in &self.active_token_hashes {
+            if model::crypto::ct_eq(hash.as_bytes(), candidate_hash.as_bytes()) {
+                matched = true;
+            }
+        }
+        matched
+    }
+}
+
+/// Wait-free `ArcSwapOption` SCIM directory cache with single-flight coalesced refresh and
+/// race-free epoch/generation invalidation.
+pub(crate) struct ScimDirectoryCache {
+    snapshot: ArcSwapOption<CachedScimDirectory>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+    /// Coordinates `store_if_current` (shared read) against `invalidate` (exclusive write) so an
+    /// in-flight directory load cannot publish stale data after an invalidation completes; never
+    /// touched on wait-free `get_fresh` hot-path reads.
+    invalidation_gate: RwLock<()>,
+    #[cfg(test)]
+    ttl_override_ns: AtomicU64,
+}
+
+impl ScimDirectoryCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            snapshot: ArcSwapOption::empty(),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
+            invalidation_gate: RwLock::new(()),
+            #[cfg(test)]
+            ttl_override_ns: AtomicU64::new(USE_DEFAULT_TTL),
+        }
+    }
+
+    fn effective_ttl(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let ns = self.ttl_override_ns.load(Ordering::Acquire);
+            if ns != USE_DEFAULT_TTL {
+                return Duration::from_nanos(ns);
+            }
+        }
+        SCIM_DIRECTORY_CACHE_TTL
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ttl_for_test(&self, ttl: Duration) {
+        let ns = u64::try_from(ttl.as_nanos()).unwrap_or(USE_DEFAULT_TTL - 1);
+        self.ttl_override_ns
+            .store(ns.min(USE_DEFAULT_TTL - 1), Ordering::Release);
+    }
+
+    pub(crate) fn get_fresh(&self, current_epoch: u64) -> Option<Arc<CachedScimDirectory>> {
+        let guard = self.snapshot.load();
+        let dir = guard.as_ref()?;
+        if dir.is_fresh(current_epoch, self.effective_ttl()) {
+            Some(Arc::clone(dir))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn lock_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.refresh_lock.lock().await
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn store_if_current(
+        &self,
+        snapshot: Arc<CachedScimDirectory>,
+        expected_gen: u64,
+        expected_epoch: u64,
+        current_epoch: impl FnOnce() -> u64,
+    ) {
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        let _gate = self.invalidation_gate.read();
+        if self.generation.load(Ordering::Acquire) == expected_gen
+            && current_epoch() == expected_epoch
+        {
+            self.snapshot.store(Some(snapshot));
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let _gate = self.invalidation_gate.write();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.snapshot.store(None);
+    }
+}
+
+impl Authority {
+    /// Immediately drop the local cached SCIM directory snapshot so the next lookup reloads.
+    pub(crate) fn invalidate_scim_cache(&self) {
+        self.scim_cache.invalidate();
+    }
+
+    /// Return a fresh `CachedScimDirectory` snapshot in O(1) on hit, or coalesce concurrent misses
+    /// behind a single-flight `StateStore` load.
+    pub(crate) async fn scim_directory(&self) -> Result<Arc<CachedScimDirectory>> {
+        let current_epoch = self.local_revocation_epoch();
+        if let Some(cached) = self.scim_cache.get_fresh(current_epoch) {
+            return Ok(cached);
+        }
+        let _refresh = self.scim_cache.lock_refresh().await;
+        let current_epoch = self.local_revocation_epoch();
+        if let Some(cached) = self.scim_cache.get_fresh(current_epoch) {
+            return Ok(cached);
+        }
+        let expected_gen = self.scim_cache.generation();
+        let expected_epoch = current_epoch;
+
+        let users = self.load_all_scim_users().await?;
+        let groups = self.load_all_scim_groups().await?;
+        let active_token_hashes = self.load_active_scim_token_hashes().await?;
+
+        let snapshot = Arc::new(CachedScimDirectory::build(
+            expected_epoch,
+            users,
+            &groups,
+            active_token_hashes,
+        ));
+        self.scim_cache.store_if_current(
+            Arc::clone(&snapshot),
+            expected_gen,
+            expected_epoch,
+            || self.local_revocation_epoch(),
+        );
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Config, ScimConfig,
+        identity::{Identity, IdentityProvider},
+        scim::{SCIM_GROUPS, SCIM_TOKENS, SCIM_USERS, types::ScimGroupMember},
+        session::Principal,
+        test_support::MemState,
+    };
+    use contracts::{StateMutation, StatePage, StateStore, StateValue};
+    use http::Method;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemState,
+        scim_list_calls: AtomicUsize,
+        scim_load_calls: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn scim_list_count(&self) -> usize {
+            self.scim_list_calls.load(Ordering::Acquire)
+        }
+
+        fn scim_load_count(&self) -> usize {
+            self.scim_load_calls.load(Ordering::Acquire)
+        }
+
+        fn reset_counts(&self) {
+            self.scim_list_calls.store(0, Ordering::Release);
+            self.scim_load_calls.store(0, Ordering::Release);
+        }
+    }
+
+    impl StateStore for CountingStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            if key.starts_with(SCIM_USERS)
+                || key.starts_with(SCIM_GROUPS)
+                || key.starts_with(SCIM_TOKENS)
+            {
+                self.scim_load_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.inner.save(key, bytes)
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.inner.remove(key)
+        }
+
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            if prefix == SCIM_USERS || prefix == SCIM_GROUPS || prefix == SCIM_TOKENS {
+                self.scim_list_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.list(prefix, after, limit)
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            self.inner.apply(changes)
+        }
+    }
+
+    async fn build_authority(store: Arc<dyn StateStore>) -> Arc<Authority> {
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        cfg.providers.scim = ScimConfig {
+            enabled: true,
+            static_bearer_token: None,
+            ..ScimConfig::new()
+        };
+        Authority::new(store, cfg).await.unwrap()
+    }
+
+    async fn scim_call(
+        auth: &Authority,
+        bearer: &str,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let header = format!("Bearer {bearer}");
+        let resp = auth
+            .handle_scim(&method, path, "", Some(&header), &bytes)
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let json = if raw.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&raw).unwrap()
+        };
+        (status, json)
+    }
+
+    fn identity_for(subject: &str, email: Option<&str>) -> Identity {
+        Identity {
+            provider: IdentityProvider::Oidc,
+            issuer: "https://idp.example.test".into(),
+            subject: subject.into(),
+            email: email.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn fifty_enrichment_and_bearer_calls_issue_one_directory_load_and_invalidate_immediately()
+    -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let console = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        let gateway = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
+
+        let admin = console.create_session(Principal::LocalAdmin).await?;
+        let token = console
+            .issue_scim_token(&admin.cookie, &admin.csrf_token, "okta-prod")
+            .await?;
+        let bearer_header = format!("Bearer {}", token.token);
+
+        let (status, alice_json) = scim_call(
+            &console,
+            &token.token,
+            Method::POST,
+            "/scim/v2/Users",
+            Some(serde_json::json!({
+                "externalId": "ext-alice",
+                "userName": "alice",
+                "displayName": "Alice",
+                "active": true,
+                "emails": [{"value": "alice@corp.test", "primary": true}],
+                "groups": [{"value": "direct-grp"}],
+                "roles": [{"value": "analyst"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let alice_id = alice_json["id"].as_str().unwrap().to_owned();
+
+        let (status, bob_json) = scim_call(
+            &console,
+            &token.token,
+            Method::POST,
+            "/scim/v2/Users",
+            Some(serde_json::json!({
+                "userName": "bob",
+                "active": false,
+                "emails": [{"value": "bob@corp.test", "primary": true}]
+            })),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let _bob_id = bob_json["id"].as_str().unwrap().to_owned();
+
+        let (status, grp_json) = scim_call(
+            &console,
+            &token.token,
+            Method::POST,
+            "/scim/v2/Groups",
+            Some(serde_json::json!({
+                "displayName": "engineering",
+                "members": [{"value": alice_id}]
+            })),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let grp_id = grp_json["id"].as_str().unwrap().to_owned();
+
+        // Sync gateway to the post-provisioning epoch before measuring its cache hits.
+        assert!(gateway.sync_revocation_epoch()?);
+        assert!(!gateway.sync_revocation_epoch()?);
+
+        // 1. Prove 50 consecutive scim_enrichment() + 50 verify_scim_bearer() calls issue ONE load total.
+        store.reset_counts();
+        for i in 0..50usize {
+            let id = match i % 3 {
+                0 => identity_for("ext-alice", None),
+                1 => identity_for("alice", None),
+                _ => identity_for("unmatched-sub", Some("alice@corp.test")),
+            };
+            let enriched = console.scim_enrichment(&id).await?.unwrap();
+            assert!(enriched.active);
+            assert_eq!(enriched.user_id, alice_id);
+            assert_eq!(enriched.groups, vec!["direct-grp", "engineering"]);
+            assert_eq!(enriched.roles, vec!["analyst"]);
+
+            console.verify_scim_bearer(Some(&bearer_header)).await?;
+        }
+        // Inactive user lookup still returns Some(active == false) from the same snapshot.
+        let bob_enriched = console
+            .scim_enrichment(&identity_for("bob", None))
+            .await?
+            .unwrap();
+        assert!(!bob_enriched.active);
+        // 1 directory load = 3 list calls (users, groups, tokens) + 4 record loads (2 users + 1 group + 1 token).
+        assert_eq!(store.scim_list_count(), 3);
+        assert_eq!(store.scim_load_count(), 4);
+
+        // Warm gateway cache once and verify zero RPCs on subsequent hits.
+        store.reset_counts();
+        for _ in 0..10 {
+            let enriched = gateway
+                .scim_enrichment(&identity_for("ext-alice", None))
+                .await?
+                .unwrap();
+            assert!(enriched.active);
+            assert_eq!(enriched.groups, vec!["direct-grp", "engineering"]);
+            gateway.verify_scim_bearer(Some(&bearer_header)).await?;
+        }
+        assert_eq!(store.scim_list_count(), 3);
+        assert_eq!(store.scim_load_count(), 4);
+
+        // 2. Group update on console immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
+        let (status, _) = scim_call(
+            &console,
+            &token.token,
+            Method::PATCH,
+            &format!("/scim/v2/Groups/{grp_id}"),
+            Some(serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{ "op": "replace", "path": "displayName", "value": "platform-eng" }]
+            })),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let local_after_grp = console
+            .scim_enrichment(&identity_for("alice", None))
+            .await?
+            .unwrap();
+        assert_eq!(local_after_grp.groups, vec!["direct-grp", "platform-eng"]);
+
+        assert!(gateway.sync_revocation_epoch()?);
+        let remote_after_grp = gateway
+            .scim_enrichment(&identity_for("alice", None))
+            .await?
+            .unwrap();
+        assert_eq!(remote_after_grp.groups, vec!["direct-grp", "platform-eng"]);
+
+        // 3. User deactivation immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
+        console
+            .set_scim_user_active(&admin.cookie, &admin.csrf_token, &alice_id, false)
+            .await?;
+
+        let local_deactivated = console
+            .scim_enrichment(&identity_for("alice", None))
+            .await?
+            .unwrap();
+        assert!(!local_deactivated.active);
+
+        assert!(gateway.sync_revocation_epoch()?);
+        let remote_deactivated = gateway
+            .scim_enrichment(&identity_for("alice", None))
+            .await?
+            .unwrap();
+        assert!(!remote_deactivated.active);
+
+        // 4. Token revocation immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
+        console
+            .revoke_scim_token(&admin.cookie, &admin.csrf_token, &token.id)
+            .await?;
+
+        assert!(
+            console
+                .verify_scim_bearer(Some(&bearer_header))
+                .await
+                .is_err()
+        );
+        assert!(gateway.sync_revocation_epoch()?);
+        assert!(
+            gateway
+                .verify_scim_bearer(Some(&bearer_header))
+                .await
+                .is_err()
+        );
+
+        // 5. Safety TTL expiry triggers a fresh reload even without an epoch bump.
+        store.reset_counts();
+        gateway.scim_cache.set_ttl_for_test(Duration::ZERO);
+        let reloaded = gateway
+            .scim_enrichment(&identity_for("alice", None))
+            .await?
+            .unwrap();
+        assert!(!reloaded.active);
+        assert_eq!(store.scim_list_count(), 3);
+        gateway
+            .scim_cache
+            .set_ttl_for_test(SCIM_DIRECTORY_CACHE_TTL);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_cold_cache_misses() -> Result<()> {
+        let store = Arc::new(CountingStore::default());
+        let auth = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        let admin = auth.create_session(Principal::LocalAdmin).await?;
+        let token = auth
+            .issue_scim_token(&admin.cookie, &admin.csrf_token, "concurrent-test")
+            .await?;
+        let (status, _) = scim_call(
+            &auth,
+            &token.token,
+            Method::POST,
+            "/scim/v2/Users",
+            Some(serde_json::json!({
+                "userName": "carol",
+                "active": true
+            })),
+        )
+        .await;
+        assert_eq!(status, 201);
+
+        store.reset_counts();
+        let bearer = format!("Bearer {}", token.token);
+        let mut tasks = Vec::new();
+        for i in 0..16usize {
+            let auth = Arc::clone(&auth);
+            let bearer = bearer.clone();
+            tasks.push(tokio::spawn(async move {
+                if i % 2 == 0 {
+                    let enriched = auth
+                        .scim_enrichment(&identity_for("carol", None))
+                        .await?
+                        .unwrap();
+                    assert!(enriched.active);
+                } else {
+                    auth.verify_scim_bearer(Some(&bearer)).await?;
+                }
+                Ok::<(), model::Error>(())
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap()?;
+        }
+        // Single-flight refresh lock guarantees exactly ONE directory load across all 16 tasks.
+        assert_eq!(store.scim_list_count(), 3);
+        assert_eq!(store.scim_load_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_directory_preserves_lookup_precedence_effective_groups_and_ttl_bounds() {
+        let u1 = ScimUserRecord {
+            id: "usr_1".into(),
+            external_id: Some("sub-ext".into()),
+            user_name: "u1-name".into(),
+            display_name: Some("User One".into()),
+            email: Some("shared@corp.test".into()),
+            active: true,
+            groups: vec!["direct".into()],
+            roles: vec!["r1".into()],
+            updated_at: 1,
+        };
+        let u2 = ScimUserRecord {
+            id: "usr_2".into(),
+            external_id: None,
+            user_name: "sub-ext".into(),
+            display_name: Some("User Two".into()),
+            email: Some("u2@corp.test".into()),
+            active: true,
+            groups: vec![],
+            roles: vec![],
+            updated_at: 1,
+        };
+        let groups = vec![
+            ScimGroupRecord {
+                id: "grp_1".into(),
+                external_id: None,
+                display_name: "direct".into(),
+                members: vec![ScimGroupMember {
+                    value: "usr_1".into(),
+                    display: None,
+                }],
+                updated_at: 1,
+            },
+            ScimGroupRecord {
+                id: "grp_2".into(),
+                external_id: None,
+                display_name: "alpha".into(),
+                members: vec![ScimGroupMember {
+                    value: "u1-name".into(),
+                    display: None,
+                }],
+                updated_at: 1,
+            },
+            ScimGroupRecord {
+                id: "grp_3".into(),
+                external_id: None,
+                display_name: "beta".into(),
+                members: vec![ScimGroupMember {
+                    value: "usr_1".into(),
+                    display: None,
+                }],
+                updated_at: 1,
+            },
+        ];
+
+        let dir = CachedScimDirectory::build(7, vec![u1, u2], &groups, vec!["hash-a".into()]);
+        // external_id takes precedence over user_name.
+        let by_ext = dir.enrichment(&identity_for("sub-ext", None)).unwrap();
+        assert_eq!(by_ext.user_id, "usr_1");
+        // Deduplicates "direct" and preserves group order ["direct", "alpha", "beta"].
+        assert_eq!(by_ext.groups, vec!["direct", "alpha", "beta"]);
+        // Falls back to user_name and email.
+        assert_eq!(
+            dir.enrichment(&identity_for("u1-name", None))
+                .unwrap()
+                .user_id,
+            "usr_1"
+        );
+        assert_eq!(
+            dir.enrichment(&identity_for("other", Some("u2@corp.test")))
+                .unwrap()
+                .user_id,
+            "usr_2"
+        );
+        // Exact email matching (case-sensitive, matching matches_scim_user).
+        assert!(
+            dir.enrichment(&identity_for("other", Some("U2@CORP.TEST")))
+                .is_none()
+        );
+        // Active token hash verification + Debug redaction.
+        assert!(dir.verify_token_hash("hash-a"));
+        assert!(!dir.verify_token_hash("hash-b"));
+        assert!(!format!("{dir:?}").contains("hash-a"));
+
+        // Deterministic TTL and epoch checks without sleeping.
+        let t0 = dir.loaded_at;
+        assert!(dir.is_fresh_at(7, SCIM_DIRECTORY_CACHE_TTL, t0 + Duration::from_secs(4)));
+        assert!(!dir.is_fresh_at(7, SCIM_DIRECTORY_CACHE_TTL, t0 + Duration::from_secs(5)));
+        assert!(!dir.is_fresh_at(8, SCIM_DIRECTORY_CACHE_TTL, t0));
+    }
+}

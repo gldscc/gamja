@@ -4,7 +4,8 @@
 //! disables a service account, revokes an STS/console session, or mutates RBAC/role mappings, it
 //! bumps [`AUTH_REVOCATION_EPOCH_KEY`]. Remote stateless gateways periodically call
 //! [`Authority::sync_revocation_epoch`] to detect epoch advances in O(1) and immediately invalidate
-//! their local [`StsSessionCache`](crate::sts::StsSessionCache).
+//! their local [`StsSessionCache`](crate::sts::StsSessionCache) and
+//! [`ScimDirectoryCache`](crate::scim::ScimDirectoryCache).
 
 use crate::Authority;
 use contracts::{StateCondition, StateMutation, StateStore, StateValue};
@@ -67,7 +68,10 @@ enum LocalInvalidation<'a> {
 impl Authority {
     fn apply_local_invalidation(&self, scope: LocalInvalidation<'_>) {
         match scope {
-            LocalInvalidation::All => self.sts_cache.invalidate_all(),
+            LocalInvalidation::All => {
+                self.sts_cache.invalidate_all();
+                self.invalidate_scim_cache();
+            }
             LocalInvalidation::Access(access) => self.sts_cache.invalidate_access(access),
             LocalInvalidation::Role(role_arn) => self.sts_cache.invalidate_role(role_arn),
         }
@@ -88,11 +92,13 @@ impl Authority {
                 self.local_revocation_epoch
                     .fetch_max(next, Ordering::AcqRel);
                 self.sts_cache.invalidate_all();
+                self.invalidate_scim_cache();
                 Ok(next)
             }
             Err(err) => {
                 // Fail closed locally even if remote epoch propagation encounters a transient error.
                 self.sts_cache.invalidate_all();
+                self.invalidate_scim_cache();
                 Err(err)
             }
         }
@@ -169,6 +175,7 @@ impl Authority {
             ) {
                 Ok(_) => {
                     self.sts_cache.invalidate_all();
+                    self.invalidate_scim_cache();
                     return Ok(true);
                 }
                 Err(actual) => local = actual,

@@ -54,17 +54,25 @@ impl Authority {
                 return Ok(());
             }
         }
-        let page = self.list(SCIM_TOKENS, None, 64).await?;
         let candidate = URL_SAFE_NO_PAD.encode(self.signature("scim-token", token.as_bytes()));
+        let dir = self.scim_directory().await?;
+        if dir.verify_token_hash(&candidate) {
+            return Ok(());
+        }
+        Err(Error::Unauthorized)
+    }
+
+    pub(super) async fn load_active_scim_token_hashes(&self) -> Result<Vec<String>> {
+        let page = self.list(SCIM_TOKENS, None, 64).await?;
+        let mut hashes = Vec::with_capacity(page.keys.len());
         for key in page.keys {
             if let Some((record, _)) = self.json::<ScimTokenRecord>(key).await?
                 && !record.revoked
-                && model::crypto::ct_eq(record.hash.as_bytes(), candidate.as_bytes())
             {
-                return Ok(());
+                hashes.push(record.hash);
             }
         }
-        Err(Error::Unauthorized)
+        Ok(hashes)
     }
 
     pub(crate) async fn load_all_scim_users(&self) -> Result<Vec<ScimUserRecord>> {
@@ -107,45 +115,16 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
-        let users = self.load_all_scim_users().await?;
-        if users.is_empty() {
-            return Ok(None);
-        }
-        let matched = users.into_iter().find(|u| matches_scim_user(u, identity));
-        let Some(user) = matched else {
-            return Ok(None);
-        };
-        let all_groups = self.load_all_scim_groups().await?;
-        let groups = collect_effective_groups(&user, &all_groups);
-        Ok(Some(ScimEnrichment {
-            user_id: user.id,
-            active: user.active,
-            display_name: user.display_name,
-            email: user.email,
-            groups,
-            roles: user.roles,
-        }))
+        let dir = self.scim_directory().await?;
+        Ok(dir.enrichment(identity))
     }
 
     pub(crate) async fn scim_enrichment_by_id(
         &self,
         user_id: &str,
     ) -> Result<Option<(ScimUserRecord, ScimEnrichment)>> {
-        let key = format!("{SCIM_USERS}{user_id}");
-        let Some((user, _)) = self.json::<ScimUserRecord>(key).await? else {
-            return Ok(None);
-        };
-        let all_groups = self.load_all_scim_groups().await?;
-        let groups = collect_effective_groups(&user, &all_groups);
-        let enrichment = ScimEnrichment {
-            user_id: user.id.clone(),
-            active: user.active,
-            display_name: user.display_name.clone(),
-            email: user.email.clone(),
-            groups,
-            roles: user.roles.clone(),
-        };
-        Ok(Some((user, enrichment)))
+        let dir = self.scim_directory().await?;
+        Ok(dir.enrichment_by_id(user_id))
     }
 
     pub async fn list_directory(&self, cookie: &str) -> Result<DirectorySnapshot> {
@@ -226,6 +205,8 @@ impl Authority {
             max_tokens,
         )
         .await?;
+        self.invalidate_scim_cache();
+        self.bump_revocation_epoch_async().await?;
         Ok(ScimTokenIssued {
             id,
             name: name.to_owned(),
@@ -252,6 +233,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(())
     }
@@ -280,6 +262,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(())
     }
