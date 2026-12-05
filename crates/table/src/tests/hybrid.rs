@@ -544,3 +544,116 @@ fn spfresh_cascade_telemetry_and_concurrent_microbatch_gemm() -> Result<()> {
     assert!(e.vector_perf_metrics().microbatch_fused_batches_total >= 1);
     Ok(())
 }
+
+#[test]
+fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
+    let (_dir, store) = temp_store("mv-reopen-flat.img", 32 << 20)?;
+    let tid = TableId(778);
+    let mut schema = hybrid_schema(tid, "mv-eq");
+    schema.vector_indexes.clear();
+    schema.sparse_indexes.clear();
+    schema.payload_indexes.clear();
+    schema.multi_vector_indexes = vec![
+        contracts::table::MultiVectorIndexSpec {
+            name: "mv_dot".into(),
+            attribute: "mv_tokens".into(),
+            dimensions: 4,
+            metric: DistanceMetric::Dot,
+            compression: contracts::table::QuantizationKind::Float32,
+        },
+        contracts::table::MultiVectorIndexSpec {
+            name: "mv_cos".into(),
+            attribute: "mv_tokens".into(),
+            dimensions: 4,
+            metric: DistanceMetric::Cosine,
+            compression: contracts::table::QuantizationKind::Float32,
+        },
+        contracts::table::MultiVectorIndexSpec {
+            name: "mv_l2".into(),
+            attribute: "mv_tokens".into(),
+            dimensions: 4,
+            metric: DistanceMetric::L2,
+            compression: contracts::table::QuantizationKind::Float32,
+        },
+    ];
+
+    let docs: Vec<(i64, Vec<Vec<f32>>)> = vec![
+        (1, vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 0.5, 0.5, 0.0]]),
+        (
+            2,
+            vec![
+                vec![0.8, 0.6, 0.0, 0.0],
+                vec![0.1, 0.9, 0.2, 0.1],
+                vec![0.0, 0.0, 0.4, 0.7],
+            ],
+        ),
+        (3, vec![vec![-0.2, 0.4, 0.6, 0.5], vec![0.3, 0.3, 0.3, 0.3]]),
+        (4, vec![vec![0.0, 0.0, 0.0, 1.0]]),
+    ];
+
+    {
+        let writer = TableEngine::new(store.clone());
+        writer.create_table(&schema)?;
+        for (sk, toks) in &docs {
+            put(
+                &writer,
+                tid,
+                BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("p".into())),
+                    ("sk".into(), AttributeValue::N(sk.to_string())),
+                    (
+                        "mv_tokens".into(),
+                        AttributeValue::MultiVector(toks.clone()),
+                    ),
+                ]),
+            )?;
+        }
+    }
+
+    // Reopen a fresh engine to force cold MV extent decode via FlatMultiVec.
+    let reader = TableEngine::new(store);
+    let query = vec![
+        vec![0.9, 0.1, 0.0, 0.0],
+        vec![0.0, 0.8, 0.2, 0.0],
+        vec![0.0, 0.0, 0.5, 0.5],
+    ];
+    let q_refs: Vec<&[f32]> = query.iter().map(Vec::as_slice).collect();
+
+    for (idx_name, metric) in [
+        ("mv_dot", DistanceMetric::Dot),
+        ("mv_cos", DistanceMetric::Cosine),
+        ("mv_l2", DistanceMetric::L2),
+    ] {
+        let resp = reader.multi_vector_query(&MultiVectorQueryReq {
+            table_id: tid,
+            index_name: idx_name.into(),
+            query_vectors: query.clone(),
+            payload_filter: None,
+            top_k: docs.len(),
+            consistent_read: false,
+            include_item: false,
+            explain: false,
+        })?;
+        let mut expected: Vec<(i64, f32)> = docs
+            .iter()
+            .map(|(sk, toks)| {
+                let d_refs: Vec<&[f32]> = toks.iter().map(Vec::as_slice).collect();
+                let score = vector::max_sim_metric_exact(
+                    &q_refs,
+                    &d_refs,
+                    crate::engine::codec::to_vector_metric(metric),
+                )
+                .unwrap();
+                (*sk, score)
+            })
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        assert_eq!(resp.items.len(), expected.len());
+        for (hit, (exp_sk, exp_score)) in resp.items.iter().zip(expected.iter()) {
+            assert_eq!(hit.key.sk, Some(KeyScalar::Number(exp_sk.to_string())));
+            assert_eq!(hit.score.to_bits(), exp_score.to_bits());
+        }
+    }
+    Ok(())
+}
