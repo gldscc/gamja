@@ -168,7 +168,7 @@ fn owned_and_pinned_frames_retain_views_loans_and_reuse_buffers_until_drop() {
             cursor.export.snapshot().try_clone().unwrap(),
             blob.inner.frame_reads.clone(),
         );
-        let first = owned::wrap_slab(blob.slab().get_extent(&ptr).unwrap(), scope.acquire());
+        let first = owned::wrap_slab(blob.slab().get(&ptr).unwrap(), scope.acquire());
         assert_eq!(&first[..], &bytes[..ptr.raw_len as usize]);
         drop(first);
     }

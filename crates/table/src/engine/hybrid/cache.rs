@@ -447,49 +447,43 @@ mod tests {
 
     struct CountingSlab(Arc<dyn SlabPort>, AtomicUsize);
     impl SlabPort for CountingSlab {
-        fn put_chunk(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
-            self.0.put_chunk(raw)
+        fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
+            self.0.put(raw)
         }
-        fn put_chunks(
+        fn put_batch(
             &self,
-            chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
+            chunks: &[(&[u8], model::cdc::Sketch)],
         ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_chunks(chunks)
+            self.0.put_batch(chunks)
         }
-        fn put_stream_fastcdc(
+        fn put_stream(
             &self,
             input: &mut dyn std::io::Read,
         ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_stream_fastcdc(input)
+            self.0.put_stream(input)
         }
-        fn put_aligned_frame(
+        fn put_aligned(
             &self,
             raw: &[u8],
             frame_bytes: usize,
         ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_aligned_frame(raw, frame_bytes)
+            self.0.put_aligned(raw, frame_bytes)
         }
-        fn pin_extent(
-            &self,
-            ptr: &contracts::slab::ExtentPtr,
-        ) -> Result<contracts::slab::ExtentPtr> {
-            self.0.pin_extent(ptr)
+        fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
+            self.0.pin(ptr)
         }
-        fn get_extent(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
+        fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
             self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.get_extent(ptr)
+            self.0.get(ptr)
         }
-        fn get_extents_parallel(
-            &self,
-            ptrs: &[contracts::slab::ExtentPtr],
-        ) -> Result<Vec<bytes::Bytes>> {
-            self.0.get_extents_parallel(ptrs)
+        fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+            self.0.get_batch(ptrs)
         }
-        fn release_extent(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
-            self.0.release_extent(ptr)
+        fn release(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
+            self.0.release(ptr)
         }
-        fn compact_eligible_slabs(&self) -> Result<contracts::slab::SlabCompactReport> {
-            self.0.compact_eligible_slabs()
+        fn compact(&self) -> Result<contracts::slab::CompactReport> {
+            self.0.compact()
         }
     }
 
@@ -589,7 +583,7 @@ mod tests {
         assert!(Arc::ptr_eq(&h1, &h2) && h1.doc_freq == 1);
 
         let local_slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
-        let ptr = local_slab.put_chunk(&enc)?;
+        let ptr = local_slab.put(&enc)?;
         let cm = Arc::new(ColdSparseManifest {
             manifest_epoch: 1,
             buckets: BTreeMap::from([(bid, ptr)]),

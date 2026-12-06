@@ -1,6 +1,6 @@
 use super::super::{
     admin::AgentAdminService, quota::AgentQuotaRuntime, shield::AgentShieldRuntime,
-    slab::AgentSlabPlane, tree::TreeSyncState,
+    slab::SlabPlane, tree::TreeSyncState,
 };
 use contracts::controller::{ControlDomainRevisions, DiscoverRequest};
 use gateway_kit::{ShutdownSignal, WaitOutcome};
@@ -123,7 +123,7 @@ pub(super) struct LiveControlSyncBackend {
     pub(super) controller: ControllerClient,
     pub(super) admin: Arc<AgentAdminService>,
     pub(super) tree_state: Arc<TreeSyncState>,
-    pub(super) slab_plane: Arc<AgentSlabPlane>,
+    pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) last_discover_revision: u64,

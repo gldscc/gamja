@@ -25,7 +25,7 @@ use contracts::{
 };
 use model::{
     Error, Result, ShardedCounter,
-    cdc::{GearTable, SuperFeatureSketch},
+    cdc::{GearTable, Sketch},
     io,
 };
 use std::{
@@ -188,7 +188,7 @@ impl<'a> SlabCommitGuard<'a> {
     }
 
     pub(crate) fn put_chunk(&mut self, bytes: &[u8]) -> Result<ExtentPtr> {
-        let ptr = self.slab.put_chunk(bytes)?;
+        let ptr = self.slab.put(bytes)?;
         self.committed_ptrs.push(ptr);
         Ok(ptr)
     }
@@ -197,11 +197,11 @@ impl<'a> SlabCommitGuard<'a> {
         if slices.is_empty() {
             return Ok(Vec::new());
         }
-        let batch: Vec<(&[u8], SuperFeatureSketch)> = slices
+        let batch: Vec<(&[u8], Sketch)> = slices
             .iter()
             .map(|&slice| (slice, GearTable::DEFAULT.sketch(slice)))
             .collect();
-        let ptrs = self.slab.put_chunks(&batch)?;
+        let ptrs = self.slab.put_batch(&batch)?;
         self.committed_ptrs.extend_from_slice(&ptrs);
         Ok(ptrs)
     }
@@ -213,10 +213,9 @@ impl<'a> SlabCommitGuard<'a> {
 
 impl Drop for SlabCommitGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            for ptr in self.committed_ptrs.drain(..) {
-                let _ = self.slab.release_extent(&ptr);
-            }
+        if self.active && !self.committed_ptrs.is_empty() {
+            let _ = self.slab.release_batch(&self.committed_ptrs);
+            self.committed_ptrs.clear();
         }
     }
 }
@@ -241,10 +240,10 @@ pub(crate) fn load_full_cold_posting_list(
     list_id: PostingListId,
 ) -> Result<PostingList> {
     let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-    let bytes = slab.get_extent(&entry.posting_ptr)?;
+    let bytes = slab.get(&entry.posting_ptr)?;
     let mut list = PostingList::decode(&bytes)?;
     if list.raw_vecs.is_empty() && !entry.raw_ptrs.is_empty() {
-        let raw_chunks = slab.get_extents_parallel(&entry.raw_ptrs)?;
+        let raw_chunks = slab.get_batch(&entry.raw_ptrs)?;
         for chunk in raw_chunks {
             list.raw_vecs.extend_from_slice(&chunk);
         }
@@ -374,12 +373,12 @@ impl TableEngine {
             let mut raw_ptrs = Vec::with_capacity(pending.raw_count);
             for _ in 0..pending.raw_count {
                 raw_ptrs.push(ptr_iter.next().ok_or_else(|| {
-                    Error::backend_message("put_chunks returned fewer pointers than requested")
+                    Error::backend_message("put_batch returned fewer pointers than requested")
                 })?);
             }
             let posting_ptr = ptr_iter
                 .next()
-                .ok_or_else(|| Error::backend_message("put_chunks missing posting list pointer"))?;
+                .ok_or_else(|| Error::backend_message("put_batch missing posting list pointer"))?;
             if let Some(prev) = lists.insert(
                 pending.lid,
                 ColdListExtent {
@@ -459,7 +458,7 @@ impl TableEngine {
         }
 
         perf.cold_cache_misses_total.inc();
-        let bytes = self.slab_port().get_extent(&entry.posting_ptr)?;
+        let bytes = self.slab_port().get(&entry.posting_ptr)?;
         perf.cold_lrc_range_bytes_total.add(bytes.len() as u64);
         let mut list = PostingList::decode(&bytes)?;
         list.raw_vecs.clear();
@@ -506,7 +505,7 @@ impl TableEngine {
             }
         }
         if !ptrs.is_empty() {
-            let raw_chunks = self.slab_port().get_extents_parallel(&ptrs)?;
+            let raw_chunks = self.slab_port().get_batch(&ptrs)?;
             let total_bytes: u64 = raw_chunks.iter().map(|b| b.len() as u64).sum();
             self.cold_runtime
                 .perf()

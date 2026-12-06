@@ -40,7 +40,7 @@ impl NativeBlob {
                     "Files checkpoint Manifest lacks ExtentPtrs",
                 ));
             }
-            let fetched = self.inner.slab.get_extents_parallel(&block.ptrs)?;
+            let fetched = self.inner.slab.get_batch(&block.ptrs)?;
             for (ptr, bytes) in block.ptrs.iter().zip(fetched) {
                 let end = position + ptr.raw_len as usize;
                 let target = body.get_mut(position..end).ok_or_else(|| {

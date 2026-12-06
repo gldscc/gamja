@@ -4,21 +4,21 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    cache::{SlabCacheStats, SlabS3FifoCache},
+    cache::{CacheStats, ReadCache},
     cas::CasIndex,
-    codec::SuperFeatureIndex,
-    format::SlabErasureProfile,
-    meta_log::SlabMetaLog,
+    codec::DeltaIndex,
+    format::ErasureProfile,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
-    reader::{SlabReadOptions, SlabReadStats, SlabReader},
-    stripe_writer::{SlabDirectory, SlabStripeRecord, write_packed_stripe_inner},
-    topology::{SlabPlacementPlan, plan_slab_placement},
-    transport::SlabShardTransport,
+    reader::{ReadOpts, ReadStats, Reader},
+    topology::{PlacementPlan, plan_placement},
+    transport::{LocalTransport, ShardTransport},
+    wal::MetaWal,
+    writer::{StripeDir, StripeRecord, write_packed_stripes_batch},
 };
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ContentId, ExtentPtr, SlabCodec, SlabId},
+    slab::{Codec, ContentId, ExtentPtr, SlabId},
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock};
@@ -39,7 +39,7 @@ pub(super) const SLAB_STREAM_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Configuration for [`SlabFabric`].
 #[derive(Clone)]
-pub struct SlabFabricConfig {
+pub struct SlabConfig {
     pub targets: Vec<ReplicaTarget>,
     pub cluster_map: Option<ClusterMap>,
     pub primary_hint: Option<ReplicaId>,
@@ -52,7 +52,7 @@ pub struct SlabFabricConfig {
     pub meta_root: Option<PathBuf>,
 }
 
-impl SlabFabricConfig {
+impl SlabConfig {
     pub fn new(targets: Vec<ReplicaTarget>) -> Self {
         Self {
             targets,
@@ -71,15 +71,15 @@ impl SlabFabricConfig {
 
 /// Combined observability snapshot of `SlabFabric`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SlabFabricStats {
+pub struct SlabStats {
     pub cas_epoch: u64,
     pub cas_dedup_hits: u64,
     pub zero_extents_emitted: u64,
     pub delta_extents_emitted: u64,
     pub zstd_extents_emitted: u64,
     pub raw_extents_emitted: u64,
-    pub cache: SlabCacheStats,
-    pub reads: SlabReadStats,
+    pub cache: CacheStats,
+    pub reads: ReadStats,
 }
 
 #[derive(Default)]
@@ -92,36 +92,36 @@ struct WriteMetrics {
 
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
-    pub(super) config: Arc<RwLock<SlabFabricConfig>>,
+    pub(super) config: Arc<RwLock<SlabConfig>>,
     cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
     pub(super) next_local_seq: Arc<AtomicU32>,
     pub(super) unhealthy_replicas: Arc<RwLock<HashSet<ReplicaId>>>,
-    pub(super) transport: Arc<dyn SlabShardTransport>,
+    pub(super) transport: Arc<dyn ShardTransport>,
     pub(super) cas: Arc<CasIndex>,
-    pub(super) sf_index: Arc<SuperFeatureIndex>,
+    pub(super) delta_index: Arc<DeltaIndex>,
     pub(super) packer: Mutex<StripePacker>,
-    pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<SlabPlacementPlan>>>,
+    pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<PlacementPlan>>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
-    pub(super) directory: Arc<SlabDirectory>,
-    cache: Arc<SlabS3FifoCache>,
-    pub(super) reader: SlabReader,
-    pub(super) meta_log: Option<SlabMetaLog>,
+    pub(super) directory: Arc<StripeDir>,
+    cache: Arc<ReadCache>,
+    pub(super) reader: Reader,
+    pub(super) wal: Option<MetaWal>,
     metrics: WriteMetrics,
 }
 
 impl SlabFabric {
-    pub fn new(config: SlabFabricConfig, transport: Arc<dyn SlabShardTransport>) -> Result<Self> {
+    pub fn new(config: SlabConfig, transport: Arc<dyn ShardTransport>) -> Result<Self> {
         if config.targets.is_empty() {
             return Err(Error::InvalidArgument(
                 "SlabFabric requires at least one target".into(),
             ));
         }
-        let directory = Arc::new(SlabDirectory::new());
+        let directory = Arc::new(StripeDir::new());
         let cas = Arc::new(CasIndex::new());
-        let (meta_log, max_slab_id) = match config.meta_root.as_deref() {
+        let (wal, max_slab_id) = match config.meta_root.as_deref() {
             Some(root) => {
-                let (log, max_id) = SlabMetaLog::open_and_replay(root, &directory, &cas)?;
+                let (log, max_id) = MetaWal::open_and_replay(root, &directory, &cas)?;
                 (Some(log), max_id)
             }
             None => (None, 0),
@@ -142,21 +142,23 @@ impl SlabFabric {
             .collect();
         let unhealthy_replicas = Arc::new(RwLock::new(unhealthy_set));
 
-        let cache = Arc::new(SlabS3FifoCache::new(
+        let cache = Arc::new(ReadCache::new(
             config.cache_budget_bytes,
             config.volume_store.clone(),
         ));
         let mut config = config;
         config.cluster_map = resolve_cluster_map(&config.targets, config.cluster_map.take())?;
         let sf_cap = config.super_feature_cache_entries;
+        let delta_index = Arc::new(DeltaIndex::new(sf_cap));
         let cached_volume_capacity =
             AtomicU64::new(query_volume_capacity(config.volume_store.as_ref()));
         let shared_config = Arc::new(RwLock::new(config));
-        let reader = SlabReader::new(
+        let reader = Reader::new(
             Arc::clone(&directory),
             Arc::clone(&transport),
             Arc::clone(&cache),
             Arc::clone(&cas),
+            Arc::clone(&delta_index),
             Arc::clone(&unhealthy_replicas),
             Arc::clone(&shared_config),
         );
@@ -169,27 +171,27 @@ impl SlabFabric {
             unhealthy_replicas,
             transport,
             cas,
-            sf_index: Arc::new(SuperFeatureIndex::new(sf_cap)),
+            delta_index,
             packer: Mutex::new(packer),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
             retired_slabs: RwLock::new(HashSet::new()),
             directory,
             cache,
             reader,
-            meta_log,
+            wal,
             metrics: WriteMetrics::default(),
         })
     }
 
     /// Open a standalone single-node local-directory [`SlabFabric`] backed by
-    /// [`super::transport::LocalSlabTransport`] and a durable [`SlabMetaLog`] inside `dir`.
+    /// [`LocalTransport`] and a durable [`MetaWal`] inside `dir`.
     pub fn open_local_dir(
         dir: impl AsRef<std::path::Path>,
         volume_store: Option<Arc<Store>>,
     ) -> Result<Self> {
         let dir = dir.as_ref();
         model::fs::private_dir(dir)?;
-        let transport = Arc::new(super::transport::LocalSlabTransport::open(dir)?);
+        let transport = Arc::new(LocalTransport::open(dir)?);
         let target = ReplicaTarget {
             replica: ReplicaId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
             pool: "local-slab".into(),
@@ -207,7 +209,7 @@ impl SlabFabric {
             draining: false,
             unhealthy: false,
         };
-        let mut cfg = SlabFabricConfig::new(vec![target]);
+        let mut cfg = SlabConfig::new(vec![target]);
         cfg.fault_tolerance = 0;
         cfg.meta_root = Some(dir.to_path_buf());
         cfg.volume_store = volume_store;
@@ -229,9 +231,6 @@ impl SlabFabric {
                 "SlabFabric targets cannot be empty".into(),
             ));
         }
-        // Take pending packed chunks and rotate to a fresh slab before installing the new
-        // topology, then flush `maybe_packed` under the new healthy topology so retired stripes
-        // remap immediately without stalling on dead peers (`SF-25`, `SF-36`).
         let maybe_packed = {
             let mut packer = self.packer.lock();
             let active = packer.active_slab_id();
@@ -254,12 +253,7 @@ impl SlabFabric {
         drop(cfg);
         self.slab_plans.lock().clear();
         if let Some(packed) = maybe_packed {
-            self.commit_packed_stripe(
-                packed,
-                &[],
-                self.cas.epoch(),
-                self.effective_max_slab_bytes(),
-            )?;
+            self.commit_packed_stripe(packed, self.cas.epoch(), self.effective_max_slab_bytes())?;
         }
         Ok(())
     }
@@ -274,18 +268,18 @@ impl SlabFabric {
         &self.cas
     }
 
-    /// Expose the underlying [`SlabS3FifoCache`] for hit/miss/promotion checks.
-    pub fn read_cache(&self) -> &SlabS3FifoCache {
+    /// Expose the underlying [`ReadCache`] for hit/miss/promotion checks.
+    pub fn read_cache(&self) -> &ReadCache {
         &self.cache
     }
 
-    /// Expose the underlying [`SlabDirectory`] for stripe/profile inspection.
-    pub fn directory(&self) -> &SlabDirectory {
+    /// Expose the underlying [`StripeDir`] for stripe/profile inspection.
+    pub fn directory(&self) -> &StripeDir {
         &self.directory
     }
 
-    pub fn stats(&self) -> SlabFabricStats {
-        SlabFabricStats {
+    pub fn stats(&self) -> SlabStats {
+        SlabStats {
             cas_epoch: self.cas.epoch(),
             cas_dedup_hits: self.cas.dedup_hits(),
             zero_extents_emitted: self.metrics.zero_extents.load(Ordering::Relaxed),
@@ -307,18 +301,17 @@ impl SlabFabric {
             (current, packed)
         };
         if let Some(packed) = maybe_packed {
-            self.commit_packed_stripe(packed, &[], self.cas.epoch(), None)?;
+            self.commit_packed_stripe(packed, self.cas.epoch(), None)?;
         }
         Ok(current)
     }
 
     /// Read an extent explicitly bypassing the `S3-FIFO` cache (non-cache-polluting scan).
     pub fn get_extent_bypass_cache(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.reader
-            .get_extent(ptr, SlabReadOptions { bypass_cache: true })
+        self.reader.get(ptr, ReadOpts { bypass_cache: true })
     }
 
-    pub(super) fn read_verified_stripe_payload(&self, record: &SlabStripeRecord) -> Result<Bytes> {
+    pub(super) fn read_verified_stripe_payload(&self, record: &StripeRecord) -> Result<Bytes> {
         self.reader.read_verified_stripe_payload(record)
     }
 
@@ -360,18 +353,20 @@ impl SlabFabric {
         Ok(())
     }
 
-    pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<Arc<SlabPlacementPlan>> {
+    pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<Arc<PlacementPlan>> {
         if let Some(existing) = self.slab_plans.lock().get(&slab_id) {
             return Ok(Arc::clone(existing));
         }
-        let cfg = self.config.read().clone();
-        let plan = Arc::new(plan_slab_placement(
-            slab_id,
-            &cfg.targets,
-            cfg.cluster_map.as_ref(),
-            cfg.primary_hint,
-            cfg.fault_tolerance,
-        )?);
+        let plan = {
+            let cfg = self.config.read();
+            Arc::new(plan_placement(
+                slab_id,
+                &cfg.targets,
+                cfg.cluster_map.as_ref(),
+                cfg.primary_hint,
+                cfg.fault_tolerance,
+            )?)
+        };
         let mut plans = self.slab_plans.lock();
         if let Some(existing) = plans.get(&slab_id) {
             return Ok(Arc::clone(existing));
@@ -394,71 +389,128 @@ impl SlabFabric {
     pub(super) fn commit_packed_stripe(
         &self,
         packed: PackedStripe,
-        ref_counts: &[(ContentId, u64)],
         epoch: u64,
         max_slab_bytes: Option<u64>,
     ) -> Result<Vec<ExtentPtr>> {
-        let slab_id = packed.header.slab_id;
-        let payload_bytes = u64::from(packed.header.payload_bytes);
-        self.enforce_slab_capacity(max_slab_bytes, payload_bytes)?;
-        let plan = self.ensure_plan_for_slab(slab_id)?;
-        if self.retired_slabs.read().contains(&slab_id) || plan.profile != packed.header.profile {
-            return self.remap_to_fresh_slab_and_commit(packed, ref_counts, epoch);
-        }
-        let extents = packed.extents.clone();
-        match write_packed_stripe_inner(packed, &plan, epoch, &self.transport, &self.directory) {
-            Ok(record) => self.finalize_committed_stripe(&record, extents, ref_counts, epoch),
-            Err(failure) => self.degrade_and_commit(failure, ref_counts, epoch),
-        }
+        let mut resolved = Vec::new();
+        let mut committed_ptrs = Vec::new();
+        self.commit_packed_stripes_batch(
+            vec![packed],
+            &[],
+            epoch,
+            max_slab_bytes,
+            &mut resolved,
+            &mut committed_ptrs,
+        )?;
+        Ok(committed_ptrs.into_iter().map(|(ptr, _)| ptr).collect())
     }
 
-    pub(super) fn finalize_committed_stripe(
+    pub(super) fn commit_packed_stripes_batch(
         &self,
-        record: &SlabStripeRecord,
-        extents: Vec<ExtentPtr>,
-        ref_counts: &[(ContentId, u64)],
+        packed_stripes: Vec<PackedStripe>,
+        pinned_hits: &[(ContentId, u64)],
         epoch: u64,
-    ) -> Result<Vec<ExtentPtr>> {
+        max_slab_bytes: Option<u64>,
+        resolved: &mut [Option<ExtentPtr>],
+        committed_ptrs: &mut Vec<(ExtentPtr, u64)>,
+    ) -> Result<()> {
+        let total_payload: u64 = packed_stripes
+            .iter()
+            .map(|p| u64::from(p.header.payload_bytes))
+            .sum();
+        self.enforce_slab_capacity(max_slab_bytes, total_payload)?;
+
+        let mut direct_batch: Vec<(PackedStripe, Arc<PlacementPlan>)> =
+            Vec::with_capacity(packed_stripes.len());
+        let mut remap_stripes: Vec<PackedStripe> = Vec::new();
+        {
+            let retired = self.retired_slabs.read();
+            for packed in packed_stripes {
+                let slab_id = packed.header.slab_id;
+                let plan = self.ensure_plan_for_slab(slab_id)?;
+                if retired.contains(&slab_id) || plan.profile != packed.header.profile {
+                    remap_stripes.push(packed);
+                } else {
+                    direct_batch.push((packed, plan));
+                }
+            }
+        }
+
+        let outcome =
+            write_packed_stripes_batch(direct_batch, epoch, &self.transport, &self.directory);
+        let mut acc = StripeCommitAcc {
+            epoch,
+            resolved,
+            committed_ptrs,
+            committed_records: Vec::with_capacity(outcome.committed.len() + remap_stripes.len()),
+            committed_with_refs: Vec::new(),
+        };
+
+        for (record, extents, meta) in outcome.committed {
+            self.record_committed_stripe(record, extents, meta, &mut acc)?;
+        }
+        for failure in outcome.failures {
+            let (record, extents, meta) = self.degrade_write_failure(failure, epoch)?;
+            self.record_committed_stripe(record, extents, meta, &mut acc)?;
+        }
+        for packed in remap_stripes {
+            let (record, extents, meta) = self.remap_to_fresh_slab(packed, epoch)?;
+            self.record_committed_stripe(record, extents, meta, &mut acc)?;
+        }
+
+        if let Some(wal) = &self.wal {
+            wal.record_stripes_and_commits(
+                &acc.committed_records,
+                &acc.committed_with_refs,
+                pinned_hits,
+            )?;
+            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+        }
+        Ok(())
+    }
+
+    fn record_committed_stripe(
+        &self,
+        record: Arc<StripeRecord>,
+        extents: Vec<ExtentPtr>,
+        meta: Vec<(u32, u32)>,
+        acc: &mut StripeCommitAcc<'_>,
+    ) -> Result<()> {
         self.cas.register_slab_bytes(
             record.header.slab_id,
             u64::from(record.header.payload_bytes),
         );
-
-        let mut committed = Vec::with_capacity(extents.len());
-        let mut committed_with_refs = Vec::with_capacity(extents.len());
-        for ext in extents {
-            let refs = ref_counts
-                .iter()
-                .find(|(c, _)| *c == ext.content_id)
-                .map_or(1, |(_, n)| *n);
-            let saved = self.cas.commit_live_with_refs(ext, Some(epoch), refs)?;
+        for (ext, (unique_idx, refs)) in extents.into_iter().zip(meta) {
+            let refs_u64 = u64::from(refs.max(1));
+            let saved = self.cas.insert_live(ext, Some(acc.epoch), refs_u64)?;
             match saved.codec {
-                SlabCodec::Zero => {
+                Codec::Zero => {
                     self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
                 }
-                SlabCodec::Raw => {
+                Codec::Raw => {
                     self.metrics.raw_extents.fetch_add(1, Ordering::Relaxed);
                 }
-                SlabCodec::Zstd => {
+                Codec::Zstd => {
                     self.metrics.zstd_extents.fetch_add(1, Ordering::Relaxed);
                 }
-                SlabCodec::ZstdDeltaDepth1 => {
+                Codec::Delta => {
                     self.metrics.delta_extents.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            committed.push(saved);
-            committed_with_refs.push((saved, refs));
+            if let Some(slot) = acc.resolved.get_mut(unique_idx as usize) {
+                *slot = Some(saved);
+            }
+            acc.committed_ptrs.push((saved, refs_u64));
+            acc.committed_with_refs.push((saved, refs_u64));
         }
-        if let Some(log) = &self.meta_log {
-            log.record_stripe_and_commits(record, &committed_with_refs)?;
-        }
-        Ok(committed)
+        acc.committed_records.push(record);
+        Ok(())
     }
 
-    /// Return the active [`SlabErasureProfile`] for the current cluster topology.
-    pub fn current_profile(&self) -> Result<SlabErasureProfile> {
+    /// Return the active [`ErasureProfile`] for the current cluster topology.
+    pub fn current_profile(&self) -> Result<ErasureProfile> {
         let cfg = self.config.read();
-        let plan = plan_slab_placement(
+        let plan = plan_placement(
             SlabId(1),
             &cfg.targets,
             cfg.cluster_map.as_ref(),
@@ -479,6 +531,14 @@ fn query_volume_capacity(store: Option<&Arc<Store>>) -> u64 {
                 .fold(0u64, u64::saturating_add)
         })
         .unwrap_or(0)
+}
+
+struct StripeCommitAcc<'a> {
+    epoch: u64,
+    resolved: &'a mut [Option<ExtentPtr>],
+    committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
+    committed_records: Vec<Arc<StripeRecord>>,
+    committed_with_refs: Vec<(ExtentPtr, u64)>,
 }
 
 pub(super) fn resolve_cluster_map(

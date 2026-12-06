@@ -208,37 +208,34 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
         reads: Arc<AtomicUsize>,
     }
     impl SlabPort for CountingReadSlab {
-        fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            self.inner.put_chunk(raw)
+        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+            self.inner.put(raw)
         }
-        fn put_chunks(
-            &self,
-            chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
-        ) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_chunks(chunks)
+        fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_batch(chunks)
         }
-        fn put_stream_fastcdc(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_stream_fastcdc(input)
+        fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_stream(input)
         }
-        fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_aligned_frame(raw, frame_bytes)
+        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_aligned(raw, frame_bytes)
         }
-        fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            self.inner.pin_extent(ptr)
+        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+            self.inner.pin(ptr)
         }
-        fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_extent(ptr)
+            self.inner.get(ptr)
         }
-        fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
             self.reads.fetch_add(ptrs.len(), Ordering::Relaxed);
-            self.inner.get_extents_parallel(ptrs)
+            self.inner.get_batch(ptrs)
         }
-        fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
-            self.inner.release_extent(ptr)
+        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+            self.inner.release(ptr)
         }
-        fn compact_eligible_slabs(&self) -> Result<contracts::slab::SlabCompactReport> {
-            self.inner.compact_eligible_slabs()
+        fn compact(&self) -> Result<contracts::slab::CompactReport> {
+            self.inner.compact()
         }
     }
 
@@ -281,7 +278,7 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
 
     let mut cursor = blob.manifest(&receipt1)?;
     while let Some((_, ptr)) = cursor.next_extent()? {
-        blob.slab().release_extent(&ptr.unwrap())?;
+        blob.slab().release(&ptr.unwrap())?;
     }
     drop(cursor);
 

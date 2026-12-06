@@ -46,13 +46,13 @@ impl TableEngine {
         let counters_bytes = TableCounters::default().encode();
         let split_bytes = codec::SplitFenceState::default().encode()?;
 
-        let commit_gen = {
+        let (commit_gen, pending) = {
             // Serialize global schema directory / name-pointer DDL across all tables while
             // holding the target table's write shard across commit + catalog registration
             // (`ddl_lock` -> shard) so writers never race ahead of `record_created`.
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(schema.id);
-            self.run_write_tx_locked(schema.id, &ctx, |tx| {
+            let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
                 if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
                     return Err(TableConflict::TableAlreadyExists.into());
                 }
@@ -67,8 +67,9 @@ impl TableEngine {
             })?;
             let commit_gen = self.store.generation()?;
             self.schema_catalog.record_created(schema, commit_gen);
-            commit_gen
+            (commit_gen, pending)
         };
+        pending.flush();
         self.bridge.after_commit(&ctx, commit_gen)?;
         for vidx in &schema.vector_indexes {
             let vidx_id = keys::deterministic_index_id(&vidx.name);
@@ -87,14 +88,18 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        {
+        let releases = {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(table_id);
             let plan = self.plan_table_delete(table_id)?;
-            self.execute_table_delete_batches(table_id, &ctx, &plan)?;
+            let releases = self.execute_table_delete_batches(table_id, &ctx, &plan)?;
             self.cold_runtime
                 .perf()
                 .adjust_hot_extent_bytes(0, plan.deleted_extent_bytes);
+            releases
+        };
+        for pending in releases {
+            pending.flush();
         }
 
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
@@ -148,9 +153,10 @@ impl TableEngine {
         table_id: TableId,
         ctx: &WriteContext,
         plan: &DeleteTablePlan,
-    ) -> Result<()> {
+    ) -> Result<Vec<write_tx::PendingSlabRelease>> {
         let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+        let mut releases = Vec::new();
         let mut pos = 0usize;
         loop {
             let snap = self.store.snapshot()?;
@@ -201,7 +207,7 @@ impl TableEngine {
                 wtx.delete(&plan.global_name_key)?;
                 self.schema_catalog.begin_delete(table_id);
             }
-            self.commit_write_tx_locked(table_id, ctx, wtx)?;
+            releases.push(self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?);
             if is_final_batch {
                 let commit_gen = self.store.generation()?;
                 self.schema_catalog
@@ -209,7 +215,7 @@ impl TableEngine {
                 break;
             }
         }
-        Ok(())
+        Ok(releases)
     }
 
     fn purge_table_caches(&self, table_id: TableId) {

@@ -73,7 +73,7 @@ fn token_bucket_enforces_bandwidth_ceiling_and_respects_stop() -> Result<()> {
 fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_extents() -> Result<()>
 {
     use crate::{Pool, blob::keys as blob_keys};
-    use contracts::slab::SlabCodec;
+    use contracts::slab::Codec;
     use model::{DatasetId, OperationId};
     use volume::Limits;
 
@@ -93,8 +93,8 @@ fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_exte
     for i in 0..192u16 {
         let mut data = vec![((i % 250) + 1) as u8; 512];
         data[..2].copy_from_slice(&i.to_le_bytes());
-        let ptr = blob.slab().put_chunk(&data)?;
-        assert_ne!(ptr.codec, SlabCodec::Zero);
+        let ptr = blob.slab().put(&data)?;
+        assert_ne!(ptr.codec, Codec::Zero);
         synthetic_ptrs.push(ptr);
     }
     let op = OperationId(99_001);

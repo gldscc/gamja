@@ -9,7 +9,7 @@ use bytes::Bytes;
 use contracts::slab::{ContentId, ExtentPtr, SlabPort};
 use model::{
     ChunkId, DatasetId, Error, PreparedReceipt, Result,
-    cdc::{FastCdcParams, SuperFeatureSketch, slice_with_super_features},
+    cdc::{FastCdcParams, Sketch, slice_with_super_features},
 };
 use std::{mem::size_of, sync::Arc};
 use volume::{Snapshot, Transaction, budget::MemoryLease};
@@ -248,24 +248,38 @@ impl NativeBlob {
             armed: true,
         };
         let mut payload_indices = Vec::new();
-        for (idx, chunk) in encoded.chunks.iter_mut().enumerate() {
+        let mut verified_indices = Vec::new();
+        for (idx, chunk) in encoded.chunks.iter().enumerate() {
             if chunk.staged.is_some() {
                 continue;
             }
-            if let Some(ptr) = chunk.verified {
-                let pinned = self.inner.slab.pin_extent(&ptr).map_err(|err| match err {
-                    Error::NotFound => Error::from(super::gc::ChunkRetired::EncodeAgain),
-                    other => other,
-                })?;
-                guard.ptrs.push(pinned);
-                chunk.staged = Some(pinned);
+            if chunk.verified.is_some() {
+                verified_indices.push(idx);
             } else if chunk.payload.is_some() {
                 payload_indices.push(idx);
             }
         }
+        if !verified_indices.is_empty() {
+            let verified_ptrs: Vec<ExtentPtr> = verified_indices
+                .iter()
+                .filter_map(|&idx| encoded.chunks[idx].verified)
+                .collect();
+            let pinned = self
+                .inner
+                .slab
+                .pin_batch(&verified_ptrs)
+                .map_err(|err| match err {
+                    Error::NotFound => Error::from(super::gc::ChunkRetired::EncodeAgain),
+                    other => other,
+                })?;
+            for (idx, ptr) in verified_indices.into_iter().zip(pinned) {
+                guard.ptrs.push(ptr);
+                encoded.chunks[idx].staged = Some(ptr);
+            }
+        }
         if !payload_indices.is_empty() {
             self.refresh_slab_capacity();
-            let batch: Vec<(&[u8], SuperFeatureSketch)> = payload_indices
+            let batch: Vec<(&[u8], Sketch)> = payload_indices
                 .iter()
                 .map(|&idx| {
                     let chunk = &encoded.chunks[idx];
@@ -273,7 +287,7 @@ impl NativeBlob {
                     (raw, chunk.sketch)
                 })
                 .collect();
-            let ptrs = self.inner.slab.put_chunks(&batch)?;
+            let ptrs = self.inner.slab.put_batch(&batch)?;
             for (idx, ptr) in payload_indices.into_iter().zip(ptrs) {
                 guard.ptrs.push(ptr);
                 let chunk = &mut encoded.chunks[idx];

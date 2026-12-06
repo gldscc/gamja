@@ -4,6 +4,7 @@ mod child;
 mod codec;
 pub(crate) mod combiner;
 mod exec;
+pub(crate) use exec::PendingSlabRelease;
 
 #[cfg(test)]
 mod tests;
@@ -66,8 +67,9 @@ pub struct TableWriteTx {
 
 impl Drop for TableWriteTx {
     fn drop(&mut self) {
-        for ptr in self.pending_slab_commits.drain(..) {
-            let _ = self.slab_port.release_extent(&ptr);
+        if !self.pending_slab_commits.is_empty() {
+            let _ = self.slab_port.release_batch(&self.pending_slab_commits);
+            self.pending_slab_commits.clear();
         }
     }
 }
@@ -109,11 +111,11 @@ impl TableWriteTx {
         if slices.is_empty() {
             return Ok(Vec::new());
         }
-        let batch: Vec<(&[u8], model::cdc::SuperFeatureSketch)> = slices
+        let batch: Vec<(&[u8], model::cdc::Sketch)> = slices
             .iter()
             .map(|&s| (s, model::cdc::GearTable::DEFAULT.sketch(s)))
             .collect();
-        let ptrs = self.slab_port.put_chunks(&batch)?;
+        let ptrs = self.slab_port.put_batch(&batch)?;
         self.pending_slab_commits.extend_from_slice(&ptrs);
         Ok(ptrs)
     }
@@ -372,7 +374,7 @@ mod slab_batch_tests {
         assert_eq!(ptrs.len(), 2);
         assert_eq!(tx.pending_slab_commits.len(), 2);
         drop(tx);
-        assert!(matches!(slab.pin_extent(&ptrs[0]), Err(Error::NotFound)));
+        assert!(matches!(slab.pin(&ptrs[0]), Err(Error::NotFound)));
         Ok(())
     }
 }

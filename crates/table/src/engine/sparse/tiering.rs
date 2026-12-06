@@ -43,7 +43,7 @@ pub(crate) fn load_cold_sparse_bucket_direct(
     bucket_id: u32,
 ) -> Result<(BTreeMap<u32, PostingList>, u64)> {
     let ptr = manifest.buckets.get(&bucket_id).ok_or(Error::NotFound)?;
-    let bytes = slab.get_extent(ptr)?;
+    let bytes = slab.get(ptr)?;
     let fetched = bytes.len() as u64;
     let decoded = decode_sparse_bucket(&bytes)?;
     Ok((decoded, fetched))

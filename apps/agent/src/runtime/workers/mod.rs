@@ -8,7 +8,7 @@ use self::controller_bootstrap::{
 };
 use super::{
     admin::AgentAdminService,
-    slab::AgentSlabPlane,
+    slab::SlabPlane,
     tree::{HeartbeatTarget, TreeSyncState},
 };
 use crate::{
@@ -31,7 +31,7 @@ pub(super) fn epoch_watch_loop(
     controller: ControllerClient,
     admin: Arc<AgentAdminService>,
     tree_state: Arc<TreeSyncState>,
-    slab_plane: Arc<AgentSlabPlane>,
+    slab_plane: Arc<SlabPlane>,
     replication: Option<Arc<ReplicationCluster>>,
     signal: ShutdownSignal,
 ) {
@@ -264,7 +264,7 @@ pub(super) struct ControllerLoopContext<'a> {
     pub(super) controller: ControllerClient,
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
-    pub(super) slab_plane: &'a Arc<AgentSlabPlane>,
+    pub(super) slab_plane: &'a Arc<SlabPlane>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
     pub(super) quota: &'a Arc<super::quota::AgentQuotaRuntime>,
     pub(super) shield: &'a Arc<super::shield::AgentShieldRuntime>,

@@ -5,9 +5,25 @@ use super::{
     combiner::{CombinableOpResult, QueuedWriteTask},
 };
 use crate::engine::{TableEngine, WriteContext, WriteOpKind};
-use contracts::table::TableId;
+use contracts::{
+    slab::{ExtentPtr, SlabPort},
+    table::TableId,
+};
 use model::Result;
 use std::sync::Arc;
+
+pub(crate) struct PendingSlabRelease {
+    slab: Arc<dyn SlabPort>,
+    ptrs: Vec<ExtentPtr>,
+}
+
+impl PendingSlabRelease {
+    pub(crate) fn flush(self) {
+        if !self.ptrs.is_empty() {
+            let _ = self.slab.release_batch(&self.ptrs);
+        }
+    }
+}
 
 impl TableEngine {
     pub(crate) fn execute_write_tx<T>(
@@ -16,8 +32,12 @@ impl TableEngine {
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<T> {
-        let _guard = self.lock_write_shard(table_id);
-        self.run_write_tx_locked(table_id, ctx, f)
+        let (out, pending) = {
+            let _guard = self.lock_write_shard(table_id);
+            self.run_write_tx_locked_deferred(table_id, ctx, f)?
+        };
+        pending.flush();
+        Ok(out)
     }
 
     pub(crate) fn execute_write_tx_combinable<T>(
@@ -39,31 +59,38 @@ impl TableEngine {
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<T> {
-        let _guards = self.lock_write_shards(table_ids);
-        self.run_write_tx_locked(primary_tid, ctx, f)
+        let (out, pending) = {
+            let _guards = self.lock_write_shards(table_ids);
+            self.run_write_tx_locked_deferred(primary_tid, ctx, f)?
+        };
+        pending.flush();
+        Ok(out)
     }
 
-    pub(crate) fn run_write_tx_locked<T>(
+    pub(crate) fn run_write_tx_locked_deferred<T>(
         &self,
         table_id: TableId,
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, PendingSlabRelease)> {
         let snap = self.store.snapshot()?;
         let mut wtx = TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
         let out = f(&mut wtx)?;
-        self.commit_write_tx_locked(table_id, ctx, wtx)?;
-        Ok(out)
+        let pending = self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?;
+        Ok((out, pending))
     }
 
-    pub(crate) fn commit_write_tx_locked(
+    pub(crate) fn commit_write_tx_locked_deferred(
         &self,
         table_id: TableId,
         ctx: &WriteContext,
         mut wtx: TableWriteTx,
-    ) -> Result<()> {
+    ) -> Result<PendingSlabRelease> {
         if wtx.is_empty() {
-            return Ok(());
+            return Ok(PendingSlabRelease {
+                slab: Arc::clone(wtx.slab_port_arc()),
+                ptrs: Vec::new(),
+            });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
         self.stage_main_preimages_if_branched(&mut wtx)?;
@@ -83,10 +110,7 @@ impl TableEngine {
             }
         }
         let slab = Arc::clone(wtx.slab_port_arc());
-        let releases = wtx.commit_slab_actions();
-        for ptr in releases {
-            let _ = slab.release_extent(&ptr);
-        }
+        let ptrs = wtx.commit_slab_actions();
         self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {
@@ -94,7 +118,7 @@ impl TableEngine {
                 .perf()
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
-        Ok(())
+        Ok(PendingSlabRelease { slab, ptrs })
     }
 
     pub(crate) fn commit_auto_rag_tx(

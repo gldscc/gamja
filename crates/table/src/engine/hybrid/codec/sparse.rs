@@ -1,7 +1,7 @@
 //! Binary codecs and BM25 adapter for sparse inverted indexes and `SlabPort` cold manifests.
 
 use contracts::{
-    slab::{EXTENT_PTR_DELTA_BYTES, EXTENT_PTR_INLINE_BYTES, ExtentPtr},
+    slab::{ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
     table::TableId,
 };
 use model::{
@@ -147,7 +147,7 @@ impl ColdSparseManifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let entry_hint = 4 + EXTENT_PTR_INLINE_BYTES;
+        let entry_hint = 4 + PTR_INLINE_BYTES;
         let body_hint = 2 + 8 + 4 + self.buckets.len().saturating_mul(entry_hint);
         seal_blake3_frame_with(COLD_SPARSE_MAGIC, body_hint, |out| {
             let mut w = BinaryWriter::from_vec(std::mem::take(out));
@@ -162,7 +162,7 @@ impl ColdSparseManifest {
                 )?;
                 for (&bucket_id, extent) in &self.buckets {
                     w.write_u32_le(bucket_id);
-                    w.write_bytes_u8(&extent.encode()?, EXTENT_PTR_DELTA_BYTES, "bucket_ptr")?;
+                    w.write_bytes_u8(&extent.encode()?, PTR_DELTA_BYTES, "bucket_ptr")?;
                 }
                 Ok(())
             })();
@@ -185,7 +185,7 @@ impl ColdSparseManifest {
         let mut buckets = BTreeMap::new();
         for _ in 0..bucket_count {
             let bucket_id = r.read_u32_le()?;
-            let extent = ExtentPtr::decode(r.read_bytes_u8(EXTENT_PTR_DELTA_BYTES, "bucket_ptr")?)?;
+            let extent = ExtentPtr::decode(r.read_bytes_u8(PTR_DELTA_BYTES, "bucket_ptr")?)?;
             if buckets.insert(bucket_id, extent).is_some() {
                 return Err(Error::Corruption(
                     "corrupt ColdSparseManifest: duplicate bucket_id".into(),

@@ -1,25 +1,28 @@
 //! Adaptive topology erasure profile selector and Primary `Shard-0` affinity placement.
 #![forbid(unsafe_code)]
 
-use super::format::SlabErasureProfile;
+use super::format::{ErasureProfile, SLAB_STRIPE_ALIGN_BYTES};
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabId, SlabLocation, SlabShardLocation},
+    slab::{ShardLoc, SlabId, SlabLoc},
 };
 use model::{ChunkId, Error, Result};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 /// Resolved placement and adaptive erasure profile for a slab segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlabPlacementPlan {
-    pub profile: SlabErasureProfile,
+pub struct PlacementPlan {
+    pub profile: ErasureProfile,
     pub write_quorum: usize,
-    pub location: Arc<SlabLocation>,
+    pub location: Arc<SlabLoc>,
     pub targets: Vec<ReplicaTarget>,
 }
 
-/// Select the adaptive `SlabErasureProfile` from cluster node health:
+/// Select the adaptive [`ErasureProfile`] from cluster node health:
 /// - `N == 1`: `Single` (`1x` local slab, `q = 1`)
 /// - `N == 2`: `RS(1, 1)` mirror (`q = 2`)
 /// - `N == 3`: `RS(2, 1)` (`1.5x` disk), auto-degrading to `RS(1, 1)` (`q = 2/2`)
@@ -28,34 +31,31 @@ pub struct SlabPlacementPlan {
 /// - `N == 6..=9`: `RS(4, 2)`
 /// - `N == 10..=15`: `RS(8, 2)`
 /// - `N >= 16`: `LRC(12, 2, 2)`
-pub const fn select_erasure_profile(
-    total_nodes: usize,
-    healthy_nodes: usize,
-) -> Option<SlabErasureProfile> {
+pub const fn select_profile(total_nodes: usize, healthy_nodes: usize) -> Option<ErasureProfile> {
     match healthy_nodes {
         0 => None,
-        1 => Some(SlabErasureProfile::Single),
-        2 => Some(SlabErasureProfile::RS_1_1),
+        1 => Some(ErasureProfile::Single),
+        2 => Some(ErasureProfile::RS_1_1),
         3..=5 => {
             let _ = total_nodes;
-            Some(SlabErasureProfile::RS_2_1)
+            Some(ErasureProfile::RS_2_1)
         }
-        6..=9 => Some(SlabErasureProfile::RS_4_2),
-        10..=15 => Some(SlabErasureProfile::RS_8_2),
-        _ => Some(SlabErasureProfile::LRC_12_2_2),
+        6..=9 => Some(ErasureProfile::RS_4_2),
+        10..=15 => Some(ErasureProfile::RS_8_2),
+        _ => Some(ErasureProfile::LRC_12_2_2),
     }
 }
 
 /// Plan a slab segment's shard placement, pinning systematic `Shard 0` deterministically
 /// to the partition Primary replica (`PrimaryAffinity` or explicit `primary_hint`) and
 /// selecting remaining shards via `ClusterMap` across disjoint failure domains.
-pub fn plan_slab_placement(
+pub fn plan_placement(
     slab_id: SlabId,
     targets: &[ReplicaTarget],
     cluster_map: Option<&ClusterMap>,
     primary_hint: Option<ReplicaId>,
     fault_tolerance: usize,
-) -> Result<SlabPlacementPlan> {
+) -> Result<PlacementPlan> {
     if targets.is_empty() {
         return Err(Error::InvalidArgument(
             "SlabFabric requires at least one placement target".into(),
@@ -89,7 +89,7 @@ pub fn plan_slab_placement(
         ));
     }
 
-    let profile = select_erasure_profile(all_nodes.len(), healthy_nodes.len())
+    let profile = select_profile(all_nodes.len(), healthy_nodes.len())
         .ok_or_else(|| Error::ResourceExhausted("zero healthy nodes for slab placement".into()))?;
     let total_shards = profile.total_shards();
     let write_quorum = profile.write_quorum(fault_tolerance);
@@ -102,8 +102,8 @@ pub fn plan_slab_placement(
     if total_shards > 1 {
         let mut exclude = BTreeSet::new();
         exclude.insert(shard_0.replica);
-        let mut used_nodes = BTreeSet::new();
-        used_nodes.insert(shard_0.node.clone());
+        let mut used_nodes: HashSet<&str> = HashSet::with_capacity(total_shards);
+        used_nodes.insert(shard_0.node.as_str());
 
         let owned_map;
         let map = match cluster_map {
@@ -120,7 +120,7 @@ pub fn plan_slab_placement(
         let indices = map.select_target_indices(
             key,
             remaining_needed,
-            super::format::SLAB_STRIPE_ALIGN_BYTES as u64,
+            SLAB_STRIPE_ALIGN_BYTES as u64,
             &policy,
             &exclude,
         )?;
@@ -132,11 +132,9 @@ pub fn plan_slab_placement(
             let Some(&cand) = healthy_targets.iter().find(|t| t.replica == cand_id) else {
                 continue;
             };
-            if used_nodes.contains(&cand.node) {
-                continue;
+            if used_nodes.insert(cand.node.as_str()) {
+                chosen.push(cand.clone());
             }
-            used_nodes.insert(cand.node.clone());
-            chosen.push(cand.clone());
         }
 
         if chosen.len() < total_shards {
@@ -145,8 +143,7 @@ pub fn plan_slab_placement(
                 if chosen.len() == total_shards {
                     break;
                 }
-                if !used_nodes.contains(&cand.node) {
-                    used_nodes.insert(cand.node.clone());
+                if used_nodes.insert(cand.node.as_str()) {
                     chosen.push(cand.clone());
                 }
             }
@@ -165,19 +162,19 @@ pub fn plan_slab_placement(
     let shards = chosen
         .iter()
         .enumerate()
-        .map(|(idx, target)| SlabShardLocation {
-            shard_index: idx as u8,
-            replica_id: target.replica.0,
-            node_id: target.node.clone(),
+        .map(|(idx, target)| ShardLoc {
+            index: idx as u8,
+            replica: target.replica.0,
+            node: target.node.clone(),
         })
         .collect();
-    let location = Arc::new(SlabLocation {
+    let location = Arc::new(SlabLoc {
         slab_id,
-        primary_shard_0_node: chosen[0].node.clone(),
-        primary_shard_0_replica: chosen[0].replica.0,
+        primary_node: chosen[0].node.clone(),
+        primary_replica: chosen[0].replica.0,
         shards,
     });
-    Ok(SlabPlacementPlan {
+    Ok(PlacementPlan {
         profile,
         write_quorum,
         location,

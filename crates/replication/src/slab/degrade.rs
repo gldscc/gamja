@@ -3,32 +3,32 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    format::{SlabErasureProfile, SlabStripeHeader},
+    format::{ErasureProfile, StripeHeader},
     packer::{PackedStripe, StripePacker},
     store::{SlabFabric, resolve_cluster_map},
-    stripe_writer::{StripeWriteFailure, write_packed_stripe_inner},
-    topology::{SlabPlacementPlan, plan_slab_placement},
+    topology::{PlacementPlan, plan_placement},
+    writer::{StripeRecord, StripeWriteFailure, write_packed_stripe_inner},
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{ContentId, ExtentPtr, SlabId},
+    slab::{ExtentPtr, SlabId},
 };
 use model::Result;
 use placement::{ClusterMap, replication::ReplicaTarget};
 use std::sync::{Arc, atomic::Ordering};
 
+pub(super) type StripeCommitOutput = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+
 impl SlabFabric {
-    pub(super) fn remap_to_fresh_slab_and_commit(
+    pub(super) fn remap_to_fresh_slab(
         &self,
         packed: PackedStripe,
-        ref_counts: &[(ContentId, u64)],
         epoch: u64,
-    ) -> Result<Vec<ExtentPtr>> {
+    ) -> Result<StripeCommitOutput> {
         let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
         let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
         let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
         let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
-        let remapped_extents = remapped.extents.clone();
         match write_packed_stripe_inner(
             remapped,
             &new_plan,
@@ -36,10 +36,8 @@ impl SlabFabric {
             &self.transport,
             &self.directory,
         ) {
-            Ok(record) => {
-                self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
-            }
-            Err(failure) => self.degrade_and_commit(failure, ref_counts, epoch),
+            Ok(out) => Ok(out),
+            Err(failure) => self.degrade_write_failure(failure, epoch),
         }
     }
 
@@ -47,7 +45,7 @@ impl SlabFabric {
         &self,
         slab_id: SlabId,
         failed_replicas: &[ReplicaId],
-    ) -> Result<(Vec<ReplicaTarget>, Option<ClusterMap>, SlabPlacementPlan)> {
+    ) -> Result<(Vec<ReplicaTarget>, Option<ClusterMap>, PlacementPlan)> {
         let (mut candidate_targets, primary_hint, fault_tolerance) = {
             let cfg = self.config.read();
             (cfg.targets.clone(), cfg.primary_hint, cfg.fault_tolerance)
@@ -58,7 +56,7 @@ impl SlabFabric {
             }
         }
         let candidate_map = resolve_cluster_map(&candidate_targets, None)?;
-        let plan = plan_slab_placement(
+        let plan = plan_placement(
             slab_id,
             &candidate_targets,
             candidate_map.as_ref(),
@@ -68,12 +66,11 @@ impl SlabFabric {
         Ok((candidate_targets, candidate_map, plan))
     }
 
-    pub(super) fn degrade_and_commit(
+    pub(super) fn degrade_write_failure(
         &self,
         failure: StripeWriteFailure,
-        ref_counts: &[(ContentId, u64)],
         epoch: u64,
-    ) -> Result<Vec<ExtentPtr>> {
+    ) -> Result<StripeCommitOutput> {
         if failure.failed_replicas.is_empty() {
             return Err(failure.error);
         }
@@ -108,15 +105,14 @@ impl SlabFabric {
         }
 
         let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-        let remapped_extents = remapped.extents.clone();
-        let record = match write_packed_stripe_inner(
+        match write_packed_stripe_inner(
             remapped,
             &new_plan,
             epoch,
             &self.transport,
             &self.directory,
         ) {
-            Ok(record) => record,
+            Ok(out) => Ok(out),
             Err(f) => {
                 if !f.failed_replicas.is_empty()
                     && let Err(plan_err) =
@@ -124,17 +120,16 @@ impl SlabFabric {
                 {
                     return Err(plan_err);
                 }
-                return Err(f.error);
+                Err(f.error)
             }
-        };
-        self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
+        }
     }
 }
 
 fn remap_packed_stripe(
     mut packed: PackedStripe,
     new_slab_id: SlabId,
-    new_profile: SlabErasureProfile,
+    new_profile: ErasureProfile,
 ) -> Result<PackedStripe> {
     let old_header = packed.header;
     let payload_len = old_header.payload_bytes as usize;
@@ -147,8 +142,8 @@ fn remap_packed_stripe(
         ext.slab_id = new_slab_id;
         ext.byte_offset -= old_logical_offset;
     }
-    packed.header = SlabStripeHeader {
-        version: SlabStripeHeader::VERSION,
+    packed.header = StripeHeader {
+        version: StripeHeader::VERSION,
         slab_id: new_slab_id,
         stripe_index: 0,
         logical_offset: 0,
@@ -156,7 +151,6 @@ fn remap_packed_stripe(
         padded_stripe_bytes,
         shard_bytes,
         profile: new_profile,
-        payload_digest: old_header.payload_digest,
     };
     Ok(packed)
 }

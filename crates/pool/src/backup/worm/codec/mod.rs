@@ -66,7 +66,7 @@ mod tests {
     use super::*;
     use contracts::{
         security_shield::{WormLockRecord, WormLockTarget},
-        slab::{ContentId, SlabCodec, SlabId},
+        slab::{Codec, ContentId, SlabId},
     };
     use model::{
         ChunkId, DatasetId, Error, OperationId, Result,
@@ -159,7 +159,7 @@ mod tests {
                     byte_offset: 0,
                     stored_len: 16_384,
                     raw_len: 32_768,
-                    codec: SlabCodec::Zstd,
+                    codec: Codec::Zstd,
                     delta_base: None,
                 },
                 ExtentPtr {
@@ -168,7 +168,7 @@ mod tests {
                     byte_offset: 16_384,
                     stored_len: 16_384,
                     raw_len: 32_768,
-                    codec: SlabCodec::Zstd,
+                    codec: Codec::Zstd,
                     delta_base: None,
                 },
             ],

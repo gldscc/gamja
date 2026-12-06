@@ -3,129 +3,157 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    cas::{BasePinGuard, CasIndex},
-    codec::{EncodedChunk, encode_chunk, is_all_zero},
+    cas::{BasePin, CasIndex},
+    codec::{DeltaIndex, EncodedChunk, encode_chunk, is_all_zero},
     packer::{PackedStripe, StagedChunk},
     store::SlabFabric,
 };
 use bytes::Bytes;
-use contracts::slab::{ContentId, ExtentPtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabPort};
-use model::{Error, Result, cdc::SuperFeatureSketch, exec::global_fanout_pool};
+use contracts::slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabPort};
+use model::{Error, Result, cdc::Sketch, exec::global_fanout_pool};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 struct UniqueBatchChunk<'a> {
     raw: &'a [u8],
-    sketch: SuperFeatureSketch,
+    sketch: Sketch,
     cid: ContentId,
-    ref_delta: u64,
+    ref_delta: u32,
+    hit_slots: Option<(usize, usize)>,
+}
+
+enum OrderSlot {
+    Zero(ExtentPtr),
+    Unique(usize),
 }
 
 struct PreEncodedChunk {
+    unique_idx: usize,
     cid: ContentId,
-    ref_delta: u64,
-    sketch: SuperFeatureSketch,
+    ref_delta: u32,
+    sketch: Sketch,
     raw_for_base: Option<Bytes>,
     encoded: EncodedChunk,
-    _base_guard: Option<BasePinGuard>,
+    _base_guard: Option<BasePin>,
+}
+
+struct MissArenaJob {
+    arena: Bytes,
+    offset: usize,
+    len: usize,
+    unique_idx: usize,
+    sketch: Sketch,
+    cid: ContentId,
+    ref_delta: u32,
 }
 
 impl SlabFabric {
-    pub(super) fn put_chunks_batch(
-        &self,
-        chunks: &[(&[u8], SuperFeatureSketch)],
-    ) -> Result<Vec<ExtentPtr>> {
+    pub(super) fn put_chunks_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
-        for &(raw, _) in chunks {
-            if raw.is_empty() || raw.len() > MAX_SLAB_CHUNK_BYTES as usize {
-                return Err(Error::InvalidArgument(
-                    "chunk length must be 1..=MAX_SLAB_CHUNK_BYTES".into(),
-                ));
-            }
-        }
 
-        // Stage A/B: Single-pass BLAKE3 + upfront intra-batch deduplication (`SF-2`, `SF-3`).
+        // Stage A/B (`C-1`): Single fused pass: bounds -> `is_all_zero` (0 BLAKE3) ->
+        // `ContentId::from_bytes` -> intra-batch dedup -> `cas.pin_n`.
         let mut unique_items: Vec<UniqueBatchChunk<'_>> = Vec::with_capacity(chunks.len());
         let mut seen: HashMap<ContentId, usize> = HashMap::with_capacity(chunks.len());
-        let mut order: Vec<usize> = Vec::with_capacity(chunks.len());
-        for &(raw, sketch) in chunks {
-            let cid = CasIndex::hash_plaintext(raw);
-            if let Some(&idx) = seen.get(&cid) {
-                unique_items[idx].ref_delta = unique_items[idx].ref_delta.saturating_add(1);
-                order.push(idx);
-            } else {
-                let idx = unique_items.len();
-                seen.insert(cid, idx);
-                unique_items.push(UniqueBatchChunk {
-                    raw,
-                    sketch,
-                    cid,
-                    ref_delta: 1,
-                });
-                order.push(idx);
-            }
-        }
-
-        let max_slab_bytes = self.effective_max_slab_bytes();
-        let mut resolved: Vec<Option<ExtentPtr>> = vec![None; unique_items.len()];
+        let mut order: Vec<OrderSlot> = Vec::with_capacity(chunks.len());
+        let mut resolved: Vec<Option<ExtentPtr>> = Vec::with_capacity(chunks.len());
         let mut pinned_hits: Vec<(ContentId, u64)> = Vec::new();
         let mut rollback_pins: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut miss_indices: Vec<usize> = Vec::new();
 
-        for (idx, item) in unique_items.iter().enumerate() {
-            if is_all_zero(item.raw) {
+        for &(raw, sketch) in chunks {
+            if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
+                self.rollback_pinned(&rollback_pins);
+                return Err(Error::InvalidArgument(
+                    "chunk length must be 1..=MAX_CHUNK_BYTES".into(),
+                ));
+            }
+            if is_all_zero(raw) {
                 self.record_zero_extent();
-                resolved[idx] = Some(ExtentPtr::zero(item.raw.len() as u32));
+                order.push(OrderSlot::Zero(ExtentPtr::zero(raw.len() as u32)));
                 continue;
             }
-            if let Some(hit) = self.cas.lookup_live_and_pin_n(item.cid, item.ref_delta) {
-                pinned_hits.push((item.cid, item.ref_delta));
-                rollback_pins.push((hit, item.ref_delta));
-                resolved[idx] = Some(hit);
+            let cid = ContentId::from_bytes(raw);
+            if let Some(&u_idx) = seen.get(&cid) {
+                unique_items[u_idx].ref_delta = unique_items[u_idx].ref_delta.saturating_add(1);
+                if let Some((pin_idx, rb_idx)) = unique_items[u_idx].hit_slots {
+                    if self.cas.pin_n(cid, 1).is_some() {
+                        pinned_hits[pin_idx].1 += 1;
+                        rollback_pins[rb_idx].1 += 1;
+                    } else {
+                        let (ptr, count) = rollback_pins[rb_idx];
+                        for _ in 0..count {
+                            let _ = self.cas.release(&ptr);
+                        }
+                        rollback_pins[rb_idx].1 = 0;
+                        pinned_hits[pin_idx].1 = 0;
+                        unique_items[u_idx].hit_slots = None;
+                        resolved[u_idx] = None;
+                        miss_indices.push(u_idx);
+                    }
+                }
+                order.push(OrderSlot::Unique(u_idx));
                 continue;
             }
-            miss_indices.push(idx);
+            let u_idx = unique_items.len();
+            seen.insert(cid, u_idx);
+            let hit_slots = if let Some(hit) = self.cas.pin_n(cid, 1) {
+                let pin_idx = pinned_hits.len();
+                pinned_hits.push((cid, 1));
+                let rb_idx = rollback_pins.len();
+                rollback_pins.push((hit, 1));
+                resolved.push(Some(hit));
+                Some((pin_idx, rb_idx))
+            } else {
+                resolved.push(None);
+                miss_indices.push(u_idx);
+                None
+            };
+            unique_items.push(UniqueBatchChunk {
+                raw,
+                sketch,
+                cid,
+                ref_delta: 1,
+                hit_slots,
+            });
+            order.push(OrderSlot::Unique(u_idx));
         }
+        pinned_hits.retain(|&(_, count)| count > 0);
+        rollback_pins.retain(|&(_, count)| count > 0);
 
         if miss_indices.is_empty() {
-            if let Some(log) = &self.meta_log
-                && let Err(err) = log.record_pins(&pinned_hits)
+            if !pinned_hits.is_empty()
+                && let Some(wal) = &self.wal
+                && let Err(err) = wal.record_pins(&pinned_hits)
             {
-                self.rollback_pinned_and_committed(&rollback_pins);
+                self.rollback_pinned(&rollback_pins);
                 return Err(err);
             }
-            return order
-                .into_iter()
-                .map(|idx| {
-                    resolved[idx]
-                        .ok_or_else(|| Error::backend_message("missing resolved ExtentPtr"))
-                })
-                .collect();
+            return collect_order_results(order, &resolved);
         }
 
-        // Stage C (`SF-1` + `SF-4`): Parallel pre-encoding outside `packer` lock.
+        // Stage C (`C-2`): Parallel pre-encoding outside `packer` lock with 0-or-1 arena alloc.
+        let max_slab_bytes = self.effective_max_slab_bytes();
         let epoch_at_probe = self.cas.epoch();
         let pre_encoded = match self.pre_encode_misses(&unique_items, &miss_indices) {
             Ok(v) => v,
             Err(err) => {
-                self.rollback_pinned_and_committed(&rollback_pins);
+                self.rollback_pinned(&rollback_pins);
                 return Err(err);
             }
         };
 
-        // Stage D1: `< 200 ns` `packer.lock()` purely to stage `StagedChunk` bytes into `PackedStripe`s.
+        // Stage D1 (`C-3`, `C-4`): Consume `pre_encoded` by value (0 clones), carry `(unique_idx, refs)`.
         let mut packed_stripes: Vec<PackedStripe> = Vec::new();
-        let mut ref_counts: Vec<(ContentId, u64)> = Vec::with_capacity(pre_encoded.len());
-        let mut pending_bases: Vec<(SuperFeatureSketch, ContentId, Bytes)> = Vec::new();
+        let mut pending_bases: Vec<(usize, Sketch, Bytes)> = Vec::new();
         let stage_res: Result<()> = {
             let mut packer = self.packer.lock();
             let stage_inner = (|| -> Result<()> {
-                for item in &pre_encoded {
-                    ref_counts.push((item.cid, item.ref_delta));
-                    match &item.encoded {
+                for item in pre_encoded {
+                    match item.encoded {
                         EncodedChunk::Zero { raw_len } => {
-                            resolved[seen[&item.cid]] = Some(ExtentPtr::zero(*raw_len));
+                            resolved[item.unique_idx] = Some(ExtentPtr::zero(raw_len));
                         }
                         EncodedChunk::Payload {
                             codec,
@@ -139,14 +167,16 @@ impl SlabFabric {
                             self.enforce_slab_capacity(max_slab_bytes, projected)?;
                             let staged = StagedChunk {
                                 content_id: item.cid,
-                                codec: *codec,
-                                raw_len: *raw_len,
+                                codec,
+                                raw_len,
                                 stored_len,
-                                delta_base: *delta_base,
-                                stored_bytes: stored_bytes.clone(),
+                                delta_base,
+                                stored_bytes,
+                                unique_idx: item.unique_idx as u32,
+                                refs: item.ref_delta,
                             };
-                            if let Some(raw_bytes) = &item.raw_for_base {
-                                pending_bases.push((item.sketch, item.cid, raw_bytes.clone()));
+                            if let Some(raw_bytes) = item.raw_for_base {
+                                pending_bases.push((item.unique_idx, item.sketch, raw_bytes));
                             }
                             let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
                             if let Some(packed) = packer.push_chunk(staged, plan.profile)? {
@@ -166,55 +196,35 @@ impl SlabFabric {
             stage_inner
         };
         if let Err(err) = stage_res {
-            self.rollback_pinned_and_committed(&rollback_pins);
+            self.rollback_pinned(&rollback_pins);
             return Err(err);
         }
 
-        // Stage D2: Lock-free EC + `:7000` fanout + coalesced WAL outside `packer` lock.
+        // Stage D2: Parallel EC + per-peer `append_batch` + single `MetaWal` commit.
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
-        let commit_res: Result<()> = (|| {
-            if let Some(log) = &self.meta_log {
-                log.record_pins(&pinned_hits)?;
-            }
-            for packed in packed_stripes {
-                let flushed =
-                    self.commit_packed_stripe(packed, &ref_counts, epoch_at_probe, max_slab_bytes)?;
-                for ptr in flushed {
-                    let idx = seen[&ptr.content_id];
-                    let refs = unique_items[idx].ref_delta;
-                    committed_ptrs.push((ptr, refs));
-                    resolved[idx] = Some(ptr);
-                }
-            }
-            if let Some(log) = &self.meta_log {
-                log.checkpoint_if_needed(&self.directory, &self.cas)?;
-            }
-            Ok(())
-        })();
-
+        let commit_res = self.commit_packed_stripes_batch(
+            packed_stripes,
+            &pinned_hits,
+            epoch_at_probe,
+            max_slab_bytes,
+            &mut resolved,
+            &mut committed_ptrs,
+        );
         if let Err(err) = commit_res {
-            self.rollback_pinned_and_committed(&rollback_pins);
-            self.rollback_pinned_and_committed(&committed_ptrs);
+            self.rollback_pinned(&rollback_pins);
+            self.rollback_pinned(&committed_ptrs);
             return Err(err);
         }
 
-        for (sketch, cid, raw_bytes) in pending_bases {
-            if let Some(&idx) = seen.get(&cid)
-                && let Some(ptr) = resolved[idx]
-                && let Some(base_ptr) = ptr.try_as_delta_base()
+        for (unique_idx, sketch, raw_bytes) in pending_bases {
+            if let Some(ptr) = resolved[unique_idx]
+                && let Some(base_ptr) = ptr.as_base()
             {
-                self.sf_index.insert_base(sketch, base_ptr, raw_bytes);
+                self.delta_index.insert_base(sketch, base_ptr, raw_bytes);
             }
         }
 
-        let mut out = Vec::with_capacity(order.len());
-        for idx in order {
-            let ptr = resolved[idx].ok_or_else(|| {
-                Error::backend_message("missing ExtentPtr after SlabFabric stripe flush")
-            })?;
-            out.push(ptr);
-        }
-        Ok(out)
+        collect_order_results(order, &resolved)
     }
 
     fn pre_encode_misses(
@@ -223,57 +233,117 @@ impl SlabFabric {
         miss_indices: &[usize],
     ) -> Result<Vec<PreEncodedChunk>> {
         if miss_indices.len() == 1 {
-            let item = &unique_items[miss_indices[0]];
+            let unique_idx = miss_indices[0];
+            let item = &unique_items[unique_idx];
             return Ok(vec![encode_with_base_pin(
-                Bytes::copy_from_slice(item.raw),
+                item.raw,
+                unique_idx,
                 item.sketch,
                 item.cid,
                 item.ref_delta,
-                &self.sf_index,
+                &self.delta_index,
                 &self.cas,
             )?]);
         }
 
-        let jobs: Vec<(Bytes, SuperFeatureSketch, ContentId, u64)> = miss_indices
+        let total_bytes: usize = miss_indices
             .iter()
-            .map(|&idx| {
-                let item = &unique_items[idx];
-                (
-                    Bytes::copy_from_slice(item.raw),
-                    item.sketch,
-                    item.cid,
-                    item.ref_delta,
-                )
-            })
+            .map(|&idx| unique_items[idx].raw.len())
+            .sum();
+        let mut buf = Vec::with_capacity(total_bytes);
+        let mut spans = Vec::with_capacity(miss_indices.len());
+        for &unique_idx in miss_indices {
+            let item = &unique_items[unique_idx];
+            let offset = buf.len();
+            buf.extend_from_slice(item.raw);
+            spans.push((
+                offset,
+                item.raw.len(),
+                unique_idx,
+                item.sketch,
+                item.cid,
+                item.ref_delta,
+            ));
+        }
+        let arena = Bytes::from(buf);
+        let jobs: Vec<MissArenaJob> = spans
+            .into_iter()
+            .map(
+                |(offset, len, unique_idx, sketch, cid, ref_delta)| MissArenaJob {
+                    arena: arena.clone(),
+                    offset,
+                    len,
+                    unique_idx,
+                    sketch,
+                    cid,
+                    ref_delta,
+                },
+            )
             .collect();
-        let sf_index = Arc::clone(&self.sf_index);
+        drop(arena);
+
+        let delta_index = Arc::clone(&self.delta_index);
         let cas = Arc::clone(&self.cas);
-        let results = global_fanout_pool().map(jobs, move |(raw, sketch, cid, ref_delta)| {
-            encode_with_base_pin(raw, sketch, cid, ref_delta, &sf_index, &cas)
+        let results = global_fanout_pool().map(jobs, move |job| {
+            let raw = &job.arena[job.offset..job.offset + job.len];
+            encode_with_base_pin(
+                raw,
+                job.unique_idx,
+                job.sketch,
+                job.cid,
+                job.ref_delta,
+                &delta_index,
+                &cas,
+            )
         })?;
         results.into_iter().collect()
     }
 
-    fn rollback_pinned_and_committed(&self, ptrs: &[(ExtentPtr, u64)]) {
+    fn rollback_pinned(&self, ptrs: &[(ExtentPtr, u64)]) {
+        if ptrs.is_empty() {
+            return;
+        }
+        let mut flat = Vec::new();
         for &(ptr, refs) in ptrs {
             for _ in 0..refs {
-                let _ = self.release_extent(&ptr);
+                flat.push(ptr);
             }
+        }
+        if !flat.is_empty() {
+            let _ = self.release_batch(&flat);
         }
     }
 }
 
+fn collect_order_results(
+    order: Vec<OrderSlot>,
+    resolved: &[Option<ExtentPtr>],
+) -> Result<Vec<ExtentPtr>> {
+    let mut out = Vec::with_capacity(order.len());
+    for slot in order {
+        let ptr = match slot {
+            OrderSlot::Zero(p) => p,
+            OrderSlot::Unique(idx) => resolved[idx].ok_or_else(|| {
+                Error::backend_message("missing ExtentPtr after SlabFabric stripe flush")
+            })?,
+        };
+        out.push(ptr);
+    }
+    Ok(out)
+}
+
 fn encode_with_base_pin(
-    raw: Bytes,
-    sketch: SuperFeatureSketch,
+    raw: &[u8],
+    unique_idx: usize,
+    sketch: Sketch,
     cid: ContentId,
-    ref_delta: u64,
-    sf_index: &super::codec::SuperFeatureIndex,
+    ref_delta: u32,
+    delta_index: &DeltaIndex,
     cas: &Arc<CasIndex>,
 ) -> Result<PreEncodedChunk> {
-    let guard_slot: RefCell<Option<BasePinGuard>> = RefCell::new(None);
-    let encoded = encode_chunk(&raw, sketch, sf_index, |base_ptr| {
-        if let Some(guard) = CasIndex::try_pin_live_base_owned(cas, base_ptr.content_id) {
+    let guard_slot: RefCell<Option<BasePin>> = RefCell::new(None);
+    let encoded = encode_chunk(raw, sketch, delta_index, |base_ptr| {
+        if let Some(guard) = CasIndex::pin_base(cas, base_ptr.content_id) {
             *guard_slot.borrow_mut() = Some(guard);
             true
         } else {
@@ -289,13 +359,14 @@ fn encode_with_base_pin(
     };
     let raw_for_base = match &encoded {
         EncodedChunk::Payload {
-            codec: SlabCodec::Zstd,
+            codec: Codec::Zstd,
             delta_base: None,
             ..
-        } if raw.len() >= 4096 && sketch != SuperFeatureSketch::ZERO => Some(raw),
+        } if raw.len() >= 4096 && sketch != Sketch::ZERO => Some(Bytes::copy_from_slice(raw)),
         _ => None,
     };
     Ok(PreEncodedChunk {
+        unique_idx,
         cid,
         ref_delta,
         sketch,

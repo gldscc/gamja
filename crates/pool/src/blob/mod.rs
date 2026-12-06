@@ -27,7 +27,7 @@ use model::{
 };
 use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
-use replication::slab::{LocalSlabTransport, SlabFabric, SlabFabricConfig};
+use replication::slab::{LocalTransport, SlabConfig, SlabFabric};
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
 use std::{
@@ -137,7 +137,7 @@ fn default_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathB
 
 fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result<Arc<SlabFabric>> {
     let root = default_slab_root(store, approval_dir)?;
-    let transport = Arc::new(LocalSlabTransport::open(&root)?);
+    let transport = Arc::new(LocalTransport::open(&root)?);
     let capacity_bytes = store
         .stats()?
         .devices
@@ -162,7 +162,7 @@ fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result
         draining: false,
         unhealthy: false,
     };
-    let mut cfg = SlabFabricConfig::new(vec![target]);
+    let mut cfg = SlabConfig::new(vec![target]);
     cfg.fault_tolerance = 0;
     cfg.cache_budget_bytes = store.limits().cache_bytes;
     cfg.volume_store = Some(Arc::clone(store));

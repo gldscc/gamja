@@ -9,7 +9,7 @@ use super::{
     stage::transaction_stage,
 };
 use contracts::slab::ExtentPtr;
-use model::{ChunkId, Error, PreparedReceipt, Result, cdc::SuperFeatureSketch};
+use model::{ChunkId, Error, PreparedReceipt, Result, cdc::Sketch};
 use volume::{Transaction, budget::MemoryLease};
 
 enum ClonePlan {
@@ -45,7 +45,7 @@ impl NativeBlob {
                     .into_iter()
                     .map(|ptr| Chunk {
                         hash: ChunkId(ptr.content_id.0),
-                        sketch: SuperFeatureSketch::ZERO,
+                        sketch: Sketch::ZERO,
                         logical: ptr.raw_len,
                         payload: None,
                         journal: None,
@@ -79,7 +79,7 @@ impl NativeBlob {
         release_extents(self.inner.slab.as_ref(), ptrs);
     }
 
-    /// Concatenate verified [`PreparedReceipt`] manifests in order via `pin_extent` +
+    /// Concatenate verified [`PreparedReceipt`] manifests in order via `pin_batch` +
     /// `write_manifest` without reading or recompressing any payload bytes (`SF-51` / `SF-64`).
     pub fn compose_receipts_kv(
         &self,
@@ -134,22 +134,19 @@ impl NativeBlob {
                 },
             );
         }
-        pinned_out.reserve(ptrs.len());
-        for ptr in &ptrs {
-            self.inner.slab.pin_extent(ptr)?;
-            pinned_out.push(*ptr);
-        }
+        let pinned = self.inner.slab.pin_batch(&ptrs)?;
+        pinned_out.extend_from_slice(&pinned);
         let mut next = identity::counter(tx)?;
         let operation = identity::choose(tx, dataset, &mut next)?;
-        write_manifest(tx, dataset, operation, 0, &ptrs)?;
+        write_manifest(tx, dataset, operation, 0, &pinned)?;
         let hash =
-            merkle_digest_for_chunks(ptrs.iter().map(|p| (ChunkId(p.content_id.0), p.raw_len)));
+            merkle_digest_for_chunks(pinned.iter().map(|p| (ChunkId(p.content_id.0), p.raw_len)));
         let stage = Stage {
             kind: StageKind::Committed,
             merkle_digest: true,
             epoch: 2,
             logical: total_logical,
-            chunks: ptrs.len() as u64,
+            chunks: pinned.len() as u64,
             hash,
             shared: None,
         };

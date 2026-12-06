@@ -81,12 +81,13 @@ impl Drop for SavepointGuard<'_> {
         self.tx
             .touched_vec_deltas
             .truncate(sp.touched_vec_deltas_len);
-        for ptr in self
+        let drained: Vec<_> = self
             .tx
             .pending_slab_commits
             .drain(sp.pending_slab_commits_len..)
-        {
-            let _ = self.tx.slab_port.release_extent(&ptr);
+            .collect();
+        if !drained.is_empty() {
+            let _ = self.tx.slab_port.release_batch(&drained);
         }
         self.tx
             .pending_slab_releases
