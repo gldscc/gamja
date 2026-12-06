@@ -18,8 +18,6 @@ pub struct HookDispatcherConfig {
     pub max_backoff_ms: u64,
     pub request_timeout: Duration,
     pub circuit_breaker: CircuitBreakerConfig,
-    pub max_dlq_entries: usize,
-    pub max_delivery_history: usize,
     pub max_dedup_entries: usize,
     /// Explicitly opt in to loopback (`127.0.0.1` / `::1` / `localhost`) targets for local dev/tests.
     /// Must remain `false` in production.
@@ -34,8 +32,6 @@ impl Default for HookDispatcherConfig {
             max_backoff_ms: 2_000,
             request_timeout: Duration::from_secs(5),
             circuit_breaker: CircuitBreakerConfig::default(),
-            max_dlq_entries: 1024,
-            max_delivery_history: 2048,
             max_dedup_entries: DEFAULT_MAX_DEDUP_ENTRIES,
             allow_loopback: false,
         }

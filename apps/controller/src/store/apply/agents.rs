@@ -1,7 +1,8 @@
 use super::{ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS_TABLE,
+    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, PrimaryClaimOutcome, REPLICA_GROUPS_TABLE,
+    ReplicaTermPolicy,
     apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
     snapshot::SnapshotDelta,
@@ -12,7 +13,7 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
-use std::{cmp::Ordering, collections::HashSet};
+use std::collections::HashSet;
 
 pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
@@ -172,18 +173,31 @@ fn reconcile_primary_claim(
     reported_term: AuthorityTerm,
     record: &mut AgentRecord,
 ) -> model::Result<bool> {
-    match reported_term.cmp(&grp.term) {
-        Ordering::Less => {
-            // Returning stale-term Primary MUST NOT reclaim leadership in discovery;
-            // healthy surviving Followers at the previous term simply have not yet
-            // processed the incoming ClusterMapEpoch promotion.
-            fence_stale_primary(record);
+    let leader_is_follower = if reported_term == grp.term
+        && record.replica_id != grp.leader_replica
+        && grp.last_promotion_ms == 0
+    {
+        is_agent_follower(tx, grp.leader_replica)?
+    } else {
+        false
+    };
+    match ReplicaTermPolicy::evaluate_primary_claim(
+        grp,
+        record.replica_id,
+        record.role,
+        reported_term,
+        leader_is_follower,
+    ) {
+        PrimaryClaimOutcome::NotPrimary | PrimaryClaimOutcome::AcceptCurrentLeader => Ok(false),
+        PrimaryClaimOutcome::PromoteEqualTermHandoff => {
+            grp.leader_replica = record.replica_id;
+            Ok(true)
+        }
+        PrimaryClaimOutcome::DemoteRivalPrimary => {
+            record.role = ReplicaRole::Follower;
             Ok(false)
         }
-        Ordering::Equal => reconcile_equal_term_primary(tx, grp, record),
-        Ordering::Greater => {
-            // Self-chosen higher term claims via heartbeat cannot bump authoritative group term
-            // or steal leadership; fence/demote the rogue claim.
+        PrimaryClaimOutcome::FenceStaleOrRoguePrimary => {
             fence_stale_primary(record);
             Ok(false)
         }
@@ -196,22 +210,6 @@ fn fence_stale_primary(record: &mut AgentRecord) {
         st.role = ReplicaRole::Follower;
     }
     record.node_state = NodeState::Fenced;
-}
-
-fn reconcile_equal_term_primary(
-    tx: &kv::WriteTransaction<'_>,
-    grp: &mut ReplicaGroupRecord,
-    record: &mut AgentRecord,
-) -> model::Result<bool> {
-    if record.replica_id == grp.leader_replica {
-        return Ok(false);
-    }
-    if grp.last_promotion_ms == 0 && is_agent_follower(tx, grp.leader_replica)? {
-        grp.leader_replica = record.replica_id;
-        return Ok(true);
-    }
-    record.role = ReplicaRole::Follower;
-    Ok(false)
 }
 
 fn is_agent_follower(tx: &kv::WriteTransaction<'_>, replica_id: ReplicaId) -> model::Result<bool> {
@@ -228,11 +226,7 @@ fn bootstrap_replica_group(
     record: &AgentRecord,
     delta: &mut SnapshotDelta,
 ) -> model::Result<()> {
-    let init_term = if reported_term.0 == 0 {
-        AuthorityTerm(1)
-    } else {
-        reported_term
-    };
+    let init_term = ReplicaTermPolicy::bootstrap_term(reported_term);
     let members = collect_group_members(tx, gid, record.replica_id)?;
     let new_grp = ReplicaGroupRecord {
         group_id: gid,

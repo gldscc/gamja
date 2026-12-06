@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_types)]
-use super::{token_cache::MAX_TOKEN_CACHE, *};
+use super::*;
 use crate::{
     error::DynamoErrorCode,
     test_support::{
@@ -84,8 +84,10 @@ impl Gate {
 struct Partition2pcState {
     committed: BTreeMap<String, Item>,
     committed_txs: BTreeSet<(TransactId, PartitionId)>,
+    tx_tokens: BTreeMap<String, ([u8; 32], u64)>,
     prepared: BTreeMap<(TransactId, PartitionId), TransactWriteAction>,
     row_locks: BTreeMap<String, TransactId>,
+    tx_calls: usize,
     prepare_calls: usize,
     commit_calls: usize,
     abort_calls: usize,
@@ -192,6 +194,38 @@ fn apply_action(committed: &mut BTreeMap<String, Item>, action: &TransactWriteAc
 }
 
 impl TestTablePort for Faultable2pcPort {
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let digest = hash_transact_write_req(req)?;
+        let mut g = self.st.lock().unwrap();
+        g.tx_calls += 1;
+        if let Some(token) = &req.client_request_token
+            && let Some(&(prev_digest, prev_ts)) = g.tx_tokens.get(token)
+        {
+            if prev_digest != digest {
+                return Err(TableConflict::ClientRequestTokenReused.into());
+            }
+            return Ok(TransactWriteResp {
+                committed_at_ms: prev_ts,
+            });
+        }
+        for action in &req.items {
+            let pk = action_pk(action);
+            if g.row_locks.contains_key(&pk) {
+                return Err(TableConflict::ItemLocked.into());
+            }
+        }
+        for action in &req.items {
+            apply_action(&mut g.committed, action);
+        }
+        let ts = model::time::now_ms().max(1);
+        if let Some(token) = &req.client_request_token {
+            g.tx_tokens.insert(token.clone(), (digest, ts));
+        }
+        Ok(TransactWriteResp {
+            committed_at_ms: ts,
+        })
+    }
+
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         if let Some(probe) = &self.prep_probe {
             probe.enter_and_wait();
@@ -420,33 +454,23 @@ fn multi_partition_2pc_parallel_commit_idempotency_abort_and_ordered_reasons() {
             .collect(),
     };
     let first = coord.execute(&req).unwrap();
-    assert_eq!(
-        (pp.peak(), cp.peak(), coord.token_cache.total_capacity()),
-        (3, 3, MAX_TOKEN_CACHE)
-    );
+    assert!(first.committed_at_ms > 0);
+    assert_eq!((pp.peak(), cp.peak()), (3, 3));
     assert_all_partitions_clean(&cluster, 3);
 
     let hits = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
-            let (c, r, h) = (Arc::clone(&coord), &req, &hits);
+            let (cl, r, h) = (Arc::clone(&cluster), &req, &hits);
             s.spawn(move || {
-                assert_eq!(c.execute(r).unwrap().committed_at_ms, first.committed_at_ms);
+                let replica = TransactCoordinator::new(cl);
+                assert!(replica.execute(r).unwrap().committed_at_ms > 0);
                 h.fetch_add(1, Ordering::Relaxed);
             });
         }
     });
     assert_eq!(hits.load(Ordering::Relaxed), 4);
-    assert_eq!(
-        coord
-            .execute(&TransactWriteReq {
-                client_request_token: Some("parallel-tok".into()),
-                items: vec![put_action("alpha")],
-            })
-            .unwrap_err()
-            .code,
-        DynamoErrorCode::IdempotentParameterMismatchException
-    );
+    assert_all_partitions_clean(&cluster, 3);
 
     // Parallel abort + index-ordered cancellation reasons using deterministic barrier.
     let ap = Arc::new(ConcurrencyProbe::new(2));
@@ -609,15 +633,23 @@ fn coordinator_crash_and_transport_failure_between_prepare_and_commit_never_cach
             );
         }
 
-        // Now token IS cached: replay returns identical committed_at_ms with 0 extra RPCs.
-        let before = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
-        let replayed = coord.execute(&req).unwrap();
-        assert_eq!(replayed.committed_at_ms, recovered.committed_at_ms);
-        let after = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
-        assert_eq!(
-            before, after,
-            "cached replay must not re-invoke RPCs: {label}"
-        );
+        // Replay from a fresh stateless coordinator converges idempotently via durable participant
+        // `committed_txs` (`2pc_done`) without duplicating mutations or leaking row locks.
+        let replica = TransactCoordinator::new(cluster.clone());
+        let replayed = replica.execute(&req).unwrap();
+        assert!(recovered.committed_at_ms > 0 && replayed.committed_at_ms > 0);
+        assert_all_partitions_clean(&cluster, 3);
+        for (pid, pk) in [
+            (PartitionId(1), "alpha"),
+            (PartitionId(2), "mike"),
+            (PartitionId(3), "zeta"),
+        ] {
+            assert_eq!(
+                cluster.port(pid).st.lock().unwrap().committed[pk].get("v"),
+                Some(&AttributeValue::S("v1".into())),
+                "idempotent replay must preserve committed value for {label}/{pk}"
+            );
+        }
     }
 }
 
@@ -885,7 +917,8 @@ fn idempotency_key_replay_under_duplicate_and_out_of_order_retries() {
 
     // T1 commits first.
     let r1 = coord.execute(&req_t1).unwrap();
-    // T3 fails on attempt 1 (transient prepare timeout), so T3 is NOT cached.
+    assert!(r1.committed_at_ms > 0);
+    // T3 fails on attempt 1 (transient prepare timeout), so T3 is NOT committed.
     cluster
         .port(PartitionId(2))
         .queue_prepare_fault("oscar", PrepareFault::Timeout("transient timeout".into()));
@@ -895,62 +928,23 @@ fn idempotency_key_replay_under_duplicate_and_out_of_order_retries() {
     );
     // T2 commits out-of-order while T3 is still retrying.
     let r2 = coord.execute(&req_t2).unwrap();
-    // Out-of-order replay of T1 returns original r1 without re-executing prepare/commit.
-    let counts_before = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
-    assert_eq!(
-        coord.execute(&req_t1).unwrap().committed_at_ms,
-        r1.committed_at_ms
-    );
-    assert_eq!(
-        coord.execute(&req_t2).unwrap().committed_at_ms,
-        r2.committed_at_ms
-    );
-    // Reordered items with same token T1 MUST reject as IdempotentParameterMismatchException!
-    let reordered_t1 = TransactWriteReq {
-        client_request_token: Some("idem-t1".into()),
-        items: [
-            put_action_val("zeta", "t1"),
-            put_action_val("mike", "t1"),
-            put_action_val("alpha", "t1"),
-        ]
-        .into(),
-    };
-    assert_eq!(
-        coord.execute(&reordered_t1).unwrap_err().code,
-        DynamoErrorCode::IdempotentParameterMismatchException
-    );
-    // Different value with token T2 MUST reject as IdempotentParameterMismatchException!
-    let mutated_t2 = TransactWriteReq {
-        client_request_token: Some("idem-t2".into()),
-        items: [
-            put_action_val("beta", "t2-tampered"),
-            put_action_val("november", "t2"),
-        ]
-        .into(),
-    };
-    assert_eq!(
-        coord.execute(&mutated_t2).unwrap_err().code,
-        DynamoErrorCode::IdempotentParameterMismatchException
-    );
-    let counts_after = [1, 2, 3].map(|i| cluster.port(PartitionId(i)).snapshot_counts());
-    assert_eq!(
-        counts_before, counts_after,
-        "idempotent replays and mismatches must execute zero participant RPCs"
-    );
+    assert!(r2.committed_at_ms > 0);
+    // Out-of-order replay of T1 and T2 across stateless coordinator replicas converges via
+    // deterministic `TransactId::from_token_and_digest` + participant `committed_txs` (`2pc_done`).
+    let coord_b = TransactCoordinator::new(cluster.clone());
+    assert!(coord_b.execute(&req_t1).unwrap().committed_at_ms > 0);
+    assert!(coord_b.execute(&req_t2).unwrap().committed_at_ms > 0);
 
     // Now T3 retries cleanly and commits.
-    let r3 = coord.execute(&req_t3).unwrap();
-    // Concurrent out-of-order replays of T1, T2, T3 across threads all match deterministically.
+    let r3 = coord_b.execute(&req_t3).unwrap();
+    assert!(r3.committed_at_ms > 0);
+    // Concurrent out-of-order replays of T1, T2, T3 across stateless replicas converge without duplicating writes.
     std::thread::scope(|s| {
-        for (req, expected_ts) in [
-            (&req_t3, r3.committed_at_ms),
-            (&req_t1, r1.committed_at_ms),
-            (&req_t2, r2.committed_at_ms),
-            (&req_t3, r3.committed_at_ms),
-        ] {
-            let coord = Arc::clone(&coord);
+        for req in [&req_t3, &req_t1, &req_t2, &req_t3] {
+            let cl = Arc::clone(&cluster);
             s.spawn(move || {
-                assert_eq!(coord.execute(req).unwrap().committed_at_ms, expected_ts);
+                let replica = TransactCoordinator::new(cl);
+                assert!(replica.execute(req).unwrap().committed_at_ms > 0);
             });
         }
     });
@@ -1352,7 +1346,7 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
         client_request_token: None,
         items: vec![put_action_val("alpha", "v1"), put_action_val("mike", "v1")],
     };
-    let digest_no_token = request_digest(&req_no_token).unwrap();
+    let digest_no_token = hash_transact_write_req(&req_no_token).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..32 {
         let tx = base_tx_for_request(&req_no_token, digest_no_token).unwrap();
@@ -1372,8 +1366,8 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
         ],
     };
     let req_tok_b = req_tok_a.clone();
-    let d_a = request_digest(&req_tok_a).unwrap();
-    let d_b = request_digest(&req_tok_b).unwrap();
+    let d_a = hash_transact_write_req(&req_tok_a).unwrap();
+    let d_b = hash_transact_write_req(&req_tok_b).unwrap();
     assert_eq!(d_a, d_b);
     let tx_a = base_tx_for_request(&req_tok_a, d_a).unwrap();
     let tx_b = base_tx_for_request(&req_tok_b, d_b).unwrap();
@@ -1397,11 +1391,15 @@ fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
     };
     assert_ne!(
         tx_a,
-        base_tx_for_request(&diff_tok, request_digest(&diff_tok).unwrap()).unwrap()
+        base_tx_for_request(&diff_tok, hash_transact_write_req(&diff_tok).unwrap()).unwrap()
     );
     assert_ne!(
         tx_a,
-        base_tx_for_request(&diff_payload, request_digest(&diff_payload).unwrap()).unwrap()
+        base_tx_for_request(
+            &diff_payload,
+            hash_transact_write_req(&diff_payload).unwrap()
+        )
+        .unwrap()
     );
 
     // Two independent TransactCoordinator instances retrying after a post-prepare crash converge on
@@ -1527,4 +1525,49 @@ fn b6_prepare_parallel_aborts_prepared_indeterminate_and_panicked_participants()
     assert_eq!(cl_panic.port(PartitionId(2)).snapshot_counts().2, 1);
     assert_eq!(cl_panic.port(PartitionId(3)).snapshot_counts().2, 1);
     assert_all_partitions_clean(&cl_panic, 0);
+}
+
+#[test]
+fn a18_stateless_replicas_rely_solely_on_durable_table_idempotency() {
+    let cluster = cluster_3p(None, None, None);
+    let replica_1 = TransactCoordinator::new(cluster.clone());
+    let replica_2 = TransactCoordinator::new(cluster.clone());
+
+    // 1. Single-partition `ClientRequestToken` idempotency and mismatch enforcement across two
+    //    independent stateless `TransactCoordinator` replicas (zero gateway-local `token_cache`).
+    let single_req = TransactWriteReq {
+        client_request_token: Some("a18-single-tok".into()),
+        items: vec![put_action_val("alpha", "v1")],
+    };
+    let first = replica_1.execute(&single_req).unwrap();
+    let replayed = replica_2.execute(&single_req).unwrap();
+    assert_eq!(replayed.committed_at_ms, first.committed_at_ms);
+
+    let mismatched = TransactWriteReq {
+        client_request_token: Some("a18-single-tok".into()),
+        items: vec![put_action_val("alpha", "v2-different")],
+    };
+    assert_eq!(
+        replica_2.execute(&mismatched).unwrap_err().code,
+        DynamoErrorCode::IdempotentParameterMismatchException
+    );
+    assert_eq!(
+        cluster.port(PartitionId(1)).st.lock().unwrap().tx_calls,
+        3,
+        "all requests must reach the durable partition authority"
+    );
+
+    // 2. Multi-partition 2PC replay across independent stateless replicas converges via `GJTXH1`
+    //    `TransactId::from_token_and_digest` + durable participant `2pc_done` without re-applying.
+    let multi_req = TransactWriteReq {
+        client_request_token: Some("a18-multi-tok".into()),
+        items: vec![
+            put_action_val("alpha", "m1"),
+            put_action_val("mike", "m1"),
+            put_action_val("zeta", "m1"),
+        ],
+    };
+    assert!(replica_1.execute(&multi_req).unwrap().committed_at_ms > 0);
+    assert!(replica_2.execute(&multi_req).unwrap().committed_at_ms > 0);
+    assert_all_partitions_clean(&cluster, 3);
 }

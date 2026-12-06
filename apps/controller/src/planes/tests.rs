@@ -14,7 +14,6 @@ use contracts::{
         AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
     },
     controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus, TopologyDelta},
-    events::{CloudEvent, EventSeverity},
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
@@ -211,21 +210,9 @@ fn ephemeral_plane_absorbs_heartbeats_events_and_telemetry_with_zero_raft_wal_sy
         );
         runtime.record_alive(agent_rid, "agent-10", 20_000 + i);
     }
-    let evt_id = runtime.next_event_id("plane-test");
-    runtime.emit_event(CloudEvent::new(
-        evt_id,
-        "gamja-controller/ctrl-1",
-        "cluster.ephemeral_probe",
-        25_000,
-        "agent-10",
-        EventSeverity::Info,
-        serde_json::json!({"ok": true}),
-    ));
-
     assert_eq!(durable.store().wal_sync_count(), wal_before);
     assert_eq!(durable.store().raft_meta().revision, rev_before);
     assert_eq!(runtime.lease_count(), 1);
-    assert_eq!(runtime.list_events().len(), 1);
 
     let epoch_map = runtime.cluster_map_epoch(durable)?;
     assert_eq!(epoch_map.agents.len(), 1);
@@ -337,16 +324,6 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         peers: &[Arc<ControllerPeerConfig>],
     ) -> Vec<ControllerPeerStatus> {
         self.peers.build_statuses(local, peers)
-    }
-
-    fn next_event_id(&self, prefix: &str) -> String {
-        format!("{prefix}-spy")
-    }
-
-    fn emit_event(&self, _event: CloudEvent) {}
-
-    fn list_events(&self) -> Vec<CloudEvent> {
-        Vec::new()
     }
 
     fn watch_topology_delta(

@@ -14,7 +14,7 @@ use contracts::{
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::ReplicaId,
 };
-use model::{BoundedRing, Result, cache::ClockCache};
+use model::{Result, cache::ClockCache};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::BTreeMap,
@@ -23,45 +23,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-
-const MAX_EVENT_RING: usize = 1024;
-
-/// Thread-safe bounded ring buffer of canonical `CloudEvent`s emitted by controller subsystems.
-pub struct EventRing {
-    seq: AtomicU64,
-    events: Mutex<BoundedRing<CloudEvent>>,
-}
-
-impl Default for EventRing {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventRing {
-    pub fn new() -> Self {
-        Self {
-            seq: AtomicU64::new(1),
-            events: Mutex::new(BoundedRing::new(MAX_EVENT_RING)),
-        }
-    }
-
-    pub fn next_event_id(&self, prefix: &str) -> String {
-        let id = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{id}")
-    }
-
-    pub fn emit(&self, event: CloudEvent) {
-        if event.validate().is_err() {
-            return;
-        }
-        self.events.lock().push_back(event);
-    }
-
-    pub fn list(&self) -> Vec<CloudEvent> {
-        self.events.lock().snapshot()
-    }
-}
 
 /// Input describing a triggered gray-failure brake condition for latched event emission.
 pub struct GrayFailureBrakeNotice<'a> {
@@ -255,15 +216,6 @@ pub trait EphemeralControlPlane: Send + Sync {
         peers: &[Arc<ControllerPeerConfig>],
     ) -> Vec<ControllerPeerStatus>;
 
-    /// Allocate a monotonically unique ephemeral `CloudEvent` ID.
-    fn next_event_id(&self, prefix: &str) -> String;
-
-    /// Record a validated ephemeral `CloudEvent` in the bounded in-memory ring.
-    fn emit_event(&self, event: CloudEvent);
-
-    /// Snapshot recent ephemeral `CloudEvent`s.
-    fn list_events(&self) -> Vec<CloudEvent>;
-
     /// Compute an incremental `TopologyDelta` (or full `ClusterMapEpoch` fallback) by combining
     /// durable snapshot state with volatile agent liveness.
     fn watch_topology_delta(
@@ -306,9 +258,9 @@ const MAX_GRAY_FAILURE_BRAKE_LATCHES: usize = 4096;
 pub struct EphemeralRuntime {
     liveness: Arc<LivenessLeaseTable>,
     peer_health: PeerHealthTable,
-    events: Arc<EventRing>,
     hooks: Arc<ControllerHooks>,
     gray_failure_brakes: Mutex<ClockCache<String, String>>,
+    brake_event_seq: AtomicU64,
 }
 
 impl EphemeralRuntime {
@@ -326,9 +278,9 @@ impl EphemeralRuntime {
         Ok(Self {
             liveness: Arc::new(LivenessLeaseTable::new(leader_grace_window_ms)),
             peer_health: PeerHealthTable::from_peers(peers),
-            events: Arc::new(EventRing::new()),
             hooks,
             gray_failure_brakes: Mutex::new(ClockCache::new(MAX_GRAY_FAILURE_BRAKE_LATCHES)),
+            brake_event_seq: AtomicU64::new(1),
         })
     }
 
@@ -340,11 +292,6 @@ impl EphemeralRuntime {
     /// Direct reference to the lock-isolated [`PeerHealthTable`].
     pub fn peer_health_table(&self) -> &PeerHealthTable {
         &self.peer_health
-    }
-
-    /// Direct reference to the bounded ephemeral [`EventRing`].
-    pub fn event_ring(&self) -> &Arc<EventRing> {
-        &self.events
     }
 }
 
@@ -431,18 +378,6 @@ impl EphemeralControlPlane for EphemeralRuntime {
         self.peer_health.build_statuses(local, peers)
     }
 
-    fn next_event_id(&self, prefix: &str) -> String {
-        self.events.next_event_id(prefix)
-    }
-
-    fn emit_event(&self, event: CloudEvent) {
-        self.events.emit(event);
-    }
-
-    fn list_events(&self) -> Vec<CloudEvent> {
-        self.events.list()
-    }
-
     fn watch_topology_delta(
         &self,
         durable: &dyn DurableControlPlane,
@@ -480,8 +415,9 @@ impl EphemeralControlPlane for EphemeralRuntime {
         }
         cache.insert(notice.key.to_owned(), notice.fingerprint.to_owned());
         drop(cache);
+        let id = self.brake_event_seq.fetch_add(1, Ordering::Relaxed);
         let evt = CloudEvent::new(
-            self.events.next_event_id("brake"),
+            format!("brake-{id}"),
             notice.source,
             "node.gray_failure_brake_triggered",
             notice.now_ms,
@@ -489,7 +425,6 @@ impl EphemeralControlPlane for EphemeralRuntime {
             EventSeverity::Warning,
             notice.data,
         );
-        self.events.emit(evt.clone());
         Some(evt)
     }
 

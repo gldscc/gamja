@@ -9,11 +9,8 @@ use contracts::{
     replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaRole},
 };
 use gamja_controller::{
-    ControllerNode,
-    config::DEFAULT_STATE_CAPACITY_BYTES,
-    failover::reconcile_once,
-    store::ControllerCommand as Cmd,
-    svc::autopilot::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
+    ControllerNode, config::DEFAULT_STATE_CAPACITY_BYTES, failover::reconcile_once,
+    store::ControllerCommand as Cmd, svc::autopilot::isolate_gray_failure_candidates,
 };
 use model::{Error, Result};
 use pki::now_ms;
@@ -415,13 +412,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     blk.events[0].validate()?;
     let ok1 = isolate_gray_failure_candidates(node.consensus(), &[r1], "single")?;
     seed_agents(&node, 11..=21, "rack-1", 26_000, false)?;
-    let qb = evaluate_gray_failure_brake(
-        node.consensus(),
-        &node.store().list_agents_arc(),
-        &node.store().list_replica_groups_arc()?,
-        &[r2],
-        "quorum",
-    );
+    let qb = isolate_gray_failure_candidates(node.consensus(), &[r2], "quorum")?;
     assert!(
         blk.brake_triggered
             && blk.allowed.is_empty()

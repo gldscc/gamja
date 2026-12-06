@@ -1,4 +1,4 @@
-//! In-memory hook registry, deduplication cache, delivery history, and DLQ state.
+//! In-memory hook registry, circuit breakers, and bounded deduplication cache.
 
 use super::config::{HookDispatchReport, HookDispatcherConfig};
 use crate::{circuit::CircuitBreaker, secret::HookSecret};
@@ -6,10 +6,7 @@ use contracts::{
     events::{CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry},
     secret::REDACTED,
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone)]
 pub(super) struct RegisteredHook {
@@ -40,8 +37,6 @@ pub(super) struct DedupEntry {
 pub(super) struct EngineState {
     pub(super) hooks: BTreeMap<String, RegisteredHook>,
     pub(super) dedup_seen_ms: BTreeMap<DedupKey, DedupEntry>,
-    pub(super) dlq: VecDeque<HookDlqEntry>,
-    pub(super) deliveries: VecDeque<HookDeliveryRecord>,
 }
 
 pub(super) struct DeliveryOutcome {
@@ -120,7 +115,7 @@ impl EngineState {
 
     pub(super) fn record_delivery_outcome(
         &mut self,
-        config: &HookDispatcherConfig,
+        _config: &HookDispatcherConfig,
         hook_id: &str,
         event: &CloudEvent,
         id_suffix: &str,
@@ -160,15 +155,11 @@ impl EngineState {
             },
             updated_at_ms: now_ms,
         };
-        if self.deliveries.len() >= config.max_delivery_history {
-            self.deliveries.pop_front();
-        }
-        self.deliveries.push_back(record.clone());
 
         let dlq_entry = if delivered {
             None
         } else {
-            let entry = HookDlqEntry {
+            Some(HookDlqEntry {
                 entry_id: format!("dlq-{id_suffix}"),
                 hook_id: hook_id.to_owned(),
                 event: event.clone(),
@@ -176,12 +167,7 @@ impl EngineState {
                 last_error,
                 last_http_status,
                 failed_at_ms: now_ms,
-            };
-            if self.dlq.len() >= config.max_dlq_entries {
-                self.dlq.pop_front();
-            }
-            self.dlq.push_back(entry.clone());
-            Some(entry)
+            })
         };
 
         HookDispatchReport {

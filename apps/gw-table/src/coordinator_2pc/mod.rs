@@ -2,31 +2,28 @@
 
 mod executor;
 mod phases;
-mod token_cache;
 
 pub use executor::PartitionExecutor;
 
 use crate::error::{DynamoError, DynamoErrorMapper};
-use contracts::table::is_partition_moved_error;
-use contracts::table::{PartitionId, TableId, TransactId, TransactWriteReq, TransactWriteResp};
+use contracts::table::{
+    PartitionId, TableId, TransactId, TransactWriteReq, TransactWriteResp, hash_transact_write_req,
+    is_partition_moved_error,
+};
 use executor::resolve_actions;
 use model::time::now_ms;
 use phases::{ExecOutcome, commit_prepared, map_single_tx_error, prepare_parallel};
 use std::{collections::BTreeSet, sync::Arc};
-use token_cache::{IdempotencyTokenCache, request_digest};
 
-/// Stateless 2PC coordinator using `TablePort::{prepare_transact_item, commit_transact, abort_transact}`.
+/// Stateless 2PC coordinator using `TablePort::{prepare_transact_item, commit_transact, abort_transact}`
+/// and `TableEngine`'s durable `GJTXH1` / `2pc_done` idempotency records.
 pub struct TransactCoordinator {
     executor: Arc<dyn PartitionExecutor>,
-    token_cache: IdempotencyTokenCache,
 }
 
 impl TransactCoordinator {
     pub fn new(executor: Arc<dyn PartitionExecutor>) -> Self {
-        Self {
-            executor,
-            token_cache: IdempotencyTokenCache::new(),
-        }
+        Self { executor }
     }
 
     pub fn execute(
@@ -36,29 +33,20 @@ impl TransactCoordinator {
         req.validate()
             .map_err(|e| DynamoError::validation(e.to_string()))?;
 
-        let req_digest = request_digest(req)?;
-        if let Some(token) = &req.client_request_token
-            && let Some(resp) = self.token_cache.lookup(token.as_str(), req_digest)?
-        {
-            return Ok(resp);
-        }
+        let req_digest = hash_transact_write_req(req)
+            .map_err(|e| DynamoError::validation(format!("invalid transaction payload: {e}")))?;
 
-        let resp = match self.execute_once(req, req_digest) {
-            Ok(r) => r,
+        match self.execute_once(req, req_digest) {
+            Ok(r) => Ok(r),
             Err(ExecOutcome::PartitionMoved(tables)) => {
                 for tid in tables {
                     let _ = self.executor.refresh_directory(tid);
                 }
                 self.execute_once(req, req_digest)
-                    .map_err(|e| e.into_dynamo(req.items.len()))?
+                    .map_err(|e| e.into_dynamo(req.items.len()))
             }
-            Err(ExecOutcome::Error(err)) => return Err(err),
-        };
-
-        if let Some(token) = &req.client_request_token {
-            self.token_cache.insert(token.clone(), req_digest, resp);
+            Err(ExecOutcome::Error(err)) => Err(err),
         }
-        Ok(resp)
     }
 
     fn execute_once(
