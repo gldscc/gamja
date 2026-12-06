@@ -2,66 +2,67 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    reader::SlabReadOptions,
+    reader::ReadOpts,
     slicer::slice_aligned_frames,
     store::{SLAB_STREAM_WINDOW_BYTES, SLAB_STREAM_WINDOW_CHUNKS, SlabFabric},
 };
 use bytes::Bytes;
 use contracts::slab::{
-    ExtentPtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabCompactReport, SlabId, SlabLocation, SlabPort,
+    Codec, CompactReport, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabLoc, SlabPort,
 };
 use model::{
     Error, Result,
-    cdc::{GearTable, SuperFeatureSketch, chunk_with_super_features},
+    cdc::{GearTable, Sketch, chunk_with_super_features},
 };
 use std::io::Read;
 
 impl SlabPort for SlabFabric {
-    fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        if raw.is_empty() || raw.len() > MAX_SLAB_CHUNK_BYTES as usize {
+    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+        if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
             return Err(Error::InvalidArgument(
-                "chunk length must be 1..=MAX_SLAB_CHUNK_BYTES".into(),
+                "chunk length must be 1..=MAX_CHUNK_BYTES".into(),
             ));
         }
         let sketch = GearTable::DEFAULT.sketch(raw);
         let mut ptrs = self.put_chunks_batch(&[(raw, sketch)])?;
         ptrs.pop()
-            .ok_or_else(|| Error::backend_message("put_chunk returned empty result"))
+            .ok_or_else(|| Error::backend_message("put returned empty result"))
     }
 
-    fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
+    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
         self.put_chunks_batch(chunks)
     }
 
-    fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
         let params = self.config.read().fastcdc_params;
         let mut all_ptrs = Vec::new();
-        let mut window: Vec<(Vec<u8>, SuperFeatureSketch)> =
-            Vec::with_capacity(SLAB_STREAM_WINDOW_CHUNKS);
-        let mut window_bytes = 0usize;
+        // `C-7`: Reuse one 1 MiB contiguous buffer + `(offset, len, Sketch)` descriptors across windows.
+        let mut buf: Vec<u8> = Vec::with_capacity(SLAB_STREAM_WINDOW_BYTES);
+        let mut spans: Vec<(usize, usize, Sketch)> = Vec::with_capacity(SLAB_STREAM_WINDOW_CHUNKS);
 
         let flush_res: Result<()> = (|| {
             chunk_with_super_features(input, params, |slice, sketch| {
-                if !window.is_empty()
-                    && (window.len() >= SLAB_STREAM_WINDOW_CHUNKS
-                        || window_bytes.saturating_add(slice.len()) > SLAB_STREAM_WINDOW_BYTES)
+                if !spans.is_empty()
+                    && (spans.len() >= SLAB_STREAM_WINDOW_CHUNKS
+                        || buf.len().saturating_add(slice.len()) > SLAB_STREAM_WINDOW_BYTES)
                 {
-                    let refs: Vec<(&[u8], SuperFeatureSketch)> = window
+                    let refs: Vec<(&[u8], Sketch)> = spans
                         .iter()
-                        .map(|(buf, sk)| (buf.as_slice(), *sk))
+                        .map(|&(off, len, sk)| (&buf[off..off + len], sk))
                         .collect();
                     all_ptrs.extend(self.put_chunks_batch(&refs)?);
-                    window.clear();
-                    window_bytes = 0;
+                    spans.clear();
+                    buf.clear();
                 }
-                window.push((slice.to_vec(), sketch));
-                window_bytes = window_bytes.saturating_add(slice.len());
+                let off = buf.len();
+                buf.extend_from_slice(slice);
+                spans.push((off, slice.len(), sketch));
                 Ok(())
             })?;
-            if !window.is_empty() {
-                let refs: Vec<(&[u8], SuperFeatureSketch)> = window
+            if !spans.is_empty() {
+                let refs: Vec<(&[u8], Sketch)> = spans
                     .iter()
-                    .map(|(buf, sk)| (buf.as_slice(), *sk))
+                    .map(|&(off, len, sk)| (&buf[off..off + len], sk))
                     .collect();
                 all_ptrs.extend(self.put_chunks_batch(&refs)?);
             }
@@ -69,8 +70,8 @@ impl SlabPort for SlabFabric {
         })();
 
         if let Err(err) = flush_res {
-            for ptr in all_ptrs {
-                let _ = self.release_extent(&ptr);
+            if !all_ptrs.is_empty() {
+                let _ = self.release_batch(&all_ptrs);
             }
             return Err(err);
         }
@@ -80,11 +81,11 @@ impl SlabPort for SlabFabric {
         Ok(all_ptrs)
     }
 
-    fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
         if raw.is_empty() {
             return Ok(vec![ExtentPtr::ZERO_EXTENT]);
         }
-        let mut frames: Vec<(&[u8], SuperFeatureSketch)> = Vec::new();
+        let mut frames: Vec<(&[u8], Sketch)> = Vec::new();
         slice_aligned_frames(raw, frame_bytes, |frame, sketch| {
             frames.push((frame, sketch));
             Ok(())
@@ -92,74 +93,103 @@ impl SlabPort for SlabFabric {
         self.put_chunks_batch(&frames)
     }
 
-    fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        ptr.validate()?;
-        if ptr.codec == SlabCodec::Zero {
-            return Ok(*ptr);
+    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        let mut pinned = self.pin_batch(std::slice::from_ref(ptr))?;
+        pinned
+            .pop()
+            .ok_or_else(|| Error::backend_message("pin returned empty result"))
+    }
+
+    fn pin_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
+        if ptrs.is_empty() {
+            return Ok(Vec::new());
         }
-        let pinned = match self.cas.lookup_live_and_pin(ptr.content_id) {
-            Some(existing) => existing,
-            None => {
-                // Cluster zero-copy split/clone (`SF-76`): only adopt an extent absent from
-                // local CAS when operating in multi-target cluster mode and the slab is backed
-                // on the cluster directory (locally or via peer discovery).
-                if self.config.read().targets.len() <= 1 {
-                    return Err(Error::NotFound);
+        let mut out = Vec::with_capacity(ptrs.len());
+        let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
+        let mut rollback: Vec<ExtentPtr> = Vec::new();
+        let res: Result<()> = (|| {
+            let multi_target = self.config.read().targets.len() > 1;
+            for ptr in ptrs {
+                ptr.validate()?;
+                if ptr.codec == Codec::Zero {
+                    out.push(*ptr);
+                    continue;
                 }
-                if self.directory.slab_location(ptr.slab_id).is_none() {
-                    self.reader.discover_slab_directory(ptr.slab_id)?;
+                let pinned = match self.cas.pin(ptr.content_id) {
+                    Some(existing) => existing,
+                    None => {
+                        if !multi_target {
+                            return Err(Error::NotFound);
+                        }
+                        if self.directory.locate(ptr.slab_id).is_none() {
+                            self.reader.discover_slab_directory(ptr.slab_id)?;
+                        }
+                        self.cas.insert_live(*ptr, None, 1)?
+                    }
+                };
+                rollback.push(pinned);
+                if pinned.raw_len != ptr.raw_len {
+                    return Err(Error::Corruption(
+                        "CAS pinned extent raw_len disagrees with request".into(),
+                    ));
                 }
-                self.cas.commit_live_with_refs(*ptr, None, 1)?
+                wal_pins.push((ptr.content_id, 1));
+                out.push(pinned);
             }
-        };
-        if pinned.raw_len != ptr.raw_len {
-            let _ = self.cas.release_extent(&pinned);
-            return Err(Error::Corruption(
-                "CAS pinned extent raw_len disagrees with request".into(),
-            ));
-        }
-        if let Some(log) = &self.meta_log
-            && let Err(err) = log.record_pins(&[(ptr.content_id, 1)])
-        {
-            let _ = self.cas.release_extent(&pinned);
+            if !wal_pins.is_empty()
+                && let Some(wal) = &self.wal
+            {
+                wal.record_pins(&wal_pins)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if !rollback.is_empty() {
+                let _ = self.cas.release_batch(&rollback);
+            }
             return Err(err);
         }
-        Ok(pinned)
+        Ok(out)
     }
 
-    fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.reader.get_extent(
+    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        self.reader.get(
             ptr,
-            SlabReadOptions {
+            ReadOpts {
                 bypass_cache: false,
             },
         )
     }
 
-    fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.reader.get_extents_parallel(
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        self.reader.get_batch(
             ptrs,
-            SlabReadOptions {
+            ReadOpts {
                 bypass_cache: false,
             },
         )
     }
 
-    fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.cas.release_extent(ptr)?;
-        if ptr.codec != SlabCodec::Zero
-            && let Some(log) = &self.meta_log
-        {
-            log.record_release(ptr)?;
+    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+        self.release_batch(std::slice::from_ref(ptr))
+    }
+
+    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
+        if ptrs.is_empty() {
+            return Ok(());
+        }
+        self.cas.release_batch(ptrs)?;
+        if let Some(wal) = &self.wal {
+            wal.record_releases(ptrs)?;
         }
         Ok(())
     }
 
-    fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
+    fn compact(&self) -> Result<CompactReport> {
         self.compact_slabs_inner()
     }
 
-    fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
-        self.directory.slab_location(slab_id)
+    fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> {
+        self.directory.locate(slab_id)
     }
 }

@@ -1,29 +1,22 @@
-//! Stage C: Zero-extent gate, `< 50 ns` entropy gate, sharded `ZstdCodecPool`,
+//! Stage C: Zero-extent gate, `< 50 ns` entropy gate, sharded [`CodecPool`],
 //! and `Depth-1` Super-Feature `Zstd` dictionary delta compression.
 #![forbid(unsafe_code)]
 
-use bytes::Bytes;
-use contracts::slab::{DeltaBasePtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabId};
-use model::{
-    CachePadded, Error, Result,
-    cache::{ClockCache, ShardedCache},
-    cdc::SuperFeatureSketch,
-};
+use contracts::slab::{BasePtr, Codec, MAX_CHUNK_BYTES};
+use model::{CachePadded, Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
-use std::{
-    fmt,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU8, AtomicUsize, Ordering},
 };
+
+pub use super::delta::{DeltaBase, DeltaIndex};
 
 const POOL_SHARDS: usize = 8;
 const POOL_SHARD_MASK: usize = POOL_SHARDS - 1;
 const MAX_SHARD_ENTRIES: usize = 8;
 pub const MAX_POOL_ENTRIES: usize = POOL_SHARDS * MAX_SHARD_ENTRIES;
 pub const MAX_RETAINED_OUTPUT_BYTES: usize = 256 * 1024;
-const DEFAULT_SF_CACHE_CAPACITY: usize = 512;
 
 static NEXT_POOL_SHARD: AtomicUsize = AtomicUsize::new(0);
 
@@ -101,7 +94,7 @@ fn shrink_oversized_output(output: &mut Vec<u8>) {
 }
 
 struct CompressorState {
-    context: zstd::bulk::Compressor<'static>,
+    context: zstd::zstd_safe::CCtx<'static>,
     output: Vec<u8>,
 }
 
@@ -112,7 +105,7 @@ impl ReusableCodec for CompressorState {
 }
 
 struct DecoderState {
-    context: zstd::bulk::Decompressor<'static>,
+    context: zstd::zstd_safe::DCtx<'static>,
     output: Vec<u8>,
 }
 
@@ -172,19 +165,19 @@ impl<T: ReusableCodec> ShardedSlotPool<T> {
     }
 }
 
-/// Bounded 8-shard pool of warm `zstd::bulk::{Compressor, Decompressor}` contexts (`64` cap each).
-pub struct ZstdCodecPool {
+/// Bounded 8-shard pool of warm `zstd` compression/decompression contexts (`64` cap each).
+pub struct CodecPool {
     compressors: ShardedSlotPool<CompressorState>,
     decoders: ShardedSlotPool<DecoderState>,
 }
 
-impl Default for ZstdCodecPool {
+impl Default for CodecPool {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ZstdCodecPool {
+impl CodecPool {
     pub fn new() -> Self {
         Self {
             compressors: ShardedSlotPool::new(),
@@ -192,10 +185,12 @@ impl ZstdCodecPool {
         }
     }
 
-    pub fn checkout_compressor(&self) -> Result<PooledCompressor<'_>> {
+    pub fn compressor(&self) -> Result<PooledCompressor<'_>> {
         let state = self.compressors.checkout(|| {
+            let context = zstd::zstd_safe::CCtx::try_create()
+                .ok_or_else(|| Error::ResourceExhausted("zstd CCtx allocation failed".into()))?;
             Ok(CompressorState {
-                context: zstd::bulk::Compressor::new(1)?,
+                context,
                 output: Vec::new(),
             })
         })?;
@@ -205,10 +200,12 @@ impl ZstdCodecPool {
         })
     }
 
-    pub fn checkout_decoder(&self) -> Result<PooledDecoder<'_>> {
+    pub fn decoder(&self) -> Result<PooledDecoder<'_>> {
         let state = self.decoders.checkout(|| {
+            let context = zstd::zstd_safe::DCtx::try_create()
+                .ok_or_else(|| Error::ResourceExhausted("zstd DCtx allocation failed".into()))?;
             Ok(DecoderState {
-                context: zstd::bulk::Decompressor::new()?,
+                context,
                 output: Vec::new(),
             })
         })?;
@@ -219,41 +216,23 @@ impl ZstdCodecPool {
     }
 }
 
-static GLOBAL_SLAB_CODEC_POOL: OnceLock<ZstdCodecPool> = OnceLock::new();
+static GLOBAL_SLAB_CODEC_POOL: OnceLock<CodecPool> = OnceLock::new();
 
-pub fn global_codec_pool() -> &'static ZstdCodecPool {
-    GLOBAL_SLAB_CODEC_POOL.get_or_init(ZstdCodecPool::new)
+pub fn global_codec_pool() -> &'static CodecPool {
+    GLOBAL_SLAB_CODEC_POOL.get_or_init(CodecPool::new)
 }
 
 pub struct PooledCompressor<'a> {
-    pool: &'a ZstdCodecPool,
+    pool: &'a CodecPool,
     state: Option<CompressorState>,
 }
 
 impl PooledCompressor<'_> {
-    pub fn compress(&mut self, source: &[u8]) -> Result<Vec<u8>> {
-        let max_len = MAX_SLAB_CHUNK_BYTES as usize;
-        if source.len() > max_len {
-            return Err(Error::InvalidArgument(
-                "compression input exceeds MAX_SLAB_CHUNK_BYTES".into(),
-            ));
-        }
-        let state = self
-            .state
-            .as_mut()
-            .ok_or_else(|| Error::InvalidArgument("pooled compressor already returned".into()))?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
-            .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
-        state.context.compress_to_buffer(source, &mut out)?;
-        Ok(out)
-    }
-
+    /// Compress `source` into the pooled reusable buffer, returning `(compressed_smaller, slice)`.
     pub fn encode_slice<'b>(&'b mut self, source: &'b [u8]) -> Result<(bool, &'b [u8])> {
-        let max_len = MAX_SLAB_CHUNK_BYTES as usize;
-        if source.len() > max_len {
+        if source.len() > MAX_CHUNK_BYTES as usize {
             return Err(Error::InvalidArgument(
-                "compression input exceeds MAX_SLAB_CHUNK_BYTES".into(),
+                "compression input exceeds MAX_CHUNK_BYTES".into(),
             ));
         }
         let state = self
@@ -267,12 +246,50 @@ impl PooledCompressor<'_> {
             .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
         state
             .context
-            .compress_to_buffer(source, &mut state.output)?;
+            .compress(&mut state.output, source, 1)
+            .map_err(|code| {
+                Error::backend_message(format!(
+                    "zstd compress error: {}",
+                    zstd::zstd_safe::get_error_name(code)
+                ))
+            })?;
         if state.output.len() < source.len() {
             Ok((true, state.output.as_slice()))
         } else {
             Ok((false, source))
         }
+    }
+
+    /// Compress `source` using a prepared `EncoderDictionary` into the pooled reusable buffer.
+    pub fn encode_slice_with_dict(
+        &mut self,
+        source: &[u8],
+        dict: &zstd::dict::EncoderDictionary<'_>,
+    ) -> Result<&[u8]> {
+        if source.len() > MAX_CHUNK_BYTES as usize {
+            return Err(Error::InvalidArgument(
+                "compression input exceeds MAX_CHUNK_BYTES".into(),
+            ));
+        }
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgument("pooled compressor already returned".into()))?;
+        state.output.clear();
+        state
+            .output
+            .try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
+            .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
+        state
+            .context
+            .compress_using_cdict(&mut state.output, source, dict.as_cdict())
+            .map_err(|code| {
+                Error::backend_message(format!(
+                    "zstd delta compress error: {}",
+                    zstd::zstd_safe::get_error_name(code)
+                ))
+            })?;
+        Ok(state.output.as_slice())
     }
 }
 
@@ -285,7 +302,7 @@ impl Drop for PooledCompressor<'_> {
 }
 
 pub struct PooledDecoder<'a> {
-    pool: &'a ZstdCodecPool,
+    pool: &'a CodecPool,
     state: Option<DecoderState>,
 }
 
@@ -310,14 +327,50 @@ impl PooledDecoder<'_> {
         out.try_reserve(logical_len).map_err(|_| {
             Error::ResourceExhausted("decompression output allocation failed".into())
         })?;
-        let written = state
-            .context
-            .decompress_to_buffer(bytes, out)
-            .map_err(|err| Error::Corruption(format!("invalid Zstd chunk: {err}").into()))?;
+        let written = state.context.decompress(out, bytes).map_err(|code| {
+            Error::Corruption(
+                format!(
+                    "invalid Zstd chunk: {}",
+                    zstd::zstd_safe::get_error_name(code)
+                )
+                .into(),
+            )
+        })?;
         if written != logical_len || out.len() != logical_len {
             return Err(Error::Corruption("decoded Zstd length mismatch".into()));
         }
         Ok(())
+    }
+
+    pub fn decompress_with_dict(
+        &mut self,
+        bytes: &[u8],
+        dict: &zstd::dict::DecoderDictionary<'_>,
+        logical_len: usize,
+    ) -> Result<Vec<u8>> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgument("pooled decoder already returned".into()))?;
+        let mut out = Vec::with_capacity(logical_len);
+        let written = state
+            .context
+            .decompress_using_ddict(&mut out, bytes, dict.as_ddict())
+            .map_err(|code| {
+                Error::Corruption(
+                    format!(
+                        "invalid Zstd delta chunk: {}",
+                        zstd::zstd_safe::get_error_name(code)
+                    )
+                    .into(),
+                )
+            })?;
+        if written != logical_len || out.len() != logical_len {
+            return Err(Error::Corruption(
+                "decoded Zstd delta length mismatch".into(),
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -329,163 +382,10 @@ impl Drop for PooledDecoder<'_> {
     }
 }
 
-/// Compress `source` using `dict_base` as a Zstd dictionary (`Depth-1` delta).
-pub fn compress_with_dictionary(source: &[u8], dict_base: &[u8]) -> Result<Vec<u8>> {
-    let mut comp = zstd::bulk::Compressor::with_dictionary(1, dict_base)?;
-    let bound = zstd::zstd_safe::compress_bound(source.len());
-    let mut out = Vec::with_capacity(bound);
-    comp.compress_to_buffer(source, &mut out)?;
-    Ok(out)
-}
-
-fn compress_with_prepared_dictionary(
-    source: &[u8],
-    dict: &zstd::dict::EncoderDictionary<'static>,
-) -> Result<Vec<u8>> {
-    let mut comp = zstd::bulk::Compressor::with_prepared_dictionary(dict)?;
-    let bound = zstd::zstd_safe::compress_bound(source.len());
-    let mut out = Vec::with_capacity(bound);
-    comp.compress_to_buffer(source, &mut out)?;
-    Ok(out)
-}
-
-/// Decompress a `Depth-1` delta payload using `dict_base` as the Zstd dictionary.
-pub fn decompress_with_dictionary(
-    delta_bytes: &[u8],
-    dict_base: &[u8],
-    logical_len: usize,
-) -> Result<Vec<u8>> {
-    let mut dec = zstd::bulk::Decompressor::with_dictionary(dict_base).map_err(|err| {
-        Error::Corruption(format!("invalid Zstd dictionary decoder: {err}").into())
-    })?;
-    let mut out = Vec::with_capacity(logical_len);
-    let written = dec
-        .decompress_to_buffer(delta_bytes, &mut out)
-        .map_err(|err| Error::Corruption(format!("invalid Zstd delta chunk: {err}").into()))?;
-    if written != logical_len || out.len() != logical_len {
-        return Err(Error::Corruption(
-            "decoded Zstd delta length mismatch".into(),
-        ));
-    }
-    Ok(out)
-}
-
-/// Immutable base candidate stored in the bounded sharded Super-Feature `ShardedCache`
-/// with lazily prepared `EncoderDictionary` / `DecoderDictionary`.
-pub struct SuperFeatureBase {
-    pub ptr: DeltaBasePtr,
-    pub raw_bytes: Bytes,
-    enc_dict: OnceLock<zstd::dict::EncoderDictionary<'static>>,
-    dec_dict: OnceLock<zstd::dict::DecoderDictionary<'static>>,
-}
-
-impl fmt::Debug for SuperFeatureBase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SuperFeatureBase")
-            .field("ptr", &self.ptr)
-            .field("raw_len", &self.raw_bytes.len())
-            .finish()
-    }
-}
-
-impl SuperFeatureBase {
-    fn new(ptr: DeltaBasePtr, raw_bytes: Bytes) -> Self {
-        Self {
-            ptr,
-            raw_bytes,
-            enc_dict: OnceLock::new(),
-            dec_dict: OnceLock::new(),
-        }
-    }
-
-    pub fn encoder_dict(&self) -> &zstd::dict::EncoderDictionary<'static> {
-        self.enc_dict
-            .get_or_init(|| zstd::dict::EncoderDictionary::copy(&self.raw_bytes, 1))
-    }
-
-    pub fn decoder_dict(&self) -> &zstd::dict::DecoderDictionary<'static> {
-        self.dec_dict
-            .get_or_init(|| zstd::dict::DecoderDictionary::copy(&self.raw_bytes))
-    }
-}
-
-/// Bounded 16-shard [`ShardedCache`] indexing `(feature_group, super_feature)` -> immutable base.
-pub struct SuperFeatureIndex {
-    cache: ShardedCache<(u8, u64), Arc<SuperFeatureBase>>,
-    slab_keys: Mutex<ClockCache<SlabId, Vec<(u8, u64)>>>,
-}
-
-impl Default for SuperFeatureIndex {
-    fn default() -> Self {
-        Self::new(DEFAULT_SF_CACHE_CAPACITY)
-    }
-}
-
-impl SuperFeatureIndex {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            cache: ShardedCache::new(capacity.max(3)),
-            slab_keys: Mutex::new(ClockCache::new(64)),
-        }
-    }
-
-    /// Probe all 3 super-features for a matching immutable base candidate.
-    pub fn probe(&self, sketch: SuperFeatureSketch) -> Option<Arc<SuperFeatureBase>> {
-        if sketch == SuperFeatureSketch::ZERO {
-            return None;
-        }
-        for (idx, &sf) in sketch.as_array().iter().enumerate() {
-            if let Some(hit) = self.cache.get(&(idx as u8, sf)) {
-                return Some(hit);
-            }
-        }
-        None
-    }
-
-    /// Register a non-delta (`Raw | Zstd`) chunk into the Super-Feature index.
-    ///
-    /// Rejects `Zero` and `ZstdDeltaDepth1` structurally via `BaseSlabCodec`.
-    pub fn insert_base(&self, sketch: SuperFeatureSketch, ptr: DeltaBasePtr, raw_bytes: Bytes) {
-        if sketch == SuperFeatureSketch::ZERO {
-            return;
-        }
-        let entry = Arc::new(SuperFeatureBase::new(ptr, raw_bytes));
-        let arr = sketch.as_array();
-        for (idx, &sf) in arr.iter().enumerate() {
-            self.cache.insert((idx as u8, sf), Arc::clone(&entry));
-        }
-        let mut keys_guard = self.slab_keys.lock();
-        if let Some(vec) = keys_guard.get(&ptr.slab_id).cloned() {
-            let mut next = vec;
-            for (idx, &sf) in arr.iter().enumerate() {
-                next.push((idx as u8, sf));
-            }
-            keys_guard.insert(ptr.slab_id, next);
-        } else {
-            let next: Vec<(u8, u64)> = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, &sf)| (idx as u8, sf))
-                .collect();
-            keys_guard.insert(ptr.slab_id, next);
-        }
-    }
-
-    /// Evict stale base entries when a slab begins draining.
-    pub fn invalidate_slab(&self, slab_id: SlabId) {
-        let keys = self.slab_keys.lock().remove(&slab_id);
-        if let Some(keys) = keys {
-            for key in keys {
-                if self
-                    .cache
-                    .get(&key)
-                    .is_some_and(|base| base.ptr.slab_id == slab_id)
-                {
-                    self.cache.remove(&key);
-                }
-            }
-        }
-    }
+/// Prepared or raw dictionary source for [`decode_chunk_bytes`].
+pub enum DeltaDict<'a> {
+    Prepared(&'a zstd::dict::DecoderDictionary<'static>),
+    Raw(&'a [u8]),
 }
 
 /// Result of Stage C encoding for a unique plaintext chunk.
@@ -495,18 +395,18 @@ pub enum EncodedChunk {
         raw_len: u32,
     },
     Payload {
-        codec: SlabCodec,
+        codec: Codec,
         stored_bytes: Vec<u8>,
         raw_len: u32,
-        delta_base: Option<DeltaBasePtr>,
+        delta_base: Option<BasePtr>,
     },
 }
 
 fn payload_chunk(
-    codec: SlabCodec,
+    codec: Codec,
     stored_bytes: Vec<u8>,
     raw_len: u32,
-    delta_base: Option<DeltaBasePtr>,
+    delta_base: Option<BasePtr>,
 ) -> EncodedChunk {
     EncodedChunk::Payload {
         codec,
@@ -516,90 +416,92 @@ fn payload_chunk(
     }
 }
 
-/// Encode `raw` through Stage C (`Zero -> Entropy Gate -> Depth-1 Super-Feature Delta / Zstd -> Raw`).
+/// Encode `raw` through Stage C (`Zero -> Entropy Gate -> Depth-1 Delta / Zstd -> Raw`).
 pub fn encode_chunk(
     raw: &[u8],
-    sketch: SuperFeatureSketch,
-    sf_index: &SuperFeatureIndex,
-    can_use_base: impl Fn(&DeltaBasePtr) -> bool,
+    sketch: Sketch,
+    delta_index: &DeltaIndex,
+    can_use_base: impl Fn(&BasePtr) -> bool,
 ) -> Result<EncodedChunk> {
     let raw_len = u32::try_from(raw.len())
         .ok()
-        .filter(|&n| n > 0 && n <= MAX_SLAB_CHUNK_BYTES)
-        .ok_or_else(|| {
-            Error::InvalidArgument("chunk length must be 1..=MAX_SLAB_CHUNK_BYTES".into())
-        })?;
+        .filter(|&n| n > 0 && n <= MAX_CHUNK_BYTES)
+        .ok_or_else(|| Error::InvalidArgument("chunk length must be 1..=MAX_CHUNK_BYTES".into()))?;
     if is_all_zero(raw) {
         return Ok(EncodedChunk::Zero { raw_len });
     }
-    let try_standalone = |input: &[u8]| -> Result<EncodedChunk> {
+
+    let mut comp = global_codec_pool().compressor()?;
+    let try_standalone = |comp: &mut PooledCompressor<'_>, input: &[u8]| -> Result<EncodedChunk> {
         if !should_try_compress(input) {
-            return Ok(payload_chunk(SlabCodec::Raw, input.to_vec(), raw_len, None));
+            return Ok(payload_chunk(Codec::Raw, input.to_vec(), raw_len, None));
         }
-        let standalone = global_codec_pool().checkout_compressor()?.compress(input)?;
-        if standalone.len().saturating_mul(100) <= input.len().saturating_mul(95) {
-            Ok(payload_chunk(SlabCodec::Zstd, standalone, raw_len, None))
+        let (smaller, slice) = comp.encode_slice(input)?;
+        if smaller && slice.len().saturating_mul(100) <= input.len().saturating_mul(95) {
+            Ok(payload_chunk(Codec::Zstd, slice.to_vec(), raw_len, None))
         } else {
-            Ok(payload_chunk(SlabCodec::Raw, input.to_vec(), raw_len, None))
+            Ok(payload_chunk(Codec::Raw, input.to_vec(), raw_len, None))
         }
     };
-    if let Some(base) = sf_index
+
+    if let Some(base) = delta_index
         .probe(sketch)
         .filter(|candidate| can_use_base(&candidate.ptr))
     {
-        let delta = compress_with_prepared_dictionary(raw, base.encoder_dict())?;
+        let delta = comp
+            .encode_slice_with_dict(raw, base.encoder_dict())?
+            .to_vec();
         // Fast gate (`SF-4`): obvious `>= 5x` delta win skips redundant standalone Zstd.
         if delta.len() <= (raw.len() / 5).max(1) && delta.len() < raw.len() {
-            return Ok(payload_chunk(
-                SlabCodec::ZstdDeltaDepth1,
-                delta,
-                raw_len,
-                Some(base.ptr),
-            ));
+            return Ok(payload_chunk(Codec::Delta, delta, raw_len, Some(base.ptr)));
         }
-        let standalone = try_standalone(raw)?;
+        let standalone = try_standalone(&mut comp, raw)?;
         let standalone_len = match &standalone {
             EncodedChunk::Payload { stored_bytes, .. } => stored_bytes.len(),
             EncodedChunk::Zero { .. } => 0,
         };
         if delta.len() <= (standalone_len / 4).max(1) && delta.len() < raw.len() {
-            return Ok(payload_chunk(
-                SlabCodec::ZstdDeltaDepth1,
-                delta,
-                raw_len,
-                Some(base.ptr),
-            ));
+            return Ok(payload_chunk(Codec::Delta, delta, raw_len, Some(base.ptr)));
         }
         return Ok(standalone);
     }
-    try_standalone(raw)
+    try_standalone(&mut comp, raw)
 }
 
-/// Decode `stored_bytes` using `codec` (and optional `base_raw` for `ZstdDeltaDepth1`).
+/// Decode `stored_bytes` using `codec` and pooled `CodecPool` contexts.
 pub fn decode_chunk_bytes(
-    codec: SlabCodec,
+    codec: Codec,
     stored_bytes: &[u8],
     raw_len: u32,
-    base_raw: Option<&[u8]>,
+    delta_dict: Option<DeltaDict<'_>>,
 ) -> Result<Vec<u8>> {
     let logical_len = raw_len as usize;
     match codec {
-        SlabCodec::Zero => Ok(vec![0u8; logical_len]),
-        SlabCodec::Raw => {
+        Codec::Zero => Ok(vec![0u8; logical_len]),
+        Codec::Raw => {
             if stored_bytes.len() != logical_len {
                 return Err(Error::Corruption("Raw slab chunk length mismatch".into()));
             }
             Ok(stored_bytes.to_vec())
         }
-        SlabCodec::Zstd => {
-            let mut dec = global_codec_pool().checkout_decoder()?;
+        Codec::Zstd => {
+            let mut dec = global_codec_pool().decoder()?;
             dec.decompress(stored_bytes, logical_len)
         }
-        SlabCodec::ZstdDeltaDepth1 => {
-            let dict = base_raw.ok_or_else(|| {
-                Error::Corruption("ZstdDeltaDepth1 decode missing base dictionary bytes".into())
-            })?;
-            decompress_with_dictionary(stored_bytes, dict, logical_len)
+        Codec::Delta => {
+            let mut dec = global_codec_pool().decoder()?;
+            match delta_dict {
+                Some(DeltaDict::Prepared(ddict)) => {
+                    dec.decompress_with_dict(stored_bytes, ddict, logical_len)
+                }
+                Some(DeltaDict::Raw(raw)) => {
+                    let owned = zstd::dict::DecoderDictionary::copy(raw);
+                    dec.decompress_with_dict(stored_bytes, &owned, logical_len)
+                }
+                None => Err(Error::Corruption(
+                    "Codec::Delta decode missing base dictionary".into(),
+                )),
+            }
         }
     }
 }

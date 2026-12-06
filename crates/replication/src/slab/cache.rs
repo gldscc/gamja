@@ -32,9 +32,9 @@ fn bump_freq(freq: &AtomicU8) {
     });
 }
 
-/// Telemetry snapshot for [`SlabS3FifoCache`].
+/// Telemetry snapshot for [`ReadCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SlabCacheStats {
+pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
     pub promotions: u64,
@@ -77,7 +77,7 @@ struct SharedCounters {
 
 /// Scan-resistant 16-shard bounded `S3-FIFO` read cache (`Small` + `Main` + `Ghost`) enforcing
 /// strict byte limits and optional `volume::Store::reserve_memory` leases.
-pub struct SlabS3FifoCache {
+pub struct ReadCache {
     volume_store: Option<Arc<Store>>,
     counters: SharedCounters,
     shards: [CachePadded<RwLock<S3FifoShard>>; CACHE_SHARDS],
@@ -88,7 +88,7 @@ fn shard_index(content_id: ContentId) -> usize {
     (content_id.0[0] as usize) & CACHE_SHARD_MASK
 }
 
-impl SlabS3FifoCache {
+impl ReadCache {
     pub fn new(max_bytes: usize, volume_store: Option<Arc<Store>>) -> Self {
         let small_cap_bytes = if max_bytes == 0 {
             0
@@ -117,7 +117,7 @@ impl SlabS3FifoCache {
         }
     }
 
-    pub fn stats(&self) -> SlabCacheStats {
+    pub fn stats(&self) -> CacheStats {
         let mut small_entries = 0usize;
         let mut main_entries = 0usize;
         let mut ghost_entries = 0usize;
@@ -129,7 +129,7 @@ impl SlabS3FifoCache {
             ghost_entries += g.ghost.len();
             used_bytes = used_bytes.saturating_add(g.small_bytes.saturating_add(g.main_bytes));
         }
-        SlabCacheStats {
+        CacheStats {
             hits: self.counters.hits.load(Ordering::Relaxed),
             misses: self.counters.misses.load(Ordering::Relaxed),
             promotions: self.counters.promotions.load(Ordering::Relaxed),

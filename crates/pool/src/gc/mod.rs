@@ -265,11 +265,11 @@ fn collect_marked(
         drop(source);
         before_publish(session.group())?;
         stats.published_generation = session.group().commit(root.root())?;
-        for ptr in &pruned_extents {
-            let _ = pool.blob().slab().release_extent(ptr);
+        if !pruned_extents.is_empty() {
+            let _ = pool.blob().slab().release_batch(&pruned_extents);
         }
         stats.record_released_slab_extents(pruned_extents.len() as u64)?;
-        let slab_compact = pool.blob().slab().compact_eligible_slabs()?;
+        let slab_compact = pool.blob().slab().compact()?;
         add(
             &mut stats.relocated_slab_extents,
             slab_compact.relocated_extents as u64,

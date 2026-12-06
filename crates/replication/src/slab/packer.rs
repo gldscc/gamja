@@ -3,12 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::format::{
-    SLAB_SEGMENT_MAX_BYTES, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabErasureProfile,
-    SlabStripeHeader,
+    ErasureProfile, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, StripeHeader,
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{ContentId, DeltaBasePtr, ExtentPtr, SlabCodec, SlabId},
+    slab::{BasePtr, Codec, ContentId, ExtentPtr, SLAB_BYTES, SlabId},
 };
 use model::{Error, Result};
 use std::sync::{
@@ -29,21 +28,25 @@ pub(super) fn replica_slab_prefix(replica: ReplicaId) -> u32 {
 #[derive(Clone, Debug)]
 pub struct StagedChunk {
     pub content_id: ContentId,
-    pub codec: SlabCodec,
+    pub codec: Codec,
     pub raw_len: u32,
     pub stored_len: u32,
-    pub delta_base: Option<DeltaBasePtr>,
+    pub delta_base: Option<BasePtr>,
     pub stored_bytes: Vec<u8>,
+    pub unique_idx: u32,
+    pub refs: u32,
 }
 
 /// Finalized stripe payload ready for `crates/erasure` encoding and parallel shard append.
 #[derive(Clone, Debug)]
 pub struct PackedStripe {
-    pub header: SlabStripeHeader,
+    pub header: StripeHeader,
     /// Contiguous `padded_stripe_bytes = shard_bytes * k` payload (`payload_bytes` + tail align).
     pub stripe_bytes: Vec<u8>,
     /// Finalized `ExtentPtr`s at exact byte offsets `(slab_id, byte_offset, stored_len, ...)`.
     pub extents: Vec<ExtentPtr>,
+    /// Parallel `(unique_idx, refs)` metadata for `O(1)` batch commit indexing (`C-4`).
+    pub meta: Vec<(u32, u32)>,
 }
 
 /// Byte-exact log-structured packer packing variable-length chunks back-to-back into dense
@@ -55,7 +58,7 @@ pub struct StripePacker {
     active_stripe_index: u32,
     active_logical_offset: u32,
     staging: Vec<u8>,
-    staged_chunks: Vec<(u32, ExtentPtr)>,
+    staged_chunks: Vec<(u32, u32, ExtentPtr)>,
 }
 
 impl StripePacker {
@@ -140,7 +143,7 @@ impl StripePacker {
     pub fn push_chunk(
         &mut self,
         chunk: StagedChunk,
-        profile: SlabErasureProfile,
+        profile: ErasureProfile,
     ) -> Result<Option<PackedStripe>> {
         if chunk.stored_bytes.len() != chunk.stored_len as usize {
             return Err(Error::InvalidArgument(
@@ -157,14 +160,14 @@ impl StripePacker {
             && self
                 .active_logical_offset
                 .checked_add(projected_padded)
-                .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+                .is_none_or(|end| end > SLAB_BYTES)
         {
             flushed = self.flush_with_profile(profile)?;
             self.rotate_slab();
         } else if self
             .active_logical_offset
             .checked_add(projected_padded)
-            .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+            .is_none_or(|end| end > SLAB_BYTES)
         {
             self.rotate_slab();
         }
@@ -182,7 +185,7 @@ impl StripePacker {
         };
         ptr.validate()?;
         self.staging.extend_from_slice(&chunk.stored_bytes);
-        self.staged_chunks.push((rel_offset, ptr));
+        self.staged_chunks.push((chunk.unique_idx, chunk.refs, ptr));
 
         if self.staging.len() >= SLAB_STRIPE_ALIGN_BYTES && flushed.is_none() {
             flushed = self.flush_with_profile(profile)?;
@@ -191,10 +194,7 @@ impl StripePacker {
     }
 
     /// Flush all currently staged chunks into a `4 KiB`-shard-aligned [`PackedStripe`].
-    pub fn flush_with_profile(
-        &mut self,
-        profile: SlabErasureProfile,
-    ) -> Result<Option<PackedStripe>> {
+    pub fn flush_with_profile(&mut self, profile: ErasureProfile) -> Result<Option<PackedStripe>> {
         if self.staged_chunks.is_empty() {
             return Ok(None);
         }
@@ -206,7 +206,7 @@ impl StripePacker {
         if self
             .active_logical_offset
             .checked_add(padded_stripe_bytes)
-            .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+            .is_none_or(|end| end > SLAB_BYTES)
         {
             return Err(Error::ResourceExhausted(
                 "flush exceeds active 64 MiB slab segment capacity".into(),
@@ -214,11 +214,10 @@ impl StripePacker {
         }
 
         let mut stripe_bytes = std::mem::take(&mut self.staging);
-        let payload_digest = *blake3::hash(&stripe_bytes).as_bytes();
         stripe_bytes.resize(padded_stripe_bytes as usize, 0);
 
-        let header = SlabStripeHeader {
-            version: SlabStripeHeader::VERSION,
+        let header = StripeHeader {
+            version: StripeHeader::VERSION,
             slab_id: self.active_slab_id,
             stripe_index: self.active_stripe_index,
             logical_offset: self.active_logical_offset,
@@ -226,20 +225,22 @@ impl StripePacker {
             padded_stripe_bytes,
             shard_bytes,
             profile,
-            payload_digest,
         };
         header.validate()?;
 
-        let extents = std::mem::take(&mut self.staged_chunks)
-            .into_iter()
-            .map(|(_, ptr)| ptr)
-            .collect();
+        let staged = std::mem::take(&mut self.staged_chunks);
+        let mut extents = Vec::with_capacity(staged.len());
+        let mut meta = Vec::with_capacity(staged.len());
+        for (unique_idx, refs, ptr) in staged {
+            meta.push((unique_idx, refs));
+            extents.push(ptr);
+        }
 
         self.active_stripe_index = self.active_stripe_index.saturating_add(1);
         self.active_logical_offset = self
             .active_logical_offset
             .saturating_add(padded_stripe_bytes);
-        if self.active_logical_offset >= SLAB_SEGMENT_MAX_BYTES {
+        if self.active_logical_offset >= SLAB_BYTES {
             self.rotate_slab();
         }
 
@@ -247,6 +248,7 @@ impl StripePacker {
             header,
             stripe_bytes,
             extents,
+            meta,
         }))
     }
 }

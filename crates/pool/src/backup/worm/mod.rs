@@ -25,11 +25,9 @@ use crate::{IntoPoolStorageAccess, PoolStorageAccess, SCAN_PAGE, WRITE_WAIT, roo
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
-    slab::{ExtentPtr, SlabCompactReport, SlabPort},
+    slab::{CompactReport, ExtentPtr, SlabPort},
 };
-use model::{
-    ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::SuperFeatureSketch,
-};
+use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -124,39 +122,39 @@ impl UnwiredWormSlab {
 }
 
 impl SlabPort for UnwiredWormSlab {
-    fn put_chunk(&self, _: &[u8]) -> Result<ExtentPtr> {
+    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
         Err(Self::err())
     }
 
-    fn put_chunks(&self, _: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
+    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
         Err(Self::err())
     }
 
-    fn put_stream_fastcdc(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
         Err(Self::err())
     }
 
-    fn put_aligned_frame(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
         Err(Self::err())
     }
 
-    fn pin_extent(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
         Err(Self::err())
     }
 
-    fn get_extent(&self, _: &ExtentPtr) -> Result<bytes::Bytes> {
+    fn get(&self, _: &ExtentPtr) -> Result<bytes::Bytes> {
         Err(Self::err())
     }
 
-    fn get_extents_parallel(&self, _: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
         Err(Self::err())
     }
 
-    fn release_extent(&self, _: &ExtentPtr) -> Result<()> {
+    fn release(&self, _: &ExtentPtr) -> Result<()> {
         Err(Self::err())
     }
 
-    fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
+    fn compact(&self) -> Result<CompactReport> {
         Err(Self::err())
     }
 }
@@ -355,8 +353,8 @@ impl WormLockStore {
     }
 
     fn release_staged_extents(&self, extents: &[ExtentPtr]) {
-        for ptr in extents {
-            let _ = self.slab.release_extent(ptr);
+        if !extents.is_empty() {
+            let _ = self.slab.release_batch(extents);
         }
     }
 

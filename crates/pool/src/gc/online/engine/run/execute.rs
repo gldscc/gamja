@@ -104,7 +104,7 @@ impl OnlineGcEngine {
 
         check()?;
         if let Some(blob) = &self.blob {
-            let report = blob.slab().compact_eligible_slabs()?;
+            let report = blob.slab().compact()?;
             summary.relocated_extents = report.relocated_extents as u64;
             summary.slab_reclaimed_bytes = report.reclaimed_bytes;
         }

@@ -117,10 +117,10 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let returned = {
+        let (returned, pending) = {
             let _write_guard = self.lock_write_shard(write.table_id);
             let _branch_guard = BRANCH_OVERLAY_LOCKS[branch_lock_shard(write.branch_id)].lock();
-            self.run_write_tx_locked(write.table_id, &ctx, |tx| {
+            self.run_write_tx_locked_deferred(write.table_id, &ctx, |tx| {
                 let snap = tx
                     .snapshot_ref()
                     .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
@@ -135,6 +135,7 @@ impl TableEngine {
                 apply(tx, old_item.as_ref())
             })?
         };
+        pending.flush();
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.record_write(write.table_id);
         Ok(returned)

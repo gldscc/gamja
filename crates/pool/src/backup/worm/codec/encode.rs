@@ -24,7 +24,7 @@ use contracts::{
 use model::{
     Error, MAX_META_BYTES, PreparedReceipt, Result,
     binary::{BinaryWriter, Encode, Endian, encode_sealed_frame, seal_versioned_frame},
-    cdc::{FastCdcParams, SuperFeatureSketch, slice_with_super_features},
+    cdc::{FastCdcParams, Sketch, slice_with_super_features},
     validate_meta,
 };
 use volume::Snapshot;
@@ -292,12 +292,12 @@ pub(in crate::backup::worm) fn encode_worm_objects(
                 if payload.is_empty() {
                     (digest, None, false, Vec::new())
                 } else {
-                    let mut slices: Vec<(&[u8], SuperFeatureSketch)> = Vec::new();
+                    let mut slices: Vec<(&[u8], Sketch)> = Vec::new();
                     slice_with_super_features(payload, FastCdcParams::DEFAULT, |chunk, sketch| {
                         slices.push((chunk, sketch));
                         Ok(())
                     })?;
-                    let ptrs = slab.put_chunks(&slices)?;
+                    let ptrs = slab.put_batch(&slices)?;
                     staged_extents.extend_from_slice(&ptrs);
                     (digest, None, false, ptrs)
                 }

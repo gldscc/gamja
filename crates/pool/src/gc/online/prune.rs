@@ -201,10 +201,10 @@ fn retire_dead_stage_batch(
                 tx.delete(target.key())?;
             }
             tx.commit()?;
-            if let Some(blob) = &engine.blob {
-                for ptr in &released_extents {
-                    let _ = blob.slab().release_extent(ptr);
-                }
+            if let Some(blob) = &engine.blob
+                && !released_extents.is_empty()
+            {
+                let _ = blob.slab().release_batch(&released_extents);
             }
             stats
                 .gc

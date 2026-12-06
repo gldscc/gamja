@@ -165,11 +165,7 @@ impl GearTable {
     /// Find the next FastCDC cut length and compute `[u64; 3]` super-features in one byte pass.
     ///
     /// Cut boundaries are bit-for-bit identical to [`Self::cut_next`], with `0` extra byte passes.
-    pub fn cut_with_super_features(
-        &self,
-        input: &[u8],
-        params: FastCdcParams,
-    ) -> (usize, SuperFeatureSketch) {
+    pub fn cut_with_super_features(&self, input: &[u8], params: FastCdcParams) -> (usize, Sketch) {
         let len = input.len().min(params.max_bytes);
         let gear = &self.gear;
         let mut acc = SuperFeatureAcc::new();
@@ -205,7 +201,7 @@ impl GearTable {
     }
 
     /// Compute a `[u64; 3]` Gear super-feature sketch for an already-delimited chunk/frame.
-    pub fn sketch(&self, chunk: &[u8]) -> SuperFeatureSketch {
+    pub fn sketch(&self, chunk: &[u8]) -> Sketch {
         let gear = &self.gear;
         let mut acc = SuperFeatureAcc::new();
         let mut hash = 0u64;
@@ -222,9 +218,9 @@ impl GearTable {
         &self,
         input: &mut dyn Read,
         params: FastCdcParams,
-        mut on_chunk: impl FnMut(&[u8], SuperFeatureSketch) -> Result<()>,
+        mut on_chunk: impl FnMut(&[u8], Sketch) -> Result<()>,
     ) -> Result<()> {
-        let pending_sketch = std::cell::Cell::new(SuperFeatureSketch::ZERO);
+        let pending_sketch = std::cell::Cell::new(Sketch::ZERO);
         stream_chunks_with(
             input,
             params.max_bytes,
@@ -242,7 +238,7 @@ impl GearTable {
         &self,
         input: &'a [u8],
         params: FastCdcParams,
-        mut on_chunk: impl FnMut(&'a [u8], SuperFeatureSketch) -> Result<()>,
+        mut on_chunk: impl FnMut(&'a [u8], Sketch) -> Result<()>,
     ) -> Result<()> {
         let mut offset = 0usize;
         while offset < input.len() {
@@ -261,9 +257,9 @@ impl GearTable {
 
 /// Compact `3 x 64-bit` Gear rolling-hash super-feature sketch for similarity detection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct SuperFeatureSketch(pub [u64; 3]);
+pub struct Sketch(pub [u64; 3]);
 
-impl SuperFeatureSketch {
+impl Sketch {
     /// Canonical zero sketch.
     pub const ZERO: Self = Self([0; 3]);
 
@@ -285,7 +281,7 @@ impl SuperFeatureSketch {
 pub fn chunk_with_super_features(
     input: &mut dyn Read,
     params: FastCdcParams,
-    on_chunk: impl FnMut(&[u8], SuperFeatureSketch) -> Result<()>,
+    on_chunk: impl FnMut(&[u8], Sketch) -> Result<()>,
 ) -> Result<()> {
     GearTable::DEFAULT.chunk_with_super_features(input, params, on_chunk)
 }
@@ -295,7 +291,7 @@ pub fn chunk_with_super_features(
 pub fn slice_with_super_features<'a>(
     input: &'a [u8],
     params: FastCdcParams,
-    on_chunk: impl FnMut(&'a [u8], SuperFeatureSketch) -> Result<()>,
+    on_chunk: impl FnMut(&'a [u8], Sketch) -> Result<()>,
 ) -> Result<()> {
     GearTable::DEFAULT.slice_with_super_features(input, params, on_chunk)
 }
@@ -364,11 +360,11 @@ impl SuperFeatureAcc {
     }
 
     #[inline]
-    fn finish(mut self, tail_hash: u64) -> SuperFeatureSketch {
+    fn finish(mut self, tail_hash: u64) -> Sketch {
         if !self.sampled {
             self.update_features(tail_hash);
         }
-        SuperFeatureSketch([
+        Sketch([
             mix_group(&self.mins[0..4]),
             mix_group(&self.mins[4..8]),
             mix_group(&self.mins[8..12]),

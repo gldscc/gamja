@@ -72,8 +72,8 @@ pub use reader::{ErasureReader, ReadReport};
 pub use sealer::{AutoSealDecision, SealRequest, SealStripeRequest, SegmentSealer};
 pub use shard_store::{LocalShardEntry, LocalShardStore};
 pub use slab::{
-    LocalSlabTransport, SlabErasureProfile, SlabFabric, SlabFabricConfig, SlabFabricStats,
-    SlabS3FifoCache, SlabSegmentHeader, SlabShardTransport, SlabStripeHeader,
+    ErasureProfile, LocalTransport, ReadCache, SegmentHeader, ShardAppendItem, ShardTransport,
+    SlabConfig, SlabFabric, SlabStats, StripeHeader,
 };
 pub use state::{
     DecodedManifestRecord, MANIFEST_MUTATION_MAGIC, MAX_MANIFEST_SCAN_LIMIT, META_KEY,

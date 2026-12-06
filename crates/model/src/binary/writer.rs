@@ -32,6 +32,11 @@ impl BinaryWriter {
         &self.buf
     }
 
+    /// Borrow the underlying byte buffer mutably for zero-copy inline sub-encoders.
+    pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
     /// Number of bytes written so far.
     pub fn len(&self) -> usize {
         self.buf.len()

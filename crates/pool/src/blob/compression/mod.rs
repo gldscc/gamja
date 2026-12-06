@@ -6,7 +6,7 @@ pub const RAW: u8 = 0;
 pub const ZSTD: u8 = 1;
 
 pub fn checkout_decoder() -> Result<PooledDecoder<'static>> {
-    global_codec_pool().checkout_decoder()
+    global_codec_pool().decoder()
 }
 
 pub fn decode_borrowed(
@@ -51,7 +51,7 @@ impl Compressor {
                 "compression input exceeds maximum chunk size".into(),
             ));
         }
-        let mut pooled = global_codec_pool().checkout_compressor()?;
+        let mut pooled = global_codec_pool().compressor()?;
         let (compressed, encoded) = pooled.encode_slice(source)?;
         if compressed {
             self.output.clear();

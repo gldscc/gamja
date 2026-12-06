@@ -240,12 +240,11 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
     del_wtx.delete_owned(multi_k.clone())?;
     del_wtx.drop_snapshot();
     del_wtx.apply_to_store(&store, Duration::from_secs(5))?;
-    for ptr in del_wtx.commit_slab_actions() {
-        slab.release_extent(&ptr)?;
-    }
+    let releases = del_wtx.commit_slab_actions();
+    slab.release_batch(&releases)?;
     assert!(store.snapshot()?.get(&multi_k)?.is_none());
     for ptr in &ptrs {
-        assert!(matches!(slab.pin_extent(ptr), Err(Error::NotFound)));
+        assert!(matches!(slab.pin(ptr), Err(Error::NotFound)));
     }
     Ok(())
 }

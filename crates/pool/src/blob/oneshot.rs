@@ -97,11 +97,11 @@ impl NativeBlob {
             return Ok(Vec::new());
         }
         self.refresh_slab_capacity();
-        let batch: Vec<(&[u8], model::cdc::SuperFeatureSketch)> = pending
+        let batch: Vec<(&[u8], model::cdc::Sketch)> = pending
             .iter()
             .map(|raw| (raw.as_slice(), model::cdc::GearTable::DEFAULT.sketch(raw)))
             .collect();
-        let ptrs = self.inner.slab.put_chunks(&batch)?;
+        let ptrs = self.inner.slab.put_batch(&batch)?;
         pending.clear();
         Ok(ptrs)
     }

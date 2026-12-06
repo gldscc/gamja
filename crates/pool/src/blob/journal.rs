@@ -4,7 +4,7 @@ use super::{
     EncodedBlob, NativeBlob,
     encoded::{Chunk, JournalFrame, Payload},
 };
-use contracts::slab::{ContentId, EXTENT_PTR_DELTA_BYTES, SlabPort};
+use contracts::slab::{ContentId, PTR_DELTA_BYTES, SlabPort};
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
 use volume::budget::WriteCost;
@@ -44,7 +44,7 @@ pub(crate) fn checkpoint_cost(receipt: &PreparedReceipt, frames: &[Frame]) -> Wr
         cost = cost
             + WriteCost {
                 operations: 1,
-                bytes: keys::MANIFEST_KEY_BYTES + 10 + block.len() * (2 + EXTENT_PTR_DELTA_BYTES),
+                bytes: keys::MANIFEST_KEY_BYTES + 10 + block.len() * (2 + PTR_DELTA_BYTES),
             };
     }
     cost
@@ -155,7 +155,7 @@ impl Frame {
             .lookup_live_ptr(ContentId(self.hash.0))
             .filter(|ptr| ptr.raw_len == self.logical)
             .ok_or_else(|| Error::corruption("approved deduplication frame lost its source"))?;
-        fabric.get_extent(&ptr)
+        fabric.get(&ptr)
     }
 }
 
@@ -243,7 +243,7 @@ impl NativeBlob {
         for frame in specs {
             let mut chunk = Chunk {
                 hash: frame.hash,
-                sketch: cdc::SuperFeatureSketch::ZERO,
+                sketch: cdc::Sketch::ZERO,
                 logical: frame.logical,
                 payload: None,
                 journal: None,

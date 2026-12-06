@@ -1,6 +1,6 @@
 use super::compression;
 use contracts::slab::{ContentId, ExtentPtr};
-use model::{ChunkId, Error, Result, cdc::SuperFeatureSketch};
+use model::{ChunkId, Error, Result, cdc::Sketch};
 use replication::slab::SlabFabric;
 use std::ops::Range;
 
@@ -69,7 +69,7 @@ pub(crate) struct JournalFrame {
 
 pub(crate) struct Chunk {
     pub hash: ChunkId,
-    pub sketch: SuperFeatureSketch,
+    pub sketch: Sketch,
     pub logical: u32,
     pub payload: Option<Payload>,
     pub journal: Option<JournalFrame>,
@@ -81,7 +81,7 @@ impl Chunk {
     pub(super) fn encode_input(
         fabric: Option<&SlabFabric>,
         raw: RawInput<'_>,
-        sketch: SuperFeatureSketch,
+        sketch: Sketch,
     ) -> Result<Self> {
         let bytes = raw.as_slice();
         let logical = model::binary::checked_u32_len(bytes.len(), "blob_chunk_logical_bytes")?;

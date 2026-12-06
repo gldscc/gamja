@@ -1,13 +1,14 @@
-//! Pluggable shard transport (`SlabShardTransport`) and bounded FD-cached `pread` local store.
+//! Pluggable shard transport ([`ShardTransport`]) and bounded FD-cached `pread` local store.
 #![forbid(unsafe_code)]
 
 use super::format::{
-    SlabDescribePayload, SlabSegmentHeader, SlabShardStripeFrame, SlabShardStripeLocation,
+    SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation,
 };
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{IoSlice, Seek, SeekFrom},
     os::unix::fs::FileExt,
@@ -19,15 +20,27 @@ use std::{
 };
 
 const DEFAULT_SHARD_FD_CACHE: usize = 256;
+const MAX_BATCH_IO_SLICES: usize = 256;
+
+/// One shard stripe append operation inside [`ShardTransport::append_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct ShardAppendItem<'a> {
+    pub replica: ReplicaId,
+    pub slab_id: SlabId,
+    pub shard_index: u8,
+    pub segment_header: &'a [u8],
+    pub stripe_header: &'a [u8],
+    pub data: &'a [u8],
+}
 
 /// Transport abstraction for appending and `1-hop` range-reading slab shards.
 ///
-/// Implemented by [`LocalSlabTransport`] for `pread`/offset-locked disk files and
+/// Implemented by [`LocalTransport`] for `pread`/offset-locked disk files and
 /// adaptable to `transport::DirectPeerPool` in cluster gateways.
-pub trait SlabShardTransport: Send + Sync {
-    /// Atomically initialize `SlabSegmentHeader` on first write (when file len == 0) and
+pub trait ShardTransport: Send + Sync {
+    /// Atomically initialize [`SegmentHeader`] on first write (when file len == 0) and
     /// append self-describing `stripe_header` + `data`, returning the byte offset where `data` begins.
-    fn append_shard_stripe(
+    fn append_stripe(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
@@ -37,8 +50,24 @@ pub trait SlabShardTransport: Send + Sync {
         data: &[u8],
     ) -> Result<u64>;
 
+    /// Coalesced batch append of shard stripes, returning `data` byte offsets in input order.
+    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(self.append_stripe(
+                item.replica,
+                item.slab_id,
+                item.shard_index,
+                item.segment_header,
+                item.stripe_header,
+                item.data,
+            )?);
+        }
+        Ok(out)
+    }
+
     /// Direct `1-hop` exact byte-range read from `(replica, slab_id, shard_index)`.
-    fn read_shard_range(
+    fn read_range(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
@@ -48,11 +77,10 @@ pub trait SlabShardTransport: Send + Sync {
     ) -> Result<Vec<u8>>;
 
     /// Delete a retired slab shard file (idempotent).
-    fn delete_slab_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8)
-    -> Result<()>;
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()>;
 
-    /// Reconstruct `SlabLocation` + committed stripe offsets directly from `.slab` shard files
-    /// held by `replica` for cold `SlabDirectory` failover recovery (`SF-27`).
+    /// Reconstruct `SlabLoc` + committed stripe offsets directly from `.slab` shard files
+    /// held by `replica` for cold `StripeDir` failover recovery (`SF-27`).
     fn describe_slab(
         &self,
         replica: ReplicaId,
@@ -63,7 +91,7 @@ pub trait SlabShardTransport: Send + Sync {
     }
 
     /// Fast health hint so readers can bypass known-unhealthy peers without waiting for timeout.
-    fn is_replica_healthy(&self, replica: ReplicaId) -> bool {
+    fn is_healthy(&self, replica: ReplicaId) -> bool {
         let _ = replica;
         true
     }
@@ -77,12 +105,12 @@ struct ShardFile {
 
 /// Real filesystem slab shard store rooted at `root/<replica>/slab-<id>-<shard>.slab`
 /// using a bounded FD cache, per-shard append locking + `sync_data()`, and lock-free `pread`.
-pub struct LocalSlabTransport {
+pub struct LocalTransport {
     root: PathBuf,
     files: ShardedCache<(ReplicaId, SlabId, u8), Arc<ShardFile>>,
 }
 
-impl LocalSlabTransport {
+impl LocalTransport {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root_path = root.as_ref().to_path_buf();
         model::fs::private_dir(&root_path)?;
@@ -162,10 +190,97 @@ impl LocalSlabTransport {
             }))
         })
     }
+
+    fn append_file_group(
+        &self,
+        key: (ReplicaId, SlabId, u8),
+        group: &[(usize, &ShardAppendItem<'_>)],
+        offsets: &mut [u64],
+    ) -> Result<()> {
+        let (replica, slab_id, shard_index) = key;
+        let shard = self.open_or_create_rw(replica, slab_id, shard_index)?;
+        let _guard = shard.append_lock.lock();
+        let orig_len = shard.len.load(Ordering::Acquire);
+        let mut cur_len = orig_len;
+        struct ParsedAppendOp<'a> {
+            write_seg: bool,
+            seg_slot: Option<usize>,
+            stripe_slot: usize,
+            seg_hdr: &'a [u8],
+            stripe_hdr: &'a [u8],
+            data: &'a [u8],
+        }
+        let mut len_headers: Vec<[u8; 4]> = Vec::with_capacity(group.len() * 2);
+        let mut ops: Vec<ParsedAppendOp<'_>> = Vec::with_capacity(group.len());
+
+        for &(orig_idx, item) in group {
+            let seg_len_u32 = u32::try_from(item.segment_header.len())
+                .map_err(|_| Error::InvalidArgument("segment header exceeds u32".into()))?;
+            let stripe_len_u32 = u32::try_from(item.stripe_header.len())
+                .map_err(|_| Error::InvalidArgument("stripe header exceeds u32".into()))?;
+            let write_seg = cur_len == 0 && !item.segment_header.is_empty();
+            let mut prefix_bytes = 4u64 + item.stripe_header.len() as u64;
+            let seg_hdr_slot = if write_seg {
+                prefix_bytes += 4u64 + item.segment_header.len() as u64;
+                let slot = len_headers.len();
+                len_headers.push(seg_len_u32.to_be_bytes());
+                Some(slot)
+            } else {
+                None
+            };
+            let stripe_hdr_slot = len_headers.len();
+            len_headers.push(stripe_len_u32.to_be_bytes());
+            let data_offset = cur_len + prefix_bytes;
+            offsets[orig_idx] = data_offset;
+            cur_len = data_offset.saturating_add(item.data.len() as u64);
+            ops.push(ParsedAppendOp {
+                write_seg,
+                seg_slot: seg_hdr_slot,
+                stripe_slot: stripe_hdr_slot,
+                seg_hdr: item.segment_header,
+                stripe_hdr: item.stripe_header,
+                data: item.data,
+            });
+        }
+
+        let write_res = (|| -> Result<()> {
+            (&shard.file).seek(SeekFrom::Start(orig_len))?;
+            let mut slices = Vec::with_capacity((ops.len() * 5).min(MAX_BATCH_IO_SLICES + 5));
+            for op in &ops {
+                if op.write_seg
+                    && let Some(slot) = op.seg_slot
+                {
+                    slices.push(IoSlice::new(&len_headers[slot]));
+                    slices.push(IoSlice::new(op.seg_hdr));
+                }
+                slices.push(IoSlice::new(&len_headers[op.stripe_slot]));
+                if !op.stripe_hdr.is_empty() {
+                    slices.push(IoSlice::new(op.stripe_hdr));
+                }
+                slices.push(IoSlice::new(op.data));
+                if slices.len() >= MAX_BATCH_IO_SLICES {
+                    model::fs::write_all_vectored(&mut &shard.file, &mut slices)?;
+                    slices.clear();
+                }
+            }
+            if !slices.is_empty() {
+                model::fs::write_all_vectored(&mut &shard.file, &mut slices)?;
+            }
+            shard.file.sync_data()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = shard.file.set_len(orig_len);
+            self.files.remove(&key);
+            return Err(err);
+        }
+        shard.len.store(cur_len, Ordering::Release);
+        Ok(())
+    }
 }
 
-impl SlabShardTransport for LocalSlabTransport {
-    fn append_shard_stripe(
+impl ShardTransport for LocalTransport {
+    fn append_stripe(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
@@ -174,51 +289,60 @@ impl SlabShardTransport for LocalSlabTransport {
         stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        let shard = self.open_or_create_rw(replica, slab_id, shard_index)?;
-        let _guard = shard.append_lock.lock();
-        let cur_len = shard.len.load(Ordering::Acquire);
-        let seg_len_u32 = u32::try_from(segment_header.len())
-            .map_err(|_| Error::InvalidArgument("segment header exceeds u32".into()))?;
-        let stripe_len_u32 = u32::try_from(stripe_header.len())
-            .map_err(|_| Error::InvalidArgument("stripe header exceeds u32".into()))?;
-        let seg_len_bytes = seg_len_u32.to_be_bytes();
-        let stripe_len_bytes = stripe_len_u32.to_be_bytes();
-
-        let write_seg = cur_len == 0 && !segment_header.is_empty();
-        let mut total_prefix = 4u64 + stripe_header.len() as u64;
-        if write_seg {
-            total_prefix += 4u64 + segment_header.len() as u64;
-        }
-        let data_offset = cur_len + total_prefix;
-
-        let mut slices = Vec::with_capacity(5);
-        if write_seg {
-            slices.push(IoSlice::new(&seg_len_bytes));
-            slices.push(IoSlice::new(segment_header));
-        }
-        slices.push(IoSlice::new(&stripe_len_bytes));
-        if !stripe_header.is_empty() {
-            slices.push(IoSlice::new(stripe_header));
-        }
-        slices.push(IoSlice::new(data));
-
-        let write_res = (|| -> Result<()> {
-            (&shard.file).seek(SeekFrom::Start(cur_len))?;
-            model::fs::write_all_vectored(&mut &shard.file, &mut slices)?;
-            shard.file.sync_data()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = shard.file.set_len(cur_len);
-            self.files.remove(&(replica, slab_id, shard_index));
-            return Err(err);
-        }
-        let next_len = data_offset.saturating_add(data.len() as u64);
-        shard.len.store(next_len, Ordering::Release);
-        Ok(data_offset)
+        let item = ShardAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        };
+        let mut offset = [0u64; 1];
+        self.append_file_group((replica, slab_id, shard_index), &[(0, &item)], &mut offset)?;
+        Ok(offset[0])
     }
 
-    fn read_shard_range(
+    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let item = &items[0];
+            return Ok(vec![self.append_stripe(
+                item.replica,
+                item.slab_id,
+                item.shard_index,
+                item.segment_header,
+                item.stripe_header,
+                item.data,
+            )?]);
+        }
+        let mut offsets = vec![0u64; items.len()];
+        let first_key = (items[0].replica, items[0].slab_id, items[0].shard_index);
+        if items
+            .iter()
+            .all(|i| (i.replica, i.slab_id, i.shard_index) == first_key)
+        {
+            let group: Vec<(usize, &ShardAppendItem<'_>)> = items.iter().enumerate().collect();
+            self.append_file_group(first_key, &group, &mut offsets)?;
+            return Ok(offsets);
+        }
+
+        type FileGroup<'a> = Vec<(usize, &'a ShardAppendItem<'a>)>;
+        let mut by_file: HashMap<(ReplicaId, SlabId, u8), FileGroup<'_>> = HashMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            by_file
+                .entry((item.replica, item.slab_id, item.shard_index))
+                .or_default()
+                .push((idx, item));
+        }
+        for (key, group) in by_file {
+            self.append_file_group(key, &group, &mut offsets)?;
+        }
+        Ok(offsets)
+    }
+
+    fn read_range(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
@@ -245,12 +369,7 @@ impl SlabShardTransport for LocalSlabTransport {
         Ok(out)
     }
 
-    fn delete_slab_shard(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-    ) -> Result<()> {
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.files.remove(&(replica, slab_id, shard_index));
         let path = self.shard_path(replica, slab_id, shard_index);
         match fs::remove_file(&path) {
@@ -314,7 +433,7 @@ impl SlabShardTransport for LocalSlabTransport {
             }
             let mut seg_buf = vec![0u8; seg_len];
             file.read_exact_at(&mut seg_buf, 4)?;
-            let Ok(seg_hdr) = SlabSegmentHeader::decode(&seg_buf) else {
+            let Ok(seg_hdr) = SegmentHeader::decode(&seg_buf) else {
                 continue;
             };
             if seg_hdr.slab_id != slab_id || seg_hdr.shard_index != shard_idx {

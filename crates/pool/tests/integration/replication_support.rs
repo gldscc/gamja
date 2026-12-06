@@ -46,8 +46,8 @@ pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
 }
 
 pub fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
-    let transport = Arc::new(replication::slab::LocalSlabTransport::open(root)?);
-    let mut cfg = replication::slab::SlabFabricConfig::new(vec![make_target(1, "rack-0")]);
+    let transport = Arc::new(replication::slab::LocalTransport::open(root)?);
+    let mut cfg = replication::slab::SlabConfig::new(vec![make_target(1, "rack-0")]);
     cfg.fault_tolerance = 0;
     cfg.meta_root = Some(root.to_path_buf());
     Ok(Arc::new(replication::slab::SlabFabric::new(

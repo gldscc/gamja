@@ -276,25 +276,24 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
     let slab_root = dir.path().join("cluster.slab");
     let group = Group::create_image(&img_path, 384 << 20)?;
 
-    let transport = Arc::new(replication::slab::LocalSlabTransport::open(&slab_root)?);
-    let mut cfg =
-        replication::slab::SlabFabricConfig::new(vec![placement::replication::ReplicaTarget {
-            replica: contracts::replication::ReplicaId([1u8; 16]),
-            pool: "p1".into(),
-            node: "n1".into(),
-            zone: None,
-            rack: None,
-            backing_devices: Vec::new(),
-            capacity_bytes: 64 * 1024 * 1024 * 1024,
-            unavailable_bytes: 0,
-            weight: 1,
-            media_class: placement::MediaClass::Nvme,
-            tier_role: placement::TierRole::Hot,
-            labels: Default::default(),
-            primary_affinity: 255,
-            draining: false,
-            unhealthy: false,
-        }]);
+    let transport = Arc::new(replication::slab::LocalTransport::open(&slab_root)?);
+    let mut cfg = replication::slab::SlabConfig::new(vec![placement::replication::ReplicaTarget {
+        replica: contracts::replication::ReplicaId([1u8; 16]),
+        pool: "p1".into(),
+        node: "n1".into(),
+        zone: None,
+        rack: None,
+        backing_devices: Vec::new(),
+        capacity_bytes: 64 * 1024 * 1024 * 1024,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: 255,
+        draining: false,
+        unhealthy: false,
+    }]);
     cfg.fault_tolerance = 0;
     cfg.meta_root = Some(slab_root);
     let fabric = Arc::new(replication::slab::SlabFabric::new(cfg, transport)?);

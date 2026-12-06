@@ -129,7 +129,7 @@ impl NativeBlob {
                 READ_PREFETCH_WINDOW,
             )?;
             let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
-            let fetched = self.inner.slab.get_extents_parallel(&ptrs)?;
+            let fetched = self.inner.slab.get_batch(&ptrs)?;
             for ((entry, ptr), raw) in window.into_iter().zip(fetched) {
                 if raw.len() != ptr.raw_len as usize {
                     return Err(Error::corruption("slab extent byte length mismatch"));

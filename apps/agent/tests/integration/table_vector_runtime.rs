@@ -28,8 +28,7 @@ use pool::approval::{Owner, Runtime};
 use replication::{
     CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier,
     slab::{
-        LocalSlabTransport, SlabErasureProfile, SlabFabric, SlabFabricConfig, SlabShardTransport,
-        select_erasure_profile,
+        ErasureProfile, LocalTransport, ShardTransport, SlabConfig, SlabFabric, select_profile,
     },
 };
 use std::{
@@ -514,8 +513,8 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
     let grp = gid(88);
     let mut c = QuorumTcpCluster::start(dir.path(), grp, AuthorityTerm(1), TOK, 64 << 20, true)?;
     let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::new(
-        SlabFabricConfig::new(vec![make_target(1, 0)]),
-        Arc::new(LocalSlabTransport::open(dir.path().join("cluster-slabs"))?),
+        SlabConfig::new(vec![make_target(1, 0)]),
+        Arc::new(LocalTransport::open(dir.path().join("cluster-slabs"))?),
     )?);
     let open_tr = |rt: &Arc<Runtime>| {
         TableRuntime::open_with_slab_and_maintenance(
@@ -768,15 +767,15 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         .raw_store();
     let targets: Vec<_> = (1..=16u8).map(|i| make_target(i, 4)).collect();
     assert_eq!(
-        select_erasure_profile(targets.len(), targets.len()),
-        Some(SlabErasureProfile::LRC_12_2_2)
+        select_profile(targets.len(), targets.len()),
+        Some(ErasureProfile::LRC_12_2_2)
     );
-    let local_slab = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
-    let mut fabric_cfg = SlabFabricConfig::new(targets);
+    let local_slab = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let mut fabric_cfg = SlabConfig::new(targets);
     fabric_cfg.cache_budget_bytes = 0;
     let fabric = Arc::new(SlabFabric::new(
         fabric_cfg,
-        Arc::clone(&local_slab) as Arc<dyn SlabShardTransport>,
+        Arc::clone(&local_slab) as Arc<dyn ShardTransport>,
     )?);
 
     let engine =
@@ -820,10 +819,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         .unwrap();
     let cm = ColdVectorManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_cm)?)?;
     for fl in cm.lists.values() {
-        let dense_loc = fabric
-            .directory()
-            .slab_location(fl.posting_ptr.slab_id)
-            .unwrap();
+        let dense_loc = fabric.directory().locate(fl.posting_ptr.slab_id).unwrap();
         let dense_rec = fabric
             .directory()
             .lookup_stripe(fl.posting_ptr.slab_id, fl.posting_ptr.byte_offset)?;
@@ -833,7 +829,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
             + u64::from(dense_rel % dense_rec.header.shard_bytes);
         flip_shard_byte(
             &local_slab.shard_path(
-                ReplicaId(dense_loc.shards[dense_shard].replica_id),
+                ReplicaId(dense_loc.shards[dense_shard].replica),
                 fl.posting_ptr.slab_id,
                 dense_shard as u8,
             ),
@@ -886,7 +882,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         .unwrap();
     let csm = ColdSparseManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_csm)?)?;
     for fb in csm.buckets.values() {
-        let sparse_loc = fabric.directory().slab_location(fb.slab_id).unwrap();
+        let sparse_loc = fabric.directory().locate(fb.slab_id).unwrap();
         let sparse_rec = fabric
             .directory()
             .lookup_stripe(fb.slab_id, fb.byte_offset)?;
@@ -896,7 +892,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
             + u64::from(sparse_rel % sparse_rec.header.shard_bytes);
         flip_shard_byte(
             &local_slab.shard_path(
-                ReplicaId(sparse_loc.shards[sparse_shard].replica_id),
+                ReplicaId(sparse_loc.shards[sparse_shard].replica),
                 fb.slab_id,
                 sparse_shard as u8,
             ),

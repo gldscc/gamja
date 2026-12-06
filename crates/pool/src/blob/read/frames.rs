@@ -147,7 +147,7 @@ impl NativeBlob {
                 READ_PREFETCH_WINDOW,
             )?;
             let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
-            let fetched = self.inner.slab.get_extents_parallel(&ptrs)?;
+            let fetched = self.inner.slab.get_batch(&ptrs)?;
             for ((entry, ptr), slab_bytes) in window.into_iter().zip(fetched) {
                 // A producer credit is part of the same two queued/in-flight slots.
                 let mut credit = Some(sink.reserve_credit()?);

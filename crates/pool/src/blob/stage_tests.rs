@@ -299,7 +299,7 @@ fn multichunk_parallel_blake3_and_zstd_matches_sequential_encoding_byte_for_byte
         assert_eq!(entry.logical_bytes, seq.logical);
         assert_eq!(ptr.raw_len, seq.logical);
         assert_eq!(ChunkId(ptr.content_id.0), seq.hash);
-        let decoded = par_blob.slab().get_extent(&ptr)?;
+        let decoded = par_blob.slab().get(&ptr)?;
         assert_eq!(ChunkId::from_bytes(&decoded), seq.hash);
         index += 1;
     }

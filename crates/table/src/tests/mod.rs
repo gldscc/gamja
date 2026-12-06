@@ -1485,16 +1485,16 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
         unhealthy: false,
     };
     let targets = vec![make_target(1), make_target(2), make_target(3)];
-    let shard_tx = Arc::new(replication::slab::LocalSlabTransport::open(
+    let shard_tx = Arc::new(replication::slab::LocalTransport::open(
         dir.path().join("cluster-slabs"),
     )?);
     let make_fabric = |sub: &str| -> Result<Arc<replication::slab::SlabFabric>> {
-        let mut cfg = replication::slab::SlabFabricConfig::new(targets.clone());
+        let mut cfg = replication::slab::SlabConfig::new(targets.clone());
         cfg.meta_root = Some(dir.path().join(sub));
         cfg.cache_budget_bytes = 0;
         Ok(Arc::new(replication::slab::SlabFabric::new(
             cfg,
-            Arc::clone(&shard_tx) as Arc<dyn replication::slab::SlabShardTransport>,
+            Arc::clone(&shard_tx) as Arc<dyn replication::slab::ShardTransport>,
         )?))
     };
     let src_slab = make_fabric("src-meta")?;
@@ -1567,7 +1567,7 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
                 .lookup_live_ptr(ptr.content_id)
                 .is_none()
         );
-        assert!(dst_slab.get_extent(ptr).is_ok());
+        assert!(dst_slab.get(ptr).is_ok());
     }
     Ok(())
 }

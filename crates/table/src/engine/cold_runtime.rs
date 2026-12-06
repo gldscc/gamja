@@ -12,25 +12,25 @@ struct UnwiredSlabPort;
 
 #[cfg(not(test))]
 impl SlabPort for UnwiredSlabPort {
-    fn put_chunk(&self, _raw: &[u8]) -> model::Result<contracts::slab::ExtentPtr> {
+    fn put(&self, _raw: &[u8]) -> model::Result<contracts::slab::ExtentPtr> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn put_chunks(
+    fn put_batch(
         &self,
-        _chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
+        _chunks: &[(&[u8], model::cdc::Sketch)],
     ) -> model::Result<Vec<contracts::slab::ExtentPtr>> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn put_stream_fastcdc(
+    fn put_stream(
         &self,
         _input: &mut dyn std::io::Read,
     ) -> model::Result<Vec<contracts::slab::ExtentPtr>> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn put_aligned_frame(
+    fn put_aligned(
         &self,
         _raw: &[u8],
         _frame_bytes: usize,
@@ -38,36 +38,27 @@ impl SlabPort for UnwiredSlabPort {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn pin_extent(
-        &self,
-        _ptr: &contracts::slab::ExtentPtr,
-    ) -> model::Result<contracts::slab::ExtentPtr> {
+    fn pin(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<contracts::slab::ExtentPtr> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn get_extent(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<bytes::Bytes> {
+    fn get(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<bytes::Bytes> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn get_extents_parallel(
-        &self,
-        _ptrs: &[contracts::slab::ExtentPtr],
-    ) -> model::Result<Vec<bytes::Bytes>> {
+    fn get_batch(&self, _ptrs: &[contracts::slab::ExtentPtr]) -> model::Result<Vec<bytes::Bytes>> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn release_extent(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<()> {
+    fn release(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<()> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn compact_eligible_slabs(&self) -> model::Result<contracts::slab::SlabCompactReport> {
+    fn compact(&self) -> model::Result<contracts::slab::CompactReport> {
         Err(model::Error::backend_message("SlabPort not wired"))
     }
 
-    fn slab_location(
-        &self,
-        _slab_id: contracts::slab::SlabId,
-    ) -> Option<contracts::slab::SlabLocation> {
+    fn locate(&self, _slab_id: contracts::slab::SlabId) -> Option<contracts::slab::SlabLoc> {
         None
     }
 }

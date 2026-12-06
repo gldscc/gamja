@@ -6,10 +6,7 @@ pub mod tx_cdc;
 use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
 use contracts::{
-    slab::{
-        EXTENT_PTR_DELTA_BYTES, EXTENT_PTR_INLINE_BYTES, ExtentPtr, MAX_SLAB_CHUNK_BYTES,
-        SlabCodec, SlabPort,
-    },
+    slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{AttributeValue, Item, decode_attribute_value, encode_item_into},
 };
 pub use meta::{
@@ -112,10 +109,10 @@ fn decode_slab_multi_ptrs(rest: &[u8]) -> Result<Vec<ExtentPtr>> {
             ));
         }
         let codec_byte = rest[offset + 4];
-        let ptr_len = if codec_byte == SlabCodec::ZstdDeltaDepth1 as u8 {
-            EXTENT_PTR_DELTA_BYTES
+        let ptr_len = if codec_byte == Codec::Delta as u8 {
+            PTR_DELTA_BYTES
         } else {
-            EXTENT_PTR_INLINE_BYTES
+            PTR_INLINE_BYTES
         };
         let end = offset
             .checked_add(ptr_len)
@@ -130,7 +127,7 @@ fn decode_slab_multi_ptrs(rest: &[u8]) -> Result<Vec<ExtentPtr>> {
     Ok(ptrs)
 }
 
-/// Schedules post-commit [`SlabPort::release_extent`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
+/// Schedules post-commit [`SlabPort::release_batch`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
 pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
     let Some(raw) = old_raw else {
         return Ok(());
@@ -160,11 +157,11 @@ pub(super) fn decode_slab_payload(
     match tag {
         ROW_TAG_SLAB => {
             let ptr = ExtentPtr::decode(rest)?;
-            Ok(RawOrSlab::Slab(slab.get_extent(&ptr)?))
+            Ok(RawOrSlab::Slab(slab.get(&ptr)?))
         }
         ROW_TAG_SLAB_MULTI => {
             let ptrs = decode_slab_multi_ptrs(rest)?;
-            let chunks = slab.get_extents_parallel(&ptrs)?;
+            let chunks = slab.get_batch(&ptrs)?;
             let total_len: usize = ptrs
                 .iter()
                 .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
@@ -186,12 +183,12 @@ fn encode_slab_payload_into_tx(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let payload_len = out.len().saturating_sub(payload_start);
-    let chunk_cap = SLAB_MULTI_CHUNK_BYTES.min(MAX_SLAB_CHUNK_BYTES as usize);
+    let chunk_cap = SLAB_MULTI_CHUNK_BYTES.min(MAX_CHUNK_BYTES as usize);
     if payload_len <= chunk_cap {
         let ptr = tx.slab_put_chunk(&out[payload_start..])?;
         release_slab_blob_tx(tx, old_raw)?;
         out.clear();
-        out.reserve(1 + EXTENT_PTR_INLINE_BYTES);
+        out.reserve(1 + PTR_INLINE_BYTES);
         out.push(ROW_TAG_SLAB);
         ptr.encode_into(out)?;
         return Ok(());
@@ -204,7 +201,7 @@ fn encode_slab_payload_into_tx(
         .map_err(|_| Error::InvalidArgument("multi-slab chunk count exceeds u16::MAX".into()))?;
     release_slab_blob_tx(tx, old_raw)?;
     out.clear();
-    out.reserve(3 + ptrs.len() * EXTENT_PTR_DELTA_BYTES);
+    out.reserve(3 + ptrs.len() * PTR_DELTA_BYTES);
     out.push(ROW_TAG_SLAB_MULTI);
     out.extend_from_slice(&count.to_be_bytes());
     for ptr in &ptrs {
@@ -230,7 +227,7 @@ pub(super) fn encode_inline_or_slab_tx(
 }
 
 /// Serializes an `Item` for B+Tree storage, spilling payloads `>= 4 KiB` to `SlabPort`
-/// (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_SLAB_CHUNK_BYTES`).
+/// (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_CHUNK_BYTES`).
 pub fn encode_row_for_write_tx(
     tx: &mut TableWriteTx,
     item: &Item,

@@ -7,7 +7,7 @@ use super::{
 use contracts::slab::{ContentId, ExtentPtr, SlabPort};
 use model::{
     ChunkId, DatasetId, Error, OperationId, Result,
-    cdc::{GearTable, SuperFeatureSketch},
+    cdc::{GearTable, Sketch},
 };
 use volume::{Store, Transaction, budget::MemoryLease};
 
@@ -39,12 +39,12 @@ enum PendingPut<'a> {
     Borrowed {
         slot_idx: usize,
         raw: &'a [u8],
-        sketch: SuperFeatureSketch,
+        sketch: Sketch,
     },
     Owned {
         slot_idx: usize,
         raw: Vec<u8>,
-        sketch: SuperFeatureSketch,
+        sketch: Sketch,
     },
 }
 
@@ -67,7 +67,7 @@ pub(crate) fn materialize_and_store_extents(
                     // Ownership stays with caller's MaterializedGuard until transaction commit.
                     slots[flat_idx] = Some(staged_ptr);
                 } else if let Some(verified_ptr) = chunk.verified {
-                    let pinned = slab.pin_extent(&verified_ptr).map_err(|err| match err {
+                    let pinned = slab.pin(&verified_ptr).map_err(|err| match err {
                         Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
                         other => other,
                     })?;
@@ -75,7 +75,7 @@ pub(crate) fn materialize_and_store_extents(
                     slots[flat_idx] = Some(pinned);
                 } else if let Some(payload) = &chunk.payload {
                     let raw = payload.as_slice();
-                    let sketch = if chunk.sketch == SuperFeatureSketch::ZERO && !raw.is_empty() {
+                    let sketch = if chunk.sketch == Sketch::ZERO && !raw.is_empty() {
                         GearTable::DEFAULT.sketch(raw)
                     } else {
                         chunk.sketch
@@ -106,7 +106,7 @@ pub(crate) fn materialize_and_store_extents(
                     if ptr.raw_len != chunk.logical {
                         return Err(Error::corruption("slab deduplicated chunk length differs"));
                     }
-                    let pinned = slab.pin_extent(&ptr).map_err(|err| match err {
+                    let pinned = slab.pin(&ptr).map_err(|err| match err {
                         Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
                         other => other,
                     })?;
@@ -120,14 +120,14 @@ pub(crate) fn materialize_and_store_extents(
         }
 
         if !pending_puts.is_empty() {
-            let refs: Vec<(&[u8], SuperFeatureSketch)> = pending_puts
+            let refs: Vec<(&[u8], Sketch)> = pending_puts
                 .iter()
                 .map(|p| match p {
                     PendingPut::Borrowed { raw, sketch, .. } => (*raw, *sketch),
                     PendingPut::Owned { raw, sketch, .. } => (raw.as_slice(), *sketch),
                 })
                 .collect();
-            let put_ptrs = slab.put_chunks(&refs)?;
+            let put_ptrs = slab.put_batch(&refs)?;
             acquired.extend_from_slice(&put_ptrs);
             for (pending, ptr) in pending_puts.iter().zip(put_ptrs) {
                 let slot_idx = match pending {
@@ -163,8 +163,8 @@ pub(crate) fn materialize_and_store_extents(
 }
 
 pub(crate) fn release_extents(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) {
-    for ptr in ptrs {
-        let _ = slab.release_extent(ptr);
+    if !ptrs.is_empty() {
+        let _ = slab.release_batch(ptrs);
     }
 }
 

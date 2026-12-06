@@ -3,30 +3,29 @@
 //! Pure contracts only: zero dependency on `replication`, `erasure`, `pool`,
 //! `volume`, or `placement`.
 
-use bytes::Bytes;
 use model::{
     ChunkId, Error, Result,
     binary::{BinaryReader, Magic},
-    cdc::SuperFeatureSketch,
     io::Blake3Sink,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    io::{Read, Write},
-};
+use std::{fmt, io::Write};
+
+#[path = "slab_port.rs"]
+mod port;
+pub use port::*;
 
 /// Maximum logical plaintext chunk size accepted for non-zero slab extents (`1 MiB`).
-pub const MAX_SLAB_CHUNK_BYTES: u32 = 1024 * 1024;
+pub const MAX_CHUNK_BYTES: u32 = 1024 * 1024;
 
 /// Maximum logical size of one `64 MiB` slab segment (`u32` offset space).
-pub const SLAB_SEGMENT_CAPACITY_BYTES: u32 = 64 * 1024 * 1024;
+pub const SLAB_BYTES: u32 = 64 * 1024 * 1024;
 
 /// Encoded byte length of a non-delta inline [`ExtentPtr`] (`<= 64` bytes).
-pub const EXTENT_PTR_INLINE_BYTES: usize = 61;
+pub const PTR_INLINE_BYTES: usize = 61;
 
 /// Encoded byte length of a `Depth-1` delta [`ExtentPtr`].
-pub const EXTENT_PTR_DELTA_BYTES: usize = 114;
+pub const PTR_DELTA_BYTES: usize = 114;
 
 /// Monotonic slab segment identifier (`0` reserved for `ZERO_EXTENT`).
 #[derive(
@@ -55,8 +54,7 @@ impl fmt::Display for SlabId {
 }
 
 /// Canonical zero-filled static buffer in `.bss` for zero-copy zero-extent reads & hashing (`SF-48`).
-pub static ZERO_SLAB_BYTES: [u8; MAX_SLAB_CHUNK_BYTES as usize] =
-    [0u8; MAX_SLAB_CHUNK_BYTES as usize];
+pub static ZERO_BYTES: [u8; MAX_CHUNK_BYTES as usize] = [0u8; MAX_CHUNK_BYTES as usize];
 
 static ZERO_ID_4K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
 static ZERO_ID_16K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
@@ -95,16 +93,16 @@ impl ContentId {
             _ => None,
         };
         if let Some(slot) = cached {
-            return *slot.get_or_init(|| Self::from_bytes(&ZERO_SLAB_BYTES[..len]));
+            return *slot.get_or_init(|| Self::from_bytes(&ZERO_BYTES[..len]));
         }
-        if len <= ZERO_SLAB_BYTES.len() {
-            return Self::from_bytes(&ZERO_SLAB_BYTES[..len]);
+        if len <= ZERO_BYTES.len() {
+            return Self::from_bytes(&ZERO_BYTES[..len]);
         }
         let mut sink = Blake3Sink::new();
         let mut remaining = len;
         while remaining > 0 {
-            let take = remaining.min(ZERO_SLAB_BYTES.len());
-            let _ = sink.write(&ZERO_SLAB_BYTES[..take]);
+            let take = remaining.min(ZERO_BYTES.len());
+            let _ = sink.write(&ZERO_BYTES[..take]);
             remaining -= take;
         }
         Self(sink.finalize_bytes())
@@ -140,20 +138,20 @@ impl fmt::Display for ContentId {
 /// Payload encoding stored inside a slab stripe for an [`ExtentPtr`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SlabCodec {
+pub enum Codec {
     Zero = 0,
     Raw = 1,
     Zstd = 2,
-    ZstdDeltaDepth1 = 3,
+    Delta = 3,
 }
 
-impl SlabCodec {
+impl Codec {
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Zero),
             1 => Some(Self::Raw),
             2 => Some(Self::Zstd),
-            3 => Some(Self::ZstdDeltaDepth1),
+            3 => Some(Self::Delta),
             _ => None,
         }
     }
@@ -164,12 +162,12 @@ impl SlabCodec {
 /// Structurally forbids `Depth >= 2` delta chaining at the type level.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum BaseSlabCodec {
+pub enum BaseCodec {
     Raw = 1,
     Zstd = 2,
 }
 
-impl BaseSlabCodec {
+impl BaseCodec {
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::Raw),
@@ -178,36 +176,36 @@ impl BaseSlabCodec {
         }
     }
 
-    pub const fn as_slab_codec(self) -> SlabCodec {
+    pub const fn as_codec(self) -> Codec {
         match self {
-            Self::Raw => SlabCodec::Raw,
-            Self::Zstd => SlabCodec::Zstd,
+            Self::Raw => Codec::Raw,
+            Self::Zstd => Codec::Zstd,
         }
     }
 }
 
-/// Immutable non-delta base chunk pointer referenced by a `ZstdDeltaDepth1` extent.
+/// Immutable non-delta base chunk pointer referenced by a [`Codec::Delta`] extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DeltaBasePtr {
+pub struct BasePtr {
     pub content_id: ContentId,
     pub slab_id: SlabId,
     pub byte_offset: u32,
     pub stored_len: u32,
     pub raw_len: u32,
-    pub codec: BaseSlabCodec,
+    pub codec: BaseCodec,
 }
 
-impl DeltaBasePtr {
+impl BasePtr {
     /// Convert this base pointer into a standalone non-delta [`ExtentPtr`].
-    pub const fn into_extent_ptr(self) -> ExtentPtr {
+    pub const fn into_ptr(self) -> ExtentPtr {
         ExtentPtr {
             content_id: self.content_id,
             slab_id: self.slab_id,
             byte_offset: self.byte_offset,
             stored_len: self.stored_len,
             raw_len: self.raw_len,
-            codec: self.codec.as_slab_codec(),
+            codec: self.codec.as_codec(),
             delta_base: None,
         }
     }
@@ -218,17 +216,17 @@ impl DeltaBasePtr {
                 "delta base slab_id must be nonzero".into(),
             ));
         }
-        if self.raw_len == 0 || self.raw_len > MAX_SLAB_CHUNK_BYTES {
+        if self.raw_len == 0 || self.raw_len > MAX_CHUNK_BYTES {
             return Err(Error::Corruption(
                 "delta base raw_len out of valid bounds".into(),
             ));
         }
-        if self.stored_len == 0 || self.stored_len > MAX_SLAB_CHUNK_BYTES {
+        if self.stored_len == 0 || self.stored_len > MAX_CHUNK_BYTES {
             return Err(Error::Corruption(
                 "delta base stored_len out of valid bounds".into(),
             ));
         }
-        if self.codec == BaseSlabCodec::Raw && self.stored_len != self.raw_len {
+        if self.codec == BaseCodec::Raw && self.stored_len != self.raw_len {
             return Err(Error::Corruption(
                 "delta base Raw codec requires stored_len == raw_len".into(),
             ));
@@ -236,7 +234,7 @@ impl DeltaBasePtr {
         if self
             .byte_offset
             .checked_add(self.stored_len)
-            .is_none_or(|end| end > SLAB_SEGMENT_CAPACITY_BYTES)
+            .is_none_or(|end| end > SLAB_BYTES)
         {
             return Err(Error::Corruption(
                 "delta base range exceeds slab segment capacity".into(),
@@ -257,8 +255,8 @@ pub struct ExtentPtr {
     pub byte_offset: u32,
     pub stored_len: u32,
     pub raw_len: u32,
-    pub codec: SlabCodec,
-    pub delta_base: Option<DeltaBasePtr>,
+    pub codec: Codec,
+    pub delta_base: Option<BasePtr>,
 }
 
 impl ExtentPtr {
@@ -269,7 +267,7 @@ impl ExtentPtr {
         byte_offset: 0,
         stored_len: 0,
         raw_len: 0,
-        codec: SlabCodec::Zero,
+        codec: Codec::Zero,
         delta_base: None,
     };
 
@@ -284,20 +282,29 @@ impl ExtentPtr {
             byte_offset: 0,
             stored_len: 0,
             raw_len,
-            codec: SlabCodec::Zero,
+            codec: Codec::Zero,
             delta_base: None,
         }
     }
 
-    /// Attempt to convert this extent into a [`DeltaBasePtr`]; returns `None` for `Zero` and
-    /// `ZstdDeltaDepth1`, enforcing `Depth == 1` structurally.
-    pub const fn try_as_delta_base(&self) -> Option<DeltaBasePtr> {
+    /// Exact binary encoded byte length of this [`ExtentPtr`].
+    pub const fn encoded_len(&self) -> usize {
+        if self.delta_base.is_some() {
+            PTR_DELTA_BYTES
+        } else {
+            PTR_INLINE_BYTES
+        }
+    }
+
+    /// Attempt to convert this extent into a [`BasePtr`]; returns `None` for `Zero` and `Delta`,
+    /// enforcing `Depth == 1` structurally.
+    pub const fn as_base(&self) -> Option<BasePtr> {
         let codec = match self.codec {
-            SlabCodec::Raw => BaseSlabCodec::Raw,
-            SlabCodec::Zstd => BaseSlabCodec::Zstd,
-            SlabCodec::Zero | SlabCodec::ZstdDeltaDepth1 => return None,
+            Codec::Raw => BaseCodec::Raw,
+            Codec::Zstd => BaseCodec::Zstd,
+            Codec::Zero | Codec::Delta => return None,
         };
-        Some(DeltaBasePtr {
+        Some(BasePtr {
             content_id: self.content_id,
             slab_id: self.slab_id,
             byte_offset: self.byte_offset,
@@ -310,14 +317,14 @@ impl ExtentPtr {
     /// Validate structural invariants of this descriptor.
     pub fn validate(&self) -> Result<()> {
         match self.codec {
-            SlabCodec::Zero => {
+            Codec::Zero => {
                 if !self.slab_id.is_zero()
                     || self.byte_offset != 0
                     || self.stored_len != 0
                     || self.delta_base.is_some()
                 {
                     return Err(Error::Corruption(
-                        "SlabCodec::Zero extent has noncanonical slab location or base".into(),
+                        "Codec::Zero extent has noncanonical slab location or base".into(),
                     ));
                 }
                 if self.raw_len == 0 && self.content_id != ContentId::ZERO {
@@ -326,47 +333,47 @@ impl ExtentPtr {
                     ));
                 }
             }
-            SlabCodec::Raw => {
+            Codec::Raw => {
                 if self.slab_id.is_zero()
                     || self.raw_len == 0
-                    || self.raw_len > MAX_SLAB_CHUNK_BYTES
+                    || self.raw_len > MAX_CHUNK_BYTES
                     || self.stored_len != self.raw_len
                     || self.delta_base.is_some()
                 {
                     return Err(Error::Corruption(
-                        "SlabCodec::Raw extent violates length or delta invariants".into(),
+                        "Codec::Raw extent violates length or delta invariants".into(),
                     ));
                 }
                 self.validate_range()?;
             }
-            SlabCodec::Zstd => {
+            Codec::Zstd => {
                 if self.slab_id.is_zero()
                     || self.raw_len == 0
-                    || self.raw_len > MAX_SLAB_CHUNK_BYTES
+                    || self.raw_len > MAX_CHUNK_BYTES
                     || self.stored_len == 0
-                    || self.stored_len > MAX_SLAB_CHUNK_BYTES
+                    || self.stored_len > MAX_CHUNK_BYTES
                     || self.delta_base.is_some()
                 {
                     return Err(Error::Corruption(
-                        "SlabCodec::Zstd extent violates length or delta invariants".into(),
+                        "Codec::Zstd extent violates length or delta invariants".into(),
                     ));
                 }
                 self.validate_range()?;
             }
-            SlabCodec::ZstdDeltaDepth1 => {
+            Codec::Delta => {
                 if self.slab_id.is_zero()
                     || self.raw_len == 0
-                    || self.raw_len > MAX_SLAB_CHUNK_BYTES
+                    || self.raw_len > MAX_CHUNK_BYTES
                     || self.stored_len == 0
-                    || self.stored_len > MAX_SLAB_CHUNK_BYTES
+                    || self.stored_len > MAX_CHUNK_BYTES
                 {
                     return Err(Error::Corruption(
-                        "SlabCodec::ZstdDeltaDepth1 extent violates length bounds".into(),
+                        "Codec::Delta extent violates length bounds".into(),
                     ));
                 }
                 self.validate_range()?;
                 let base = self.delta_base.as_ref().ok_or_else(|| {
-                    Error::Corruption("ZstdDeltaDepth1 extent missing DeltaBasePtr".into())
+                    Error::Corruption("Codec::Delta extent missing BasePtr".into())
                 })?;
                 base.validate()?;
             }
@@ -378,7 +385,7 @@ impl ExtentPtr {
         if self
             .byte_offset
             .checked_add(self.stored_len)
-            .is_none_or(|end| end > SLAB_SEGMENT_CAPACITY_BYTES)
+            .is_none_or(|end| end > SLAB_BYTES)
         {
             return Err(Error::Corruption(
                 "ExtentPtr byte range exceeds slab segment capacity".into(),
@@ -391,11 +398,7 @@ impl ExtentPtr {
     /// 4-byte BLAKE3 integrity tag, returning the number of bytes written (`0` intermediate allocs).
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<usize> {
         self.validate()?;
-        let total_len = if self.delta_base.is_some() {
-            EXTENT_PTR_DELTA_BYTES
-        } else {
-            EXTENT_PTR_INLINE_BYTES
-        };
+        let total_len = self.encoded_len();
         out.reserve(total_len);
         let start = out.len();
         out.extend_from_slice(&Magic::SlabExtentPtr.as_4());
@@ -422,19 +425,14 @@ impl ExtentPtr {
     /// Encode this descriptor into its deterministic fixed-size binary representation
     /// protected by `Magic::SlabExtentPtr` and a 4-byte BLAKE3 integrity tag.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let cap = if self.delta_base.is_some() {
-            EXTENT_PTR_DELTA_BYTES
-        } else {
-            EXTENT_PTR_INLINE_BYTES
-        };
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out)?;
         Ok(out)
     }
 
     /// Decode and verify an [`ExtentPtr`] fail-closed with [`Error::Corruption`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != EXTENT_PTR_INLINE_BYTES && bytes.len() != EXTENT_PTR_DELTA_BYTES {
+        if bytes.len() != PTR_INLINE_BYTES && bytes.len() != PTR_DELTA_BYTES {
             return Err(Error::Corruption("invalid ExtentPtr byte length".into()));
         }
         let split = bytes.len() - 4;
@@ -449,8 +447,8 @@ impl ExtentPtr {
         let mut reader = BinaryReader::new(body, "ExtentPtr");
         reader.expect_magic(&Magic::SlabExtentPtr.as_4())?;
         let codec_raw = reader.read_u8()?;
-        let codec = SlabCodec::from_u8(codec_raw)
-            .ok_or_else(|| Error::Corruption("unknown SlabCodec in ExtentPtr".into()))?;
+        let codec = Codec::from_u8(codec_raw)
+            .ok_or_else(|| Error::Corruption("unknown Codec in ExtentPtr".into()))?;
         let slab_id = SlabId(reader.read_u64_be()?);
         let byte_offset = reader.read_u32_be()?;
         let stored_len = reader.read_u32_be()?;
@@ -458,17 +456,16 @@ impl ExtentPtr {
         let content_id = ContentId(reader.read_bytes::<32>()?);
 
         let delta_base = match (codec, bytes.len()) {
-            (SlabCodec::ZstdDeltaDepth1, EXTENT_PTR_DELTA_BYTES) => {
+            (Codec::Delta, PTR_DELTA_BYTES) => {
                 let base_codec_raw = reader.read_u8()?;
-                let base_codec = BaseSlabCodec::from_u8(base_codec_raw).ok_or_else(|| {
-                    Error::Corruption("invalid Depth-1 DeltaBasePtr codec".into())
-                })?;
+                let base_codec = BaseCodec::from_u8(base_codec_raw)
+                    .ok_or_else(|| Error::Corruption("invalid Depth-1 BasePtr codec".into()))?;
                 let base_slab_id = SlabId(reader.read_u64_be()?);
                 let base_byte_offset = reader.read_u32_be()?;
                 let base_stored_len = reader.read_u32_be()?;
                 let base_raw_len = reader.read_u32_be()?;
                 let base_content_id = ContentId(reader.read_bytes::<32>()?);
-                Some(DeltaBasePtr {
+                Some(BasePtr {
                     content_id: base_content_id,
                     slab_id: base_slab_id,
                     byte_offset: base_byte_offset,
@@ -477,9 +474,9 @@ impl ExtentPtr {
                     codec: base_codec,
                 })
             }
-            (SlabCodec::ZstdDeltaDepth1, _) | (_, EXTENT_PTR_DELTA_BYTES) => {
+            (Codec::Delta, _) | (_, PTR_DELTA_BYTES) => {
                 return Err(Error::Corruption(
-                    "ExtentPtr length does not match SlabCodec".into(),
+                    "ExtentPtr length does not match Codec".into(),
                 ));
             }
             _ => None,
@@ -500,108 +497,6 @@ impl ExtentPtr {
     }
 }
 
-/// One shard's placement inside a [`SlabLocation`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlabShardLocation {
-    pub shard_index: u8,
-    pub replica_id: [u8; 16],
-    pub node_id: String,
-}
-
-/// Shard placement descriptor for a slab segment, including `Shard-0` primary hint for `1-hop` reads.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlabLocation {
-    pub slab_id: SlabId,
-    pub primary_shard_0_node: String,
-    pub primary_shard_0_replica: [u8; 16],
-    pub shards: Vec<SlabShardLocation>,
-}
-
-/// Summary returned by [`SlabPort::compact_eligible_slabs`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlabCompactReport {
-    pub scanned_slabs: usize,
-    pub eligible_slabs: Vec<SlabId>,
-    pub compacted_slabs: usize,
-    pub reclaimed_bytes: u64,
-    pub relocated_extents: usize,
-}
-
-/// Hexagonal port for universal KV-separated content-addressed `SlabFabric` storage.
-///
-/// Implemented by `replication::SlabFabric` and consumed by `table`, `filesystem`,
-/// and `pool` across Waves 6b-6c with zero upward or sibling DAG dependencies.
-pub trait SlabPort: Send + Sync {
-    /// Store one raw chunk through `CAS -> Entropy/Delta/Zstd -> StripePacker -> EC`.
-    fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr>;
-
-    /// Store a batch of `(raw_chunk, SuperFeatureSketch)` slices into packed `64 KiB` stripes.
-    fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>>;
-
-    /// Slice `input` via single-pass `FastCDC` (`16/64/256 KiB`) + `SuperFeatureSketch` and store.
-    fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>>;
-
-    /// Slice `raw` into aligned `frame_bytes` (`4 KiB` or `64 KiB`) frames and store.
-    fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>>;
-
-    /// Pin an existing live CAS extent without reading or decompressing its payload.
-    fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr>;
-
-    /// Read and BLAKE3-verify one extent (`S3-FIFO` cache -> `1-hop` systematic -> hedged EC repair).
-    fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes>;
-
-    /// Read and BLAKE3-verify multiple extents in parallel via bounded `FanoutPool`.
-    fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>>;
-
-    /// Release one logical reference to `ptr` (decrementing live bytes & CAS refcounts).
-    fn release_extent(&self, ptr: &ExtentPtr) -> Result<()>;
-
-    /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
-    fn compact_eligible_slabs(&self) -> Result<SlabCompactReport>;
-
-    /// Optional shard placement hint (including `Shard-0` primary affinity) for `1-hop` routing.
-    fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
-        let _ = slab_id;
-        None
-    }
-}
-
-macro_rules! delegate_slab_port {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl<T: SlabPort + ?Sized> SlabPort for $ty {
-                fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put_chunk(raw) }
-                fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
-                    (**self).put_chunks(chunks)
-                }
-                fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-                    (**self).put_stream_fastcdc(input)
-                }
-                fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-                    (**self).put_aligned_frame(raw, frame_bytes)
-                }
-                fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> { (**self).pin_extent(ptr) }
-                fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> { (**self).get_extent(ptr) }
-                fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-                    (**self).get_extents_parallel(ptrs)
-                }
-                fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> { (**self).release_extent(ptr) }
-                fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
-                    (**self).compact_eligible_slabs()
-                }
-                fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
-                    (**self).slab_location(slab_id)
-                }
-            }
-        )+
-    };
-}
-
-delegate_slab_port!(std::sync::Arc<T>, &T);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,8 +505,8 @@ mod tests {
     #[test]
     fn extent_ptr_codec_contract_and_size_bounds() {
         let zero = ExtentPtr::ZERO_EXTENT;
-        assert_eq!(zero.encode().unwrap().len(), EXTENT_PTR_INLINE_BYTES);
-        const { assert!(EXTENT_PTR_INLINE_BYTES <= 64) };
+        assert_eq!(zero.encode().unwrap().len(), PTR_INLINE_BYTES);
+        const { assert!(PTR_INLINE_BYTES <= 64) };
 
         let zero_64k = ExtentPtr::zero(65_536);
         assert_eq!(
@@ -625,7 +520,7 @@ mod tests {
             byte_offset: 4096,
             stored_len: 10,
             raw_len: 10,
-            codec: SlabCodec::Raw,
+            codec: Codec::Raw,
             delta_base: None,
         };
         let zstd_ptr = ExtentPtr {
@@ -634,11 +529,11 @@ mod tests {
             byte_offset: 8192,
             stored_len: 512,
             raw_len: 4096,
-            codec: SlabCodec::Zstd,
+            codec: Codec::Zstd,
             delta_base: None,
         };
         let base = zstd_ptr
-            .try_as_delta_base()
+            .as_base()
             .expect("Zstd extent must be usable as Depth-1 base");
         let delta_ptr = ExtentPtr {
             content_id: ContentId::from_bytes(b"delta-child"),
@@ -646,12 +541,12 @@ mod tests {
             byte_offset: 0,
             stored_len: 64,
             raw_len: 4096,
-            codec: SlabCodec::ZstdDeltaDepth1,
+            codec: Codec::Delta,
             delta_base: Some(base),
         };
         // Depth-2 chaining is structurally impossible at the type level.
-        assert!(delta_ptr.try_as_delta_base().is_none());
-        assert!(zero.try_as_delta_base().is_none());
+        assert!(delta_ptr.as_base().is_none());
+        assert!(zero.as_base().is_none());
 
         for sample in [&zero, &zero_64k, &raw_ptr, &zstd_ptr, &delta_ptr] {
             assert_codec_contract(sample, ExtentPtr::encode, ExtentPtr::decode);

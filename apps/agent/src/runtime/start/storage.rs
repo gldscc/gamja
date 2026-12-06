@@ -1,6 +1,4 @@
-use super::super::{
-    maintenance::ActiveMaintenanceTracker, slab::AgentSlabPlane, tree::TreeSyncState,
-};
+use super::super::{maintenance::ActiveMaintenanceTracker, slab::SlabPlane, tree::TreeSyncState};
 use crate::{
     config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
     lifecycle::{ApprovalWorkers, ReplicationCluster},
@@ -22,7 +20,7 @@ pub(super) struct StoragePlane {
     pub(super) static_tls: Option<StaticTlsPem>,
     pub(super) bearer_token: Option<Zeroizing<String>>,
     pub(super) owner: Arc<pool::approval::Owner>,
-    pub(super) slab_plane: Arc<AgentSlabPlane>,
+    pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) pool_id: [u8; 16],
     pub(super) credits: Option<Arc<Credits>>,
     pub(super) heartbeat_wake: ShutdownSignal,
@@ -69,7 +67,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
-    let slab_slot: Arc<Mutex<Option<Arc<AgentSlabPlane>>>> = Arc::new(Mutex::new(None));
+    let slab_slot: Arc<Mutex<Option<Arc<SlabPlane>>>> = Arc::new(Mutex::new(None));
     let reload_slot = server_slot.clone();
     let reload_repl = repl_slot.clone();
     let reload_slab = slab_slot.clone();
@@ -127,7 +125,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .as_ref()
             .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
     };
-    let slab_plane = Arc::new(AgentSlabPlane::open(
+    let slab_plane = Arc::new(SlabPlane::open(
         config,
         &raw_store,
         pool_id,

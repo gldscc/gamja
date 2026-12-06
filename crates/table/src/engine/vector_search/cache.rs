@@ -144,7 +144,7 @@ impl CachedSpfreshIndex {
         missing
     }
 
-    /// Prefetches all uncached hot `PostingList` payloads, batching `ROW_TAG_SLAB` reads via [`SlabPort::get_extents_parallel`].
+    /// Prefetches all uncached hot `PostingList` payloads, batching `ROW_TAG_SLAB` reads via [`SlabPort::get_batch`].
     pub(crate) fn prefetch_hot_entries(
         &self,
         snap: &Snapshot,
@@ -204,7 +204,7 @@ impl CachedSpfreshIndex {
         let fetched_slab = if slab_ptrs.is_empty() {
             Vec::new()
         } else {
-            slab.get_extents_parallel(&slab_ptrs)?
+            slab.get_batch(&slab_ptrs)?
         };
         let mut entries = Vec::with_capacity(meta.len());
         for info in meta {

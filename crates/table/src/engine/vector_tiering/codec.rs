@@ -2,7 +2,7 @@
 
 use crate::keys;
 use contracts::{
-    slab::{EXTENT_PTR_DELTA_BYTES, EXTENT_PTR_INLINE_BYTES, ExtentPtr},
+    slab::{ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
     table::TableId,
 };
 use model::{
@@ -41,7 +41,7 @@ impl ColdVectorManifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let entry_hint = 4 + 1 + EXTENT_PTR_INLINE_BYTES * 2;
+        let entry_hint = 4 + 1 + PTR_INLINE_BYTES * 2;
         let body_hint = 2 + 8 + 4 + self.lists.len().saturating_mul(entry_hint);
         seal_blake3_frame_with(COLD_MANIFEST_MAGIC, body_hint, |out| {
             let mut w = BinaryWriter::from_vec(std::mem::take(out));
@@ -58,7 +58,7 @@ impl ColdVectorManifest {
                     w.write_u32_le(list_id);
                     w.write_bytes_u8(
                         &extent.posting_ptr.encode()?,
-                        EXTENT_PTR_DELTA_BYTES,
+                        PTR_DELTA_BYTES,
                         "posting_ptr",
                     )?;
                     w.write_u32_le(extent.raw_chunk_vecs);
@@ -69,7 +69,7 @@ impl ColdVectorManifest {
                         Endian::Little,
                     )?;
                     for raw_ptr in &extent.raw_ptrs {
-                        w.write_bytes_u8(&raw_ptr.encode()?, EXTENT_PTR_DELTA_BYTES, "raw_ptr")?;
+                        w.write_bytes_u8(&raw_ptr.encode()?, PTR_DELTA_BYTES, "raw_ptr")?;
                     }
                 }
                 Ok(())
@@ -93,14 +93,13 @@ impl ColdVectorManifest {
         let mut lists = BTreeMap::new();
         for _ in 0..list_count {
             let list_id = r.read_u32_le()?;
-            let posting_ptr =
-                ExtentPtr::decode(r.read_bytes_u8(EXTENT_PTR_DELTA_BYTES, "posting_ptr")?)?;
+            let posting_ptr = ExtentPtr::decode(r.read_bytes_u8(PTR_DELTA_BYTES, "posting_ptr")?)?;
             let raw_chunk_vecs = r.read_u32_le()?;
             let raw_count = r.read_len_u32(MAX_RAW_CHUNKS_PER_LIST, "raw_ptrs", Endian::Little)?;
             let mut raw_ptrs = Vec::with_capacity(raw_count);
             for _ in 0..raw_count {
                 raw_ptrs.push(ExtentPtr::decode(
-                    r.read_bytes_u8(EXTENT_PTR_DELTA_BYTES, "raw_ptr")?,
+                    r.read_bytes_u8(PTR_DELTA_BYTES, "raw_ptr")?,
                 )?);
             }
             let extent = ColdListExtent {
@@ -125,7 +124,7 @@ impl ColdVectorManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::slab::{ContentId, SlabCodec, SlabId};
+    use contracts::slab::{Codec, ContentId, SlabId};
 
     fn sample_manifest() -> ColdVectorManifest {
         let posting_ptr = ExtentPtr {
@@ -134,7 +133,7 @@ mod tests {
             byte_offset: 0,
             stored_len: 128,
             raw_len: 256,
-            codec: SlabCodec::Zstd,
+            codec: Codec::Zstd,
             delta_base: None,
         };
         let raw_ptr = ExtentPtr {
@@ -143,7 +142,7 @@ mod tests {
             byte_offset: 128,
             stored_len: 512,
             raw_len: 512,
-            codec: SlabCodec::Raw,
+            codec: Codec::Raw,
             delta_base: None,
         };
         let mut lists = BTreeMap::new();

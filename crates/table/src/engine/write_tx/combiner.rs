@@ -9,7 +9,7 @@
 //!   same-table ops into one `TableWriteTx` + one `commit_write_tx_locked` using
 //!   `TableWriteTx::with_savepoint` for per-item ACID isolation.
 
-use super::TableWriteTx;
+use super::{TableWriteTx, exec::PendingSlabRelease};
 use crate::engine::{
     TableEngine, WriteContext,
     registry::{WRITE_LOCK_SHARDS, write_lock_shard_index},
@@ -116,7 +116,7 @@ impl ShardCombiner {
         ShardExclusiveGuard { shard: self }
     }
 
-    fn drain_as_leader(&self, engine: &TableEngine) {
+    fn drain_as_leader(&self, engine: &TableEngine, releases: &mut Vec<PendingSlabRelease>) {
         let mut notify_waiters = false;
         loop {
             let batch = {
@@ -133,7 +133,9 @@ impl ShardCombiner {
                 self.space_cv.notify_all();
                 batch
             };
-            execute_combined_batch(engine, batch);
+            if let Some(pending) = execute_combined_batch(engine, batch) {
+                releases.push(pending);
+            }
             notify_waiters = true;
         }
     }
@@ -223,9 +225,12 @@ fn pop_same_table_batch(queue: &mut VecDeque<PendingCombinableOp>) -> Vec<Pendin
     batch
 }
 
-fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>) {
+fn execute_combined_batch(
+    engine: &TableEngine,
+    batch: Vec<PendingCombinableOp>,
+) -> Option<PendingSlabRelease> {
     if batch.is_empty() {
-        return;
+        return None;
     }
     let mut slot_guard = BatchSlotGuard::new(&batch);
     let target_tid = batch[0].table_id;
@@ -237,7 +242,7 @@ fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>)
                 op.slot.set_once(Err(err.duplicate()));
             }
             slot_guard.mark_all_notified();
-            return;
+            return None;
         }
     };
 
@@ -256,9 +261,12 @@ fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>)
         results.push((slot, op_res));
     }
 
-    let commit_err = match commit_ctx {
-        Some(ctx) => engine.commit_write_tx_locked(target_tid, &ctx, wtx).err(),
-        None => None,
+    let (pending, commit_err) = match commit_ctx {
+        Some(ctx) => match engine.commit_write_tx_locked_deferred(target_tid, &ctx, wtx) {
+            Ok(pending) => (Some(pending), None),
+            Err(err) => (None, Some(err)),
+        },
+        None => (None, None),
     };
 
     for (slot, op_res) in results {
@@ -269,6 +277,7 @@ fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>)
         slot.set_once(final_res);
     }
     slot_guard.mark_all_notified();
+    pending
 }
 
 /// 64-shard write coordinator combining concurrent single-table OLTP operations while
@@ -330,10 +339,22 @@ impl TableWriteCoordinator {
             state.leader_active = true;
             drop(state);
 
-            let _leader_guard = LeaderGuard { shard };
-            let own_res = engine.run_write_tx_locked(table_id, ctx, inline);
-            shard.drain_as_leader(engine);
-            return own_res;
+            let mut releases = Vec::new();
+            let leader_guard = LeaderGuard { shard };
+            let own_res = engine.run_write_tx_locked_deferred(table_id, ctx, inline);
+            shard.drain_as_leader(engine, &mut releases);
+            drop(leader_guard);
+            let out = match own_res {
+                Ok((val, pending)) => {
+                    pending.flush();
+                    Ok(val)
+                }
+                Err(err) => Err(err),
+            };
+            for pending in releases {
+                pending.flush();
+            }
+            return out;
         }
 
         drop(state);
@@ -361,10 +382,16 @@ impl TableWriteCoordinator {
                 shard.space_cv.notify_all();
                 drop(state);
 
-                let _leader_guard = LeaderGuard { shard };
-                execute_combined_batch(engine, batch);
-                shard.drain_as_leader(engine);
-                drop(_leader_guard);
+                let mut releases = Vec::new();
+                let leader_guard = LeaderGuard { shard };
+                if let Some(pending) = execute_combined_batch(engine, batch) {
+                    releases.push(pending);
+                }
+                shard.drain_as_leader(engine, &mut releases);
+                drop(leader_guard);
+                for pending in releases {
+                    pending.flush();
+                }
 
                 if let Some(res) = slot.try_take() {
                     return res.map(extract);

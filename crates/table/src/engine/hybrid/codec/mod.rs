@@ -152,7 +152,7 @@ fn convert_query_value(ftype: CType, value: &CVal) -> Result<VQVal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::slab::{ContentId, ExtentPtr, SlabCodec, SlabId};
+    use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
     use std::collections::BTreeMap;
 
     #[test]
@@ -166,7 +166,7 @@ mod tests {
                 byte_offset: 0,
                 stored_len: 128,
                 raw_len: 256,
-                codec: SlabCodec::Zstd,
+                codec: Codec::Zstd,
                 delta_base: None,
             },
         );

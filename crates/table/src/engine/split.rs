@@ -270,8 +270,9 @@ impl TableEngine {
         now_ms: u64,
     ) -> Result<()> {
         let slab = tx.slab_port();
-        for ptr in decode_slab_row_ptrs(raw)? {
-            let _ = slab.pin_extent(&ptr)?;
+        let ptrs = decode_slab_row_ptrs(raw)?;
+        if !ptrs.is_empty() {
+            let _ = slab.pin_batch(&ptrs)?;
         }
         let needs_secondary = !schema.lsis.is_empty()
             || schema.ttl.as_ref().is_some_and(|t| t.enabled)
@@ -475,7 +476,7 @@ fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) -> Result<boo
         && ptrs.iter().all(|p| {
             p.slab_id.0 == 0
                 || slab
-                    .slab_location(p.slab_id)
+                    .locate(p.slab_id)
                     .is_some_and(|loc| loc.shards.len() > 1)
         }))
 }

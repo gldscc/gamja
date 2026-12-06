@@ -9,6 +9,7 @@ pub mod quota;
 pub mod shield;
 mod shield_service;
 mod slab;
+mod slab_rpc;
 mod start;
 mod telemetry;
 mod tree;
@@ -24,7 +25,8 @@ pub use shield::{
     AgentShieldRuntime, SHIELD_STATE_NS, ShieldEventSink, with_principal as with_shield_principal,
 };
 pub use shield_service::ShieldStateHandler;
-pub use slab::{DirectPeerSlabTransport, LocalSlabRpcHandler};
+pub use slab::PeerTransport;
+pub use slab_rpc::SlabRpcService;
 pub use telemetry::{AgentTelemetryEngine, resolve_telemetry_state_dir};
 pub use tree::{HeartbeatTarget, TreeSyncState};
 

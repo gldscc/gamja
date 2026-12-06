@@ -23,7 +23,7 @@ pub use pool::{
     AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
     PooledCatalogClient, PooledFilesClient, PooledObjectClient, PooledStateClient,
 };
-pub use slab::SlabClient;
+pub use slab::{SlabAppendItem, SlabClient};
 pub use state::StateClient;
 pub use table::TableClient;
 pub use table_pooled::{DirectoryFetcher, PooledTableClient};

@@ -134,6 +134,8 @@ define_magics! {
     SlabSegmentHeader => b"GJSLAB01",
     /// SlabFabric 64 KiB stripe header (`crates/replication/src/slab/format.rs`).
     SlabStripeHeader => b"GJSTRP01",
+    /// SlabFabric unified metadata WAL frame header (`crates/replication/src/slab/wal.rs`).
+    SlabMetaWal => b"GJSMWAL1",
 
     // --- Table engine (crates/table) ---
     /// Table manifest record (`crates/table/src/engine/codec/meta.rs`).
@@ -335,7 +337,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 88);
+        assert_eq!(Magic::ALL.len(), 89);
     }
 
     #[test]

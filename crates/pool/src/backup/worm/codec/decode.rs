@@ -269,7 +269,7 @@ pub(in crate::backup::worm) fn assemble_and_verify_payload(
         .map_err(|_| Error::InvalidArgument("WORM object size exceeds address space".into()))?;
     let mut buf = Vec::with_capacity(total_bytes);
     for chunk in extents.chunks(16) {
-        let fetched = slab.get_extents_parallel(chunk)?;
+        let fetched = slab.get_batch(chunk)?;
         for (ptr, bytes) in chunk.iter().zip(fetched) {
             if bytes.len() != ptr.raw_len as usize {
                 return Err(Error::Corruption(

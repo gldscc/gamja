@@ -24,8 +24,8 @@ pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
     FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, SlabClient,
-    StateClient, TableClient,
+    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, SlabAppendItem,
+    SlabClient, StateClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
@@ -61,7 +61,7 @@ pub use server::{
     start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
     start_multiplex_tls, start_objects, start_objects_tls,
 };
-pub use slab_rpc::{SlabRpcExtension, SlabShardRpcHandler};
+pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 
 #[cfg(test)]
 mod tests;
