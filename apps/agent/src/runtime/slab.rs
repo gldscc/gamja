@@ -281,6 +281,7 @@ struct SyncedTopology {
     peers: HashMap<ReplicaId, SocketAddr>,
     targets: Vec<ReplicaTarget>,
     last_unavailable: HashSet<ReplicaId>,
+    last_revision: u64,
 }
 
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
@@ -401,6 +402,7 @@ impl AgentSlabPlane {
                 peers: peer_addrs,
                 targets,
                 last_unavailable: HashSet::new(),
+                last_revision: 0,
             }),
         })
     }
@@ -409,23 +411,35 @@ impl AgentSlabPlane {
         &self,
         agents: &[AgentRecord],
         unavailable: Option<&[ReplicaId]>,
+        revision: u64,
     ) {
         if agents.is_empty() {
             return;
         }
-        let unavailable_set: HashSet<ReplicaId> = {
+        let (unavailable_set, prev_revision) = {
             let mut last = self.last_synced.lock();
+            if revision > 0 && revision < last.last_revision {
+                return;
+            }
+            let prev_rev = last.last_revision;
+            last.last_revision = last.last_revision.max(revision);
             if let Some(unavail) = unavailable {
                 last.last_unavailable = unavail.iter().copied().collect();
+            } else if revision > prev_rev {
+                for agent in agents {
+                    if !matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance) {
+                        last.last_unavailable.remove(&agent.replica_id);
+                    }
+                }
             }
-            last.last_unavailable.clone()
+            (last.last_unavailable.clone(), prev_rev)
         };
-        if unavailable.is_some() {
+        if unavailable.is_some() || revision > prev_revision {
             let recovered: Vec<ReplicaId> = agents
                 .iter()
                 .filter(|a| {
                     a.replica_id != self.local_target.replica
-                        && a.node_state != NodeState::Fenced
+                        && !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance)
                         && !unavailable_set.contains(&a.replica_id)
                 })
                 .map(|a| a.replica_id)
@@ -440,7 +454,7 @@ impl AgentSlabPlane {
         for agent in agents {
             let is_local = agent.replica_id == self.local_target.replica;
             let draining = agent.node_state == NodeState::Draining;
-            let unhealthy = agent.node_state == NodeState::Fenced
+            let unhealthy = matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance)
                 || unavailable_set.contains(&agent.replica_id);
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
@@ -737,6 +751,7 @@ mod tests {
                 peers: peer_addrs,
                 targets: vec![test_target(2, 100)],
                 last_unavailable: HashSet::new(),
+                last_revision: 0,
             }),
         };
 
@@ -764,8 +779,8 @@ mod tests {
             mk_agent(3, contracts::replication::ReplicaRole::Follower, 27003),
         ];
 
-        // 1. ClusterMapEpoch marks `dead_id` unavailable -> 1->3->2 degrades to RS(1,1).
-        plane.sync_from_agents(&agents, Some(&[dead_id]));
+        // 1. ClusterMapEpoch (rev=10) marks `dead_id` unavailable -> 1->3->2 degrades to RS(1,1).
+        plane.sync_from_agents(&agents, Some(&[dead_id]), 10);
         assert_eq!(
             plane.fabric.current_profile()?,
             replication::slab::SlabErasureProfile::RS_1_1
@@ -781,8 +796,9 @@ mod tests {
             assert!(dead.capacity_bytes >= 64 << 20);
         }
 
-        // 2. Subsequent DiscoverReply (`unavailable = None`) MUST preserve `dead_id.unhealthy = true`.
-        plane.sync_from_agents(&agents, None);
+        // 2. Stale lower-revision DiscoverReply (`unavailable = None`, rev=9 < 10) MUST be ignored
+        //    and preserve `dead_id.unhealthy = true`.
+        plane.sync_from_agents(&agents, None, 9);
         assert_eq!(
             plane.fabric.current_profile()?,
             replication::slab::SlabErasureProfile::RS_1_1
@@ -797,8 +813,28 @@ mod tests {
             assert!(dead.unhealthy);
         }
 
-        // 3. Recovery epoch (`Some(&[])`) clears `dead_id` back to healthy -> restores RS(2,1).
-        plane.sync_from_agents(&agents, Some(&[]));
+        // 3. Same-revision or 0-revision `unavailable = None` preserves `last_unavailable`.
+        plane.sync_from_agents(&agents, None, 10);
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_1_1
+        );
+
+        // 4. Newer-revision DiscoverReply (`unavailable = None`, rev=11 > 10) reporting
+        //    `NodeState::Active` clears `last_unavailable` and restores RS(2,1).
+        plane.sync_from_agents(&agents, None, 11);
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_2_1
+        );
+
+        // 5. Explicit recovery epoch (`Some(&[])`) after another outage restores RS(2,1).
+        plane.sync_from_agents(&agents, Some(&[dead_id]), 12);
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_1_1
+        );
+        plane.sync_from_agents(&agents, Some(&[]), 13);
         assert_eq!(
             plane.fabric.current_profile()?,
             replication::slab::SlabErasureProfile::RS_2_1
@@ -867,6 +903,7 @@ mod tests {
                 peers: peer_addrs,
                 targets,
                 last_unavailable: HashSet::new(),
+                last_revision: 0,
             }),
         };
 
@@ -905,7 +942,7 @@ mod tests {
                 srv3.address(),
             ),
         ];
-        plane.sync_from_agents(&agents, Some(&[]));
+        plane.sync_from_agents(&agents, Some(&[]), 1);
         assert_eq!(
             plane.fabric.current_profile()?,
             replication::slab::SlabErasureProfile::RS_2_1
@@ -932,10 +969,10 @@ mod tests {
         );
         assert_eq!(plane.fabric.get_extent(&ptr)?.as_ref(), &[0xAB; 16 * 1024]);
 
-        // Subsequent `sync_from_agents(&agents, None)` MUST NOT bake the 5s transport cooldown into
+        // Subsequent `sync_from_agents(&agents, None, 1)` MUST NOT bake the 5s transport cooldown into
         // `target.unhealthy`, and MUST detect `fabric.unhealthy_replicas_snapshot() != expected_unhealthy`
         // even when `last_synced.peers == peers && last_synced.targets == targets`, restoring RS(2,1).
-        plane.sync_from_agents(&agents, None);
+        plane.sync_from_agents(&agents, None, 1);
         assert!(plane.fabric.unhealthy_replicas_snapshot().is_empty());
         assert_eq!(
             plane.fabric.current_profile()?,

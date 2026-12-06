@@ -16,6 +16,7 @@ pub mod cache;
 pub mod cas;
 pub mod codec;
 mod compaction;
+mod degrade;
 pub mod format;
 mod meta_log;
 pub mod packer;
