@@ -258,7 +258,7 @@ pub(in crate::backup::worm) fn sort_and_validate_objects(
 pub(in crate::backup::worm) fn encode_worm_objects(
     snap: &Snapshot,
     lock_id: &str,
-    slab: Option<&dyn SlabPort>,
+    slab: &dyn SlabPort,
     sorted_objects: &[&WormObjectInput],
     kv_writes: &mut Vec<(Vec<u8>, Vec<u8>)>,
     pinned_receipts: &mut Vec<PreparedReceipt>,
@@ -292,11 +292,6 @@ pub(in crate::backup::worm) fn encode_worm_objects(
                 if payload.is_empty() {
                     (digest, None, false, Vec::new())
                 } else {
-                    let Some(slab) = slab else {
-                        return Err(Error::InvalidArgument(
-                            "WORM inline payload sealing requires SlabPort".into(),
-                        ));
-                    };
                     let mut slices: Vec<(&[u8], SuperFeatureSketch)> = Vec::new();
                     slice_with_super_features(payload, FastCdcParams::DEFAULT, |chunk, sketch| {
                         slices.push((chunk, sketch));

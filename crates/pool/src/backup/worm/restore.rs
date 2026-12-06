@@ -97,11 +97,8 @@ impl WormLockStore {
                 }
                 Vec::new()
             } else {
-                let slab = self.slab.as_deref().ok_or_else(|| {
-                    Error::InvalidArgument("WORM payload assembly requires SlabPort".into())
-                })?;
                 let extents = resolve_entry_extents(&snap, &entry)?;
-                assemble_and_verify_payload(slab, &entry, &extents)?
+                assemble_and_verify_payload(&*self.slab, &entry, &extents)?
             };
             verified_bytes = verified_bytes.saturating_add(entry.total_bytes);
             restored_objects.push(RestoredObject {
@@ -161,11 +158,8 @@ impl WormLockStore {
                     &entry.application_metadata,
                 )?;
             } else {
-                let slab = self.slab.as_deref().ok_or_else(|| {
-                    Error::InvalidArgument("WORM payload restore requires SlabPort".into())
-                })?;
                 let extents = resolve_entry_extents(&snap, &entry)?;
-                let payload = assemble_and_verify_payload(slab, &entry, &extents)?;
+                let payload = assemble_and_verify_payload(&*self.slab, &entry, &extents)?;
                 let mut cursor = Cursor::new(payload.as_slice());
                 object_service.put_object(
                     DatasetId(entry.dataset_id),

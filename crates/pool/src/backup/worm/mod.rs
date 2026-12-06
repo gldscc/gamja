@@ -25,12 +25,15 @@ use crate::{IntoPoolStorageAccess, PoolStorageAccess, SCAN_PAGE, WRITE_WAIT, roo
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
-    slab::{ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabCompactReport, SlabPort},
 };
-use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result};
+use model::{
+    ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::SuperFeatureSketch,
+};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Read,
     sync::Arc,
 };
 use volume::{Snapshot, Store};
@@ -112,10 +115,56 @@ pub struct RestoredWormSnapshot {
     pub manifest_blake3_hex: String,
 }
 
+struct UnwiredWormSlab;
+
+impl UnwiredWormSlab {
+    fn err() -> Error {
+        Error::InvalidArgument("WormLockStore restore requires SlabPort".into())
+    }
+}
+
+impl SlabPort for UnwiredWormSlab {
+    fn put_chunk(&self, _: &[u8]) -> Result<ExtentPtr> {
+        Err(Self::err())
+    }
+
+    fn put_chunks(&self, _: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
+        Err(Self::err())
+    }
+
+    fn put_stream_fastcdc(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        Err(Self::err())
+    }
+
+    fn put_aligned_frame(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+        Err(Self::err())
+    }
+
+    fn pin_extent(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+        Err(Self::err())
+    }
+
+    fn get_extent(&self, _: &ExtentPtr) -> Result<bytes::Bytes> {
+        Err(Self::err())
+    }
+
+    fn get_extents_parallel(&self, _: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+        Err(Self::err())
+    }
+
+    fn release_extent(&self, _: &ExtentPtr) -> Result<()> {
+        Err(Self::err())
+    }
+
+    fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
+        Err(Self::err())
+    }
+}
+
 /// Persistent fail-closed WORM lock manager decoupled behind [`PoolStorageAccess`].
 pub struct WormLockStore {
     storage: Arc<dyn PoolStorageAccess>,
-    slab: Option<Arc<dyn SlabPort>>,
+    slab: Arc<dyn SlabPort>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
     /// Serializes seal/expire mutations in-process to prevent concurrent staging races.
@@ -123,22 +172,19 @@ pub struct WormLockStore {
 }
 
 impl WormLockStore {
-    /// Attach a WORM lock store to any [`PoolStorageAccess`] implementation (such as `Arc<Pool>` or `Arc<Store>`).
+    /// Attach a metadata/lock-only WORM lock store (failing closed on payload assembly/restore).
     pub fn new(storage: impl IntoPoolStorageAccess) -> Self {
-        let storage = storage.into_storage_access();
-        let slab = storage.slab_port();
+        Self::with_slab(storage, Arc::new(UnwiredWormSlab))
+    }
+
+    /// Attach a WORM lock store with a mandatory [`SlabPort`] for full snapshot seal/restore.
+    pub fn with_slab(storage: impl IntoPoolStorageAccess, slab: Arc<dyn SlabPort>) -> Self {
         Self {
-            storage,
+            storage: storage.into_storage_access(),
             slab,
             pinned_snapshots: Mutex::new(BTreeMap::new()),
             seal_mutex: Mutex::new(()),
         }
-    }
-
-    /// Attach an explicit [`SlabPort`] when constructed from a raw `volume::Store`.
-    pub fn with_slab(mut self, slab: Arc<dyn SlabPort>) -> Self {
-        self.slab = Some(slab);
-        self
     }
 
     /// Borrow the underlying [`PoolStorageAccess`] port.
@@ -228,7 +274,7 @@ impl WormLockStore {
         let (object_count, total_bytes, manifest_blake3) = match encode_worm_objects(
             &snap,
             &record.lock_id,
-            self.slab.as_deref(),
+            &*self.slab,
             &sorted_objects,
             &mut staging_writes,
             &mut pinned_receipts,
@@ -309,10 +355,8 @@ impl WormLockStore {
     }
 
     fn release_staged_extents(&self, extents: &[ExtentPtr]) {
-        if let Some(slab) = &self.slab {
-            for ptr in extents {
-                let _ = slab.release_extent(ptr);
-            }
+        for ptr in extents {
+            let _ = self.slab.release_extent(ptr);
         }
     }
 
@@ -442,9 +486,6 @@ impl WormLockStore {
     }
 
     fn collect_inline_extents_for_lock(&self, lock_id: &str) -> Result<Vec<ExtentPtr>> {
-        if self.slab.is_none() {
-            return Ok(Vec::new());
-        }
         let prefix = worm_obj_prefix(lock_id);
         let snap = self.storage.snapshot()?;
         if !snap.may_contain_prefix(&prefix) {

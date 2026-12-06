@@ -84,8 +84,10 @@ impl Pool {
     }
 
     pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {
-        crate::backup::WormLockStore::new(Arc::clone(&self.store))
-            .with_slab(Arc::clone(self.blob.slab()))
+        crate::backup::WormLockStore::with_slab(
+            Arc::clone(&self.store),
+            Arc::clone(self.blob.slab()),
+        )
     }
 
     /// Read the registration without opening or initializing a Files dataset.

@@ -14,8 +14,10 @@ use transport::{RestoreWormRequest, SealWormRequest};
 
 impl ShieldStateHandler {
     fn worm_store(&self) -> WormLockStore {
-        WormLockStore::new(self.runtime.blob().store().clone())
-            .with_slab(std::sync::Arc::clone(self.runtime.blob().slab()))
+        WormLockStore::with_slab(
+            self.runtime.blob().store().clone(),
+            std::sync::Arc::clone(self.runtime.blob().slab()),
+        )
     }
 
     pub(super) fn handle_worm_seal(&self, bytes: &[u8]) -> Result<()> {

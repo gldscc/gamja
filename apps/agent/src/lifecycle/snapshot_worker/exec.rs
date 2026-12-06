@@ -48,7 +48,8 @@ impl AgentSnapshotRuntime {
         let _ = self
             .pool_runtime
             .settle_pending(|| Ok(!self.pool_runtime.pending_status()?.is_empty()));
-        let worm = WormLockStore::new(std::sync::Arc::clone(&self.storage)).with_slab(
+        let worm = WormLockStore::with_slab(
+            std::sync::Arc::clone(&self.storage),
             std::sync::Arc::clone(self.pool_runtime.pool().blob().slab()),
         );
         let base_generation = worm.capture_baseline_snapshot()?;
