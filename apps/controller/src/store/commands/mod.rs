@@ -4,9 +4,9 @@ mod validate;
 
 pub use domain::{CommandDomain, ControllerCommand};
 pub use types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, RaftMeta, RecordPromotionAuditCmd,
-    RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
-    StoredExternalAuthConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
+    RaftMeta, RecordPromotionAuditCmd, RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub(in crate::store) use validate::validate_autorag_id;
 
@@ -136,8 +136,9 @@ mod tests {
         let gw_pool = "[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]";
 
         let all_raw_commands: Vec<String> = vec![
-            // Control (2)
+            // Control (3)
             r#"{"cmd":"noop"}"#.into(),
+            r#"{"cmd":"deduplicated","request_id":"req-1","command":{"cmd":"noop"}}"#.into(),
             r#"{"cmd":"batch","commands":[]}"#.into(),
             // Pki (6)
             format!(
@@ -255,7 +256,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 50);
+        assert_eq!(ControllerCommand::METADATA.len(), 51);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -299,12 +300,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 50 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and our 51 parsed variants.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 50);
+        assert_eq!(metadata_names.len(), 51);
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);

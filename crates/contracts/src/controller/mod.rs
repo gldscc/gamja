@@ -80,6 +80,43 @@ pub const P256_UNCOMPRESSED_PUBKEY_LEN: usize = 65;
 /// Maximum DER-encoded ECDSA P-256 signature length.
 pub const MAX_ECDSA_P256_SIG_LEN: usize = 80;
 
+/// Maximum byte length accepted for a client idempotency `request_id`.
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+
+/// Optional JSON field carrying a client idempotency `request_id` on mutating controller RPCs.
+pub const REQUEST_ID_JSON_FIELD: &str = "request_id";
+
+/// Validate a client idempotency `request_id` (`1..=128` printable ASCII `[a-zA-Z0-9._:-]`).
+pub fn validate_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty()
+        || request_id.len() > MAX_REQUEST_ID_BYTES
+        || !request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(Error::InvalidArgument(
+            "request_id must be 1..=128 ASCII [a-zA-Z0-9._:-] bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministically derive a nonzero 16-byte join-token ID from a validated `request_id`
+/// so retried `IssueJoinToken` calls map to a single join-token identity.
+pub fn derive_join_token_id(request_id: &str) -> Result<[u8; 16]> {
+    validate_request_id(request_id)?;
+    let mut buf = Vec::with_capacity(24 + request_id.len());
+    buf.extend_from_slice(b"gamja-join-token-id-v1:");
+    buf.extend_from_slice(request_id.as_bytes());
+    let digest = model::ChunkId::from_bytes(&buf).0;
+    let mut token_id = [0u8; 16];
+    token_id.copy_from_slice(&digest[..16]);
+    if token_id == [0u8; 16] {
+        token_id[0] = 1;
+    }
+    Ok(token_id)
+}
+
 /// Authenticated cluster workload role encoded in a peer's SPIFFE URI SAN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

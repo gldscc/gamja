@@ -196,8 +196,9 @@ impl HttpClient {
                 close_after,
             )
         };
+        let hyper_req = build()?;
         phase.mark_written();
-        let resp = match sender.try_send_request(build()?).await {
+        let resp = match sender.try_send_request(hyper_req).await {
             Ok(resp) => resp,
             Err(mut err) => {
                 let unsent = err.take_message().is_some();
@@ -211,9 +212,10 @@ impl HttpClient {
                     .pool
                     .connect_fresh(parsed, self.connect_timeout)
                     .await?;
+                let hyper_req = build()?;
                 phase.mark_written();
                 sender
-                    .try_send_request(build()?)
+                    .try_send_request(hyper_req)
                     .await
                     .map_err(|err| phase.send_error(err))?
             }

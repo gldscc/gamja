@@ -6,8 +6,8 @@ mod metadata;
 pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, RecordPromotionAuditCmd, ReplayAutoRagDlqCmd,
-    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, DeduplicatedCommand, RecordPromotionAuditCmd,
+    ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -101,6 +101,8 @@ impl fmt::Display for CommandDomain {
 pub enum ControllerCommand {
     /// No-op barrier entry committed when a new leader takes office.
     Noop,
+    /// Deduplicate execution of `command` by client `request_id` inside `ControllerStore` apply.
+    Deduplicated(Box<DeduplicatedCommand>),
     /// Idempotently initialize the cluster Root CA in quorum KV state.
     InitCa { root: Box<CaRootRecord> },
     /// Persist a newly issued join token and append an audit entry.

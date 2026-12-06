@@ -1,6 +1,6 @@
 use super::{
-    AUDIT_LOG, ControllerStore, PartitionDirectory, TableCatalog, placement_key,
-    placement_key_parts, read_raft_meta_in_read,
+    AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, PartitionDirectory, TableCatalog,
+    commands::ClientDedupRecord, placement_key, placement_key_parts, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -25,6 +25,18 @@ use transport::control::Placement;
 impl ControllerStore {
     pub fn get_ca_root(&self) -> Result<Option<Arc<CaRootRecord>>> {
         Ok(self.snapshot.load().topology.ca_root.clone())
+    }
+
+    pub fn get_client_dedup(&self, request_id: &str) -> Result<Option<ClientDedupRecord>> {
+        let tx = self.db.begin_read()?;
+        CLIENT_DEDUP_TABLE.get_read(&tx, request_id.as_bytes())
+    }
+
+    #[cfg(test)]
+    pub fn client_dedup_count(&self) -> Result<u64> {
+        let tx = self.db.begin_read()?;
+        let tbl = tx.open_table(CLIENT_DEDUP_TABLE.def())?;
+        tbl.len()
     }
 
     pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<Arc<JoinTokenRecord>>> {

@@ -19,8 +19,8 @@ mod response;
 
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
-    dispatch_optional_with_roles, dispatch_with_roles, error_json, error_response, ok_json,
-    ok_json_arcs, propose_error_response, require_roles, run_blocking,
+    dispatch_optional_with_roles, dispatch_with_roles, dispatch_with_roles_request_id, error_json,
+    error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
 };
 
 use crate::{
@@ -241,11 +241,11 @@ async fn handle_pki_and_audit_route(
             .await
         }
         "/v1/ctrl/tokens/issue" => {
-            dispatch_with_roles(
+            dispatch_with_roles_request_id(
                 req,
                 ADMIN_ROLES,
                 "token issue worker failed",
-                move |peer, body: JoinTokenSpec| handle_issue_token(&state, peer, body),
+                move |peer, body: JoinTokenSpec, rid| handle_issue_token(&state, peer, body, rid),
             )
             .await
         }
@@ -256,11 +256,13 @@ async fn handle_pki_and_audit_route(
             .await
         }
         "/v1/ctrl/tokens/revoke" => {
-            dispatch_with_roles(
+            dispatch_with_roles_request_id(
                 req,
                 ADMIN_ROLES,
                 "token revoke worker failed",
-                move |peer, body: RevokeJoinTokenRequest| handle_revoke_token(&state, peer, body),
+                move |peer, body: RevokeJoinTokenRequest, rid| {
+                    handle_revoke_token(&state, peer, body, rid)
+                },
             )
             .await
         }
@@ -425,14 +427,15 @@ async fn handle_admin_and_placement_route(
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
         "/v1/ctrl/admin/execute" => {
-            dispatch_with_roles(
+            dispatch_with_roles_request_id(
                 req,
                 ADMIN_ROLES,
                 "admin execute worker failed",
-                move |peer, body: AdminOpRequest| match admin_proxy::execute_admin_op(
+                move |peer, body: AdminOpRequest, rid| match admin_proxy::execute_admin_op(
                     &state.consensus,
                     &peer,
                     body,
+                    rid,
                 ) {
                     Ok(reply) => ok_json(&reply),
                     Err(err) => propose_error_response(err),
@@ -441,20 +444,22 @@ async fn handle_admin_and_placement_route(
             .await
         }
         "/v1/owners" => {
-            dispatch_with_roles(
+            dispatch_with_roles_request_id(
                 req,
                 ADMIN_ROLES,
                 "register owner worker failed",
-                move |peer, owner: Owner| handle_register_owner(&state, peer, owner),
+                move |peer, owner: Owner, rid| handle_register_owner(&state, peer, owner, rid),
             )
             .await
         }
         "/v1/placements" => {
-            dispatch_with_roles(
+            dispatch_with_roles_request_id(
                 req,
                 ADMIN_ROLES,
                 "create placement worker failed",
-                move |peer, placement: Placement| handle_create_placement(&state, peer, placement),
+                move |peer, placement: Placement, rid| {
+                    handle_create_placement(&state, peer, placement, rid)
+                },
             )
             .await
         }
@@ -468,5 +473,137 @@ async fn handle_admin_and_placement_route(
             .await
         }
         _ => error_json(404, "unknown controller API path"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ca::CaRootRecord,
+        config::{
+            ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+            DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        },
+        store::{ControllerCommand, ControllerStore},
+    };
+    use contracts::{
+        controller::{IssuedJoinToken, derive_join_token_id},
+        replication::{ReplicaGroupId, ReplicaId},
+    };
+    use pki::PeerPrincipal;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn api_request_id_dedup_caches_owner_reply_and_prevents_duplicate_join_tokens() {
+        let dir = tempdir().unwrap();
+        let (gid, rid) = (ReplicaGroupId([44; 16]), ReplicaId([1; 16]));
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        let cfg = ControllerConfig {
+            cluster_id: "api-dedup-test".into(),
+            group_id: gid,
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+        let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
+        eng.propose(ControllerCommand::InitCa {
+            root: Box::new(CaRootRecord {
+                cluster_id: "api-dedup-test".into(),
+                root_cert_pem: "pem".into(),
+                root_key_pkcs8_der: vec![1, 2, 3],
+                ski: [4; 20],
+                ca_sha256_pin: [5; 32],
+                next_serial: 1,
+            }),
+        })
+        .unwrap();
+
+        let handler = build_handler(Arc::clone(&eng));
+        let peer = Some(PeerPrincipal {
+            fingerprint: [7; 16],
+            role: PeerRole::CliAdmin,
+            node_id: "cli-1".into(),
+        });
+
+        let owner_body = serde_json::to_vec(&serde_json::json!({
+            "pool": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
+            "address": "127.0.0.1:7100",
+            "epoch": 1,
+            "dataset": 42,
+            "start": "a",
+            "end": "z",
+            "request_id": "owner-req-1"
+        }))
+        .unwrap();
+        let r1 = handler(ControllerHttpRequest {
+            path: "/v1/owners".into(),
+            body: owner_body.clone(),
+            peer: peer.clone(),
+            fingerprint: Some([7; 16]),
+        })
+        .await;
+        assert_eq!(r1.status, 200);
+        let r2 = handler(ControllerHttpRequest {
+            path: "/v1/owners".into(),
+            body: owner_body,
+            peer: peer.clone(),
+            fingerprint: Some([7; 16]),
+        })
+        .await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, r1.body);
+        assert_eq!(eng.store().list_audit(0, 32).unwrap().0.len(), 1);
+
+        let tok_body = serde_json::to_vec(&serde_json::json!({
+            "role": "agent",
+            "node_hint": "agent-1",
+            "ttl_secs": 3600,
+            "max_uses": 1,
+            "request_id": "tok-req-1"
+        }))
+        .unwrap();
+        let t1 = handler(ControllerHttpRequest {
+            path: "/v1/ctrl/tokens/issue".into(),
+            body: tok_body.clone(),
+            peer: peer.clone(),
+            fingerprint: Some([7; 16]),
+        })
+        .await;
+        assert_eq!(t1.status, 200);
+        let issued: IssuedJoinToken = serde_json::from_slice(&t1.body).unwrap();
+        assert_eq!(
+            issued.summary.token_id,
+            derive_join_token_id("tok-req-1").unwrap()
+        );
+
+        let t2 = handler(ControllerHttpRequest {
+            path: "/v1/ctrl/tokens/issue".into(),
+            body: tok_body,
+            peer,
+            fingerprint: Some([7; 16]),
+        })
+        .await;
+        assert_eq!(t2.status, 409);
+        assert_eq!(eng.store().list_join_tokens().unwrap().len(), 1);
+        assert_eq!(eng.store().list_audit(0, 32).unwrap().0.len(), 2);
+
+        eng.shutdown();
     }
 }

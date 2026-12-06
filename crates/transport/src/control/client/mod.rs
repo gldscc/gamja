@@ -68,6 +68,15 @@ impl ControllerClient {
         self.post_json("/v1/ctrl/tokens/issue", spec, None)
     }
 
+    pub fn issue_join_token_with_request_id(
+        &self,
+        spec: &JoinTokenSpec,
+        request_id: &str,
+    ) -> Result<IssuedJoinToken> {
+        spec.validate()?;
+        self.post_json_with_request_id("/v1/ctrl/tokens/issue", spec, request_id, None)
+    }
+
     pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
         self.query_json("/v1/ctrl/tokens/list", &serde_json::json!({}), None)
     }
