@@ -17,8 +17,8 @@
 //!    AND older than `grace_window_ms`. If ANY manifest lookup fails, deletes NOTHING.
 
 use super::{
-    DEFAULT_ORPHAN_DELETE_GRACE_MS, LocalShardStore, ManifestStore, OrphanReason,
-    PendingShardDelete, ReplState, state::MAX_PENDING_DELETE_SCAN_LIMIT,
+    LocalShardStore, ManifestStore, OrphanReason, PendingShardDelete, ReplState,
+    state::MAX_PENDING_DELETE_SCAN_LIMIT,
 };
 use contracts::replication::{
     OrphanShardGcStats, ReplicaId, SegmentId, ShardKey, ShardStore, StripeManifest, StripeState,
@@ -33,7 +33,9 @@ use std::{
 };
 
 /// Default grace window before deleting relocated/retired/orphaned shards (`5 minutes = 300_000 ms`).
-pub const DEFAULT_ORPHAN_GRACE_WINDOW_MS: u64 = DEFAULT_ORPHAN_DELETE_GRACE_MS;
+pub const DEFAULT_ORPHAN_GRACE_WINDOW_MS: u64 = 300_000;
+/// Canonical alias for [`DEFAULT_ORPHAN_GRACE_WINDOW_MS`].
+pub const DEFAULT_ORPHAN_DELETE_GRACE_MS: u64 = DEFAULT_ORPHAN_GRACE_WINDOW_MS;
 const DEFAULT_MAX_DELETES_PER_SWEEP: usize = 64;
 const MAX_GRACE_WINDOW_MS: u64 = 86_400_000;
 const MAX_DELETES_PER_SWEEP: usize = 1024;
@@ -153,6 +155,38 @@ impl OrphanShardGc {
             reclaimed_shard_bytes_total: self.reclaimed_shard_bytes_total.load(Ordering::Relaxed),
             reverse_scrub_runs_total: self.reverse_scrub_runs_total.load(Ordering::Relaxed),
         }
+    }
+
+    /// Durably enqueue relocated obsolete `(ShardKey, old_replica)` copies into
+    /// `\x80repl/pending-shard-delete/v1/` with the configured grace window so
+    /// in-flight readers referencing prior manifest epochs complete cleanly.
+    pub fn enqueue_relocated_shards(
+        &self,
+        old_manifest: &StripeManifest,
+        relocated: &[(u8, ReplicaId)],
+        enqueue_ms: u64,
+    ) -> Result<usize> {
+        let grace_until_ms = enqueue_ms.saturating_add(self.config.grace_window_ms);
+        let mut entries = Vec::new();
+        for &(shard_idx, new_replica) in relocated {
+            let old_replica = old_manifest.shards[usize::from(shard_idx)].replica;
+            if new_replica != old_replica {
+                entries.push((
+                    PendingShardDelete {
+                        key: ShardKey {
+                            segment: old_manifest.segment,
+                            shard_index: shard_idx,
+                        },
+                        target_replica: old_replica,
+                        enqueued_at_ms: enqueue_ms,
+                        grace_until_ms,
+                        reason: OrphanReason::HealerRelocated,
+                    },
+                    old_manifest.shard_bytes,
+                ));
+            }
+        }
+        self.state.enqueue_shard_deletes(&entries)
     }
 
     /// Retire a Tier 2 stripe for Online GC or operator reclamation:

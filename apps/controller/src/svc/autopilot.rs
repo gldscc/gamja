@@ -572,12 +572,21 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
     })
 }
 
-/// Serve `POST /v1/ctrl/events` returning recent canonical `CloudEvent`s.
+/// Serve `POST /v1/ctrl/events` returning recent canonical `CloudEvent`s from the durable outbox.
 pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
-    ok_json(&consensus.ephemeral().list_events())
+    match consensus
+        .store()
+        .list_outbox_events(0, crate::store::MAX_OUTBOX_EVENTS)
+    {
+        Ok(records) => {
+            let events: Vec<CloudEvent> = records.into_iter().map(|r| r.event.clone()).collect();
+            ok_json(&events)
+        }
+        Err(err) => error_response(err),
+    }
 }
 
 #[cfg(test)]
@@ -791,7 +800,7 @@ mod tests {
         assert_eq!(ok1.allowed, vec![r2]);
         assert!(!ok1.brake_triggered);
 
-        // Next candidate hits quorum brake -> triggers ONCE (1 outbox commit + 1 EventRing entry).
+        // Next candidate hits quorum brake -> triggers ONCE (1 durable outbox commit).
         let rev0 = store.raft_meta().revision;
         let wal0 = store.wal_sync_count();
         let d1 = isolate_gray_failure_candidates(&consensus, &[r3], "quorum-brake").unwrap();
@@ -801,7 +810,6 @@ mod tests {
         assert_eq!(rev1, rev0 + 1);
         assert!(wal1 > wal0);
         let outbox1 = store.list_outbox_events(0, 64).unwrap().len();
-        let ring1 = consensus.ephemeral().list_events().len();
 
         // Repeated ticks with unchanged brake state MUST commit ZERO Raft entries.
         for _ in 0..10 {
@@ -811,7 +819,6 @@ mod tests {
         assert_eq!(store.raft_meta().revision, rev1);
         assert_eq!(store.wal_sync_count(), wal1);
         assert_eq!(store.list_outbox_events(0, 64).unwrap().len(), outbox1);
-        assert_eq!(consensus.ephemeral().list_events().len(), ring1);
 
         // Clearing brake on recovery allows one new commit if brake later re-triggers.
         consensus.ephemeral().clear_gray_failure_brake(r3);
@@ -820,6 +827,76 @@ mod tests {
         assert!(d_after_clear.brake_triggered && d_after_clear.events.len() == 1);
         assert_eq!(store.raft_meta().revision, rev1 + 1);
 
+        consensus.shutdown();
+    }
+
+    #[test]
+    fn a16_events_endpoint_reads_exclusively_from_durable_outbox() {
+        let dir = tempdir().unwrap();
+        let ctrl_gid = ReplicaGroupId([33; 16]);
+        let ctrl_rid = ReplicaId([1; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), ctrl_gid, ctrl_rid).unwrap());
+        let cfg = ControllerConfig {
+            cluster_id: "a16-single-outbox".into(),
+            group_id: ctrl_gid,
+            replica_id: ctrl_rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+        let consensus =
+            ConsensusEngine::new(cfg, store.clone(), vec![], vec![], Zeroizing::new(vec![]))
+                .unwrap();
+
+        consensus
+            .propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
+                crate::store::AdvanceClusterEpochCmd {
+                    failed_agents: vec![ReplicaId([0x44; 16])],
+                    reason: "a16 test".into(),
+                    now_ms: 5_000,
+                    audit: AuditInput {
+                        timestamp_ms: 5_000,
+                        actor: "ctrl-1".into(),
+                        actor_role: PeerRole::Controller,
+                        action: "cluster_epoch_advance".into(),
+                        target: "epoch:1->2".into(),
+                        confirmation_digest: None,
+                        outcome: "ok".into(),
+                        detail: "a16".into(),
+                    },
+                },
+            )))
+            .unwrap()
+            .into_result()
+            .unwrap();
+
+        let resp = handle_list_events(&consensus);
+        assert_eq!(resp.status, 200);
+        let events: Vec<CloudEvent> = serde_json::from_slice(&resp.body).unwrap();
+        let outbox: Vec<CloudEvent> = store
+            .list_outbox_events(0, 64)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event.clone())
+            .collect();
+        assert_eq!(events, outbox);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == "io.gamja.cluster.epoch_advanced")
+        );
         consensus.shutdown();
     }
 }

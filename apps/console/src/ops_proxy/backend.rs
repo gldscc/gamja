@@ -272,6 +272,7 @@ const MAX_INMEMORY_OUTBOX: usize = 512;
 struct InMemoryOpsState {
     next_seq: u64,
     outbox: std::collections::VecDeque<OutboxEventRecord>,
+    dlq: Vec<HookDlqEntry>,
     quotas: std::collections::BTreeMap<String, TenantQuota>,
     ilm: std::collections::BTreeMap<String, IlmPolicy>,
     schedules: std::collections::BTreeMap<String, SnapshotSchedule>,
@@ -386,17 +387,25 @@ impl OpsHooksBackend for InMemoryOpsBackend {
     }
 
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        Ok(self.hook_engine.list_dlq())
+        Ok(self.state.lock().dlq.clone())
     }
 
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord> {
         let engine = Arc::clone(&self.hook_engine);
-        let entry_id = entry_id.to_owned();
+        let entry = self
+            .state
+            .lock()
+            .dlq
+            .iter()
+            .find(|e| e.entry_id == entry_id)
+            .cloned();
         Box::pin(async move {
-            engine
-                .replay_dlq(&entry_id)
+            let entry = entry.ok_or(model::Error::NotFound)?;
+            let report = engine
+                .replay_dlq_entry(&entry)
                 .await
-                .map_err(|_| model::Error::NotFound)
+                .map_err(|_| model::Error::NotFound)?;
+            report.record.ok_or(model::Error::NotFound)
         })
     }
 }

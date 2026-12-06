@@ -7,7 +7,6 @@ use crate::{
     consensus::{ConsensusEngine, ProposeError},
     store::{ApplyOutcome, ControllerCommand, DeduplicatedCommand},
 };
-use contracts::events::CloudEvent;
 use model::{ChunkId, Error, Result};
 use pki::{PeerPrincipal, now_ms};
 use serde::Serialize;
@@ -73,7 +72,6 @@ impl<'a> AdminOpContext<'a> {
 pub(crate) struct GuardedMutation<Resp> {
     pub(crate) command: ControllerCommand,
     pub(crate) reply: Resp,
-    pub(crate) event: Option<CloudEvent>,
     pub(crate) cache_reply: bool,
 }
 
@@ -82,7 +80,6 @@ impl<Resp> GuardedMutation<Resp> {
         Self {
             command,
             reply,
-            event: None,
             cache_reply: true,
         }
     }
@@ -131,13 +128,7 @@ where
         Ok(m) => m,
         Err(err) => return propose_error_response(err),
     };
-    commit_guarded_mutation(
-        &ctx,
-        mutation.command,
-        &mutation.reply,
-        mutation.event,
-        after_commit,
-    )
+    commit_guarded_mutation(&ctx, mutation.command, &mutation.reply, after_commit)
 }
 
 /// Run [`run_guarded_op`] with optional client `request_id` deduplication in `ControllerStore`.
@@ -203,7 +194,7 @@ where
         }
         _ => mutation.command,
     };
-    commit_guarded_mutation(&ctx, command, &mutation.reply, mutation.event, after_commit)
+    commit_guarded_mutation(&ctx, command, &mutation.reply, after_commit)
 }
 
 pub(crate) fn lookup_dedup_http_response(
@@ -234,7 +225,6 @@ fn commit_guarded_mutation<Resp: Serialize>(
     ctx: &AdminOpContext<'_>,
     command: ControllerCommand,
     reply: &Resp,
-    event: Option<CloudEvent>,
     after_commit: impl FnOnce(&AdminOpContext<'_>, &ApplyOutcome),
 ) -> ControllerHttpResponse {
     // 4. Audit / Event commit
@@ -244,13 +234,6 @@ fn commit_guarded_mutation<Resp: Serialize>(
     };
     if let Err(err) = committed.into_result() {
         return error_response(err);
-    }
-    if let Some(evt) = event {
-        ctx.consensus.ephemeral().emit_event(evt.clone());
-        let _ = ctx.consensus.propose(ControllerCommand::RecordOutboxEvent {
-            created_at_ms: evt.time_ms,
-            event: Box::new(evt),
-        });
     }
     after_commit(
         ctx,

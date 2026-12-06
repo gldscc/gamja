@@ -9,6 +9,7 @@ mod catchup;
 mod commands;
 mod queries;
 mod queries_ops;
+mod replica_term_policy;
 mod replication;
 mod snapshot;
 mod typed;
@@ -22,6 +23,7 @@ pub use commands::{
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
     ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
+pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
 pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
 
@@ -150,7 +152,7 @@ pub(super) const SCRUB_IOPS_CODEC: TypedKvCodec<ScrubIopsLimitRecord> =
 pub(super) const REBALANCE_THROTTLE_CODEC: TypedKvCodec<RebalanceThrottleRecord> =
     TypedKvCodec::new("corrupt ops_state rebalance_throttle record");
 
-pub(super) const MAX_OUTBOX_EVENTS: usize = 4096;
+pub(crate) const MAX_OUTBOX_EVENTS: usize = 4096;
 pub const MAX_CLIENT_DEDUP_ENTRIES: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";

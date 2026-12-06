@@ -17,6 +17,7 @@ mod partition;
 pub mod ports;
 pub mod schema;
 pub mod telemetry;
+pub mod tkv1;
 
 /// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` table KV batches.
 pub const TKV1_MAGIC: &[u8; 4] = &model::binary::Magic::TableKvMutation.as_4();
@@ -85,3 +86,8 @@ pub use schema::{
     validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
+pub use tkv1::{
+    EXTENT_KEY_PREFIX, OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_EXTENT_PUT, TKV1_OP_PUT, TableKvOp,
+    Tkv1Limits, decode_tkv1_ops, decode_tkv1_owned, encode_tkv1_ops, encode_tkv1_owned,
+    is_auto_rag_kv_key,
+};

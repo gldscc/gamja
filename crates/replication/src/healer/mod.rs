@@ -7,7 +7,6 @@
 //! 3. **Repair Bandwidth Throttle** (`max_repair_bytes_per_sec`): token-bucket byte ceiling
 //!    preserving foreground p99 latency isolation.
 
-mod orphan;
 #[cfg(test)]
 pub(crate) mod probe;
 #[cfg(not(test))]
@@ -15,14 +14,16 @@ mod probe;
 mod repair;
 mod throttle;
 
-use super::{ErasureReader, ManifestStore, reader::is_recoverable};
+use super::{
+    ErasureReader, ManifestStore, OrphanShardGc, OrphanShardGcConfig, ReplState,
+    reader::is_recoverable,
+};
 use arc_swap::ArcSwap;
 use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardStore,
     StripeHealth, StripeManifest, StripeState,
 };
 use model::{BandwidthBucket, Result};
-use orphan::{enqueue_relocated_orphans, validate_orphan_delete_grace_ms};
 use parking_lot::Mutex;
 use placement::{PlacementPolicy, replication::ReplicaTarget};
 use probe::{StripeProbe, count_cluster_nodes, probe_stripe};
@@ -37,7 +38,6 @@ const MAX_TRACKED_UNHEALTHY: usize = 4096;
 const MAX_IN_MEMORY_HEAL_BYTES: u64 = 2 * 1024 * 1024;
 
 pub use model::time::{Clock, SystemClock};
-pub use orphan::DEFAULT_ORPHAN_DELETE_GRACE_MS;
 pub use throttle::{REBALANCE_BYTES_PER_MBPS, RebalanceThrottle};
 
 /// Current cluster placement inventory and reachable [`ShardStore`] endpoints for a sweep.
@@ -68,7 +68,7 @@ pub struct SelfHealer {
     store: Arc<Store>,
     policy: ReconcilePolicy,
     clock: Arc<dyn Clock>,
-    orphan_delete_grace_ms: u64,
+    orphan_gc: Arc<OrphanShardGc>,
     placement_policy: Arc<ArcSwap<PlacementPolicy>>,
     rebalance_throttle: RebalanceThrottle,
     state: Mutex<HealerState>,
@@ -83,11 +83,15 @@ impl SelfHealer {
             Arc::clone(&clock),
         );
         let rebalance_throttle = RebalanceThrottle::uncapped(Arc::clone(&clock));
+        let orphan_gc = Arc::new(OrphanShardGc::new(
+            Arc::new(ReplState::new(Arc::clone(&store))),
+            OrphanShardGcConfig::default(),
+        )?);
         Ok(Self {
             store,
             policy,
             clock,
-            orphan_delete_grace_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
+            orphan_gc,
             placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
             rebalance_throttle,
             state: Mutex::new(HealerState {
@@ -105,10 +109,17 @@ impl SelfHealer {
         Self::new(store, policy, Arc::new(SystemClock))
     }
 
-    /// Configure the grace window (in milliseconds) before relocated obsolete shards become
-    /// eligible for remote `DeleteShard` execution (default: `300_000 ms` = 5 minutes).
+    /// Inject the canonical [`OrphanShardGc`] authority used to schedule relocated orphan deletes.
+    pub fn with_orphan_gc(mut self, orphan_gc: Arc<OrphanShardGc>) -> Self {
+        self.orphan_gc = orphan_gc;
+        self
+    }
+
+    /// Configure the grace window (in milliseconds) on the owned [`OrphanShardGc`] instance.
     pub fn with_orphan_delete_grace_ms(mut self, grace_ms: u64) -> Result<Self> {
-        self.orphan_delete_grace_ms = validate_orphan_delete_grace_ms(grace_ms)?;
+        let mut cfg = self.orphan_gc.config();
+        cfg.grace_window_ms = grace_ms;
+        self.orphan_gc = Arc::new(OrphanShardGc::new(Arc::clone(self.orphan_gc.state()), cfg)?);
         Ok(self)
     }
 
@@ -130,7 +141,11 @@ impl SelfHealer {
     }
 
     pub fn orphan_delete_grace_ms(&self) -> u64 {
-        self.orphan_delete_grace_ms
+        self.orphan_gc.config().grace_window_ms
+    }
+
+    pub fn orphan_gc(&self) -> &Arc<OrphanShardGc> {
+        &self.orphan_gc
     }
 
     pub fn policy(&self) -> &ReconcilePolicy {
@@ -455,13 +470,12 @@ impl SelfHealer {
         pushed.updated_manifest.validate()?;
         manifests.commit_manifest(&pushed.updated_manifest, Some(old_manifest.manifest_epoch))?;
 
-        enqueue_relocated_orphans(
-            &self.store,
-            old_manifest,
-            assignments,
-            self.clock.now_ms(),
-            self.orphan_delete_grace_ms,
-        )?;
+        let relocated: Vec<(u8, ReplicaId)> = assignments
+            .iter()
+            .map(|a| (a.shard_idx, a.replica))
+            .collect();
+        self.orphan_gc
+            .enqueue_relocated_shards(old_manifest, &relocated, self.clock.now_ms())?;
 
         let mut state = self.state.lock();
         state.bucket.spend(pushed.repaired_bytes);

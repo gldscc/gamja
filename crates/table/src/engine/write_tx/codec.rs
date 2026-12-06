@@ -2,12 +2,7 @@
 
 use super::{StagedValue, TableWriteTx};
 use branch::keys as br_keys;
-use contracts::{
-    auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-    },
-    table::{TABLE_KEY_PREFIX, TKV1_MAGIC},
-};
+use contracts::table::{TABLE_KEY_PREFIX, TableKvOp, encode_tkv1_ops, is_auto_rag_kv_key};
 use model::{Error, Result};
 use std::time::Duration;
 use volume::{
@@ -16,51 +11,19 @@ use volume::{
     tree::MAX_KEY_BYTES,
 };
 
-const TKV1_OP_PUT: u8 = 1;
-const TKV1_OP_DELETE: u8 = 2;
-const TKV1_OP_EXTENT_PUT: u8 = 3;
-
 impl TableWriteTx {
     /// Encodes all staged puts, 1-hop extent puts, and deletes into a `TKV1` batch payload.
     pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
-        let count = u32::try_from(self.staged.len())
-            .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32".into()))?;
-        let mut out = Vec::with_capacity(self.estimated_bytes);
-        out.extend_from_slice(TKV1_MAGIC);
-        out.extend_from_slice(&count.to_be_bytes());
-        for (key, val) in &self.staged {
-            let klen = u32::try_from(key.len())
-                .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32".into()))?;
-            match val {
-                StagedValue::Put(bytes) => {
-                    out.push(TKV1_OP_PUT);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                    let vlen = u32::try_from(bytes.len()).map_err(|_| {
-                        Error::InvalidArgument("TKV1 value length exceeds u32".into())
-                    })?;
-                    out.extend_from_slice(&vlen.to_be_bytes());
-                    out.extend_from_slice(bytes);
-                }
-                StagedValue::ExtentPut { payload, flags } => {
-                    out.push(TKV1_OP_EXTENT_PUT);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                    let plen = u32::try_from(payload.len()).map_err(|_| {
-                        Error::InvalidArgument("TKV1 extent length exceeds u32".into())
-                    })?;
-                    out.extend_from_slice(&flags.to_be_bytes());
-                    out.extend_from_slice(&plen.to_be_bytes());
-                    out.extend_from_slice(payload);
-                }
-                StagedValue::Delete => {
-                    out.push(TKV1_OP_DELETE);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                }
-            }
-        }
-        Ok(out)
+        let ops = self.staged.iter().map(|(key, val)| match val {
+            StagedValue::Put(bytes) => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
+            StagedValue::ExtentPut { payload, flags } => TableKvOp::ExtentPut {
+                key: key.as_slice(),
+                flags: *flags,
+                payload: payload.as_slice(),
+            },
+            StagedValue::Delete => TableKvOp::Delete(key.as_slice()),
+        });
+        encode_tkv1_ops(ops, self.estimated_bytes)
     }
 
     /// Applies all staged mutations atomically to `store` within `timeout`.
@@ -122,13 +85,6 @@ impl TableWriteTx {
 
 pub(super) fn is_cow_gen_key(key: &[u8]) -> bool {
     key.starts_with(br_keys::HIST) || key.starts_with(br_keys::PIN) || key == br_keys::MAIN_LAST_GEN
-}
-
-pub(super) fn is_auto_rag_kv_key(key: &[u8]) -> bool {
-    key.starts_with(AUTO_RAG_POLICY_PREFIX)
-        || key.starts_with(AUTO_RAG_STATS_PREFIX)
-        || key.starts_with(AUTO_RAG_IDX_PREFIX)
-        || key.starts_with(AUTO_RAG_DLQ_PREFIX)
 }
 
 fn check_key_len(key: &[u8], label: &str) -> Result<()> {

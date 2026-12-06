@@ -1,17 +1,14 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
-use contracts::{
-    auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-    },
-    table::{TABLE_KEY_PREFIX, TKV1_MAGIC},
+use contracts::table::{
+    TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits, decode_tkv1_ops, is_auto_rag_kv_key,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use volume::{
     KvOp, PAGE_BYTES, SEGMENT_BYTES, Store, Transaction,
-    budget::{MemoryLease, WriteCost},
-    extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
+    budget::MemoryLease,
+    extent::{EXTENT_REF_ENCODED_BYTES, ExtentRef},
     journal::{
         Record,
         approval::{Decision, Payload},
@@ -30,13 +27,6 @@ fn is_ddl_schema_key(key: &[u8]) -> bool {
             && key.ends_with(b"/meta/schema"))
 }
 
-fn is_auto_rag_kv_key(key: &[u8]) -> bool {
-    key.starts_with(AUTO_RAG_POLICY_PREFIX)
-        || key.starts_with(AUTO_RAG_STATS_PREFIX)
-        || key.starts_with(AUTO_RAG_IDX_PREFIX)
-        || key.starts_with(AUTO_RAG_DLQ_PREFIX)
-}
-
 pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
     key.starts_with(TABLE_KEY_PREFIX)
         || branch::keys::is_internal_branch_key(key)
@@ -50,209 +40,28 @@ fn is_cow_gen_key(key: &[u8]) -> bool {
         || key == branch::keys::MAIN_LAST_GEN
 }
 
-const OP_PUT: u8 = 1;
-const OP_DELETE: u8 = 2;
-const OP_EXTENT_PUT: u8 = 3;
-
 pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TableKvOp<'a> {
-    Put(&'a [u8], &'a [u8]),
-    Delete(&'a [u8]),
-    ExtentPut {
-        key: &'a [u8],
-        flags: u32,
-        payload: &'a [u8],
-    },
-}
-
-struct Tkv1Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Tkv1Cursor<'a> {
-    fn new(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, pos }
+fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
+    let store_limits = store.limits();
+    let write_limit = store_limits.write_limit();
+    Tkv1Limits {
+        max_transfer_bytes: store_limits.max_transfer_bytes,
+        max_ops: write_limit.operations,
+        max_write_bytes: write_limit.bytes,
+        max_key_bytes: MAX_KEY_BYTES,
+        max_value_bytes: MAX_VALUE_BYTES,
+        max_extent_bytes: store_limits
+            .max_transfer_bytes
+            .min((SEGMENT_BYTES - PAGE_BYTES as u64) as usize),
+        extent_ref_encoded_bytes: EXTENT_REF_ENCODED_BYTES,
     }
-
-    fn read_u8(&mut self, err: &'static str) -> Result<u8> {
-        let b = *self
-            .bytes
-            .get(self.pos)
-            .ok_or_else(|| Error::Corruption(err.into()))?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_u32_be(&mut self, err: &'static str) -> Result<u32> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(Error::Corruption(err.into()));
-        }
-        let val = model::binary::read_u32_be(&self.bytes[self.pos..self.pos + 4])?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn read_slice(&mut self, len: usize, err: &'static str) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| Error::Corruption(err.into()))?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_key(&mut self) -> Result<&'a [u8]> {
-        let klen = self.read_u32_be("truncated TKV1 key length")? as usize;
-        if klen > MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument(
-                "TKV1 key exceeds max key bytes".into(),
-            ));
-        }
-        self.read_slice(klen, "truncated TKV1 key bytes")
-    }
-
-    fn finish(self) -> Result<()> {
-        if self.pos != self.bytes.len() {
-            return Err(Error::Corruption("trailing bytes in TKV1 batch".into()));
-        }
-        Ok(())
-    }
-}
-
-fn validate_tkv1_header(store: &Store, bytes: &[u8]) -> Result<(usize, usize)> {
-    if bytes.len() > store.limits().max_transfer_bytes {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch exceeds store transfer limit".into(),
-        ));
-    }
-    if bytes.len() < 8 || &bytes[..4] != TKV1_MAGIC {
-        return Err(Error::Corruption("invalid TKV1 batch header".into()));
-    }
-    let count = model::binary::read_u32_be(&bytes[4..8])? as usize;
-    let max_ops = store.limits().write_limit().operations;
-    if count > max_ops {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch operation count exceeds store write limit".into(),
-        ));
-    }
-    let max_extent_bytes = store
-        .limits()
-        .max_transfer_bytes
-        .min((SEGMENT_BYTES - PAGE_BYTES as u64) as usize);
-    Ok((count, max_extent_bytes))
-}
-
-fn decode_put_op<'a>(
-    cursor: &mut Tkv1Cursor<'a>,
-    key: &'a [u8],
-    cost: &mut WriteCost,
-) -> Result<TableKvOp<'a>> {
-    if !is_allowed_tkv1_kv_key(key) {
-        return Err(Error::InvalidArgument(
-            "TKV1 OP_PUT key must belong to \\x82tbl/, \\x82rag_*, or branch namespace".into(),
-        ));
-    }
-    let vlen = cursor.read_u32_be("truncated TKV1 value length")? as usize;
-    if vlen > MAX_VALUE_BYTES {
-        return Err(Error::InvalidArgument(
-            "TKV1 value exceeds max value bytes".into(),
-        ));
-    }
-    let val = cursor.read_slice(vlen, "truncated TKV1 value bytes")?;
-    cost.operations = cost.operations.saturating_add(1);
-    cost.bytes = cost.bytes.saturating_add(vlen);
-    Ok(TableKvOp::Put(key, val))
-}
-
-fn decode_delete_op<'a>(key: &'a [u8], cost: &mut WriteCost) -> Result<TableKvOp<'a>> {
-    if !is_allowed_tkv1_kv_key(key) && !key.starts_with(EXTENT_REF_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "TKV1 OP_DELETE key must belong to \\x82tbl/, \\x82ext/, \\x82rag_*, or branch namespace"
-                .into(),
-        ));
-    }
-    cost.operations = cost.operations.saturating_add(1);
-    Ok(TableKvOp::Delete(key))
-}
-
-fn decode_extent_put_op<'a>(
-    cursor: &mut Tkv1Cursor<'a>,
-    key: &'a [u8],
-    max_extent_bytes: usize,
-    cost: &mut WriteCost,
-) -> Result<TableKvOp<'a>> {
-    if !key.starts_with(EXTENT_REF_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "TKV1 OP_EXTENT_PUT key must start with \\x82ext/ namespace prefix".into(),
-        ));
-    }
-    if cursor.pos + 8 > cursor.bytes.len() {
-        return Err(Error::Corruption(
-            "truncated TKV1 extent flags or length".into(),
-        ));
-    }
-    let flags = cursor.read_u32_be("truncated TKV1 extent flags or length")?;
-    let plen = cursor.read_u32_be("truncated TKV1 extent flags or length")? as usize;
-    if plen == 0 {
-        return Err(Error::InvalidArgument(
-            "TKV1 extent payload must be non-empty".into(),
-        ));
-    }
-    if plen > max_extent_bytes {
-        return Err(Error::InvalidArgument(
-            "TKV1 extent payload exceeds store transfer or segment limit".into(),
-        ));
-    }
-    let payload = cursor.read_slice(plen, "truncated TKV1 extent payload")?;
-    cost.operations = cost.operations.saturating_add(2);
-    cost.bytes = cost
-        .bytes
-        .saturating_add(plen)
-        .saturating_add(EXTENT_REF_ENCODED_BYTES);
-    Ok(TableKvOp::ExtentPut {
-        key,
-        flags,
-        payload,
-    })
 }
 
 pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<TableKvOp<'a>>> {
-    let (count, max_extent_bytes) = validate_tkv1_header(store, bytes)?;
-    let mut cursor = Tkv1Cursor::new(bytes, 8);
-    let mut ops = Vec::with_capacity(count.min(256));
-    let mut cost = WriteCost {
-        operations: 0,
-        bytes: 0,
-    };
-
-    for _ in 0..count {
-        let tag = cursor.read_u8("truncated TKV1 operation tag")?;
-        let key = cursor.read_key()?;
-        cost.bytes = cost.bytes.saturating_add(key.len());
-
-        let op = match tag {
-            OP_PUT => decode_put_op(&mut cursor, key, &mut cost)?,
-            OP_DELETE => decode_delete_op(key, &mut cost)?,
-            OP_EXTENT_PUT => decode_extent_put_op(&mut cursor, key, max_extent_bytes, &mut cost)?,
-            _ => return Err(Error::Corruption("unknown TKV1 operation tag".into())),
-        };
-        ops.push(op);
-    }
-
-    cursor.finish()?;
-    if !cost.fits(store.limits().write_limit()) {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch write cost exceeds store write limit".into(),
-        ));
-    }
-    Ok(ops)
+    decode_tkv1_ops(bytes, &tkv1_limits_for_store(store), is_allowed_tkv1_kv_key)
 }
 
 pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result<()> {
@@ -459,65 +268,8 @@ mod tests {
             .map(drop)
     }
 
-    enum BatchOp<'a> {
-        Put(&'a [u8], &'a [u8]),
-        Delete(&'a [u8]),
-        ExtentPut(&'a [u8], u32, &'a [u8]),
-    }
-
-    fn encode_batch(ops: &[BatchOp<'_>]) -> Bytes {
-        let mut out = Vec::new();
-        out.extend_from_slice(TKV1_MAGIC);
-        out.extend_from_slice(
-            &model::binary::checked_u32_len(ops.len(), "tkv1 op count")
-                .unwrap()
-                .to_be_bytes(),
-        );
-        for op in ops {
-            match op {
-                BatchOp::Put(k, v) => {
-                    out.push(OP_PUT);
-                    out.extend_from_slice(
-                        &model::binary::checked_u32_len(k.len(), "tkv1 put key")
-                            .unwrap()
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(k);
-                    out.extend_from_slice(
-                        &model::binary::checked_u32_len(v.len(), "tkv1 put value")
-                            .unwrap()
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(v);
-                }
-                BatchOp::Delete(k) => {
-                    out.push(OP_DELETE);
-                    out.extend_from_slice(
-                        &model::binary::checked_u32_len(k.len(), "tkv1 delete key")
-                            .unwrap()
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(k);
-                }
-                BatchOp::ExtentPut(k, flags, payload) => {
-                    out.push(OP_EXTENT_PUT);
-                    out.extend_from_slice(
-                        &model::binary::checked_u32_len(k.len(), "tkv1 extent key")
-                            .unwrap()
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(k);
-                    out.extend_from_slice(&flags.to_be_bytes());
-                    out.extend_from_slice(
-                        &model::binary::checked_u32_len(payload.len(), "tkv1 extent payload")
-                            .unwrap()
-                            .to_be_bytes(),
-                    );
-                    out.extend_from_slice(payload);
-                }
-            }
-        }
-        Bytes::from(out)
+    fn encode_batch(ops: &[TableKvOp<'_>]) -> Bytes {
+        Bytes::from(contracts::table::encode_tkv1_ops(ops.iter().copied(), 64).unwrap())
     }
 
     #[test]
@@ -539,9 +291,17 @@ mod tests {
         let tbl_key = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/meta/spfresh_dir";
 
         for bad in [
-            BatchOp::ExtentPut(tbl_key, 1, b"x"),
-            BatchOp::ExtentPut(ext_vec_key, 1, b""),
-            BatchOp::Put(ext_vec_key, b"bad"),
+            TableKvOp::ExtentPut {
+                key: tbl_key,
+                flags: 1,
+                payload: b"x",
+            },
+            TableKvOp::ExtentPut {
+                key: ext_vec_key,
+                flags: 1,
+                payload: b"",
+            },
+            TableKvOp::Put(ext_vec_key, b"bad"),
         ] {
             assert!(matches!(
                 rt_sa.commit_table_kv_batch(1, encode_batch(&[bad])),
@@ -553,9 +313,17 @@ mod tests {
         rt_sa.commit_table_kv_batch(
             1,
             encode_batch(&[
-                BatchOp::ExtentPut(ext_vec_key, 1, &payload_vec),
-                BatchOp::ExtentPut(ext_raw_key, 2, &payload_raw),
-                BatchOp::Put(tbl_key, b"dir-v1"),
+                TableKvOp::ExtentPut {
+                    key: ext_vec_key,
+                    flags: 1,
+                    payload: &payload_vec,
+                },
+                TableKvOp::ExtentPut {
+                    key: ext_raw_key,
+                    flags: 2,
+                    payload: &payload_raw,
+                },
+                TableKvOp::Put(tbl_key, b"dir-v1"),
             ]),
         )?;
         rt_sa.pool().raw_store().seal_active_data_segments()?;
@@ -586,7 +354,10 @@ mod tests {
         assert!(r_live.ran && r_live.reclaimed_bytes == 0);
         rt_sa.commit_table_kv_batch(
             1,
-            encode_batch(&[BatchOp::Delete(ext_vec_key), BatchOp::Delete(ext_raw_key)]),
+            encode_batch(&[
+                TableKvOp::Delete(ext_vec_key),
+                TableKvOp::Delete(ext_raw_key),
+            ]),
         )?;
         let r_reclaim = gc.run_once(OnlineGcRequest::default())?;
         assert!(r_reclaim.ran && r_reclaim.reclaimed_bytes >= SEGMENT_BYTES);
@@ -632,8 +403,16 @@ mod tests {
         rt_p.commit_table_kv_batch(
             7,
             encode_batch(&[
-                BatchOp::ExtentPut(ext_vec_key, 11, &payload_vec),
-                BatchOp::ExtentPut(ext_raw_key, 22, &payload_raw),
+                TableKvOp::ExtentPut {
+                    key: ext_vec_key,
+                    flags: 11,
+                    payload: &payload_vec,
+                },
+                TableKvOp::ExtentPut {
+                    key: ext_raw_key,
+                    flags: 22,
+                    payload: &payload_raw,
+                },
             ]),
         )?;
         learn_commit(&applier_f, &coord)?;
@@ -687,14 +466,14 @@ mod tests {
             apply_ops_to_store(&rt_sa.pool().raw_store(), &[])?;
             rt_sa.commit_table_kv_batch(
                 1,
-                encode_batch(&[BatchOp::Put(k1, b"v1"), BatchOp::Put(k2, b"v2")]),
+                encode_batch(&[TableKvOp::Put(k1, b"v1"), TableKvOp::Put(k2, b"v2")]),
             )?;
             rt_sa.commit_table_kv_batch(
                 1,
                 encode_batch(&[
-                    BatchOp::Put(k1, b"v1-next"),
-                    BatchOp::Delete(k2),
-                    BatchOp::Put(k3, b"v3"),
+                    TableKvOp::Put(k1, b"v1-next"),
+                    TableKvOp::Delete(k2),
+                    TableKvOp::Put(k3, b"v3"),
                 ]),
             )?;
             assert!(rt_sa.pool().raw_store().overlay_pending_ops() > 0);
@@ -754,7 +533,7 @@ mod tests {
 
             rt_p.commit_table_kv_batch(
                 7,
-                encode_batch(&[BatchOp::Put(k1, b"rep-v1"), BatchOp::Put(k2, b"rep-v2")]),
+                encode_batch(&[TableKvOp::Put(k1, b"rep-v1"), TableKvOp::Put(k2, b"rep-v2")]),
             )?;
             learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
@@ -763,15 +542,19 @@ mod tests {
             rt_p.commit_table_kv_batch(
                 7,
                 encode_batch(&[
-                    BatchOp::ExtentPut(ext_key, 9, &ext_payload),
-                    BatchOp::Delete(k2),
+                    TableKvOp::ExtentPut {
+                        key: ext_key,
+                        flags: 9,
+                        payload: &ext_payload,
+                    },
+                    TableKvOp::Delete(k2),
                 ]),
             )?;
             learn_commit(&applier_f, &coord)?;
             assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
             assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
 
-            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            rt_p.commit_table_kv_batch(7, encode_batch(&[TableKvOp::Put(k3, b"post-extent")]))?;
             learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
             assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
@@ -780,14 +563,14 @@ mod tests {
             let schema_k = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x07/meta/schema";
             let gen_p_before = rt_p.pool().raw_store().generation()?;
             let gen_f_before = rt_f.pool().raw_store().generation()?;
-            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Delete(schema_k)]))?;
+            rt_p.commit_table_kv_batch(7, encode_batch(&[TableKvOp::Delete(schema_k)]))?;
             learn_commit(&applier_f, &coord)?;
             assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
             assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
             assert!(rt_p.pool().raw_store().generation()? > gen_p_before);
             assert!(rt_f.pool().raw_store().generation()? > gen_f_before);
 
-            rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            rt_p.commit_table_kv_batch(7, encode_batch(&[TableKvOp::Put(k3, b"post-extent")]))?;
             learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
             assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);

@@ -3,13 +3,13 @@ use super::{
     response::{error_json, error_response, ok_json, propose_error_response},
 };
 use crate::{
-    store::{ControllerCommand, ControllerStore},
+    store::{ControllerCommand, ControllerStore, PrimaryClaimOutcome, ReplicaTermPolicy},
     svc::autopilot,
 };
 use contracts::{
     agent::{AgentStatus, NodeState},
     controller::{AgentRecord, HeartbeatReply, HeartbeatRequest, PeerRole, ReplicaGroupRecord},
-    replication::{AuthorityTerm, ReplicaRole},
+    replication::ReplicaRole,
 };
 use pki::{PeerPrincipal, now_ms};
 use std::sync::Arc;
@@ -43,22 +43,37 @@ pub(super) fn handle_agent_heartbeat(
         .status
         .group_id
         .and_then(|gid| store.find_replica_group(gid).ok().flatten());
-    if req.status.group_id.is_some() {
-        let authorized_term = existing_group.as_ref().map_or_else(
-            || AuthorityTerm(store.raft_meta().cluster_epoch.max(1)),
-            |g| g.term,
+    if req.status.group_id.is_some()
+        && !ReplicaTermPolicy::is_heartbeat_term_authorized(
+            existing_group.as_deref(),
+            store.raft_meta().cluster_epoch,
+            req.status.last_term,
+        )
+    {
+        return error_json(
+            403,
+            "heartbeat last_term exceeds controller-authorized term",
         );
-        if req.status.last_term > authorized_term {
-            return error_json(
-                403,
-                "heartbeat last_term exceeds controller-authorized term",
-            );
-        }
     }
+    let leader_is_follower = existing_group.as_deref().is_some_and(|grp| {
+        req.status.role == ReplicaRole::Primary
+            && req.status.last_term == grp.term
+            && req.status.replica_id != grp.leader_replica
+            && grp.last_promotion_ms == 0
+            && store
+                .find_agent_by_replica_id(grp.leader_replica)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.role == ReplicaRole::Follower)
+    });
     let desired_state = existing.as_ref().map(|a| a.node_state);
 
-    let mut effective_state =
-        resolve_effective_state(desired_state, &req.status, existing_group.as_deref());
+    let mut effective_state = resolve_effective_state(
+        desired_state,
+        &req.status,
+        existing_group.as_deref(),
+        leader_is_follower,
+    );
     if desired_state == Some(NodeState::Active) && effective_state == NodeState::Degraded {
         effective_state = apply_gray_failure_brake(state, store, &req.status);
     } else if req.status.node_state == NodeState::Active {
@@ -83,9 +98,15 @@ pub(super) fn handle_agent_heartbeat(
         req.status.node_state == NodeState::Degraded,
     );
 
-    let expected_role = resolve_expected_role(existing_group.as_deref(), &req.status);
+    let expected_role = ReplicaTermPolicy::effective_role(
+        existing_group.as_deref(),
+        req.status.replica_id,
+        req.status.role,
+        req.status.last_term,
+        leader_is_follower,
+    );
     let group_needs_upsert =
-        group_requires_upsert(existing.as_deref(), existing_group.as_deref(), &req.status);
+        group_requires_upsert(existing_group.as_deref(), &req.status, leader_is_follower);
     let durable_changed =
         agent_durable_fields_changed(existing.as_deref(), &req, expected_role, effective_state);
 
@@ -137,18 +158,28 @@ fn resolve_effective_state(
     desired_state: Option<NodeState>,
     status: &AgentStatus,
     existing_group: Option<&ReplicaGroupRecord>,
+    leader_is_follower: bool,
 ) -> NodeState {
+    if let Some(grp) = existing_group
+        && ReplicaTermPolicy::evaluate_primary_claim(
+            grp,
+            status.replica_id,
+            status.role,
+            status.last_term,
+            leader_is_follower,
+        ) == PrimaryClaimOutcome::FenceStaleOrRoguePrimary
+    {
+        return NodeState::Fenced;
+    }
     match (desired_state, status.node_state) {
         (_, NodeState::Fenced) => NodeState::Fenced,
         (Some(NodeState::Fenced), NodeState::Active) => {
-            // Allow a restarted/recovered Follower (or current leader) at >= group.term
-            // to clear a stale Fenced state once healthy again.
-            let valid_term = existing_group.is_none_or(|g| {
-                status.last_term >= g.term
-                    && (status.role == ReplicaRole::Follower
-                        || status.replica_id == g.leader_replica)
-            });
-            if valid_term {
+            if ReplicaTermPolicy::can_clear_fenced(
+                existing_group,
+                status.replica_id,
+                status.role,
+                status.last_term,
+            ) {
                 NodeState::Active
             } else {
                 NodeState::Fenced
@@ -184,40 +215,22 @@ fn apply_gray_failure_brake(
     }
 }
 
-fn resolve_expected_role(
-    existing_group: Option<&ReplicaGroupRecord>,
-    status: &AgentStatus,
-) -> ReplicaRole {
-    match (existing_group, status.role) {
-        (Some(grp), ReplicaRole::Primary)
-            if status.replica_id != grp.leader_replica
-                && (status.last_term < grp.term
-                    || (status.last_term == grp.term && grp.last_promotion_ms > 0)) =>
-        {
-            ReplicaRole::Follower
-        }
-        (_, r) => r,
-    }
-}
-
 fn group_requires_upsert(
-    existing: Option<&AgentRecord>,
     existing_group: Option<&ReplicaGroupRecord>,
     status: &AgentStatus,
+    leader_is_follower: bool,
 ) -> bool {
     match (status.group_id, existing_group) {
-        (Some(_), None) => {
-            status.role != ReplicaRole::Standalone && status.role == ReplicaRole::Primary
-        }
+        (Some(_), None) => status.role == ReplicaRole::Primary,
         (Some(_), Some(grp)) if status.role != ReplicaRole::Standalone => {
             !grp.members.contains(&status.replica_id)
-                || (status.last_term < grp.term
-                    && status.role == ReplicaRole::Primary
-                    && existing.is_none_or(|e| e.node_state != NodeState::Fenced))
-                || (status.last_term == grp.term
-                    && status.role == ReplicaRole::Primary
-                    && status.replica_id != grp.leader_replica
-                    && grp.last_promotion_ms == 0)
+                || ReplicaTermPolicy::evaluate_primary_claim(
+                    grp,
+                    status.replica_id,
+                    status.role,
+                    status.last_term,
+                    leader_is_follower,
+                ) == PrimaryClaimOutcome::PromoteEqualTermHandoff
         }
         _ => false,
     }
@@ -291,7 +304,7 @@ fn build_heartbeat_command(
         .unwrap_or(ReplicaGroupRecord {
             group_id,
             leader_replica: replica_id,
-            term: last_term,
+            term: ReplicaTermPolicy::bootstrap_term(last_term),
             members: vec![replica_id],
             erasure: None,
             last_promotion_ms: 0,

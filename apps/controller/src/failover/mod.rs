@@ -20,7 +20,6 @@ use crate::{
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
-    events::{CloudEvent, EventSeverity},
     replication::{ReplicaId, ReplicaRole, quorum_size},
 };
 use gateway_kit::SupervisedWorker;
@@ -158,23 +157,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         )));
         match commit {
             Ok(outcome) => {
-                let (revision, _) = outcome.into_result()?;
-                let new_epoch = store.raft_meta().cluster_epoch.max(1);
-                consensus.ephemeral().emit_event(CloudEvent::new(
-                    format!("epoch-{new_epoch}-{now_ms}"),
-                    format!("gamja-controller/{}", consensus.config().node_id),
-                    "cluster.epoch_advanced",
-                    now_ms,
-                    format!("epoch-{new_epoch}"),
-                    EventSeverity::Warning,
-                    serde_json::json!({
-                        "prev_epoch": prev_epoch,
-                        "new_epoch": new_epoch,
-                        "min_term": new_epoch,
-                        "revision": revision,
-                        "failed_agents": failed_agents.len(),
-                    }),
-                ));
+                let _ = outcome.into_result()?;
             }
             Err(ProposeError::NotLeader(_) | ProposeError::NoQuorum(_)) => return Ok(()),
             Err(ProposeError::Other(e)) => return Err(e),

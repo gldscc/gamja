@@ -143,50 +143,23 @@ impl ControllerHooks {
             .get_hook_dlq(entry_id)?
             .ok_or(Error::NotFound)?;
 
-        let in_engine = self
-            .engine
-            .list_dlq()
-            .iter()
-            .any(|e| e.entry_id == entry_id);
-        let record = if in_engine {
-            self.engine.replay_dlq(entry_id).await?
-        } else {
-            let report = self
-                .engine
-                .send_test_event(&persisted.hook_id, &persisted.event)
-                .await?;
-            if report.skipped_circuit_open {
-                return Err(Error::ResourceExhausted(
-                    format!(
-                        "hook {} circuit breaker is open during DLQ replay",
-                        persisted.hook_id
-                    )
-                    .into(),
-                ));
+        let report = match self.engine.replay_dlq_entry(&persisted).await {
+            Ok(report) => report,
+            Err(hooks::HookError::CircuitOpen(msg)) => {
+                return Err(Error::ResourceExhausted(msg.into()));
             }
-            report
-                .record
-                .ok_or_else(|| Error::OutcomeUnknown("missing DLQ replay delivery record".into()))?
+            Err(err) => return Err(err.into()),
         };
+        let record = report
+            .record
+            .ok_or_else(|| Error::OutcomeUnknown("missing DLQ replay delivery record".into()))?;
 
-        if record.status == HookDeliveryStatus::Delivered {
-            remove_dlq_entry(consensus, entry_id.to_owned())
+        if let Some(updated) = report.dlq_entry {
+            persist_dlq_entry(consensus, updated)
                 .await
                 .map_err(after_delivery)?;
-        } else if record.status == HookDeliveryStatus::DeadLetter {
-            let updated = HookDlqEntry {
-                entry_id: persisted.entry_id.clone(),
-                hook_id: persisted.hook_id.clone(),
-                event: persisted.event.clone(),
-                attempts: persisted.attempts.saturating_add(record.attempt),
-                last_error: record
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "delivery failed".to_owned()),
-                last_http_status: record.http_status,
-                failed_at_ms: record.updated_at_ms,
-            };
-            persist_dlq_entry(consensus, updated)
+        } else if record.status == HookDeliveryStatus::Delivered {
+            remove_dlq_entry(consensus, entry_id.to_owned())
                 .await
                 .map_err(after_delivery)?;
         }
@@ -1103,6 +1076,127 @@ mod tests {
         assert_eq!(all_dlq.len(), 2);
         assert!(all_dlq.iter().any(|e| e.entry_id == e1.entry_id));
         assert!(all_dlq.iter().any(|e| e.entry_id == e2.entry_id));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a61_controller_hooks_uses_raft_hook_dlq_as_sole_authority() {
+        use contracts::events::{HookEventFilter, HookTargetPreset, HookUpsertRequest};
+        use tempfile::tempdir;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use zeroize::Zeroizing;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let statuses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            503u16, 503, 503, 500, 500, 500, 200,
+        ])));
+        let statuses_c = Arc::clone(&statuses);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let code = statuses_c.lock().pop_front().unwrap_or(200);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([82; 16]);
+        let rid = contracts::replication::ReplicaId([1; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        store.set_allow_loopback_hooks(true);
+        let cfg = crate::config::ControllerConfig {
+            cluster_id: "a61-dlq-test".into(),
+            group_id: gid,
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            bind: "127.0.0.1:7443".parse().unwrap(),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: 500,
+            election_timeout_min_ms: 1500,
+            election_timeout_max_ms: 3000,
+            failover_grace_ms: 5000,
+            failover_check_interval_ms: 1000,
+            state_capacity_bytes: 16 * 1024 * 1024,
+            allow_loopback_hooks: true,
+        };
+        let consensus = Arc::new(
+            ConsensusEngine::new(cfg, store.clone(), vec![], vec![], Zeroizing::new(vec![]))
+                .unwrap(),
+        );
+        consensus
+            .propose(ControllerCommand::UpsertHook {
+                hook: Box::new(HookUpsertRequest {
+                    id: "dlq-sole".into(),
+                    name: "DLQ Sole".into(),
+                    preset: HookTargetPreset::Webhook,
+                    url: format!("http://{addr}/hook"),
+                    secret: None,
+                    dedup_window_secs: 0,
+                    filter: HookEventFilter::default(),
+                    enabled: true,
+                }),
+                audit: Box::new(crate::audit::AuditInput {
+                    timestamp_ms: 100,
+                    actor: "test".into(),
+                    actor_role: contracts::controller::PeerRole::CliAdmin,
+                    action: "hook_upsert".into(),
+                    target: "dlq-sole".into(),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: "test".into(),
+                }),
+            })
+            .unwrap()
+            .into_result()
+            .unwrap();
+
+        // 1. Failing test_hook persists failed delivery exclusively to Raft HOOK_DLQ.
+        let hooks_a = ControllerHooks::new_with_loopback(true).unwrap();
+        let rec1 = hooks_a
+            .test_hook(
+                &consensus,
+                "dlq-sole",
+                Some(make_test_outbox_event(1).event),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec1.status, HookDeliveryStatus::DeadLetter);
+        let dlq_entries = store.list_hook_dlq().unwrap();
+        assert_eq!(dlq_entries.len(), 1);
+        let entry_id = dlq_entries[0].entry_id.clone();
+        assert_eq!(dlq_entries[0].attempts, 3);
+
+        // 2. A fresh stateless ControllerHooks/HookEngine replays solely from Raft HOOK_DLQ:
+        //    first failure preserves entry_id and increments attempts in Raft HOOK_DLQ.
+        let hooks_b = ControllerHooks::new_with_loopback(true).unwrap();
+        let rec2 = hooks_b.replay_dlq(&consensus, &entry_id).await.unwrap();
+        assert_eq!(rec2.status, HookDeliveryStatus::DeadLetter);
+        let updated = store.get_hook_dlq(&entry_id).unwrap().unwrap();
+        assert_eq!(updated.entry_id, entry_id);
+        assert_eq!(updated.attempts, 6);
+
+        // 3. Successful replay removes the entry from Raft HOOK_DLQ.
+        let rec3 = hooks_b.replay_dlq(&consensus, &entry_id).await.unwrap();
+        assert_eq!(rec3.status, HookDeliveryStatus::Delivered);
+        assert!(store.list_hook_dlq().unwrap().is_empty());
+
+        consensus.shutdown();
         srv.abort();
     }
 }

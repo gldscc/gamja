@@ -117,8 +117,6 @@ fn mk_engine(retries: u32, cb: CircuitBreakerConfig, max_dedup: usize) -> HookEn
         max_backoff_ms: 10,
         request_timeout: Duration::from_secs(2),
         circuit_breaker: cb,
-        max_dlq_entries: 16,
-        max_delivery_history: 32,
         max_dedup_entries: max_dedup,
         allow_loopback: true,
     })
@@ -388,24 +386,21 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         .await
         .unwrap();
     assert!(r3[0].skipped_circuit_open && hits.load(Ordering::SeqCst) == 6);
-    let dlq = eng.list_dlq();
-    assert_eq!(dlq.len(), 2);
+    let dlq0 = r1[0].dlq_entry.as_ref().unwrap().clone();
+    let dlq1 = r2[0].dlq_entry.as_ref().unwrap().clone();
+    let rep0 = eng.replay_dlq_entry_at(&dlq0, 7_500).await.unwrap();
     assert_eq!(
-        eng.replay_dlq_at(&dlq[0].entry_id, 7_500)
-            .await
-            .unwrap()
-            .status,
+        rep0.record.as_ref().unwrap().status,
         HookDeliveryStatus::Delivered
     );
+    assert!(rep0.dlq_entry.is_none());
     assert_eq!(eng.circuit_state("pager"), Some(CircuitState::Closed));
+    let rep1 = eng.replay_dlq_entry_at(&dlq1, 8_000).await.unwrap();
     assert_eq!(
-        eng.replay_dlq_at(&dlq[1].entry_id, 8_000)
-            .await
-            .unwrap()
-            .status,
+        rep1.record.as_ref().unwrap().status,
         HookDeliveryStatus::Delivered
     );
-    assert!(eng.list_dlq().is_empty());
+    assert!(rep1.dlq_entry.is_none());
     srv.abort();
 
     // Dedup pruning, capacity eviction, and 0-cap behavior.

@@ -521,6 +521,10 @@ fn self_healer_relocation_enqueues_pending_delete_and_orphan_gc_respects_grace_w
     cluster.inst_stores[&old_replica].set_offline(true);
 
     let clock = ManualClock::new(10_000);
+    let orphan_gc = Arc::new(OrphanShardGc::new(
+        repl_state.clone(),
+        OrphanShardGcConfig::default(),
+    )?);
     let healer = SelfHealer::new(
         store.clone(),
         ReconcilePolicy {
@@ -529,11 +533,13 @@ fn self_healer_relocation_enqueues_pending_delete_and_orphan_gc_respects_grace_w
             ..ReconcilePolicy::default()
         },
         clock.clone(),
-    )?;
+    )?
+    .with_orphan_gc(Arc::clone(&orphan_gc));
     assert_eq!(
         healer.orphan_delete_grace_ms(),
         DEFAULT_ORPHAN_DELETE_GRACE_MS
     );
+    assert!(Arc::ptr_eq(healer.orphan_gc(), &orphan_gc));
     assert_eq!(
         healer
             .sweep(repl_state.as_ref(), &cluster.snapshot())?
@@ -556,7 +562,6 @@ fn self_healer_relocation_enqueues_pending_delete_and_orphan_gc_respects_grace_w
     );
 
     cluster.inst_stores[&old_replica].set_offline(false);
-    let orphan_gc = OrphanShardGc::new(repl_state.clone(), OrphanShardGcConfig::default())?;
     clock.advance_secs(299);
     let early = orphan_gc.sweep_pending_deletes(&cluster.stores, clock.now_ms())?;
     assert_eq!(

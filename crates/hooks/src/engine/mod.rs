@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Native Hook & Alert Engine: filtering, dedup suppression, circuit breaking,
-//! exponential backoff retries, DLQ storage + replay, and `transport::http_client` HTTP/TLS dispatch.
+//! Native Hook & Alert Engine: stateless delivery worker providing filtering, dedup suppression,
+//! circuit breaking, exponential backoff retries, and `transport::http_client` HTTP/TLS dispatch.
+//! Persistent DLQ authority lives exclusively in `gamja-controller`'s Raft-replicated `HOOK_DLQ`.
 
 mod config;
 mod delivery;
@@ -20,10 +21,7 @@ use crate::{
 use config::MAX_CONCURRENT_FANOUT;
 use contracts::{
     REDACTED, SecretString,
-    events::{
-        CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
-        HookEventFilter, HookUpsertRequest,
-    },
+    events::{CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
 };
 use model::time::now_ms;
 use state::{EngineState, RegisteredHook};
@@ -39,7 +37,10 @@ use transport::http_client::{
 
 static NEXT_ENGINE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-/// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
+/// Stateless Hook & Alert delivery worker supporting presets, HMAC signing, dedup, and circuit breaking.
+///
+/// Failed deliveries are returned as [`HookDispatchReport::dlq_entry`] so the owning control plane
+/// (Raft `HOOK_DLQ`) acts as the sole persistent DLQ authority.
 #[derive(Clone)]
 pub struct HookEngine {
     pub(super) config: HookDispatcherConfig,
@@ -163,13 +164,6 @@ impl HookEngine {
             .and_then(|s| s.hooks.get(hook_id).map(|h| h.circuit.state()))
     }
 
-    pub fn list_dlq(&self) -> Vec<HookDlqEntry> {
-        self.state
-            .lock()
-            .map(|s| s.dlq.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
     pub fn dedup_cache_len(&self) -> usize {
         self.state
             .lock()
@@ -248,23 +242,25 @@ impl HookEngine {
         self.dispatch_to_hook(hook_id, event, now_ms(), false).await
     }
 
-    /// Replay a single DLQ entry by `entry_id`; removes it from the DLQ when delivered.
-    pub async fn replay_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
-        self.replay_dlq_at(entry_id, now_ms()).await
+    /// Replay a persisted [`HookDlqEntry`] supplied by the external DLQ authority using current time.
+    pub async fn replay_dlq_entry(&self, entry: &HookDlqEntry) -> Result<HookDispatchReport> {
+        self.replay_dlq_entry_at(entry, now_ms()).await
     }
 
-    /// Replay a single DLQ entry by `entry_id` at caller-supplied `now_ms`.
-    pub async fn replay_dlq_at(&self, entry_id: &str, now_ms: u64) -> Result<HookDeliveryRecord> {
-        let entry = {
-            let state = self.lock_state()?;
-            state
-                .dlq
-                .iter()
-                .find(|e| e.entry_id == entry_id)
-                .cloned()
-                .ok_or_else(|| HookError::NotFound(format!("DLQ entry {entry_id} not found")))?
-        };
-        let report = self
+    /// Replay a persisted [`HookDlqEntry`] at caller-supplied `now_ms`.
+    ///
+    /// On repeated failure, preserves `entry.entry_id` and accumulates `entry.attempts` on
+    /// `report.dlq_entry` so the caller can atomically update Raft `HOOK_DLQ`.
+    pub async fn replay_dlq_entry_at(
+        &self,
+        entry: &HookDlqEntry,
+        now_ms: u64,
+    ) -> Result<HookDispatchReport> {
+        entry
+            .event
+            .validate()
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+        let mut report = self
             .dispatch_to_hook(&entry.hook_id, &entry.event, now_ms, false)
             .await?;
         if report.skipped_circuit_open {
@@ -273,14 +269,11 @@ impl HookEngine {
                 entry.hook_id
             )));
         }
-        let record = report
-            .record
-            .ok_or_else(|| HookError::Internal("missing delivery record on DLQ replay".into()))?;
-        if record.status == HookDeliveryStatus::Delivered {
-            let mut state = self.lock_state()?;
-            state.dlq.retain(|e| e.entry_id != entry_id);
+        if let Some(ref mut next_dlq) = report.dlq_entry {
+            next_dlq.entry_id = entry.entry_id.clone();
+            next_dlq.attempts = entry.attempts.saturating_add(next_dlq.attempts);
         }
-        Ok(record)
+        Ok(report)
     }
 }
 
