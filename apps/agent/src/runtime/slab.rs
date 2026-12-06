@@ -12,7 +12,7 @@ use replication::slab::{
     LocalSlabTransport, SlabDescribePayload, SlabFabric, SlabFabricConfig, SlabShardTransport,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -115,11 +115,27 @@ impl DirectPeerSlabTransport {
     }
 
     pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {
-        if **self.peers.load() == peers {
+        let prev = self.peers.load();
+        if **prev == peers {
             return;
         }
+        for (rep, old_addr) in prev.iter() {
+            if peers.get(rep) != Some(old_addr) {
+                self.degraded_until_ms.remove(rep);
+            }
+        }
+        for (rep, new_addr) in &peers {
+            if prev.get(rep) != Some(new_addr) {
+                self.degraded_until_ms.remove(rep);
+            }
+        }
         self.peers.store(Arc::new(peers));
-        self.degraded_until_ms.clear();
+    }
+
+    pub fn mark_replicas_healthy(&self, healthy: &[ReplicaId]) {
+        for rep in healthy {
+            self.degraded_until_ms.remove(rep);
+        }
     }
 
     pub fn reload_mtls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
@@ -261,7 +277,11 @@ impl SlabShardTransport for DirectPeerSlabTransport {
     }
 }
 
-type SyncedTopology = (HashMap<ReplicaId, SocketAddr>, Vec<ReplicaTarget>);
+struct SyncedTopology {
+    peers: HashMap<ReplicaId, SocketAddr>,
+    targets: Vec<ReplicaTarget>,
+    last_unavailable: HashSet<ReplicaId>,
+}
 
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
 pub(crate) struct AgentSlabPlane {
@@ -269,7 +289,7 @@ pub(crate) struct AgentSlabPlane {
     pub(crate) transport: Arc<DirectPeerSlabTransport>,
     pub(crate) rpc_handler: Arc<LocalSlabRpcHandler>,
     local_target: ReplicaTarget,
-    last_synced: Mutex<Option<SyncedTopology>>,
+    last_synced: Mutex<SyncedTopology>,
 }
 
 impl AgentSlabPlane {
@@ -377,22 +397,52 @@ impl AgentSlabPlane {
             transport,
             rpc_handler,
             local_target,
-            last_synced: Mutex::new(Some((peer_addrs, targets))),
+            last_synced: Mutex::new(SyncedTopology {
+                peers: peer_addrs,
+                targets,
+                last_unavailable: HashSet::new(),
+            }),
         })
     }
 
-    pub(crate) fn sync_from_agents(&self, agents: &[AgentRecord], unavailable: &[ReplicaId]) {
+    pub(crate) fn sync_from_agents(
+        &self,
+        agents: &[AgentRecord],
+        unavailable: Option<&[ReplicaId]>,
+    ) {
         if agents.is_empty() {
             return;
         }
+        let unavailable_set: HashSet<ReplicaId> = {
+            let mut last = self.last_synced.lock();
+            if let Some(unavail) = unavailable {
+                last.last_unavailable = unavail.iter().copied().collect();
+            }
+            last.last_unavailable.clone()
+        };
+        if unavailable.is_some() {
+            let recovered: Vec<ReplicaId> = agents
+                .iter()
+                .filter(|a| {
+                    a.replica_id != self.local_target.replica
+                        && a.node_state != NodeState::Fenced
+                        && !unavailable_set.contains(&a.replica_id)
+                })
+                .map(|a| a.replica_id)
+                .collect();
+            self.transport.mark_replicas_healthy(&recovered);
+        }
+
         let mut peers = HashMap::new();
         let mut targets = Vec::with_capacity(agents.len());
         let mut saw_local = false;
+        let local_cap = self.local_target.capacity_bytes;
         for agent in agents {
             let is_local = agent.replica_id == self.local_target.replica;
             let draining = agent.node_state == NodeState::Draining;
-            let unhealthy =
-                agent.node_state == NodeState::Fenced || unavailable.contains(&agent.replica_id);
+            let unhealthy = agent.node_state == NodeState::Fenced
+                || unavailable_set.contains(&agent.replica_id)
+                || (!is_local && !self.transport.is_replica_healthy(agent.replica_id));
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
             }
@@ -403,7 +453,9 @@ impl AgentSlabPlane {
                 local.unhealthy = unhealthy;
                 targets.push(local);
             } else {
-                targets.push(agent_record_to_target(agent, draining, unhealthy));
+                targets.push(agent_record_to_target(
+                    agent, draining, unhealthy, local_cap,
+                ));
             }
         }
         if !saw_local {
@@ -411,16 +463,17 @@ impl AgentSlabPlane {
         }
         targets.sort_by_key(|t| t.replica);
 
-        let mut last = self.last_synced.lock();
-        if last
-            .as_ref()
-            .is_some_and(|(p, t)| *p == peers && *t == targets)
         {
-            return;
+            let last = self.last_synced.lock();
+            if last.peers == peers && last.targets == targets {
+                return;
+            }
         }
         self.transport.update_peers(peers.clone());
         if self.fabric.update_targets(targets.clone(), None).is_ok() {
-            *last = Some((peers, targets));
+            let mut last = self.last_synced.lock();
+            last.peers = peers;
+            last.targets = targets;
         }
     }
 
@@ -429,7 +482,12 @@ impl AgentSlabPlane {
     }
 }
 
-fn agent_record_to_target(agent: &AgentRecord, draining: bool, unhealthy: bool) -> ReplicaTarget {
+fn agent_record_to_target(
+    agent: &AgentRecord,
+    draining: bool,
+    unhealthy: bool,
+    local_capacity_bytes: u64,
+) -> ReplicaTarget {
     let media_class = agent
         .media_class
         .as_deref()
@@ -456,9 +514,14 @@ fn agent_record_to_target(agent: &AgentRecord, draining: bool, unhealthy: bool) 
             }
         })
         .unwrap_or(TierRole::Hot);
-    let (capacity_bytes, unavailable_bytes) = agent.last_status.as_ref().map_or((0, 0), |st| {
+    let (raw_capacity, unavailable_bytes) = agent.last_status.as_ref().map_or((0, 0), |st| {
         (st.disk.capacity_bytes, st.disk.committed_bytes)
     });
+    let capacity_bytes = if raw_capacity == 0 {
+        local_capacity_bytes.max(1)
+    } else {
+        raw_capacity
+    };
     ReplicaTarget {
         replica: agent.replica_id,
         pool: agent.pool_id.clone(),
@@ -626,6 +689,113 @@ mod tests {
 
         assert_eq!(fabric.get_extent(&ptr)?.as_ref(), payload.as_slice());
         assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_from_agents_none_preserves_unavailable_and_zero_capacity_falls_back() -> Result<()> {
+        let dir = TempDir::new()?;
+        let local_id = ReplicaId([2; 16]);
+        let dead_id = ReplicaId([1; 16]);
+        let peer3_id = ReplicaId([3; 16]);
+
+        let local_transport = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+        let mut local_target = test_target(2, 100);
+        local_target.capacity_bytes = 64 << 20;
+        let peer_addrs = HashMap::from([
+            (dead_id, "127.0.0.1:27001".parse::<SocketAddr>().unwrap()),
+            (peer3_id, "127.0.0.1:27003".parse::<SocketAddr>().unwrap()),
+        ]);
+        let transport = Arc::new(DirectPeerSlabTransport::new(
+            local_id,
+            Arc::clone(&local_transport),
+            peer_addrs.clone(),
+            Arc::new(DirectPeerPool::new_plaintext()),
+            Duration::from_secs(5),
+        ));
+        let mut cfg = SlabFabricConfig::new(vec![local_target.clone()]);
+        cfg.primary_hint = Some(local_id);
+        cfg.fault_tolerance = 0;
+        cfg.cache_budget_bytes = 0;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn SlabShardTransport>,
+        )?);
+        let plane = AgentSlabPlane {
+            fabric,
+            transport,
+            rpc_handler: Arc::new(LocalSlabRpcHandler::new(local_transport)),
+            local_target,
+            last_synced: Mutex::new(SyncedTopology {
+                peers: peer_addrs,
+                targets: vec![test_target(2, 100)],
+                last_unavailable: HashSet::new(),
+            }),
+        };
+
+        let mk_agent = |id: u8, role: contracts::replication::ReplicaRole, port: u16| AgentRecord {
+            replica_id: ReplicaId([id; 16]),
+            pool_id: format!("{id:032x}"),
+            node_id: format!("agent-{id}"),
+            rack: format!("rack-{id}"),
+            rpc_addr: format!("127.0.0.1:{port}"),
+            metrics_addr: None,
+            role,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 0,
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: Some(100),
+        };
+
+        let agents = vec![
+            mk_agent(1, contracts::replication::ReplicaRole::Follower, 27001),
+            mk_agent(2, contracts::replication::ReplicaRole::Primary, 27002),
+            mk_agent(3, contracts::replication::ReplicaRole::Follower, 27003),
+        ];
+
+        // 1. ClusterMapEpoch marks `dead_id` unavailable -> 1->3->2 degrades to RS(1,1).
+        plane.sync_from_agents(&agents, Some(&[dead_id]));
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_1_1
+        );
+        {
+            let synced = plane.last_synced.lock();
+            let dead = synced
+                .targets
+                .iter()
+                .find(|t| t.replica == dead_id)
+                .unwrap();
+            assert!(dead.unhealthy);
+            assert!(dead.capacity_bytes >= 64 << 20);
+        }
+
+        // 2. Subsequent DiscoverReply (`unavailable = None`) MUST preserve `dead_id.unhealthy = true`.
+        plane.sync_from_agents(&agents, None);
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_1_1
+        );
+        {
+            let synced = plane.last_synced.lock();
+            let dead = synced
+                .targets
+                .iter()
+                .find(|t| t.replica == dead_id)
+                .unwrap();
+            assert!(dead.unhealthy);
+        }
+
+        // 3. Recovery epoch (`Some(&[])`) clears `dead_id` back to healthy -> restores RS(2,1).
+        plane.sync_from_agents(&agents, Some(&[]));
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_2_1
+        );
         Ok(())
     }
 }

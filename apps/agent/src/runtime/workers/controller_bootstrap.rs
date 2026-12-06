@@ -33,7 +33,7 @@ pub(super) fn perform_initial_controller_sync(
     }) {
         Ok(reply) => {
             ctx.tree_state.sync_from_agents(&reply.agents);
-            ctx.slab_plane.sync_from_agents(&reply.agents, &[]);
+            ctx.slab_plane.sync_from_agents(&reply.agents, None);
             (true, reply.revision)
         }
         Err(_) => (false, 0),

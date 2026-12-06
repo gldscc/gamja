@@ -256,6 +256,7 @@ impl SlabFabric {
         let cached_map = resolve_cluster_map(&targets, cluster_map)?;
         *self.unhealthy_replicas.write() = next_unhealthy;
         let mut cfg = self.config.write();
+        cfg.fault_tolerance = usize::from(targets.len() >= 2);
         cfg.targets = targets;
         cfg.cluster_map = cached_map;
         drop(cfg);

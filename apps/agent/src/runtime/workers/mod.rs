@@ -56,7 +56,7 @@ pub(super) fn epoch_watch_loop(
 
         let epoch_map = if let Some(full) = reply.full_snapshot {
             tree_state.sync_from_epoch(&full);
-            slab_plane.sync_from_agents(&full.agents, &full.unavailable_replicas);
+            slab_plane.sync_from_agents(&full.agents, Some(&full.unavailable_replicas));
             Some(full)
         } else if let Some(delta) = reply.delta {
             let needs_epoch = delta.requires_full_resync
@@ -70,7 +70,7 @@ pub(super) fn epoch_watch_loop(
                         tree_state.sync_from_epoch(&tp.cluster_map_epoch);
                         slab_plane.sync_from_agents(
                             &tp.cluster_map_epoch.agents,
-                            &tp.cluster_map_epoch.unavailable_replicas,
+                            Some(&tp.cluster_map_epoch.unavailable_replicas),
                         );
                         tp.cluster_map_epoch
                     })
