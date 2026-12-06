@@ -170,7 +170,7 @@ impl GuardedOpPipeline<'_> {
                 let controller_op = validated.op.to_controller_op()?;
                 if let Some(controller) = self.controller {
                     let reply = controller.admin_execute(&AdminOpRequest {
-                        actor: actor.to_owned(),
+                        on_behalf_of: actor.to_owned(),
                         confirmation_digest: validated.cmd_hash.clone(),
                         op: controller_op,
                     })?;

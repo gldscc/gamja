@@ -9,7 +9,7 @@ use crate::{
 use contracts::{
     agent::{AgentStatus, NodeState},
     controller::{AgentRecord, HeartbeatReply, HeartbeatRequest, PeerRole, ReplicaGroupRecord},
-    replication::ReplicaRole,
+    replication::{AuthorityTerm, ReplicaRole},
 };
 use pki::{PeerPrincipal, now_ms};
 use std::sync::Arc;
@@ -26,10 +26,10 @@ pub(super) fn handle_agent_heartbeat(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    if peer.role == PeerRole::Agent && peer.node_id != req.status.node_id {
+    if peer.role != PeerRole::Agent || peer.node_id() != req.status.node_id {
         return error_json(
             403,
-            "agent heartbeat node_id does not match SPIFFE principal",
+            "heartbeat node_id does not match authenticated mTLS Agent PeerPrincipal",
         );
     }
 
@@ -43,6 +43,18 @@ pub(super) fn handle_agent_heartbeat(
         .status
         .group_id
         .and_then(|gid| store.find_replica_group(gid).ok().flatten());
+    if req.status.group_id.is_some() {
+        let authorized_term = existing_group.as_ref().map_or_else(
+            || AuthorityTerm(store.raft_meta().cluster_epoch.max(1)),
+            |g| g.term,
+        );
+        if req.status.last_term > authorized_term {
+            return error_json(
+                403,
+                "heartbeat last_term exceeds controller-authorized term",
+            );
+        }
+    }
     let desired_state = existing.as_ref().map(|a| a.node_state);
 
     let mut effective_state =
@@ -202,7 +214,6 @@ fn group_requires_upsert(
         }
         (Some(_), Some(grp)) if status.role != ReplicaRole::Standalone => {
             !grp.members.contains(&status.replica_id)
-                || (status.last_term > grp.term && status.role == ReplicaRole::Primary)
                 || (status.last_term < grp.term
                     && status.role == ReplicaRole::Primary
                     && existing.is_none_or(|e| e.node_state != NodeState::Fenced))
@@ -294,10 +305,10 @@ fn build_heartbeat_command(
         group.members.sort();
     }
     if reported_role == ReplicaRole::Primary
-        && (last_term > group.term || (last_term == group.term && group.last_promotion_ms == 0))
+        && last_term == group.term
+        && group.last_promotion_ms == 0
     {
         group.leader_replica = replica_id;
-        group.term = last_term;
     }
     ControllerCommand::Batch {
         commands: vec![

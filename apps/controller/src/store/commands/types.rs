@@ -35,7 +35,6 @@ pub struct AdvanceClusterEpochCmd {
 #[serde(deny_unknown_fields)]
 pub struct RecordPromotionAuditCmd {
     pub epoch: u64,
-    pub reporter_node_id: String,
     pub promotions: Vec<GroupPromotionResult>,
     pub reported_at_ms: u64,
     pub audit: AuditInput,

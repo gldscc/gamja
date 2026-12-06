@@ -1481,16 +1481,26 @@ pub async fn start_mock_autopilot_server(
     spawn_http(false, move |req| {
         let cap = cap.clone();
         async move {
-            if req.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {token}")) { return json_http(401, r#"{"error":"unauthorized"}"#.into()); }
             let (m, path) = (req.method().clone(), req.uri().path().to_owned());
+            let expected_bearer = if path == "/v1/autopilot/tickets" {
+                format!("Bearer {token}-ingest")
+            } else {
+                format!("Bearer {token}")
+            };
+            if req.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(expected_bearer.as_str()) {
+                return json_http(401, r#"{"error":"unauthorized"}"#.into());
+            }
             let actor = req
                 .headers()
-                .get(contracts::headers::ACTOR)
+                .get("x-gamja-actor")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            if actor.is_some() {
+                return json_http(400, r#"{"error":"forbidden_actor_header"}"#.into());
+            }
             let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
             cap.lock().unwrap().push((m.to_string(), path.clone(), actor.clone(), body.clone()));
-            let act = actor.as_deref().unwrap_or("admin");
+            let act = "admin";
             let (st, out): (u16, String) = match (m, path.as_str()) {
                 (Method::GET, "/v1/autopilot/status") => (200, r#"{"configured":true,"enabled":true,"native_decision_enabled":true,"llm_enabled":true,"mode":"assisted","tier2_approval_mode":"auto_approve","circuit_breaker":{"count":0,"limit":12,"remaining":12,"tripped":false},"provider":"openai_compat","fast_model":"qwen2.5-7b","deep_model":"qwen2.5-32b","coalesce_window_secs":60,"incidents":[],"cards":[],"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"prescriptions_count":1,"pending_count":0,"audit_entries":[],"audit_head_hash":"0123456789abcdef","chain_valid":true}"#.into()),
                 (Method::GET, "/v1/autopilot/prescriptions") => (200, r#"{"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"total":1}"#.into()),
@@ -1784,7 +1794,8 @@ async fn start_console(
         webdav_endpoint: ep("webdav"),
         registry_roles: reg_roles,
         autopilot_url: ap.map(|(a, _)| format!("http://{a}")),
-        autopilot_api_token: ap.map(|(_, t)| t.into()),
+        autopilot_operator_token: ap.map(|(_, t)| t.into()),
+        autopilot_ingest_token: ap.map(|(_, t)| format!("{t}-ingest")),
         auth: AuthSettings {
             bootstrap_admin_password: Some(pw.into()),
             rbac,

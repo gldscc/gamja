@@ -346,9 +346,7 @@ impl RouterState {
         };
 
         if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
-            return self
-                .handle_autopilot(method, &path, body_bytes, &session.principal)
-                .await;
+            return self.handle_autopilot(method, &path, body_bytes).await;
         }
 
         let admin_ctx = AdminRouteCtx {

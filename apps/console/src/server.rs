@@ -253,7 +253,8 @@ async fn build_control_services(
     )?);
     let autopilot = Arc::new(AutopilotProxy::new(
         config.autopilot_url.as_deref(),
-        config.autopilot_api_token.as_deref(),
+        config.autopilot_operator_token.as_deref(),
+        config.autopilot_ingest_token.as_deref(),
     )?);
     let ops_proxy = Arc::new(OpsProxyService::new(
         Arc::clone(&provider),

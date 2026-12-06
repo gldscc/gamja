@@ -122,7 +122,6 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
     })?;
     let aud = ag[2].ctrl.report_promotion_audit(&PromotionAuditRequest {
         epoch: delta.epoch,
-        reporter_node_id: "agent-3".into(),
         reported_at_ms: now_ms(),
         promotions: vec![GroupPromotionResult {
             group_id: grp,

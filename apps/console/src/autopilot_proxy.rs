@@ -32,7 +32,8 @@ pub struct AutopilotProxyReply {
 struct AutopilotTarget {
     origin: String,
     base_path: String,
-    api_token: Option<Zeroizing<String>>,
+    operator_token: Option<Zeroizing<String>>,
+    ingest_token: Option<Zeroizing<String>>,
 }
 
 /// Stateless proxy to an optional standalone `gamja-autopilot` HTTP service.
@@ -44,15 +45,19 @@ pub struct AutopilotProxy {
 
 /// Validate a configured `autopilot_url` (`http://` base URL without credentials, query, or fragment).
 pub fn validate_autopilot_url(raw: &str) -> Result<()> {
-    let _ = parse_autopilot_target(raw, None)?;
+    let _ = parse_autopilot_target(raw, None, None)?;
     Ok(())
 }
 
 impl AutopilotProxy {
-    /// Construct a stateless proxy from optional `autopilot_url` and bearer `api_token`.
-    pub fn new(autopilot_url: Option<&str>, api_token: Option<&str>) -> Result<Self> {
+    /// Construct a stateless proxy from optional `autopilot_url` and role-scoped bearer tokens.
+    pub fn new(
+        autopilot_url: Option<&str>,
+        operator_token: Option<&str>,
+        ingest_token: Option<&str>,
+    ) -> Result<Self> {
         let target = match autopilot_url.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(parse_autopilot_target(raw, api_token)?),
+            Some(raw) => Some(parse_autopilot_target(raw, operator_token, ingest_token)?),
             None => None,
         };
         let http = HttpClient::new(HttpClientConfig {
@@ -73,9 +78,8 @@ impl AutopilotProxy {
         is_post: bool,
         path: &str,
         body_bytes: Bytes,
-        principal: &str,
     ) -> Result<AutopilotProxyReply> {
-        let (method, upstream_path) = map_autopilot_route(is_get, is_post, path)?;
+        let (method, upstream_path, is_ingest) = map_autopilot_route(is_get, is_post, path)?;
         let Some(target) = &self.target else {
             return Ok(unconfigured_reply(&method));
         };
@@ -84,14 +88,18 @@ impl AutopilotProxy {
             target,
             method,
             &upstream_path,
+            is_ingest,
             body_bytes,
-            principal,
         )
         .await
     }
 }
 
-fn parse_autopilot_target(raw: &str, api_token: Option<&str>) -> Result<AutopilotTarget> {
+fn parse_autopilot_target(
+    raw: &str,
+    operator_token: Option<&str>,
+    ingest_token: Option<&str>,
+) -> Result<AutopilotTarget> {
     let parsed = Url::parse(raw.trim())
         .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL".into()))?;
     if parsed.scheme() != "http"
@@ -117,36 +125,38 @@ fn parse_autopilot_target(raw: &str, api_token: Option<&str>) -> Result<Autopilo
         ))?;
     let origin = format!("http://{host}:{port}");
     let base_path = parsed.path().trim_end_matches('/').to_owned();
-    let token = api_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| Zeroizing::new(s.to_owned()));
+    let trim_tok = |tok: Option<&str>| {
+        tok.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Zeroizing::new(s.to_owned()))
+    };
     Ok(AutopilotTarget {
         origin,
         base_path,
-        api_token: token,
+        operator_token: trim_tok(operator_token),
+        ingest_token: trim_tok(ingest_token),
     })
 }
 
-fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String)> {
+fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String, bool)> {
     match (is_get, is_post, path) {
         (true, false, "/console/api/autopilot/status") => {
-            Ok((Method::GET, "/v1/autopilot/status".to_owned()))
+            Ok((Method::GET, "/v1/autopilot/status".to_owned(), false))
         }
         (true, false, "/console/api/autopilot/prescriptions") => {
-            Ok((Method::GET, "/v1/autopilot/prescriptions".to_owned()))
+            Ok((Method::GET, "/v1/autopilot/prescriptions".to_owned(), false))
         }
         (false, true, "/console/api/autopilot/decide") => {
-            Ok((Method::POST, "/v1/autopilot/decide".to_owned()))
+            Ok((Method::POST, "/v1/autopilot/decide".to_owned(), false))
         }
         (false, true, "/console/api/autopilot/tickets") => {
-            Ok((Method::POST, "/v1/autopilot/tickets".to_owned()))
+            Ok((Method::POST, "/v1/autopilot/tickets".to_owned(), true))
         }
         (false, true, "/console/api/autopilot/ask") => {
-            Ok((Method::POST, "/v1/autopilot/ask".to_owned()))
+            Ok((Method::POST, "/v1/autopilot/ask".to_owned(), false))
         }
         (false, true, "/console/api/autopilot/mode") => {
-            Ok((Method::POST, "/v1/autopilot/mode".to_owned()))
+            Ok((Method::POST, "/v1/autopilot/mode".to_owned(), false))
         }
         (false, true, p) if p.starts_with("/console/api/autopilot/approvals/") => {
             let rest = p
@@ -157,10 +167,15 @@ fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Metho
                 Ok((
                     Method::POST,
                     format!("/v1/autopilot/approvals/{id}/approve"),
+                    false,
                 ))
             } else if let Some(id) = rest.strip_suffix("/reject") {
                 validate_segment_id(id)?;
-                Ok((Method::POST, format!("/v1/autopilot/approvals/{id}/reject")))
+                Ok((
+                    Method::POST,
+                    format!("/v1/autopilot/approvals/{id}/reject"),
+                    false,
+                ))
             } else {
                 Err(Error::NotFound)
             }
@@ -220,8 +235,8 @@ async fn send_upstream(
     target: &AutopilotTarget,
     method: Method,
     upstream_path: &str,
+    is_ingest: bool,
     body_bytes: Bytes,
-    principal: &str,
 ) -> Result<AutopilotProxyReply> {
     let url = format!("{}{}{}", target.origin, target.base_path, upstream_path);
     let mut req = HttpRequest::new(method.clone(), url).body(body_bytes);
@@ -231,18 +246,16 @@ async fn send_upstream(
             HeaderValue::from_static("application/json"),
         );
     }
-    if let Some(tok) = &target.api_token {
+    let role_token = if is_ingest {
+        target.ingest_token.as_ref()
+    } else {
+        target.operator_token.as_ref()
+    };
+    if let Some(tok) = role_token {
         let auth_val = format!("Bearer {}", tok.as_str());
         if let Ok(hv) = HeaderValue::from_str(&auth_val) {
             req = req.header_value(http::header::AUTHORIZATION, hv);
         }
-    }
-    let actor = principal.trim();
-    if !actor.is_empty()
-        && actor.len() <= 128
-        && let Ok(hv) = HeaderValue::from_str(actor)
-    {
-        req = req.header_value(http::HeaderName::from_static(contracts::headers::ACTOR), hv);
     }
 
     let resp = match http.send(req).await {

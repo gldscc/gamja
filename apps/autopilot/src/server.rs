@@ -1,12 +1,14 @@
 //! Hyper HTTP/1.1 API (`:8082`) and `:9090` OpenMetrics/probes server.
 
-use crate::service::{
-    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
-    SetModeRequest, TicketIngestPayload,
+use crate::{
+    config::AutopilotTokenConfig,
+    service::{
+        ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest,
+        RejectRequest, SetModeRequest, TicketIngestPayload,
+    },
 };
-use autopilot::SecretString;
 use bytes::Bytes;
-use contracts::validation::{MAX_IDENTIFIER_BYTES, trim_non_empty_max_len, validate_segment_id};
+use contracts::validation::validate_segment_id;
 use http::{Method, Request, Response, StatusCode};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -25,6 +27,8 @@ use transport::{
 
 const MAX_JSON_BODY: usize = 64 * 1024;
 const MAX_CONNS: usize = 64;
+const FORBIDDEN_ACTOR_HEADER: &str = "x-gamja-actor";
+const DEFAULT_OPERATOR_PRINCIPAL: &str = "autopilot-operator";
 
 /// Running HTTP/1.1 server handle for the `:8082` API.
 pub struct AutopilotHttpServer {
@@ -50,14 +54,19 @@ impl AutopilotHttpServer {
 pub async fn start_api_server(
     bind: SocketAddr,
     service: Arc<AutopilotService>,
-    api_token: Option<SecretString>,
+    ingest_token: Option<AutopilotTokenConfig>,
+    operator_token: Option<AutopilotTokenConfig>,
     drain_timeout: Duration,
 ) -> Result<AutopilotHttpServer> {
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, mut stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
-    let state = Arc::new(ApiState { service, api_token });
+    let state = Arc::new(ApiState {
+        service,
+        ingest_token,
+        operator_token,
+    });
 
     let task = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
@@ -109,19 +118,39 @@ pub fn start_ops_server(
     transport::start_metrics_server(bind, metrics)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteRole {
+    Ingest,
+    Operator,
+}
+
 struct ApiState {
     service: Arc<AutopilotService>,
-    api_token: Option<SecretString>,
+    ingest_token: Option<AutopilotTokenConfig>,
+    operator_token: Option<AutopilotTokenConfig>,
 }
 
 impl ApiState {
     async fn handle(&self, req: Request<Incoming>) -> Response<BoxHttpBody> {
-        if let Some(expected) = &self.api_token
-            && !authorize_bearer(&req, expected.expose_secret())
-        {
-            return text_response(401, "unauthorized");
+        let route_role = classify_route(req.method(), req.uri().path());
+        let verified_principal = match self.authorize(&req, route_role) {
+            Ok(principal) => principal.map(str::to_owned),
+            Err(status) => {
+                let msg = if status == 403 {
+                    "forbidden"
+                } else {
+                    "unauthorized"
+                };
+                return text_response(status, msg);
+            }
+        };
+        if req.headers().contains_key(FORBIDDEN_ACTOR_HEADER) {
+            return gateway_error_response(&Error::InvalidArgument(
+                "X-Gamja-Actor header is forbidden; operator identity comes from operator_token"
+                    .into(),
+            ));
         }
-        match self.dispatch(req).await {
+        match self.dispatch(req, verified_principal.as_deref()).await {
             Ok(val) => match json_response(StatusCode::OK, &val) {
                 Ok(resp) => resp,
                 Err(err) => gateway_error_response(&err),
@@ -130,22 +159,76 @@ impl ApiState {
         }
     }
 
-    async fn dispatch(&self, req: Request<Incoming>) -> Result<serde_json::Value> {
+    fn authorize(
+        &self,
+        req: &Request<Incoming>,
+        route_role: Option<RouteRole>,
+    ) -> std::result::Result<Option<&str>, u16> {
+        let presented = extract_bearer(req);
+        let matches_ingest = presented.is_some_and(|tok| {
+            self.ingest_token
+                .as_ref()
+                .is_some_and(|cfg| model::crypto::ct_str_eq(tok, cfg.secret.expose_secret()))
+        });
+        let matches_operator = presented.is_some_and(|tok| {
+            self.operator_token
+                .as_ref()
+                .is_some_and(|cfg| model::crypto::ct_str_eq(tok, cfg.secret.expose_secret()))
+        });
+        match route_role {
+            Some(RouteRole::Ingest) => {
+                if matches_operator && !matches_ingest {
+                    return Err(403);
+                }
+                match &self.ingest_token {
+                    Some(cfg) if matches_ingest => Ok(Some(cfg.principal.as_str())),
+                    Some(_) => Err(401),
+                    None if self.operator_token.is_some() => Err(401),
+                    None => Ok(None),
+                }
+            }
+            Some(RouteRole::Operator) => {
+                if matches_ingest && !matches_operator {
+                    return Err(403);
+                }
+                match &self.operator_token {
+                    Some(cfg) if matches_operator => Ok(Some(cfg.principal.as_str())),
+                    Some(_) => Err(401),
+                    None if self.ingest_token.is_some() => Err(401),
+                    None => Ok(None),
+                }
+            }
+            None => {
+                if (self.ingest_token.is_none() && self.operator_token.is_none())
+                    || matches_ingest
+                    || matches_operator
+                {
+                    Ok(None)
+                } else {
+                    Err(401)
+                }
+            }
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        req: Request<Incoming>,
+        verified_principal: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let is_get = *req.method() == Method::GET;
         let is_post = *req.method() == Method::POST;
         let path = req.uri().path().to_owned();
-        let actor_hdr = req
-            .headers()
-            .get(contracts::headers::ACTOR)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| trim_non_empty_max_len(s, MAX_IDENTIFIER_BYTES))
-            .map(str::to_owned);
 
         let body_bytes = if is_post {
-            read_bounded_body(req.into_body(), MAX_JSON_BODY).await?
+            let bytes = read_bounded_body(req.into_body(), MAX_JSON_BODY).await?;
+            reject_actor_body_field(&bytes)?;
+            bytes
         } else {
             Bytes::new()
         };
+
+        let actor = verified_principal.unwrap_or(DEFAULT_OPERATOR_PRINCIPAL);
 
         match (is_get, is_post, path.as_str()) {
             (false, true, "/v1/autopilot/tickets") => {
@@ -163,7 +246,7 @@ impl ApiState {
             }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json_body(&body_bytes)?;
-                self.service.ask_with_actor(ask, actor_hdr.as_deref()).await
+                self.service.ask_with_actor(ask, Some(actor)).await
             }
             (true, false, "/v1/autopilot/prescriptions") => {
                 let reply = self.service.prescriptions().await?;
@@ -177,18 +260,16 @@ impl ApiState {
                 let rest = p.strip_prefix("/v1/autopilot/approvals/").unwrap_or("");
                 if let Some(id) = rest.strip_suffix("/approve") {
                     validate_segment_id(id)?;
-                    let req: ApproveRequest = parse_optional_json_body(&body_bytes)?;
-                    let actor = resolve_actor(req.actor, actor_hdr);
-                    self.service.approve_card(id, &actor).await
+                    let _: ApproveRequest = parse_optional_json_body(&body_bytes)?;
+                    self.service.approve_card(id, actor).await
                 } else if let Some(id) = rest.strip_suffix("/reject") {
                     validate_segment_id(id)?;
                     let req: RejectRequest = parse_optional_json_body(&body_bytes)?;
-                    let actor = resolve_actor(req.actor, actor_hdr);
                     let reason = req
                         .reason
                         .as_deref()
                         .unwrap_or("rejected by autopilot operator");
-                    self.service.reject_card(id, &actor, reason).await
+                    self.service.reject_card(id, actor, reason).await
                 } else {
                     Err(Error::NotFound)
                 }
@@ -198,25 +279,43 @@ impl ApiState {
     }
 }
 
-fn authorize_bearer(req: &Request<Incoming>, expected: &str) -> bool {
-    let Some(raw) = req
-        .headers()
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let Some(token) = raw.strip_prefix("Bearer ") else {
-        return false;
-    };
-    model::crypto::ct_str_eq(token.trim(), expected)
+fn classify_route(method: &Method, path: &str) -> Option<RouteRole> {
+    match (method, path) {
+        (&Method::POST, "/v1/autopilot/tickets") => Some(RouteRole::Ingest),
+        (&Method::GET, "/v1/autopilot/status" | "/v1/autopilot/prescriptions")
+        | (&Method::POST, "/v1/autopilot/decide" | "/v1/autopilot/mode" | "/v1/autopilot/ask") => {
+            Some(RouteRole::Operator)
+        }
+        (&Method::POST, p)
+            if p.starts_with("/v1/autopilot/approvals/")
+                && (p.ends_with("/approve") || p.ends_with("/reject")) =>
+        {
+            Some(RouteRole::Operator)
+        }
+        _ => None,
+    }
 }
 
-fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> String {
-    body_actor
-        .as_deref()
-        .and_then(|s| trim_non_empty_max_len(s, MAX_IDENTIFIER_BYTES))
-        .map(str::to_owned)
-        .or(header_actor)
-        .unwrap_or_else(|| "autopilot-operator".to_owned())
+fn extract_bearer(req: &Request<Incoming>) -> Option<&str> {
+    req.headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn reject_actor_body_field(body_bytes: &[u8]) -> Result<()> {
+    if body_bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    if let Ok(serde_json::Value::Object(obj)) =
+        serde_json::from_slice::<serde_json::Value>(body_bytes)
+        && obj.contains_key("actor")
+    {
+        return Err(Error::InvalidArgument(
+            "actor field is forbidden in autopilot request body".into(),
+        ));
+    }
+    Ok(())
 }

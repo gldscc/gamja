@@ -216,7 +216,6 @@ impl TreeSyncState {
     ) -> AggregatedLivenessReport {
         let guard = self.inner.load();
         let mut report = AggregatedLivenessReport {
-            reporter_node_id: self.self_node_id.clone(),
             reported_at_ms: now_ms,
             dead_nodes: Vec::new(),
             alive_nodes: Vec::new(),

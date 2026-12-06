@@ -404,7 +404,6 @@ pub struct WatchTopologyDeltaReply {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AggregatedLivenessReport {
-    pub reporter_node_id: String,
     pub reported_at_ms: u64,
     #[serde(default)]
     pub dead_nodes: Vec<String>,
@@ -416,7 +415,6 @@ pub struct AggregatedLivenessReport {
 
 impl AggregatedLivenessReport {
     pub fn validate(&self) -> Result<()> {
-        validate_node_id(&self.reporter_node_id)?;
         let total = self.dead_nodes.len() + self.alive_nodes.len() + self.degraded_nodes.len();
         if total > MAX_LIVENESS_NODES {
             return Err(Error::InvalidArgument(

@@ -321,10 +321,10 @@ async fn handle_topology_and_autopilot_route(
         "/v1/ctrl/liveness-delta" => {
             dispatch_with_roles(
                 req,
-                &[PeerRole::Agent, PeerRole::Controller],
+                &[PeerRole::Agent],
                 "liveness-delta worker failed",
-                move |_, body: AggregatedLivenessReport| {
-                    tree::handle_liveness_delta(&state.consensus, body)
+                move |peer, body: AggregatedLivenessReport| {
+                    tree::handle_liveness_delta(&state.consensus, &peer, body)
                 },
             )
             .await
@@ -334,8 +334,8 @@ async fn handle_topology_and_autopilot_route(
                 req,
                 &[PeerRole::Agent, PeerRole::Controller],
                 "promotion-audit worker failed",
-                move |_, body: PromotionAuditRequest| {
-                    failover::handle_promotion_audit(&state.consensus, body)
+                move |peer, body: PromotionAuditRequest| {
+                    failover::handle_promotion_audit(&state.consensus, &peer, body)
                 },
             )
             .await
@@ -391,7 +391,7 @@ async fn handle_topology_and_autopilot_route(
         "/v1/ctrl/heartbeat" => {
             dispatch_with_roles(
                 req,
-                &[PeerRole::Agent, PeerRole::Controller],
+                &[PeerRole::Agent],
                 "heartbeat worker failed",
                 move |peer, body: HeartbeatRequest| {
                     heartbeat::handle_agent_heartbeat(&state, peer, body)

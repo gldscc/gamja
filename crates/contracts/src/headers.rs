@@ -3,7 +3,6 @@
 pub const LEADER: &str = "x-gamja-leader";
 pub const BRANCH: &str = "x-gamja-branch";
 pub const AS_OF: &str = "x-gamja-as-of";
-pub const ACTOR: &str = "x-gamja-actor";
 pub const OWNER_EPOCH: &str = "x-gamja-owner-epoch";
 pub const OBJECT_SCOPE: &str = "x-gamja-object-scope";
 pub const STATE_NS: &str = "x-gamja-state-ns";

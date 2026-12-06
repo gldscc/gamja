@@ -441,11 +441,7 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
     .await;
     assert!(
         cap.lock().unwrap().len() == 8
-            && cap
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|(_, _, a, _)| a.as_deref() == Some("admin"))
+            && cap.lock().unwrap().iter().all(|(_, _, a, _)| a.is_none())
     );
 
     for p in [

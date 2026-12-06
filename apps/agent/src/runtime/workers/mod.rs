@@ -98,7 +98,6 @@ pub(super) fn epoch_watch_loop(
             {
                 let audit_req = PromotionAuditRequest {
                     epoch: outcome.epoch,
-                    reporter_node_id: admin.node_id().to_owned(),
                     promotions: vec![GroupPromotionResult {
                         group_id: outcome.group_id,
                         new_leader: outcome.winner_replica,

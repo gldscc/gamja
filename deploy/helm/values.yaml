@@ -208,7 +208,10 @@ autopilot:
   aiApiKeySecret:
     name: ""
     key: ""
-  apiTokenSecret:
+  ingestTokenSecret:
+    name: ""
+    key: ""
+  operatorTokenSecret:
     name: ""
     key: ""
   resources:

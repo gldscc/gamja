@@ -11,7 +11,7 @@ mod service;
 mod subscriber;
 
 pub use backend::ControllerBackend;
-pub use config::AutopilotAppConfig;
+pub use config::{AutopilotAppConfig, AutopilotTokenConfig};
 pub use service::{AskRequest, AutopilotService, SetModeRequest};
 
 use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
@@ -151,7 +151,8 @@ impl AutopilotNode {
         let api_server = start_api_server(
             config.listen_addr,
             Arc::clone(&service),
-            config.api_token,
+            config.ingest_token,
+            config.operator_token,
             drain_timeout,
         )
         .await?;

@@ -406,7 +406,7 @@ pub(super) fn admin_op_request(conn: &ConnectionFlags, op: AdminOpKind) -> Resul
     let canonical = serde_json::to_vec(&op).map_err(Error::backend)?;
     let confirmation_digest = encode_hex(&model::ChunkId::from_bytes(&canonical).0);
     Ok(AdminOpRequest {
-        actor: conn.operator_actor(),
+        on_behalf_of: conn.operator_actor(),
         confirmation_digest,
         op,
     })

@@ -75,12 +75,19 @@ spec:
             {{- if .Values.autopilot.enabled }}
             - name: GAMJA_AUTOPILOT_URL
               value: {{ printf "http://%s-autopilot:%d" $fullname (int .Values.autopilot.port) | quote }}
-            {{- if and .Values.autopilot.apiTokenSecret.name .Values.autopilot.apiTokenSecret.key }}
-            - name: GAMJA_AUTOPILOT_API_TOKEN
+            {{- if and .Values.autopilot.operatorTokenSecret.name .Values.autopilot.operatorTokenSecret.key }}
+            - name: GAMJA_AUTOPILOT_OPERATOR_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.autopilot.apiTokenSecret.name | quote }}
-                  key: {{ .Values.autopilot.apiTokenSecret.key | quote }}
+                  name: {{ .Values.autopilot.operatorTokenSecret.name | quote }}
+                  key: {{ .Values.autopilot.operatorTokenSecret.key | quote }}
+            {{- end }}
+            {{- if and .Values.autopilot.ingestTokenSecret.name .Values.autopilot.ingestTokenSecret.key }}
+            - name: GAMJA_AUTOPILOT_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.autopilot.ingestTokenSecret.name | quote }}
+                  key: {{ .Values.autopilot.ingestTokenSecret.key | quote }}
             {{- end }}
             {{- end }}
             {{- range .Values.secrets.environment }}

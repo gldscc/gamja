@@ -127,7 +127,7 @@ impl<'a> CommandContext<'a> {
         op: AdminOpKind,
     ) -> Result<AdminOpReply, String> {
         let req = AdminOpRequest {
-            actor: self.actor.to_owned(),
+            on_behalf_of: self.actor.to_owned(),
             confirmation_digest,
             op,
         };

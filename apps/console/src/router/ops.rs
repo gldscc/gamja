@@ -46,7 +46,6 @@ impl RouterState {
         method: AdminRouteMethod,
         path: &str,
         body_bytes: Bytes,
-        principal: &str,
     ) -> Result<Response<BoxBody>> {
         let reply = self
             .autopilot
@@ -55,7 +54,6 @@ impl RouterState {
                 method == AdminRouteMethod::Post,
                 path,
                 body_bytes,
-                principal,
             )
             .await?;
         Ok(bytes_response(reply.status, reply.content_type, reply.body))

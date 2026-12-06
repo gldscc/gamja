@@ -1,9 +1,8 @@
 //! Off-path control DTOs for owner admission, placement, and `gamja-controller:7443`.
 
 use crate::wire::Encoder;
-use contracts::{
-    controller::validate_node_id,
-    replication::{AuthorityTerm, AutoSchemeResolution, ErasurePolicy, ReplicaGroupId, ReplicaId},
+use contracts::replication::{
+    AuthorityTerm, AutoSchemeResolution, ErasurePolicy, ReplicaGroupId, ReplicaId,
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -188,7 +187,6 @@ impl GroupPromotionResult {
 #[serde(deny_unknown_fields)]
 pub struct PromotionAuditRequest {
     pub epoch: u64,
-    pub reporter_node_id: String,
     #[serde(default)]
     pub promotions: Vec<GroupPromotionResult>,
     #[serde(default)]
@@ -202,7 +200,6 @@ impl PromotionAuditRequest {
                 "promotion audit epoch must be nonzero".into(),
             ));
         }
-        validate_node_id(&self.reporter_node_id)?;
         if self.promotions.len() > 4096 {
             return Err(Error::InvalidArgument(
                 "promotion audit batch exceeds 4096 groups".into(),
