@@ -5,7 +5,7 @@ use super::{
     promote::{parse_erasure_policy, resolve_promote_term_request},
     tier2_executed_response,
 };
-use autopilot::{Tier2Action, now_ms};
+use autopilot::{ActionDescriptor, ActionId, Tier2Action, descriptor, now_ms};
 use contracts::{
     agent::{NodeState, NodeStateRequest},
     controller::{AdminOpKind, PlacementPolicyRecord},
@@ -16,6 +16,13 @@ pub(super) fn dispatch_tier2_action(
     action: &Tier2Action,
     ctx: &CommandContext<'_>,
 ) -> Result<serde_json::Value, String> {
+    if !action.automated_execution_supported() {
+        let _ctrl = ctx.require_controller(action.name())?;
+        return Err(format!(
+            "Tier2Action::{} is not supported for automated controller execution",
+            action.name()
+        ));
+    }
     match action {
         Tier2Action::DecommissionNode { node_id, reason } => {
             dispatch_command(&DecommissionNodeCommand { node_id, reason }, ctx)
@@ -52,13 +59,7 @@ pub(super) fn dispatch_tier2_action(
         }
         Tier2Action::DeleteBucketOrVolume { .. }
         | Tier2Action::UpgradeCommit { .. }
-        | Tier2Action::UnrecognizedAction { .. } => {
-            let _ctrl = ctx.require_controller(action.name())?;
-            Err(format!(
-                "Tier2Action::{} is not supported for automated controller execution",
-                action.name()
-            ))
-        }
+        | Tier2Action::UnrecognizedAction { .. } => unreachable!(),
     }
 }
 
@@ -68,8 +69,12 @@ struct DecommissionNodeCommand<'a> {
 }
 
 impl ActionCommand for DecommissionNodeCommand<'_> {
-    fn action_name(&self) -> &str {
-        "DecommissionNode"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::DecommissionNode)
+    }
+
+    fn target_node(&self) -> Option<&str> {
+        Some(self.node_id)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -99,8 +104,8 @@ struct ForceFailoverCommand<'a> {
 }
 
 impl ActionCommand for ForceFailoverCommand<'_> {
-    fn action_name(&self) -> &str {
-        "ForceFailover"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::ForceFailover)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -134,8 +139,8 @@ struct DrainRackCommand<'a> {
 }
 
 impl ActionCommand for DrainRackCommand<'_> {
-    fn action_name(&self) -> &str {
-        "DrainRack"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::DrainRack)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -166,12 +171,12 @@ struct ChangeErasurePolicyCommand<'a> {
 }
 
 impl ActionCommand for ChangeErasurePolicyCommand<'_> {
-    fn action_name(&self) -> &str {
-        "ChangeErasurePolicy"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::ChangeErasurePolicy)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        if ctx.actor().trim().is_empty() {
+        if ctx.actor().trim().is_empty() || ctx.on_behalf_of().trim().is_empty() {
             return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
         }
         let ctrl = ctx.require_controller(self.action_name())?;
@@ -190,7 +195,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
             "executed": true,
             "action": self.action_name(),
             "actor": ctx.actor(),
-            "on_behalf_of": ctx.actor(),
+            "on_behalf_of": ctx.on_behalf_of(),
             "reason": self.reason,
             "policy": saved,
         }))
@@ -202,12 +207,12 @@ struct RestoreWormSnapshotCommand<'a> {
 }
 
 impl ActionCommand for RestoreWormSnapshotCommand<'_> {
-    fn action_name(&self) -> &str {
-        "RestoreWormSnapshot"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::RestoreWormSnapshot)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
         let ctrl = ctx.require_controller(self.action_name())?;
-        ctrl.restore_worm_snapshot(self.action)
+        ctrl.restore_worm_snapshot(self.action, ctx.exec_ctx())
     }
 }

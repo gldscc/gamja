@@ -152,16 +152,8 @@ async fn execute_optional_tier0(
 }
 
 fn resolve_target_id(alert: &AlertEvent, action: &Tier2Action) -> String {
-    let from_action = match action {
-        Tier2Action::DecommissionNode { node_id, .. } => Some(node_id.as_str()),
-        Tier2Action::ForceFailover { group_id, .. } => Some(group_id.as_str()),
-        Tier2Action::DeleteBucketOrVolume { target, .. } => Some(target.as_str()),
-        Tier2Action::ChangeErasurePolicy { target, .. } => Some(target.as_str()),
-        Tier2Action::DrainRack { rack_id, .. } => Some(rack_id.as_str()),
-        Tier2Action::RestoreWormSnapshot { target_scope, .. } => Some(target_scope.as_str()),
-        Tier2Action::UpgradeCommit { .. } | Tier2Action::UnrecognizedAction { .. } => None,
-    };
-    from_action
+    action
+        .target_id()
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "unspecified")
         .map(str::to_owned)

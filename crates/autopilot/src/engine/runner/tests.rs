@@ -62,6 +62,7 @@ impl ClusterBackend for RecordingBackend {
     fn execute_tier1<'a>(
         &'a self,
         action: &'a Tier1Action,
+        _: &'a crate::playbooks::ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         self.calls
             .lock()
@@ -74,6 +75,7 @@ impl ClusterBackend for RecordingBackend {
     fn execute_tier2_approved<'a>(
         &'a self,
         action: &'a Tier2Action,
+        _: &'a crate::playbooks::ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         self.calls
             .lock()
@@ -85,6 +87,7 @@ impl ClusterBackend for RecordingBackend {
     fn seal_worm_snapshot<'a>(
         &'a self,
         action: &'a Tier1Action,
+        _: &'a crate::playbooks::ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         self.calls
             .lock()
@@ -97,6 +100,7 @@ impl ClusterBackend for RecordingBackend {
     fn quarantine_principal<'a>(
         &'a self,
         action: &'a Tier1Action,
+        _: &'a crate::playbooks::ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         self.calls
             .lock()

@@ -3,7 +3,7 @@
 use super::LoopRunContext;
 use crate::{
     engine::AutopilotEngine,
-    playbooks::{BoxFuture, ClusterBackend},
+    playbooks::{BoxFuture, ClusterBackend, ExecutionContext},
     policy::{
         ActionTier, ApprovalCardStatus, HumanApprovalCard, PolicyDecision, Tier0Tool, Tier1Action,
         Tier2Action,
@@ -201,7 +201,16 @@ pub(super) async fn dispatch_policy_decision<H: RunnerHost + Send>(
             execute_strategy(ExecuteTier0Strategy { tool }, host, actor, ctx).await
         }
         PolicyDecision::ExecuteTier1(action) => {
-            execute_strategy(ExecuteTier1Strategy { action }, host, actor, ctx).await
+            execute_strategy(
+                ExecuteTier1Strategy {
+                    action,
+                    actor: actor.to_owned(),
+                },
+                host,
+                actor,
+                ctx,
+            )
+            .await
         }
         PolicyDecision::SuppressedByMaintenance {
             action_name,
@@ -307,6 +316,7 @@ impl<H: RunnerHost + Send> DecisionStrategy<H> for ExecuteTier0Strategy {
 
 struct ExecuteTier1Strategy {
     action: Tier1Action,
+    actor: String,
 }
 
 impl<H: RunnerHost + Send> DecisionStrategy<H> for ExecuteTier1Strategy {
@@ -329,7 +339,15 @@ impl<H: RunnerHost + Send> DecisionStrategy<H> for ExecuteTier1Strategy {
                 );
             }
 
-            let res = invoke_tier1_backend(host.backend(), &self.action).await;
+            let exec_ctx = ExecutionContext::new(
+                self.actor.as_str(),
+                self.actor.as_str(),
+                "autonomous tier-1 execution",
+            );
+            let res = self
+                .action
+                .dispatch_backend(host.backend(), &exec_ctx)
+                .await;
             let (status, payload) = finalize_backend_result(res, &mut ctx.total_scrub);
             DecisionOutcome::new(
                 ActionTier::Tier1SafeAutonomous,
@@ -431,17 +449,6 @@ impl<H: RunnerHost + Send> DecisionStrategy<H> for RequiresHumanApprovalStrategy
                 payload,
             )
         })
-    }
-}
-
-async fn invoke_tier1_backend(
-    backend: &dyn ClusterBackend,
-    action: &Tier1Action,
-) -> Result<serde_json::Value, String> {
-    match action {
-        Tier1Action::SealWormSnapshot { .. } => backend.seal_worm_snapshot(action).await,
-        Tier1Action::QuarantinePrincipal { .. } => backend.quarantine_principal(action).await,
-        _ => backend.execute_tier1(action).await,
     }
 }
 

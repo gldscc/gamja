@@ -11,9 +11,9 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotDurabilityPort,
-    AutopilotEngine, FileAutopilotStore, HumanApprovalCard, OperatorAnswer, PreparedAsk,
-    PreparedDecide, PreparedTicket, TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
+    AlertEvent, ApprovalCardStatus, AutopilotConfig, AutopilotDurabilityPort, AutopilotEngine,
+    FileAutopilotStore, HumanApprovalCard, OperatorAnswer, PreparedAsk, PreparedDecide,
+    PreparedTicket, TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
@@ -128,28 +128,12 @@ impl AutopilotService {
         }
     }
 
-    pub(crate) fn set_backend_human_actor(&self, actor: &str) {
-        self.backend.set_active_actor(AuditLog::human_actor(actor));
-    }
-
-    pub(crate) fn sync_backend_decision_ai_actor(&self, engine: &AutopilotEngine) {
-        self.backend.set_active_actor(decision_ai_actor(engine));
-    }
-
-    pub(crate) fn actor_restore_guard(&self, engine: &AutopilotEngine) -> ActorRestoreGuard<'_> {
-        ActorRestoreGuard {
-            backend: &self.backend,
-            restore_actor: decision_ai_actor(engine),
-        }
-    }
-
     pub async fn set_mode(&self, req: SetModeRequest) -> Result<SetModeReply> {
         let mode = Tier2ApprovalMode::parse(&req.mode).ok_or(Error::InvalidArgument(
             "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only".into(),
         ))?;
         let mut engine = self.engine.lock().await;
         engine.set_tier2_approval_mode(mode);
-        self.sync_backend_decision_ai_actor(&engine);
         self.sync_after_card_decision(&engine);
         Ok(SetModeReply {
             tier2_approval_mode: engine.tier2_approval_mode(),
@@ -193,7 +177,6 @@ impl AutopilotService {
         // snapshot so newly queued pending cards are immediately visible, then release lock.
         let pending_review = {
             let mut engine = self.engine.lock().await;
-            self.sync_backend_decision_ai_actor(&engine);
             for marker in snapshot_guard.in_flight_markers() {
                 engine
                     .maintenance_guard_mut()
@@ -217,7 +200,6 @@ impl AutopilotService {
 
         // Phase 3 (Short Lock): re-validate mode/card/circuit-breaker, commit & publish snapshot.
         let mut engine = self.engine.lock().await;
-        self.sync_backend_decision_ai_actor(&engine);
         let outcome = engine.commit_ticket(completed).await;
         Ok(self.finish_ticket_response(&engine, outcome))
     }
@@ -261,7 +243,6 @@ impl AutopilotService {
         // Phase 1 (Short Lock): evaluate Plane 1 rules, publish pending snapshot, release lock.
         let pending_review = {
             let mut engine = self.engine.lock().await;
-            self.sync_backend_decision_ai_actor(&engine);
             for marker in snapshot_guard.in_flight_markers() {
                 engine
                     .maintenance_guard_mut()
@@ -285,7 +266,6 @@ impl AutopilotService {
 
         // Phase 3 (Short Lock): re-validate mode/card/circuit-breaker, commit & publish snapshot.
         let mut engine = self.engine.lock().await;
-        self.sync_backend_decision_ai_actor(&engine);
         let eval = engine.commit_decide(completed).await;
         self.finish_decide_response(&engine, eval)
     }
@@ -507,9 +487,6 @@ impl AutopilotService {
 
     pub async fn approve_card(&self, card_id: &str, actor: &str) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
-        // Restore the decision-AI backend actor even if approval fails or is cancelled mid-await.
-        let _restore_actor = self.actor_restore_guard(&engine);
-        self.set_backend_human_actor(actor);
         let exec = match engine.approve_card(card_id, actor, now_ms()).await {
             Ok(exec) => exec,
             Err(err) => {
@@ -543,26 +520,6 @@ impl AutopilotService {
             "card": card,
             "chain_valid": chain_valid,
         }))
-    }
-}
-
-fn decision_ai_actor(engine: &AutopilotEngine) -> String {
-    if engine.tier2_approval_mode() == Tier2ApprovalMode::AutoApprove && engine.is_llm_enabled() {
-        let cfg = engine.config();
-        AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model)
-    } else {
-        "decision-ai:native".to_owned()
-    }
-}
-
-pub(crate) struct ActorRestoreGuard<'a> {
-    backend: &'a ControllerBackend,
-    restore_actor: String,
-}
-
-impl Drop for ActorRestoreGuard<'_> {
-    fn drop(&mut self) {
-        self.backend.set_active_actor(self.restore_actor.as_str());
     }
 }
 
@@ -654,14 +611,5 @@ mod tests {
         }
         svc.reject_card(&c4, "bob", "cleanup").await.unwrap();
         assert!(svc.card_windows.lock().is_empty());
-    }
-
-    #[tokio::test]
-    async fn approve_card_restores_decision_ai_actor_on_error() {
-        let backend = Arc::new(ControllerBackend::new(None));
-        let svc = AutopilotService::new(AutopilotConfig::default(), backend.clone()).unwrap();
-        let err = svc.approve_card("missing-card", "alice").await.unwrap_err();
-        assert!(matches!(err, Error::NotFound));
-        assert_eq!(backend.active_actor(), "decision-ai:native");
     }
 }

@@ -1,5 +1,9 @@
 //! Action tier classification, Tier-0 read-only tools, and bounded Tier-1 autonomous actions.
 
+use super::{
+    ActionDescriptor, ActionId, BackendDispatchKind, descriptor, extract_enum_payload_json,
+};
+use crate::playbooks::{BoxFuture, ClusterBackend, ExecutionContext};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -64,14 +68,22 @@ pub enum Tier0Tool {
 }
 
 impl Tier0Tool {
-    pub const fn name(&self) -> &'static str {
+    pub const fn action_id(&self) -> ActionId {
         match self {
-            Self::GetClusterHealth => "get_cluster_health",
-            Self::GetNodeMetrics { .. } => "get_node_metrics",
-            Self::GetScrubStatus { .. } => "get_scrub_status",
-            Self::ExplainPlacement { .. } => "explain_placement",
-            Self::ListLogMetadata { .. } => "list_log_metadata",
+            Self::GetClusterHealth => ActionId::GetClusterHealth,
+            Self::GetNodeMetrics { .. } => ActionId::GetNodeMetrics,
+            Self::GetScrubStatus { .. } => ActionId::GetScrubStatus,
+            Self::ExplainPlacement { .. } => ActionId::ExplainPlacement,
+            Self::ListLogMetadata { .. } => ActionId::ListLogMetadata,
         }
+    }
+
+    pub const fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(self.action_id())
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.descriptor().wire_name
     }
 }
 
@@ -133,26 +145,35 @@ const fn default_worm_retain_secs() -> u64 {
 }
 
 impl<S> Tier1Action<S> {
-    pub const fn name(&self) -> &'static str {
+    pub const fn action_id(&self) -> ActionId {
         match self {
-            Self::AdjustScrubIops { .. } => "AdjustScrubIops",
-            Self::SetRebalanceThrottle { .. } => "SetRebalanceThrottle",
-            Self::PromoteHealthyStandby { .. } => "PromoteHealthyStandby",
-            Self::AcknowledgeResolvedAlert { .. } => "AcknowledgeResolvedAlert",
-            Self::SealWormSnapshot { .. } => "SealWormSnapshot",
-            Self::QuarantinePrincipal { .. } => "QuarantinePrincipal",
+            Self::AdjustScrubIops { .. } => ActionId::AdjustScrubIops,
+            Self::SetRebalanceThrottle { .. } => ActionId::SetRebalanceThrottle,
+            Self::PromoteHealthyStandby { .. } => ActionId::PromoteHealthyStandby,
+            Self::AcknowledgeResolvedAlert { .. } => ActionId::AcknowledgeResolvedAlert,
+            Self::SealWormSnapshot { .. } => ActionId::SealWormSnapshot,
+            Self::QuarantinePrincipal { .. } => ActionId::QuarantinePrincipal,
         }
     }
 
+    pub const fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(self.action_id())
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.descriptor().wire_name
+    }
+
     pub const fn is_mutating_cluster_op(&self) -> bool {
-        !matches!(self, Self::AcknowledgeResolvedAlert { .. })
+        self.descriptor().is_mutating_cluster_op
     }
 
     pub const fn is_security_containment(&self) -> bool {
-        matches!(
-            self,
-            Self::SealWormSnapshot { .. } | Self::QuarantinePrincipal { .. }
-        )
+        self.descriptor().is_security_containment
+    }
+
+    pub const fn requires_maintenance_guard(&self) -> bool {
+        self.descriptor().requires_maintenance_guard
     }
 
     pub fn clamp_bounds(&mut self) {
@@ -175,6 +196,80 @@ impl<S> Tier1Action<S> {
 }
 
 impl Tier1Action {
+    /// Target node/scope identifier for `TargetNode`-scoped maintenance checks and telemetry verification.
+    pub fn target_node(&self) -> Option<&str> {
+        match self {
+            Self::AdjustScrubIops { node_id, .. } => Some(node_id.as_str()),
+            Self::SetRebalanceThrottle { target, .. } => Some(target.as_str()),
+            Self::PromoteHealthyStandby { .. }
+            | Self::AcknowledgeResolvedAlert { .. }
+            | Self::SealWormSnapshot { .. }
+            | Self::QuarantinePrincipal { .. } => None,
+        }
+    }
+
+    /// Serialize this action's argument payload as a JSON object for `PolicyGate`.
+    pub fn to_args_json(&self) -> serde_json::Value {
+        extract_enum_payload_json(self)
+    }
+
+    /// Format a concise human-readable prescription summary string.
+    pub fn format_summary(&self) -> String {
+        match self {
+            Self::AdjustScrubIops {
+                node_id,
+                iops_limit,
+            } => format!("AdjustScrubIops(node={node_id}, iops_limit={iops_limit})"),
+            Self::SetRebalanceThrottle { target, mbps } => {
+                format!("SetRebalanceThrottle(target={target}, mbps={mbps})")
+            }
+            Self::PromoteHealthyStandby {
+                group_id,
+                standby_replica_id,
+            } => format!("PromoteHealthyStandby(group={group_id}, standby={standby_replica_id})"),
+            Self::AcknowledgeResolvedAlert {
+                incident_id,
+                reason,
+            } => format!("AcknowledgeResolvedAlert(incident={incident_id}, reason={reason})"),
+            Self::SealWormSnapshot {
+                scope,
+                snapshot_id,
+                base_generation,
+                ..
+            } => format!(
+                "SealWormSnapshot(scope={scope}, snapshot={snapshot_id}, gen={base_generation})"
+            ),
+            Self::QuarantinePrincipal {
+                principal_id,
+                incident_id,
+                ..
+            } => format!("QuarantinePrincipal(principal={principal_id}, incident={incident_id})"),
+        }
+    }
+
+    /// Dispatch this Tier-1 action to the backend port indicated by its [`ActionDescriptor`].
+    pub fn dispatch_backend<'a>(
+        &'a self,
+        backend: &'a dyn ClusterBackend,
+        exec_ctx: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        match self.descriptor().backend_dispatch {
+            BackendDispatchKind::Tier1SealWorm => backend.seal_worm_snapshot(self, exec_ctx),
+            BackendDispatchKind::Tier1QuarantinePrincipal => {
+                backend.quarantine_principal(self, exec_ctx)
+            }
+            BackendDispatchKind::Tier1Generic => backend.execute_tier1(self, exec_ctx),
+            other => {
+                let name = self.name();
+                Box::pin(async move {
+                    Err(format!(
+                        "invalid Tier-1 backend dispatch {other:?} for {name}"
+                    ))
+                })
+            }
+        }
+    }
+
     pub fn validate_bounds(&self) -> Result<(), String> {
         match self {
             Self::AdjustScrubIops {

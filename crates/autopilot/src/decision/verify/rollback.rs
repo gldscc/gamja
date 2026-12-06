@@ -41,9 +41,11 @@ pub(in crate::decision) async fn verify_and_maybe_rollback(
         Err(err) => format!("post-action verification error: {err}"),
     };
 
+    let exec_ctx =
+        crate::playbooks::ExecutionContext::new(ctx.actor, ctx.actor, failure_reason.as_str());
     match ctx
         .backend
-        .execute_rollback(action, rollback, &failure_reason)
+        .execute_rollback(action, rollback, &failure_reason, &exec_ctx)
         .await
     {
         Ok(_) => {
