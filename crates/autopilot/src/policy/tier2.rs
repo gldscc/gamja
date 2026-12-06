@@ -133,6 +133,7 @@ impl Tier2Action {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalCardStatus {
     Pending,
+    InFlight,
     Approved,
     Rejected,
 }

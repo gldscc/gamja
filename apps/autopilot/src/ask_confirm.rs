@@ -299,9 +299,20 @@ async fn execute_confirm_directive(
     }
     let _restore_actor = service.actor_restore_guard(engine);
     service.set_backend_human_actor(actor_name);
-    let exec = engine
-        .approve_card(&card.card_id, actor_name, now_ms)
-        .await?;
+    let exec = match engine.approve_card(&card.card_id, actor_name, now_ms).await {
+        Ok(exec) => exec,
+        Err(err) => {
+            if !engine
+                .pending_cards()
+                .iter()
+                .any(|c| c.card_id == card.card_id)
+            {
+                service.remove_card_window(&card.card_id);
+            }
+            service.sync_after_card_decision(engine);
+            return Err(err.into());
+        }
+    };
     drop(_restore_actor);
     service.remove_card_window(&card.card_id);
     service.sync_after_card_decision(engine);

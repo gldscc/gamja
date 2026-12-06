@@ -458,12 +458,14 @@ async fn start_enrolled(
         metrics_addr: metrics.then(lo0),
         controller_endpoints: vec![origin],
         tls_dir: Some(pki_dir),
+        state_dir: None,
         join_token: Some(SecretString::new(tok)),
         node_id: "autopilot-1".into(),
         ingest_token: None,
         operator_token: None,
         event_poll_interval_ms: 40,
         drain_timeout_seconds: 5,
+        replica_lease_ttl_ms: autopilot::DEFAULT_REPLICA_LEASE_TTL_MS,
         ai,
     })
     .await
@@ -1556,5 +1558,114 @@ async fn autopilot_enforces_dual_token_boundaries_and_rejects_actor_spoofing() -
     );
 
     node.shutdown().await?;
+    ctrl_srv.shutdown()
+}
+
+#[tokio::test]
+async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_split_brain()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("autopilot-state");
+    let (ctrl_origin, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(true);
+    let mk_cfg = || AutopilotAppConfig {
+        listen_addr: lo0(),
+        metrics_addr: None,
+        controller_endpoints: vec![ctrl_origin.clone()],
+        state_dir: Some(state_dir.clone()),
+        node_id: "ap-ha".to_owned(),
+        event_poll_interval_ms: 25,
+        replica_lease_ttl_ms: 500,
+        ai: AutopilotConfig {
+            tier2_approval_mode: Tier2ApprovalMode::ManualOnly,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Replica 1 boots first, skips pre-existing seq=1..=2, processes seq=3, and persists cursor=3.
+    let rep1 = AutopilotNode::start_with_controller(mk_cfg(), Some(ctrl_cli.clone())).await?;
+    st.push_evt(
+        3,
+        "io.gamja.disk.io_slow",
+        "node-01",
+        EventSeverity::Critical,
+        j(r#"{"cluster":"prod-kr","zone":"az-a","summary":"io slow 3"}"#),
+    );
+    poll(rep1.http_addr(), "/v1/autopilot/prescriptions", |v| {
+        (v["total"].as_u64() == Some(1)).then_some(())
+    })
+    .await;
+
+    // Replica 2 starts against the same state_dir while Replica 1 holds the lease: must stay standby
+    // (does not process seq=4) and must fail closed on Tier-2 execution.
+    let rep2 = AutopilotNode::start_with_controller(mk_cfg(), Some(ctrl_cli.clone())).await?;
+    let card_on_rep2 = rep2
+        .service()
+        .ingest_alert(autopilot::AlertEvent {
+            event_id: "evt-standby-fence".into(),
+            cluster: "prod-kr".into(),
+            zone: "az-a".into(),
+            subject: "node-02".into(),
+            event_type: "io.gamja.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: now_ms(),
+            summary: "standby test".into(),
+            details: json!({"offline_nodes": 1}),
+        })
+        .await?["outcome"]["Completed"]["blocked_cards"][0]["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fence_err = rep2
+        .service()
+        .approve_card(&card_on_rep2, "sre-bob")
+        .await
+        .unwrap_err();
+    assert!(
+        fence_err
+            .to_string()
+            .contains("does not hold the active leader lease"),
+        "expected standby replica to be fenced: {fence_err}"
+    );
+    assert!(
+        !st.s
+            .lock()
+            .unwrap()
+            .admin_ops
+            .iter()
+            .any(|op| matches!(op.op, AdminOpKind::SetNodeState { .. }))
+    );
+
+    // Shut down Replica 1 (releasing lease) and emit seq=4 while no leader is active.
+    rep1.shutdown().await?;
+    st.push_evt(
+        4,
+        "io.gamja.scrub.lag",
+        "node-02",
+        EventSeverity::Warning,
+        j(r#"{"scrub_lag_pct":25,"summary":"lag 4"}"#),
+    );
+
+    // Replica 2 takes over leadership, resumes from persisted cursor=3 (does NOT skip seq=4!),
+    // and processes seq=4 without replaying seq=3.
+    poll(rep2.http_addr(), "/v1/autopilot/prescriptions", |v| {
+        let rxs = v["prescriptions"].as_array()?;
+        rxs.iter()
+            .any(|r| r["incident_id"].as_str().is_some())
+            .then_some(())?;
+        (rxs.iter()
+            .filter(|r| r["rule_id"] == "builtin-scrub-lag-remediation")
+            .count()
+            == 1
+            && rxs
+                .iter()
+                .filter(|r| r["rule_id"] == "builtin-disk-io-slow-scrub-throttle")
+                .count()
+                == 1)
+            .then_some(())
+    })
+    .await;
+
+    rep2.shutdown().await?;
     ctrl_srv.shutdown()
 }

@@ -35,9 +35,18 @@ pub(super) fn dispatch_tier2_action(
         Tier2Action::DrainRack { rack_id, reason } => {
             dispatch_command(&DrainRackCommand { rack_id, reason }, ctx)
         }
-        Tier2Action::ChangeErasurePolicy { target, policy, .. } => {
-            dispatch_command(&ChangeErasurePolicyCommand { target, policy }, ctx)
-        }
+        Tier2Action::ChangeErasurePolicy {
+            target,
+            policy,
+            reason,
+        } => dispatch_command(
+            &ChangeErasurePolicyCommand {
+                target,
+                policy,
+                reason,
+            },
+            ctx,
+        ),
         Tier2Action::RestoreWormSnapshot { .. } => {
             dispatch_command(&RestoreWormSnapshotCommand { action }, ctx)
         }
@@ -153,6 +162,7 @@ impl ActionCommand for DrainRackCommand<'_> {
 struct ChangeErasurePolicyCommand<'a> {
     target: &'a str,
     policy: &'a str,
+    reason: &'a str,
 }
 
 impl ActionCommand for ChangeErasurePolicyCommand<'_> {
@@ -161,6 +171,9 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+        if ctx.actor().trim().is_empty() {
+            return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
+        }
         let ctrl = ctx.require_controller(self.action_name())?;
         let record = PlacementPolicyRecord {
             policy_id: self.target.to_owned(),
@@ -176,6 +189,9 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
         Ok(serde_json::json!({
             "executed": true,
             "action": self.action_name(),
+            "actor": ctx.actor(),
+            "on_behalf_of": ctx.actor(),
+            "reason": self.reason,
             "policy": saved,
         }))
     }

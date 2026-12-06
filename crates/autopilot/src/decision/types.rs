@@ -19,6 +19,7 @@ pub enum PrescriptionStatus {
     Executed,
     RolledBack,
     PendingApproval,
+    InFlight,
     Approved,
     Rejected,
     SuppressedByMaintenance,

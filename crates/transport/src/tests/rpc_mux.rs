@@ -289,7 +289,7 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
             if !p.is_empty() && r.read_exact(&mut p).is_err() {
                 break;
             }
-            if hdr.is_credit() {
+            if hdr.is_credit() || hdr.is_error() {
                 continue;
             }
             let Ok((rq, _)) = RequestHead::decode(&p) else {

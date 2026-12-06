@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     audit::AuditLog,
+    persistence::PersistedEngineState,
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard},
 };
 
@@ -20,6 +21,46 @@ struct CardDecisionParams<'a> {
 }
 
 impl AutopilotEngine {
+    /// Reload persisted cards, prescriptions, and audit chain from `durability`, if configured.
+    pub fn reload_from_durability(&mut self) -> Result<(), AutopilotError> {
+        let Some(store) = &self.durability else {
+            return Ok(());
+        };
+        let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
+            return Ok(());
+        };
+        let min_next_seq = state
+            .cards
+            .iter()
+            .filter_map(|c| c.card_id.strip_prefix("card-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.cards = state.cards;
+        self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
+        self.decision.restore_history(state.prescriptions);
+        if !state.audit_entries.is_empty() {
+            let restored = AuditLog::from_entries(state.audit_entries);
+            restored.verify_chain().map_err(|e| {
+                AutopilotError::Backend(format!("corrupt persisted audit log: {e}"))
+            })?;
+            self.audit = restored;
+        }
+        Ok(())
+    }
+
+    pub(super) fn persist_engine_state(&self) -> Result<(), String> {
+        let Some(store) = &self.durability else {
+            return Ok(());
+        };
+        store.save_engine_state(&PersistedEngineState {
+            cards: self.cards.clone(),
+            next_card_seq: self.next_card_seq,
+            prescriptions: self.decision.list_prescriptions(),
+            audit_entries: self.audit.entries().to_vec(),
+        })
+    }
+
     /// Approve a pending Tier-2 [`HumanApprovalCard`], execute it on the backend, and record human audit.
     pub async fn approve_card(
         &mut self,
@@ -73,20 +114,82 @@ impl AutopilotEngine {
     ) -> Result<ApprovedCardExecution, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
         let action = self.cards[idx].action.clone();
-        let result = match &action {
+        let action_name = self.cards[idx].action_name.clone();
+        if !self.backend.is_configured() {
+            return Err(AutopilotError::Backend(format!(
+                "controller endpoint not configured: cannot execute {action_name}"
+            )));
+        }
+        if let Some(store) = &self.durability {
+            store
+                .verify_replica_fence()
+                .map_err(AutopilotError::Backend)?;
+        }
+
+        let prev_card = self.cards[idx].clone();
+        let prev_rx_status = self.decision.card_prescription_status(params.card_id);
+        let audit_ckpt = self.audit.checkpoint();
+        let in_flight_detail = Self::format_action_audit_detail(
+            &action,
+            params.decided_by,
+            params.audit_detail.as_deref(),
+        );
+
+        {
+            let card = &mut self.cards[idx];
+            card.status = ApprovalCardStatus::InFlight;
+            card.decided_at_ms = Some(params.now_ms);
+            card.decided_by = Some(params.decided_by.to_owned());
+            card.decision_reason = Some(params.reason.to_owned());
+        }
+        self.decision
+            .sync_card_status(params.card_id, ApprovalCardStatus::InFlight);
+        let in_flight_actor = format!("{}:in_flight", params.audit_actor);
+        self.append_card_audit(
+            params.now_ms,
+            &in_flight_actor,
+            &action_name,
+            "approval_in_flight",
+            in_flight_detail.clone(),
+        );
+        if let Err(err) = self.persist_engine_state() {
+            self.cards[idx] = prev_card;
+            if let Some(status) = prev_rx_status {
+                self.decision
+                    .set_card_prescription_status(params.card_id, status);
+            }
+            self.audit.rollback(audit_ckpt);
+            return Err(AutopilotError::Backend(err));
+        }
+
+        let rpc_res = match &action {
             crate::policy::Tier2Action::RestoreWormSnapshot { .. } => {
                 self.backend.restore_worm_snapshot(&action).await
             }
             _ => self.backend.execute_tier2_approved(&action).await,
-        }
-        .map_err(AutopilotError::Backend)?;
+        };
 
-        let card = &mut self.cards[idx];
-        card.status = ApprovalCardStatus::Approved;
-        card.decided_at_ms = Some(params.now_ms);
-        card.decided_by = Some(params.decided_by.to_owned());
-        card.decision_reason = Some(params.reason.to_owned());
-        let action_name = card.action_name.clone();
+        let result = match rpc_res {
+            Ok(val) => val,
+            Err(err) => {
+                let clean_err = crate::scrubber::scrub_outbound(&err).sanitized;
+                let failure_detail = format!(
+                    "card_id={} on_behalf_of={} error={clean_err}",
+                    params.card_id, params.decided_by
+                );
+                self.append_card_audit(
+                    params.now_ms,
+                    params.audit_actor,
+                    &action_name,
+                    "execution_outcome_unknown",
+                    Some(failure_detail),
+                );
+                let _ = self.persist_engine_state();
+                return Err(AutopilotError::Backend(err));
+            }
+        };
+
+        self.cards[idx].status = ApprovalCardStatus::Approved;
         self.decision
             .sync_card_status(params.card_id, ApprovalCardStatus::Approved);
 
@@ -95,11 +198,12 @@ impl AutopilotEngine {
             params.audit_actor,
             &action_name,
             params.audit_status,
-            params.audit_detail,
+            in_flight_detail,
         );
 
         let decided_card = self.cards[idx].clone();
         self.prune_cards();
+        let _ = self.persist_engine_state();
 
         Ok(ApprovedCardExecution {
             card: decided_card,
@@ -177,8 +281,32 @@ impl AutopilotEngine {
 
         let decided_card = self.cards[idx].clone();
         self.prune_cards();
+        let _ = self.persist_engine_state();
 
         Ok(decided_card)
+    }
+
+    fn format_action_audit_detail(
+        action: &crate::policy::Tier2Action,
+        decided_by: &str,
+        base_detail: Option<&str>,
+    ) -> Option<String> {
+        let extra = match action {
+            crate::policy::Tier2Action::ChangeErasurePolicy {
+                target,
+                policy,
+                reason,
+            } => Some(format!(
+                "target={target} policy={policy} on_behalf_of={decided_by} reason={reason}"
+            )),
+            _ => None,
+        };
+        match (base_detail, extra) {
+            (Some(base), Some(ex)) => Some(format!("{base} {ex}")),
+            (Some(base), None) => Some(base.to_owned()),
+            (None, Some(ex)) => Some(ex),
+            (None, None) => None,
+        }
     }
 
     fn find_pending_card(&self, card_id: &str) -> Result<usize, AutopilotError> {

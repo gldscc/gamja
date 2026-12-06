@@ -2,7 +2,8 @@
 
 use autopilot::{
     AutopilotConfig, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
-    DEFAULT_OPENROUTER_BASE_URL, LlmProvider, SecretString, is_explicit_local_url,
+    DEFAULT_OPENROUTER_BASE_URL, DEFAULT_REPLICA_LEASE_TTL_MS, LlmProvider, SecretString,
+    is_explicit_local_url,
 };
 use contracts::validation::{MAX_CONFIG_BYTES, MAX_IDENTIFIER_BYTES, trim_non_empty_max_len};
 use gateway_kit::{
@@ -44,6 +45,10 @@ const fn default_drain_timeout_seconds() -> u64 {
     DEFAULT_DRAIN_TIMEOUT_SECS
 }
 
+const fn default_replica_lease_ttl_ms() -> u64 {
+    DEFAULT_REPLICA_LEASE_TTL_MS
+}
+
 const DEFAULT_INGEST_PRINCIPAL: &str = "autopilot-ingest";
 const DEFAULT_OPERATOR_PRINCIPAL: &str = "autopilot-operator";
 
@@ -77,6 +82,8 @@ pub struct AutopilotAppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_token: Option<SecretString>,
     #[serde(default = "default_node_id")]
     pub node_id: String,
@@ -88,6 +95,8 @@ pub struct AutopilotAppConfig {
     pub event_poll_interval_ms: u64,
     #[serde(default = "default_drain_timeout_seconds")]
     pub drain_timeout_seconds: u64,
+    #[serde(default = "default_replica_lease_ttl_ms")]
+    pub replica_lease_ttl_ms: u64,
     #[serde(default)]
     pub ai: AutopilotConfig,
 }
@@ -99,12 +108,14 @@ impl Default for AutopilotAppConfig {
             metrics_addr: default_metrics_addr(),
             controller_endpoints: Vec::new(),
             tls_dir: None,
+            state_dir: None,
             join_token: None,
             node_id: default_node_id(),
             ingest_token: None,
             operator_token: None,
             event_poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             drain_timeout_seconds: DEFAULT_DRAIN_TIMEOUT_SECS,
+            replica_lease_ttl_ms: DEFAULT_REPLICA_LEASE_TTL_MS,
             ai: AutopilotConfig::default(),
         }
     }
@@ -115,8 +126,11 @@ impl AutopilotAppConfig {
     pub fn read(path: &Path) -> Result<Self> {
         let text = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
         let mut cfg = Self::parse_str(&text)?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(dir) = &mut cfg.tls_dir {
-            let base = path.parent().unwrap_or_else(|| Path::new("."));
+            resolve_relative_path(base, dir);
+        }
+        if let Some(dir) = &mut cfg.state_dir {
             resolve_relative_path(base, dir);
         }
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
@@ -156,6 +170,7 @@ impl AutopilotAppConfig {
             Ok(s.trim_end_matches('/').to_owned())
         })?;
         env.set_opt_path(env::PKI_DIR, &mut self.tls_dir);
+        env.set_opt_path("GAMJA_AUTOPILOT_STATE_DIR", &mut self.state_dir);
         if let Some(v) = env.get(env::JOIN_TOKEN) {
             self.join_token = Some(SecretString::new(v));
         }
@@ -184,6 +199,11 @@ impl AutopilotAppConfig {
             &mut self.drain_timeout_seconds,
             "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;
+        env.set_parsed(
+            "GAMJA_AUTOPILOT_LEASE_TTL_MS",
+            &mut self.replica_lease_ttl_ms,
+            "invalid GAMJA_AUTOPILOT_LEASE_TTL_MS",
+        )?;
         apply_ai_env(&mut self.ai, &env)
     }
 
@@ -206,6 +226,11 @@ impl AutopilotAppConfig {
         if !(1..=600).contains(&self.drain_timeout_seconds) {
             return Err(Error::InvalidArgument(
                 "autopilot drain_timeout_seconds must be in 1..=600".into(),
+            ));
+        }
+        if !(50..=300_000).contains(&self.replica_lease_ttl_ms) {
+            return Err(Error::InvalidArgument(
+                "autopilot replica_lease_ttl_ms must be in 50..=300000".into(),
             ));
         }
         validate_node_id(&self.node_id)?;
@@ -245,6 +270,13 @@ impl AutopilotAppConfig {
         {
             return Err(Error::InvalidArgument(
                 "autopilot tls_dir must not be empty".into(),
+            ));
+        }
+        if let Some(dir) = &self.state_dir
+            && dir.as_os_str().is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "autopilot state_dir must not be empty".into(),
             ));
         }
         if let Some(token) = &self.join_token {

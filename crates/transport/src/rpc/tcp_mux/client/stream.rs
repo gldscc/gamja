@@ -298,6 +298,25 @@ fn push_upload_chunk(
             .push(qos, FrameParts::single(hdr, chunk.slice(offset..end)))
             .is_err()
         {
+            if let Ok(fin_err) = FrameHeader::new(
+                qos,
+                FLAG_FIN | FLAG_ERROR,
+                opcode,
+                stream_id,
+                0,
+                inner.credit_gate.window_units(),
+            ) {
+                let _ = inner
+                    .sched
+                    .push_reset_replacing(qos, FrameParts::empty(fin_err), |f| {
+                        f.header.stream_id == stream_id
+                    });
+            }
+            if let Some(entry) = inner.shard_for(stream_id).lock().remove(&stream_id) {
+                let _ = entry.tx.try_send(Err(Error::ResourceExhausted(
+                    "GJRPC01 outbound upload queue exhausted".into(),
+                )));
+            }
             return false;
         }
         offset = end;

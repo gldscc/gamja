@@ -257,6 +257,7 @@ fn mk_vol(
         bytes,
         routes,
         phase: Phase::Ready,
+        deleted_at_ms: None,
         generation,
         attachment: att,
     }
@@ -1244,5 +1245,101 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
             Err(status) => return Err(status.into()),
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("ctrl.img");
+    let cluster = [9u8; 16];
+    let a = open_owner(&dir, "pool-1", 1, 512 << 20)?;
+    let b = open_owner(&dir, "pool-2", 2, 512 << 20)?;
+    let r1 = mk_route(&a, 1, 9601);
+    let r2 = mk_route(&b, 1, 9602);
+
+    let mut r1_reloc = r1.clone();
+    r1_reloc.epoch = 2;
+
+    // 1. Direct Ledger::purge_deleted test: expired TTL + bounded tombstone cap + witness cleanup.
+    let ledger = Ledger::open(&state, &cluster)?;
+    for i in 1..=5u64 {
+        let id = format!("{i:032x}");
+        let mut vol = mk_vol(
+            &id,
+            &format!("vol-{i}"),
+            MIN_VOLUME,
+            [r1_reloc.clone(), r2.clone()],
+            1,
+            Attachment::Detached,
+        );
+        vol.phase = Phase::Deleted;
+        vol.deleted_at_ms = Some(i * 1_000);
+        ledger.publish_relocation(
+            &vol,
+            0,
+            placement::PublishedOwner {
+                source: config::identity(&r2.pool)?,
+                destination: config::identity(&r1_reloc.pool)?,
+                epoch: r1_reloc.epoch,
+            },
+        )?;
+    }
+    // At now=62_500, ttl=60_000: 1,2 are expired (age >= 60_000) and 3,4,5 remain; cap=2 evicts 3.
+    let purged = ledger.purge_deleted(62_500, 60_000, 2)?;
+    assert_eq!(purged, 3);
+    for purged_i in 1..=3u64 {
+        assert!(!ledger.has_witness(&format!("{purged_i:032x}"), 0)?);
+    }
+    for kept_i in 4..=5u64 {
+        assert!(ledger.has_witness(&format!("{kept_i:032x}"), 0)?);
+    }
+    let mut remaining = Vec::new();
+    ledger.visit(|v| {
+        remaining.push(v.name);
+        Ok(())
+    })?;
+    remaining.sort();
+    assert_eq!(remaining, vec!["vol-4", "vol-5"]);
+    drop(ledger);
+
+    // 2. End-to-end Control churn > MAX_DELETED_TOMBSTONES keeps ledger bounded and active count 0.
+    let churn_state = dir.path().join("churn.img");
+    let ledger2 = Ledger::open(&churn_state, &cluster)?;
+    let control = Control::new(
+        ledger2,
+        cluster,
+        mk_targets(
+            512 << 20,
+            [
+                (r1.clone(), a.clone() as Arc<dyn BlockAdmin>),
+                (r2.clone(), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+    let total_cycles = super::ledger::MAX_DELETED_TOMBSTONES + 12;
+    for i in 0..total_cycles {
+        let name = format!("churn-{i}");
+        let (vid, _) = control
+            .create(name, MIN_VOLUME, MIN_VOLUME)
+            .map_err(|e| format!("create {i} failed: {e:?}"))?;
+        control
+            .delete(&vid)
+            .map_err(|e| format!("delete {i} failed: {e:?}"))?;
+    }
+    drop(control);
+
+    let reopened = Ledger::open(&churn_state, &cluster)?;
+    let mut total_entries = 0usize;
+    reopened.visit(|v| {
+        assert_eq!(v.phase, Phase::Deleted);
+        total_entries += 1;
+        Ok(())
+    })?;
+    assert_eq!(total_entries, super::ledger::MAX_DELETED_TOMBSTONES);
     Ok(())
 }

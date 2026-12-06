@@ -10,6 +10,8 @@ const NAMESPACE: &[u8] = b"block-csi/v1";
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("csi-v1");
 const STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const MAX_VOLUMES: usize = 4096;
+pub(super) const MAX_DELETED_TOMBSTONES: usize = 256;
+pub(super) const DELETED_TOMBSTONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -50,6 +52,8 @@ pub(super) struct Volume {
     pub bytes: u64,
     pub routes: [Route; 2],
     pub phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<u64>,
     pub generation: u64,
     pub attachment: Attachment,
 }
@@ -126,16 +130,25 @@ impl Ledger {
     pub fn visit(&self, mut visit: impl FnMut(Volume) -> Result<()>) -> Result<usize> {
         let transaction = self.0.begin_read()?;
         let table = transaction.open_table(RECORDS)?;
-        let mut count = 0;
+        let mut total_count = 0usize;
+        let mut active_count = 0usize;
         for entry in table.range("volume/".."volume0")? {
             let (_, value) = entry?;
-            count += 1;
-            if count > MAX_VOLUMES {
+            total_count += 1;
+            if total_count > MAX_VOLUMES + MAX_DELETED_TOMBSTONES {
                 return Err(Error::Corruption(
                     "CSI ledger exceeds its declared bound".into(),
                 ));
             }
             let record: Volume = serde_json::from_slice(value.value()).map_err(Error::backend)?;
+            if record.phase != Phase::Deleted {
+                active_count += 1;
+                if active_count > MAX_VOLUMES {
+                    return Err(Error::Corruption(
+                        "CSI ledger exceeds its declared bound".into(),
+                    ));
+                }
+            }
             for (lane, route) in record.routes.iter().enumerate() {
                 let witness = format!("published-owner/{}/{lane}", record.id);
                 if let Some(bytes) = table.get(witness.as_str())? {
@@ -152,7 +165,59 @@ impl Ledger {
             }
             visit(record)?;
         }
-        Ok(count)
+        Ok(total_count)
+    }
+
+    pub fn purge_deleted(&self, now_ms: u64, ttl_ms: u64, max_tombstones: usize) -> Result<usize> {
+        let transaction = self.0.begin_write()?;
+        let mut to_purge: Vec<(String, usize)> = Vec::new();
+        let mut retained: Vec<(u64, String, usize)> = Vec::new();
+        {
+            let mut table = transaction.open_table(RECORDS)?;
+            for entry in table.range("volume/".."volume0")? {
+                let (_, value) = entry?;
+                let record: Volume =
+                    serde_json::from_slice(value.value()).map_err(Error::backend)?;
+                if record.phase != Phase::Deleted {
+                    continue;
+                }
+                let deleted_at = record.deleted_at_ms.unwrap_or(0);
+                if now_ms.saturating_sub(deleted_at) >= ttl_ms {
+                    to_purge.push((record.id, record.routes.len()));
+                } else {
+                    retained.push((deleted_at, record.id, record.routes.len()));
+                }
+            }
+            if retained.len() > max_tombstones {
+                retained.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let overflow = retained.len() - max_tombstones;
+                for (_, id, lanes) in retained.into_iter().take(overflow) {
+                    to_purge.push((id, lanes));
+                }
+            }
+            if to_purge.is_empty() {
+                return Ok(0);
+            }
+            for (id, lanes) in &to_purge {
+                let vol_key = format!("volume/{id}");
+                table.remove(vol_key.as_str())?;
+                for lane in 0..*lanes {
+                    let witness_key = format!("published-owner/{id}/{lane}");
+                    table.remove(witness_key.as_str())?;
+                }
+            }
+        }
+        let purged = to_purge.len();
+        transaction.commit()?;
+        Ok(purged)
+    }
+
+    #[cfg(test)]
+    pub fn has_witness(&self, id: &str, lane: usize) -> Result<bool> {
+        let transaction = self.0.begin_read()?;
+        let table = transaction.open_table(RECORDS)?;
+        let witness = format!("published-owner/{id}/{lane}");
+        Ok(table.get(witness.as_str())?.is_some())
     }
 }
 

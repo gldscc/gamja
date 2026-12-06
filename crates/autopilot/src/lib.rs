@@ -13,6 +13,7 @@ pub mod coalescer;
 pub mod config;
 pub mod decision;
 pub mod engine;
+pub mod persistence;
 pub mod playbooks;
 pub mod policy;
 pub mod provider;
@@ -47,6 +48,10 @@ pub use engine::{
     CompletedAskExecution, CompletedDecideReview, CompletedTicketReview, MAX_RETAINED_CARDS,
     OperatorAnswer, PendingDecideReview, PendingTicketReview, PreparedAsk, PreparedDecide,
     PreparedTicket, TicketOutcome, now_ms,
+};
+pub use persistence::{
+    AutopilotDurabilityPort, DEFAULT_REPLICA_LEASE_TTL_MS, FileAutopilotStore, LeaseAcquireOutcome,
+    PersistedEngineState,
 };
 pub use playbooks::{
     BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,

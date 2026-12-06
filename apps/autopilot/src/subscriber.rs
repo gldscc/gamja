@@ -1,6 +1,7 @@
 //! Background Event Bus outbox subscriber feeding anomaly CloudEvents into Plane 1 DecisionEngine.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
+use autopilot::{FileAutopilotStore, LeaseAcquireOutcome, now_ms};
 use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -63,45 +64,119 @@ pub struct EventSubscriberHandle {
 
 impl EventSubscriberHandle {
     /// Start the background outbox polling subscriber when a `ControllerClient` is present.
-    /// Before entering the anomaly-ingestion loop, advances `last_seq` to the current outbox tail
-    /// so restarts never replay historical resolved alerts.
+    /// When `state_store` is configured, resumes from the durably persisted outbox cursor and
+    /// coordinates active leadership via the fenced replica lease; on first boot (no persisted
+    /// cursor), advances to the current outbox tail and persists that initial cursor.
     /// When `controller` is `None`, zero background network tasks or timers are spawned.
     pub async fn start(
         controller: Option<ControllerClient>,
         service: Arc<AutopilotService>,
         poll_interval: Duration,
+        state_store: Option<Arc<FileAutopilotStore>>,
     ) -> Self {
         let (stop, mut stopping) = watch::channel(false);
         let Some(ctrl) = controller else {
             return Self { stop, task: None };
         };
 
-        let init_ctrl = ctrl.clone();
-        let initial_tail_seq = tokio::task::spawn_blocking(move || {
-            advance_to_outbox_tail(
-                |since, limit| init_ctrl.list_outbox_events(since, limit),
-                MAX_TAIL_INIT_PAGES,
-            )
-        })
-        .await
-        .unwrap_or(0);
+        let mut initial_seq: Option<u64> = None;
+        let mut was_leader = false;
+        if let Some(store) = &state_store {
+            if let Ok(LeaseAcquireOutcome::Leader { .. }) = store.try_become_leader(now_ms()) {
+                was_leader = true;
+                if let Ok(Some(saved)) = store.load_outbox_cursor() {
+                    initial_seq = Some(saved);
+                } else {
+                    let init_ctrl = ctrl.clone();
+                    let tail = tokio::task::spawn_blocking(move || {
+                        advance_to_outbox_tail(
+                            |since, limit| init_ctrl.list_outbox_events(since, limit),
+                            MAX_TAIL_INIT_PAGES,
+                        )
+                    })
+                    .await
+                    .unwrap_or(0);
+                    let _ = store.save_outbox_cursor(tail, now_ms());
+                    initial_seq = Some(tail);
+                }
+            }
+        } else {
+            let init_ctrl = ctrl.clone();
+            let tail = tokio::task::spawn_blocking(move || {
+                advance_to_outbox_tail(
+                    |since, limit| init_ctrl.list_outbox_events(since, limit),
+                    MAX_TAIL_INIT_PAGES,
+                )
+            })
+            .await
+            .unwrap_or(0);
+            initial_seq = Some(tail);
+        }
 
         let interval = poll_interval.max(Duration::from_millis(20));
         let task = tokio::spawn(async move {
-            let mut last_seq: u64 = initial_tail_seq;
+            let mut last_seq: u64 = initial_seq.unwrap_or(0);
+            let mut initialized_cursor = initial_seq.is_some();
             loop {
                 if *stopping.borrow() {
                     break;
                 }
-                let ctrl_clone = ctrl.clone();
-                let since = last_seq;
-                let batch_res = tokio::task::spawn_blocking(move || {
-                    ctrl_clone.list_outbox_events(since, OUTBOX_BATCH_LIMIT)
-                })
-                .await;
+                let can_poll = if let Some(store) = &state_store {
+                    match store.try_become_leader(now_ms()) {
+                        Ok(LeaseAcquireOutcome::Leader { .. }) => {
+                            if !was_leader {
+                                was_leader = true;
+                                let _ = service.reload_state_snapshot().await;
+                                if let Ok(Some(saved)) = store.load_outbox_cursor() {
+                                    last_seq = saved;
+                                    initialized_cursor = true;
+                                } else if !initialized_cursor {
+                                    let init_ctrl = ctrl.clone();
+                                    last_seq = tokio::task::spawn_blocking(move || {
+                                        advance_to_outbox_tail(
+                                            |since, limit| {
+                                                init_ctrl.list_outbox_events(since, limit)
+                                            },
+                                            MAX_TAIL_INIT_PAGES,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or(0);
+                                    let _ = store.save_outbox_cursor(last_seq, now_ms());
+                                    initialized_cursor = true;
+                                }
+                            }
+                            true
+                        }
+                        _ => {
+                            was_leader = false;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
 
-                if let Ok(Ok(records)) = batch_res {
-                    process_outbox_batch(&records, &mut last_seq, &service).await;
+                if can_poll {
+                    let ctrl_clone = ctrl.clone();
+                    let since = last_seq;
+                    let batch_res = tokio::task::spawn_blocking(move || {
+                        ctrl_clone.list_outbox_events(since, OUTBOX_BATCH_LIMIT)
+                    })
+                    .await;
+
+                    if let Ok(Ok(records)) = batch_res {
+                        let ok = process_outbox_batch(
+                            &records,
+                            &mut last_seq,
+                            &service,
+                            state_store.as_deref(),
+                        )
+                        .await;
+                        if !ok {
+                            was_leader = false;
+                        }
+                    }
                 }
 
                 tokio::select! {
@@ -154,22 +229,33 @@ async fn process_outbox_batch(
     records: &[OutboxEventRecord],
     last_seq: &mut u64,
     service: &AutopilotService,
-) {
+    state_store: Option<&FileAutopilotStore>,
+) -> bool {
     for rec in records {
         if rec.seq <= *last_seq {
             continue;
+        }
+        if let Some(store) = state_store
+            && store.verify_lease_at(now_ms()).is_err()
+        {
+            return false;
+        }
+        if is_anomaly_event(&rec.event) {
+            let alert = alert_from_cloud_event(&rec.event);
+            let _ = service.ingest_alert(alert).await;
         }
         *last_seq = rec.seq;
         service
             .metrics()
             .subscriber_events_total
             .fetch_add(1, Ordering::Relaxed);
-
-        if is_anomaly_event(&rec.event) {
-            let alert = alert_from_cloud_event(&rec.event);
-            let _ = service.ingest_alert(alert).await;
+        if let Some(store) = state_store
+            && store.save_outbox_cursor(*last_seq, now_ms()).is_err()
+        {
+            return false;
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -269,7 +355,7 @@ mod tests {
             outbox[(total_historical - 1) as usize].clone(),
             outbox[total_historical as usize].clone(),
         ];
-        process_outbox_batch(&overlapping_batch, &mut last_seq, &service).await;
+        process_outbox_batch(&overlapping_batch, &mut last_seq, &service, None).await;
 
         assert_eq!(last_seq, new_seq);
         assert_eq!(

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     rpc::{
-        frame::{DEFAULT_WINDOW_BYTES, FrameHeader},
+        frame::{DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
         protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
         qos::{CreditGate, QosScheduler},
     },
@@ -15,6 +15,7 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use hyper::Response;
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -58,6 +59,7 @@ pub(crate) async fn serve_connection<S>(
         state,
         peer: peer.map(Arc::new),
         active_streams: ServerStreams::new(),
+        response_aborts: Arc::new(Mutex::new(HashMap::new())),
         request_tasks: tokio::task::JoinSet::new(),
     };
     let graceful = conn.run_reader_loop(reader, timeout, &mut stopping).await;
@@ -205,6 +207,7 @@ struct ServerMuxConn {
     state: Arc<ServerState>,
     peer: Option<Arc<PeerConnection>>,
     active_streams: ServerStreams,
+    response_aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
     request_tasks: tokio::task::JoinSet<()>,
 }
 
@@ -238,9 +241,7 @@ impl ServerMuxConn {
                 }
             };
             let (hdr, payload) = frame;
-            if hdr.credit_window > 0 {
-                self.credit_gate.grant_send_credit(hdr.credit_window);
-            }
+            self.credit_gate.grant_send_credit(hdr.credit_window);
             if hdr.is_credit() {
                 continue;
             }
@@ -256,6 +257,12 @@ impl ServerMuxConn {
             let keep_open = if let Some(sink) = self.active_streams.get(hdr.stream_id) {
                 self.handle_existing_stream_frame(sink, &hdr, payload, lease)
                     .await
+            } else if hdr.is_error() {
+                drop(lease);
+                if let Some(abort) = self.response_aborts.lock().remove(&hdr.stream_id) {
+                    abort.abort();
+                }
+                hdr.is_fin() || self.active_streams.mark_discarding(hdr.stream_id)
             } else {
                 self.handle_new_stream_frame(hdr, payload, lease).await
             };
@@ -338,6 +345,13 @@ impl ServerMuxConn {
                         Ok(()) => {
                             if hdr.is_fin() {
                                 self.active_streams.remove(hdr.stream_id);
+                            } else {
+                                let _ = self.sched.push(
+                                    QosTier::P0,
+                                    FrameParts::empty(FrameHeader::credit(
+                                        self.credit_gate.window_units(),
+                                    )),
+                                );
                             }
                         }
                         Err(timed_out) => {
@@ -464,7 +478,22 @@ impl ServerMuxConn {
         let peer_c = self.peer.clone();
         let sched_c = self.sched.clone();
         let gate_c = self.credit_gate.clone();
-        self.request_tasks.spawn(async move {
+        let aborts_c = self.response_aborts.clone();
+        let stream_id = hdr.stream_id;
+        let abort = self.request_tasks.spawn(async move {
+            struct AbortMapCleanup {
+                stream_id: u32,
+                aborts: Arc<Mutex<HashMap<u32, tokio::task::AbortHandle>>>,
+            }
+            impl Drop for AbortMapCleanup {
+                fn drop(&mut self) {
+                    self.aborts.lock().remove(&self.stream_id);
+                }
+            }
+            let _cleanup = AbortMapCleanup {
+                stream_id,
+                aborts: aborts_c,
+            };
             let rpc_req = dispatch::RpcRequest {
                 path,
                 headers,
@@ -473,7 +502,9 @@ impl ServerMuxConn {
             };
             let response = dispatch::handle_rpc(rpc_req, state_c).await;
             push_response_frames(&sched_c, &gate_c, &hdr, response).await;
-        })
+        });
+        self.response_aborts.lock().insert(stream_id, abort.clone());
+        abort
     }
 
     async fn drain_and_shutdown(
@@ -514,6 +545,12 @@ impl FrameEmit for &QosScheduler<FrameParts> {
     async fn emit(&mut self, parts: FrameParts) -> Result<()> {
         let qos = parts.header.qos;
         self.push(qos, parts)
+    }
+
+    async fn emit_stream_reset(&mut self, parts: FrameParts) -> Result<()> {
+        let qos = parts.header.qos;
+        let stream_id = parts.header.stream_id;
+        self.push_reset_replacing(qos, parts, |f| f.header.stream_id == stream_id)
     }
 }
 
@@ -636,5 +673,69 @@ mod tests {
             );
         }
         srv.shutdown()
+    }
+
+    #[tokio::test]
+    async fn a55_server_outbound_queue_full_emits_fin_error_reset() {
+        use crate::rpc::{
+            frame::{FLAG_ERROR, FLAG_FIN, QosTier, opcode},
+            protocol::forward_response_frame,
+            qos::MAX_QOS_DATA_QUEUE_LEN,
+        };
+
+        let sched = QosScheduler::<FrameParts>::new();
+        let gate = CreditGate::new(DEFAULT_WINDOW_BYTES, None);
+        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
+            sched
+                .push(
+                    QosTier::P1,
+                    FrameParts::empty(
+                        FrameHeader::new(
+                            QosTier::P1,
+                            FLAG_FIN,
+                            opcode::TABLE_OP,
+                            10_000 + i as u32,
+                            0,
+                            64,
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap();
+        }
+        let req_hdr = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 42, 0, 64).unwrap();
+        let resp = crate::server::reply_error(Error::InvalidArgument("x".into()));
+        push_response_frames(&sched, &gate, &req_hdr, resp).await;
+
+        let mut saw_reset = false;
+        while let Some(frame) = sched.try_pop() {
+            if frame.header.stream_id == 42 {
+                assert!(
+                    frame.header.is_response() && frame.header.is_fin() && frame.header.is_error()
+                );
+                saw_reset = true;
+            }
+        }
+        assert!(
+            saw_reset,
+            "server must emit FLAG_RESPONSE|FLAG_FIN|FLAG_ERROR when outbound queue is full"
+        );
+
+        // Mid-stream abort frame (FLAG_FIN | FLAG_ERROR without FLAG_RESPONSE) fails response stream cleanly.
+        let (tx, mut rx) = mpsc::channel(4);
+        let reset_hdr = FrameHeader::new(
+            QosTier::P1,
+            FLAG_FIN | FLAG_ERROR,
+            opcode::TABLE_OP,
+            42,
+            0,
+            64,
+        )
+        .unwrap();
+        assert!(forward_response_frame(&tx, &reset_hdr, Bytes::new(), 42, "mismatch").await);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Err(Error::ResourceExhausted(_)))
+        ));
     }
 }

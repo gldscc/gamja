@@ -721,3 +721,27 @@ fn maintenance_conflict_detects_draining_and_ocp_custom_command_dispatches() {
     let ok = dispatch_command(&CustomDiagnosticCommand, &sa_ctx).unwrap();
     assert_eq!(ok["custom"], true);
 }
+
+#[test]
+fn a25_change_erasure_policy_requires_and_records_audited_actor_and_reason() {
+    let (snap, _) = sample_snapshot(Vec::new());
+    let ctrl = FakeControllerOps::ok(snap);
+    let action = Tier2Action::ChangeErasurePolicy {
+        target: "bucket/archive".to_owned(),
+        policy: "rs(4,2)".to_owned(),
+        reason: "compliance policy".to_owned(),
+    };
+
+    let empty_ctx = CommandContext::new(Some(&ctrl), "   ");
+    let err = dispatch_tier2_action(&action, &empty_ctx).unwrap_err();
+    assert!(err.contains("non-empty audited actor"));
+    assert!(ctrl.policies().is_empty());
+
+    let ctx = CommandContext::new(Some(&ctrl), "human:alice");
+    let out = dispatch_tier2_action(&action, &ctx).unwrap();
+    assert_eq!(out["executed"], true);
+    assert_eq!(out["actor"], "human:alice");
+    assert_eq!(out["on_behalf_of"], "human:alice");
+    assert_eq!(out["reason"], "compliance policy");
+    assert_eq!(ctrl.policies().len(), 1);
+}

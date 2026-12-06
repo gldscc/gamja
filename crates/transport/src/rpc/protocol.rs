@@ -86,6 +86,10 @@ pub(crate) async fn read_frame_with_buf<R: AsyncRead + Unpin>(
 /// Async sink for emitting zero-copy `GJRPC01` [`FrameParts`] across QUIC or TCP Mux.
 pub(crate) trait FrameEmit {
     async fn emit(&mut self, parts: FrameParts) -> Result<()>;
+
+    async fn emit_stream_reset(&mut self, parts: FrameParts) -> Result<()> {
+        self.emit(parts).await
+    }
 }
 
 /// Zero-copy frame payload composed of up to two `Bytes` segments (e.g. head + body)
@@ -173,6 +177,7 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
         credit_gate,
     };
 
+    let mut sent_any = false;
     while let Some(Ok(frame)) = body.frame().await {
         let Ok(data) = frame.into_data() else {
             continue;
@@ -180,8 +185,12 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
         if data.is_empty() {
             continue;
         }
-        if let Some((prev_head, prev_body)) = pending.take() {
-            emit_response_pair(sink, &target, prev_head, prev_body, false).await?;
+        if let Some((prev_head, prev_body)) = pending.take()
+            && let Err(err) =
+                emit_response_pair(sink, &target, prev_head, prev_body, false, &mut sent_any).await
+        {
+            emit_response_queue_reset(sink, &target, sent_any).await;
+            return Err(err);
         }
         let prefix = head_pending.take().unwrap_or_default();
         pending = Some((prefix, data));
@@ -190,7 +199,45 @@ pub(crate) async fn stream_response_frames<S: FrameEmit>(
     let (final_head, final_body) = pending
         .or_else(|| head_pending.map(|h| (h, Bytes::new())))
         .unwrap_or_default();
-    emit_response_pair(sink, &target, final_head, final_body, true).await
+    if let Err(err) =
+        emit_response_pair(sink, &target, final_head, final_body, true, &mut sent_any).await
+    {
+        emit_response_queue_reset(sink, &target, sent_any).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn emit_response_queue_reset<S: FrameEmit>(
+    sink: &mut S,
+    target: &ResponseStreamTarget<'_>,
+    sent_any: bool,
+) {
+    let window = target.credit_gate.window_units();
+    if !sent_any
+        && let Ok(head) = ResponseHead::encode_parts(503, &HeaderMap::new())
+        && let Ok(hdr) = FrameHeader::new(
+            target.qos,
+            FLAG_RESPONSE | FLAG_FIN | FLAG_ERROR,
+            target.opcode,
+            target.stream_id,
+            head.len() as u32,
+            window,
+        )
+    {
+        let _ = sink.emit_stream_reset(FrameParts::single(hdr, head)).await;
+        return;
+    }
+    if let Ok(hdr) = FrameHeader::new(
+        target.qos,
+        FLAG_FIN | FLAG_ERROR,
+        target.opcode,
+        target.stream_id,
+        0,
+        window,
+    ) {
+        let _ = sink.emit_stream_reset(FrameParts::empty(hdr)).await;
+    }
 }
 
 struct ResponseStreamTarget<'a> {
@@ -207,6 +254,7 @@ async fn emit_response_pair<S: FrameEmit>(
     head: Bytes,
     body: Bytes,
     is_final: bool,
+    sent_any: &mut bool,
 ) -> Result<()> {
     let ResponseStreamTarget {
         qos,
@@ -226,7 +274,9 @@ async fn emit_response_pair<S: FrameEmit>(
             total_len as u32,
             credit_gate.window_units(),
         )?;
-        return sink.emit(FrameParts::new(hdr, head, body)).await;
+        sink.emit(FrameParts::new(hdr, head, body)).await?;
+        *sent_any = true;
+        return Ok(());
     }
 
     if !head.is_empty() {
@@ -239,6 +289,7 @@ async fn emit_response_pair<S: FrameEmit>(
             credit_gate.window_units(),
         )?;
         sink.emit(FrameParts::single(hdr, head)).await?;
+        *sent_any = true;
     }
 
     let step = if is_final {
@@ -257,7 +308,9 @@ async fn emit_response_pair<S: FrameEmit>(
             0,
             credit_gate.window_units(),
         )?;
-        return sink.emit(FrameParts::empty(hdr)).await;
+        sink.emit(FrameParts::empty(hdr)).await?;
+        *sent_any = true;
+        return Ok(());
     }
     while offset < total {
         let end = (offset + step).min(total);
@@ -276,6 +329,7 @@ async fn emit_response_pair<S: FrameEmit>(
         )?;
         sink.emit(FrameParts::single(hdr, body.slice(offset..end)))
             .await?;
+        *sent_any = true;
         offset = end;
     }
     Ok(())
@@ -360,8 +414,17 @@ pub(crate) async fn emit_inline_request<S: FrameEmit>(
         let end = (offset + STREAM_CHUNK_BYTES).min(body_len);
         let fin = if end == body_len { FLAG_FIN } else { 0 };
         let hdr = FrameHeader::new(qos, fin, opcode, stream_id, (end - offset) as u32, window())?;
-        sink.emit(FrameParts::single(hdr, body.slice(offset..end)))
-            .await?;
+        if let Err(err) = sink
+            .emit(FrameParts::single(hdr, body.slice(offset..end)))
+            .await
+        {
+            if let Ok(reset) =
+                FrameHeader::new(qos, FLAG_FIN | FLAG_ERROR, opcode, stream_id, 0, window())
+            {
+                let _ = sink.emit_stream_reset(FrameParts::empty(reset)).await;
+            }
+            return Err(err);
+        }
         offset = end;
     }
     Ok(())
@@ -382,6 +445,11 @@ pub(crate) fn open_response_stream(
     payload: Bytes,
     expected_stream: u32,
 ) -> Result<ResponseOpen> {
+    if !hdr.is_response() && hdr.is_error() && hdr.stream_id == expected_stream {
+        return Err(Error::ResourceExhausted(
+            "GJRPC01 peer aborted stream".into(),
+        ));
+    }
     if !hdr.is_response() || hdr.stream_id != expected_stream {
         return Err(Error::Corruption("invalid GJRPC01 response frame".into()));
     }
@@ -420,6 +488,14 @@ pub(crate) async fn forward_response_frame(
     expected_stream: u32,
     mismatch_msg: &'static str,
 ) -> bool {
+    if !frame_hdr.is_response() && frame_hdr.is_error() && frame_hdr.stream_id == expected_stream {
+        let _ = tx
+            .send(Err(Error::ResourceExhausted(
+                "GJRPC01 peer aborted response stream".into(),
+            )))
+            .await;
+        return true;
+    }
     if !frame_hdr.is_response() || frame_hdr.stream_id != expected_stream {
         let _ = tx.send(Err(Error::Corruption(mismatch_msg.into()))).await;
         return true;

@@ -534,4 +534,115 @@ mod tests {
         assert_eq!(cli.in_flight_len(), 0);
         assert!(cli.inner.in_flight.iter().all(|s| s.lock().is_empty()));
     }
+
+    #[tokio::test]
+    async fn a55_outbound_and_inbound_queue_full_emit_fin_error_resets() {
+        use crate::rpc::qos::MAX_QOS_DATA_QUEUE_LEN;
+
+        // 1. Outbound P1 queue full during upload emits FLAG_FIN | FLAG_ERROR and fails caller cleanly.
+        let (cli_io, srv_io) = tokio::io::duplex(512 * 1024);
+        let (mut sr, _sw) = tokio::io::split(srv_io);
+        let cli = TcpMuxClient::spawn_parts(cli_io, Duration::from_secs(5));
+        cli.inner.credit_gate.grant_send_credit(0);
+        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
+            let h = FrameHeader::new(
+                QosTier::P1,
+                FLAG_FIN,
+                opcode::CONTROL,
+                900_000 + i as u32,
+                1,
+                64,
+            )
+            .unwrap();
+            cli.inner
+                .sched
+                .push(QosTier::P1, FrameParts::single(h, Bytes::from_static(b"x")))
+                .unwrap();
+        }
+        // Let writer pop 1 frame and block on send_window_bytes == 0, leaving 4095 queued.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (up_tx, up_rx) = mpsc::channel::<Result<Bytes>>(2);
+        up_tx.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
+        up_tx.send(Ok(Bytes::from(vec![0xAA; 1024]))).await.unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            exec(
+                &cli,
+                opcode::OBJECTS_WRITE,
+                QosTier::P1,
+                req_head("/v1/objects/write", 2048),
+                Some(up_rx),
+                2,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Err(Error::ResourceExhausted(_))));
+        cli.inner.credit_gate.grant_send_credit(u16::MAX);
+        let mut rbuf = BytesMut::new();
+        let mut saw_fin_err = false;
+        for _ in 0..(MAX_QOS_DATA_QUEUE_LEN + 8) {
+            let h = read_f(&mut sr, &mut rbuf).await;
+            if h.stream_id < 900_000 && h.is_fin() && h.is_error() {
+                saw_fin_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_fin_err,
+            "client must emit FIN|ERROR when outbound upload queue is full"
+        );
+
+        // 2. Inbound client stream queue full emits FLAG_FIN | FLAG_ERROR reset to server.
+        let (cli_io2, srv_io2) = tokio::io::duplex(256 * 1024);
+        let (mut sr2, mut sw2) = tokio::io::split(srv_io2);
+        let cli2 = TcpMuxClient::spawn_parts(cli_io2, Duration::from_secs(5));
+        let srv2 = tokio::spawn(async move {
+            let mut b = BytesMut::new();
+            let req = read_f(&mut sr2, &mut b).await;
+            let mut first = resp_head(200);
+            first.extend_from_slice(b"open");
+            send_f(
+                &mut sw2,
+                QosTier::P1,
+                FLAG_RESPONSE,
+                req.opcode,
+                req.stream_id,
+                &first,
+            )
+            .await;
+            for i in 0..20u8 {
+                send_f(
+                    &mut sw2,
+                    QosTier::P1,
+                    FLAG_RESPONSE,
+                    req.opcode,
+                    req.stream_id,
+                    &[i; 64],
+                )
+                .await;
+            }
+            loop {
+                let f = read_f(&mut sr2, &mut b).await;
+                if !f.is_credit() && f.stream_id == req.stream_id && f.is_fin() && f.is_error() {
+                    return;
+                }
+            }
+        });
+        let held_resp = exec(
+            &cli2,
+            opcode::OBJECTS_READ,
+            QosTier::P1,
+            req_head("/v1/objects/read", 0),
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), srv2)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(held_resp);
+    }
 }

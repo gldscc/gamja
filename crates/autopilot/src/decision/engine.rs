@@ -69,6 +69,22 @@ impl DecisionEngine {
         self.history.sync_card_status(card_id, status);
     }
 
+    pub(crate) fn card_prescription_status(&self, card_id: &str) -> Option<PrescriptionStatus> {
+        self.history.card_prescription_status(card_id)
+    }
+
+    pub(crate) fn set_card_prescription_status(
+        &mut self,
+        card_id: &str,
+        status: PrescriptionStatus,
+    ) {
+        self.history.set_card_prescription_status(card_id, status);
+    }
+
+    pub(crate) fn restore_history(&mut self, prescriptions: Vec<DecisionPrescription>) {
+        self.history.restore(prescriptions);
+    }
+
     /// Attach a scrubbed [`Tier2AiReview`] to the [`DecisionPrescription`] linked to `card_id`.
     pub fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {
         self.history.attach_card_review(card_id, review);

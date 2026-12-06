@@ -2,7 +2,10 @@
 mod relocation;
 pub use relocation::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
-use super::ledger::{Attachment, Ledger, MAX_VOLUMES, Phase, Volume};
+use super::ledger::{
+    Attachment, DELETED_TOMBSTONE_TTL_MS, Ledger, MAX_DELETED_TOMBSTONES, MAX_VOLUMES, Phase,
+    Volume,
+};
 use crate::{
     config::{self, Route, STRIPE_BYTES},
     protocol::{PublishGrant, WriterIdentity},
@@ -69,6 +72,11 @@ impl Control {
             control_plane,
             rendezvous,
         };
+        control.ledger.lock().purge_deleted(
+            model::time::now_ms(),
+            DELETED_TOMBSTONE_TTL_MS,
+            MAX_DELETED_TOMBSTONES,
+        )?;
         control.ledger.lock().visit(|volume| {
             if volume.phase != Phase::Deleted {
                 control.verify(&volume)?;
@@ -127,8 +135,10 @@ impl Control {
 
     fn reserved_locked(&self, ledger: &Ledger) -> model::Result<(usize, BTreeMap<String, u64>)> {
         let mut used = BTreeMap::<String, u64>::new();
-        let count = ledger.visit(|volume| {
+        let mut active_count = 0usize;
+        ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
+                active_count += 1;
                 let layout = Self::layout(&volume)?;
                 let staging = match &volume.attachment {
                     Attachment::MovingLane { request, phase }
@@ -151,7 +161,7 @@ impl Control {
             }
             Ok(())
         })?;
-        Ok((count, used))
+        Ok((active_count, used))
     }
 
     fn select(
@@ -255,6 +265,11 @@ impl Control {
                     Self::validate_existing_create(&record, &name, size, limit)?;
                     record
                 } else {
+                    ledger.purge_deleted(
+                        model::time::now_ms(),
+                        DELETED_TOMBSTONE_TTL_MS,
+                        MAX_DELETED_TOMBSTONES,
+                    )?;
                     let (count, used) = self.reserved_locked(&ledger)?;
                     if count >= MAX_VOLUMES {
                         return Err(Rejection::Limit(
@@ -268,6 +283,7 @@ impl Control {
                         bytes: size,
                         routes,
                         phase: Phase::Creating,
+                        deleted_at_ms: None,
                         generation: 0,
                         attachment: Attachment::Detached,
                     };
@@ -323,8 +339,15 @@ impl Control {
         self.each(&record, |route, owner, layout| {
             owner.delete(layout.volume(), OwnerEpoch(route.epoch))
         })?;
+        let deleted_at = model::time::now_ms();
         record.phase = Phase::Deleted;
-        self.ledger.lock().save(&record).map_err(Into::into)
+        record.deleted_at_ms = Some(deleted_at);
+        let ledger = self.ledger.lock();
+        ledger.save(&record)?;
+        ledger
+            .purge_deleted(deleted_at, DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES)
+            .map(|_| ())
+            .map_err(Into::into)
     }
 
     pub(super) fn is_ready(&self, id: &str) -> Result<bool, Rejection> {

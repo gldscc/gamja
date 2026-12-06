@@ -110,6 +110,7 @@ const fn prescription_status_label(status: PrescriptionStatus) -> &'static str {
         PrescriptionStatus::Executed => "executed",
         PrescriptionStatus::RolledBack => "rolled_back",
         PrescriptionStatus::PendingApproval => "pending_approval",
+        PrescriptionStatus::InFlight => "in_flight",
         PrescriptionStatus::Approved => "approved",
         PrescriptionStatus::Rejected => "rejected",
         PrescriptionStatus::SuppressedByMaintenance => "suppressed_by_maintenance",

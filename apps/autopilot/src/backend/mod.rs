@@ -102,6 +102,10 @@ impl ControllerBackend {
 }
 
 impl ClusterBackend for ControllerBackend {
+    fn is_configured(&self) -> bool {
+        self.controller.is_some()
+    }
+
     fn execute_tier0<'a>(
         &'a self,
         tool: &'a Tier0Tool,

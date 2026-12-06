@@ -119,6 +119,40 @@ impl<T> QosScheduler<T> {
         Ok(())
     }
 
+    /// Drop queued items matching `should_drop` on `tier` and enqueue a terminal reset frame,
+    /// bypassing [`MAX_QOS_DATA_QUEUE_LEN`] (bounded by `+ 1024`) so `FIN|ERROR` resets are never lost.
+    pub fn push_reset_replacing(
+        &self,
+        tier: QosTier,
+        item: T,
+        mut should_drop: impl FnMut(&T) -> bool,
+    ) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
+        }
+        let idx = tier as usize;
+        let bit = 1u8 << idx;
+        {
+            let mut queue = self.queues[idx].lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
+            }
+            queue.retain(|existing| !should_drop(existing));
+            if queue.len() >= MAX_QOS_DATA_QUEUE_LEN + 1024 {
+                return Err(Error::ResourceExhausted(
+                    format!("GJRPC01 {tier:?} reset queue exhausted").into(),
+                ));
+            }
+            queue.push_back(item);
+            self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
+        }
+        if tier == QosTier::P0 {
+            self.p0_notify.notify_one();
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
     /// Re-insert an un-coalesced or preempted frame at the front of its tier queue.
     pub fn push_front(&self, tier: QosTier, item: T) {
         let idx = tier as usize;
@@ -388,31 +422,32 @@ impl CreditGate {
         }
     }
 
-    /// Replenish the send window from a peer's `credit_window` advertisement (4 KiB units).
+    /// Apply a peer's absolute `credit_window` advertisement (4 KiB units, clamped to `max_window_bytes`).
     pub fn grant_send_credit(&self, units: u16) {
-        if units == 0 {
-            return;
+        let advertised = usize::from(units)
+            .saturating_mul(CREDIT_UNIT_BYTES)
+            .min(self.max_window_bytes);
+        self.send_window_bytes.store(advertised, Ordering::Release);
+        if advertised > 0 {
+            self.send_notify.notify_waiters();
         }
-        let granted = usize::from(units).saturating_mul(CREDIT_UNIT_BYTES);
-        let mut cur = self.send_window_bytes.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_add(granted).min(self.max_window_bytes);
-            match self.send_window_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        self.send_notify.notify_waiters();
     }
 
     fn release(&self, bytes: usize) {
         if bytes > 0 {
-            self.available_bytes.fetch_add(bytes, Ordering::Release);
+            let mut cur = self.available_bytes.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(bytes).min(self.max_window_bytes);
+                match self.available_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
             self.recv_notify.notify_waiters();
         }
     }
@@ -642,5 +677,32 @@ mod tests {
             seen.iter().all(|f| f.load(Ordering::Acquire))
                 && sched.non_empty_mask.load(Ordering::SeqCst) == 0
         );
+    }
+
+    #[test]
+    fn a54_absolute_credit_window_prevents_drift_handles_zero_and_clamps_saturation() {
+        let gate = Arc::new(CreditGate::new(CREDIT_UNIT_BYTES * 8, None));
+        assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES * 8);
+
+        // Repeatedly advertising 1 unit must hold the send window at 4 KiB (no additive drift).
+        for _ in 0..32 {
+            gate.grant_send_credit(1);
+            assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES);
+        }
+
+        // Zero advertisement throttles send window to 0 immediately.
+        gate.grant_send_credit(0);
+        assert_eq!(gate.send_window_bytes(), 0);
+        assert!(!gate.try_consume_send_credit(1));
+
+        // Oversized advertisement clamps cleanly to max_window_bytes without wrap/overflow.
+        gate.grant_send_credit(u16::MAX);
+        assert_eq!(gate.send_window_bytes(), CREDIT_UNIT_BYTES * 8);
+
+        // Releasing receive credit never exceeds max_window_bytes.
+        let lease = gate.try_reserve(CREDIT_UNIT_BYTES).unwrap();
+        gate.release(CREDIT_UNIT_BYTES * 100);
+        assert_eq!(gate.available_bytes(), CREDIT_UNIT_BYTES * 8);
+        std::mem::forget(lease);
     }
 }

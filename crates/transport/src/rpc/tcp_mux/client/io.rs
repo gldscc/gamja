@@ -1,7 +1,12 @@
 //! Wire I/O, TCP/mTLS dialing, reader demux loop, and failure propagation for [`TcpMuxClient`].
 
 use super::{ISOLATED_BACKPRESSURE, ISOLATED_WRITER_CLOSED, InFlightEntry, TcpMuxInner};
-use crate::rpc::{frame::FrameHeader, tcp_mux::READER_BACKPRESSURE_TIMEOUT, tcp_mux::read_frame};
+use crate::rpc::{
+    frame::{FLAG_ERROR, FLAG_FIN, FrameHeader},
+    protocol::FrameParts,
+    tcp_mux::READER_BACKPRESSURE_TIMEOUT,
+    tcp_mux::read_frame,
+};
 use bytes::{Bytes, BytesMut};
 use model::{Error, Result};
 use rustls::pki_types::ServerName;
@@ -83,9 +88,7 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
         };
         match frame {
             Ok((hdr, payload)) => {
-                if hdr.credit_window > 0 {
-                    inner.credit_gate.grant_send_credit(hdr.credit_window);
-                }
+                inner.credit_gate.grant_send_credit(hdr.credit_window);
                 if hdr.is_credit() {
                     continue;
                 }
@@ -145,6 +148,20 @@ async fn deliver_client_frame(
                             .isolated
                             .store(ISOLATED_BACKPRESSURE, Ordering::Release);
                         remove_if_non_fin(inner, stream_id, is_fin);
+                        if let Ok(reset) = FrameHeader::new(
+                            hdr.qos,
+                            FLAG_FIN | FLAG_ERROR,
+                            hdr.opcode,
+                            stream_id,
+                            0,
+                            inner.credit_gate.window_units(),
+                        ) {
+                            let _ = inner.sched.push_reset_replacing(
+                                hdr.qos,
+                                FrameParts::empty(reset),
+                                |f| f.header.stream_id == stream_id,
+                            );
+                        }
                     }
                 }
             }
