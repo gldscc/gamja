@@ -64,12 +64,26 @@ impl TableGatewayNode {
         let controller = bootstrap_handle.controller().cloned();
 
         let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
-            let identity_state = Arc::new(pool.pooled_state("identity")?);
-            let auth_cfg = config.auth.to_auth_config()?;
+            let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
+            let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
+            let authz_resource_state =
+                Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
+            let mut auth_cfg = config.auth.to_auth_config()?;
+            auth_cfg.ports.authz_state = Some(authz_state);
+            auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
+            auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+            auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
             Some(auth::Authority::new(identity_state, auth_cfg).await?)
         } else {
             None
         };
+        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
+            model::time::now_ms(),
+            config
+                .authz
+                .security_max_staleness_secs
+                .saturating_mul(1_000),
+        ));
 
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(
             pool.clone(),
@@ -85,14 +99,16 @@ impl TableGatewayNode {
             config.default_wcu,
             config.burst_seconds,
         )?);
-        let verifier = Arc::new(SigV4Verifier::new(
-            config.region,
-            config.require_sigv4,
-            config.max_clock_skew_seconds,
-            &config.static_credentials,
-            &config.iam_policies,
-            authority.as_ref().map(Arc::clone),
-        )?);
+        let verifier = Arc::new(
+            SigV4Verifier::new(
+                config.region,
+                config.require_sigv4,
+                config.max_clock_skew_seconds,
+                &config.static_credentials,
+                authority.as_ref().map(Arc::clone),
+            )?
+            .with_sync_tracker(Arc::clone(&sync_tracker)),
+        );
 
         let app = GatewayApp::new(
             Arc::clone(&backend) as _,
@@ -112,17 +128,25 @@ impl TableGatewayNode {
         let sync_task = authority.as_ref().map(|auth| {
             let sync_pool = pool.clone();
             let sync_auth = Arc::clone(auth);
+            let sync_tracker = Arc::clone(&sync_tracker);
             gateway_kit::runtime::spawn_periodic_blocking_task(
                 COMPONENT,
                 "security-sync",
                 SECURITY_SYNC_INTERVAL,
                 stop.subscribe(),
                 move || {
-                    gateway_kit::security::sync_quarantine_and_revocation(
+                    let (_status, res) = gateway_kit::security::sync_security_state_tracked(
+                        &sync_tracker,
                         &sync_pool,
                         |records| sync_auth.replace_quarantine_list(records),
                         || sync_auth.sync_revocation_epoch().map(|_| ()),
-                    )
+                        || {
+                            sync_auth.sync_authz_epoch()?;
+                            sync_auth.authorizer().record_security_sync();
+                            Ok(())
+                        },
+                    );
+                    res
                 },
             )
         });

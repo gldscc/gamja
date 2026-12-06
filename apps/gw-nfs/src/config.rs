@@ -52,6 +52,28 @@ const fn default_replay_bytes() -> usize {
 const fn default_lease_secs() -> u64 {
     90
 }
+const fn default_security_max_staleness_secs() -> u64 {
+    120
+}
+
+/// Unified authorization settings (`[authz]` TOML / `GAMJA_AUTHZ_*` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_file: Option<String>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+}
+
+impl Default for AuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+        }
+    }
+}
 
 /// Optional TOML bootstrap settings (`GAMJA_CONTROLLER` / `GAMJA_AGENT` env takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -100,6 +122,8 @@ pub struct NfsGatewayConfig {
     pub agent_wait_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapSettings>,
+    #[serde(default)]
+    pub authz: AuthzSettings,
 }
 
 impl Default for NfsGatewayConfig {
@@ -124,6 +148,7 @@ impl Default for NfsGatewayConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             bootstrap: base.bootstrap,
+            authz: AuthzSettings::default(),
         }
     }
 }
@@ -199,6 +224,14 @@ impl NfsGatewayConfig {
             "GAMJA_NFS_LEASE_SECS",
             &mut self.lease_seconds,
             "invalid GAMJA_NFS_LEASE_SECS",
+        )?;
+        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
+            self.authz.bootstrap_file = Some(path);
+        }
+        env.set_parsed(
+            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+            &mut self.authz.security_max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
         )
     }
 
@@ -252,6 +285,8 @@ impl NfsGatewayConfig {
             || self.max_replay_bytes > 16 * 1024 * 1024
             || self.lease_seconds == 0
             || self.lease_seconds > 3600
+            || self.authz.security_max_staleness_secs == 0
+            || self.authz.security_max_staleness_secs > 86_400
         {
             return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err.into()));
         }

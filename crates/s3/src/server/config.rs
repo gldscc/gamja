@@ -10,7 +10,7 @@ use std::{
 use contracts::{
     ObjectService, StateStore,
     serde_defaults::default_true,
-    validation::{MAX_IDENTIFIER_BYTES, validate_max_len, validate_non_empty_len},
+    validation::{MAX_IDENTIFIER_BYTES, validate_non_empty_len},
 };
 use model::{DatasetId, Error, Result};
 
@@ -46,7 +46,9 @@ pub struct S3SecurityConfig {
     pub bucket_directory: Option<Arc<dyn contracts::containers::Directory>>,
     pub credentials: Vec<Credential>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
-    pub policies: BTreeMap<String, crate::Policy>,
+    pub authorizer: Option<Arc<auth::authz::Authorizer>>,
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
+    pub trusted_proxy_cidrs: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -133,8 +135,11 @@ impl Config {
 
 pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
     validate_limits(config, internal)?;
-    let access_keys = validate_buckets_and_credentials(config)?;
-    validate_policies(config, &access_keys)
+    validate_buckets_and_credentials(config)?;
+    for cidr in &config.security.trusted_proxy_cidrs {
+        contracts::authz::CidrBlock::parse(cidr)?;
+    }
+    Ok(())
 }
 
 fn validate_limits(config: &Config, internal: bool) -> Result<()> {
@@ -167,7 +172,7 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>> {
+fn validate_buckets_and_credentials(config: &Config) -> Result<()> {
     for bucket in config.security.buckets.keys() {
         if !s3s::path::check_bucket_name(bucket) {
             return Err(Error::InvalidArgument("invalid S3 bucket name".into()));
@@ -193,27 +198,6 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
                 .any(|bucket| !config.security.buckets.contains_key(bucket))
         {
             return Err(Error::InvalidArgument("invalid S3 credential grant".into()));
-        }
-    }
-    Ok(access_keys)
-}
-
-fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<()> {
-    if config.security.policies.len() > 128 {
-        return Err(Error::InvalidArgument(
-            "S3 policy refers to unknown credential".into(),
-        ));
-    }
-    for key in config.security.policies.keys() {
-        validate_max_len(
-            key,
-            MAX_IDENTIFIER_BYTES,
-            "S3 policy refers to unknown credential",
-        )?;
-        if config.security.credential_provider.is_none() && !access_keys.contains(key) {
-            return Err(Error::InvalidArgument(
-                "S3 policy refers to unknown credential".into(),
-            ));
         }
     }
     Ok(())

@@ -167,6 +167,39 @@ enabled = {{ $enabled }}
 {{- end }}
 {{- end -}}
 
+{{- define "gamja.authzToml" -}}
+[authz]
+{{- if .Values.auth.authz.bootstrapFile }}
+bootstrap_file = {{ printf "/etc/gamja/authz/%s" .Values.auth.authz.bootstrapFile | quote }}
+{{- end }}
+security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSecs }}
+{{- end -}}
+
+{{- define "gamja.authzEnv" -}}
+{{- if .Values.auth.authz.bootstrapFile }}
+- name: GAMJA_AUTHZ_BOOTSTRAP_FILE
+  value: {{ printf "/etc/gamja/authz/%s" .Values.auth.authz.bootstrapFile | quote }}
+{{- end }}
+- name: GAMJA_SECURITY_MAX_STALENESS_SECS
+  value: {{ printf "%d" (int64 .Values.auth.authz.securityMaxStalenessSecs) | quote }}
+{{- end -}}
+
+{{- define "gamja.authzVolumeMount" -}}
+{{- if .Values.auth.authz.bootstrapConfigMap }}
+- name: authz-bootstrap
+  mountPath: /etc/gamja/authz
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "gamja.authzVolume" -}}
+{{- if .Values.auth.authz.bootstrapConfigMap }}
+- name: authz-bootstrap
+  configMap:
+    name: {{ .Values.auth.authz.bootstrapConfigMap | quote }}
+{{- end }}
+{{- end -}}
+
 {{- define "gamja.validate" -}}
 {{- $agentReplicas := int .Values.agent.replicaCount -}}
 {{- if not (or (eq $agentReplicas 1) (eq $agentReplicas 3)) }}{{ fail "agent.replicaCount must be 1 or 3" }}{{ end -}}
@@ -184,6 +217,7 @@ enabled = {{ $enabled }}
 {{- if and .Values.s3.enabled (lt (int64 .Values.s3.maxSpoolBytes) (int64 .Values.s3.maxObjectBytes)) }}{{ fail "s3.maxSpoolBytes must be >= s3.maxObjectBytes" }}{{ end -}}
 {{- if and .Values.nfs.enabled (empty .Values.nfs.allowedPeers) }}{{ fail "nfs.allowedPeers must explicitly list trusted client IPs/CIDRs when NFS is enabled" }}{{ end -}}
 {{- if and (not (empty .Values.auth.mappingFiles)) (empty .Values.auth.mappingConfigMap) }}{{ fail "auth.mappingFiles requires auth.mappingConfigMap" }}{{ end -}}
+{{- if and (not (empty .Values.auth.authz.bootstrapFile)) (empty .Values.auth.authz.bootstrapConfigMap) }}{{ fail "auth.authz.bootstrapFile requires auth.authz.bootstrapConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}
 {{- if eq .Values.storage.volumeMode "Block" -}}

@@ -56,6 +56,34 @@ const fn default_ttl_secs() -> u64 {
 const fn default_cdc_dedup_min_bytes() -> u64 {
     256 * 1024
 }
+const fn default_security_max_staleness_secs() -> u64 {
+    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
+}
+fn default_role_claim() -> String {
+    "role".to_owned()
+}
+
+/// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-registry`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzSettings {
+    #[serde(default)]
+    pub bootstrap_file: Option<PathBuf>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+    #[serde(default = "default_role_claim")]
+    pub role_claim: String,
+}
+
+impl Default for AuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+            role_claim: default_role_claim(),
+        }
+    }
+}
 
 pub type BootstrapSettings = transport::BootstrapSettings;
 
@@ -203,15 +231,16 @@ pub struct RegistryGatewayConfig {
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub limits: RegistryStorageLimits,
-    /// Legacy optional config field accepted for backwards compatibility with existing TOML
-    /// manifests; ignored at runtime because upload staging is fully stateless via
-    /// `registry::PersistentState`.
+    /// Optional directory config field accepted for TOML manifests; ignored at runtime
+    /// because upload staging is fully stateless via `registry::PersistentState`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_directory: Option<PathBuf>,
     #[serde(default)]
     pub roles: Vec<RegistryRole>,
     #[serde(default)]
     pub auth: AuthSettings,
+    #[serde(default)]
+    pub authz: AuthzSettings,
 }
 
 #[derive(Deserialize)]
@@ -232,6 +261,8 @@ struct RegistryGatewayConfigWire {
     roles: Vec<RegistryRole>,
     #[serde(default)]
     auth: AuthSettings,
+    #[serde(default)]
+    authz: AuthzSettings,
     #[serde(flatten)]
     _deny_unknown: RejectUnknownFields,
 }
@@ -246,6 +277,7 @@ impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
             work_directory: w.work_directory,
             roles: w.roles,
             auth: w.auth,
+            authz: w.authz,
         }
     }
 }
@@ -260,6 +292,7 @@ impl Default for RegistryGatewayConfig {
             work_directory: None,
             roles: Vec::new(),
             auth: AuthSettings::default(),
+            authz: AuthzSettings::default(),
         }
     }
 }
@@ -273,7 +306,11 @@ impl RegistryGatewayConfig {
                 toml::from_str(text)
                     .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
-            |_base, _cfg| {},
+            |base, cfg| {
+                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
+                    gateway_kit::resolve_relative_path(base, bootstrap);
+                }
+            },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )
@@ -296,6 +333,17 @@ impl RegistryGatewayConfig {
         )?;
         if let Some(v) = env.get("GAMJA_REGISTRY_WORK_DIR") {
             self.work_directory = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
+            self.authz.bootstrap_file = Some(PathBuf::from(v));
+        }
+        env.set_parsed(
+            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+            &mut self.authz.security_max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
+        )?;
+        if let Some(v) = env.get("GAMJA_REGISTRY_ROLE_CLAIM") {
+            self.authz.role_claim = v;
         }
         if let Some(v) = env.get("GAMJA_REGISTRY_ROLES_JSON") {
             self.roles = serde_json::from_str(&v)
@@ -333,6 +381,11 @@ impl RegistryGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.authz.security_max_staleness_secs == 0 || self.authz.role_claim.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "invalid gamja-gw-registry authz configuration".into(),
+            ));
+        }
         self.origin_url()?;
         self.build_auth_config()?;
         self.limits

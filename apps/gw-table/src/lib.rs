@@ -9,6 +9,7 @@ mod coordinator_2pc;
 mod dynamo;
 mod error;
 mod gateway;
+mod leading_keys;
 mod mapper;
 mod vector;
 

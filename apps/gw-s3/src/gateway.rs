@@ -115,8 +115,15 @@ async fn build_identity_authority(
     if !config.access.use_identity_authority || !config.access.static_credentials.is_empty() {
         return Ok(None);
     }
-    let identity_state = Arc::new(pool.pooled_state("identity")?);
-    let auth_cfg = config.access.auth.to_auth_config()?;
+    let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
+    let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
+    let authz_resource_state =
+        Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
+    let mut auth_cfg = config.access.auth.to_auth_config()?;
+    auth_cfg.ports.authz_state = Some(authz_state);
+    auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
+    auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+    auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
     Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
 }
 
@@ -163,6 +170,7 @@ async fn build_s3_config(
     config: &S3GatewayConfig,
     pipeline: &S3ObjectPipeline,
     authority: Option<Arc<auth::Authority>>,
+    sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
 ) -> Result<s3::Config> {
     let mut s3_cfg = s3::Config::new(
         config.work_directory.clone(),
@@ -198,12 +206,16 @@ async fn build_s3_config(
     }
     s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
     s3_cfg.security.credentials = config.access.static_credentials.clone();
+    s3_cfg.security.authorizer = authority.as_ref().map(|auth| Arc::clone(auth.authorizer()));
+    s3_cfg.security.trusted_proxy_ips = config.access.auth.trusted_proxy_ips.clone();
+    s3_cfg.security.trusted_proxy_cidrs = config.access.auth.trusted_proxy_cidrs.clone();
     s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
         authority,
         &s3_cfg.security.credentials,
         Arc::clone(&pipeline.quarantine),
         Arc::clone(&pipeline.writers),
         Arc::clone(&pipeline.shield),
+        sync_tracker,
     )));
     let reserve_limit = usize::try_from(config.limits.stream.max_spool_bytes)
         .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
@@ -264,7 +276,20 @@ impl S3GatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let pipeline = build_object_pipeline(&pool, &config)?;
         let authority = build_identity_authority(&pool, &config).await?;
-        let s3_cfg = build_s3_config(&config, &pipeline, authority.clone()).await?;
+        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
+            model::time::now_ms(),
+            config
+                .authz
+                .security_max_staleness_secs
+                .saturating_mul(1_000),
+        ));
+        let s3_cfg = build_s3_config(
+            &config,
+            &pipeline,
+            authority.clone(),
+            Arc::clone(&sync_tracker),
+        )
+        .await?;
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
@@ -281,7 +306,8 @@ impl S3GatewayNode {
             SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
             move || {
-                gateway_kit::security::sync_quarantine_and_revocation(
+                let (_status, res) = gateway_kit::security::sync_security_state_tracked(
+                    &sync_tracker,
                     &sync_pool,
                     |records| {
                         apply_quarantine_targets(
@@ -295,7 +321,15 @@ impl S3GatewayNode {
                             .as_deref()
                             .map_or(Ok(()), |auth| auth.sync_revocation_epoch().map(|_| ()))
                     },
-                )
+                    || {
+                        if let Some(auth) = sync_authority.as_deref() {
+                            auth.sync_authz_epoch()?;
+                            auth.authorizer().record_security_sync();
+                        }
+                        Ok(())
+                    },
+                );
+                res
             },
         );
         let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);

@@ -271,6 +271,24 @@ fn start_agent(
     outbox: Arc<MemState>,
     shield: Arc<MemState>,
 ) -> Result<ServerHandle> {
+    start_agent_with_authz(
+        buckets,
+        id,
+        Arc::new(MemState::default()),
+        Arc::new(MemState::default()),
+        outbox,
+        shield,
+    )
+}
+
+fn start_agent_with_authz(
+    buckets: &[&str],
+    id: Arc<MemState>,
+    authz: Arc<MemState>,
+    authz_resource: Arc<MemState>,
+    outbox: Arc<MemState>,
+    shield: Arc<MemState>,
+) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
         .with_scope(
             "user",
@@ -280,6 +298,8 @@ fn start_agent(
     let state = StateServices::new()
         .with_namespace("s3-state", Arc::new(MemState::default()))
         .with_namespace("identity", id)
+        .with_namespace(contracts::state::AUTHZ_STATE_NS, authz)
+        .with_namespace(contracts::state::AUTHZ_RESOURCE_STATE_NS, authz_resource)
         .with_namespace(AUTO_RAG_STATE_NS, outbox)
         .with_namespace("__gamja_shield", shield);
     let svc = MultiplexServices::default()

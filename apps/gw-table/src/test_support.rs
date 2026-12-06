@@ -504,24 +504,164 @@ impl<P: VectorSearchPort + Send + Sync + 'static> VectorGatewayBackend for MapCl
 }
 
 pub fn make_verifier(auth_enabled: bool, policy_json: Option<&str>) -> Arc<SigV4Verifier> {
-    Arc::new(
-        SigV4Verifier::new(
-            "us-east-1",
-            auth_enabled,
-            300,
-            &[StaticTableCredential {
-                access_key: TEST_AK.into(),
-                secret_key: TEST_SK.into(),
-                tables: vec!["*".into()],
-                read: true,
-                write: true,
-                policy_json: policy_json.map(str::to_owned),
-            }],
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap(),
+    let mut ver = SigV4Verifier::new(
+        "us-east-1",
+        auth_enabled,
+        300,
+        &[StaticTableCredential {
+            access_key: TEST_AK.into(),
+            secret_key: TEST_SK.into(),
+            tables: vec!["*".into()],
+            read: true,
+            write: true,
+        }],
+        None,
     )
+    .unwrap();
+    if let Some(json) = policy_json {
+        #[derive(Default)]
+        struct TestAuthzStore(Mutex<BTreeMap<String, Vec<u8>>>);
+        impl contracts::StateStore for TestAuthzStore {
+            fn load(&self, key: &str) -> ModelResult<Option<contracts::StateValue>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .map(bytes::Bytes::from))
+            }
+            fn save(&self, key: &str, value: &[u8]) -> ModelResult<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_owned(), value.to_vec());
+                Ok(())
+            }
+            fn remove(&self, key: &str) -> ModelResult<()> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+            fn list(
+                &self,
+                prefix: &str,
+                after: Option<&str>,
+                limit: usize,
+            ) -> ModelResult<contracts::StatePage> {
+                let map = self.0.lock().unwrap();
+                let mut keys: Vec<String> = map
+                    .keys()
+                    .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                    .take(limit + 1)
+                    .cloned()
+                    .collect();
+                let more = keys.len() > limit;
+                keys.truncate(limit);
+                let next_cursor = more.then(|| keys.last().cloned()).flatten();
+                Ok(contracts::StatePage { keys, next_cursor })
+            }
+            fn apply(&self, changes: &[contracts::StateMutation]) -> ModelResult<()> {
+                let mut map = self.0.lock().unwrap();
+                for c in changes {
+                    match &c.condition {
+                        contracts::StateCondition::Any => {}
+                        contracts::StateCondition::Missing if map.contains_key(&c.key) => {
+                            return Err(Error::Conflict("exists".into()));
+                        }
+                        contracts::StateCondition::Missing => {}
+                        contracts::StateCondition::Revision(rev)
+                            if map.get(&c.key).map(|v| model::ChunkId::from_bytes(v))
+                                != Some(*rev) =>
+                        {
+                            return Err(Error::Conflict("revision".into()));
+                        }
+                        contracts::StateCondition::Revision(_) => {}
+                    }
+                }
+                for c in changes {
+                    match &c.value {
+                        Some(v) => _ = map.insert(c.key.clone(), v.clone()),
+                        None => _ = map.remove(&c.key),
+                    }
+                }
+                Ok(())
+            }
+        }
+        let store = Arc::new(
+            auth::authz::AuthzStore::new(
+                Arc::new(TestAuthzStore::default()),
+                Arc::new(TestAuthzStore::default()),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let root = auth::authz::ActorAuthority::root();
+        store
+            .upsert_namespace(
+                &root,
+                auth::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_role(
+                &root,
+                auth::authz::UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "test-role".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(json.to_owned()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let authorizer = Arc::new(auth::authz::Authorizer::new(
+            store,
+            Arc::new(contracts::QuarantineSet::new()),
+            Arc::new(auth::authz::DenialEmitter::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            120_000,
+            4096,
+        ));
+        let principal = contracts::authz::Principal::authenticated(
+            contracts::authz::AuthenticatedPrincipalSpec {
+                kind: contracts::authz::PrincipalKind::RoleSession,
+                arn: "arn:aws:sts::000000000000:assumed-role/test-role/s".into(),
+                namespace: "root".into(),
+                userid: "u1".into(),
+                role_name: Some("test-role".into()),
+                role_session_name: Some("s".into()),
+                source_identity: None,
+                issuer: None,
+                sub: None,
+                aud: Vec::new(),
+                tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                claims: BTreeMap::new(),
+                auth_method: contracts::authz::AuthMethod::SigV4,
+                expires_at: None,
+                revocation_epoch: None,
+                scim_active: true,
+                access_key_id: Some(TEST_AK.into()),
+                service_account_id: None,
+                peer_node_id: None,
+            },
+        )
+        .unwrap();
+        ver = ver.with_test_authorizer(TEST_AK, authorizer, principal);
+    }
+    Arc::new(ver)
 }
 
 pub async fn start_gateway<

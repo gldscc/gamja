@@ -8,7 +8,6 @@ use gateway_kit::{
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -55,6 +54,28 @@ const fn default_burst_secs() -> u64 {
 const fn default_directory_cache_capacity() -> usize {
     crate::gateway::gateway_backend::DEFAULT_LRU_CAP
 }
+const fn default_security_max_staleness_secs() -> u64 {
+    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
+}
+
+/// Optional declarative authz bootstrap & staleness settings for `gamja-gw-table`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzSettings {
+    #[serde(default)]
+    pub bootstrap_file: Option<PathBuf>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+}
+
+impl Default for AuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+        }
+    }
+}
 
 /// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -69,20 +90,17 @@ pub struct StaticTableCredential {
     pub read: bool,
     #[serde(default = "default_true")]
     pub write: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_json: Option<String>,
 }
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-/// Region, SigV4, IAM policy, and identity-authority domain settings for `gamja-gw-table`.
+/// Region, SigV4, and identity-authority domain settings for `gamja-gw-table`.
 #[derive(Clone, Debug)]
 pub struct TableAuthConfig {
     pub region: String,
     pub require_sigv4: bool,
     pub static_credentials: Vec<StaticTableCredential>,
-    pub iam_policies: BTreeMap<String, String>,
     pub use_identity_authority: bool,
     pub auth: AuthSettings,
     pub max_clock_skew_seconds: u64,
@@ -94,7 +112,6 @@ impl Default for TableAuthConfig {
             region: default_region(),
             require_sigv4: true,
             static_credentials: Vec::new(),
-            iam_policies: BTreeMap::new(),
             use_identity_authority: true,
             auth: AuthSettings::default(),
             max_clock_skew_seconds: default_clock_skew_secs(),
@@ -199,12 +216,12 @@ pub struct TableGatewayConfig {
     pub require_sigv4: bool,
     #[serde(default)]
     pub static_credentials: Vec<StaticTableCredential>,
-    #[serde(default)]
-    pub iam_policies: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub use_identity_authority: bool,
     #[serde(default)]
     pub auth: AuthSettings,
+    #[serde(default)]
+    pub authz: AuthzSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapSettings>,
     #[serde(default = "default_connections")]
@@ -248,9 +265,9 @@ impl Default for TableGatewayConfig {
             region: auth_cfg.region,
             require_sigv4: auth_cfg.require_sigv4,
             static_credentials: auth_cfg.static_credentials,
-            iam_policies: auth_cfg.iam_policies,
             use_identity_authority: auth_cfg.use_identity_authority,
             auth: auth_cfg.auth,
+            authz: AuthzSettings::default(),
             bootstrap: base.bootstrap,
             max_connections: throughput.max_connections,
             max_active_requests: throughput.max_active_requests,
@@ -332,7 +349,12 @@ impl TableGatewayConfig {
                 toml::from_str(text)
                     .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
-            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |base, cfg| {
+                resolve_relative_path(base, &mut cfg.work_directory);
+                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
+                    resolve_relative_path(base, bootstrap);
+                }
+            },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )
@@ -351,6 +373,14 @@ impl TableGatewayConfig {
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_TABLE_WORK_DIR", &mut self.work_directory);
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
+        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
+            self.authz.bootstrap_file = Some(PathBuf::from(path));
+        }
+        env.set_parsed(
+            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+            &mut self.authz.security_max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
+        )?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
@@ -389,7 +419,6 @@ impl TableGatewayConfig {
                 tables,
                 read: true,
                 write: true,
-                policy_json: None,
             });
         }
         Ok(())
@@ -400,6 +429,11 @@ impl TableGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.authz.security_max_staleness_secs == 0 {
+            return Err(Error::InvalidArgument(
+                "authz.security_max_staleness_secs must be positive".into(),
+            ));
+        }
         validate_table_auth(
             &self.region,
             self.require_sigv4,
@@ -479,7 +513,6 @@ mod tests {
             tables: vec!["orders".into()],
             read: true,
             write: true,
-            policy_json: None,
         };
         let cred_dbg = format!("{cred:?}");
         assert!(cred_dbg.contains("AKIATABLEEXAMPLE"));

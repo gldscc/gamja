@@ -228,7 +228,7 @@ fn partition_outcomes(outcomes: Vec<Option<EntryOutcome>>, quiet: bool) -> Delet
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Credential, Policy, current_request_scope, with_request_scope_async};
+    use crate::{Config, Credential, current_request_scope, with_request_scope_async};
     use contracts::ObjectService;
     use model::{ObjectInfo, ObjectPage, Result as ModelResult};
     use parking_lot::Mutex;
@@ -335,7 +335,7 @@ mod tests {
     fn build_gateway(
         store: Arc<BatchTestStore>,
         dir: &std::path::Path,
-        policy: Option<Policy>,
+        policy_json: Option<&str>,
     ) -> Gateway {
         let mut cfg = Config::new(
             dir.join("spool"),
@@ -349,8 +349,107 @@ mod tests {
             read: true,
             write: true,
         });
-        if let Some(policy) = policy {
-            cfg.security.policies.insert("ak".into(), policy);
+        if let Some(json) = policy_json {
+            let authz_ns: Arc<dyn contracts::StateStore> =
+                crate::test_support::in_memory_persistent_state().records;
+            let res_ns: Arc<dyn contracts::StateStore> =
+                crate::test_support::in_memory_persistent_state().records;
+            let authz_store = Arc::new(
+                auth::authz::AuthzStore::new(authz_ns, res_ns, Default::default()).unwrap(),
+            );
+            authz_store
+                .put_resource_policy(
+                    &auth::authz::ActorAuthority::root(),
+                    auth::authz::UpsertResourcePolicyInput {
+                        bucket: "bucket-a".into(),
+                        authoring_namespace: "root".into(),
+                        policy_json: json.to_owned(),
+                    },
+                )
+                .unwrap();
+            let authorizer = Arc::new(auth::authz::Authorizer::new(
+                authz_store,
+                Arc::new(contracts::QuarantineSet::default()),
+                Arc::new(auth::authz::DenialEmitter::new(
+                    std::time::Duration::from_secs(60),
+                    None,
+                )),
+                120_000,
+                4096,
+            ));
+            let principal = contracts::authz::Principal::authenticated(
+                contracts::authz::AuthenticatedPrincipalSpec {
+                    kind: contracts::authz::PrincipalKind::RoleSession,
+                    arn: "arn:aws:sts::000000000000:assumed-role/batch-role/s".into(),
+                    namespace: "root".into(),
+                    userid: "u1".into(),
+                    role_name: Some("batch-role".into()),
+                    role_session_name: Some("s".into()),
+                    source_identity: None,
+                    issuer: None,
+                    sub: None,
+                    aud: Vec::new(),
+                    tags: BTreeMap::new(),
+                    transitive_tag_keys: Vec::new(),
+                    claims: BTreeMap::new(),
+                    auth_method: contracts::authz::AuthMethod::SigV4,
+                    expires_at: None,
+                    revocation_epoch: None,
+                    scim_active: true,
+                    access_key_id: Some("ak".into()),
+                    service_account_id: None,
+                    peer_node_id: None,
+                },
+            )
+            .unwrap();
+            struct BatchAuthzProvider {
+                authorizer: Arc<auth::authz::Authorizer>,
+                principal: contracts::authz::Principal,
+            }
+            #[async_trait::async_trait]
+            impl crate::CredentialProvider for BatchAuthzProvider {
+                async fn lookup(
+                    &self,
+                    access_key: &str,
+                ) -> ModelResult<Option<crate::SigningCredential>> {
+                    Ok((access_key == "ak").then(|| crate::SigningCredential {
+                        secret_key: "sk".into(),
+                        session_token: None,
+                        expires_at: None,
+                        principal: "user:ak".into(),
+                    }))
+                }
+                async fn authorize(
+                    &self,
+                    access_key: &str,
+                    session_token: Option<&str>,
+                    action: &str,
+                    resource: &str,
+                ) -> ModelResult<bool> {
+                    let ctx = crate::S3AuthContext::new(action, resource);
+                    self.authorize_context(access_key, session_token, &ctx)
+                        .await
+                }
+                async fn authorize_context(
+                    &self,
+                    access_key: &str,
+                    _session_token: Option<&str>,
+                    ctx: &crate::S3AuthContext<'_>,
+                ) -> ModelResult<bool> {
+                    if access_key != "ak" {
+                        return Ok(false);
+                    }
+                    ctx.with_authz_request(None, |req| {
+                        self.authorizer.authorize(&self.principal, &req)
+                    })
+                    .map(|d| d.is_allow())
+                }
+            }
+            cfg.security.authorizer = Some(Arc::clone(&authorizer));
+            cfg.security.credential_provider = Some(Arc::new(BatchAuthzProvider {
+                authorizer,
+                principal,
+            }));
         }
         Gateway::new(store, cfg).unwrap()
     }
@@ -369,7 +468,7 @@ mod tests {
         objects: Vec<ObjectIdentifier>,
         quiet: Option<bool>,
     ) -> S3Request<DeleteObjectsInput> {
-        S3Request {
+        let mut req = S3Request {
             input: DeleteObjectsInput {
                 bucket: "bucket-a".into(),
                 bypass_governance_retention: None,
@@ -390,7 +489,9 @@ mod tests {
             region: None,
             service: None,
             trailing_headers: None,
-        }
+        };
+        crate::authentication::insert_test_identity(&mut req, "ak", "user:ak");
+        req
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -491,17 +592,19 @@ mod tests {
         store.seed(DatasetId(1), "public/a");
         store.seed(DatasetId(1), "private/secret");
         store.seed(DatasetId(1), "public/b");
-        let policy = Policy::from_json(
-            r#"{
-                "Version": "2012-10-17",
-                "Statement": [
-                    {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::bucket-a/private/*"},
-                    {"Effect": "Allow", "Action": ["s3:DeleteObjects", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::bucket-a", "arn:aws:s3:::bucket-a/*"]}
-                ]
-            }"#,
-        )
-        .unwrap();
-        let gw = build_gateway(store.clone(), dir.path(), Some(policy));
+        let gw = build_gateway(
+            store.clone(),
+            dir.path(),
+            Some(
+                r#"{
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::bucket-a/private/*"},
+                        {"Effect": "Allow", "Principal": "*", "Action": ["s3:DeleteObjects", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::bucket-a", "arn:aws:s3:::bucket-a/*"]}
+                    ]
+                }"#,
+            ),
+        );
 
         let resp = gw
             .delete_objects(delete_req(

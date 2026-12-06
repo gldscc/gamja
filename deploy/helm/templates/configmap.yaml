@@ -185,6 +185,8 @@ data:
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
 
+    {{- include "gamja.authzToml" . | nindent 4 }}
+
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-s3" $fullname)) | nindent 4 }}
   {{- end }}
 
@@ -204,6 +206,8 @@ data:
     max_replay_bytes = {{ int .Values.nfs.maxReplayBytes }}
     lease_seconds = {{ int64 .Values.nfs.leaseSeconds }}
     drain_timeout_seconds = {{ int64 .Values.nfs.drainTimeoutSeconds }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-nfs" $fullname)) | nindent 4 }}
   {{- end }}
@@ -268,6 +272,8 @@ data:
     approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
     {{- end }}
 
+    {{- include "gamja.authzToml" . | nindent 4 }}
+
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-registry" $fullname)) | nindent 4 }}
   {{- end }}
 
@@ -292,6 +298,8 @@ data:
     allowed_algorithms = {{ .Values.auth.oidc.allowedAlgorithms | toJson }}
     approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
     {{- end }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-webdav" $fullname)) | nindent 4 }}
   {{- end }}
@@ -323,6 +331,8 @@ data:
     {{- if .Values.auth.workloadOidcIssuers }}
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-table" $fullname)) | nindent 4 }}
   {{- end }}

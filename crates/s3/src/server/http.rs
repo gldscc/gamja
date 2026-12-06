@@ -1,6 +1,6 @@
 //! HTTP/1.1 listener accept loop, per-connection lifecycle, request admission, and middleware wiring.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, net::IpAddr, sync::Arc, time::Duration};
 
 use model::{
     Error, Result,
@@ -25,6 +25,12 @@ use super::{
     request,
 };
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClientTransportMeta {
+    pub(crate) source_ip: Option<IpAddr>,
+    pub(crate) secure_transport: Option<bool>,
+}
+
 struct HttpRuntime {
     service: S3Service,
     requests: Arc<Semaphore>,
@@ -32,6 +38,8 @@ struct HttpRuntime {
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
+    trusted_proxy_ips: Vec<IpAddr>,
+    trusted_proxy_cidrs: Vec<contracts::authz::CidrBlock>,
     timeout: Duration,
     window: usize,
 }
@@ -158,6 +166,12 @@ fn build_http_runtime(
                 .min(cfg.limits.max_connections),
         ),
     ));
+    let trusted_proxy_cidrs = cfg
+        .security
+        .trusted_proxy_cidrs
+        .iter()
+        .filter_map(|cidr| contracts::authz::CidrBlock::parse(cidr).ok())
+        .collect();
     HttpRuntime {
         service,
         requests,
@@ -165,6 +179,8 @@ fn build_http_runtime(
         ingress,
         credits: cfg.admission.node_credits.clone(),
         middleware,
+        trusted_proxy_ips: cfg.security.trusted_proxy_ips.clone(),
+        trusted_proxy_cidrs,
         timeout: cfg.limits.request_timeout,
         window: cfg.limits.stream_buffer_bytes * cfg.limits.stream_buffer_count,
     }
@@ -178,6 +194,7 @@ fn spawn_connection(
     mut stopping: watch::Receiver<bool>,
 ) {
     let reuse = runtime.reusable.clone().try_acquire_owned().ok();
+    let peer_ip = socket.peer_addr().ok().map(|addr| addr.ip());
     tasks.spawn(async move {
         let _connection = connection;
         let rotating = reuse.is_none();
@@ -191,7 +208,12 @@ fn spawn_connection(
         let request_runtime = runtime.clone();
         let handler =
             hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-                handle_http_request(request, request_runtime.clone(), request_deadlines.clone())
+                handle_http_request(
+                    request,
+                    peer_ip,
+                    request_runtime.clone(),
+                    request_deadlines.clone(),
+                )
             });
         let io = hyper_util::rt::TokioIo::new(deadline::Io::new(socket, deadlines.clone()));
         let mut http = hyper::server::conn::http1::Builder::new();
@@ -223,7 +245,8 @@ fn spawn_connection(
 }
 
 async fn handle_http_request(
-    request: http::Request<hyper::body::Incoming>,
+    mut request: http::Request<hyper::body::Incoming>,
+    peer_ip: Option<IpAddr>,
     runtime: Arc<HttpRuntime>,
     request_deadlines: deadline::Deadlines,
 ) -> std::result::Result<http::Response<deadline::ResponseBody>, s3s::HttpError> {
@@ -295,6 +318,13 @@ async fn handle_http_request(
         let admitted = tokio::time::Instant::now();
         (admitted, admitted - queued)
     });
+    let transport_meta = resolve_transport_meta(
+        peer_ip,
+        request.headers(),
+        &runtime.trusted_proxy_ips,
+        &runtime.trusted_proxy_cidrs,
+    );
+    request.extensions_mut().insert(transport_meta);
     let call = runtime.service.call(request.map(Body::from));
     let scope = decision.scope;
     let response_headers = decision.response_headers;
@@ -453,4 +483,40 @@ fn timeout_response() -> http::Response<Body> {
         http::StatusCode::REQUEST_TIMEOUT,
         "<Error><Code>RequestTimeout</Code></Error>",
     )
+}
+
+fn resolve_transport_meta(
+    peer_ip: Option<IpAddr>,
+    headers: &http::HeaderMap,
+    trusted_ips: &[IpAddr],
+    trusted_cidrs: &[contracts::authz::CidrBlock],
+) -> ClientTransportMeta {
+    let trusted = peer_ip.is_some_and(|ip| {
+        trusted_ips.contains(&ip) || trusted_cidrs.iter().any(|cidr| cidr.contains(ip))
+    });
+    let mut source_ip = peer_ip;
+    let mut secure_transport = Some(false);
+    if trusted {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(first) = xff.split(',').next()
+            && let Ok(parsed) = first.trim().parse::<IpAddr>()
+        {
+            source_ip = Some(parsed);
+        }
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        {
+            let first = proto.split(',').next().unwrap_or("").trim();
+            if first.eq_ignore_ascii_case("https") {
+                secure_transport = Some(true);
+            } else if first.eq_ignore_ascii_case("http") {
+                secure_transport = Some(false);
+            }
+        }
+    }
+    ClientTransportMeta {
+        source_ip,
+        secure_transport,
+    }
 }

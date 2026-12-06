@@ -1,23 +1,27 @@
 //! AWS SigV4 HMAC-SHA256 verification via `auth::sigv4`, `crates/auth` credential lookup,
-//! and IAM Deny-wins policy evaluation.
-
-#[path = "iam_policy.rs"]
-mod iam_policy;
+//! and unified `auth::authz::Authorizer` evaluation with lazy `dynamodb:LeadingKeys` context.
 
 pub use auth::sigv4::SigV4Request;
 #[cfg(test)]
 pub use auth::sigv4::{SigV4Credentials, sha256_hex};
-use contracts::{iam_policy::GlobMatcher, secret::SecretString};
-pub use iam_policy::IamPolicy;
+use contracts::{authz::ContextNeeds, secret::SecretString};
 
 use crate::{
     config::StaticTableCredential,
+    coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
+    mapper::TargetOp,
 };
-use auth::sigv4::{SigV4Error, SigV4ErrorKind};
-use constant_time_eq::constant_time_eq;
+use auth::{
+    authz::{Authorizer, LazyResourceContext, LazyTagLoader},
+    sigv4::{SigV4Error, SigV4ErrorKind},
+};
+use contracts::authz::Principal;
+use gateway_kit::security::SecuritySyncTracker;
 use http::HeaderMap;
-use std::{collections::BTreeMap, sync::Arc};
+use model::{crypto::ct_eq, pattern::glob_match, time::now_ms};
+use serde_json::Value;
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
 
@@ -28,24 +32,47 @@ pub struct AuthIdentity {
     pub principal: String,
 }
 
-#[derive(Clone, Debug)]
+/// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / network conditions.
+#[derive(Default)]
+pub struct TableAuthContext<'a> {
+    pub op: Option<TargetOp>,
+    pub body: Option<&'a Value>,
+    pub executor: Option<&'a Arc<dyn PartitionExecutor>>,
+    pub source_ip: Option<IpAddr>,
+    pub secure_transport: Option<bool>,
+}
+
+#[derive(Clone)]
 struct StaticEntry {
     access_key: String,
     secret_key: SecretString,
-    tables: Vec<GlobMatcher>,
+    tables: Vec<String>,
     read: bool,
     write: bool,
-    policy: Option<IamPolicy>,
+    #[cfg(test)]
+    test_authorizer: Option<(Arc<Authorizer>, Principal)>,
 }
 
-/// SigV4 authenticator and IAM policy verifier backed by static credentials and/or `auth::Authority`.
+impl std::fmt::Debug for StaticEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticEntry")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &self.secret_key)
+            .field("tables", &self.tables)
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .finish()
+    }
+}
+
+/// SigV4 authenticator and `Authorizer` verifier backed by `auth::Authority` and/or static grants.
 pub struct SigV4Verifier {
     sigv4: auth::sigv4::SigV4Verifier,
     region: String,
     require_sigv4: bool,
     static_creds: BTreeMap<String, StaticEntry>,
-    policies: BTreeMap<String, IamPolicy>,
     authority: Option<Arc<auth::Authority>>,
+    sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
 
 impl SigV4Verifier {
@@ -54,36 +81,23 @@ impl SigV4Verifier {
         require_sigv4: bool,
         max_clock_skew_secs: u64,
         static_credentials: &[StaticTableCredential],
-        iam_policies: &BTreeMap<String, String>,
         authority: Option<Arc<auth::Authority>>,
     ) -> model::Result<Self> {
         let region = region.into();
         let mut static_creds = BTreeMap::new();
         for c in static_credentials {
-            let policy = c
-                .policy_json
-                .as_deref()
-                .map(IamPolicy::from_json)
-                .transpose()?;
             static_creds.insert(
                 c.access_key.clone(),
                 StaticEntry {
                     access_key: c.access_key.clone(),
                     secret_key: c.secret_key.clone(),
-                    tables: c
-                        .tables
-                        .iter()
-                        .map(|pat| GlobMatcher::compile(pat))
-                        .collect(),
+                    tables: c.tables.clone(),
                     read: c.read,
                     write: c.write,
-                    policy,
+                    #[cfg(test)]
+                    test_authorizer: None,
                 },
             );
-        }
-        let mut policies = BTreeMap::new();
-        for (k, json) in iam_policies {
-            policies.insert(k.clone(), IamPolicy::from_json(json)?);
         }
         let sigv4 =
             auth::sigv4::SigV4Verifier::new(region.clone(), ALLOWED_SERVICES, max_clock_skew_secs);
@@ -92,23 +106,30 @@ impl SigV4Verifier {
             region,
             require_sigv4,
             static_creds,
-            policies,
             authority,
+            sync_tracker: None,
         })
     }
 
-    pub async fn verify_and_authorize(
-        &self,
-        request: SigV4Request<'_>,
-        action: &str,
-        table_name: Option<&str>,
-        is_write: bool,
-    ) -> Result<AuthIdentity, DynamoError> {
-        let now_secs = model::time::now_secs();
-        self.verify_and_authorize_at(request, action, table_name, is_write, now_secs)
-            .await
+    pub fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {
+        self.sync_tracker = Some(tracker);
+        self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_authorizer(
+        mut self,
+        access_key: &str,
+        authorizer: Arc<Authorizer>,
+        principal: Principal,
+    ) -> Self {
+        if let Some(entry) = self.static_creds.get_mut(access_key) {
+            entry.test_authorizer = Some((authorizer, principal));
+        }
+        self
+    }
+
+    #[cfg(test)]
     pub async fn verify_and_authorize_at(
         &self,
         request: SigV4Request<'_>,
@@ -117,11 +138,51 @@ impl SigV4Verifier {
         is_write: bool,
         now_secs: u64,
     ) -> Result<AuthIdentity, DynamoError> {
+        self.verify_and_authorize_ctx_at(
+            request,
+            action,
+            table_name,
+            is_write,
+            &TableAuthContext::default(),
+            now_secs,
+        )
+        .await
+    }
+
+    pub async fn verify_and_authorize_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        table_name: Option<&str>,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<AuthIdentity, DynamoError> {
+        let now_secs = model::time::now_secs();
+        self.verify_and_authorize_ctx_at(request, action, table_name, is_write, ctx, now_secs)
+            .await
+    }
+
+    pub async fn verify_and_authorize_ctx_at(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        table_name: Option<&str>,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+        now_secs: u64,
+    ) -> Result<AuthIdentity, DynamoError> {
         if !self.require_sigv4 && !request.headers.contains_key(http::header::AUTHORIZATION) {
             return Ok(AuthIdentity {
                 access_key: "anonymous".to_owned(),
                 principal: "anonymous".to_owned(),
             });
+        }
+        if let Some(tracker) = &self.sync_tracker
+            && tracker.is_stale_configured(now_ms())
+        {
+            return Err(DynamoError::access_denied(
+                "security state synchronization is stale",
+            ));
         }
 
         let validated = self
@@ -143,8 +204,19 @@ impl SigV4Verifier {
             validated
                 .verify_signature(entry.secret_key.expose_secret())
                 .map_err(map_sigv4_error)?;
-            self.authorize_static(entry, action, &resource, table_name, is_write)?;
-            self.check_attached_policy(&entry.access_key, &entry.access_key, action, &resource)?;
+            self.authorize_static(entry, table_name, is_write)?;
+            #[cfg(test)]
+            if let Some((authorizer, principal)) = &entry.test_authorizer {
+                authorize_via_authorizer(
+                    Arc::clone(authorizer),
+                    principal.clone(),
+                    action,
+                    &resource,
+                    table_name,
+                    ctx,
+                )
+                .await?;
+            }
             return Ok(AuthIdentity {
                 access_key: entry.access_key.clone(),
                 principal: entry.access_key.clone(),
@@ -176,8 +248,8 @@ impl SigV4Verifier {
             return Err(DynamoError::access_denied("security token expired"));
         }
         match (session.credential.session_token.as_deref(), supplied_token) {
-            (Some(expected), Some(supplied))
-                if constant_time_eq(expected.as_bytes(), supplied.as_bytes()) => {}
+            (Some(expected), Some(supplied)) if ct_eq(expected.as_bytes(), supplied.as_bytes()) => {
+            }
             (None, None) => {}
             _ => {
                 return Err(DynamoError::new(
@@ -195,15 +267,33 @@ impl SigV4Verifier {
             return Err(DynamoError::access_denied(contracts::QUARANTINED_MSG));
         }
 
-        let allowed = session
-            .allows(action, &resource)
-            .map_err(|e| DynamoError::access_denied(e.to_string()))?;
-        if !allowed {
-            return Err(DynamoError::access_denied(
-                "caller policy denies requested table operation",
-            ));
+        if let Some(principal) = session.authz_principal().cloned() {
+            if let Some(sp) = session.session_policy()
+                && !sp.allows(action, &resource)
+            {
+                return Err(DynamoError::access_denied(
+                    "caller session policy denies requested table operation",
+                ));
+            }
+            authorize_via_authorizer(
+                Arc::clone(authority.authorizer()),
+                principal,
+                action,
+                &resource,
+                table_name,
+                ctx,
+            )
+            .await?;
+        } else {
+            let allowed = session
+                .allows(action, &resource)
+                .map_err(|e| DynamoError::access_denied(e.to_string()))?;
+            if !allowed {
+                return Err(DynamoError::access_denied(
+                    "caller policy denies requested table operation",
+                ));
+            }
         }
-        self.check_attached_policy(access_key, &session.credential.principal, action, &resource)?;
 
         Ok(AuthIdentity {
             access_key: access_key.to_owned(),
@@ -214,18 +304,9 @@ impl SigV4Verifier {
     fn authorize_static(
         &self,
         entry: &StaticEntry,
-        action: &str,
-        resource: &str,
         table_name: Option<&str>,
         is_write: bool,
     ) -> Result<(), DynamoError> {
-        if let Some(policy) = &entry.policy
-            && !policy.allows(action, resource)
-        {
-            return Err(DynamoError::access_denied(
-                "IAM policy denies table operation",
-            ));
-        }
         if is_write && !entry.write {
             return Err(DynamoError::access_denied(
                 "credential lacks write permission",
@@ -241,31 +322,11 @@ impl SigV4Verifier {
             && !entry
                 .tables
                 .iter()
-                .any(|matcher| matcher.matches::<false>(table))
+                .any(|pattern| glob_match(pattern, table))
         {
             return Err(DynamoError::access_denied(format!(
                 "credential lacks access to table '{table}'"
             )));
-        }
-        Ok(())
-    }
-
-    fn check_attached_policy(
-        &self,
-        access_key: &str,
-        principal: &str,
-        action: &str,
-        resource: &str,
-    ) -> Result<(), DynamoError> {
-        if let Some(policy) = self
-            .policies
-            .get(access_key)
-            .or_else(|| self.policies.get(principal))
-            && !policy.allows(action, resource)
-        {
-            return Err(DynamoError::access_denied(
-                "IAM policy explicitly or implicitly denies operation",
-            ));
         }
         Ok(())
     }
@@ -276,6 +337,57 @@ impl SigV4Verifier {
             None => "*".to_owned(),
         }
     }
+}
+
+async fn authorize_via_authorizer(
+    authorizer: Arc<Authorizer>,
+    principal: Principal,
+    action: &str,
+    resource: &str,
+    table_name: Option<&str>,
+    ctx: &TableAuthContext<'_>,
+) -> Result<(), DynamoError> {
+    let action_owned = action.to_owned();
+    let resource_owned = resource.to_owned();
+    let source_ip = ctx.source_ip;
+    let secure_transport = ctx.secure_transport;
+    let leading_ctx = match (ctx.op, table_name, ctx.body, ctx.executor) {
+        (Some(op), Some(table), Some(body), Some(executor)) => {
+            Some((op, table.to_owned(), body.clone(), Arc::clone(executor)))
+        }
+        _ => None,
+    };
+
+    let decision = tokio::task::spawn_blocking(move || {
+        let loader = |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
+            let mut leading_keys = Vec::new();
+            if needs.needs_leading_keys
+                && let Some((op, table, body, executor)) = leading_ctx.as_ref()
+            {
+                leading_keys =
+                    crate::leading_keys::extract_for_table(*op, table, body, executor.as_ref());
+            }
+            Ok(LazyResourceContext {
+                leading_keys,
+                ..LazyResourceContext::default()
+            })
+        };
+        let mut req = auth::authz::AuthzRequest::new(&action_owned, &resource_owned);
+        req.source_ip = source_ip;
+        req.secure_transport = secure_transport;
+        req.tag_loader = Some(&loader as LazyTagLoader<'_>);
+        authorizer.authorize(&principal, &req)
+    })
+    .await
+    .map_err(|_| DynamoError::access_denied("authorization worker failed"))?
+    .map_err(|e| DynamoError::access_denied(e.to_string()))?;
+
+    if !decision.is_allow() {
+        return Err(DynamoError::access_denied(
+            "caller policy denies requested table operation",
+        ));
+    }
+    Ok(())
 }
 
 fn map_sigv4_error(err: SigV4Error) -> DynamoError {
@@ -356,10 +468,10 @@ mod tests {
         let entry = StaticEntry {
             access_key: "AKIASTATICENTRY".into(),
             secret_key: SecretString::new("table-static-entry-secret-42"),
-            tables: vec![GlobMatcher::compile("*")],
+            tables: vec!["*".into()],
             read: true,
             write: false,
-            policy: None,
+            test_authorizer: None,
         };
         let dbg = format!("{entry:?}");
         assert!(dbg.contains("AKIASTATICENTRY"));

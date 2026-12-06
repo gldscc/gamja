@@ -186,6 +186,8 @@ services:
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_S3_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
       - s3-spool:/var/spool/gamja/s3
       - gw-s3-pki:/run/gamja/pki
@@ -261,6 +263,8 @@ services:
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_NFS_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     ports:
       - "${GAMJA_NFS_BIND_HOST:-127.0.0.1}:${GAMJA_NFS_PORT:-2049}:2049"
     volumes:
@@ -301,6 +305,8 @@ services:
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
       - registry-spool:/var/spool/gamja/registry
       - gw-registry-pki:/run/gamja/pki
@@ -339,6 +345,8 @@ services:
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_WEBDAV_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
       - gw-webdav-pki:/run/gamja/pki
     tmpfs:
@@ -378,6 +386,8 @@ services:
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_TABLE_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
       GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
       - table-spool:/var/spool/gamja/table
       - gw-table-pki:/run/gamja/pki

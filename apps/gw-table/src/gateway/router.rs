@@ -5,10 +5,10 @@ use super::validate::{
 };
 use crate::{
     admission::TableAdmissionController,
-    auth_sigv4::{SigV4Request, SigV4Verifier},
+    auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
-    mapper::{TableControlPlane, dispatch_target, inspect_target_auth},
+    mapper::{TableControlPlane, TargetOp, dispatch_target, inspect_target_auth},
     vector::{
         VectorGatewayBackend, handle_rest_hybrid_search, handle_rest_multivec_search,
         handle_rest_vector_query,
@@ -40,6 +40,7 @@ struct VectorPostRequest<'a> {
     headers: &'a http::HeaderMap,
     body_bytes: &'a Bytes,
     kind: RestVectorKind,
+    source_ip: Option<std::net::IpAddr>,
     req_id: &'a str,
 }
 
@@ -97,6 +98,10 @@ impl GatewayApp {
         let path = parts.uri.path();
         let query = parts.uri.query().unwrap_or("");
         let method = parts.method.as_str();
+        let source_ip = parts
+            .extensions
+            .get::<std::net::SocketAddr>()
+            .map(|addr| addr.ip());
 
         let route = match parse_route(&parts.method, path) {
             Ok(r) => r,
@@ -105,8 +110,14 @@ impl GatewayApp {
 
         match route {
             RouteKind::DynamoPost => {
-                self.handle_dynamo_post(method, path, query, &parts.headers, &body_bytes, &req_id)
-                    .await
+                let request = SigV4Request {
+                    method,
+                    path,
+                    query,
+                    headers: &parts.headers,
+                    body: &body_bytes,
+                };
+                self.handle_dynamo_post(request, source_ip, &req_id).await
             }
             RouteKind::VectorPost(kind) => {
                 self.handle_vector_post(VectorPostRequest {
@@ -116,6 +127,7 @@ impl GatewayApp {
                     headers: &parts.headers,
                     body_bytes: &body_bytes,
                     kind,
+                    source_ip,
                     req_id: &req_id,
                 })
                 .await
@@ -125,18 +137,15 @@ impl GatewayApp {
 
     async fn handle_dynamo_post(
         self: &Arc<Self>,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &http::HeaderMap,
-        body_bytes: &Bytes,
+        request: SigV4Request<'_>,
+        source_ip: Option<std::net::IpAddr>,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
-        let target = match extract_amz_target(headers) {
+        let target = match extract_amz_target(request.headers) {
             Ok(t) => t,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let json_body: Value = match transport::parse_json_body(body_bytes) {
+        let json_body: Value = match transport::parse_json_body(request.body) {
             Ok(v) => v,
             Err(err) => {
                 return DynamoErrorMapper::to_http_response(
@@ -149,12 +158,12 @@ impl GatewayApp {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let request = SigV4Request {
-            method,
-            path,
-            query,
-            headers,
-            body: body_bytes,
+        let auth_ctx = TableAuthContext {
+            op: Some(auth_meta.op),
+            body: Some(&json_body),
+            executor: Some(&self.executor),
+            source_ip,
+            secure_transport: Some(false),
         };
         if let Err(err) = self
             .authorize_tables(
@@ -163,6 +172,7 @@ impl GatewayApp {
                 &auth_meta.table_names,
                 auth_meta.table_scoped,
                 auth_meta.is_write,
+                &auth_ctx,
             )
             .await
         {
@@ -200,6 +210,7 @@ impl GatewayApp {
             headers,
             body_bytes,
             kind,
+            source_ip,
             req_id,
         } = req;
         let json_body: Value = match transport::parse_json_body(body_bytes) {
@@ -234,6 +245,13 @@ impl GatewayApp {
             headers,
             body: body_bytes,
         };
+        let auth_ctx = TableAuthContext {
+            op: Some(spec.op),
+            body: Some(&json_body),
+            executor: Some(&self.executor),
+            source_ip,
+            secure_transport: Some(false),
+        };
         if let Err(err) = self
             .authorize_tables(
                 request,
@@ -241,6 +259,7 @@ impl GatewayApp {
                 &tables,
                 spec.is_table_scoped(),
                 spec.is_write,
+                &auth_ctx,
             )
             .await
         {
@@ -286,7 +305,9 @@ impl GatewayApp {
         tables: &[&str],
         table_scoped: bool,
         is_write: bool,
+        auth_ctx: &TableAuthContext<'_>,
     ) -> std::result::Result<(), DynamoError> {
+        let _ = <TargetOp>::PutItem;
         if tables.is_empty() {
             if table_scoped {
                 return Err(DynamoError::validation(
@@ -295,14 +316,14 @@ impl GatewayApp {
             }
             let _ = self
                 .verifier
-                .verify_and_authorize(request, action, None, is_write)
+                .verify_and_authorize_ctx(request, action, None, is_write, auth_ctx)
                 .await?;
             return Ok(());
         }
         for &table in tables {
             let _ = self
                 .verifier
-                .verify_and_authorize(request, action, Some(table), is_write)
+                .verify_and_authorize_ctx(request, action, Some(table), is_write, auth_ctx)
                 .await?;
         }
         Ok(())
@@ -408,6 +429,7 @@ pub async fn serve_http_with_drain_timeout(
                 };
                 let app_clone = Arc::clone(&app);
                 let mut conn_stop = stopping.clone();
+                let peer_addr = stream.peer_addr().ok();
                 conns.spawn(async move {
                     let _permit = permit;
                     let io = TokioIo::new(stream);
@@ -415,7 +437,10 @@ pub async fn serve_http_with_drain_timeout(
                     builder
                         .keep_alive(true)
                         .header_read_timeout(header_timeout);
-                    let svc = service_fn(move |req| {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
+                        if let Some(addr) = peer_addr {
+                            req.extensions_mut().insert(addr);
+                        }
                         let app = Arc::clone(&app_clone);
                         async move { Ok::<_, std::convert::Infallible>(app.handle_http(req).await) }
                     });

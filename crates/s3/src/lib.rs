@@ -9,8 +9,9 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use authentication::policy::Policy;
-pub use authentication::provider::{CredentialProvider, RequestCredential, SigningCredential};
+pub use authentication::provider::{
+    CredentialProvider, RequestCredential, S3AuthContext, S3LazyTagLoader, SigningCredential,
+};
 pub use server::{
     Config, Credential, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision,
     MiddlewareError, PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,

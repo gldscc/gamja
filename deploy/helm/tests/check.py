@@ -320,6 +320,7 @@ def main():
             "trustedProxyIPs": [],
             "trustedProxyCIDRs": ["10.240.10.0/24"],
             "oidc": {"issuer": "https://idp.example.com", "clientSecretEnv": "GAMJA_OIDC_CLIENT_SECRET"},
+            "authz": {"bootstrapConfigMap": "authz-bootstrap", "bootstrapFile": "bootstrap.json", "securityMaxStalenessSecs": 90},
         },
         "secrets": {
             "environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "gamja-oidc", "key": "client-secret"}],
@@ -385,6 +386,12 @@ def main():
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
     validate_all_msa_configs(bin_dir, production)
+    for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml"):
+        gw_cfg = tomllib.loads(config_map(production)[gw_toml])
+        assert gw_cfg["authz"] == {
+            "bootstrap_file": "/etc/gamja/authz/bootstrap.json",
+            "security_max_staleness_secs": 90,
+        }, (gw_toml, gw_cfg.get("authz"))
 
     # 7. Filesystem profile + formatJob + inspectionJob (using slim CLI `gamja storage ...`)
     filesystem = {"volumeMode": "Filesystem", "accessMode": "ReadWriteOnce", "imageCapacityBytes": 1073741824}
@@ -446,6 +453,9 @@ def main():
         {"nfs": {"enabled": True}},  # missing allowedPeers
         {"auth": {"mappingFiles": ["s3.json"]}},
         {"auth": {"mappingFiles": ["../secret.json"], "mappingConfigMap": "maps"}},
+        {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
+        {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
+        {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},
         {"auth": {"trustedProxyIPs": [], "trustedProxyCIDRs": []}},
         {"auth": {"publicOrigin": "http://127.0.0.1:8080"}},
         {"console": {"loopbackOnly": True}},

@@ -10,17 +10,26 @@ auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts", features = ["files"] }
 gateway-kit = { path = "../../crates/gateway-kit" }
 model = { path = "../../crates/model" }
+streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
 webdav = { path = "../../crates/webdav" }
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

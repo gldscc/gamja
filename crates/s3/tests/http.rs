@@ -904,10 +904,104 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
 async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
-    let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
-    let policy = s3::Policy::from_json(json).unwrap();
+    let authz_store = Arc::new(
+        auth::authz::AuthzStore::new(
+            Arc::new(MemoryStateStore::default()),
+            Arc::new(MemoryStateStore::default()),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
+    authz_store
+        .put_resource_policy(
+            &auth::authz::ActorAuthority::root(),
+            auth::authz::UpsertResourcePolicyInput {
+                bucket: "test-bucket".into(),
+                authoring_namespace: "root".into(),
+                policy_json: json.into(),
+            },
+        )
+        .unwrap();
+    let authorizer = Arc::new(auth::authz::Authorizer::new(
+        authz_store,
+        Arc::new(contracts::QuarantineSet::default()),
+        Arc::new(auth::authz::DenialEmitter::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        120_000,
+        4096,
+    ));
+    let principal =
+        contracts::authz::Principal::authenticated(contracts::authz::AuthenticatedPrincipalSpec {
+            kind: contracts::authz::PrincipalKind::RoleSession,
+            arn: "arn:aws:sts::000000000000:assumed-role/test-role/http".into(),
+            namespace: "root".into(),
+            userid: "u1".into(),
+            role_name: Some("test-role".into()),
+            role_session_name: Some("http".into()),
+            source_identity: None,
+            issuer: None,
+            sub: None,
+            aud: Vec::new(),
+            tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            claims: BTreeMap::new(),
+            auth_method: contracts::authz::AuthMethod::SigV4,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: Some(ACCESS.into()),
+            service_account_id: None,
+            peer_node_id: None,
+        })
+        .unwrap();
+    struct HttpAuthzProvider {
+        authorizer: Arc<auth::authz::Authorizer>,
+        principal: contracts::authz::Principal,
+    }
+    #[async_trait::async_trait]
+    impl s3::CredentialProvider for HttpAuthzProvider {
+        async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
+            Ok((access_key == ACCESS).then(|| s3::SigningCredential {
+                secret_key: SECRET.into(),
+                session_token: None,
+                expires_at: None,
+                principal: "user:test-access".into(),
+            }))
+        }
+        async fn authorize(
+            &self,
+            access_key: &str,
+            session_token: Option<&str>,
+            action: &str,
+            resource: &str,
+        ) -> Result<bool> {
+            let ctx = s3::S3AuthContext::new(action, resource);
+            self.authorize_context(access_key, session_token, &ctx)
+                .await
+        }
+        async fn authorize_context(
+            &self,
+            access_key: &str,
+            _session_token: Option<&str>,
+            ctx: &s3::S3AuthContext<'_>,
+        ) -> Result<bool> {
+            if access_key != ACCESS {
+                return Ok(false);
+            }
+            ctx.with_authz_request(None, |req| self.authorizer.authorize(&self.principal, &req))
+                .map(|d| d.is_allow())
+        }
+    }
+    let provider = Arc::new(HttpAuthzProvider {
+        authorizer: Arc::clone(&authorizer),
+        principal,
+    });
     let srv = Running::start_cfg(store, dir.path(), |c| {
-        c.security.policies.insert(ACCESS.into(), policy);
+        c.security.authorizer = Some(authorizer);
+        c.security.credential_provider = Some(provider);
     })
     .await;
 

@@ -76,6 +76,7 @@ spec:
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}
+            {{- include "gamja.authzEnv" . | nindent 12 }}
           startupProbe:
             httpGet: {path: /readyz, port: metrics}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
@@ -103,6 +104,7 @@ spec:
               mountPath: /var/spool/gamja/registry
             - name: tmp
               mountPath: /tmp
+            {{- include "gamja.authzVolumeMount" . | nindent 12 }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
               mountPath: /etc/gamja/tls
@@ -121,6 +123,7 @@ spec:
           emptyDir: {sizeLimit: {{ .Values.registry.spoolSizeLimit | quote }}}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.authzVolume" . | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
         - name: direct-tls
           secret:

@@ -44,6 +44,28 @@ const fn default_multipart_uploads() -> usize {
 const fn default_multipart_ttl_secs() -> u64 {
     3600
 }
+const fn default_security_max_staleness_secs() -> u64 {
+    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
+}
+
+/// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzSettings {
+    #[serde(default)]
+    pub bootstrap_file: Option<PathBuf>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+}
+
+impl Default for AuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+        }
+    }
+}
 
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -167,6 +189,8 @@ pub struct S3GatewayConfig {
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub access: S3AuthAccessConfig,
+    #[serde(default)]
+    pub authz: AuthzSettings,
     #[serde(flatten)]
     pub limits: S3TransferLimits,
     #[serde(default = "default_work_dir")]
@@ -181,6 +205,8 @@ struct S3GatewayConfigWire {
     runtime: RuntimeLimits,
     #[serde(flatten)]
     access: S3AuthAccessConfig,
+    #[serde(default)]
+    authz: AuthzSettings,
     #[serde(flatten)]
     stream: TransferLimitsWire,
     #[serde(flatten)]
@@ -197,6 +223,7 @@ impl From<S3GatewayConfigWire> for S3GatewayConfig {
             base: w.base.into_base(default_bind()),
             runtime: w.runtime,
             access: w.access,
+            authz: w.authz,
             limits: w.limits.into_limits(w.stream),
             work_directory: w.work_directory,
         }
@@ -209,6 +236,7 @@ impl Default for S3GatewayConfig {
             base: BaseConfig::with_bind(default_bind()),
             runtime: RuntimeLimits::default(),
             access: S3AuthAccessConfig::default(),
+            authz: AuthzSettings::default(),
             limits: S3TransferLimits::default(),
             work_directory: default_work_dir(),
         }
@@ -224,7 +252,12 @@ impl S3GatewayConfig {
                 toml::from_str(text)
                     .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
-            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |base, cfg| {
+                resolve_relative_path(base, &mut cfg.work_directory);
+                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
+                    resolve_relative_path(base, bootstrap);
+                }
+            },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )
@@ -242,6 +275,14 @@ impl S3GatewayConfig {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
+        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
+            self.authz.bootstrap_file = Some(PathBuf::from(path));
+        }
+        env.set_parsed(
+            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+            &mut self.authz.security_max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
+        )?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.access.auth.public_origin,
@@ -288,6 +329,11 @@ impl S3GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.authz.security_max_staleness_secs == 0 {
+            return Err(Error::InvalidArgument(
+                "authz.security_max_staleness_secs must be positive".into(),
+            ));
+        }
         self.access.validate()?;
         self.limits.validate(BASE_SPEC.invalid_limits_err)?;
         self.runtime.validate(64, BASE_SPEC.invalid_limits_err)?;

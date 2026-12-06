@@ -1170,17 +1170,26 @@ name = "gamja-gw-webdav"
 version = "0.1.0"
 dependencies = [
  "auth",
+ "base64 0.22.1",
  "bytes",
  "contracts",
+ "ed25519-dalek",
  "gateway-kit",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
  "model",
  "serde",
  "serde_json",
+ "streaming",
  "tokio",
  "toml",
  "transport",
  "url",
  "webdav",
+ "zeroize",
 ]
 
 [[package]]
@@ -2785,6 +2794,7 @@ name = "s3"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "auth",
  "base64 0.22.1",
  "bytes",
  "constant_time_eq 0.6.2",
