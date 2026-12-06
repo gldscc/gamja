@@ -128,3 +128,83 @@ fn cached_locator_still_checks_each_manifest_item_length() {
             .is_none()
     );
 }
+
+#[test]
+fn inline_clone_pins_extents_with_zero_slab_reads_and_survives_source_release() -> Result<()> {
+    use bytes::Bytes;
+    use contracts::slab::SlabPort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReadSlab {
+        inner: Arc<dyn SlabPort>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl SlabPort for CountingReadSlab {
+        fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> {
+            self.inner.put_chunk(raw)
+        }
+        fn put_chunks(
+            &self,
+            chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
+        ) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_chunks(chunks)
+        }
+        fn put_stream_fastcdc(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_stream_fastcdc(input)
+        }
+        fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_aligned_frame(raw, frame_bytes)
+        }
+        fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+            self.inner.pin_extent(ptr)
+        }
+        fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_extent(ptr)
+        }
+        fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            self.reads.fetch_add(ptrs.len(), Ordering::Relaxed);
+            self.inner.get_extents_parallel(ptrs)
+        }
+        fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
+            self.inner.release_extent(ptr)
+        }
+        fn compact_eligible_slabs(&self) -> Result<contracts::slab::SlabCompactReport> {
+            self.inner.compact_eligible_slabs()
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(dir.path().join("inline_clone"), 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let base = NativeBlob::initialize(store.clone())?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counting: Arc<dyn SlabPort> = Arc::new(CountingReadSlab {
+        inner: base.slab().clone(),
+        reads: reads.clone(),
+    });
+    let blob = NativeBlob::open_with_slab(store.clone(), counting, base.fabric().cloned())?;
+
+    let dataset = DatasetId(15);
+    let body = vec![42u8; 4096];
+    let original = blob.prepare(dataset, OperationId(3), &mut &body[..])?;
+
+    let reads_before = reads.load(Ordering::Relaxed);
+    let mut tx = store.begin_write()?;
+    let cloned = blob.clone_receipt_in(&mut tx, &original)?;
+    tx.commit()?;
+    assert_eq!(reads.load(Ordering::Relaxed), reads_before);
+
+    let mut cursor = blob.manifest(&original)?;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        blob.slab().release_extent(&ptr.unwrap())?;
+    }
+    drop(cursor);
+
+    let mut actual = Vec::new();
+    blob.read_range(&cloned, 0, body.len() as u64, &mut actual)?;
+    assert_eq!(actual, body);
+    Ok(())
+}

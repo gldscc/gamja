@@ -449,6 +449,12 @@ mod tests {
         fn put_chunk(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
             self.0.put_chunk(raw)
         }
+        fn put_chunks(
+            &self,
+            chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
+        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+            self.0.put_chunks(chunks)
+        }
         fn put_stream_fastcdc(
             &self,
             input: &mut dyn std::io::Read,
@@ -461,6 +467,12 @@ mod tests {
             frame_bytes: usize,
         ) -> Result<Vec<contracts::slab::ExtentPtr>> {
             self.0.put_aligned_frame(raw, frame_bytes)
+        }
+        fn pin_extent(
+            &self,
+            ptr: &contracts::slab::ExtentPtr,
+        ) -> Result<contracts::slab::ExtentPtr> {
+            self.0.pin_extent(ptr)
         }
         fn get_extent(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
             self.1.fetch_add(1, Ordering::Relaxed);

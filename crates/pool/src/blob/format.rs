@@ -200,10 +200,11 @@ impl Block {
         out.extend_from_slice(&store_generation.to_be_bytes());
         for ptr in ptrs {
             ptr.validate()?;
-            let encoded = ptr.encode()?;
-            let len = model::binary::checked_u16_len(encoded.len(), "manifest_extent_ptr")?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&encoded);
+            let len_pos = out.len();
+            out.extend_from_slice(&[0u8; 2]);
+            let written = ptr.encode_into(&mut out)?;
+            let len = model::binary::checked_u16_len(written, "manifest_extent_ptr")?;
+            out[len_pos..len_pos + 2].copy_from_slice(&len.to_be_bytes());
         }
         Ok(out)
     }

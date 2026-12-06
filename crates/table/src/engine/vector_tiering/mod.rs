@@ -23,7 +23,11 @@ use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::TableId,
 };
-use model::{Error, Result, ShardedCounter, io};
+use model::{
+    Error, Result, ShardedCounter,
+    cdc::{GearTable, SuperFeatureSketch},
+    io,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -189,6 +193,19 @@ impl<'a> SlabCommitGuard<'a> {
         Ok(ptr)
     }
 
+    pub(crate) fn put_chunks(&mut self, slices: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
+        if slices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch: Vec<(&[u8], SuperFeatureSketch)> = slices
+            .iter()
+            .map(|&slice| (slice, GearTable::DEFAULT.sketch(slice)))
+            .collect();
+        let ptrs = self.slab.put_chunks(&batch)?;
+        self.committed_ptrs.extend_from_slice(&ptrs);
+        Ok(ptrs)
+    }
+
     pub(crate) fn disarm(mut self) {
         self.active = false;
     }
@@ -317,23 +334,48 @@ impl TableEngine {
         let mut replaced_ptrs = Vec::new();
 
         const RAW_VECS_PER_SLAB_CHUNK: usize = 2;
+        let raw_chunk_vecs = RAW_VECS_PER_SLAB_CHUNK as u32;
+        struct PendingSealList {
+            lid: PostingListId,
+            raw_count: usize,
+        }
+        let mut pending_payloads: Vec<Vec<u8>> =
+            Vec::with_capacity(to_seal.len().saturating_mul(2));
+        let mut pending_lists: Vec<PendingSealList> = Vec::with_capacity(to_seal.len());
+
         for &lid in &to_seal {
             let list = store_io::load_posting_list(&snap, table_id, vidx_id, lid)?;
             let encoded_codes = list.encode()?;
-            let mut raw_ptrs = Vec::new();
-            let raw_chunk_vecs = RAW_VECS_PER_SLAB_CHUNK as u32;
+            let mut raw_count = 0usize;
             if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
                 let raw_stride = list.raw_vecs.len() / list.record_ids.len();
                 let chunk_bytes = (RAW_VECS_PER_SLAB_CHUNK * raw_stride).max(raw_stride);
                 for slice in list.raw_vecs.chunks(chunk_bytes) {
                     sealed_bytes = sealed_bytes.saturating_add(slice.len() as u64);
-                    raw_ptrs.push(slab_guard.put_chunk(slice)?);
+                    pending_payloads.push(slice.to_vec());
+                    raw_count += 1;
                 }
             }
             sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
-            let posting_ptr = slab_guard.put_chunk(&encoded_codes)?;
+            pending_payloads.push(encoded_codes);
+            pending_lists.push(PendingSealList { lid, raw_count });
+        }
+
+        let slice_refs: Vec<&[u8]> = pending_payloads.iter().map(Vec::as_slice).collect();
+        let all_ptrs = slab_guard.put_chunks(&slice_refs)?;
+        let mut ptr_iter = all_ptrs.into_iter();
+        for pending in pending_lists {
+            let mut raw_ptrs = Vec::with_capacity(pending.raw_count);
+            for _ in 0..pending.raw_count {
+                raw_ptrs.push(ptr_iter.next().ok_or_else(|| {
+                    Error::backend_message("put_chunks returned fewer pointers than requested")
+                })?);
+            }
+            let posting_ptr = ptr_iter
+                .next()
+                .ok_or_else(|| Error::backend_message("put_chunks missing posting list pointer"))?;
             if let Some(prev) = lists.insert(
-                lid,
+                pending.lid,
                 ColdListExtent {
                     posting_ptr,
                     raw_chunk_vecs,

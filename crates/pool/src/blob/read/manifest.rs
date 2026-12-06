@@ -89,7 +89,7 @@ impl WholeDigest {
         }
     }
 
-    // The caller has already verified the decoded bytes against the locator hash.
+    // The caller has already verified the decoded bytes against the ExtentPtr content_id.
     pub(super) fn observe(&mut self, bytes: &[u8], chunk_hash: ChunkId) {
         if let Some(hash) = &mut self.streaming {
             hash.update(bytes);

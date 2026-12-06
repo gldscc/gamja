@@ -174,7 +174,7 @@ impl View {
             let memory = self.store.reserve_memory(retained)?;
             let object = row.object.clone();
             let body: Box<dyn ReadBody> = Box::new(ApprovedReadBody {
-                store: self.store.clone(),
+                blob: pool.blob.clone(),
                 snapshot,
                 row,
                 _head_memory: memory,
@@ -241,7 +241,7 @@ impl View {
         )?;
         let selected = self.filter_pending(&snapshot, selected)?;
         if let Some(row) = selected {
-            return read_installed(&self.store, &row, &snapshot, offset..end, output);
+            return read_installed(&pool.blob, &row, &snapshot, offset..end, output);
         }
         pool.blob
             .read_range_at(&snapshot, receipt, offset, length, output)
@@ -358,7 +358,7 @@ impl View {
     ) -> Result<ObjectInfo> {
         let (snapshot, selected) = self.capture(pool, dataset, key)?;
         if let Some(row) = selected {
-            read_installed(&self.store, &row, &snapshot, 0..row.object.size, output)?;
+            read_installed(&pool.blob, &row, &snapshot, 0..row.object.size, output)?;
             return Ok(row.object.clone());
         }
         let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
@@ -374,7 +374,7 @@ impl View {
 }
 
 struct ApprovedReadBody {
-    store: Arc<Store>,
+    blob: Arc<NativeBlob>,
     snapshot: Snapshot,
     row: Arc<Installed>,
     _head_memory: MemoryLease,
@@ -386,7 +386,7 @@ impl ReadBody for ApprovedReadBody {
             .checked_add(length)
             .filter(|&end| end <= self.row.object.size)
             .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
-        read_installed(&self.store, &self.row, &self.snapshot, offset..end, output)
+        read_installed(&self.blob, &self.row, &self.snapshot, offset..end, output)
     }
 
     fn supports_frames(&self) -> bool {
@@ -395,7 +395,7 @@ impl ReadBody for ApprovedReadBody {
 }
 
 fn read_installed(
-    store: &Store,
+    blob: &NativeBlob,
     row: &Installed,
     snapshot: &Snapshot,
     range: Range<u64>,
@@ -407,10 +407,9 @@ fn read_installed(
     if range.start == range.end {
         return Ok(());
     }
-    let _work = store.reserve_memory(crate::blob::READ_BYTES)?;
-    NativeBlob::read_journal(
+    let _work = blob.store().reserve_memory(model::cdc::MAX_BYTES + 4096)?;
+    blob.read_journal(
         receipt,
-        snapshot,
         &row.frames,
         range,
         |offset, bytes| {

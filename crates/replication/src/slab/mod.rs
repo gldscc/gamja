@@ -11,6 +11,7 @@
 //!   systematic read + hedged `crates/erasure` reconstruction.
 #![forbid(unsafe_code)]
 
+mod batch;
 pub mod cache;
 pub mod cas;
 pub mod codec;
@@ -29,7 +30,7 @@ pub mod transport;
 mod tests;
 
 pub use cache::{SlabCacheStats, SlabS3FifoCache};
-pub use cas::{CasIndex, CasRefGuard, CasState};
+pub use cas::{CasIndex, CasState};
 pub use codec::{
     ZstdCodecPool, compress_with_dictionary, decode_chunk_bytes, decompress_with_dictionary,
     encode_chunk, global_codec_pool, is_all_zero, should_try_compress,
@@ -40,10 +41,7 @@ pub use format::{
 };
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use reader::{SlabReadOptions, SlabReadStats, SlabReader};
-pub use slicer::{
-    ALIGNED_FRAME_4K, ALIGNED_FRAME_64K, slice_aligned_frames, slice_bytes_fastcdc,
-    slice_stream_fastcdc,
-};
+pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_64K, slice_aligned_frames};
 pub use store::{SlabFabric, SlabFabricConfig, SlabFabricStats};
 pub use stripe_writer::{SlabDirectory, SlabStripeRecord, write_packed_stripe};
 pub use topology::{SlabPlacementPlan, plan_slab_placement, select_erasure_profile};

@@ -8,14 +8,14 @@ use contracts::{
 };
 use model::{ChunkId, Error, Result};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Resolved placement and adaptive erasure profile for a slab segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabPlacementPlan {
     pub profile: SlabErasureProfile,
     pub write_quorum: usize,
-    pub location: SlabLocation,
+    pub location: Arc<SlabLocation>,
     pub targets: Vec<ReplicaTarget>,
 }
 
@@ -75,6 +75,17 @@ pub fn plan_slab_placement(
     if healthy_targets.is_empty() {
         return Err(Error::ResourceExhausted(
             "no healthy targets available for slab placement".into(),
+        ));
+    }
+    // Fail closed (`SF-35`): multi-node fault-tolerant clusters never downgrade below quorum to Single.
+    if fault_tolerance > 0 && all_nodes.len() >= 2 && healthy_nodes.len() <= fault_tolerance {
+        return Err(Error::ResourceExhausted(
+            format!(
+                "healthy slab nodes ({}) <= fault_tolerance ({}); failing closed to prevent Single downgrade",
+                healthy_nodes.len(),
+                fault_tolerance
+            )
+            .into(),
         ));
     }
 
@@ -157,12 +168,12 @@ pub fn plan_slab_placement(
             node_id: target.node.clone(),
         })
         .collect();
-    let location = SlabLocation {
+    let location = Arc::new(SlabLocation {
         slab_id,
         primary_shard_0_node: chosen[0].node.clone(),
         primary_shard_0_replica: chosen[0].replica.0,
         shards,
-    };
+    });
     Ok(SlabPlacementPlan {
         profile,
         write_quorum,

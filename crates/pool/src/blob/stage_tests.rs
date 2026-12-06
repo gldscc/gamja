@@ -265,18 +265,15 @@ fn multichunk_parallel_blake3_and_zstd_matches_sequential_encoding_byte_for_byte
     let ds = DatasetId(17);
 
     // Sequential per-chunk encoding baseline via Chunk::encode_input.
-    let mut seq_compressor = None;
     let mut seq_chunks = Vec::new();
-    super::slice_bytes(&data, |raw| {
+    model::cdc::slice_with_super_features(&data, model::cdc::FastCdcParams::DEFAULT, |raw, sk| {
         seq_chunks.push(super::encoded::Chunk::encode_input(
             None,
             super::encoded::RawInput::Borrowed(raw),
-            &mut seq_compressor,
-            &seq_store,
+            sk,
         )?);
         Ok(())
     })?;
-    drop(seq_compressor);
     assert!(
         seq_chunks.len() >= 4 && seq_chunks.len() <= 16,
         "expected 4..=16 chunks for parallel oneshot parity test, got {}",

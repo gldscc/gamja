@@ -1,6 +1,6 @@
 use super::{
     MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
-    batch::{self, release_extents, write_manifest},
+    batch::{release_extents, write_manifest},
     format::{SharedManifest, Stage, StageKind},
     keys, slice_stream,
     stage::transaction_stage,
@@ -97,16 +97,12 @@ impl NativeBlob {
             return Ok(Vec::new());
         }
         self.refresh_slab_capacity();
-        let mut ptrs = Vec::with_capacity(pending.len());
-        for raw in pending.drain(..) {
-            match self.inner.slab.put_chunk(&raw) {
-                Ok(ptr) => ptrs.push(ptr),
-                Err(err) => {
-                    batch::release_extents(self.inner.slab.as_ref(), &ptrs);
-                    return Err(err);
-                }
-            }
-        }
+        let batch: Vec<(&[u8], model::cdc::SuperFeatureSketch)> = pending
+            .iter()
+            .map(|raw| (raw.as_slice(), model::cdc::GearTable::DEFAULT.sketch(raw)))
+            .collect();
+        let ptrs = self.inner.slab.put_chunks(&batch)?;
+        pending.clear();
         Ok(ptrs)
     }
 

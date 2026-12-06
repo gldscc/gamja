@@ -125,9 +125,22 @@ impl TableWriteTx {
     }
 
     pub(crate) fn slab_put_chunk(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
-        let ptr = self.slab_port.put_chunk(raw)?;
-        self.pending_slab_commits.push(ptr);
-        Ok(ptr)
+        let mut ptrs = self.slab_put_chunks(&[raw])?;
+        ptrs.pop()
+            .ok_or_else(|| Error::backend_message("put_chunks returned empty result"))
+    }
+
+    pub(crate) fn slab_put_chunks(&mut self, slices: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
+        if slices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch: Vec<(&[u8], model::cdc::SuperFeatureSketch)> = slices
+            .iter()
+            .map(|&s| (s, model::cdc::GearTable::DEFAULT.sketch(s)))
+            .collect();
+        let ptrs = self.slab_port.put_chunks(&batch)?;
+        self.pending_slab_commits.extend_from_slice(&ptrs);
+        Ok(ptrs)
     }
 
     pub(crate) fn schedule_slab_release(&mut self, ptr: ExtentPtr) {
@@ -427,5 +440,31 @@ impl TableWriteTx {
                 value: val.as_slice(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod slab_batch_tests {
+    use super::*;
+    use crate::engine::local_slab::shared_arc_for_store;
+    use tempfile::TempDir;
+    use volume::{Limits, Store, device::Group};
+
+    #[test]
+    fn slab_put_chunks_tracks_pending_commits_and_releases_on_abort() -> Result<()> {
+        let dir = TempDir::new()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("wtx.img"), 64 << 20)?,
+            Limits::default(),
+        )?);
+        let slab = shared_arc_for_store(&store);
+        let snap = store.snapshot()?;
+        let mut tx = TableWriteTx::new(snap, slab.clone());
+        let ptrs = tx.slab_put_chunks(&[b"row-slice-a", b"row-slice-b"])?;
+        assert_eq!(ptrs.len(), 2);
+        assert_eq!(tx.pending_slab_commits.len(), 2);
+        drop(tx);
+        assert!(matches!(slab.get_extent(&ptrs[0]), Err(Error::NotFound)));
+        Ok(())
     }
 }

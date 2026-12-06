@@ -1,4 +1,8 @@
-use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, owned, range_end};
+use super::{
+    ManifestCursor, NativeBlob, READ_BYTES, READ_PREFETCH_WINDOW, WholeDigest,
+    collect_extent_window, owned, range_end,
+};
+use contracts::slab::ExtentPtr;
 use model::{AtomicPeak, CachePadded, Error, PreparedReceipt, Result};
 use std::{
     borrow::Borrow,
@@ -133,56 +137,54 @@ impl NativeBlob {
         let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
         let mut position = offset;
         while position < end {
-            // A producer credit is part of the same two queued/in-flight slots.
-            let mut credit = Some(sink.reserve_credit()?);
-            let (entry, ptr) = cursor
-                .next_extent()?
-                .ok_or_else(|| Error::corruption("native Manifest ended before requested range"))?;
-            let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
-            if chunk_end <= offset {
-                continue;
+            let window = collect_extent_window(
+                &mut cursor,
+                offset,
+                end,
+                position,
+                receipt.logical_bytes,
+                READ_PREFETCH_WINDOW,
+            )?;
+            let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
+            let fetched = self.inner.slab.get_extents_parallel(&ptrs)?;
+            for ((entry, ptr), slab_bytes) in window.into_iter().zip(fetched) {
+                // A producer credit is part of the same two queued/in-flight slots.
+                let mut credit = Some(sink.reserve_credit()?);
+                if slab_bytes.len() != ptr.raw_len as usize {
+                    return Err(Error::corruption("slab extent byte length mismatch"));
+                }
+                let raw = owned::wrap_slab(slab_bytes, scope.acquire());
+                self.inner
+                    .frame_reads
+                    .chunks
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .frame_reads
+                    .logical_bytes
+                    .fetch_add(raw.len() as u64, Ordering::Relaxed);
+                if let Some(digest) = &mut digest {
+                    digest.observe(&raw, model::ChunkId(ptr.content_id.0));
+                }
+                let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
+                let to = chunk_end.min(end);
+                if to == end
+                    && let Some(digest) = digest.take()
+                {
+                    digest.finish(&mut cursor)?;
+                }
+                let mut from = (position - entry.logical_offset) as usize;
+                let until = (to - entry.logical_offset) as usize;
+                while from < until {
+                    let token = match credit.take() {
+                        Some(token) => token,
+                        None => sink.reserve_credit()?,
+                    };
+                    let next = (from + sink.frame_bytes()).min(until);
+                    sink.push(token, raw.slice(from..next))?;
+                    from = next;
+                }
+                position = to;
             }
-            if entry.logical_offset > position {
-                return Err(Error::corruption("native Manifest has a range gap"));
-            }
-            let ptr = ptr.ok_or_else(|| Error::corruption("Manifest block lacks ExtentPtr"))?;
-            if ptr.raw_len != entry.logical_bytes {
-                return Err(Error::corruption("Manifest and slab extent lengths differ"));
-            }
-            let slab_bytes = self.inner.slab.get_extent(&ptr)?;
-            if slab_bytes.len() != ptr.raw_len as usize {
-                return Err(Error::corruption("slab extent byte length mismatch"));
-            }
-            let raw = owned::wrap_slab(slab_bytes, scope.acquire());
-            self.inner
-                .frame_reads
-                .chunks
-                .fetch_add(1, Ordering::Relaxed);
-            self.inner
-                .frame_reads
-                .logical_bytes
-                .fetch_add(raw.len() as u64, Ordering::Relaxed);
-            if let Some(digest) = &mut digest {
-                digest.observe(&raw, model::ChunkId(ptr.content_id.0));
-            }
-            let to = chunk_end.min(end);
-            if to == end
-                && let Some(digest) = digest.take()
-            {
-                digest.finish(&mut cursor)?;
-            }
-            let mut from = (position - entry.logical_offset) as usize;
-            let until = (to - entry.logical_offset) as usize;
-            while from < until {
-                let token = match credit.take() {
-                    Some(token) => token,
-                    None => sink.reserve_credit()?,
-                };
-                let next = (from + sink.frame_bytes()).min(until);
-                sink.push(token, raw.slice(from..next))?;
-                from = next;
-            }
-            position = to;
         }
         Ok(())
     }

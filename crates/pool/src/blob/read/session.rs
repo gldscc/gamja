@@ -27,11 +27,9 @@ impl NativeBlob {
             ));
         }
         let active = self.enter()?;
-        let memory = self.store().reserve_memory(if framed {
-            READ_BYTES
-        } else {
-            copy_scratch_bytes(receipt.logical_bytes)
-        })?;
+        let memory = self
+            .store()
+            .reserve_memory(if framed { READ_BYTES } else { 4096 })?;
         let manifest_memory = self.store().reserve_memory(4096)?;
         Ok(Box::new(PinnedBody {
             blob: self.clone(),

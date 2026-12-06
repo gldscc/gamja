@@ -21,20 +21,20 @@ pub use atomic::EncodedBlob;
 use contracts::{replication::ReplicaId, slab::SlabPort};
 pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
-use model::{CachePadded, DatasetId, Error, OperationId, Result, cdc::FastCdcParams};
+use model::{
+    CachePadded, DatasetId, Error, OperationId, Result,
+    cdc::{FastCdcParams, GearTable, slice_with_super_features},
+};
 use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
-use replication::slab::{
-    LocalSlabTransport, SlabFabric, SlabFabricConfig, slice_bytes_fastcdc, slice_stream_fastcdc,
-};
+use replication::slab::{LocalSlabTransport, SlabFabric, SlabFabricConfig};
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
 use std::{
-    collections::HashMap,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -44,8 +44,6 @@ pub const MAX_SMALL_BYTES: usize = contracts::MAX_BUFFERED_PUT_BYTES;
 pub const MAX_ATOMIC_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ATOMIC_BLOBS: usize = 32;
 pub(crate) const MAX_ATOMIC_CHUNKS: usize = 128;
-pub(crate) const BASE_WORK_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const CODEC_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -53,14 +51,11 @@ pub fn slice_bytes<'a>(
     input: &'a [u8],
     mut on_chunk: impl FnMut(&'a [u8]) -> Result<()>,
 ) -> Result<()> {
-    slice_bytes_fastcdc(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
+    slice_with_super_features(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
 }
 
-pub fn slice_stream(
-    input: &mut dyn Read,
-    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    slice_stream_fastcdc(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
+pub fn slice_stream(input: &mut dyn Read, on_chunk: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    GearTable::DEFAULT.stream_chunks(input, FastCdcParams::DEFAULT, on_chunk)
 }
 
 #[derive(Clone)]
@@ -73,45 +68,39 @@ pub(crate) struct Inner {
     pub slab: Arc<dyn SlabPort>,
     pub fabric: Option<Arc<SlabFabric>>,
     active: CachePadded<AtomicUsize>,
+    stream_prepares: CachePadded<AtomicUsize>,
     journal_reuses: CachePadded<AtomicUsize>,
-    stripes: [CachePadded<Mutex<()>>; 64],
+    in_flight: Mutex<Vec<(DatasetId, OperationId)>>,
 }
 
-type StoreBlobRegistry = parking_lot::RwLock<HashMap<[u8; 16], Vec<Weak<Inner>>>>;
-
-static STORE_BLOBS: OnceLock<StoreBlobRegistry> = OnceLock::new();
-
-fn store_blobs() -> &'static StoreBlobRegistry {
-    STORE_BLOBS.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+pub(crate) struct OperationStripeGuard {
+    inner: Arc<Inner>,
+    key: (DatasetId, OperationId),
 }
 
-impl Drop for Inner {
+impl Drop for OperationStripeGuard {
     fn drop(&mut self) {
-        let mut map = store_blobs().write();
-        if let Some(entries) = map.get_mut(&self.store.id()) {
-            entries.retain(|w| w.strong_count() > 0);
-            if entries.is_empty() {
-                map.remove(&self.store.id());
-            }
+        let mut guard = self.inner.in_flight.lock();
+        if let Some(pos) = guard.iter().position(|&k| k == self.key) {
+            guard.swap_remove(pos);
         }
     }
 }
 
-pub(crate) fn lookup_fabric_for_store(store_id: [u8; 16]) -> Option<Arc<SlabFabric>> {
-    let map = store_blobs().read();
-    let entries = map.get(&store_id)?;
-    entries
-        .iter()
-        .rev()
-        .filter_map(Weak::upgrade)
-        .find_map(|inner| inner.fabric.clone())
-}
 pub(crate) struct Active {
     inner: Arc<Inner>,
 }
 impl Drop for Active {
     fn drop(&mut self) {
         self.inner.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+pub(crate) struct PrepareGuard {
+    inner: Arc<Inner>,
+}
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        self.inner.stream_prepares.fetch_sub(1, Ordering::AcqRel);
     }
 }
 pub(crate) struct JournalReuseGuard {
@@ -122,7 +111,7 @@ impl Drop for JournalReuseGuard {
         self.inner.journal_reuses.fetch_sub(1, Ordering::AcqRel);
     }
 }
-fn default_slab_root(store: &Store) -> Result<PathBuf> {
+fn default_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
         && control.image
     {
@@ -130,12 +119,32 @@ fn default_slab_root(store: &Store) -> Result<PathBuf> {
         directory.push(".slab");
         return Ok(PathBuf::from(directory));
     }
-    Ok(std::env::temp_dir().join(format!("gamja-slab-{}", model::hex::encode(&store.id()))))
+    if let Some(dir) = approval_dir {
+        return Ok(dir.join("slabs"));
+    }
+    #[cfg(test)]
+    {
+        Ok(std::env::temp_dir().join(format!("gamja-slab-{}", model::hex::encode(&store.id()))))
+    }
+    #[cfg(not(test))]
+    {
+        Err(Error::InvalidArgument(
+            "local SlabFabric requires a file-backed Volume image or explicit approval directory"
+                .into(),
+        ))
+    }
 }
 
-fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
-    let root = default_slab_root(store)?;
+fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result<Arc<SlabFabric>> {
+    let root = default_slab_root(store, approval_dir)?;
     let transport = Arc::new(LocalSlabTransport::open(&root)?);
+    let capacity_bytes = store
+        .stats()?
+        .devices
+        .into_iter()
+        .map(|d| d.capacity)
+        .fold(0u64, u64::saturating_add)
+        .max(1);
     let target = placement::replication::ReplicaTarget {
         replica: ReplicaId(store.id()),
         pool: model::hex::encode(&store.id()),
@@ -143,7 +152,7 @@ fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
         zone: None,
         rack: None,
         backing_devices: Vec::new(),
-        capacity_bytes: 64 * 1024 * 1024 * 1024,
+        capacity_bytes,
         unavailable_bytes: 0,
         weight: 1,
         media_class: placement::MediaClass::Nvme,
@@ -163,7 +172,14 @@ fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
 
 impl NativeBlob {
     pub fn initialize(store: Arc<Store>) -> Result<Self> {
-        let fabric = default_local_slab(&store)?;
+        Self::initialize_with_approval_dir(store, None)
+    }
+
+    pub(crate) fn initialize_with_approval_dir(
+        store: Arc<Store>,
+        approval_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let fabric = default_local_slab(&store, approval_dir)?;
         let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
         Self::initialize_with_slab(store, slab, Some(fabric))
     }
@@ -203,7 +219,14 @@ impl NativeBlob {
     }
 
     pub fn open(store: Arc<Store>) -> Result<Self> {
-        let fabric = default_local_slab(&store)?;
+        Self::open_with_approval_dir(store, None)
+    }
+
+    pub(crate) fn open_with_approval_dir(
+        store: Arc<Store>,
+        approval_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let fabric = default_local_slab(&store, approval_dir)?;
         let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
         Self::open_with_slab(store, slab, Some(fabric))
     }
@@ -223,21 +246,16 @@ impl NativeBlob {
             return Err(Error::corruption("unsupported native Blob schema"));
         }
         drop(schema);
-        let store_id = store.id();
         let inner = Arc::new(Inner {
             frame_reads: Arc::new(read::FrameCounters::default()),
             store,
             slab,
             fabric,
             active: CachePadded::new(AtomicUsize::new(0)),
+            stream_prepares: CachePadded::new(AtomicUsize::new(0)),
             journal_reuses: CachePadded::new(AtomicUsize::new(0)),
-            stripes: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+            in_flight: Mutex::new(Vec::new()),
         });
-        store_blobs()
-            .write()
-            .entry(store_id)
-            .or_default()
-            .push(Arc::downgrade(&inner));
         Ok(Self { inner })
     }
 
@@ -262,13 +280,37 @@ impl NativeBlob {
         }
     }
     pub(crate) fn enter(&self) -> Result<Active> {
+        const MAX_CONCURRENT_OPERATIONS: usize = 64;
         self.inner
             .active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                if n < 4 { Some(n + 1) } else { None }
+                if n < MAX_CONCURRENT_OPERATIONS {
+                    Some(n + 1)
+                } else {
+                    None
+                }
             })
             .map_err(|_| Error::ResourceExhausted("native Blob operation limit reached".into()))?;
         Ok(Active {
+            inner: self.inner.clone(),
+        })
+    }
+
+    pub(crate) fn enter_prepare(&self) -> Result<PrepareGuard> {
+        const MAX_CONCURRENT_PREPARES: usize = 4;
+        self.inner
+            .stream_prepares
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n < MAX_CONCURRENT_PREPARES {
+                    Some(n + 1)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| {
+                Error::ResourceExhausted("native Blob stream prepare limit reached".into())
+            })?;
+        Ok(PrepareGuard {
             inner: self.inner.clone(),
         })
     }
@@ -276,11 +318,20 @@ impl NativeBlob {
         &self,
         dataset: DatasetId,
         operation: OperationId,
-    ) -> Result<parking_lot::MutexGuard<'_, ()>> {
-        let index = ((dataset.0 as usize) ^ (operation.0 as usize)) % self.inner.stripes.len();
-        self.inner.stripes[index]
-            .try_lock()
-            .ok_or_else(|| Error::ResourceExhausted("native Blob operation stripe is busy".into()))
+    ) -> Result<OperationStripeGuard> {
+        let key = (dataset, operation);
+        let mut guard = self.inner.in_flight.lock();
+        if guard.contains(&key) {
+            return Err(Error::ResourceExhausted(
+                "native Blob operation stripe is busy".into(),
+            ));
+        }
+        guard.push(key);
+        drop(guard);
+        Ok(OperationStripeGuard {
+            inner: self.inner.clone(),
+            key,
+        })
     }
 
     pub fn refresh_slab_capacity(&self) {
@@ -297,11 +348,6 @@ mod stripe_padding_tests {
     #[test]
     fn native_blob_stripes_counters_and_stack_keys_preserve_layout_invariants() {
         assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<()>>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
-        assert_eq!(
             std::mem::align_of::<read::FrameCounters>(),
             model::CACHE_LINE_ALIGN
         );
@@ -316,5 +362,14 @@ mod stripe_padding_tests {
         assert_eq!(&inclusive[..full.len()], &full);
         assert_eq!(inclusive[full.len()], 0);
         assert_eq!(keys::offset(&full, &prefix).unwrap(), 16384);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = volume::Store::new(
+            volume::device::Group::create_image(dir.path().join("blob.img"), 64 << 20).unwrap(),
+            volume::Limits::default(),
+        )
+        .unwrap();
+        let derived = default_slab_root(&store, Some(dir.path())).unwrap();
+        assert!(derived.to_string_lossy().ends_with(".slab"));
     }
 }

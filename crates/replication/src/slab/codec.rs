@@ -3,12 +3,19 @@
 #![forbid(unsafe_code)]
 
 use bytes::Bytes;
-use contracts::slab::{DeltaBasePtr, MAX_SLAB_CHUNK_BYTES, SlabCodec};
-use model::{CachePadded, Error, Result, cache::ClockCache, cdc::SuperFeatureSketch};
-use parking_lot::{Mutex, RwLock};
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU8, AtomicUsize, Ordering},
+use contracts::slab::{DeltaBasePtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabId};
+use model::{
+    CachePadded, Error, Result,
+    cache::{ClockCache, ShardedCache},
+    cdc::SuperFeatureSketch,
+};
+use parking_lot::Mutex;
+use std::{
+    fmt,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
 };
 
 const POOL_SHARDS: usize = 8;
@@ -235,15 +242,11 @@ impl PooledCompressor<'_> {
             .state
             .as_mut()
             .ok_or_else(|| Error::InvalidArgument("pooled compressor already returned".into()))?;
-        state.output.clear();
-        state
-            .output
-            .try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
+        let mut out = Vec::new();
+        out.try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
             .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
-        state
-            .context
-            .compress_to_buffer(source, &mut state.output)?;
-        Ok(state.output.clone())
+        state.context.compress_to_buffer(source, &mut out)?;
+        Ok(out)
     }
 
     pub fn encode_slice<'b>(&'b mut self, source: &'b [u8]) -> Result<(bool, &'b [u8])> {
@@ -335,6 +338,17 @@ pub fn compress_with_dictionary(source: &[u8], dict_base: &[u8]) -> Result<Vec<u
     Ok(out)
 }
 
+fn compress_with_prepared_dictionary(
+    source: &[u8],
+    dict: &zstd::dict::EncoderDictionary<'static>,
+) -> Result<Vec<u8>> {
+    let mut comp = zstd::bulk::Compressor::with_prepared_dictionary(dict)?;
+    let bound = zstd::zstd_safe::compress_bound(source.len());
+    let mut out = Vec::with_capacity(bound);
+    comp.compress_to_buffer(source, &mut out)?;
+    Ok(out)
+}
+
 /// Decompress a `Depth-1` delta payload using `dict_base` as the Zstd dictionary.
 pub fn decompress_with_dictionary(
     delta_bytes: &[u8],
@@ -356,16 +370,49 @@ pub fn decompress_with_dictionary(
     Ok(out)
 }
 
-/// Immutable base candidate stored in the bounded Super-Feature `ClockCache`.
-#[derive(Clone, Debug)]
+/// Immutable base candidate stored in the bounded sharded Super-Feature `ShardedCache`
+/// with lazily prepared `EncoderDictionary` / `DecoderDictionary`.
 pub struct SuperFeatureBase {
     pub ptr: DeltaBasePtr,
     pub raw_bytes: Bytes,
+    enc_dict: OnceLock<zstd::dict::EncoderDictionary<'static>>,
+    dec_dict: OnceLock<zstd::dict::DecoderDictionary<'static>>,
 }
 
-/// Bounded `model::cache::ClockCache` indexing `(feature_group, super_feature)` -> immutable base.
+impl fmt::Debug for SuperFeatureBase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SuperFeatureBase")
+            .field("ptr", &self.ptr)
+            .field("raw_len", &self.raw_bytes.len())
+            .finish()
+    }
+}
+
+impl SuperFeatureBase {
+    fn new(ptr: DeltaBasePtr, raw_bytes: Bytes) -> Self {
+        Self {
+            ptr,
+            raw_bytes,
+            enc_dict: OnceLock::new(),
+            dec_dict: OnceLock::new(),
+        }
+    }
+
+    pub fn encoder_dict(&self) -> &zstd::dict::EncoderDictionary<'static> {
+        self.enc_dict
+            .get_or_init(|| zstd::dict::EncoderDictionary::copy(&self.raw_bytes, 1))
+    }
+
+    pub fn decoder_dict(&self) -> &zstd::dict::DecoderDictionary<'static> {
+        self.dec_dict
+            .get_or_init(|| zstd::dict::DecoderDictionary::copy(&self.raw_bytes))
+    }
+}
+
+/// Bounded 16-shard [`ShardedCache`] indexing `(feature_group, super_feature)` -> immutable base.
 pub struct SuperFeatureIndex {
-    cache: RwLock<ClockCache<(u8, u64), Arc<SuperFeatureBase>>>,
+    cache: ShardedCache<(u8, u64), Arc<SuperFeatureBase>>,
+    slab_keys: Mutex<ClockCache<SlabId, Vec<(u8, u64)>>>,
 }
 
 impl Default for SuperFeatureIndex {
@@ -377,7 +424,8 @@ impl Default for SuperFeatureIndex {
 impl SuperFeatureIndex {
     pub fn new(capacity: usize) -> Self {
         Self {
-            cache: RwLock::new(ClockCache::new(capacity.max(3))),
+            cache: ShardedCache::new(capacity.max(3)),
+            slab_keys: Mutex::new(ClockCache::new(64)),
         }
     }
 
@@ -386,10 +434,9 @@ impl SuperFeatureIndex {
         if sketch == SuperFeatureSketch::ZERO {
             return None;
         }
-        let cache = self.cache.read();
         for (idx, &sf) in sketch.as_array().iter().enumerate() {
-            if let Some(hit) = cache.get(&(idx as u8, sf)) {
-                return Some(Arc::clone(hit));
+            if let Some(hit) = self.cache.get(&(idx as u8, sf)) {
+                return Some(hit);
             }
         }
         None
@@ -402,17 +449,42 @@ impl SuperFeatureIndex {
         if sketch == SuperFeatureSketch::ZERO {
             return;
         }
-        let entry = Arc::new(SuperFeatureBase { ptr, raw_bytes });
-        let mut cache = self.cache.write();
-        for (idx, &sf) in sketch.as_array().iter().enumerate() {
-            cache.insert((idx as u8, sf), Arc::clone(&entry));
+        let entry = Arc::new(SuperFeatureBase::new(ptr, raw_bytes));
+        let arr = sketch.as_array();
+        for (idx, &sf) in arr.iter().enumerate() {
+            self.cache.insert((idx as u8, sf), Arc::clone(&entry));
+        }
+        let mut keys_guard = self.slab_keys.lock();
+        if let Some(vec) = keys_guard.get(&ptr.slab_id).cloned() {
+            let mut next = vec;
+            for (idx, &sf) in arr.iter().enumerate() {
+                next.push((idx as u8, sf));
+            }
+            keys_guard.insert(ptr.slab_id, next);
+        } else {
+            let next: Vec<(u8, u64)> = arr
+                .iter()
+                .enumerate()
+                .map(|(idx, &sf)| (idx as u8, sf))
+                .collect();
+            keys_guard.insert(ptr.slab_id, next);
         }
     }
 
     /// Evict stale base entries when a slab begins draining.
-    pub fn invalidate_slab(&self, slab_id: contracts::slab::SlabId) {
-        let mut cache = self.cache.write();
-        cache.retain(|_, base| base.ptr.slab_id != slab_id);
+    pub fn invalidate_slab(&self, slab_id: SlabId) {
+        let keys = self.slab_keys.lock().remove(&slab_id);
+        if let Some(keys) = keys {
+            for key in keys {
+                if self
+                    .cache
+                    .get(&key)
+                    .is_some_and(|base| base.ptr.slab_id == slab_id)
+                {
+                    self.cache.remove(&key);
+                }
+            }
+        }
     }
 }
 
@@ -430,6 +502,20 @@ pub enum EncodedChunk {
     },
 }
 
+fn payload_chunk(
+    codec: SlabCodec,
+    stored_bytes: Vec<u8>,
+    raw_len: u32,
+    delta_base: Option<DeltaBasePtr>,
+) -> EncodedChunk {
+    EncodedChunk::Payload {
+        codec,
+        stored_bytes,
+        raw_len,
+        delta_base,
+    }
+}
+
 /// Encode `raw` through Stage C (`Zero -> Entropy Gate -> Depth-1 Super-Feature Delta / Zstd -> Raw`).
 pub fn encode_chunk(
     raw: &[u8],
@@ -443,60 +529,50 @@ pub fn encode_chunk(
         .ok_or_else(|| {
             Error::InvalidArgument("chunk length must be 1..=MAX_SLAB_CHUNK_BYTES".into())
         })?;
-
     if is_all_zero(raw) {
         return Ok(EncodedChunk::Zero { raw_len });
     }
-
-    // 1. Check Depth-1 Super-Feature dictionary delta candidate first if present.
-    let base_hit = sf_index
-        .probe(sketch)
-        .filter(|candidate| can_use_base(&candidate.ptr));
-
-    let try_zstd = should_try_compress(raw) || base_hit.is_some();
-    if !try_zstd {
-        return Ok(EncodedChunk::Payload {
-            codec: SlabCodec::Raw,
-            stored_bytes: raw.to_vec(),
-            raw_len,
-            delta_base: None,
-        });
-    }
-
-    let standalone = {
-        let mut comp = global_codec_pool().checkout_compressor()?;
-        comp.compress(raw)?
-    };
-    let standalone_ok = standalone.len().saturating_mul(100) <= raw.len().saturating_mul(95);
-
-    if let Some(base) = base_hit {
-        let delta = compress_with_dictionary(raw, &base.raw_bytes)?;
-        let threshold = (standalone.len() / 4).max(1);
-        if delta.len() <= threshold && delta.len() < raw.len() {
-            return Ok(EncodedChunk::Payload {
-                codec: SlabCodec::ZstdDeltaDepth1,
-                stored_bytes: delta,
-                raw_len,
-                delta_base: Some(base.ptr),
-            });
+    let try_standalone = |input: &[u8]| -> Result<EncodedChunk> {
+        if !should_try_compress(input) {
+            return Ok(payload_chunk(SlabCodec::Raw, input.to_vec(), raw_len, None));
         }
+        let standalone = global_codec_pool().checkout_compressor()?.compress(input)?;
+        if standalone.len().saturating_mul(100) <= input.len().saturating_mul(95) {
+            Ok(payload_chunk(SlabCodec::Zstd, standalone, raw_len, None))
+        } else {
+            Ok(payload_chunk(SlabCodec::Raw, input.to_vec(), raw_len, None))
+        }
+    };
+    if let Some(base) = sf_index
+        .probe(sketch)
+        .filter(|candidate| can_use_base(&candidate.ptr))
+    {
+        let delta = compress_with_prepared_dictionary(raw, base.encoder_dict())?;
+        // Fast gate (`SF-4`): obvious `>= 5x` delta win skips redundant standalone Zstd.
+        if delta.len() <= (raw.len() / 5).max(1) && delta.len() < raw.len() {
+            return Ok(payload_chunk(
+                SlabCodec::ZstdDeltaDepth1,
+                delta,
+                raw_len,
+                Some(base.ptr),
+            ));
+        }
+        let standalone = try_standalone(raw)?;
+        let standalone_len = match &standalone {
+            EncodedChunk::Payload { stored_bytes, .. } => stored_bytes.len(),
+            EncodedChunk::Zero { .. } => 0,
+        };
+        if delta.len() <= (standalone_len / 4).max(1) && delta.len() < raw.len() {
+            return Ok(payload_chunk(
+                SlabCodec::ZstdDeltaDepth1,
+                delta,
+                raw_len,
+                Some(base.ptr),
+            ));
+        }
+        return Ok(standalone);
     }
-
-    if standalone_ok {
-        Ok(EncodedChunk::Payload {
-            codec: SlabCodec::Zstd,
-            stored_bytes: standalone,
-            raw_len,
-            delta_base: None,
-        })
-    } else {
-        Ok(EncodedChunk::Payload {
-            codec: SlabCodec::Raw,
-            stored_bytes: raw.to_vec(),
-            raw_len,
-            delta_base: None,
-        })
-    }
+    try_standalone(raw)
 }
 
 /// Decode `stored_bytes` using `codec` (and optional `base_raw` for `ZstdDeltaDepth1`).
