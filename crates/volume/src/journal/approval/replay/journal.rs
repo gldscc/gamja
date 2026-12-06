@@ -2,6 +2,7 @@
 
 use super::{
     ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus,
+    log::{durable_streams, log_end},
     merge::{Replay, checkpoint_key, decode_checkpoint_cursor, merge},
 };
 use crate::journal::{BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard, format::Cursor};
@@ -90,13 +91,7 @@ impl ApprovalJournal {
             ));
         }
         let snapshot = lanes[0].store.snapshot()?;
-        let lane0_seq = lanes[0].state()?.committed.sequence;
-        let lane1_seq = lanes[1].state()?.committed.sequence;
-        let visible = [lane0_seq, lane1_seq];
-        let mut streams = [
-            Replay::new(&lanes[0], visible[0])?,
-            Replay::new(&lanes[1], visible[1])?,
-        ];
+        let mut streams = durable_streams(&lanes)?;
         let key = checkpoint_key(&lanes);
         let (checkpoint_order, checkpoint_term) =
             decode_checkpoint_cursor(snapshot.get(&key)?.as_deref())?;
@@ -107,16 +102,24 @@ impl ApprovalJournal {
         }
         drop(snapshot);
         let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
-        let (_, last_replayed, last_replayed_term, _) =
+        // Replicated records above the checkpoint are not known to be committed after a
+        // restart: they stay durable but unprojected until commit is learned again.
+        let (_, last_replayed, _, ends) =
             merge(&mut streams, usize::MAX, |payload, record, decision| {
+                if decision.term != 0 && decision.order > checkpoint_order {
+                    return Ok(false);
+                }
                 apply(payload, record, decision).map(|()| true)
             })?;
+        let (last_order, last_term) = log_end(&lanes, (checkpoint_order, checkpoint_term))?;
+        let projected = checkpoint_order.max(last_replayed);
         Ok(Self {
             lanes,
             active: AtomicU8::new(0),
-            order: AtomicU64::new(checkpoint_order.max(last_replayed)),
-            term: AtomicU64::new(checkpoint_term.max(last_replayed_term)),
-            visible: visible.map(AtomicU64::new),
+            order: AtomicU64::new(last_order),
+            term: AtomicU64::new(last_term),
+            projected: AtomicU64::new(projected),
+            visible: ends.map(|cut| AtomicU64::new(cut.sequence)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
             checkpoint: Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
@@ -296,15 +299,17 @@ impl ApprovalJournal {
         Ok(())
     }
 
-    /// Report uncheckpointed record occupancy for each physical lane.
+    /// Report checkpointable (visible but uncheckpointed) record occupancy for each lane.
+    ///
+    /// Replicated records awaiting commit are excluded: no checkpoint can retire them, so
+    /// counting them would only wake the checkpoint worker into empty passes.
     pub fn pending_status(&self) -> Result<PendingStatus> {
         self.healthy()?;
         let mut lanes = [0usize; 2];
-        for (slot, shard) in lanes.iter_mut().zip(&self.lanes) {
+        for ((slot, shard), visible) in lanes.iter_mut().zip(&self.lanes).zip(&self.visible) {
             let state = shard.state()?;
-            let pending = state
-                .committed
-                .sequence
+            let pending = visible
+                .load(Ordering::Acquire)
                 .checked_sub(state.checkpointed.sequence)
                 .ok_or_else(|| {
                     Error::Corruption(

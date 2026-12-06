@@ -30,8 +30,9 @@ pub(crate) fn encode_batch_body_header(
     buf[24..40].copy_from_slice(&batch.leader.0);
     buf[40..48].copy_from_slice(&batch.prev_order.to_le_bytes());
     buf[48..56].copy_from_slice(&batch.prev_term.0.to_le_bytes());
-    buf[56..64].copy_from_slice(&batch.leader_commit.to_le_bytes());
-    buf[64..66].copy_from_slice(&entry_count.to_le_bytes());
+    buf[56..64].copy_from_slice(&batch.entry_term.0.to_le_bytes());
+    buf[64..72].copy_from_slice(&batch.leader_commit.to_le_bytes());
+    buf[72..74].copy_from_slice(&entry_count.to_le_bytes());
     Ok(buf)
 }
 
@@ -210,6 +211,7 @@ pub(crate) fn read_batch_body(
     let leader = ReplicaId(cur.read_bytes()?);
     let prev_order = cur.read_u64_le()?;
     let prev_term = AuthorityTerm(cur.read_u64_le()?);
+    let entry_term = AuthorityTerm(cur.read_u64_le()?);
     let leader_commit = cur.read_u64_le()?;
     let entry_count = cur.read_u16_le()? as usize;
 
@@ -300,6 +302,7 @@ pub(crate) fn read_batch_body(
         leader,
         prev_order,
         prev_term,
+        entry_term,
         leader_commit,
         entries,
     };
@@ -328,6 +331,7 @@ mod tests {
             leader: ReplicaId([2u8; 16]),
             prev_order: 0,
             prev_term: AuthorityTerm(0),
+            entry_term: AuthorityTerm(1),
             leader_commit: 0,
             entries: vec![entry; usize::from(u16::MAX) + 1],
         };

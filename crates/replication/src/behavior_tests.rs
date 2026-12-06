@@ -1,14 +1,14 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{
-    CatchupLog, Clock, ClusterSnapshot, DEFAULT_MAX_CATCHUP_BYTES, DEFAULT_ORPHAN_DELETE_GRACE_MS,
-    ErasureReader, LocalShardStore, OrphanReason, OrphanShardGc, OrphanShardGcConfig,
-    PendingShardDelete, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, SegmentSealer,
-    SelfHealer,
+    ApprovalApplyPort, Clock, ClusterSnapshot, DEFAULT_ORPHAN_DELETE_GRACE_MS, ErasureReader,
+    LocalShardStore, OrphanReason, OrphanShardGc, OrphanShardGcConfig, PendingShardDelete,
+    QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, SegmentSealer, SelfHealer,
     test_support::{
-        ManualClock, ShardCluster, create_store, dummy_batch, flip_bit_on_disk, grp_id,
+        ManualClock, ShardCluster, create_store, dummy_batch, flip_bit_on_disk, grp_id, memory_log,
         pattern_bytes, rep_id, seg_id,
     },
 };
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, BrakeReason, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica,
     ReadFenceReply, ReadFenceRequest, ReconcilePolicy, ReplicaId, ReplicateReply, ReplicatedBatch,
@@ -51,6 +51,13 @@ fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()>
             Ok(ReadFenceReply::Confirmed {
                 term: req.term,
                 durable_order: 0,
+                durable_term: AuthorityTerm::ZERO,
+            })
+        }
+        fn request_vote(&self, req: VoteRequest) -> Result<VoteReply> {
+            Ok(VoteReply {
+                term: req.term,
+                granted: false,
             })
         }
         fn fetch_log(&self, _: FetchLogRequest) -> Result<FetchLogReply> {
@@ -62,11 +69,7 @@ fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()>
     let group = grp_id(7);
     let store = create_store(dir.path(), "block.img", 128 << 20, Limits::default())?;
     let state = Arc::new(ReplState::new(store.clone()));
-    let log = Arc::new(CatchupLog::open(
-        dir.path().join("clog"),
-        store,
-        DEFAULT_MAX_CATCHUP_BYTES,
-    )?);
+    let (journal, log) = memory_log(&dir.path().join("clog"), store, group, rep_id(1))?;
     let entered = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let peer = Arc::new(BlockingPeer {
@@ -83,12 +86,21 @@ fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()>
         }],
         state,
         log,
-        0,
-        AuthorityTerm::ZERO,
     )?;
 
     let coord_bg = coord.clone();
     let batch = dummy_batch(group, 1, 1, 0, bytes::Bytes::from_static(b"in-flight"));
+    // As the Pool runtime does, the primary holds the entry durably before replicating it.
+    let held = &batch.entries[0];
+    journal.append_replicated_batch(&[volume::journal::approval::ReplicatedRecord {
+        order: held.order,
+        epoch: held.epoch,
+        term: 1,
+        origin_incarnation: held.origin_incarnation,
+        origin_sequence: held.origin_sequence,
+        mutation: &held.mutation,
+        payload: &held.payload,
+    }])?;
     let handle = thread::spawn(move || coord_bg.replicate_batch(batch));
     {
         let mut flag = entered.0.lock().unwrap();

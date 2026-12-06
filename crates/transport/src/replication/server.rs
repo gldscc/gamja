@@ -39,6 +39,14 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
             };
             fetch_log(request, quorum, state).await
         }
+        repl_wire::PATH_QUORUM_VOTE => {
+            let Some(quorum) = state.services.replication.quorum.clone() else {
+                return reply_error(Error::InvalidArgument(
+                    "replication listener does not serve Tier 1 quorum".into(),
+                ));
+            };
+            request_vote(request, quorum, state).await
+        }
         repl_wire::PATH_SHARD_PUT => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
@@ -137,6 +145,24 @@ async fn read_fence(
         d.finish()?;
         let reply = quorum.read_fence(req)?;
         repl_wire::encode_read_fence_reply(reply)
+    })
+    .await
+}
+
+async fn request_vote(
+    request: RpcRequest,
+    quorum: Arc<dyn QuorumReplica>,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+        let (cmd, mut d) = Decoder::request(bytes)?;
+        if cmd != repl_wire::CMD_REQUEST_VOTE {
+            return Err(Error::InvalidArgument("invalid RequestVote command".into()));
+        }
+        let req = repl_wire::decode_vote_request(&mut d)?;
+        d.finish()?;
+        let reply = quorum.request_vote(req)?;
+        repl_wire::encode_vote_reply(reply)
     })
     .await
 }

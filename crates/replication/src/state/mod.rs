@@ -36,7 +36,7 @@ pub const MANIFEST_MUTATION_MAGIC: &[u8; 4] =
 pub const MANIFEST_MUTATION_BYTES: usize = 4 + 16 + 8 + 1;
 pub const META_CODEC_MAGIC: &[u8; 4] = &model::binary::Magic::ReplicationMeta.as_4();
 pub const META_BINARY_BYTES: usize =
-    4 + 2 + 16 + 16 + 8 + 8 + 8 + model::binary::BLAKE3_TRAILER_LEN;
+    4 + 2 + 16 + 16 + 8 + 8 + 8 + 16 + model::binary::BLAKE3_TRAILER_LEN;
 pub const MANIFEST_CODEC_MAGIC: &[u8; 4] = &model::binary::Magic::ReplicationManifest.as_4();
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MANIFEST_SCAN_LIMIT: usize = 1024;
@@ -111,10 +111,26 @@ pub struct ReplMeta {
     pub committed_order: u64,
     /// Authority term of `committed_order` (`ZERO` iff `committed_order == 0`).
     pub committed_term: AuthorityTerm,
+    /// The single candidate this replica granted leadership of `current_term` to (itself when it
+    /// claimed the term). Cleared whenever `current_term` advances; never reassigned within a term,
+    /// so at most one candidate can gather a quorum of grants per term.
+    pub voted_for: Option<ReplicaId>,
 }
 
 impl ReplMeta {
-    pub const VERSION: u16 = 1;
+    pub const VERSION: u16 = 2;
+
+    /// Advance `current_term` to `term` if strictly higher, clearing the per-term vote.
+    /// Returns whether the term changed.
+    pub(crate) fn observe_term(&mut self, term: AuthorityTerm) -> bool {
+        if term > self.current_term {
+            self.current_term = term;
+            self.voted_for = None;
+            true
+        } else {
+            false
+        }
+    }
 
     pub fn validate(&self) -> Result<()> {
         if self.version != Self::VERSION {
@@ -124,7 +140,11 @@ impl ReplMeta {
         }
         self.group.validate()?;
         self.replica.validate()?;
-        if (self.committed_order == 0) != (self.committed_term == AuthorityTerm::ZERO)
+        if let Some(candidate) = self.voted_for {
+            candidate.validate()?;
+        }
+        if (self.voted_for.is_some() && self.current_term == AuthorityTerm::ZERO)
+            || (self.committed_order == 0) != (self.committed_term == AuthorityTerm::ZERO)
             || self.committed_term > self.current_term
         {
             return Err(Error::Corruption(

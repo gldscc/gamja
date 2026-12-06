@@ -110,6 +110,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
             term: AuthorityTerm(6),
             leader: peer,
             leader_commit: 0,
+            leader_commit_term: AuthorityTerm::ZERO,
             leader_addr: paddr.to_string()
         })
         .is_err()
@@ -236,6 +237,7 @@ impl PeerRpcTransport for ScriptedPeerTransport {
             Ok(ConsensusHeartbeatReply {
                 term: hb.term,
                 durable_order: hb.leader_commit,
+                durable_term: hb.leader_commit_term,
             })
         } else {
             Err(Error::ResourceExhausted("peer unreachable".into()))
@@ -302,14 +304,14 @@ fn failed_quorum_replication_steps_down_and_preserves_raft_log_matching() {
 
     // Uncommitted (term=3, order=1) MUST remain intact (never truncated while leader).
     assert_eq!(eng.store().last_log_cursor(), (1, AuthorityTerm(3)));
-    let (_, batches, _) = eng.store().fetch_batches_after(0, 8, 1024 * 1024);
+    let batches = eng.store().fetch_batches_after(0, 8, 1024 * 1024).unwrap();
     assert_eq!(batches.len(), 1);
     let original_digest = batches[0].batch_digest();
 
     // A follow-up proposal cannot reuse (term=3, order=1) with a different command.
     let err2 = eng.propose(ControllerCommand::Noop).unwrap_err();
     assert!(matches!(err2, ProposeError::NotLeader(_)));
-    let (_, batches_after, _) = eng.store().fetch_batches_after(0, 8, 1024 * 1024);
+    let batches_after = eng.store().fetch_batches_after(0, 8, 1024 * 1024).unwrap();
     assert_eq!(batches_after.len(), 1);
     assert_eq!(batches_after[0].batch_digest(), original_digest);
 
@@ -418,6 +420,7 @@ impl PeerRpcTransport for BlockingPeerTransport {
         Ok(ConsensusHeartbeatReply {
             term: hb.term,
             durable_order: hb.leader_commit,
+            durable_term: hb.leader_commit_term,
         })
     }
 
@@ -462,7 +465,7 @@ fn stalled_peer_cannot_accumulate_concurrent_rpcs_or_threads() {
     // Flood proposals, commit heartbeats, leader heartbeats, and vote dispatches while peer 3 stays blackholed.
     for order in 2..=25u64 {
         eng.propose(ControllerCommand::Noop).unwrap();
-        eng.fire_commit_heartbeat(AuthorityTerm(1), order);
+        eng.fire_commit_heartbeat(AuthorityTerm(1), order, AuthorityTerm(1));
     }
     let _vote_rx = eng.dispatcher.dispatch_vote(
         VoteRequest {
@@ -685,4 +688,154 @@ fn adaptive_group_commit_linger_skips_idle_and_batches_under_concurrency() {
         "expected concurrent proposals ({total_proposals}) to coalesce into fewer Raft batches ({committed_batches})"
     );
     eng.shutdown();
+}
+
+/// Routes leader replication straight into an in-process follower store.
+struct StoreBackedTransport {
+    follower: Arc<ControllerStore>,
+}
+
+impl PeerRpcTransport for StoreBackedTransport {
+    fn request_vote(
+        &self,
+        _peer: &ControllerPeerConfig,
+        _req: &VoteRequest,
+        _timeout: Duration,
+    ) -> Result<VoteReply> {
+        Err(Error::ResourceExhausted(
+            "vote not routed in this test".into(),
+        ))
+    }
+
+    fn heartbeat(
+        &self,
+        _peer: &ControllerPeerConfig,
+        _hb: &ConsensusHeartbeat,
+        _timeout: Duration,
+    ) -> Result<ConsensusHeartbeatReply> {
+        Err(Error::ResourceExhausted(
+            "heartbeat not routed in this test".into(),
+        ))
+    }
+
+    fn replicate_batch(
+        &self,
+        _peer: &ControllerPeerConfig,
+        batch: &ReplicatedBatch,
+        _timeout: Duration,
+    ) -> Result<ReplicateReply> {
+        self.follower.handle_replicate_batch(batch)
+    }
+}
+
+/// B1: a follower whose last entry has the leader's length but a deposed term (equal-length
+/// divergent tail) is repaired by the leader's heartbeat-driven catch-up, durably across restart.
+#[test]
+fn heartbeat_repair_replaces_equal_length_divergent_tail_durably() {
+    use super::peers::{CatchUpTask, LeaderEnvelope, catch_up_peer, repair_from};
+
+    let gid = ReplicaGroupId([12; 16]);
+    let (t1, t2) = (AuthorityTerm(1), AuthorityTerm(2));
+    let (old_id, new_id) = (ReplicaId([1; 16]), ReplicaId([3; 16]));
+    let (old_dir, follower_dir, new_dir) =
+        (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let old = ControllerStore::open(old_dir.path(), gid, old_id).unwrap();
+    let follower =
+        Arc::new(ControllerStore::open(follower_dir.path(), gid, ReplicaId([2; 16])).unwrap());
+    let new = ControllerStore::open(new_dir.path(), gid, new_id).unwrap();
+
+    // Term 1: the old leader ships orders 1 and 2; only order 1 commits.
+    old.persist_term_and_vote(1, Some(old_id)).unwrap();
+    let b1 = old
+        .stage_leader_batch(t1, &ControllerCommand::Noop)
+        .unwrap();
+    old.apply_committed_up_to(1).unwrap();
+    let b2 = old
+        .stage_leader_batch(t1, &ControllerCommand::Noop)
+        .unwrap();
+    for b in [&b1, &b2] {
+        follower.handle_replicate_batch(b).unwrap();
+    }
+    new.handle_replicate_batch(&b1).unwrap();
+
+    // Term 2: the new leader commits its own order 2.
+    new.persist_term_and_vote(2, Some(new_id)).unwrap();
+    new.stage_leader_batch(t2, &ControllerCommand::Noop)
+        .unwrap();
+    new.apply_committed_up_to(2).unwrap();
+    let (leader_last, _) = new.last_log_cursor();
+    let (leader_commit, leader_commit_term) = new.commit_cursor().unwrap();
+    assert_eq!((leader_last, leader_commit, leader_commit_term), (2, 2, t2));
+
+    // The follower's heartbeat cursor (2, term 1) is as long as the leader log but diverges.
+    let (durable_order, durable_term) = follower.last_log_cursor();
+    assert_eq!((durable_order, durable_term), (2, t1));
+    assert!(
+        follower
+            .commit_matching(leader_commit, leader_commit_term)
+            .unwrap()
+            .is_empty()
+    );
+    let from_order = repair_from(&new, leader_last, durable_order, durable_term)
+        .expect("equal-length divergent follower must be repaired");
+    assert_eq!(from_order, 1);
+
+    let transport = StoreBackedTransport {
+        follower: Arc::clone(&follower),
+    };
+    catch_up_peer(
+        &peer_cfg(2),
+        &transport,
+        &new,
+        &CatchUpTask {
+            from_order,
+            envelope: LeaderEnvelope {
+                term: t2,
+                leader: new_id,
+                leader_commit,
+            },
+        },
+        &|| false,
+    );
+    assert_eq!(follower.last_log_cursor(), (2, t2));
+    assert_eq!(follower.raft_meta().committed_order, 2);
+
+    // The repaired, committed log survives a crash/restart.
+    drop(transport);
+    drop(
+        Arc::try_unwrap(follower)
+            .ok()
+            .expect("sole follower handle"),
+    );
+    let reopened = ControllerStore::open(follower_dir.path(), gid, ReplicaId([2; 16])).unwrap();
+    assert_eq!(reopened.last_log_cursor(), (2, t2));
+    assert_eq!(reopened.raft_meta().committed_order, 2);
+    assert!(
+        reopened
+            .log_matches(leader_commit, leader_commit_term)
+            .unwrap()
+    );
+}
+
+/// Repair start points: behind-and-matching resumes at the cursor, in-sync needs nothing, and a
+/// longer unverified tail is left for the leader's next entry to replace.
+#[test]
+fn repair_from_classifies_follower_cursor_against_leader_log() {
+    use super::peers::repair_from;
+
+    let dir = tempdir().unwrap();
+    let id = ReplicaId([1; 16]);
+    let leader = ControllerStore::open(dir.path(), ReplicaGroupId([13; 16]), id).unwrap();
+    leader.persist_term_and_vote(1, Some(id)).unwrap();
+    for _ in 0..3 {
+        leader
+            .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Noop)
+            .unwrap();
+    }
+    let t1 = AuthorityTerm(1);
+    assert_eq!(repair_from(&leader, 3, 1, t1), Some(1));
+    assert_eq!(repair_from(&leader, 3, 0, AuthorityTerm::ZERO), Some(0));
+    assert_eq!(repair_from(&leader, 3, 3, t1), None);
+    assert_eq!(repair_from(&leader, 3, 3, AuthorityTerm(2)), Some(2));
+    assert_eq!(repair_from(&leader, 3, 5, t1), None);
 }

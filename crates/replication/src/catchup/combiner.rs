@@ -410,14 +410,14 @@ mod tests {
         let header = encode_frame_header(
             batch.first_order(),
             batch.last_order(),
-            batch.term,
+            batch.entry_term,
             batch.batch_digest(),
             &body,
         )?;
         Ok(OwnedEncodedFrame {
             first_order: batch.first_order(),
             last_order: batch.last_order(),
-            term: batch.term,
+            entry_term: batch.entry_term,
             digest: batch.batch_digest(),
             header,
             body,

@@ -45,6 +45,9 @@ pub struct ConsensusHeartbeat {
     pub term: AuthorityTerm,
     pub leader: ReplicaId,
     pub leader_commit: u64,
+    /// Term of the leader's log entry at `leader_commit`. A follower advances its commit index
+    /// only when its own entry at `leader_commit` carries this term (Raft §5.3 Log Matching).
+    pub leader_commit_term: AuthorityTerm,
     pub leader_addr: String,
 }
 
@@ -53,6 +56,13 @@ impl ConsensusHeartbeat {
         self.group.validate()?;
         self.term.validate()?;
         self.leader.validate()?;
+        if (self.leader_commit == 0) != (self.leader_commit_term == AuthorityTerm::ZERO)
+            || self.leader_commit_term > self.term
+        {
+            return Err(Error::InvalidArgument(
+                "invalid consensus heartbeat commit cursor".into(),
+            ));
+        }
         if self.leader_addr.is_empty() || self.leader_addr.len() > 256 {
             return Err(Error::InvalidArgument(
                 "invalid consensus heartbeat leader_addr".into(),
@@ -67,7 +77,10 @@ impl ConsensusHeartbeat {
 #[serde(deny_unknown_fields)]
 pub struct ConsensusHeartbeatReply {
     pub term: AuthorityTerm,
+    /// Follower's last durable log cursor; the leader repairs the follower when this cursor is
+    /// behind its own log or names an entry whose term disagrees with the leader's log.
     pub durable_order: u64,
+    pub durable_term: AuthorityTerm,
 }
 
 /// Structured redirect / fail-closed payload returned by non-leader or quorum-less controllers.
@@ -80,4 +93,32 @@ pub struct LeaderRedirect {
     pub leader_addr: Option<String>,
     pub term: AuthorityTerm,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heartbeat(term: u64, leader_commit: u64, leader_commit_term: u64) -> ConsensusHeartbeat {
+        ConsensusHeartbeat {
+            group: ReplicaGroupId([1; 16]),
+            term: AuthorityTerm(term),
+            leader: ReplicaId([2; 16]),
+            leader_commit,
+            leader_commit_term: AuthorityTerm(leader_commit_term),
+            leader_addr: "https://127.0.0.1:7443".into(),
+        }
+    }
+
+    #[test]
+    fn heartbeat_commit_cursor_must_be_consistent() {
+        assert!(heartbeat(3, 0, 0).validate().is_ok());
+        assert!(heartbeat(3, 7, 2).validate().is_ok());
+        assert!(heartbeat(3, 7, 3).validate().is_ok());
+        // A non-empty commit point always names its entry's term, and vice versa.
+        assert!(heartbeat(3, 7, 0).validate().is_err());
+        assert!(heartbeat(3, 0, 1).validate().is_err());
+        // An entry cannot be created in a term after the leader's own.
+        assert!(heartbeat(3, 7, 4).validate().is_err());
+    }
 }

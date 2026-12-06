@@ -114,7 +114,8 @@ pub(super) enum QuorumMode {
     #[default]
     Standalone,
     /// Replicated Tier 1 Follower: rejects local client writes fail-closed (`Conflict`)
-    /// while permitting deterministic [`super::Runtime::apply_replicated_batch`] from the Primary.
+    /// while permitting [`super::Runtime::append_replicated_batch`] and
+    /// [`super::Runtime::project_through`] driven by the Primary.
     Follower,
     /// Active Tier 1 Primary routing write batches through the attached [`replication::QuorumCoordinator`].
     Primary(Arc<replication::QuorumCoordinator>),

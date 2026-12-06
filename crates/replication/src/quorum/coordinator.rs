@@ -8,7 +8,7 @@ use super::{
     },
     worker::peer_worker_loop,
 };
-use crate::{CatchupLog, ReplState};
+use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
     AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, quorum_size,
 };
@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 /// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
@@ -34,15 +35,24 @@ pub struct QuorumCoordinator {
 
 impl QuorumCoordinator {
     /// Start a Tier 1 Primary coordinator and spawn `peers.len()` persistent peer-sender threads.
+    ///
+    /// The leader's whole held log is committed on construction (it owns `config.term` and its
+    /// log is at least as up-to-date as a quorum's), archived, and projected before the first
+    /// new batch can be admitted.
     pub fn new(
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
         state: Arc<ReplState>,
-        catchup: Arc<CatchupLog>,
-        initial_order: u64,
-        initial_term: AuthorityTerm,
+        log: Arc<ReplicatedLog>,
     ) -> Result<Arc<Self>> {
+        let initial = log.last_log()?;
+        let (initial_order, initial_term) = (initial.order, initial.term);
         validate_coordinator_config(&config, &peers, initial_order, initial_term)?;
+        if log.group() != config.group {
+            return Err(Error::InvalidArgument(
+                "replicated log group does not match QuorumCoordinator".into(),
+            ));
+        }
 
         // Persist and check monotonic authority term fail-closed BEFORE accepting leadership.
         let meta = state.ensure_meta(config.group, config.replica, config.term)?;
@@ -55,6 +65,8 @@ impl QuorumCoordinator {
                 .into(),
             ));
         }
+
+        log.commit_through(initial_order)?;
 
         let quorum = quorum_size(1 + peers.len());
         let peer_tracks: Vec<Arc<PeerTrack>> = peers
@@ -78,7 +90,7 @@ impl QuorumCoordinator {
                 quorum,
                 rpc_timeout: config.rpc_timeout,
             },
-            storage: QuorumStorage { state, catchup },
+            storage: QuorumStorage { state, log },
             progress: QuorumProgress {
                 current_term: AtomicU64::new(meta.current_term.get()),
                 committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
@@ -144,8 +156,8 @@ impl QuorumCoordinator {
         self.current_term() > self.shared.identity.term
     }
 
-    pub fn catchup_log(&self) -> &Arc<CatchupLog> {
-        &self.shared.storage.catchup
+    pub fn replicated_log(&self) -> &Arc<ReplicatedLog> {
+        &self.shared.storage.log
     }
 
     pub fn repl_state(&self) -> &Arc<ReplState> {
@@ -174,7 +186,13 @@ impl QuorumCoordinator {
     }
 
     /// Cleanly signal and join all `r - 1` persistent peer-sender threads (idempotent).
+    ///
+    /// A still-authoritative primary first hands its commit index to reachable peers (bounded by
+    /// `rpc_timeout`), so entries it committed become visible on followers before it goes away.
     pub fn shutdown(&self) {
+        if !self.shared.is_deposed() {
+            self.flush_peers(Instant::now() + self.shared.identity.rpc_timeout);
+        }
         self.close_queues();
         let handles = match self.workers.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),

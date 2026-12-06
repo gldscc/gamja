@@ -15,8 +15,8 @@ use contracts::{
 use filesystem::BLOCK_BYTES;
 use model::io::Class;
 use replication::{
-    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicaApplier,
+    ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
+    QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
 };
 use std::{thread, time::Instant};
 use tokio::sync::oneshot;
@@ -563,33 +563,56 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
             client: applier_f,
         }],
         Arc::new(ReplState::new(rt_p.pool().raw_store())),
-        Arc::new(CatchupLog::open(
-            dir.path().join("cl-p"),
-            rt_p.pool().raw_store(),
-            DEFAULT_MAX_CATCHUP_BYTES,
-        )?),
-        0,
-        AuthorityTerm::ZERO,
+        ReplicatedLog::new(
+            group,
+            rep_p,
+            &(rt_p.clone() as Arc<dyn ApprovalApplyPort>),
+            Arc::new(CatchupLog::open(
+                dir.path().join("cl-p"),
+                rt_p.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?,
     )?;
     rt_p.attach_quorum(coord.clone())?;
     let workers = DispatchWorkers::start(&rt_p, 1);
 
     rt_p.commit_table_kv_batch(42, encode_tkv1(&[(1, k1, b"alpha"), (1, k2, b"beta")]))?;
     rt_p.commit_table_kv_batch(42, encode_tkv1(&[(1, k1, b"alpha-v2"), (2, k2, b"")]))?;
-    for rt in [&rt_p, &rt_f] {
-        assert_eq!(
-            rt.pool().raw_store().get(k1)?.as_deref(),
-            Some(b"alpha-v2".as_slice())
-        );
-        assert!(rt.pool().raw_store().get(k2)?.is_none());
-        assert_eq!(rt.pending_status()?.total, 2);
-    }
+    assert_eq!(
+        rt_p.pool().raw_store().get(k1)?.as_deref(),
+        Some(b"alpha-v2".as_slice())
+    );
+    assert!(rt_p.pool().raw_store().get(k2)?.is_none());
+    assert_eq!(rt_p.pending_status()?.total, 2);
+    // The follower holds the second batch durably but applies it only once it learns the
+    // commit (from the next leader message): it is invisible and not checkpointable yet.
+    assert_eq!((rt_f.last_order(), rt_f.projected_order()), (2, 1));
+    assert_eq!(
+        rt_f.pool().raw_store().get(k1)?.as_deref(),
+        Some(b"alpha".as_slice())
+    );
+    assert_eq!(rt_f.pending_status()?.total, 1);
     workers.shutdown()?;
     coord.shutdown();
     drop((coord, rt_p, rt_f));
 
-    for path in [&img_p, &img_f] {
+    for (path, (archive, replica)) in [(&img_p, ("cl-p", rep_p)), (&img_f, ("cl-f", rep_f))] {
         let reopened = Runtime::open(std::slice::from_ref(path), limits.clone())?;
+        // Commit is re-learned after a crash, as a new primary or promotion does.
+        let port: Arc<dyn ApprovalApplyPort> = reopened.clone();
+        let log = ReplicatedLog::new(
+            group,
+            replica,
+            &port,
+            Arc::new(CatchupLog::open(
+                dir.path().join(archive),
+                reopened.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?;
+        assert_eq!(log.commit_through(reopened.last_order())?, 2);
+        assert_eq!(log.archive().last_order(), 2);
         assert_eq!(
             reopened.pool().raw_store().get(k1)?.as_deref(),
             Some(b"alpha-v2".as_slice())
@@ -597,10 +620,11 @@ fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
         assert!(reopened.pool().raw_store().get(k2)?.is_none());
         assert_eq!(reopened.checkpoint(16)?, 2);
         assert!(reopened.pending_status()?.is_empty());
-        drop(reopened);
+        drop((log, port, reopened));
         let settled = Runtime::open(std::slice::from_ref(path), limits.clone())?;
         assert!(
             settled.pending_status()?.is_empty()
+                && settled.projected_order() == 2
                 && settled.pool().raw_store().get(k1)?.as_deref() == Some(b"alpha-v2".as_slice())
         );
     }

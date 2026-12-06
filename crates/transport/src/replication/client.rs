@@ -5,6 +5,7 @@ use crate::{
     client::{ClientConfig, Connection},
     wire::{self, Encoder},
 };
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     FetchLogReply, FetchLogRequest, MAX_SEGMENT_BYTES, QuorumReplica, ReadFenceReply,
     ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch, ShardKey, ShardMeta, ShardStore,
@@ -75,6 +76,15 @@ impl QuorumReplica for ReplicationClient {
             repl_wire::PATH_QUORUM_FENCE,
             encoder,
             repl_wire::decode_read_fence_reply,
+        )
+    }
+
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        let encoder = repl_wire::encode_vote_request(request)?;
+        self.connection.message(
+            repl_wire::PATH_QUORUM_VOTE,
+            encoder,
+            repl_wire::decode_vote_reply,
         )
     }
 

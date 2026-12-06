@@ -10,7 +10,7 @@ pub use barrier::BarrierGuard;
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, Receipt,
+    Access, ApprovalJournal, Checkpoint, Decision, LogEntry, Payload, PendingStatus, Receipt,
     ReplicatedRecord, Schedule, check_footprint,
 };
 #[cfg(test)]
@@ -18,7 +18,7 @@ use super::{BatchRecord, MAX_BATCH};
 use crate::{
     Error, Result, Transaction,
     budget::MemoryLease,
-    journal::{BarrierCounts, PublishedRecord, Record},
+    journal::{BarrierCounts, Record},
 };
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fence for approval executor.
@@ -131,19 +131,58 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.journal.visible_sequences()
     }
 
-    /// Deterministically apply a pre-ordered Tier 1 replicated batch onto lane 0.
-    pub fn apply_replicated_batch(
-        &self,
-        records: &[ReplicatedRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-    ) -> Result<Vec<PublishedRecord>> {
-        let result = self.journal.apply_replicated_batch(records, project);
+    /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 without projecting it
+    /// (see [`ApprovalJournal::append_replicated`]).
+    pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+        let result = self.journal.append_replicated(records);
         if result.is_ok()
             && let Ok(_schedule) = self.schedule.lock()
         {
             self.notify_all();
         }
         result
+    }
+
+    /// Highest order projected into read views (see [`ApprovalJournal::projected_order`]).
+    pub fn projected_order(&self) -> u64 {
+        self.journal.projected_order()
+    }
+
+    /// Project committed records through `order` (see [`ApprovalJournal::project_through`]).
+    pub fn project_through(
+        &self,
+        order: u64,
+        project: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        let result = self.journal.project_through(order, project);
+        if result.is_ok()
+            && let Ok(_schedule) = self.schedule.lock()
+        {
+            self.notify_all();
+        }
+        result
+    }
+
+    /// Read durable replicated entries after `after_order` (see [`ApprovalJournal::read_log`]).
+    pub fn read_log(
+        &self,
+        after_order: u64,
+        max_entries: usize,
+        max_payload_bytes: usize,
+        with_payload: bool,
+    ) -> Result<Vec<LogEntry>> {
+        self.journal
+            .read_log(after_order, max_entries, max_payload_bytes, with_payload)
+    }
+
+    /// Creation term of the held entry at `order` (see [`ApprovalJournal::term_at`]).
+    pub fn term_at(&self, order: u64) -> Result<Option<u64>> {
+        self.journal.term_at(order)
+    }
+
+    /// Remove the uncommitted suffix after `order` (see [`ApprovalJournal::truncate_after`]).
+    pub fn truncate_after(&self, order: u64) -> Result<()> {
+        self.journal.truncate_after(order)
     }
 
     #[cfg(test)]

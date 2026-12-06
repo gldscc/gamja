@@ -71,9 +71,7 @@ fn resolve_initial_role(
                 ],
             );
             live_role = ReplicationRole::Follower;
-        } else if let Some(higher_term) =
-            probe_higher_peer_term(config, peers, runtime.last_order())
-        {
+        } else if let Some(higher_term) = probe_higher_peer_term(config, peers) {
             model::log::warn(
                 "gamja-agent",
                 "startup ReadFence observed higher peer term; stepping down to Follower",
@@ -103,7 +101,6 @@ fn init_primary_coordinator(
     peers: &[PeerEndpoint],
     runtime: &Arc<Runtime>,
     state: &Arc<ReplState>,
-    catchup: &Arc<CatchupLog>,
     applier: &Arc<ReplicaApplier>,
 ) -> Result<Arc<QuorumCoordinator>> {
     let quorum_peers: Vec<QuorumPeer> = peers
@@ -125,9 +122,7 @@ fn init_primary_coordinator(
         quorum_cfg,
         quorum_peers,
         state.clone(),
-        catchup.clone(),
-        runtime.last_order(),
-        AuthorityTerm(runtime.last_term()),
+        applier.replicated_log().clone(),
     )?;
     applier.attach_coordinator(&coord);
     runtime.attach_quorum(coord.clone())?;
@@ -240,7 +235,7 @@ impl ReplicationCluster {
 
         let coordinator = if live_role == ReplicationRole::Primary {
             Some(init_primary_coordinator(
-                config, &peers, &runtime, &state, &catchup, &applier,
+                config, &peers, &runtime, &state, &applier,
             )?)
         } else {
             None
@@ -270,8 +265,6 @@ impl ReplicationCluster {
             },
             engines: ReplicationEngines {
                 runtime,
-                state,
-                catchup,
                 clock: repair.clock,
                 local_shards,
                 applier,

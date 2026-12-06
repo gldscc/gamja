@@ -574,6 +574,7 @@ fn deterministic_raft_stale_term_fencing_and_uncommitted_log_truncation() -> Res
         term: AuthorityTerm(1),
         leader: id_a,
         leader_commit: 3,
+        leader_commit_term: AuthorityTerm(1),
         leader_addr: "https://127.0.0.1:7443".into(),
     })?;
     assert_eq!(hb_reply.term, AuthorityTerm(2));

@@ -465,6 +465,7 @@ mod tests {
         for (route, tier) in [
             ("/v1/repl/quorum/replicate", QosTier::P0),
             ("/v1/repl/quorum/fence", QosTier::P0),
+            ("/v1/repl/quorum/vote", QosTier::P0),
             ("/v1/agent/status", QosTier::P0),
             ("/v1/control", QosTier::P0),
             ("/v1/table/op", QosTier::P1),

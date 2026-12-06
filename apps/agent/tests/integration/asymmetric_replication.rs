@@ -22,9 +22,9 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use replication::{
-    CatchupLog, ErasureReader, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer,
-    ReplState, ReplicaApplier, SealRequest, SegmentSealer, read_closed_segment_bytes,
-    segment_id_for_ref,
+    ApprovalApplyPort, CatchupLog, ErasureReader, LocalShardStore, QuorumConfig, QuorumCoordinator,
+    QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog, SealRequest, SegmentSealer,
+    read_closed_segment_bytes, segment_id_for_ref,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -174,8 +174,9 @@ impl QuorumTcpCluster {
                 client: cli_f2.clone(),
             },
         ];
-        let coord =
-            QuorumCoordinator::new(qcfg, peers, st_p.clone(), cl_p, 0, AuthorityTerm::ZERO)?;
+        let journal_p: Arc<dyn ApprovalApplyPort> = rt_p.clone();
+        let log_p = ReplicatedLog::new(grp, rid(1), &journal_p, cl_p)?;
+        let coord = QuorumCoordinator::new(qcfg, peers, st_p.clone(), log_p)?;
         rt_p.attach_quorum(coord.clone())?;
         let r = rt_p.clone();
         let worker = thread::spawn(move || -> Result<()> {
@@ -575,9 +576,10 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             put_u(&c.rt_p, 21, "k3", b"gamma"),
             Err(Error::OutcomeUnknown(_))
         ));
+        // The failed approval stays a durable, invisible log entry of the fenced journal.
         assert!(
             c.rt_p.visible_sequences() == vis
-                && c.rt_p.last_order() == ord
+                && c.rt_p.last_order() == ord + 1
                 && c.rt_p.require_healthy().is_err()
         );
         c.shutdown()?;
@@ -618,15 +620,10 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             4 << 20,
         )?);
         let q = QuorumConfig::new(grp, rid(1), AuthorityTerm(2));
+        let journal2: Arc<dyn ApprovalApplyPort> = rt2.clone();
+        let log2 = ReplicatedLog::new(grp, rid(1), &journal2, cl2)?;
         assert!(matches!(
-            QuorumCoordinator::new(
-                q,
-                vec![],
-                Arc::new(ReplState::new(raw)),
-                cl2,
-                rt2.last_order(),
-                AuthorityTerm(rt2.last_term())
-            ),
+            QuorumCoordinator::new(q, vec![], Arc::new(ReplState::new(raw)), log2),
             Err(Error::Conflict(_))
         ));
     }

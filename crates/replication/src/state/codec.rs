@@ -136,6 +136,7 @@ pub(super) fn encode_meta(meta: &ReplMeta) -> Result<[u8; META_BINARY_BYTES]> {
             w.write_u64_le(meta.current_term.0);
             w.write_u64_le(meta.committed_order);
             w.write_u64_le(meta.committed_term.0);
+            w.write_bytes(&meta.voted_for.map_or([0u8; 16], |candidate| candidate.0));
             Ok(())
         },
     )?;
@@ -162,6 +163,7 @@ pub(super) fn decode_meta(bytes: &[u8]) -> Result<ReplMeta> {
         current_term: AuthorityTerm(r.read_u64_le()?),
         committed_order: r.read_u64_le()?,
         committed_term: AuthorityTerm(r.read_u64_le()?),
+        voted_for: Some(ReplicaId(r.read_bytes::<16>()?)).filter(|id| id.0 != [0u8; 16]),
     };
     r.finish()?;
     meta.validate()?;

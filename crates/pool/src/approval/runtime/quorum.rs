@@ -19,7 +19,7 @@ impl Runtime {
     }
 
     /// Place this runtime in Tier 1 Follower mode so local client mutations fail closed
-    /// while `apply_replicated_batch` continues applying replicated batches from the Primary.
+    /// while replicated batches from the Primary are still appended and committed.
     pub fn set_follower_mode(&self) {
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
@@ -244,11 +244,43 @@ impl replication::ApprovalApplyPort for Runtime {
         Runtime::last_term(self)
     }
 
-    fn apply_replicated_batch(
+    fn projected_order(&self) -> u64 {
+        Runtime::projected_order(self)
+    }
+
+    fn append_replicated_batch(
         &self,
         records: &[volume::journal::approval::ReplicatedRecord<'_>],
     ) -> Result<usize> {
-        Runtime::apply_replicated_batch(self, records)
+        Runtime::append_replicated_batch(self, records)
+    }
+
+    fn project_through(&self, order: u64) -> Result<u64> {
+        Runtime::project_through(self, order)
+    }
+
+    fn truncate_after(&self, order: u64) -> Result<()> {
+        Runtime::truncate_replicated_after(self, order)
+    }
+
+    fn read_log(
+        &self,
+        after_order: u64,
+        max_entries: usize,
+        max_payload_bytes: usize,
+        with_payload: bool,
+    ) -> Result<Vec<volume::journal::approval::LogEntry>> {
+        Runtime::read_replicated_log(
+            self,
+            after_order,
+            max_entries,
+            max_payload_bytes,
+            with_payload,
+        )
+    }
+
+    fn term_at(&self, order: u64) -> Result<Option<u64>> {
+        Runtime::replicated_term_at(self, order)
     }
 
     fn checkpoint_batch_limit(&self) -> usize {

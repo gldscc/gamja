@@ -126,16 +126,37 @@ pub(super) enum PeerReplicateResult {
     Unavailable,
 }
 
+/// Leader identity stamped on every batch shipped to a follower. Historical batches keep their
+/// creation term (`entry_term`) and `prev_term`; only the RPC envelope is current.
 #[derive(Clone, Copy)]
-pub(super) struct CatchUpTask {
-    pub(super) from_order: u64,
-    pub(super) leader_term: AuthorityTerm,
-    pub(super) leader_id: ReplicaId,
+pub(super) struct LeaderEnvelope {
+    pub(super) term: AuthorityTerm,
+    pub(super) leader: ReplicaId,
     pub(super) leader_commit: u64,
 }
 
-const REPL_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+impl LeaderEnvelope {
+    fn stamp(self, batch: &mut ReplicatedBatch) {
+        batch.term = self.term;
+        batch.leader = self.leader;
+        batch.leader_commit = self.leader_commit;
+    }
+}
 
+#[derive(Clone, Copy)]
+pub(super) struct CatchUpTask {
+    pub(super) from_order: u64,
+    pub(super) envelope: LeaderEnvelope,
+}
+
+const REPL_RPC_TIMEOUT: Duration = Duration::from_millis(600);
+/// Bound on how many times one shipment restarts after the follower truncates a divergent tail.
+const MAX_LOG_GAP_RESTARTS: usize = 4;
+const SHIP_FETCH_ENTRIES: usize = 32;
+const SHIP_FETCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// Replicate `batch` to one peer. A `LogGap` reply hands off to [`ship_log`], which repairs the
+/// follower from the local catch-up log through `batch.last_order()`.
 pub(super) fn replicate_to_single_peer(
     peer: &ControllerPeerConfig,
     transport: &dyn PeerRpcTransport,
@@ -156,85 +177,144 @@ pub(super) fn replicate_to_single_peer(
         }
         Ok(ReplicateReply::LogGap {
             last_durable_order, ..
-        }) => {
-            // Replay missing batches from local 4 MiB catch-up log up to `batch.last_order()`.
-            let mut cursor = last_durable_order;
-            let target = batch.last_order();
-            let mut last_ack = cursor;
-            while cursor < target {
-                if Instant::now() >= deadline {
-                    return PeerReplicateResult::Unavailable;
-                }
-                let (_, missing, _) = store.fetch_batches_after(cursor, 32, 2 * 1024 * 1024);
-                if missing.is_empty() {
-                    return PeerReplicateResult::Unavailable;
-                }
-                for mut item in missing {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return PeerReplicateResult::Unavailable;
-                    }
-                    let ord = item.last_order();
-                    // Re-envelope historical entries under the active leader's current term while
-                    // preserving each entry's original creation term (`entry.epoch`) and `prev_term`.
-                    item.term = batch.term;
-                    item.leader = batch.leader;
-                    item.leader_commit = batch.leader_commit;
-                    match transport.replicate_batch(peer, &item, REPL_RPC_TIMEOUT.min(rem)) {
-                        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-                            last_ack = durable_order;
-                            cursor = ord;
-                        }
-                        Ok(ReplicateReply::StaleTerm { current_term }) => {
-                            return PeerReplicateResult::StaleTerm { current_term };
-                        }
-                        _ => return PeerReplicateResult::Unavailable,
-                    }
-                    if cursor >= target {
-                        break;
-                    }
-                }
-            }
-            PeerReplicateResult::Accepted {
-                durable_order: last_ack,
-            }
-        }
+        }) => ship_log(
+            peer,
+            transport,
+            store,
+            ShipRange {
+                from_order: last_durable_order,
+                target_order: batch.last_order(),
+                envelope: LeaderEnvelope {
+                    term: batch.term,
+                    leader: batch.leader,
+                    leader_commit: batch.leader_commit,
+                },
+            },
+            deadline,
+            &|| false,
+        ),
         Err(_) => PeerReplicateResult::Unavailable,
     }
 }
 
+/// Where the leader resumes shipping to a follower that reported its last durable cursor
+/// `(durable_order, durable_term)`, or `None` when the follower needs no repair.
+///
+/// - Behind and matching the leader log: ship everything after its cursor.
+/// - Its entry at `durable_order` disagrees with (or is unknown to) the leader log: reship the
+///   leader's own entry at that order so the follower's predecessor check truncates the
+///   divergent tail; any further mismatch surfaces as `LogGap` and [`ship_log`] restarts.
+/// - Longer than the leader log: the extra tail is unverified and is never committed by a
+///   follower (commit requires a term match), and the leader's next entry at those orders
+///   replaces it, so nothing is shipped.
+pub(super) fn repair_from(
+    store: &ControllerStore,
+    leader_last_order: u64,
+    durable_order: u64,
+    durable_term: AuthorityTerm,
+) -> Option<u64> {
+    if durable_order > leader_last_order {
+        return None;
+    }
+    // An unreadable leader log is treated as a mismatch: reshipping is always safe.
+    if store
+        .log_matches(durable_order, durable_term)
+        .unwrap_or(false)
+    {
+        (durable_order < leader_last_order).then_some(durable_order)
+    } else {
+        Some(durable_order.saturating_sub(1))
+    }
+}
+
+/// Background repair of a lagging or divergent follower up to the leader's current log end.
 pub(super) fn catch_up_peer(
     peer: &ControllerPeerConfig,
     transport: &dyn PeerRpcTransport,
     store: &ControllerStore,
     task: &CatchUpTask,
-    should_yield: &impl Fn() -> bool,
+    should_yield: &dyn Fn() -> bool,
 ) {
-    let mut cursor = task.from_order;
-    for _ in 0..8 {
-        if should_yield() {
-            return;
-        }
-        let (_, missing, has_more) = store.fetch_batches_after(cursor, 32, 2 * 1024 * 1024);
-        if missing.is_empty() {
-            break;
-        }
-        for mut item in missing {
-            if should_yield() {
-                return;
+    let (target_order, _) = store.last_log_cursor();
+    let _ = ship_log(
+        peer,
+        transport,
+        store,
+        ShipRange {
+            from_order: task.from_order,
+            target_order,
+            envelope: task.envelope,
+        },
+        Instant::now() + REPL_RPC_TIMEOUT * 8,
+        should_yield,
+    );
+}
+
+struct ShipRange {
+    from_order: u64,
+    target_order: u64,
+    envelope: LeaderEnvelope,
+}
+
+/// Single authority for shipping the local catch-up log to one follower.
+///
+/// Sends every batch after `from_order` through `target_order` under the active leader
+/// envelope. When the follower answers `LogGap` it has truncated a divergent uncommitted tail
+/// (or is behind), so shipping restarts from the cursor it reports.
+fn ship_log(
+    peer: &ControllerPeerConfig,
+    transport: &dyn PeerRpcTransport,
+    store: &ControllerStore,
+    range: ShipRange,
+    deadline: Instant,
+    should_yield: &dyn Fn() -> bool,
+) -> PeerReplicateResult {
+    let mut cursor = range.from_order;
+    let mut last_ack = None;
+    let mut restarts = 0usize;
+    while cursor < range.target_order {
+        let missing = match store.fetch_batches_after(cursor, SHIP_FETCH_ENTRIES, SHIP_FETCH_BYTES)
+        {
+            Ok(missing) if !missing.is_empty() => missing,
+            _ => return PeerReplicateResult::Unavailable,
+        };
+        'batches: for mut item in missing {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() || should_yield() {
+                return PeerReplicateResult::Unavailable;
             }
-            let ord = item.last_order();
-            item.term = task.leader_term;
-            item.leader = task.leader_id;
-            item.leader_commit = task.leader_commit;
-            match transport.replicate_batch(peer, &item, REPL_RPC_TIMEOUT) {
-                Ok(ReplicateReply::Accepted { .. }) => cursor = ord,
-                _ => return,
+            range.envelope.stamp(&mut item);
+            match transport.replicate_batch(peer, &item, REPL_RPC_TIMEOUT.min(rem)) {
+                Ok(ReplicateReply::Accepted { .. }) => {
+                    cursor = item.last_order();
+                    last_ack = Some(cursor);
+                }
+                Ok(ReplicateReply::StaleTerm { current_term }) => {
+                    return PeerReplicateResult::StaleTerm { current_term };
+                }
+                Ok(ReplicateReply::LogGap {
+                    last_durable_order, ..
+                }) => {
+                    restarts += 1;
+                    if restarts > MAX_LOG_GAP_RESTARTS {
+                        return PeerReplicateResult::Unavailable;
+                    }
+                    cursor = last_durable_order;
+                    break 'batches;
+                }
+                Err(_) => return PeerReplicateResult::Unavailable,
+            }
+            if cursor >= range.target_order {
+                break;
             }
         }
-        if !has_more {
-            break;
+    }
+    // Acknowledged only when this shipment itself was accepted through the target order.
+    match last_ack {
+        Some(durable_order) if durable_order >= range.target_order => {
+            PeerReplicateResult::Accepted { durable_order }
         }
+        _ => PeerReplicateResult::Unavailable,
     }
 }
 

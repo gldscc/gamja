@@ -14,8 +14,8 @@ use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
 use pool::approval::{Owner, Runtime};
 use replication::{
-    AutoSealer, CatchupLog, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator, ReplState,
-    ReplicaApplier, SegmentSealer, SelfHealer,
+    AutoSealer, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator, ReplicaApplier,
+    SegmentSealer, SelfHealer,
 };
 use std::{
     sync::{Arc, atomic::AtomicU32},
@@ -56,8 +56,6 @@ pub(super) struct ClusterMeta {
 /// Core consensus, log, shard store, and applier runtime engines.
 pub(super) struct ReplicationEngines {
     pub(super) runtime: Arc<Runtime>,
-    pub(super) state: Arc<ReplState>,
-    pub(super) catchup: Arc<CatchupLog>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) local_shards: Arc<LocalShardStore>,
     pub(super) applier: Arc<ReplicaApplier>,

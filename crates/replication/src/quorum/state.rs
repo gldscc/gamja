@@ -1,7 +1,7 @@
 //! Shared synchronization primitives, vote tracking, bounded peer queues, and lifecycle state.
 
 use super::MAX_PEER_QUEUE;
-use crate::{CatchupLog, ReplState};
+use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
     AuthorityTerm, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
@@ -299,7 +299,7 @@ pub(super) struct QuorumIdentity {
 
 pub(super) struct QuorumStorage {
     pub(super) state: Arc<ReplState>,
-    pub(super) catchup: Arc<CatchupLog>,
+    pub(super) log: Arc<ReplicatedLog>,
 }
 
 pub(super) struct QuorumProgress {
@@ -371,8 +371,8 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{create_store, grp_id, rep_id};
-    use crate::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator};
+    use crate::test_support::{create_store, grp_id, memory_log, rep_id};
+    use crate::{QuorumConfig, QuorumCoordinator};
     use model::Error;
     use std::thread;
     use volume::Limits;
@@ -382,18 +382,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = create_store(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
         let state = Arc::new(ReplState::new(store.clone()));
-        let catchup = Arc::new(CatchupLog::open(
-            dir.path().join("catchup"),
-            store,
-            DEFAULT_MAX_CATCHUP_BYTES,
-        )?);
+        let (_journal, log) = memory_log(&dir.path().join("catchup"), store, grp_id(1), rep_id(2))?;
         let coord = QuorumCoordinator::new(
             QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
             vec![],
             state,
-            catchup,
-            0,
-            AuthorityTerm::ZERO,
+            log,
         )?;
         let shared = coord.shared_for_test().clone();
         assert!(
@@ -430,18 +424,17 @@ mod tests {
             Limits::default(),
         )?;
         let state = Arc::new(ReplState::new(store.clone()));
-        let catchup = Arc::new(CatchupLog::open(
-            dir.path().join("catchup"),
+        let (_journal, log) = memory_log(
+            &dir.path().join("catchup"),
             store.clone(),
-            DEFAULT_MAX_CATCHUP_BYTES,
-        )?);
+            grp_id(1),
+            rep_id(2),
+        )?;
         let coord = QuorumCoordinator::new(
             QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
             vec![],
             state,
-            catchup,
-            0,
-            AuthorityTerm::ZERO,
+            log,
         )?;
         let shared = coord.shared_for_test();
         assert!(!shared.progress.fenced.load(Ordering::Acquire));

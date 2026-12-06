@@ -12,10 +12,11 @@ fn matches_batch(record: &Record, expected_seq: u64, batch_len: usize) -> bool {
     record.batch_start == expected_seq && usize::from(record.batch_len) == batch_len
 }
 
+/// Check the `batch.len()` effective members of a batch whose records declare `declared`.
 fn inspect_batch_members(
     batch: &[Option<Record>],
     expected_seq: u64,
-    batch_len: usize,
+    declared: usize,
 ) -> Result<bool> {
     let mut complete = true;
     for slot in batch.iter().skip(1) {
@@ -23,7 +24,7 @@ fn inspect_batch_members(
             complete = false;
             continue;
         };
-        if !matches_batch(member, expected_seq, batch_len) {
+        if !matches_batch(member, expected_seq, declared) {
             return Err(Error::corruption("conflicting shard publication batch"));
         }
     }
@@ -120,6 +121,7 @@ impl Shard {
     }
 
     pub(super) fn recover(&self, checkpointed: Cursor) -> Result<Cursor> {
+        self.settle_removal(checkpointed)?;
         let mut slots: [Option<Record>; SLOTS as usize] = std::array::from_fn(|_| None);
         let valid_len = self.load_slot_window(checkpointed.sequence, &mut slots)?;
 
@@ -163,13 +165,14 @@ impl Shard {
                 "shard publication batch boundary mismatch",
             ));
         }
-        let batch_len = usize::from(first.batch_len);
+        let declared = usize::from(first.batch_len);
+        let batch_len = self.effective_batch_len(expected_seq, declared)?;
         if batch_len > window.len() {
             return Err(Error::corruption(
                 "shard publication batch exceeds slot window",
             ));
         }
-        if !inspect_batch_members(&window[..batch_len], expected_seq, batch_len)? {
+        if !inspect_batch_members(&window[..batch_len], expected_seq, declared)? {
             // Incomplete batch: valid ONLY if no later batch exists beyond it.
             if window[batch_len..].iter().any(Option::is_some) {
                 return Err(Error::corruption("shard publication has a gap"));

@@ -1,4 +1,8 @@
-//! Per-peer persistent sender loop, `LogGap` backfill, and read-fence RPC execution.
+//! Per-peer persistent sender loop, `LogGap` repair, and read-fence RPC execution.
+//!
+//! A fresh batch is sent as-is. Once a peer reports `LogGap`, everything it is sent comes from
+//! one authority, [`crate::ReplicatedLog::read`], starting at the cursor the peer reported:
+//! never from the in-memory batch and never from a leader-side guess of the peer's log.
 
 use super::{
     MAX_LOG_GAP_BACKFILL_ROUNDS,
@@ -43,18 +47,14 @@ fn handle_peer_replicate(
         votes.record_failure();
         return;
     }
-    match client.replicate_batch(batch) {
+    let outcome = match client.replicate_batch(batch) {
         Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-            track.reachable.store(true, Ordering::Release);
-            track
-                .durable_order
-                .fetch_max(durable_order, Ordering::AcqRel);
-            votes.record_success();
+            track.record_durable(durable_order);
+            ShipResult::Shipped
         }
         Ok(ReplicateReply::StaleTerm { current_term }) => {
             track.reachable.store(true, Ordering::Release);
-            shared.handle_stale_term(current_term);
-            votes.record_stale_term(current_term);
+            ShipResult::StaleTerm(current_term)
         }
         Ok(ReplicateReply::LogGap {
             term,
@@ -63,143 +63,80 @@ fn handle_peer_replicate(
         }) => {
             track.reachable.store(true, Ordering::Release);
             if term > batch.term {
-                shared.handle_stale_term(term);
-                votes.record_stale_term(term);
-                return;
-            }
-            track
-                .durable_order
-                .fetch_max(last_durable_order, Ordering::AcqRel);
-            match backfill_peer(shared, track, client, last_durable_order, batch.prev_order) {
-                BackfillResult::CaughtUp { restamped_term } => {
-                    let retry_owned;
-                    let retry_batch = match restamped_term {
-                        Some(term) if batch.prev_term < term => {
-                            let mut cloned = batch.clone();
-                            cloned.prev_term = term;
-                            retry_owned = cloned;
-                            &retry_owned
-                        }
-                        _ => batch,
-                    };
-                    match client.replicate_batch(retry_batch) {
-                        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-                            track.reachable.store(true, Ordering::Release);
-                            track
-                                .durable_order
-                                .fetch_max(durable_order, Ordering::AcqRel);
-                            votes.record_success();
-                        }
-                        Ok(ReplicateReply::StaleTerm { current_term })
-                            if current_term > shared.identity.term =>
-                        {
-                            shared.handle_stale_term(current_term);
-                            votes.record_stale_term(current_term);
-                        }
-                        _ => {
-                            votes.record_failure();
-                        }
-                    }
-                }
-                BackfillResult::StaleTerm(higher) => {
-                    if higher > shared.identity.term {
-                        shared.handle_stale_term(higher);
-                        votes.record_stale_term(higher);
-                    } else {
-                        votes.record_failure();
-                    }
-                }
-                BackfillResult::Failed => {
-                    votes.record_failure();
-                }
+                ShipResult::StaleTerm(term)
+            } else {
+                ship_log(
+                    shared,
+                    track,
+                    client,
+                    last_durable_order,
+                    batch.last_order(),
+                )
             }
         }
         Err(error) => {
             track.record_rpc_failure(&error);
-            votes.record_failure();
+            ShipResult::Failed
         }
+    };
+    match outcome {
+        ShipResult::Shipped => votes.record_success(),
+        ShipResult::StaleTerm(higher) if higher > shared.identity.term => {
+            shared.handle_stale_term(higher);
+            votes.record_stale_term(higher);
+        }
+        ShipResult::StaleTerm(_) | ShipResult::Failed => votes.record_failure(),
     }
 }
 
-enum BackfillResult {
-    CaughtUp {
-        restamped_term: Option<AuthorityTerm>,
-    },
+enum ShipResult {
+    Shipped,
     StaleTerm(AuthorityTerm),
     Failed,
 }
 
-fn backfill_peer(
+/// Ship this leader's log to a peer from the peer-reported `cursor` until it holds `target`.
+///
+/// Every batch is read from [`crate::ReplicatedLog::read`] at the peer's current cursor; each
+/// `LogGap` reply (the peer removed a divergent suffix, or lags) resets the cursor to what the
+/// peer reports, so a follower's deposed tail is replaced rather than skipped.
+fn ship_log(
     shared: &SharedState,
     track: &PeerTrack,
     client: &dyn QuorumReplica,
     mut cursor: u64,
-    target_prev_order: u64,
-) -> BackfillResult {
-    if cursor >= target_prev_order {
-        return BackfillResult::CaughtUp {
-            restamped_term: None,
-        };
-    }
-    let mut restamped_term: Option<AuthorityTerm> = None;
+    target: u64,
+) -> ShipResult {
     for _ in 0..MAX_LOG_GAP_BACKFILL_ROUNDS {
-        if cursor >= target_prev_order {
-            return BackfillResult::CaughtUp { restamped_term };
+        if cursor >= target {
+            return ShipResult::Shipped;
         }
-        let Ok(slice) =
-            shared
-                .storage
-                .catchup
-                .fetch(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
+        let Ok(slice) = shared
+            .storage
+            .log
+            .read(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
         else {
-            return BackfillResult::Failed;
+            return ShipResult::Failed;
         };
         if slice.batches.is_empty() {
-            return BackfillResult::Failed;
+            return ShipResult::Failed;
         }
-        let mut progressed = false;
-        for mut missing in slice.batches {
-            if missing.first_order() > target_prev_order {
-                return BackfillResult::CaughtUp { restamped_term };
+        for mut held in slice.batches {
+            held.entries.retain(|entry| entry.order <= target);
+            if held.entries.is_empty() {
+                break;
             }
-            if missing.last_order() > target_prev_order {
-                missing.entries.retain(|e| e.order <= target_prev_order);
-                if missing.entries.is_empty() {
-                    return BackfillResult::CaughtUp { restamped_term };
-                }
-            }
-            // If this committed historical batch originated in an earlier term, re-wrap it
-            // under this leader's active authority term so a follower already at `shared.identity.term`
-            // accepts the backfill while still checking the authentic predecessor term on the
-            // first backfilled batch.
-            if let Some(prev) = restamped_term
-                && missing.prev_order > 0
-                && missing.prev_term < prev
-            {
-                missing.prev_term = prev;
-            }
-            if missing.term < shared.identity.term {
-                missing.term = shared.identity.term;
-                missing.leader = shared.identity.replica;
-                restamped_term = Some(shared.identity.term);
-            }
-            missing.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
-            match client.replicate_batch(&missing) {
+            // Re-send under this leader's authority, preserving each entry's creation term and
+            // its predecessor cursor so the peer's log matching stays exact.
+            let mut held = held.with_authority(shared.identity.term, shared.identity.replica);
+            held.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
+            match client.replicate_batch(&held) {
                 Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-                    track.reachable.store(true, Ordering::Release);
-                    track
-                        .durable_order
-                        .fetch_max(durable_order, Ordering::AcqRel);
-                    if durable_order > cursor {
-                        cursor = durable_order;
-                        progressed = true;
-                    }
+                    track.record_durable(durable_order);
+                    cursor = durable_order;
                 }
                 Ok(ReplicateReply::StaleTerm { current_term }) => {
-                    if current_term > shared.identity.term {
-                        return BackfillResult::StaleTerm(current_term);
-                    }
-                    return BackfillResult::Failed;
+                    return ShipResult::StaleTerm(current_term);
                 }
                 Ok(ReplicateReply::LogGap {
                     term,
@@ -207,29 +144,22 @@ fn backfill_peer(
                     ..
                 }) => {
                     if term > shared.identity.term {
-                        return BackfillResult::StaleTerm(term);
+                        return ShipResult::StaleTerm(term);
                     }
-                    if last_durable_order < cursor {
-                        cursor = last_durable_order;
-                        restamped_term = None;
-                        progressed = true;
-                    }
+                    cursor = last_durable_order;
                     break;
                 }
                 Err(error) => {
                     track.record_rpc_failure(&error);
-                    return BackfillResult::Failed;
+                    return ShipResult::Failed;
                 }
             }
         }
-        if !progressed {
-            return BackfillResult::Failed;
-        }
     }
-    if cursor >= target_prev_order {
-        BackfillResult::CaughtUp { restamped_term }
+    if cursor >= target {
+        ShipResult::Shipped
     } else {
-        BackfillResult::Failed
+        ShipResult::Failed
     }
 }
 
@@ -285,6 +215,14 @@ fn peer_unreachable(error: &Error) -> bool {
 }
 
 impl PeerTrack {
+    /// Record an accepted reply: the peer is reachable and holds the leader's log through
+    /// `durable_order`.
+    fn record_durable(&self, durable_order: u64) {
+        self.reachable.store(true, Ordering::Release);
+        self.durable_order
+            .fetch_max(durable_order, Ordering::AcqRel);
+    }
+
     /// Record the reachability a failed RPC to this peer proves.
     fn record_rpc_failure(&self, error: &Error) {
         self.reachable

@@ -69,14 +69,19 @@ impl QuorumCoordinator {
             leader: self.shared.identity.replica,
             prev_order,
             prev_term,
+            entry_term: self.shared.identity.term,
             leader_commit: self.shared.progress.committed_order.load(Ordering::Acquire),
             entries,
         };
         self.replicate_batch(batch)
     }
 
-    /// Append `batch` to local [`crate::CatchupLog`] and replicate in parallel to
-    /// `r - 1` followers, returning `Ok(())` as soon as `1 + accepted >= q`.
+    /// Replicate `batch` (already durable in the local approval journal) in parallel to
+    /// `r - 1` followers, returning `Ok(())` once `1 + accepted >= q` and the committed
+    /// entries are archived.
+    ///
+    /// Nothing is archived before quorum: the archive holds committed entries only, derived
+    /// from the journal by [`crate::ReplicatedLog::archive_through`].
     pub fn replicate_batch(&self, batch: ReplicatedBatch) -> Result<()> {
         self.validate_batch_identity(&batch)?;
         let _in_flight = self.enter_replication_in_flight()?;
@@ -84,20 +89,25 @@ impl QuorumCoordinator {
         let last_order = batch.last_order();
         let batch_term = batch.term;
 
-        // Append durably to local catch-up log before fanning out so `LogGap` backfill can serve it.
-        self.shared.storage.catchup.append(&batch)?;
-
-        if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
-            self.advance_committed(last_order, batch_term);
-            return Ok(());
+        if self.shared.identity.quorum > 1 && !self.shared.peers.is_empty() {
+            let shared_batch = Arc::new(batch);
+            let votes = self.fan_out_votes(|votes| PeerCommand::Replicate {
+                batch: shared_batch.clone(),
+                votes,
+            });
+            self.settle_votes(&votes, QuorumRound::Replicate)?;
         }
-
-        let shared_batch = Arc::new(batch);
-        let votes = self.fan_out_votes(|votes| PeerCommand::Replicate {
-            batch: shared_batch.clone(),
-            votes,
-        });
-        self.settle_replicate_votes(&votes, last_order, batch_term)
+        self.shared
+            .storage
+            .log
+            .archive_through(last_order)
+            .map_err(|error| {
+                Error::OutcomeUnknown(
+                    format!("Tier 1 batch committed but archiving it failed: {error}").into(),
+                )
+            })?;
+        self.advance_committed(last_order, batch_term);
+        Ok(())
     }
 
     /// Execute a linearizable quorum read fence (no disk sync on peers).
@@ -111,7 +121,9 @@ impl QuorumCoordinator {
             group: self.shared.identity.group,
             term: self.shared.identity.term,
             leader: self.shared.identity.replica,
-            read_order,
+            // The read index is never above the commit index: followers adopt it as committed.
+            read_order: read_order
+                .min(self.shared.progress.committed_order.load(Ordering::Acquire)),
         };
         request.validate()?;
         let votes = self.fan_out_votes(|votes| PeerCommand::ReadFence { request, votes });
@@ -122,6 +134,7 @@ impl QuorumCoordinator {
         batch.validate()?;
         if batch.group != self.shared.identity.group
             || batch.term != self.shared.identity.term
+            || batch.entry_term != self.shared.identity.term
             || batch.leader != self.shared.identity.replica
         {
             return Err(Error::InvalidArgument(
@@ -165,17 +178,6 @@ impl QuorumCoordinator {
             }
         }
         votes
-    }
-
-    fn settle_replicate_votes(
-        &self,
-        votes: &VoteState,
-        last_order: u64,
-        batch_term: AuthorityTerm,
-    ) -> Result<()> {
-        self.settle_votes(votes, QuorumRound::Replicate)?;
-        self.advance_committed(last_order, batch_term);
-        Ok(())
     }
 
     fn settle_read_fence_votes(&self, votes: &VoteState) -> Result<()> {

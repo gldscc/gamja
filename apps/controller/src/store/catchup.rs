@@ -45,13 +45,6 @@ pub(super) struct CatchupLog {
     pub(super) sync_hook: Option<SyncHook>,
 }
 
-pub(super) fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
-    batch
-        .entries
-        .last()
-        .map_or(batch.term, |e| AuthorityTerm(e.epoch))
-}
-
 fn encode_frame(batch: &ReplicatedBatch) -> Result<Arc<[u8]>> {
     let body = encode_batch(batch)?;
     let max_body_bytes = MAX_CATCHUP_LOG_BYTES.saturating_sub(FRAME_HEADER_BYTES);
@@ -162,7 +155,7 @@ impl CatchupLog {
         fallback_term: u64,
     ) -> (u64, AuthorityTerm) {
         if let Some((&order, (batch, _))) = self.batches.last_key_value() {
-            (order, batch_entry_term(batch))
+            (order, batch.entry_term)
         } else {
             (fallback_order, AuthorityTerm(fallback_term))
         }
@@ -184,7 +177,7 @@ impl CatchupLog {
             return Some(AuthorityTerm::ZERO);
         }
         if let Some((batch, _)) = self.batches.get(&order) {
-            return Some(batch_entry_term(batch));
+            return Some(batch.entry_term);
         }
         if order == applied_order {
             return Some(AuthorityTerm(applied_term));
@@ -301,6 +294,7 @@ mod tests {
             leader: ReplicaId([1; 16]),
             prev_order: prev,
             prev_term: AuthorityTerm(if prev == 0 { 0 } else { 1 }),
+            entry_term: AuthorityTerm(1),
             leader_commit: prev,
             entries: vec![ReplicatedEntry {
                 order,

@@ -472,6 +472,12 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
             &mut rec,
             |_, published| {
                 assert!(!projected.get() && primary_exec.visible_sequences() == [0, 0]);
+                // The quorum hook commits through the batch: the log end must already hold it.
+                assert_eq!(
+                    (primary_exec.last_order(), primary_exec.last_term()),
+                    (1, 3)
+                );
+                assert_eq!(primary_exec.projected_order(), 0);
                 let d = Decision::decode(&published[0])?;
                 assert_eq!(
                     (d.order, d.epoch, d.term, d.mutation),
@@ -515,22 +521,28 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
         |_, _, _| unreachable!(),
     )?)?;
     let mut follower_op_id = 0u128;
-    follower_exec.apply_replicated_batch(
-        &[ReplicatedRecord {
-            order: 1,
-            epoch: 7,
-            term: 3,
-            origin_incarnation,
-            origin_sequence,
-            mutation: b"x",
-            payload: b"hello-gja2",
-        }],
-        |_, payload, _, decision| {
-            follower_op_id = payload.operation_id_for(&decision, 2);
-            assert_ne!(payload.operation_id(2), primary_op_id);
-            Ok(())
-        },
-    )?;
+    follower_exec.append_replicated(&[ReplicatedRecord {
+        order: 1,
+        epoch: 7,
+        term: 3,
+        origin_incarnation,
+        origin_sequence,
+        mutation: b"x",
+        payload: b"hello-gja2",
+    }])?;
+    // Appended but uncommitted: durable, invisible, and not projected.
+    assert_eq!(
+        (
+            follower_exec.visible_sequences(),
+            follower_exec.projected_order()
+        ),
+        ([0, 0], 0)
+    );
+    follower_exec.project_through(1, |payload, _, decision| {
+        follower_op_id = payload.operation_id_for(&decision, 2);
+        assert_ne!(payload.operation_id(2), primary_op_id);
+        Ok(())
+    })?;
     assert_eq!(
         (follower_op_id, follower_exec.visible_sequences()),
         (primary_op_id, [1, 0])
@@ -580,6 +592,142 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
             && matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_)))
             && primary_exec.visible_sequences() == visible_before
             && primary_exec.require_healthy().is_err()
+    );
+    Ok(())
+}
+
+fn replicated(order: u64, term: u64, mutation: &'static [u8]) -> ReplicatedRecord<'static> {
+    ReplicatedRecord {
+        order,
+        epoch: 1,
+        term,
+        origin_incarnation: [7; 16],
+        origin_sequence: order,
+        mutation,
+        payload: mutation,
+    }
+}
+
+fn log_terms(journal: &ApprovalJournal) -> Result<Vec<(u64, u64, Vec<u8>)>> {
+    Ok(journal
+        .read_log(0, usize::MAX, usize::MAX, true)?
+        .into_iter()
+        .map(|entry| (entry.order, entry.term, entry.payload.unwrap_or_default()))
+        .collect())
+}
+
+/// A divergent uncommitted tail is removed (even from the middle of one publication batch) and
+/// replaced by the new leader's entries; the committed prefix is immutable and survives a crash.
+#[test]
+fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    // One publication batch holding orders 1..=3, all written in deposed term 1.
+    journal.append_replicated(&[
+        replicated(1, 1, b"a"),
+        replicated(2, 1, b"stale-b"),
+        replicated(3, 1, b"stale-c"),
+    ])?;
+    assert_eq!((journal.last_order(), journal.projected_order()), (3, 0));
+    assert_eq!(journal.visible_sequences(), [0, 0]);
+
+    let mut projected = Vec::new();
+    journal.project_through(1, |_, _, decision| {
+        projected.push(decision.order);
+        Ok(())
+    })?;
+    assert_eq!((projected, journal.projected_order()), (vec![1], 1));
+    assert!(matches!(journal.truncate_after(0), Err(Error::Conflict(_))));
+
+    journal.truncate_after(1)?;
+    assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
+    journal.append_replicated(&[replicated(2, 2, b"b"), replicated(3, 2, b"c")])?;
+    let expected = vec![
+        (1, 1, b"a".to_vec()),
+        (2, 2, b"b".to_vec()),
+        (3, 2, b"c".to_vec()),
+    ];
+    assert_eq!(log_terms(&journal)?, expected);
+
+    // Crash: the trimmed batch head (order 1) must not be discarded as a torn tail.
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!((journal.last_order(), journal.last_term()), (3, 2));
+    assert_eq!(log_terms(&journal)?, expected);
+    // Recovery projects nothing above the checkpoint: commitment is re-learned from the leader.
+    assert_eq!(journal.projected_order(), 0);
+    Ok(())
+}
+
+/// The checkpoint cut never passes the projected (committed) order, so uncommitted entries stay
+/// removable and a later leader can still replace them.
+#[test]
+fn replicated_log_checkpoint_never_crosses_committed_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    journal.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"b")])?;
+    let mut checkpointed = Vec::new();
+    // Nothing committed: checkpoint has nothing to cut.
+    assert_eq!(
+        journal
+            .checkpoint(16, |tx, _, _, _| Ok(tx), |_| Ok(()))?
+            .count(),
+        0
+    );
+    journal.project_through(1, |_, _, _| Ok(()))?;
+    let cut = journal.checkpoint(
+        16,
+        |tx, _, _, decision| {
+            checkpointed.push(decision.order);
+            Ok(tx)
+        },
+        |_| Ok(()),
+    )?;
+    assert_eq!((cut.count(), checkpointed), (1, vec![1]));
+    // Order 2 is durable but uncommitted: it is not checkpointable work.
+    assert!(journal.pending_status()?.is_empty());
+    // Order 2 is above the checkpoint and still removable.
+    journal.truncate_after(1)?;
+    assert_eq!(journal.last_order(), 1);
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!((journal.last_order(), journal.projected_order()), (1, 1));
+    assert!(log_terms(&journal)?.is_empty());
+    Ok(())
+}
+
+/// A crash after the removal marker is durable but before any proof slot was cleared is
+/// completed by recovery: the voided suffix never reappears and the surviving batch head stays.
+#[test]
+fn replicated_log_interrupted_truncation_settles_on_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    journal.append_replicated(&[
+        replicated(1, 1, b"a"),
+        replicated(2, 1, b"stale-b"),
+        replicated(3, 1, b"stale-c"),
+    ])?;
+    journal.lanes[0].trim_after_crash_before_clear(1)?;
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
+    assert_eq!(log_terms(&journal)?, vec![(1, 1, b"a".to_vec())]);
+    journal.append_replicated(&[replicated(2, 2, b"b")])?;
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!(
+        log_terms(&journal)?,
+        vec![(1, 1, b"a".to_vec()), (2, 2, b"b".to_vec())]
     );
     Ok(())
 }

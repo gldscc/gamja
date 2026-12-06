@@ -1,4 +1,9 @@
-//! Bounded durable BLAKE3-framed Tier 1 catch-up log for `FetchLog` follower sync.
+//! Bounded durable BLAKE3-framed archive of the committed Tier 1 replicated log.
+//!
+//! The approval journal is the single authority of the replicated log; this archive is derived
+//! from it (see [`crate::ReplicatedLog`]) and holds only committed entries, so it can serve
+//! followers after the journal checkpointed them away. It never holds an entry the journal could
+//! still truncate.
 //!
 //! Stores replicated batches in rotated `.clog` segment files capped at
 //! `max_catchup_bytes` (default 64 MiB), tearing down incomplete tail frames cleanly
@@ -15,9 +20,11 @@ pub use backfill::FetchSlice;
 
 use codec::encode_frame_header;
 use combiner::GroupCommitter;
-use contracts::replication::{MAX_BATCH_BYTES, ReplicatedBatch, codec::encode_batch};
+use contracts::replication::{
+    AuthorityTerm, MAX_BATCH_BYTES, ReplicatedBatch, codec::encode_batch,
+};
 use log::{Inner, OwnedEncodedFrame, SegmentAppendTarget, ensure_dir, load_segments_from_dir};
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use retention::{segment_target_bytes, validate_max_bytes};
 use std::{path::PathBuf, sync::Arc};
@@ -132,8 +139,32 @@ impl CatchupLog {
         self.inner.lock().total_bytes
     }
 
+    /// Creation term of the archived entry at `order`, if a retained frame holds it.
+    pub fn term_at(&self, order: u64) -> Option<AuthorityTerm> {
+        let guard = self.inner.lock();
+        let segment = guard
+            .segments
+            .iter()
+            .find(|seg| seg.first_order <= order && order <= seg.last_order)?;
+        let position = segment
+            .frames
+            .partition_point(|frame| frame.last_order < order);
+        segment
+            .frames
+            .get(position)
+            .filter(|frame| frame.first_order <= order)
+            .map(|frame| frame.entry_term)
+    }
+
     /// Look up the recorded `batch_digest` for an exact `[first_order..=last_order]` batch.
-    pub fn lookup_digest(&self, first_order: u64, last_order: u64) -> Option<ChunkId> {
+    ///
+    /// Retention probe for tests only: overlap verification goes through `append`.
+    #[cfg(test)]
+    pub(crate) fn lookup_digest(
+        &self,
+        first_order: u64,
+        last_order: u64,
+    ) -> Option<model::ChunkId> {
         let guard = self.inner.lock();
         for seg in guard.segments.iter().rev() {
             if last_order < seg.first_order || first_order > seg.last_order {
@@ -168,14 +199,14 @@ impl CatchupLog {
         }
         let frame_len = FRAME_HEADER_BYTES + body.len();
         let _memory = self.store.reserve_memory(frame_len)?;
-        let header = encode_frame_header(first_order, last_order, batch.term, digest, &body)?;
+        let header = encode_frame_header(first_order, last_order, batch.entry_term, digest, &body)?;
 
         self.combiner.submit(
             self,
             OwnedEncodedFrame {
                 first_order,
                 last_order,
-                term: batch.term,
+                entry_term: batch.entry_term,
                 digest,
                 header,
                 body,

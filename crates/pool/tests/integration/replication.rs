@@ -73,7 +73,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     let p = ReplicaNode::open(dir.path(), "p", group, 1, false)?;
     let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, false)?;
     let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, false)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers_p = DispatchWorkers::start(&p.rt, 2);
 
     f2.peer.set_offline(true);
@@ -123,6 +123,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(f2.rt.last_order(), p.rt.last_order());
+    p.rt.read_fence()?;
     assert_eq!(f2.rt.head_object(S3_DS, "alpha")?, obj_p);
     assert_eq!(f2.rt.head_object(S3_DS, "beta")?, obj_p2);
 
@@ -163,7 +164,7 @@ fn tier1_2_of_3_down_fences_outcome_unknown_without_advancing_visible() -> Resul
     let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
     let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
     let objs = p.rt.user_objects();
@@ -195,7 +196,7 @@ fn tier1_stale_term_rejection_and_durable_step_down_for_read_fence_and_writes() 
     let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
     let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
-    let coord = start_quorum(group, 1, 2, &p, &[&f1, &f2], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 2, &p, &[&f1, &f2])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
     f2.peer.set_offline(true);
@@ -218,9 +219,7 @@ fn tier1_stale_term_rejection_and_durable_step_down_for_read_fence_and_writes() 
             QuorumConfig::new(group, rep_id(1), AuthorityTerm(4)),
             vec![],
             p.state.clone(),
-            p.log.clone(),
-            0,
-            AuthorityTerm::ZERO,
+            p.applier.replicated_log().clone(),
         ),
         Err(Error::Conflict(_))
     ));
@@ -232,7 +231,7 @@ fn tier1_stale_term_rejection_and_durable_step_down_for_read_fence_and_writes() 
     let p2 = ReplicaNode::open(dir2.path(), "p2", group, 1, true)?;
     let f2b = ReplicaNode::open(dir2.path(), "f2b", group, 2, true)?;
     f2b.peer.set_force_stale_term(9);
-    let coord2 = start_quorum(group, 1, 3, &p2, &[&f2b], 0, AuthorityTerm::ZERO)?;
+    let coord2 = start_quorum(group, 1, 3, &p2, &[&f2b])?;
     let workers2 = DispatchWorkers::start(&p2.rt, 1);
     let objs2 = p2.rt.user_objects();
     assert!(matches!(
@@ -261,7 +260,7 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
     let f2_init = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
     f2_init.peer.set_offline(true);
 
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2_init], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2_init])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
     let objs = p.rt.user_objects();
     for i in 0..10u32 {
@@ -327,7 +326,7 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
     let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers_p = DispatchWorkers::start(&p.rt, 1);
 
     let objs_p = p.rt.user_objects();
@@ -395,15 +394,7 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     );
 
     f2.peer.set_offline(false);
-    let coord_f1 = start_quorum(
-        group,
-        2,
-        2,
-        &f1,
-        &[&p, &f2],
-        promoted_order,
-        AuthorityTerm(f1.rt.last_term()),
-    )?;
+    let coord_f1 = start_quorum(group, 2, 2, &f1, &[&p, &f2])?;
     let workers_f1 = DispatchWorkers::start(&f1.rt, 1);
     let objs_f1 = f1.rt.user_objects();
     objs_f1.put_object_bytes(S3_DS, "k-5", b"v-5", ObjectCondition::Missing, &[])?;
@@ -434,7 +425,7 @@ fn tier2_rs_2_1_seal_degraded_read_bitrot_and_self_heal_with_tier1_quorum_manife
     let group = grp_id(5);
     let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
     let cluster = ShardCluster::open(dir.path(), &p.rt.pool().raw_store(), 4, 0)?;
@@ -458,6 +449,8 @@ fn tier2_rs_2_1_seal_degraded_read_bitrot_and_self_heal_with_tier1_quorum_manife
         (1, StripeState::Sealed, true)
     );
     assert_eq!(p.rt.get_stripe_manifest(seg_id_v)?, Some(manifest.clone()));
+    // Followers learn the commit from the leader's next message; the read fence delivers it.
+    p.rt.read_fence()?;
     assert_eq!(f1.rt.get_stripe_manifest(seg_id_v)?, Some(manifest.clone()));
 
     let reader = ErasureReader::new(p.rt.pool().raw_store(), cluster.stores.clone());
@@ -497,6 +490,7 @@ fn tier2_rs_2_1_seal_degraded_read_bitrot_and_self_heal_with_tier1_quorum_manife
 
     let healed = p.rt.get_stripe_manifest(seg_id_v)?.unwrap();
     assert_eq!(healed.manifest_epoch, 2);
+    p.rt.read_fence()?;
     assert_eq!(f1.rt.get_stripe_manifest(seg_id_v)?, Some(healed.clone()));
     assert_eq!(
         healer.inspect_stripe_health(&healed, &snap)?,
@@ -518,7 +512,7 @@ fn tier2_auto_sealer_seals_closed_segment_idempotently_and_skips_insufficient_do
     let group = grp_id(61);
     let p = ReplicaNode::open(dir.path(), "auto-p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "auto-f1", group, 2, true)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
     let store = p.rt.pool().raw_store();
@@ -601,6 +595,7 @@ fn tier2_auto_sealer_seals_closed_segment_idempotently_and_skips_insufficient_do
     );
     assert!(sealed_report.bytes_sealed > 0);
     let reader = ErasureReader::new(store.clone(), cluster.stores.clone());
+    p.rt.read_fence()?;
     for manifest in &sealed_report.sealed_manifests {
         assert!(manifest.hot_local_released && manifest.state == StripeState::Sealed);
         assert_eq!(
@@ -736,7 +731,7 @@ fn orphan_gc_retire_stripe_rpl1_delete_and_fail_closed_local_reverse_scrub() -> 
     let group = grp_id(62);
     let p = ReplicaNode::open(dir.path(), "retire-p", group, 1, true)?;
     let f1 = ReplicaNode::open(dir.path(), "retire-f1", group, 2, true)?;
-    let coord = start_quorum(group, 1, 1, &p, &[&f1], 0, AuthorityTerm::ZERO)?;
+    let coord = start_quorum(group, 1, 1, &p, &[&f1])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
     let store = p.rt.pool().raw_store();
@@ -772,6 +767,7 @@ fn orphan_gc_retire_stripe_rpl1_delete_and_fail_closed_local_reverse_scrub() -> 
         &payload_mismatch,
         p.rt.as_ref(),
     )?;
+    p.rt.read_fence()?;
     assert_eq!(
         (
             p.rt.count_stripe_manifests()?,
@@ -787,6 +783,7 @@ fn orphan_gc_retire_stripe_rpl1_delete_and_fail_closed_local_reverse_scrub() -> 
         retire_rep.grace_until_ms,
         50_000 + DEFAULT_ORPHAN_GRACE_WINDOW_MS
     );
+    p.rt.read_fence()?;
     assert!(
         p.rt.get_stripe_manifest(seg_retired)?.is_none()
             && f1.rt.get_stripe_manifest(seg_retired)?.is_none()

@@ -3,6 +3,7 @@
 
 use contracts::{
     ObjectService,
+    controller::{VoteReply, VoteRequest},
     events::EventSeverity,
     ops::ClusterFeatureGate,
     replication::{
@@ -86,7 +87,6 @@ fn get_obj(o: &dyn ObjectService, ds: DatasetId, k: &str) -> Result<Vec<u8>> {
 struct Node {
     rt: Arc<Runtime>,
     st: Arc<ReplState>,
-    log: Arc<CatchupLog>,
     app: Arc<ReplicaApplier>,
 }
 impl Node {
@@ -108,9 +108,9 @@ impl Node {
             rid(id),
             rt.clone(),
             st.clone(),
-            log.clone(),
+            log,
         )?);
-        Ok(Self { rt, st, log, app })
+        Ok(Self { rt, st, app })
     }
     fn coord(
         &self,
@@ -118,16 +118,12 @@ impl Node {
         id: u8,
         term: u64,
         peers: Vec<QuorumPeer>,
-        ord: u64,
-        lt: u64,
     ) -> Result<Arc<QuorumCoordinator>> {
         QuorumCoordinator::new(
             QuorumConfig::new(grp, rid(id), AuthorityTerm(term)),
             peers,
             self.st.clone(),
-            self.log.clone(),
-            ord,
-            AuthorityTerm(lt),
+            self.app.replicated_log().clone(),
         )
     }
 }
@@ -195,6 +191,9 @@ impl QuorumReplica for Link {
     fn read_fence(&self, r: ReadFenceRequest) -> Result<ReadFenceReply> {
         self.target()?.read_fence(r)
     }
+    fn request_vote(&self, r: VoteRequest) -> Result<VoteReply> {
+        self.target()?.request_vote(r)
+    }
     fn fetch_log(&self, r: FetchLogRequest) -> Result<FetchLogReply> {
         self.target()?.fetch_log(r)
     }
@@ -226,8 +225,6 @@ fn chaos_leader_kill_epoch_failover_rpo_zero() -> Result<()> {
             peer(2, Link::new(n2.app.clone())),
             peer(3, Link::new(n3.app.clone())),
         ],
-        0,
-        0,
     )?;
     n1.rt.attach_quorum(c1.clone())?;
     let w1 = Workers::start(&n1.rt, 1);
@@ -260,14 +257,12 @@ fn chaos_leader_kill_epoch_failover_rpo_zero() -> Result<()> {
         2,
         2,
         vec![peer(1, dead), peer(3, Link::new(n3.app.clone()))],
-        prom,
-        n2.rt.last_term(),
     )?;
     n2.app.attach_coordinator(&c2);
     n2.rt.attach_quorum(c2.clone())?;
     let w2 = Workers::start(&n2.rt, 1);
     assert!(matches!(
-        n2.coord(grp, 2, 1, vec![], 0, 0),
+        n2.coord(grp, 2, 1, vec![]),
         Err(Error::Conflict(_))
     ));
 
@@ -303,7 +298,7 @@ fn chaos_network_partition_minority_fail_closed() -> Result<()> {
     let (la, lc) = (Link::new(na.app.clone()), Link::new(nc.app.clone()));
     la.cut.store(true, Ordering::Release);
     lc.cut.store(true, Ordering::Release);
-    let cm = nb_min.coord(grp, 2, 1, vec![peer(1, la), peer(3, lc)], 0, 0)?;
+    let cm = nb_min.coord(grp, 2, 1, vec![peer(1, la), peer(3, lc)])?;
     nb_min.rt.attach_quorum(cm.clone())?;
     let wb = Workers::start(&nb_min.rt, 1);
     let err = nb_min
@@ -327,8 +322,6 @@ fn chaos_network_partition_minority_fail_closed() -> Result<()> {
         1,
         2,
         vec![peer(2, lb.clone()), peer(3, Link::new(nc.app.clone()))],
-        0,
-        0,
     )?;
     na.app.attach_coordinator(&cj);
     na.rt.attach_quorum(cj.clone())?;

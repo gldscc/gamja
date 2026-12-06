@@ -14,12 +14,12 @@ use crate::{
 use std::sync::atomic::Ordering;
 
 impl ApprovalJournal {
-    /// Deterministically apply a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
-    pub fn apply_replicated_batch(
-        &self,
-        records: &[ReplicatedRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-    ) -> Result<Vec<PublishedRecord>> {
+    /// Durably append a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
+    ///
+    /// The records become durable log entries only: they are projected into read views (and so
+    /// become checkpointable) once [`Self::project_through`] learns they are committed, and until
+    /// then [`Self::truncate_after`] can still remove them.
+    pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
         self.healthy()?;
         let count = records.len();
         if count == 0 || count > MAX_BATCH {
@@ -47,16 +47,9 @@ impl ApprovalJournal {
         let _scratch = self.store().reserve_memory(total_encoded)?;
         let mut buf = vec![0u8; total_encoded];
         let published = self.publish_replicated_batch(records, &mut buf)?;
-        self.project_replicated_batch(&published, project)?;
-
-        let last_seq = published
-            .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
-            .sequence();
-        self.visible[0].store(last_seq, Ordering::SeqCst);
         self.term.store(final_term, Ordering::Release);
         self.order.store(final_order, Ordering::Release);
-        Ok(published)
+        Ok(published.len())
     }
 
     fn publish_replicated_batch(
@@ -110,41 +103,6 @@ impl ApprovalJournal {
                     self.fence();
                 }
             })
-    }
-
-    fn project_replicated_batch(
-        &self,
-        published: &[PublishedRecord],
-        mut project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let shard = &self.lanes[0];
-        for (idx, record) in published.iter().enumerate() {
-            let decision = Decision::decode(record).map_err(|error| {
-                self.fence();
-                Error::OutcomeUnknown(
-                    format!("replicated approval durable but decode failed: {error}").into(),
-                )
-            })?;
-            project(
-                idx,
-                Payload {
-                    lane: 0,
-                    shard,
-                    extent: record.extent(),
-                    sequence: record.sequence(),
-                },
-                record,
-                decision,
-            )
-            .map_err(|error| {
-                self.fence();
-                Error::OutcomeUnknown(
-                    format!("replicated approval is durable but needs projection replay: {error}")
-                        .into(),
-                )
-            })?;
-        }
-        Ok(())
     }
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
@@ -287,11 +245,14 @@ impl Lane<'_> {
             })?;
         }
         // Publish the lane's contiguous visibility frontier once all batch items are projected.
-        let last_seq = published
+        let last = published
             .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
-            .sequence();
-        self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?;
+        let last_order = Decision::decode(last)?.order;
+        self.journal.visible[self.index].store(last.sequence(), Ordering::SeqCst);
+        self.journal
+            .projected
+            .fetch_max(last_order, Ordering::AcqRel);
         Ok((self.index, published))
     }
 
@@ -350,6 +311,11 @@ impl Lane<'_> {
 
         let shard = &self.journal.lanes[self.index];
         let base_sequence = shard.state()?.committed.sequence;
+        if self.journal.visible[self.index].load(Ordering::SeqCst) != base_sequence {
+            return Err(Error::Conflict(
+                "approval lane holds uncommitted replicated records".into(),
+            ));
+        }
         let incarnation = shard.identity.incarnation;
         base_sequence
             .checked_add(count as u64)
@@ -403,6 +369,11 @@ impl Lane<'_> {
                 }
             })?;
 
+        // The records are durable log entries now: the log end covers them before the quorum hook
+        // runs, so committing them (archive, projection) can read them back.
+        self.journal.term.store(term, Ordering::Release);
+        self.journal.order.store(final_order, Ordering::Release);
+
         // Replicate to Tier 1 quorum BEFORE projecting into read views or advancing `visible[lane]`.
         if let Err(error) = after_local_durable(self.index, &published) {
             self.journal.fence();
@@ -438,8 +409,9 @@ impl Lane<'_> {
             .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
             .sequence();
         self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
-        self.journal.term.store(term, Ordering::Release);
-        self.journal.order.store(final_order, Ordering::Release);
+        self.journal
+            .projected
+            .fetch_max(final_order, Ordering::AcqRel);
         Ok((self.index, published))
     }
 }

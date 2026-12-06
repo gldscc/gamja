@@ -1,4 +1,5 @@
-//! Canonical shard payload. Segment ordinals and offsets are never recycled.
+//! Canonical shard payload. Segment ordinals and offsets are never recycled, except the
+//! never-projected tail released by [`Segments::rewind_tail`].
 use super::{Identity, format::HEADER, open_file, page_at};
 use crate::device::{DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
@@ -181,6 +182,24 @@ impl Segments {
         }
         self.publish(tail);
         Ok(())
+    }
+
+    /// Discard every payload byte after `tail` on a live shard whose uncheckpointed suffix was
+    /// removed. Removed payloads were never projected or checkpointed, so no COW reference can
+    /// name an offset this releases for reuse.
+    pub(super) fn rewind_tail(&self, tail: u64) -> Result<()> {
+        *self.cached.lock() = None;
+        let segment = (tail - 1) / SEGMENT_BYTES;
+        let mut later = segment + 1;
+        let mut removed = false;
+        while remove_if_present(&self.path(later))? {
+            removed = true;
+            later += 1;
+        }
+        if removed {
+            self.sync.sync_all()?;
+        }
+        self.recover_tail(tail)
     }
 
     pub(super) fn payload_address(&self, offset: u64, bytes: usize) -> Result<Address> {

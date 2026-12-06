@@ -21,7 +21,7 @@ pub use erasure::{
     ShardPlacement, ShardStore, StripeManifest, StripeState, resolve_scheme,
 };
 pub use quorum::{
-    FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+    FetchLogReply, FetchLogRequest, LogCursor, QuorumReplica, ReadFenceReply, ReadFenceRequest,
     ReplicateReply, ReplicatedBatch, ReplicatedEntry,
 };
 pub use reconcile::{
@@ -215,6 +215,7 @@ mod tests {
             leader: ReplicaId(id16(1)),
             prev_order: 10,
             prev_term: AuthorityTerm(2),
+            entry_term: AuthorityTerm(2),
             leader_commit: 10,
             entries: vec![entry(11, b"alpha"), entry(12, b"beta")],
         };
@@ -236,12 +237,27 @@ mod tests {
         for mutate in [
             (|b: &mut ReplicatedBatch| b.entries[1].order = 13) as fn(&mut ReplicatedBatch),
             |b| b.prev_term = AuthorityTerm(4),
+            |b| b.entry_term = AuthorityTerm(4),
+            |b| b.prev_term = AuthorityTerm(3),
             |b| b.entries.clear(),
         ] {
             let mut bad = batch.clone();
             mutate(&mut bad);
             assert!(matches!(bad.validate(), Err(Error::InvalidArgument(_))));
         }
+
+        let rewrapped = batch
+            .clone()
+            .with_authority(AuthorityTerm(9), ReplicaId(id16(2)));
+        rewrapped.validate()?;
+        assert_eq!(rewrapped.batch_digest(), digest);
+        let mut restamped = batch.clone();
+        restamped.entry_term = AuthorityTerm(3);
+        assert_ne!(restamped.batch_digest(), digest);
+        assert!(
+            LogCursor::new(AuthorityTerm(3), 1) > LogCursor::new(AuthorityTerm(2), 100),
+            "newer last term outranks a longer stale-term log"
+        );
 
         let mut altered = batch;
         assert_eq!(altered.batch_digest(), digest);
