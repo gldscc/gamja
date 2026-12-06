@@ -128,24 +128,12 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             .expect("put_object failed");
         assert_eq!(written.size, payload.len() as u64);
     }
-    // Seed physical volume ExtentRef segments on member 1 so device evacuation relocates chunks.
+    // Seed out-of-line B+Tree rows spilling onto member 1 so device evacuation relocates chunks.
     {
         let store1 = node1.raw_store().unwrap();
         for (idx, (_, payload)) in objects.iter().take(36).enumerate() {
-            let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
-            k.extend_from_slice(format!("agent-evac/{idx:02}").as_bytes());
-            for chunk in payload.chunks(512 * 1024) {
-                store1.transaction_wait(std::time::Duration::from_secs(2), |tx| {
-                    let addr = tx.append_bytes(chunk)?;
-                    let ext = volume::extent::ExtentRef {
-                        address: addr,
-                        byte_len: chunk.len() as u32,
-                        flags: 1,
-                    };
-                    tx.put(&k, &ext.encode())?;
-                    Ok(())
-                })?;
-            }
+            let k = format!("test/agent-evac/{idx:02}").into_bytes();
+            store1.transaction_wait(std::time::Duration::from_secs(2), |tx| tx.put(&k, payload))?;
         }
     }
     // Confirm payloads actually spilled onto member 1 before joining member 2.

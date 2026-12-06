@@ -126,14 +126,14 @@ pub fn sparse_extent_index_prefix(table_id: TableId, sidx_id: u32) -> Result<Vec
     Ok(out)
 }
 
-/// Returns `\x82ext/svec/<table_id_be>/<sidx_id_be>/<bucket_id_be>`.
+/// Returns `\x82tbl/<table_id_be>/svec/<sidx_id_be>/<bucket_id_be>`.
 pub fn sparse_extent_key(table_id: TableId, sidx_id: u32, bucket_id: u32) -> Result<Vec<u8>> {
     let mut out = sparse_extent_index_prefix(table_id, sidx_id)?;
     out.extend_from_slice(&bucket_id.to_be_bytes());
     check_len(out)
 }
 
-/// Decodes `bucket_id` from `\x82ext/svec/<table_id_be>/<sidx_id_be>/<bucket_id_be>`.
+/// Decodes `bucket_id` from `\x82tbl/<table_id_be>/svec/<sidx_id_be>/<bucket_id_be>`.
 pub fn decode_sparse_extent_bucket_id(table_id: TableId, sidx_id: u32, raw: &[u8]) -> Result<u32> {
     let prefix = sparse_extent_index_prefix(table_id, sidx_id)?;
     let rest = raw
@@ -205,14 +205,14 @@ pub fn mv_extent_index_prefix(table_id: TableId, mv_id: u32) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-/// Returns `\x82ext/mv/<table_id_be>/<mv_id_be>/<doc_id_be>`.
+/// Returns `\x82tbl/<table_id_be>/mv/<mv_id_be>/<doc_id_be>`.
 pub fn mv_extent_key(table_id: TableId, mv_id: u32, doc_id: u32) -> Result<Vec<u8>> {
     let mut out = mv_extent_index_prefix(table_id, mv_id)?;
     out.extend_from_slice(&doc_id.to_be_bytes());
     check_len(out)
 }
 
-/// Decodes `doc_id` from `\x82ext/mv/<table_id_be>/<mv_id_be>/<doc_id_be>`.
+/// Decodes `doc_id` from `\x82tbl/<table_id_be>/mv/<mv_id_be>/<doc_id_be>`.
 pub fn decode_mv_extent_doc_id(table_id: TableId, mv_id: u32, raw: &[u8]) -> Result<u32> {
     let prefix = mv_extent_index_prefix(table_id, mv_id)?;
     let rest = raw

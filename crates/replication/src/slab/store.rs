@@ -343,14 +343,27 @@ impl SlabFabric {
         max_slab_bytes: Option<u64>,
         pending_bytes: u64,
     ) -> Result<()> {
-        if let Some(limit) = max_slab_bytes
-            && self.cas.total_bytes().saturating_add(pending_bytes) > limit
-        {
-            return Err(Error::ResourceExhausted(
-                "slab fabric capacity limit exceeded".into(),
-            ));
+        let Some(mut limit) = max_slab_bytes else {
+            return Ok(());
+        };
+        let needed = self.cas.total_bytes().saturating_add(pending_bytes);
+        if needed <= limit {
+            return Ok(());
         }
-        Ok(())
+        if self.config.read().max_slab_bytes.is_none() {
+            self.refresh_volume_capacity();
+            if let Some(refreshed) = self.effective_max_slab_bytes() {
+                limit = refreshed;
+                if needed <= limit {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "slab fabric capacity limit exceeded".into(),
+        ))
     }
 
     pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<Arc<PlacementPlan>> {

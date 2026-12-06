@@ -29,53 +29,6 @@ pub(super) fn mark_block_pin(
     Ok(())
 }
 
-pub(super) fn mark_extent(
-    source: &Snapshot,
-    marks: &mut impl MarkTable,
-    ext: &volume::extent::ExtentRef,
-) -> Result<()> {
-    let total_key = gc_mark::segment_total(ext.address);
-    let live_key = gc_mark::segment(ext.address);
-    if volume::journal::is_segment_address(ext.address) {
-        let total = if let Some(total) = marks.get_mark(&total_key)? {
-            total
-        } else {
-            let size = source.journal_segment_bytes(ext.address)?;
-            marks.add_mark(&total_key, size)?
-        };
-        if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(Error::corruption(
-                "extent payload bytes exceed segment capacity",
-            ));
-        }
-        let live = if let Some(live) = marks.get_mark(&live_key)? {
-            live
-        } else {
-            let size = source.journal_segment_bytes(ext.address)?;
-            marks.add_mark(&live_key, size)?
-        };
-        if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(Error::corruption(
-                "live extent bytes exceed segment capacity",
-            ));
-        }
-    } else {
-        let total = marks.add_mark(&total_key, u64::from(ext.byte_len))?;
-        if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(Error::corruption(
-                "extent payload bytes exceed segment capacity",
-            ));
-        }
-        let live = marks.add_mark(&live_key, u64::from(ext.byte_len))?;
-        if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(Error::corruption(
-                "live extent bytes exceed segment capacity",
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn mark_root_receipt(
     source: &Snapshot,
     marks: &mut impl MarkTable,

@@ -15,7 +15,6 @@
 //!   and releases eligible segments via `Store::reclaim_eligible_segments` only once
 //!   `min_active_reader_gen > G_retire`.
 
-mod compact;
 mod engine;
 mod plan;
 mod prune;

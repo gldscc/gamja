@@ -181,7 +181,6 @@ fn verify(bytes: &[u8], hash: ChunkId) -> Result<()> {
 
 pub(super) fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<WriteCost> {
     let hash = ChunkId([0; 32]);
-    let raw_frame = [crate::blob::journal::Frame::raw(hash, BLOCK_BYTES as u32)];
     // Named receipt IDs come from the durable lane sequence. Use a placeholder
     // here because preflight only needs the maximum encoded key and value sizes.
     let receipt = PreparedReceipt {
@@ -192,7 +191,7 @@ pub(super) fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<Writ
     };
     let fragments = count(edit.offset, edit.bytes as usize);
     let (operations, bytes) = files.approved_write_checkpoint_cost(edit)?;
-    let per_block = crate::blob::journal::checkpoint_cost(&receipt, &raw_frame)
+    let per_block = crate::blob::journal::checkpoint_cost(&receipt, 1)
         + crate::blob::journal::checkpoint_counter_cost(files.dataset_id());
     let edges = edit.fragments()?.filter(|part| !part.is_full()).count();
     let block_cost = WriteCost {
@@ -270,28 +269,19 @@ fn stage_fragment(input: StageFragmentInput<'_, '_, '_>) -> Result<PreparedRecei
     } = input;
     let start = fragment.payload.start as u64;
     let hash = receipt.content_hash;
-    let frame = |hash| [crate::blob::journal::Frame::raw(hash, BLOCK_BYTES as u32)];
-    let (encoded, reclaim_edge) = if fragment.is_full() {
-        (
-            pool.blob.restore_encoded(
-                &receipt,
-                &frame(hash),
-                |_, _| unreachable!(),
-                Some(&|offset, length| payload.segment_address(start + offset, length)),
-            )?,
-            false,
-        )
-    } else {
-        let (mut block, memory) = match edge_scratch.take() {
-            Some((mut reused, lease)) => {
+    let (mut block, memory) = match edge_scratch.take() {
+        Some((mut reused, lease)) => {
+            if !fragment.is_full() {
                 reused.fill(0);
-                (reused, lease)
             }
-            None => {
-                let lease = pool.store.reserve_memory(BLOCK_BYTES)?;
-                (vec![0; BLOCK_BYTES], lease)
-            }
-        };
+            (reused, lease)
+        }
+        None => {
+            let lease = pool.store.reserve_memory(BLOCK_BYTES)?;
+            (vec![0; BLOCK_BYTES], lease)
+        }
+    };
+    if !fragment.is_full() {
         match source {
             Some(WriteSource::Block(old)) => {
                 let block_arr: &mut [u8; BLOCK_BYTES] =
@@ -314,21 +304,18 @@ fn stage_fragment(input: StageFragmentInput<'_, '_, '_>) -> Result<PreparedRecei
             }
             None => {}
         }
-        let modified = &mut block[fragment.within..fragment.within + fragment.payload.len()];
-        payload.read_part(start, modified)?;
-        verify(modified, hash)?;
-        let encoded = pool
-            .blob
-            .encode_checkpoint_block(receipt.dataset_id, block, memory)?;
-        receipt.content_hash = encoded.content_hash();
-        (encoded, true)
-    };
+    }
+    let modified = &mut block[fragment.within..fragment.within + fragment.payload.len()];
+    payload.read_part(start, modified)?;
+    verify(modified, hash)?;
+    let encoded = pool
+        .blob
+        .encode_checkpoint_block(receipt.dataset_id, block, memory)?;
+    receipt.content_hash = encoded.content_hash();
     let prepared = pool
         .blob
         .prepare_files_encoded_in(tx, &[&encoded], &[receipt.operation_id])?;
-    if reclaim_edge {
-        *edge_scratch = encoded.reclaim_checkpoint_block();
-    }
+    *edge_scratch = encoded.reclaim_checkpoint_block();
     if prepared.as_slice() != std::slice::from_ref(&receipt) {
         return Err(corrupt());
     }

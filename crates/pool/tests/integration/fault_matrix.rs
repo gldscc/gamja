@@ -19,6 +19,7 @@ const BUCKET: DatasetId = DatasetId(41);
 
 fn is_space_exhausted(err: &Error) -> bool {
     err.is_reserve_exhausted()
+        || matches!(err, Error::ResourceExhausted(msg) if msg.contains("capacity limit exceeded"))
         || matches!(err, Error::Io(io_err) if io_err.kind() == ErrorKind::StorageFull)
 }
 
@@ -37,28 +38,22 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         expected.insert(key.to_owned(), payload);
     }
 
-    // Fill the bounded 4 MiB image with volume extents/metadata until true ENOSPC / StorageFull.
+    // Fill the bounded 4 MiB image/slab capacity using real objects until capacity exhaustion.
+    const FILL_BUCKET: DatasetId = DatasetId(42);
     let mut rejected_key = None;
     let mut rejected_payload = Vec::new();
     let mut gen_before_enospc = pool.raw_store().generation()?;
-    for seq in 0u64..128 {
+    for seq in 0u64..256 {
         let key = format!("fill/{seq:03}");
-        let payload = pattern_bytes(128 * 1024, 1000 + seq);
+        let payload = pattern_bytes(64 * 1024, 1000 + seq);
         gen_before_enospc = pool.raw_store().generation()?;
-        let fill_res = pool.raw_store().transaction(|tx| {
-            let addr = tx.append_bytes(&payload)?;
-            let mut ext_k = volume::extent::EXTENT_REF_PREFIX.to_vec();
-            ext_k.extend_from_slice(key.as_bytes());
-            tx.put(
-                &ext_k,
-                &volume::extent::ExtentRef {
-                    address: addr,
-                    byte_len: payload.len() as u32,
-                    flags: 1,
-                }
-                .encode(),
-            )
-        });
+        let fill_res = objects.put_object_bytes(
+            FILL_BUCKET,
+            &key,
+            &payload,
+            ObjectCondition::Missing,
+            b"fill",
+        );
         match fill_res {
             Ok(_) => {}
             Err(err) if is_space_exhausted(&err) => {
@@ -69,13 +64,15 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
             Err(other) => return Err(other),
         }
     }
-    let rejected_key = rejected_key.expect("bounded 4 MiB image must hit ENOSPC/StorageFull");
-    let mut rejected_ext_key = volume::extent::EXTENT_REF_PREFIX.to_vec();
-    rejected_ext_key.extend_from_slice(rejected_key.as_bytes());
+    let rejected_key =
+        rejected_key.expect("bounded 4 MiB image must hit ENOSPC/capacity exhaustion");
 
     // Fail-closed invariants: rejected write never indexed, generation did not silently commit it,
     // all previously committed objects read back intact, and store is NOT poisoned/fenced.
-    assert!(pool.raw_store().get(&rejected_ext_key)?.is_none());
+    assert!(matches!(
+        objects.head_object(FILL_BUCKET, &rejected_key),
+        Err(Error::NotFound)
+    ));
     assert_eq!(pool.raw_store().generation()?, gen_before_enospc);
     assert!(!pool.raw_store().is_fenced());
 
@@ -93,7 +90,10 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     drop(pool);
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
     let objects = pool.user_objects();
-    assert!(pool.raw_store().get(&rejected_ext_key)?.is_none());
+    assert!(matches!(
+        objects.head_object(FILL_BUCKET, &rejected_key),
+        Err(Error::NotFound)
+    ));
     for (key, payload) in &expected {
         let info = objects.head_object(BUCKET, key)?;
         assert_eq!(read_object(objects.as_ref(), &info), *payload);

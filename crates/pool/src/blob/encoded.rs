@@ -1,4 +1,3 @@
-use super::compression;
 use contracts::slab::{ContentId, ExtentPtr};
 use model::{ChunkId, Error, Result, cdc::Sketch};
 use replication::slab::SlabFabric;
@@ -32,10 +31,6 @@ impl RawInput<'_> {
 }
 
 impl Payload {
-    pub fn codec(&self) -> u8 {
-        compression::RAW
-    }
-
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(bytes) => bytes,
@@ -59,20 +54,11 @@ impl Payload {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct JournalFrame {
-    pub address: volume::Address,
-    pub codec: u8,
-    pub stored: u32,
-    pub checksum: ChunkId,
-}
-
 pub(crate) struct Chunk {
     pub hash: ChunkId,
     pub sketch: Sketch,
     pub logical: u32,
     pub payload: Option<Payload>,
-    pub journal: Option<JournalFrame>,
     pub verified: Option<ExtentPtr>,
     pub staged: Option<ExtentPtr>,
 }
@@ -97,7 +83,6 @@ impl Chunk {
                 sketch,
                 logical,
                 payload: None,
-                journal: None,
                 verified: Some(ptr),
                 staged: None,
             });
@@ -106,7 +91,6 @@ impl Chunk {
             hash,
             sketch,
             logical,
-            journal: None,
             payload: Some(raw.into_payload()),
             verified: None,
             staged: None,
@@ -116,11 +100,5 @@ impl Chunk {
     pub(super) fn mark_verified(&mut self, ptr: ExtentPtr) {
         self.verified = Some(ptr);
         self.payload = None;
-        self.journal = None;
-    }
-
-    pub(super) fn decode_raw_owned(codec: u8, bytes: &[u8], logical: usize) -> Result<Vec<u8>> {
-        let borrowed = compression::decode_borrowed(codec, bytes, logical)?;
-        Ok(borrowed.into_owned())
     }
 }

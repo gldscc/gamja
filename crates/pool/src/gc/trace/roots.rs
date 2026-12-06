@@ -1,6 +1,6 @@
 use super::super::mark::MarkTable;
 use super::super::*;
-use super::mark::{mark_block_pin, mark_extent, mark_operation, mark_root_receipt};
+use super::mark::{mark_block_pin, mark_operation, mark_root_receipt};
 
 pub(crate) struct TracePolicy<'a> {
     pub has_block_references: bool,
@@ -106,28 +106,7 @@ pub(crate) fn live_set(
         }
     }
 
-    // 5. Trace live 1-hop `\x82ext/` physical extent references.
-    let ext_prefix = volume::extent::EXTENT_REF_PREFIX;
-    let mut extents = source.try_clone()?.export(Some(ext_prefix))?;
-    let mut ext_seen = 0u64;
-    while let Some(row) = extents.next_row()? {
-        if ext_seen.is_multiple_of(256) {
-            (policy.check)()?;
-        }
-        ext_seen += 1;
-        if !row.key().starts_with(ext_prefix) {
-            break;
-        }
-        let ext = volume::extent::ExtentRef::decode(row.value())?;
-        mark_extent(source, marks, &ext)?;
-    }
-    drop(extents);
-
-    // 6. Trace live `\x82ext/` extents & checkpointed block pins inside active `\x82br/` overlays.
-    crate::branch::visit_branch_live_extents(source, &mut |ext| {
-        (policy.check)()?;
-        mark_extent(source, marks, &ext)
-    })?;
+    // 5. Trace checkpointed block pins inside active `\x82br/` overlays.
     crate::branch::visit_branch_block_references(source, &mut |address| {
         (policy.check)()?;
         mark_block_pin(source, marks, address)?;

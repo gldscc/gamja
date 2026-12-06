@@ -84,16 +84,51 @@ fn get_obj(o: &dyn ObjectService, ds: DatasetId, k: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
+    let transport = Arc::new(replication::slab::LocalTransport::open(root)?);
+    let target = ReplicaTarget {
+        replica: rid(1),
+        pool: format!("{:032x}", 1u8),
+        node: "node-01".into(),
+        zone: None,
+        rack: Some("rack-0".into()),
+        backing_devices: vec!["nvme-01".into()],
+        capacity_bytes: 100 << 30,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: MediaClass::default(),
+        tier_role: TierRole::default(),
+        labels: BTreeMap::new(),
+        primary_affinity: default_primary_affinity(),
+        draining: false,
+        unhealthy: false,
+    };
+    let mut cfg = replication::slab::SlabConfig::new(vec![target]);
+    cfg.fault_tolerance = 0;
+    cfg.meta_root = Some(root.to_path_buf());
+    Ok(Arc::new(replication::slab::SlabFabric::new(
+        cfg, transport,
+    )?))
+}
+
 struct Node {
     rt: Arc<Runtime>,
     st: Arc<ReplState>,
     app: Arc<ReplicaApplier>,
 }
 impl Node {
-    fn open(dir: &Path, name: &str, grp: ReplicaGroupId, id: u8, lim: &Limits) -> Result<Self> {
+    fn open_with_slab(
+        dir: &Path,
+        name: &str,
+        grp: ReplicaGroupId,
+        id: u8,
+        lim: &Limits,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
         let img = dir.join(format!("{name}.img"));
         drop(Pool::create_image(&img, 64 << 20, lim.clone())?);
-        let rt = Owner::open_for_serving(&[img], None, lim.clone())?.into_runtime();
+        let rt =
+            Owner::open_for_serving_with_fabric(&[img], None, lim.clone(), fabric)?.into_runtime();
         let raw = rt.pool().raw_store();
         let (st, log) = (
             Arc::new(ReplState::new(raw.clone())),
@@ -212,10 +247,32 @@ fn chaos_leader_kill_epoch_failover_rpo_zero() -> Result<()> {
     let max_ms = sc["recovery_slo"]["max_full_recovery_ms"].as_u64().unwrap();
     let dir = tempfile::tempdir()?;
     let (grp, ds) = (gid(11), DatasetId(1));
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
     let (n1, n2, n3) = (
-        Node::open(dir.path(), "n1", grp, 1, &lim)?,
-        Node::open(dir.path(), "n2", grp, 2, &lim)?,
-        Node::open(dir.path(), "n3", grp, 3, &lim)?,
+        Node::open_with_slab(
+            dir.path(),
+            "n1",
+            grp,
+            1,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
+        Node::open_with_slab(
+            dir.path(),
+            "n2",
+            grp,
+            2,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
+        Node::open_with_slab(
+            dir.path(),
+            "n3",
+            grp,
+            3,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
     );
     let c1 = n1.coord(
         grp,
@@ -289,11 +346,40 @@ fn chaos_network_partition_minority_fail_closed() -> Result<()> {
     let (_, lim) = load_sc("network_partition_minority");
     let dir = tempfile::tempdir()?;
     let (grp, ds) = (gid(12), DatasetId(2));
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
     let (na, nb_min, nb, nc) = (
-        Node::open(dir.path(), "za", grp, 1, &lim)?,
-        Node::open(dir.path(), "zb-min", grp, 2, &lim)?,
-        Node::open(dir.path(), "zb", grp, 2, &lim)?,
-        Node::open(dir.path(), "zc", grp, 3, &lim)?,
+        Node::open_with_slab(
+            dir.path(),
+            "za",
+            grp,
+            1,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
+        Node::open_with_slab(
+            dir.path(),
+            "zb-min",
+            grp,
+            2,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
+        Node::open_with_slab(
+            dir.path(),
+            "zb",
+            grp,
+            2,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
+        Node::open_with_slab(
+            dir.path(),
+            "zc",
+            grp,
+            3,
+            &lim,
+            Some(Arc::clone(&cluster_slab)),
+        )?,
     );
     let (la, lc) = (Link::new(na.app.clone()), Link::new(nc.app.clone()));
     la.cut.store(true, Ordering::Release);

@@ -6,7 +6,6 @@ pub mod address;
 #[cfg_attr(target_os = "linux", forbid(unsafe_code))]
 pub mod budget;
 pub mod device;
-pub mod extent;
 #[forbid(unsafe_code)]
 pub mod fault;
 #[forbid(unsafe_code)]

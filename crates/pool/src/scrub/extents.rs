@@ -13,8 +13,12 @@ impl BitRotScrubber {
         let snap = self.storage.snapshot()?;
         let start_offset = self.cursors.lock().extent_offset;
 
-        // Enumerate bounded committed physical payload extents via `visit_group_payloads_checked`.
+        // Enumerate committed B+Tree pages + any payload references via `visit_group_payloads_checked`.
         let mut all_extents = Vec::new();
+        volume::tree::Tree::new(snap.root()).visit_pages(&snap, &mut |addr| {
+            all_extents.push((addr, volume::PAGE_BYTES));
+            Ok(())
+        })?;
         visit_group_payloads_checked(&snap, snap.root(), &|| Ok(()), &mut |addr, len| {
             all_extents.push((addr, len));
             Ok(())

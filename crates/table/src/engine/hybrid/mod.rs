@@ -2,4 +2,5 @@
 
 pub mod cache;
 pub mod codec;
+pub(crate) mod delta;
 pub mod proj;

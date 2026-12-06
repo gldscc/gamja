@@ -186,7 +186,7 @@ fn resolve_doc_id(
 ) -> Result<Option<u32>> {
     if let Some(pc) = p_cache {
         let comp = key.encode_composite_key()?;
-        Ok(pc.key_to_doc.get(&comp).copied())
+        Ok(pc.state.read().key_to_doc.get(&comp).copied())
     } else {
         resolve_doc_id_from_snap(snap, table_id, key)
     }

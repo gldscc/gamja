@@ -103,7 +103,7 @@ impl Runtime {
                 .map(|(stage, ctx)| {
                     (
                         PreparedStage::Put(Box::new(stage)),
-                        PreparedContext::Put(ctx),
+                        PreparedContext::Put(Box::new(ctx)),
                     )
                 }),
             Action::StripeManifest(manifest, expected_epoch) => shared

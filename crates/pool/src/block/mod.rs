@@ -3,20 +3,20 @@
 mod admin;
 pub mod approval;
 pub mod branch;
-mod cold;
 mod format;
 mod io;
 mod lifecycle;
 mod migration;
 mod pair;
 mod scope;
+mod tier;
 
 pub use branch::{
     BlockBranchVolume, clone_volume_cow_branch, get_block_volume, list_block_volumes,
     open_volume_cow_branch, restore_volume_cow_branch,
 };
-pub use cold::{ColdConfig, ColdStats};
 pub use migration::{CowRelocation, RelocationAdmin};
+pub use tier::{ColdConfig, ColdStats};
 
 use crate::WRITE_WAIT;
 use contracts::{
@@ -160,21 +160,24 @@ pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
 /// The Store's local lock does not establish ownership across different devices.
 pub struct NativeBlockShard {
     store: Arc<Store>,
+    slab: Arc<dyn contracts::slab::SlabPort>,
     shard: ShardId,
     scope_cache: model::CachePadded<model::cache::ShardedCache<VolumeId, scope::ScopeEntry>>,
     pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
     volume_locks: Arc<VolumeLocks>,
     pairing: Option<CoalescePairing>,
-    cold: Option<cold::Runtime>,
+    cold: Option<tier::Runtime>,
     standalone_attachment_recovery: CachePadded<AtomicBool>,
 }
 
 impl NativeBlockShard {
     pub fn new(store: Arc<Store>, shard: ShardId) -> Self {
+        let slab = tier::default_slab_port(&store);
         let pin_cache = crate::branch::pin_cache_for_store(store.id());
         let volume_locks = volume_locks_for_store(store.id());
         Self {
             store,
+            slab,
             shard,
             scope_cache: scope::new_scope_cache(),
             pin_cache,
@@ -185,13 +188,22 @@ impl NativeBlockShard {
         }
     }
 
+    pub fn with_slab_port(mut self, slab: Arc<dyn contracts::slab::SlabPort>) -> Self {
+        self.slab = slab;
+        self
+    }
+
+    pub fn slab_port(&self) -> &Arc<dyn contracts::slab::SlabPort> {
+        &self.slab
+    }
+
     #[cfg(test)]
     pub(crate) fn pin_cache(&self) -> &Arc<crate::branch::BranchPinPresenceCache> {
         &self.pin_cache
     }
 
     pub fn with_cold_storage(mut self, config: ColdConfig) -> Result<Self> {
-        self.cold = Some(cold::Runtime::new(&self, config)?);
+        self.cold = Some(tier::Runtime::new(&self, config)?);
         Ok(self)
     }
 
@@ -208,7 +220,7 @@ impl NativeBlockShard {
     }
 
     pub fn cold_stats(&self) -> Option<ColdStats> {
-        self.cold.as_ref().and_then(cold::Runtime::stats)
+        self.cold.as_ref().and_then(tier::Runtime::stats)
     }
 
     pub fn with_coalesced_writes(self) -> Self {

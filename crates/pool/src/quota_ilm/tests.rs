@@ -162,7 +162,7 @@ fn ilm_evaluator_skips_internal_prefixes_and_orders_deterministically() {
     let plan = IlmEvaluator::evaluate(&rules, &objects, 40 * MS_PER_DAY);
     assert!(
         is_internal_system_key(b"\x82ops/1m/foo")
-            && is_internal_system_key(b"\x82ext/vec/1")
+            && is_internal_system_key(b"\x82tbl/1")
             && !is_internal_system_key(b"logs/app.log")
     );
     assert_eq!(

@@ -6,10 +6,13 @@ use crate::{
             decode_raw_or_slab_tx, encode_raw_or_slab_owned_tx, release_slab_blob_tx,
             stored_raw_or_slab_bytes,
         },
-        hybrid::codec::{
-            ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
-            encode_mv_doc_tokens, encode_payload_doc, encode_sparse_bucket, extract_payload_attrs,
-            to_bm25_params,
+        hybrid::{
+            codec::{
+                ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
+                encode_mv_doc_tokens, encode_payload_doc, encode_sparse_bucket,
+                extract_payload_attrs, to_bm25_params,
+            },
+            delta::{MultiVecDelta, MultiVecDeltaOp, PayloadDelta, PayloadDeltaOp},
         },
         sparse::{
             ops::{merge_query_weights, posting_list_remove, posting_list_upsert},
@@ -81,7 +84,7 @@ pub fn project_hybrid_indexes_tx(
         project_sparse_index(tx, schema.id, spec, doc_id, new_item)?;
     }
     if !schema.payload_indexes.is_empty() {
-        project_payload_index(tx, schema, doc_id, new_item)?;
+        project_payload_index(tx, schema, doc_id, key, &comp_key, new_item)?;
     }
     for mv_spec in &schema.multi_vector_indexes {
         project_multivec_index(tx, schema.id, mv_spec, doc_id, new_item)?;
@@ -369,29 +372,47 @@ fn project_payload_index(
     tx: &mut TableWriteTx,
     schema: &TableSchema,
     doc_id: u32,
+    key: &TableKey,
+    comp_key: &[u8],
     new_item: Option<&Item>,
 ) -> Result<()> {
     let pdoc_key = keys::payload_doc_key(schema.id, doc_id)?;
     let old_raw = tx.get(&pdoc_key)?;
-    let mut changed = false;
-    match new_item {
+    let op = match new_item {
         Some(item) => {
             let attrs = extract_payload_attrs(item, schema)?;
             let encoded = encode_payload_doc(&attrs)?;
             if old_raw.as_deref() != Some(encoded.as_slice()) {
                 tx.put(&pdoc_key, &encoded)?;
-                changed = true;
+                Some(PayloadDeltaOp::Upsert {
+                    key: key.clone(),
+                    comp_key: comp_key.to_vec(),
+                    attrs,
+                })
+            } else {
+                None
             }
         }
         None => {
             if old_raw.is_some() {
                 tx.delete(&pdoc_key)?;
-                changed = true;
+                Some(PayloadDeltaOp::Remove {
+                    comp_key: comp_key.to_vec(),
+                })
+            } else {
+                None
             }
         }
-    }
-    if changed {
-        bump_version_key_tx(tx, &keys::payload_ver_key(schema.id)?)?;
+    };
+    if let Some(op) = op {
+        let (prev_ver, new_ver) = bump_version_key_tx(tx, &keys::payload_ver_key(schema.id)?)?;
+        tx.stage_payload_delta(PayloadDelta {
+            table_id: schema.id,
+            prev_ver,
+            new_ver,
+            doc_id,
+            op,
+        });
     }
     Ok(())
 }
@@ -411,16 +432,16 @@ fn project_multivec_index(
         .map(stored_raw_or_slab_bytes)
         .transpose()?
         .unwrap_or(0) as u64;
-    let mut changed = false;
-
-    match new_item.and_then(|item| item.get(&spec.attribute)) {
+    let op = match new_item.and_then(|item| item.get(&spec.attribute)) {
         Some(AttributeValue::MultiVector(tokens)) => {
             let encoded = encode_mv_doc_tokens(tokens, spec.dimensions as usize)?;
             let new_len = encoded.len() as u64;
             let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
             tx.put_owned(mv_key, stored)?;
             tx.record_hybrid_extent_delta(new_len, old_len);
-            changed = true;
+            Some(MultiVecDeltaOp::Upsert {
+                tokens: tokens.clone(),
+            })
         }
         Some(_) => {
             return Err(Error::InvalidArgument(
@@ -432,18 +453,28 @@ fn project_multivec_index(
                 release_slab_blob_tx(tx, old_raw.as_deref())?;
                 tx.delete_owned(mv_key)?;
                 tx.record_hybrid_extent_delta(0, old_len);
-                changed = true;
+                Some(MultiVecDeltaOp::Remove)
+            } else {
+                None
             }
         }
-    }
+    };
 
-    if changed {
-        bump_version_key_tx(tx, &keys::mv_ver_key(table_id, mv_id)?)?;
+    if let Some(op) = op {
+        let (prev_ver, new_ver) = bump_version_key_tx(tx, &keys::mv_ver_key(table_id, mv_id)?)?;
+        tx.stage_multivec_delta(MultiVecDelta {
+            table_id,
+            mv_id,
+            prev_ver,
+            new_ver,
+            doc_id,
+            op,
+        });
     }
     Ok(())
 }
 
-fn bump_version_key_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
+fn bump_version_key_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<(u64, u64)> {
     let cur = match tx.get(key)? {
         Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
         Some(_) => {
@@ -451,5 +482,7 @@ fn bump_version_key_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
         }
         None => 0,
     };
-    tx.put(key, &cur.saturating_add(1).to_be_bytes())
+    let next = cur.saturating_add(1);
+    tx.put(key, &next.to_be_bytes())?;
+    Ok((cur, next))
 }

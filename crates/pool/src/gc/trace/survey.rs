@@ -12,9 +12,7 @@ pub(crate) struct Survey {
     pub stages: u64,
     pub shared_manifests: u64,
     pub block_references: u64,
-    pub extent_refs: u64,
     pub branch_pins: u64,
-    pub branch_extents: u64,
     pub estimate: BulkEstimate,
 }
 
@@ -23,9 +21,7 @@ impl Survey {
         self.stages
             .checked_add(self.shared_manifests)
             .and_then(|c| c.checked_add(self.block_references))
-            .and_then(|c| c.checked_add(self.extent_refs.saturating_mul(2)))
             .and_then(|c| c.checked_add(self.branch_pins))
-            .and_then(|c| c.checked_add(self.branch_extents.saturating_mul(2)))
             .and_then(|c| c.checked_add(slack))
             .ok_or(Error::InvalidArgument("GC mark bound overflow".into()))
     }
@@ -51,25 +47,10 @@ pub(crate) fn survey_snapshot(
         if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
             add(&mut survey.block_references, 1)?;
         }
-        if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
-            if strict {
-                volume::extent::ExtentRef::decode(row.value())?;
-            }
-            add(&mut survey.extent_refs, 1)?;
-        }
         if row.key().starts_with(branch::keys::PIN)
             || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
         {
             add(&mut survey.branch_pins, 1)?;
-        }
-        if (row.key().starts_with(branch::keys::OVERLAY)
-            && branch::keys::decode_branch_overlay_key(row.key())
-                .is_ok_and(|(_, uk)| uk.starts_with(volume::extent::EXTENT_REF_PREFIX)))
-            || (row.key().starts_with(branch::keys::OHIST)
-                && branch::keys::decode_branch_ohist_key(row.key())
-                    .is_ok_and(|(_, uk, _)| uk.starts_with(volume::extent::EXTENT_REF_PREFIX)))
-        {
-            add(&mut survey.branch_extents, 1)?;
         }
         if let Some(kind) = row
             .key()

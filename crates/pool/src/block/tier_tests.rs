@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::super::{NativeBlockShard, Scope};
-use super::{ColdConfig, FRAME_FLAG, ReadFrames, heat::Heat};
+use super::{ColdConfig, FRAME_FLAG, ReadFrames, SectorRead, heat::Heat};
 use crate::{Pool, test_support::create_image};
 use contracts::{
     block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
     routing::{OwnerEpoch, ShardId},
+    slab::ExtentPtr,
 };
 use model::Result;
 use std::{
@@ -38,7 +39,7 @@ fn fixture(path: &Path, bytes: usize) -> Result<(Pool, NativeBlockShard, Scope)>
         Limits::default(),
     )?;
     let pool = Pool::open(&[img], Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
+    let owner = pool.block_owner(ACCESS.shard);
     owner.create_volume(ACCESS.volume, ACCESS.owner_epoch, bytes as u64)?;
     owner.attach(ACCESS.volume, ACCESS.owner_epoch, ACCESS.attachment)?;
     Ok((pool, owner, Scope::new(ACCESS.shard, ACCESS.volume)?))
@@ -48,7 +49,7 @@ fn fixture(path: &Path, bytes: usize) -> Result<(Pool, NativeBlockShard, Scope)>
 fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let frame_size = SECTOR_BYTES * 4;
-    let (_, owner, scope) = fixture(&dir.path().join("image"), frame_size)?;
+    let (_pool, owner, scope) = fixture(&dir.path().join("image"), frame_size)?;
     let gen_before = owner.store.generation()?;
     let tracker = Heat::new(&owner.store, 1, true)?;
     let id = VolumeId([5; 16]);
@@ -89,7 +90,9 @@ fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     for _ in 0..4 {
         owner.checkpoint_background()?;
     }
-    assert!(owner.store.get(&frame)?.is_some());
+    let frame_bytes = owner.store.get(&frame)?.unwrap();
+    let ptr = ExtentPtr::decode(&frame_bytes)?;
+    assert_eq!(ptr.raw_len as usize, frame_size);
     assert_eq!(
         old.get(&scope.sector(0))?.unwrap().as_ref(),
         vec![7; SECTOR_BYTES]
@@ -133,9 +136,12 @@ fn cold_switch_checks_racing_writes_and_preserves_pinned_roots() -> Result<()> {
     let mut pinned_output = [0; SECTOR_BYTES];
     ReadFrames::default().sector(
         &pinned,
-        &scope,
-        0,
-        4,
+        SectorRead {
+            slab: owner.slab.as_ref(),
+            scope: &scope,
+            index: 0,
+            limit: 4,
+        },
         &pinned.get(&scope.sector(0))?.unwrap(),
         &mut pinned_output,
     )?;
@@ -201,7 +207,7 @@ fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
         let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "block::cold::tests::cold_crash_child",
+                "block::tier::tests::cold_crash_child",
                 "--ignored",
             ])
             .env("GAMJA_COLD_CRASH_FIXTURE", dir.path())
@@ -221,7 +227,7 @@ fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
         child.kill()?;
         assert!(!child.wait()?.success());
         let pool = Pool::open(&[dir.path().join("image")], Limits::default())?;
-        let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
+        let owner = pool.block_owner(ACCESS.shard);
         let mut actual = vec![0; 16 * 1024];
         owner.read(ACCESS, 0, &mut actual)?;
         let expected0 = if stage == "conversion-io" { 7 } else { 8 };
@@ -245,7 +251,7 @@ fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
 fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let frame = SECTOR_BYTES * 4;
-    let (_, source, scope) = fixture(&dir.path().join("source"), frame)?;
+    let (_pool, source, scope) = fixture(&dir.path().join("source"), frame)?;
     let source = source.with_cold_storage(ColdConfig::new(frame, 0)?)?;
     let mut expected = vec![3; frame];
     source.write_and_flush(ACCESS, 0, &expected)?;
@@ -262,7 +268,7 @@ fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Resul
 
     let target_img = create_image(dir.path(), "target", CAPACITY, Limits::default())?;
     let pool = Pool::open(&[target_img], Limits::default())?;
-    let target = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
+    let target = pool.block_owner(ACCESS.shard);
     assert!(
         source
             .move_volume_to(&target, ACCESS.volume, ACCESS.owner_epoch)
@@ -340,12 +346,18 @@ fn cold_stats_reads_are_wait_free_and_monotonic_during_concurrent_sweeps() -> Re
             let owner = Arc::clone(&owner);
             let barrier = &barrier;
             let done = &done;
+            struct DoneGuard<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for DoneGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
             handles.push(scope.spawn(move || -> Result<()> {
+                let _guard = DoneGuard(done);
                 barrier.wait();
                 for _ in 0..24 {
                     owner.checkpoint_background()?;
                 }
-                done.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }));
         }

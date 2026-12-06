@@ -316,7 +316,7 @@ impl SharedViewsHarness {
                 enum Context {
                     Block(crate::block::approval::PreparedContext),
                     Files(files_approval::PreparedContext),
-                    S3(object_approval::PreparedContext),
+                    S3(Box<object_approval::PreparedContext>),
                     Manifest(crate::approval::manifests::ManifestPreparedContext),
                 }
                 let mut receipts = Vec::with_capacity(items.len());
@@ -342,7 +342,7 @@ impl SharedViewsHarness {
                             let (s, c) = m
                                 .prepare_batch(pool, &shared.objects, &pub_, b_idx, || Ok(1))
                                 .unwrap();
-                            (Stage::S3(Box::new(s)), Context::S3(c))
+                            (Stage::S3(Box::new(s)), Context::S3(Box::new(c)))
                         }
                         ViewCmd::Manifest(m, exp) => {
                             let (s, c) = shared.manifests.prepare_batch(&m, exp).unwrap();

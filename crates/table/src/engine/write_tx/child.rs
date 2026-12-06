@@ -10,6 +10,8 @@ pub(super) struct SavepointUndo {
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas_len: usize,
+    payload_deltas_len: usize,
+    multivec_deltas_len: usize,
     pending_slab_commits_len: usize,
     pending_slab_releases_len: usize,
 }
@@ -23,6 +25,8 @@ impl SavepointUndo {
             hybrid_extent_added: tx.hybrid_extent_added,
             hybrid_extent_removed: tx.hybrid_extent_removed,
             touched_vec_deltas_len: tx.touched_vec_deltas.len(),
+            payload_deltas_len: tx.payload_deltas.len(),
+            multivec_deltas_len: tx.multivec_deltas.len(),
             pending_slab_commits_len: tx.pending_slab_commits.len(),
             pending_slab_releases_len: tx.pending_slab_releases.len(),
         }
@@ -81,6 +85,8 @@ impl Drop for SavepointGuard<'_> {
         self.tx
             .touched_vec_deltas
             .truncate(sp.touched_vec_deltas_len);
+        self.tx.payload_deltas.truncate(sp.payload_deltas_len);
+        self.tx.multivec_deltas.truncate(sp.multivec_deltas_len);
         let drained: Vec<_> = self
             .tx
             .pending_slab_commits

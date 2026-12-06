@@ -95,6 +95,7 @@ impl TableEngine {
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
         self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
+        let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();
         let touched_deltas = wtx.take_touched_vec_deltas();
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
         let encoded = wtx.encode_tkv1()?;
@@ -111,6 +112,7 @@ impl TableEngine {
         }
         let slab = Arc::clone(wtx.slab_port_arc());
         let ptrs = wtx.commit_slab_actions();
+        self.apply_hybrid_deltas(&payload_deltas, &multivec_deltas);
         self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {

@@ -3,14 +3,14 @@
 use super::{
     Access, BlockOwner, CoalescePairing, Error, MAX_BLOCK_IO_BYTES, NativeBlockShard, Result,
     SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, State, Transaction, WRITE_WAIT,
-    checked_end, cold, pair,
+    checked_end, pair, tier,
 };
 use contracts::block::{BufferedSectorWrite, ReadySectorPairing};
 use std::time::Duration;
 
 impl BlockOwner for NativeBlockShard {
     fn background_checkpoint_interval(&self) -> Option<Duration> {
-        self.cold.as_ref().map(|_| cold::SCAN_INTERVAL)
+        self.cold.as_ref().map(|_| tier::SCAN_INTERVAL)
     }
 
     fn has_background_checkpoint(&self) -> bool {
@@ -89,7 +89,7 @@ impl BlockOwner for NativeBlockShard {
         if let Some(cold) = &self.cold {
             cold.read_access(access.volume, offset, output.len());
         }
-        let mut cold = cold::ReadFrames::default();
+        let mut cold = tier::ReadFrames::default();
         let first = offset / SECTOR_BYTES as u64;
         let limit = state.bytes / SECTOR_BYTES as u64;
         let (sectors, _) = output.as_chunks_mut::<SECTOR_BYTES>();
@@ -99,14 +99,32 @@ impl BlockOwner for NativeBlockShard {
                     sector.copy_from_slice(data);
                     Ok(())
                 } else {
-                    cold.sector(&view, &scope, first, limit, data, sector)
+                    cold.sector(
+                        &view,
+                        tier::SectorRead {
+                            slab: self.slab.as_ref(),
+                            scope: &scope,
+                            index: first,
+                            limit,
+                        },
+                        data,
+                        sector,
+                    )
                 }
             })?;
             if hit.is_none() {
                 sector.fill(0);
             }
         } else {
-            read_multi_sector(&view, &scope, first, limit, sectors, &mut cold)?;
+            read_multi_sector(
+                &view,
+                self.slab.as_ref(),
+                &scope,
+                first,
+                limit,
+                sectors,
+                &mut cold,
+            )?;
         }
         Ok(())
     }
@@ -231,11 +249,12 @@ pub(super) fn sector_kv_op<'a>(key: &'a [u8], sector: &'a [u8; SECTOR_BYTES]) ->
 
 fn read_multi_sector(
     view: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     scope: &Scope,
     first: u64,
     limit: u64,
     sectors: &mut [[u8; SECTOR_BYTES]],
-    cold: &mut cold::ReadFrames,
+    cold: &mut tier::ReadFrames,
 ) -> Result<()> {
     let end = first + sectors.len() as u64;
     let prev;
@@ -274,7 +293,17 @@ fn read_multi_sector(
         if row.value().len() == SECTOR_BYTES {
             sector.copy_from_slice(row.value());
         } else {
-            cold.sector(view, scope, index, limit, row.value(), sector)?;
+            cold.sector(
+                view,
+                tier::SectorRead {
+                    slab,
+                    scope,
+                    index,
+                    limit,
+                },
+                row.value(),
+                sector,
+            )?;
         }
         next_index = index + 1;
     }

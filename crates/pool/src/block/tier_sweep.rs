@@ -1,6 +1,6 @@
-use super::{FRAME_FLAG, encode_frame, frame_bytes, heat::Heat, is_reference, supported_size};
-use crate::blob::compression::{Compressor, ZSTD};
+use super::{FRAME_FLAG, corrupt, heat::Heat, is_reference, supported_size};
 use crate::block::{NativeBlockShard, SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, Status};
+use contracts::slab::{ExtentPtr, SlabPort};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::VecDeque,
@@ -9,8 +9,6 @@ use std::{
 use volume::{Snapshot, Transaction, budget::MemoryLease};
 
 const PENDING: usize = 64;
-// Reuse the Blob codec's compression workspace allowance and bound raw frame scratch.
-const ENCODER_SCRATCH: usize = 4 * 1024 * 1024 + 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct ColdConfig {
@@ -70,6 +68,25 @@ pub(in crate::block) struct Sweep {
     _memory: MemoryLease,
 }
 
+struct ExtentGuard<'a> {
+    slab: &'a dyn SlabPort,
+    ptr: Option<ExtentPtr>,
+}
+
+impl ExtentGuard<'_> {
+    fn disarm(&mut self) {
+        self.ptr = None;
+    }
+}
+
+impl Drop for ExtentGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.ptr.take() {
+            let _ = self.slab.release(&ptr);
+        }
+    }
+}
+
 impl Sweep {
     pub(in crate::block) fn new(owner: &NativeBlockShard, config: ColdConfig) -> Result<Self> {
         let memory = owner
@@ -125,13 +142,19 @@ impl Sweep {
         }
         if index & FRAME_FLAG != 0 {
             let start = index & !FRAME_FLAG;
-            let count = frame_bytes(row.value())? / SECTOR_BYTES;
+            let ptr = ExtentPtr::decode(row.value()).map_err(|_| corrupt())?;
+            let frame_len = ptr.raw_len as usize;
+            if !supported_size(frame_len) {
+                return Err(corrupt());
+            }
+            let count = frame_len / SECTOR_BYTES;
             if start >= state.bytes / SECTOR_BYTES as u64
                 || count as u64 > state.bytes / SECTOR_BYTES as u64 - start
             {
-                return Err(super::corrupt());
+                return Err(corrupt());
             }
             let unreferenced = !references(&view, &scope, start, count)?;
+            let has_pins = owner.has_any_pins(&view)?;
             drop(rows);
             drop(view);
             if unreferenced {
@@ -145,12 +168,17 @@ impl Sweep {
                     }
                     Ok(false)
                 })?;
-                self.stats.frames_reclaimed += u64::from(reclaimed);
+                if reclaimed {
+                    if !has_pins {
+                        let _ = owner.slab.release(&ptr);
+                    }
+                    self.stats.frames_reclaimed += 1;
+                }
             }
             return Ok(());
         }
         if index >= state.bytes / SECTOR_BYTES as u64 {
-            return Err(super::corrupt());
+            return Err(corrupt());
         }
         if !heat.eligible(scope.volume(), index * SECTOR_BYTES as u64) {
             let segment_sectors = volume::SEGMENT_BYTES / SECTOR_BYTES as u64;
@@ -176,7 +204,7 @@ impl Sweep {
             return Ok(());
         }
         drop((row, rows));
-        // A first pass fingerprints raw sectors. Compression is postponed until
+        // A first pass fingerprints raw sectors. Slab insertion is postponed until
         // a later, matching observation reaches the idle age.
         if let Some((digest, _)) = fingerprint(&view, &scope, start, sectors, None)? {
             self.pending.push_back(Candidate {
@@ -206,7 +234,7 @@ impl Sweep {
         }
         let sectors = frame_bytes / SECTOR_BYTES;
         let view = owner.store.snapshot()?;
-        let _memory = view.reserve_memory(ENCODER_SCRATCH)?;
+        let _memory = view.reserve_memory(frame_bytes + 4096)?;
         let mut raw = vec![0; frame_bytes];
         let Some((current, mask)) = fingerprint(&view, &scope, start, sectors, Some(&mut raw))?
         else {
@@ -220,15 +248,17 @@ impl Sweep {
             return Ok(false);
         }
         drop(view);
-        let mut compressor = Compressor::new()?;
-        let (codec, payload) = compressor.encode(&raw)?;
-        let present = mask.count_ones() as usize;
-        if codec != ZSTD || payload.len() + 8 + present * 8 + 512 >= present * SECTOR_BYTES {
-            return Ok(false);
-        }
-        let encoded = encode_frame(raw.len(), payload);
-        drop((compressor, raw));
-        owner.store.transaction(|tx| {
+        let mut ptrs = owner.slab.put_aligned(&raw, frame_bytes)?;
+        let ptr = ptrs.pop().filter(|_| ptrs.is_empty()).ok_or_else(|| {
+            Error::backend_message("put_aligned returned unexpected extent count")
+        })?;
+        let mut guard = ExtentGuard {
+            slab: owner.slab.as_ref(),
+            ptr: Some(ptr),
+        };
+        let encoded = ptr.encode()?;
+        drop(raw);
+        let published = owner.store.transaction(|tx| {
             let state = owner.load_state(tx.get(scope.key())?)?;
             if !eligible()
                 || state.owner_epoch != owner_epoch
@@ -238,7 +268,7 @@ impl Sweep {
             {
                 return Ok(false);
             }
-            // The replacement data and every changed reference share a single
+            // The replacement extent descriptor and every changed reference share a single
             // root publication. Reader pins and recovery roots retain the old data.
             tx.put(&key, &encoded)?;
             for i in 0..sectors {
@@ -247,7 +277,11 @@ impl Sweep {
                 }
             }
             Ok(true)
-        })
+        })?;
+        if published {
+            guard.disarm();
+        }
+        Ok(published)
     }
 }
 
@@ -312,8 +346,8 @@ fn fingerprint(
             }
             Some(data) if data.len() == 8 => return Ok(None),
             Some(data) => {
-                let reference = crate::block::approval::ApprovedSector::decode(data)?
-                    .ok_or_else(super::corrupt)?;
+                let reference =
+                    crate::block::approval::ApprovedSector::decode(data)?.ok_or_else(corrupt)?;
                 let target = match raw.as_deref_mut() {
                     Some(raw) => &mut raw[i * SECTOR_BYTES..(i + 1) * SECTOR_BYTES],
                     None => &mut scratch,

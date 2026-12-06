@@ -4,13 +4,16 @@ use crate::{
     approval::slot_window::{
         LANES, SlotEntry, SlotWindow, lane_of, record_lane_reader, resolve_lane_cuts,
     },
-    blob::{NativeBlob, journal::Frame},
+    blob::NativeBlob,
 };
-use contracts::shard::{ReadBody, ReadReply};
+use contracts::{
+    shard::{ReadBody, ReadReply},
+    slab::ExtentPtr,
+};
 use model::{DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectPage, ObjectReference, Result};
 use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
 use volume::{
-    Address, Snapshot, Store,
+    Snapshot, Store,
     budget::MemoryLease,
     journal::{
         Record,
@@ -24,8 +27,7 @@ struct Installed {
     order: u64,
     reader: LaneCheckpoint,
     object: ObjectInfo,
-    frames: Vec<Frame>,
-    stored: Option<Address>,
+    ptrs: Vec<ExtentPtr>,
     _memory: MemoryLease,
 }
 
@@ -61,21 +63,14 @@ impl View {
         decision: Decision<'_>,
     ) -> Result<()> {
         self.slots.check_payload(&payload)?;
-        let (entry, description) = describe(&self.store, &payload, record, &decision)?;
-        let bytes = (record.payload_bytes() - entry.body_offset()) as usize;
-        let stored = if bytes != 0 {
-            Some(payload.segment_address(entry.body_offset(), bytes)?)
-        } else {
-            None
-        };
+        let (_, description) = describe(&self.store, &payload, record, &decision)?;
         let row = Arc::new(Installed {
             incarnation: payload.incarnation(),
             sequence: record.sequence(),
             order: decision.order,
             reader: payload.checkpoint_reader(),
             object: description.object,
-            frames: description.frames,
-            stored,
+            ptrs: description.ptrs,
             _memory: description.memory,
         });
         self.slots.insert(&payload, record, row)
@@ -175,7 +170,6 @@ impl View {
             let object = row.object.clone();
             let body: Box<dyn ReadBody> = Box::new(ApprovedReadBody {
                 blob: pool.blob.clone(),
-                snapshot,
                 row,
                 _head_memory: memory,
             });
@@ -241,7 +235,7 @@ impl View {
         )?;
         let selected = self.filter_pending(&snapshot, selected)?;
         if let Some(row) = selected {
-            return read_installed(&pool.blob, &row, &snapshot, offset..end, output);
+            return read_installed(&pool.blob, &row, offset..end, output);
         }
         pool.blob
             .read_range_at(&snapshot, receipt, offset, length, output)
@@ -358,7 +352,7 @@ impl View {
     ) -> Result<ObjectInfo> {
         let (snapshot, selected) = self.capture(pool, dataset, key)?;
         if let Some(row) = selected {
-            read_installed(&pool.blob, &row, &snapshot, 0..row.object.size, output)?;
+            read_installed(&pool.blob, &row, 0..row.object.size, output)?;
             return Ok(row.object.clone());
         }
         let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
@@ -375,7 +369,6 @@ impl View {
 
 struct ApprovedReadBody {
     blob: Arc<NativeBlob>,
-    snapshot: Snapshot,
     row: Arc<Installed>,
     _head_memory: MemoryLease,
 }
@@ -386,7 +379,7 @@ impl ReadBody for ApprovedReadBody {
             .checked_add(length)
             .filter(|&end| end <= self.row.object.size)
             .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
-        read_installed(&self.blob, &self.row, &self.snapshot, offset..end, output)
+        read_installed(&self.blob, &self.row, offset..end, output)
     }
 
     fn supports_frames(&self) -> bool {
@@ -397,7 +390,6 @@ impl ReadBody for ApprovedReadBody {
 fn read_installed(
     blob: &NativeBlob,
     row: &Installed,
-    snapshot: &Snapshot,
     range: Range<u64>,
     output: &mut dyn Write,
 ) -> Result<()> {
@@ -408,20 +400,5 @@ fn read_installed(
         return Ok(());
     }
     let _work = blob.store().reserve_memory(model::cdc::MAX_BYTES + 4096)?;
-    blob.read_journal(
-        receipt,
-        &row.frames,
-        range,
-        |offset, bytes| {
-            let base = row
-                .stored
-                .ok_or_else(|| Error::corruption("missing S3 frame address"))?;
-            let offset = u32::try_from(offset)
-                .ok()
-                .and_then(|offset| base.offset.checked_add(offset))
-                .ok_or_else(|| Error::corruption("S3 frame offset overflow"))?;
-            snapshot.read_bytes(Address { offset, ..base }, bytes)
-        },
-        output,
-    )
+    blob.read_journal(receipt, &row.ptrs, range, output)
 }

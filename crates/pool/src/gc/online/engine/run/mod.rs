@@ -20,8 +20,7 @@ pub(super) struct DryRunParams<'a> {
 
 #[derive(Default)]
 pub(super) struct CompactionSummary {
-    pub(super) compacted_chunks: u64,
-    pub(super) compacted_bytes: u64,
+    pub(super) compacted_slabs: u64,
     pub(super) relocated_extents: u64,
     pub(super) slab_reclaimed_bytes: u64,
     pub(super) pruned_manifest_blocks: u64,

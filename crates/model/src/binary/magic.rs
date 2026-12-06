@@ -56,8 +56,6 @@ define_magics! {
     VolumeOverlayWal => b"GAMJAWAL",
     /// Volume overlay write-ahead log frame header (`crates/volume/src/transaction/overlay_wal.rs`).
     VolumeOverlayWalFrame => b"OWAL",
-    /// Volume 1-hop inline physical extent reference (`crates/volume/src/extent.rs`).
-    VolumeExtentRef => b"GJEX",
     /// Volume packed journal log header (`crates/volume/src/journal/mod.rs`).
     VolumeJournalLog => b"GJPACK03",
     /// Volume journal segment header (`crates/volume/src/journal/segments.rs`).
@@ -337,12 +335,12 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 89);
+        assert_eq!(Magic::ALL.len(), 88);
     }
 
     #[test]
     fn fixed_array_helpers_match_slice_bytes() {
-        assert_eq!(&Magic::VolumeExtentRef.as_4(), b"GJEX");
+        assert_eq!(&Magic::SlabExtentPtr.as_4(), b"GSX1");
         assert_eq!(&Magic::PoolProjectionInode.as_5(), b"PRJI1");
         assert_eq!(&Magic::BranchRef.as_6(), b"GJBR01");
         assert_eq!(&Magic::VolumeDevice.as_8(), b"GAMJAV01");

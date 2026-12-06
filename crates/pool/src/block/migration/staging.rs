@@ -292,7 +292,7 @@ impl BlockImport for NativeBlockShard {
                 break;
             };
             let index = sector_index(row.key())?;
-            if index & cold::FRAME_FLAG != 0 {
+            if index & tier::FRAME_FLAG != 0 {
                 break;
             }
             if index >= sectors || row.value().len() != SECTOR_BYTES {

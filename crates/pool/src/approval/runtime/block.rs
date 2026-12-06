@@ -53,6 +53,10 @@ impl Block {
         self.owner.cold_stats()
     }
 
+    pub fn slab_port(&self) -> &Arc<dyn contracts::slab::SlabPort> {
+        self.owner.slab_port()
+    }
+
     pub fn with_standalone_attachment_recovery(self) -> Self {
         self.owner.enable_standalone_attachment_recovery();
         self

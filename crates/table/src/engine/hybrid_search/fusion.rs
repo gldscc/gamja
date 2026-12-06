@@ -327,7 +327,7 @@ fn resolve_key(
     p_cache: Option<&CachedPayloadIndex>,
 ) -> Result<Option<TableKey>> {
     if let Some(pc) = p_cache
-        && let Some(k) = pc.doc_to_key.get(&doc_id)
+        && let Some(k) = pc.state.read().doc_to_key.get(&doc_id)
     {
         return Ok(Some(k.clone()));
     }

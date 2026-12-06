@@ -236,8 +236,7 @@ impl BitRotScrubber {
         &self.config
     }
 
-    /// Run one bounded `P2` scrub pass over committed local payload extents (`b"\x82ext/"` +
-    /// native Blob locators via `visit_group_payloads_checked`).
+    /// Run one bounded `P2` scrub pass over committed local B+Tree pages and payload references.
     pub fn scrub_extents(&self) -> Result<ScrubReport> {
         io::with_class(io::Class::Background, || self.scrub_extents_inner())
     }

@@ -791,16 +791,10 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     rt1.pool()
         .raw_store()
         .transaction(|tx| {
-            let addr = tx.append_bytes(&seg_payload)?;
-            let ext = volume::extent::ExtentRef {
-                address: addr,
-                byte_len: seg_payload.len() as u32,
-                flags: 1,
-            };
-            let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
-            k.extend_from_slice(b"auto-seal-seg");
-            tx.put(&k, &ext.encode())?;
-            Ok(())
+            for (idx, chunk) in seg_payload.chunks(64 * 1024).enumerate() {
+                tx.put(format!("test/auto-seal-seg/{idx:02}").as_bytes(), chunk)?;
+            }
+            tx.append_bytes(&seg_payload).map(|_| ())
         })
         .unwrap();
     while rt1.checkpoint(rt1.checkpoint_batch_limit()).unwrap() != 0 {}

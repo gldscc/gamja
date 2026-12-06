@@ -58,13 +58,6 @@ pub(super) fn prune_dead_metadata(
             return Ok(stats);
         }
     }
-    if engine
-        .blob
-        .as_ref()
-        .is_some_and(|b| b.active_journal_reuses() > 0)
-    {
-        return Ok(stats);
-    }
 
     let stage_prefix = native::kind_prefix(native::STAGE);
     let mut dead_stages: Vec<(DatasetId, OperationId, native::Stage)> = Vec::new();

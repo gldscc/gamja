@@ -13,7 +13,7 @@ pub(super) struct Sectors<'a> {
     scope: &'a Scope,
     limit: u64,
     rows: Export,
-    cold: cold::ReadFrames,
+    cold: tier::ReadFrames,
 }
 
 impl<'a> Sectors<'a> {
@@ -28,7 +28,7 @@ impl<'a> Sectors<'a> {
             scope,
             limit: bytes / SECTOR_BYTES as u64,
             rows: view.export(Some(scope.key()))?,
-            cold: cold::ReadFrames::default(),
+            cold: tier::ReadFrames::default(),
         })
     }
 
@@ -46,7 +46,7 @@ impl<'a> Sectors<'a> {
         };
         let key: &[u8; SECTOR_KEY_BYTES] = row.key().try_into().map_err(|_| invalid_sector())?;
         let index = model::binary::read_u64_be(&key[SCOPE_BYTES..])?;
-        if index & cold::FRAME_FLAG != 0 {
+        if index & tier::FRAME_FLAG != 0 {
             // Frames and move witnesses sort after all logical sectors.
             return Ok(None);
         }
@@ -59,9 +59,12 @@ impl<'a> Sectors<'a> {
         } else {
             self.cold.sector(
                 self.rows.snapshot(),
-                self.scope,
-                index,
-                self.limit,
+                tier::SectorRead {
+                    slab: self.owner.slab.as_ref(),
+                    scope: self.scope,
+                    index,
+                    limit: self.limit,
+                },
                 row.value(),
                 &mut page,
             )?;

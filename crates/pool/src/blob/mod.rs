@@ -2,7 +2,6 @@
 mod atomic;
 mod batch;
 mod clone;
-pub mod compression;
 mod encoded;
 pub(crate) mod format;
 pub(crate) mod gc;
@@ -18,6 +17,7 @@ mod stage_tests;
 mod stats;
 
 pub use atomic::EncodedBlob;
+pub(crate) use atomic::MaterializedGuard;
 use contracts::{replication::ReplicaId, slab::SlabPort};
 pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use volume::Store;
@@ -69,7 +69,7 @@ pub(crate) struct Inner {
     pub fabric: Option<Arc<SlabFabric>>,
     active: CachePadded<AtomicUsize>,
     stream_prepares: CachePadded<AtomicUsize>,
-    journal_reuses: CachePadded<AtomicUsize>,
+    backing_capacity: CachePadded<AtomicU64>,
     in_flight: Mutex<Vec<(DatasetId, OperationId)>>,
 }
 
@@ -101,14 +101,6 @@ pub(crate) struct PrepareGuard {
 impl Drop for PrepareGuard {
     fn drop(&mut self) {
         self.inner.stream_prepares.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-pub(crate) struct JournalReuseGuard {
-    inner: Arc<Inner>,
-}
-impl Drop for JournalReuseGuard {
-    fn drop(&mut self) {
-        self.inner.journal_reuses.fetch_sub(1, Ordering::AcqRel);
     }
 }
 fn default_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathBuf> {
@@ -246,6 +238,7 @@ impl NativeBlob {
             return Err(Error::corruption("unsupported native Blob schema"));
         }
         drop(schema);
+        let backing_capacity = sum_backing_capacity(&store);
         let inner = Arc::new(Inner {
             frame_reads: Arc::new(read::FrameCounters::default()),
             store,
@@ -253,7 +246,7 @@ impl NativeBlob {
             fabric,
             active: CachePadded::new(AtomicUsize::new(0)),
             stream_prepares: CachePadded::new(AtomicUsize::new(0)),
-            journal_reuses: CachePadded::new(AtomicUsize::new(0)),
+            backing_capacity: CachePadded::new(AtomicU64::new(backing_capacity)),
             in_flight: Mutex::new(Vec::new()),
         });
         Ok(Self { inner })
@@ -270,14 +263,8 @@ impl NativeBlob {
     pub fn fabric(&self) -> Option<&Arc<SlabFabric>> {
         self.inner.fabric.as_ref()
     }
-    pub(crate) fn active_journal_reuses(&self) -> usize {
-        self.inner.journal_reuses.load(Ordering::Acquire)
-    }
-    pub(crate) fn enter_journal_reuse(&self) -> JournalReuseGuard {
-        self.inner.journal_reuses.fetch_add(1, Ordering::AcqRel);
-        JournalReuseGuard {
-            inner: self.inner.clone(),
-        }
+    pub fn backing_capacity(&self) -> u64 {
+        self.inner.backing_capacity.load(Ordering::Acquire)
     }
     pub(crate) fn enter(&self) -> Result<Active> {
         const MAX_CONCURRENT_OPERATIONS: usize = 64;
@@ -297,7 +284,7 @@ impl NativeBlob {
     }
 
     pub(crate) fn enter_prepare(&self) -> Result<PrepareGuard> {
-        const MAX_CONCURRENT_PREPARES: usize = 4;
+        const MAX_CONCURRENT_PREPARES: usize = 64;
         self.inner
             .stream_prepares
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -335,10 +322,25 @@ impl NativeBlob {
     }
 
     pub fn refresh_slab_capacity(&self) {
+        self.inner
+            .backing_capacity
+            .store(sum_backing_capacity(&self.inner.store), Ordering::Release);
         if let Some(fabric) = &self.inner.fabric {
             fabric.refresh_volume_capacity();
         }
     }
+}
+
+fn sum_backing_capacity(store: &Store) -> u64 {
+    store
+        .stats()
+        .map(|stats| {
+            stats
+                .devices
+                .iter()
+                .fold(0u64, |acc, d| acc.saturating_add(d.capacity))
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

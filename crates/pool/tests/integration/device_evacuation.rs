@@ -45,26 +45,14 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
             &[],
         )
         .unwrap();
-    // Seed physical volume ExtentRef segments on member 1 so device evacuation relocates segments.
-    let ext_key_prefix = volume::extent::EXTENT_REF_PREFIX;
-    let mut ext_addrs = Vec::new();
-    for (idx, chunk) in source.chunks(512 * 1024).enumerate() {
-        let mut k = ext_key_prefix.to_vec();
-        k.extend_from_slice(format!("evac/{idx:02}").as_bytes());
-        let addr = pool
-            .raw_store()
-            .transaction(|tx| {
-                let addr = tx.append_bytes(chunk)?;
-                let ext = volume::extent::ExtentRef {
-                    address: addr,
-                    byte_len: chunk.len() as u32,
-                    flags: 1,
-                };
-                tx.put(&k, &ext.encode())?;
-                Ok(addr)
-            })
+    // Seed out-of-line B+Tree rows spilling onto member 1 so device evacuation relocates them.
+    let mut seeded_rows = Vec::new();
+    for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
+        let k = format!("evac/{idx:02}").into_bytes();
+        pool.raw_store()
+            .transaction(|tx| tx.put(&k, chunk))
             .unwrap();
-        ext_addrs.push((k, addr, chunk.len()));
+        seeded_rows.push((k, chunk.to_vec()));
     }
     pool.raw_store().join_online_image(&c, 512 << 20).unwrap();
     let before = pool.blob().stats().unwrap();
@@ -104,6 +92,12 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
         (after.unique_chunks, after.stored_chunk_bytes)
     );
     assert_eq!(read_object(reopened.objects().as_ref(), &object), source);
+    for (k, expected_chunk) in &seeded_rows {
+        assert_eq!(
+            reopened.raw_store().get(k).unwrap().unwrap().as_ref(),
+            expected_chunk.as_slice()
+        );
+    }
 }
 
 #[test]
@@ -133,19 +127,10 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
             &[],
         )
         .unwrap();
-    for (idx, chunk) in source.chunks(512 * 1024).enumerate() {
-        let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
-        k.extend_from_slice(format!("throttle/{idx:02}").as_bytes());
+    for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
+        let k = format!("throttle/{idx:02}").into_bytes();
         pool.raw_store()
-            .transaction(|tx| {
-                let addr = tx.append_bytes(chunk)?;
-                let ext = volume::extent::ExtentRef {
-                    address: addr,
-                    byte_len: chunk.len() as u32,
-                    flags: 1,
-                };
-                tx.put(&k, &ext.encode())
-            })
+            .transaction(|tx| tx.put(&k, chunk))
             .unwrap();
     }
     pool.raw_store().join_online_image(&c, 512 << 20).unwrap();

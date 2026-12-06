@@ -63,14 +63,15 @@ impl CowRelocation<'_> {
 
     pub(super) fn apply_delta(&mut self, view: &Snapshot) -> Result<()> {
         let sectors = self.import.bytes / SECTOR_BYTES as u64;
-        let mut frames = cold::ReadFrames::default();
+        let mut frames = tier::ReadFrames::default();
         let mut batch = Batch::new(self)?;
+        let slab = self.source.slab.as_ref();
         view.visit_prefix_changes(&self.baseline, self.scope.key(), &mut |key: &[u8],
                                                                           value: Option<
             &[u8],
         >| {
             let index = staging::sector_index(key)?;
-            if index & cold::FRAME_FLAG != 0 {
+            if index & tier::FRAME_FLAG != 0 {
                 return Ok(());
             }
             if index >= sectors {
@@ -80,7 +81,17 @@ impl CowRelocation<'_> {
             }
             let page = if let Some(value) = value {
                 let mut page = [0; SECTOR_BYTES];
-                frames.sector(view, &self.scope, index, sectors, value, &mut page)?;
+                frames.sector(
+                    view,
+                    tier::SectorRead {
+                        slab,
+                        scope: &self.scope,
+                        index,
+                        limit: sectors,
+                    },
+                    value,
+                    &mut page,
+                )?;
                 Some(page)
             } else {
                 None

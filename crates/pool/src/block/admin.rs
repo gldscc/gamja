@@ -27,8 +27,19 @@ impl NativeBlockShard {
             if keys.peek().is_none() {
                 return Ok(());
             }
+            let has_pins = self.has_any_pins_fast()?;
+            let mut released_ptrs = Vec::new();
             self.store.transaction_wait(WRITE_WAIT, |tx| {
-                for (key, _) in keys {
+                released_ptrs.clear();
+                for (key, value) in keys {
+                    if !has_pins
+                        && let Ok(key_arr) = <[u8; SECTOR_KEY_BYTES]>::try_from(key.as_slice())
+                        && let Ok(idx) = model::binary::read_u64_be(&key_arr[SCOPE_BYTES..])
+                        && idx & tier::FRAME_FLAG != 0
+                        && let Ok(ptr) = contracts::slab::ExtentPtr::decode(value)
+                    {
+                        released_ptrs.push(ptr);
+                    }
                     tx.delete(key)?;
                     if key.len() > cursor_buf.len() {
                         return Err(Error::Corruption(
@@ -40,6 +51,9 @@ impl NativeBlockShard {
                 }
                 Ok(())
             })?;
+            if !released_ptrs.is_empty() {
+                let _ = self.slab.release_batch(&released_ptrs);
+            }
         }
     }
 }

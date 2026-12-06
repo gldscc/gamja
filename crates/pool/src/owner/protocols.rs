@@ -18,6 +18,7 @@ impl Pool {
         shard: contracts::routing::ShardId,
     ) -> crate::block::NativeBlockShard {
         crate::block::NativeBlockShard::new(Arc::clone(&self.store), shard)
+            .with_slab_port(self.blob.slab().clone())
     }
 
     /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication.
