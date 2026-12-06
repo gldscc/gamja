@@ -9,6 +9,7 @@ use super::{
 use crate::{
     Error, Limits, Result,
     device::Group,
+    fault::{WritePhase, must_fence},
     transaction::{Store, fenced, reserve_working},
     tree::{self, Mutation, Tree},
 };
@@ -163,9 +164,7 @@ impl Store {
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.lock_group()?;
         flush_overlay_into_group(&mut group, self.limits(), &state)?;
-        self.settle_after_tree_commit(|| state.clear_after_flush())?;
-        self.publish_overlay_state(&state);
-        Ok(())
+        self.settle_cleared_overlay(&mut state)
     }
 
     pub(super) fn flush_overlay_state(
@@ -200,12 +199,22 @@ impl Store {
             flushed_ops,
             acquire_flush_permit,
         )?;
-        self.settle_after_tree_commit(|| state.clear_after_flush())?;
-        self.publish_overlay_state(state);
+        self.settle_cleared_overlay(state)?;
         Ok(OverlayFlushStats {
             flushed_ops,
             flushed_bytes,
             generation,
+        })
+    }
+
+    /// Clear and publish the emptied overlay state before checkpointing the WAL so
+    /// readers never observe stale cleared entries if settlement fails.
+    fn settle_cleared_overlay(&self, state: &mut DeltaOverlayState) -> Result<()> {
+        let lease_res = state.clear_entries_after_flush();
+        self.publish_overlay_state(state);
+        self.settle_after_tree_commit(|| {
+            lease_res?;
+            state.checkpoint_wal()
         })
     }
 
@@ -219,7 +228,8 @@ impl Store {
 
     /// Settle the in-memory overlay and its WAL once flushed entries reached the
     /// tree. A failure here leaves memory, WAL and tree out of step (recovery
-    /// could replay frames over newer tree state), so it fences the Store.
+    /// could replay frames over newer tree state), so it fences the Store and
+    /// surfaces [`Error::OutcomeUnknown`].
     pub(super) fn settle_after_tree_commit<T>(
         &self,
         settle: impl FnOnce() -> Result<T>,
@@ -235,7 +245,14 @@ impl Store {
                 Ok(val)
             }
         });
-        result.inspect_err(|_| self.inner.fenced.store(true, Ordering::Release))
+        result.map_err(|error| {
+            if must_fence(&error, WritePhase::Published) {
+                self.inner.fenced.store(true, Ordering::Release);
+            }
+            Error::OutcomeUnknown(
+                format!("overlay settlement failed after tree commit: {error}").into(),
+            )
+        })
     }
 
     fn commit_overlay_iter<'a>(

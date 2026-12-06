@@ -333,6 +333,9 @@ impl Store {
                 .bg_flush
                 .pause_and_wait(&self.inner)?;
             state = self.inner.delta_overlay.lock_state(&self.inner)?;
+            if self.is_fenced() {
+                return Err(fenced());
+            }
             let refreshed_peak = state
                 .charged()
                 .checked_add(added_bytes)
@@ -343,10 +346,12 @@ impl Store {
         }
         if !state.is_empty() {
             self.flush_overlay_state(&mut state)?;
-            state.lease.resize(added_bytes)?;
-        } else {
-            state.lease.resize(target_peak)?;
         }
+        let needed = state
+            .charged()
+            .checked_add(added_bytes)
+            .ok_or_else(crate::budget::exhausted)?;
+        state.lease.resize(needed)?;
         Ok(state)
     }
 
@@ -376,29 +381,53 @@ impl Store {
             return Err(error);
         }
 
-        match batch {
-            EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
-            EpochBatch::Owned(ops) => state.apply_owned_batch(ops),
-        }
-        self.publish_overlay_state(&state);
+        // Durability point passed: `OverlayWal::append_batch` synced this batch.
+        // Publish the in-memory overlay state cleanly and never surface retryable
+        // `ResourceExhausted` to callers or group-commit waiters past this point.
+        let state = self.publish_durable_epoch(state, batch)?;
 
         // Published: the epoch is durable in the WAL and visible to readers, so
         // its outcome is settled. Flushing it into the tree is maintenance that
         // recovery or the next epoch repeats; a failure there must not report
-        // the durable write as rejected. A flush failure that leaves memory, WAL
-        // and tree out of step fences the Store itself.
-        let _deferred = self.maintain_published_epoch(state);
+        // the durable write as rejected. Any unrecoverable fault fences the Store.
+        if let Err(err) = self.maintain_published_epoch(state)
+            && must_fence(&err, WritePhase::Staged)
+        {
+            self.inner.fenced.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
-    /// Return the lease to the published charge, notify background flusher at the 75% soft
-    /// watermark, and enforce synchronous backpressure flush only at the 100% hard threshold.
+    fn publish_durable_epoch<'a>(
+        &'a self,
+        mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+        batch: EpochBatch<'_>,
+    ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
+        match batch {
+            EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
+            EpochBatch::Owned(ops) => state.apply_owned_batch(ops),
+        }
+        let charged = state.charged();
+        let lease_res = state.resize_post_mutation_lease(charged);
+        self.publish_overlay_state(&state);
+        if let Err(error) = lease_res {
+            if must_fence(&error, WritePhase::Published) {
+                self.inner.fenced.store(true, Ordering::Release);
+            }
+            return Err(Error::OutcomeUnknown(
+                format!("post-WAL overlay lease adjustment failed: {error}").into(),
+            ));
+        }
+        Ok(state)
+    }
+
+    /// Notify background flusher at the 75% soft watermark and enforce synchronous
+    /// backpressure flush only at the 100% hard threshold.
     fn maintain_published_epoch<'a>(
         &'a self,
         mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
     ) -> Result<()> {
         let charged = state.charged();
-        state.lease.resize(charged)?;
         let threshold = self.overlay_flush_threshold_bytes();
         let soft_watermark = soft_flush_watermark_bytes(threshold);
         if charged >= threshold {

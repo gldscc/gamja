@@ -165,6 +165,8 @@ impl DeltaOverlayManager {
                                 flushing: None,
                                 lease,
                                 wal,
+                                #[cfg(test)]
+                                fail_lease_resize_after: 0,
                             },
                         ),
                         group_committer: group_commit::GroupCommitter::new(limits),
@@ -177,7 +179,12 @@ impl DeltaOverlayManager {
                 }
                 Err(_) => {
                     flush::flush_recovered_into_group(group, limits, &recovered)?;
-                    wal.checkpoint()?;
+                    if let Err(err) = wal.checkpoint() {
+                        let _ = crate::fault::must_fence(&err, crate::fault::WritePhase::Published);
+                        return Err(Error::OutcomeUnknown(
+                            format!("recovered overlay WAL checkpoint failed: {err}").into(),
+                        ));
+                    }
                     charged = 0;
                 }
             }
@@ -195,6 +202,8 @@ impl DeltaOverlayManager {
                     flushing: None,
                     lease,
                     wal,
+                    #[cfg(test)]
+                    fail_lease_resize_after: 0,
                 },
             ),
             group_committer: group_commit::GroupCommitter::new(limits),
