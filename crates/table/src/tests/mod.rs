@@ -1500,6 +1500,7 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     let src_slab = make_fabric("src-meta")?;
     let dst_slab = make_fabric("dst-meta")?;
     let src = TableEngine::new(open_store(&dir.path().join("split-src.img")))
+        .with_clock(Arc::new(|| 1_700_000_000_000))
         .with_slab_port(Arc::clone(&src_slab) as Arc<dyn contracts::slab::SlabPort>);
     let dst = TableEngine::new(open_store(&dir.path().join("split-dst.img")))
         .with_slab_port(Arc::clone(&dst_slab) as Arc<dyn contracts::slab::SlabPort>);
@@ -1550,6 +1551,13 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     assert_eq!(purged, 3);
     assert_eq!(src.scan(&scan_req(tid, 16))?.items.len(), 3);
     assert_eq!(src.table_metrics(tid)?.item_count, 3);
+    // Acknowledge pre-split CDC outbox entries so any delta-compressed CDC extents
+    // referencing the purged rows as `delta_base` also release their CAS pins.
+    src.ack_cdc(&contracts::table::AckCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        up_to_sequence: 6,
+    })?;
     // Source SlabFabric released CAS refcounts for all 3 purged upper-half rows, while dst kept them pinned.
     use contracts::slab::SlabPort as _;
     for ptr in &upper_ptrs {

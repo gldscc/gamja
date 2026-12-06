@@ -800,4 +800,76 @@ mod tests {
 
         server.shutdown()
     }
+
+    #[test]
+    fn read_only_state_namespace_rejects_save_and_apply_cleanly_over_mtls() -> Result<()> {
+        let (mat, ca) = CaAuthority::generate("Gamja-RO-State-Drain-CA", now_secs())?;
+        let ca_pem = mat.cert_pem.into_bytes();
+        let (srv_cert, srv_key) = issue_peer_cert(&ca, 1, PeerRole::Agent, "agent-1")?;
+
+        let authz_store = Arc::new(MemState::default());
+        let services = MultiplexServices::default()
+            .with_state(StateServices::new().with_namespace(AUTHZ_STATE_NS, authz_store));
+        let server = start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            services,
+            &srv_cert,
+            &srv_key,
+            &ca_pem,
+        )?;
+        let addr = server.address();
+
+        let (cli_cert, cli_key) = issue_peer_cert(&ca, 2, PeerRole::GatewayTable, "gw-table-1")?;
+        let ro_client = StateClient::with_tls(
+            ClientConfig::mtls(addr),
+            AUTHZ_STATE_NS,
+            &ca_pem,
+            &cli_cert,
+            &cli_key,
+        )?;
+
+        let small_payload = vec![b'a'; 512];
+        let large_payload = vec![b'b'; 8192];
+        for i in 0..20usize {
+            let key = format!("authz/v1/test/{i}");
+            assert!(
+                matches!(
+                    ro_client.save(&key, &small_payload),
+                    Err(Error::Unauthorized)
+                ),
+                "expected Unauthorized for small save at iter {i}"
+            );
+            assert!(
+                matches!(
+                    ro_client.save(&key, &large_payload),
+                    Err(Error::Unauthorized)
+                ),
+                "expected Unauthorized for large save at iter {i}"
+            );
+            assert!(
+                matches!(
+                    ro_client.apply(&[StateMutation {
+                        key: key.clone(),
+                        condition: contracts::StateCondition::Any,
+                        value: Some(small_payload.clone()),
+                    }]),
+                    Err(Error::Unauthorized)
+                ),
+                "expected Unauthorized for small apply at iter {i}"
+            );
+            assert!(
+                matches!(
+                    ro_client.apply(&[StateMutation {
+                        key,
+                        condition: contracts::StateCondition::Any,
+                        value: Some(large_payload.clone()),
+                    }]),
+                    Err(Error::Unauthorized)
+                ),
+                "expected Unauthorized for large apply at iter {i}"
+            );
+        }
+
+        server.shutdown()
+    }
 }

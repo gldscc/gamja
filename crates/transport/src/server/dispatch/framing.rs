@@ -27,7 +27,7 @@ const PRE_BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// Drain small unread HTTP/1.1 request bodies (<= 4 KiB) before returning an early rejection so
 /// loopback clients read the `401`/`403` status cleanly instead of hitting TCP `ECONNRESET`; set
 /// `Connection: close` when the body is larger or times out so DoS bounds stay strict.
-pub(super) async fn reject_pre_body(
+pub(in crate::server) async fn reject_pre_body(
     mut body: InboundBody,
     mut resp: Response<ResponseBody>,
 ) -> Response<ResponseBody> {
