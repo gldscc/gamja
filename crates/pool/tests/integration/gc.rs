@@ -338,7 +338,12 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             )
             .unwrap();
         pool.drain(Duration::from_secs(2)).unwrap();
-        assert_eq!(collect(&pool, Options::default()).unwrap().copied_chunks, 0);
+        assert_eq!(
+            collect(&pool, Options::default())
+                .unwrap()
+                .retired_operations,
+            0
+        );
     }
     let pool = Pool::open(&[tiny_img], volume::Limits::default()).unwrap();
     let mut prefix = pool::blob::PREFIX.to_vec();
@@ -429,7 +434,12 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         }
         let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
         pool.drain(Duration::from_secs(2)).unwrap();
-        assert_eq!(collect(&pool, Options::default()).unwrap().copied_chunks, 0);
+        assert_eq!(
+            collect(&pool, Options::default())
+                .unwrap()
+                .pruned_manifest_blocks,
+            0
+        );
     }
 
     {
@@ -583,27 +593,21 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         objects
             .delete_object(DatasetId(1), "dead-big", ObjectCondition::Any)
             .unwrap();
-        for idx in 0..3u32 {
-            let mut temp_ext_key = volume::extent::EXTENT_REF_PREFIX.to_vec();
-            temp_ext_key.extend_from_slice(format!("online-gc/dead-extent-{idx}").as_bytes());
+        for idx in 0..24u32 {
+            let temp_key = format!("online-gc/dead-row-{idx}");
+            let payload = bytes(64 * 1024, 109 + idx as u64);
             pool.raw_store()
-                .transaction(|tx| {
-                    let addr = tx.append_bytes(&bytes(512 * 1024, 109 + idx as u64))?;
-                    let ext = volume::extent::ExtentRef {
-                        address: addr,
-                        byte_len: 512 * 1024,
-                        flags: 1,
-                    };
-                    tx.put(&temp_ext_key, &ext.encode())
-                })
+                .transaction(|tx| tx.put(temp_key.as_bytes(), &payload))
                 .unwrap();
         }
+        pool.raw_store()
+            .transaction(|tx| tx.append_bytes(&bytes(64 * 1024, 199)).map(|_| ()))
+            .unwrap();
         pool.raw_store().seal_active_data_segments().unwrap();
-        for idx in 0..3u32 {
-            let mut temp_ext_key = volume::extent::EXTENT_REF_PREFIX.to_vec();
-            temp_ext_key.extend_from_slice(format!("online-gc/dead-extent-{idx}").as_bytes());
+        for idx in 0..24u32 {
+            let temp_key = format!("online-gc/dead-row-{idx}");
             pool.raw_store()
-                .transaction(|tx| tx.delete(&temp_ext_key))
+                .transaction(|tx| tx.delete(temp_key.as_bytes()))
                 .unwrap();
         }
 
@@ -772,24 +776,24 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 && engine.snapshot().compacted_chunks_total == 0
         );
 
-        let dead_ext_k = [volume::extent::EXTENT_REF_PREFIX, b"online-adaptive/dead40"].concat();
+        for (idx, chunk) in dead40.chunks(64 * 1024).enumerate() {
+            let k = format!("online-adaptive/dead40/{idx}");
+            pool.raw_store()
+                .transaction(|tx| tx.put(k.as_bytes(), chunk))
+                .unwrap();
+        }
         pool.raw_store()
-            .transaction(|tx| {
-                let addr = tx.append_bytes(&dead40)?;
-                tx.put(
-                    &dead_ext_k,
-                    &volume::extent::ExtentRef {
-                        address: addr,
-                        byte_len: dead40.len() as u32,
-                        flags: 1,
-                    }
-                    .encode(),
-                )
-            })
+            .transaction(|tx| tx.append_bytes(&dead40).map(|_| ()))
             .unwrap();
         pool.raw_store().seal_active_data_segments().unwrap();
         pool.raw_store()
-            .transaction(|tx| tx.delete(&dead_ext_k))
+            .transaction(|tx| {
+                for idx in 0..dead40.chunks(64 * 1024).count() {
+                    let k = format!("online-adaptive/dead40/{idx}");
+                    tx.delete(k.as_bytes())?;
+                }
+                Ok(())
+            })
             .unwrap();
         let pinned = pool.raw_store().snapshot().unwrap();
         let r_elevated = engine
@@ -850,24 +854,24 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(80))
             .unwrap();
-        let dead22_ext_k = [volume::extent::EXTENT_REF_PREFIX, b"online-adaptive/dead22"].concat();
+        for (idx, chunk) in dead22.chunks(64 * 1024).enumerate() {
+            let k = format!("online-adaptive/dead22/{idx}");
+            pool.raw_store()
+                .transaction(|tx| tx.put(k.as_bytes(), chunk))
+                .unwrap();
+        }
         pool.raw_store()
-            .transaction(|tx| {
-                let addr = tx.append_bytes(&dead22)?;
-                tx.put(
-                    &dead22_ext_k,
-                    &volume::extent::ExtentRef {
-                        address: addr,
-                        byte_len: dead22.len() as u32,
-                        flags: 1,
-                    }
-                    .encode(),
-                )
-            })
+            .transaction(|tx| tx.append_bytes(&dead22).map(|_| ()))
             .unwrap();
         pool.raw_store().seal_active_data_segments().unwrap();
         pool.raw_store()
-            .transaction(|tx| tx.delete(&dead22_ext_k))
+            .transaction(|tx| {
+                for idx in 0..dead22.chunks(64 * 1024).count() {
+                    let k = format!("online-adaptive/dead22/{idx}");
+                    tx.delete(k.as_bytes())?;
+                }
+                Ok(())
+            })
             .unwrap();
         let r_high = engine
             .run_once_with_usage_override(

@@ -11,8 +11,14 @@ use model::{
     ChunkId, DatasetId, Error, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
 };
-use std::{mem::size_of, sync::Arc};
-use volume::{Snapshot, Transaction, budget::MemoryLease};
+use std::{
+    mem::size_of,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use volume::{Transaction, budget::MemoryLease};
 
 #[cfg(test)]
 mod tests;
@@ -29,8 +35,6 @@ pub struct EncodedBlob {
     pub(crate) logical: u64,
     pub(crate) chunks: Vec<Chunk>,
     pub(super) body_backing: Option<bytes::Bytes>,
-    pub(super) _verified_view: Option<Snapshot>,
-    pub(super) _journal_reuse: Option<super::JournalReuseGuard>,
     pub(super) _memory: MemoryLease,
 }
 
@@ -43,9 +47,6 @@ impl EncodedBlob {
     }
     pub fn logical_bytes(&self) -> u64 {
         self.logical
-    }
-    pub(crate) fn has_verified_reuse(&self) -> bool {
-        self.chunks.iter().any(|chunk| chunk.verified.is_some())
     }
 
     pub(super) fn resize_payload_memory(&mut self) -> Result<()> {
@@ -76,18 +77,30 @@ impl EncodedBlob {
 pub(crate) struct MaterializedGuard {
     slab: Arc<dyn SlabPort>,
     ptrs: Vec<ExtentPtr>,
-    armed: bool,
+    armed: AtomicBool,
 }
 
 impl MaterializedGuard {
-    pub(crate) fn disarm(mut self) {
-        self.armed = false;
+    pub(crate) fn new(slab: Arc<dyn SlabPort>, ptrs: Vec<ExtentPtr>) -> Self {
+        Self {
+            slab,
+            ptrs,
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn ptrs(&self) -> &[ExtentPtr] {
+        &self.ptrs
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.armed.store(false, Ordering::Release);
     }
 }
 
 impl Drop for MaterializedGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed.load(Ordering::Acquire) {
             release_extents(self.slab.as_ref(), &self.ptrs);
         }
     }
@@ -119,13 +132,10 @@ impl NativeBlob {
                 sketch,
                 logical: logical as u32,
                 payload: Some(Payload::Owned(bytes)),
-                journal: None,
                 verified: None,
                 staged: None,
             }],
             body_backing: None,
-            _verified_view: None,
-            _journal_reuse: None,
             _memory: memory,
         })
     }
@@ -229,8 +239,6 @@ impl NativeBlob {
             logical: logical as u64,
             chunks,
             body_backing,
-            _verified_view: None,
-            _journal_reuse: None,
             _memory: memory,
         };
         encoded.resize_payload_memory()?;
@@ -242,11 +250,10 @@ impl NativeBlob {
         &self,
         encoded: &mut EncodedBlob,
     ) -> Result<MaterializedGuard> {
-        let mut guard = MaterializedGuard {
-            slab: Arc::clone(&self.inner.slab),
-            ptrs: Vec::with_capacity(encoded.chunks.len()),
-            armed: true,
-        };
+        let mut guard = MaterializedGuard::new(
+            Arc::clone(&self.inner.slab),
+            Vec::with_capacity(encoded.chunks.len()),
+        );
         let mut payload_indices = Vec::new();
         let mut verified_indices = Vec::new();
         for (idx, chunk) in encoded.chunks.iter().enumerate() {
@@ -278,7 +285,6 @@ impl NativeBlob {
             }
         }
         if !payload_indices.is_empty() {
-            self.refresh_slab_capacity();
             let batch: Vec<(&[u8], Sketch)> = payload_indices
                 .iter()
                 .map(|&idx| {
@@ -304,48 +310,6 @@ impl NativeBlob {
         let _active = self.enter()?;
         for blob in encoded {
             self.refresh_blob(blob)?;
-        }
-        Ok(())
-    }
-
-    /// Verify reusable bytes and keep their snapshot pinned through ACK.
-    pub(crate) fn refresh_journal_encoded(&self, blob: &mut EncodedBlob) -> Result<()> {
-        let _active = self.enter()?;
-        let snapshot = self.inner.store.snapshot()?;
-        self.refresh_blob(blob)?;
-        if blob.body_backing.is_some()
-            && !blob
-                .chunks
-                .iter()
-                .any(|chunk| matches!(chunk.payload, Some(Payload::SharedRaw(_))))
-        {
-            blob.body_backing = None;
-        }
-        blob.resize_payload_memory()?;
-        if blob.chunks.iter().any(|chunk| chunk.verified.is_some()) {
-            blob._verified_view = Some(snapshot);
-            blob._journal_reuse = Some(self.enter_journal_reuse());
-        }
-        Ok(())
-    }
-
-    /// Re-verify that every deduplicated chunk index referenced by `blob` still exists in CAS
-    /// before emitting `Frame::Reused` into a shared approval lane.
-    pub(crate) fn verify_reused_indices(&self, blob: &EncodedBlob) -> Result<()> {
-        if !blob.has_verified_reuse() {
-            return Ok(());
-        }
-        for chunk in &blob.chunks {
-            if chunk.verified.is_some()
-                && self
-                    .inner
-                    .fabric
-                    .as_ref()
-                    .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)))
-                    .is_none()
-            {
-                return Err(super::gc::ChunkRetired::EncodeAgain.into());
-            }
         }
         Ok(())
     }
@@ -494,7 +458,7 @@ impl NativeBlob {
             }
         }
         let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
-        let stored_ptrs = materialize_and_store_extents(batch_tx.as_native(), self, &sources)?;
+        let stored_ptrs = materialize_and_store_extents(self, &sources)?;
         let tx = batch_tx.as_kv();
         let write_result = (|| -> Result<Vec<PreparedReceipt>> {
             let mut receipts = Vec::with_capacity(encoded.len());
@@ -536,13 +500,6 @@ impl<'a, 't> BatchTx<'a, 't> {
         match self {
             Self::Kv(kv) => *kv,
             Self::Native(tx) => *tx,
-        }
-    }
-
-    fn as_native(&self) -> Option<&Transaction<'t>> {
-        match self {
-            Self::Kv(_) => None,
-            Self::Native(tx) => Some(&**tx),
         }
     }
 }

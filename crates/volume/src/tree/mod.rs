@@ -45,7 +45,7 @@ pub const MAX_VALUE_BYTES: usize = 65536;
 /// `PAGE_BYTES = 4096` leaf page budget) is stored out-of-line via a physical `Address`
 /// descriptor (`Value::Packed` for exact 4 KiB pages or `Value::External` overflow chains
 /// for all other values, including 8 KiB payloads), while small metadata headers
-/// (`Locator`, `ExtentRef`, `SharedManifest`, `<= 256` bytes) remain inline so
+/// (`Stage`, `SharedManifest`, `<= 256` bytes) remain inline so
 /// `visit_prefix_value_headers` and `visit_inline_sorted` read them without extra I/O.
 pub const WISK_KEY_INLINE_MAX_BYTES: usize = node::INLINE;
 pub const MAX_SCAN: usize = 128;

@@ -806,13 +806,19 @@ fn no_legacy_s3_global_create_lock() {
 #[test]
 fn no_direct_zstd_bulk_decompress_in_pool_compression() {
     let root = workspace_root();
-    let content = model::fs::read_text(&root.join(POOL_COMPRESSION_MOD_REL), MAX_SOURCE_BYTES)
-        .unwrap_or_else(|e| panic!("failed to read {POOL_COMPRESSION_MOD_REL}: {e}"));
-    let violations = scan_direct_zstd_bulk_decompress(POOL_COMPRESSION_MOD_REL, &content);
     assert!(
-        content.contains("checkout_decoder("),
-        "{POOL_COMPRESSION_MOD_REL}: expected pooled `checkout_decoder(` SSOT"
+        !root.join(POOL_COMPRESSION_MOD_REL).exists(),
+        "{POOL_COMPRESSION_MOD_REL}: legacy pool compression module must remain purged"
     );
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_direct_zstd_bulk_decompress(rel, &content));
+    }
     assert!(
         violations.is_empty(),
         "Direct zstd::bulk::decompress violations ({}):\n  - {}",
@@ -2734,4 +2740,90 @@ fn wave5_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and
         .len(),
         3
     );
+}
+
+fn scan_foundation_b_prod_purged_locks(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        for token in [
+            "volume::extent",
+            "blob::compression",
+            "\\x82ext/",
+            "pool/gc/relocation-cursor",
+            "BCF1",
+            "Option<Arc<dyn SlabPort>>",
+        ] {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged Foundation-B symbol/prefix `{token}`"
+                ));
+            }
+        }
+        for ident in ["ExtentRef", "EXTENT_REF_PREFIX"] {
+            if idents.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged identifier `{ident}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn foundation_b_purge_and_slab_ssot_guards() {
+    let root = workspace_root();
+    for removed in [
+        "crates/volume/src/extent.rs",
+        "crates/pool/src/gc/online/compact.rs",
+        "crates/pool/src/block/cold",
+        "crates/pool/src/blob/compression",
+    ] {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Foundation-B path must not be reintroduced"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_foundation_b_prod_purged_locks(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Foundation-B SSOT purge violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn foundation_b_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let sample = r#"
+        // volume::extent::ExtentRef and b"\x82ext/" and BCF1 in comment must be ignored.
+        use volume::extent::ExtentRef;
+        use crate::blob::compression;
+        const P: &[u8] = EXTENT_REF_PREFIX;
+        const K: &[u8] = b"\x82ext/1";
+        const C: &[u8] = b"\x80pool/gc/relocation-cursor";
+        const H: &[u8] = b"BCF1";
+        struct S { s: Option<Arc<dyn SlabPort>> }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = (b"\x82ext/", "BCF1", "volume::extent");
+            }
+        }
+    "#;
+    let hits = scan_foundation_b_prod_purged_locks("crates/pool/src/lib.rs", sample);
+    assert_eq!(hits.len(), 8, "unexpected Foundation-B hits: {hits:?}");
 }

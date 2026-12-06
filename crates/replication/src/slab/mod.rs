@@ -47,7 +47,7 @@ pub use format::{
 };
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use reader::{ReadOpts, ReadStats, Reader};
-pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_64K, slice_aligned_frames};
+pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_16K, ALIGNED_FRAME_64K, slice_aligned_frames};
 pub use store::{SlabConfig, SlabFabric, SlabStats};
 pub use topology::{PlacementPlan, plan_placement, select_profile};
 pub use transport::{LocalTransport, ShardAppendItem, ShardTransport};

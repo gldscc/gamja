@@ -94,8 +94,6 @@ impl OnlineGcEngine {
     ) -> Result<CompactionSummary> {
         let prune_stats = prune_dead_metadata(self, snap_mark, marks, check)?;
         let mut summary = CompactionSummary {
-            compacted_chunks: prune_stats.gc.copied_chunks,
-            compacted_bytes: prune_stats.gc.copied_bytes,
             pruned_manifest_blocks: prune_stats.gc.pruned_manifest_blocks,
             released_slab_extents: prune_stats.gc.released_slab_extents,
             cas_skipped: prune_stats.cas_skipped,
@@ -105,6 +103,7 @@ impl OnlineGcEngine {
         check()?;
         if let Some(blob) = &self.blob {
             let report = blob.slab().compact()?;
+            summary.compacted_slabs = report.compacted_slabs as u64;
             summary.relocated_extents = report.relocated_extents as u64;
             summary.slab_reclaimed_bytes = report.reclaimed_bytes;
         }

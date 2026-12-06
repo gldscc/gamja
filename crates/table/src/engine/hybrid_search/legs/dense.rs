@@ -8,7 +8,7 @@ use crate::{
     },
     keys,
 };
-use contracts::table::VectorIndexSpec;
+use contracts::table::{TableKey, VectorIndexSpec};
 use model::Result;
 use std::{collections::HashMap, sync::Arc};
 use vector::{
@@ -117,9 +117,17 @@ fn score_dense_prefilter_exact(
         Vec::new()
     };
 
-    for &doc_id in input.matched_ids {
-        let key = match input.p_cache.doc_to_key.get(&doc_id) {
-            Some(k) => k.clone(),
+    let cached_keys: Vec<Option<TableKey>> = {
+        let p_guard = input.p_cache.state.read();
+        input
+            .matched_ids
+            .iter()
+            .map(|doc_id| p_guard.doc_to_key.get(doc_id).cloned())
+            .collect()
+    };
+    for (&doc_id, cached_key) in input.matched_ids.iter().zip(cached_keys) {
+        let key = match cached_key {
+            Some(k) => k,
             None => match resolve_doc_key_from_snap(ctx.snap, ctx.table_id, doc_id)? {
                 Some(k) => k,
                 None => continue,

@@ -175,14 +175,9 @@ impl OnlineGcEngine {
         self.reclaimed_bytes_total
             .fetch_add(telemetry.reclaimed_bytes_total, Ordering::Relaxed);
         self.compacted_bytes_total
-            .fetch_add(telemetry.compact.compacted_bytes, Ordering::Relaxed);
-        self.compacted_chunks_total.fetch_add(
-            telemetry
-                .compact
-                .compacted_chunks
-                .saturating_add(telemetry.compact.relocated_extents),
-            Ordering::Relaxed,
-        );
+            .fetch_add(telemetry.compact.slab_reclaimed_bytes, Ordering::Relaxed);
+        self.compacted_chunks_total
+            .fetch_add(telemetry.compact.relocated_extents, Ordering::Relaxed);
 
         let report = OnlineGcReport {
             ran: true,
@@ -191,12 +186,11 @@ impl OnlineGcEngine {
             retained_segments: telemetry.reclaim.retained_segments,
             reclaimed_bytes: telemetry.reclaimed_bytes_total,
             detail: format!(
-                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
+                "online GC tier={} usage={}% threshold={}% compacted_slabs={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
                 telemetry.tier.as_str(),
                 telemetry.disk_usage_pct,
                 telemetry.threshold_pct,
-                telemetry.compact.compacted_chunks,
-                telemetry.compact.compacted_bytes,
+                telemetry.compact.compacted_slabs,
                 telemetry.compact.relocated_extents,
                 telemetry.compact.slab_reclaimed_bytes,
                 telemetry.compact.pruned_manifest_blocks,

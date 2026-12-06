@@ -187,9 +187,31 @@ fn tier1_2_of_3_down_fences_outcome_unknown_without_advancing_visible() -> Resul
     const S3_DS: DatasetId = DatasetId(20);
     let dir = tempfile::tempdir()?;
     let group = grp_id(2);
-    let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
-    let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
-    let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
+    let p = ReplicaNode::open_with_slab(
+        dir.path(),
+        "p",
+        group,
+        1,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f1 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f2 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
@@ -219,9 +241,31 @@ fn tier1_stale_term_rejection_and_durable_step_down_for_read_fence_and_writes() 
     const S3_DS: DatasetId = DatasetId(21);
     let dir = tempfile::tempdir()?;
     let group = grp_id(3);
-    let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
-    let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
-    let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
+    let p = ReplicaNode::open_with_slab(
+        dir.path(),
+        "p",
+        group,
+        1,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f1 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f2 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     let coord = start_quorum(group, 1, 2, &p, &[&f1, &f2])?;
     let workers = DispatchWorkers::start(&p.rt, 1);
 
@@ -281,9 +325,31 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
     const S3_DS: DatasetId = DatasetId(22);
     let dir = tempfile::tempdir()?;
     let group = grp_id(4);
-    let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
-    let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
-    let f2_init = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
+    let p = ReplicaNode::open_with_slab(
+        dir.path(),
+        "p",
+        group,
+        1,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f1 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f2_init = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     f2_init.peer.set_offline(true);
 
     let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2_init])?;
@@ -303,7 +369,14 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
 
     f2_init.peer.detach();
     drop(f2_init);
-    let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, false)?;
+    let f2 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        false,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     let report = f2.applier.catch_up_from(p.applier.as_ref())?;
     assert_eq!(
         (
@@ -349,9 +422,31 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     const S3_DS: DatasetId = DatasetId(23);
     let dir = tempfile::tempdir()?;
     let group = grp_id(6);
-    let p = ReplicaNode::open(dir.path(), "p", group, 1, true)?;
-    let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, true)?;
-    let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, true)?;
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
+    let p = ReplicaNode::open_with_slab(
+        dir.path(),
+        "p",
+        group,
+        1,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f1 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f2 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        true,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers_p = DispatchWorkers::start(&p.rt, 1);
 

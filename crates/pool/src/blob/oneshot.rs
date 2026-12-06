@@ -96,7 +96,6 @@ impl NativeBlob {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        self.refresh_slab_capacity();
         let batch: Vec<(&[u8], model::cdc::Sketch)> = pending
             .iter()
             .map(|raw| (raw.as_slice(), model::cdc::GearTable::DEFAULT.sketch(raw)))

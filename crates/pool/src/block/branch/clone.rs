@@ -3,8 +3,9 @@
 
 use crate::{
     block::{
-        NativeBlockShard, cold,
+        NativeBlockShard,
         format::{Scope, Status, load},
+        tier,
     },
     branch::{BranchOverlayView, BranchStore},
 };
@@ -24,6 +25,7 @@ use volume::Store;
 #[derive(Clone)]
 pub struct BlockBranchVolume {
     store: Arc<Store>,
+    slab: Arc<dyn contracts::slab::SlabPort>,
     shard: ShardId,
     volume: VolumeId,
     branch_id: BranchId,
@@ -60,8 +62,10 @@ pub fn clone_volume_cow_branch(
         as_of,
     })?;
     let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
+    let slab = tier::default_slab_port(&store);
     Ok(BlockBranchVolume {
         store,
+        slab,
         shard,
         volume: source_volume,
         branch_id,
@@ -86,8 +90,10 @@ pub fn open_volume_cow_branch(
     let branch_store = BranchStore::new(Arc::clone(&store));
     let branch_ref = branch_store.get_branch(&branch_id)?;
     let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
+    let slab = tier::default_slab_port(&store);
     Ok(BlockBranchVolume {
         store,
+        slab,
         shard,
         volume,
         branch_id,
@@ -112,6 +118,7 @@ impl NativeBlockShard {
             branch_id,
             as_of,
         )
+        .map(|v| v.with_slab_port(Arc::clone(&self.slab)))
     }
 
     /// Open an existing COW branch for `volume` on this shard.
@@ -128,10 +135,15 @@ impl NativeBlockShard {
             branch_id,
             as_of,
         )
+        .map(|v| v.with_slab_port(Arc::clone(&self.slab)))
     }
 }
 
 impl BlockBranchVolume {
+    pub fn with_slab_port(mut self, slab: Arc<dyn contracts::slab::SlabPort>) -> Self {
+        self.slab = slab;
+        self
+    }
     pub fn branch_id(&self) -> &BranchId {
         &self.branch_id
     }
@@ -157,7 +169,7 @@ impl BlockBranchVolume {
         checked_end(self.bytes, offset, output.len())?;
         let scope = Scope::new(self.shard, self.volume)?;
         let view = self.store.snapshot()?;
-        let mut cold = cold::ReadFrames::default();
+        let mut cold = tier::ReadFrames::default();
         let first = offset / SECTOR_BYTES as u64;
         let limit = self.bytes / SECTOR_BYTES as u64;
         for (index, sector) in output
@@ -170,7 +182,18 @@ impl BlockBranchVolume {
             let key = scope.sector(sector_idx);
             match self.overlay.get(&key)? {
                 Some(data) if data.len() == SECTOR_BYTES => sector.copy_from_slice(&data),
-                Some(data) => cold.sector(&view, &scope, sector_idx, limit, &data, sector)?,
+                Some(data) => cold.sector_with(
+                    &view,
+                    tier::SectorRead {
+                        slab: self.slab.as_ref(),
+                        scope: &scope,
+                        index: sector_idx,
+                        limit,
+                    },
+                    &data,
+                    sector,
+                    |frame_key| self.overlay.get(frame_key),
+                )?,
                 None => sector.fill(0),
             }
         }

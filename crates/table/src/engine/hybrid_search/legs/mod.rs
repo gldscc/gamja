@@ -176,7 +176,10 @@ fn plan_payload_filter(
 ) -> Result<FilterStage> {
     let vec_pred = convert_payload_predicate(predicate, schema)?;
     let p_cache = engine.get_or_open_payload_index(snap, schema)?;
-    let planned = vector::plan_filter(&p_cache.index, &vec_pred, OptimizerConfig::default())?;
+    let planned = {
+        let guard = p_cache.state.read();
+        vector::plan_filter(&guard.index, &vec_pred, OptimizerConfig::default())?
+    };
     let selectivity_bps = planned.selectivity_bps.min(10_000) as u16;
     let estimated_candidates = planned.matched_count as u64;
     let constraint = match planned.plan {

@@ -9,7 +9,7 @@ use crate::{
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
 use model::Result;
-use volume::{Snapshot, extent::ExtentRef};
+use volume::Snapshot;
 
 /// Return the highest `base_generation` pinned by any active branch (`\x82branch_pin/`).
 ///
@@ -61,30 +61,6 @@ pub fn visit_branch_live_receipts(
     visit_overlay_receipts(source, keys::HIST, emit)?;
     visit_overlay_receipts(source, keys::OHIST, emit)?;
     visit_pinned_base_stages(source, max_pin, emit)?;
-    Ok(())
-}
-
-/// Emit every physical [`ExtentRef`] stored inside active branch overlays (`\x82br/`) and
-/// parent-overlay pre-images (`\x82branch_ohist/`).
-pub fn visit_branch_live_extents(
-    source: &Snapshot,
-    emit: &mut dyn FnMut(ExtentRef) -> Result<()>,
-) -> Result<()> {
-    for prefix in [keys::OVERLAY, keys::OHIST] {
-        scan_prefix_paged(source, prefix).visit(|key, value| {
-            let user_key = if prefix == keys::OVERLAY {
-                keys::decode_branch_overlay_key(key)?.1
-            } else {
-                keys::decode_branch_ohist_key(key)?.1
-            };
-            if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
-                && let OverlayHistoryEntry::Live(bytes) = keys::decode_overlay_history_value(value)?
-            {
-                emit(ExtentRef::decode(bytes)?)?;
-            }
-            Ok(())
-        })?;
-    }
     Ok(())
 }
 

@@ -31,7 +31,7 @@ pub(super) enum PreparedContext {
         block::approval::PreparedContext,
     ),
     Files(files::PreparedContext),
-    Put(s3::PreparedContext),
+    Put(Box<s3::PreparedContext>),
     Manifest(crate::approval::manifests::ManifestPreparedContext),
     TableKv(crate::approval::table_kv::TableKvPreparedContext),
 }

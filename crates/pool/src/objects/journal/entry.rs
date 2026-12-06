@@ -1,12 +1,10 @@
-use crate::blob::{
-    EncodedBlob,
-    journal::{FRAME_BYTES, Frame, MAX_FRAMES},
-};
+use crate::blob::journal::MAX_FRAMES;
+use contracts::slab::{Codec, ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES};
 use model::*;
 use volume::{Store, budget::MemoryLease, journal::Record};
 
 pub(super) const MUTATION_BYTES: usize = 4 + 32 + 4 + 32;
-pub(super) const MAX_DESCRIPTOR_BYTES: usize = 4 + MAX_RESULT_BYTES + MAX_FRAMES * FRAME_BYTES;
+pub(super) const MAX_DESCRIPTOR_BYTES: usize = 4 + MAX_RESULT_BYTES + MAX_FRAMES * PTR_DELTA_BYTES;
 pub(super) const DESCRIPTOR_MEMORY: usize = 2 * MAX_DESCRIPTOR_BYTES + 1024;
 
 pub(super) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
@@ -16,45 +14,69 @@ pub(super) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-pub(super) fn encode_descriptor(object: &ObjectInfo, encoded: &EncodedBlob) -> Result<Vec<u8>> {
+pub(super) fn encode_descriptor(object: &ObjectInfo, ptrs: &[ExtentPtr]) -> Result<Vec<u8>> {
     let object = encode_publication_result(object)?;
     let object_len = model::binary::checked_u32_len(object.len(), "journal_object_descriptor")?;
-    let mut bytes = Vec::with_capacity(4 + object.len() + encoded.chunks.len() * FRAME_BYTES);
+    let mut bytes = Vec::with_capacity(4 + object.len() + ptrs.len() * PTR_DELTA_BYTES);
     bytes.extend(object_len.to_be_bytes());
     bytes.extend(object);
-    Frame::encode_specs(encoded, &mut bytes)?;
+    for ptr in ptrs {
+        ptr.encode_into(&mut bytes)?;
+    }
     Ok(bytes)
 }
 
 pub(super) struct Descriptor {
     pub object: ObjectInfo,
-    pub frames: Vec<Frame>,
+    pub ptrs: Vec<ExtentPtr>,
     pub memory: MemoryLease,
 }
 
 pub(super) struct Entry {
     key_hash: [u8; 32],
-    bytes: u64,
     description_bytes: usize,
     description_hash: [u8; 32],
 }
 
-pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTES]])> {
+pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
     let (size, contents) = bytes
         .split_first_chunk::<4>()
         .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
     let size = u32::from_be_bytes(*size) as usize;
-    let (object, frame_bytes) = contents
+    let (object, ptr_bytes) = contents
         .split_at_checked(size)
         .filter(|_| size <= MAX_RESULT_BYTES)
         .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
-    let (specs, remainder) = frame_bytes.as_chunks::<FRAME_BYTES>();
-    if !remainder.is_empty() || specs.len() > MAX_FRAMES {
-        return Err(Error::corruption(
-            "Native S3 journal frame table length differs",
-        ));
+    Ok((object, ptr_bytes))
+}
+
+fn decode_ptrs(mut bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
+    let mut ptrs = Vec::with_capacity(bytes.len() / PTR_INLINE_BYTES);
+    while !bytes.is_empty() {
+        let Some(&codec_raw) = bytes.get(4) else {
+            return Err(Error::corruption(
+                "truncated Native S3 journal ExtentPtr table",
+            ));
+        };
+        let encoded_len = match Codec::from_u8(codec_raw) {
+            Some(Codec::Delta) => PTR_DELTA_BYTES,
+            Some(Codec::Zero | Codec::Raw | Codec::Zstd) => PTR_INLINE_BYTES,
+            None => {
+                return Err(Error::corruption("unknown ExtentPtr codec in S3 journal"));
+            }
+        };
+        let (head, rest) = bytes
+            .split_at_checked(encoded_len)
+            .ok_or_else(|| Error::corruption("truncated Native S3 journal ExtentPtr entry"))?;
+        ptrs.push(ExtentPtr::decode(head)?);
+        if ptrs.len() > MAX_FRAMES {
+            return Err(Error::corruption(
+                "Native S3 journal ExtentPtr count exceeds bound",
+            ));
+        }
+        bytes = rest;
     }
-    Ok((object, specs))
+    Ok(ptrs)
 }
 
 impl Entry {
@@ -76,8 +98,7 @@ impl Entry {
         }
         let description_bytes = model::binary::read_u32_be(&mutation[36..40])? as usize;
         if !(4..=MAX_DESCRIPTOR_BYTES).contains(&description_bytes)
-            || bytes < description_bytes as u64
-            || bytes - description_bytes as u64 > contracts::MAX_BUFFERED_PUT_BYTES as u64
+            || bytes != description_bytes as u64
         {
             return Err(Error::corruption(
                 "Native S3 journal descriptor exceeds its bound",
@@ -85,14 +106,9 @@ impl Entry {
         }
         Ok(Self {
             key_hash: model::binary::read_bytes::<32>(&mutation[4..36])?,
-            bytes,
             description_bytes,
             description_hash: model::binary::read_bytes::<32>(&mutation[40..])?,
         })
-    }
-
-    pub(super) fn body_offset(&self) -> u64 {
-        self.description_bytes as u64
     }
 
     pub(super) fn describe_with(
@@ -108,27 +124,22 @@ impl Entry {
                 "Native S3 journal descriptor digest differs",
             ));
         }
-        let (object, frames) = self.parse_descriptor(&bytes)?;
+        let (object, ptrs) = self.parse_descriptor(&bytes)?;
         drop(bytes);
-        Self::finish_descriptor(memory, object, frames)
+        Self::finish_descriptor(memory, object, ptrs)
     }
 
-    fn parse_descriptor(&self, bytes: &[u8]) -> Result<(ObjectInfo, Vec<Frame>)> {
-        let (object, specs) = descriptor_parts(bytes)?;
+    fn parse_descriptor(&self, bytes: &[u8]) -> Result<(ObjectInfo, Vec<ExtentPtr>)> {
+        let (object, ptr_bytes) = descriptor_parts(bytes)?;
         let object = decode_publication_result(object)?;
-        let frames = specs
-            .iter()
-            .map(Frame::decode)
-            .collect::<Result<Vec<_>>>()?;
+        let ptrs = decode_ptrs(ptr_bytes)?;
         let ObjectReference::Blob(receipt) = &object.reference else {
             return Err(Error::corruption(
                 "Native S3 journal descriptor is not a Blob",
             ));
         };
-        let stored = self.bytes - self.description_bytes as u64;
         if key_hash(object.dataset_id, &object.key) != self.key_hash
-            || object.size != frames.iter().map(|frame| frame.logical()).sum::<u64>()
-            || stored != frames.iter().map(|frame| frame.stored()).sum::<u64>()
+            || object.size != ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>()
             || object.size > contracts::MAX_BUFFERED_PUT_BYTES as u64
             || object.content_hash != Some(receipt.content_hash)
         {
@@ -136,23 +147,23 @@ impl Entry {
                 "Native S3 journal descriptor identity differs",
             ));
         }
-        Ok((object, frames))
+        Ok((object, ptrs))
     }
 
     fn finish_descriptor(
         mut memory: MemoryLease,
         object: ObjectInfo,
-        frames: Vec<Frame>,
+        ptrs: Vec<ExtentPtr>,
     ) -> Result<Descriptor> {
         memory.resize(
             object.key.capacity()
                 + object.application_metadata.capacity()
-                + frames.capacity() * size_of::<Frame>()
+                + ptrs.capacity() * size_of::<ExtentPtr>()
                 + 1024,
         )?;
         Ok(Descriptor {
             object,
-            frames,
+            ptrs,
             memory,
         })
     }

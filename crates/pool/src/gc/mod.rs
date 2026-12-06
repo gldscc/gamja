@@ -45,8 +45,6 @@ pub struct Stats {
     pub relocated_slab_extents: u64,
     pub reclaimed_slab_bytes: u64,
     pub retired_operations: u64,
-    pub copied_chunks: u64,
-    pub copied_bytes: u64,
     pub reclaimed_journal_segments: u64,
     pub physical: volume::device::CollectionStats,
 }
@@ -88,7 +86,6 @@ pub(super) fn add(target: &mut u64, value: u64) -> Result<()> {
     Ok(())
 }
 
-/// Prefix-scan all native blob `LOCATOR` rows in `source`, invoking `check` every `check_every`
 /// Validate a root receipt against native blob stage/retired state and classify whether it retains
 /// its operation body (`Some`) or is a non-retaining [`crate::roots::RootReason::DecisionReplay`]
 /// entry (`None`).
@@ -329,29 +326,7 @@ pub(crate) fn visit_group_payloads_checked(
             emit(address, bytes)?;
         }
         Ok(())
-    })?;
-    volume::extent::visit_extent_refs_checked(reader, root, check, emit)?;
-    let tree = volume::tree::Tree::new(root);
-    for prefix in [branch::keys::OVERLAY, branch::keys::OHIST] {
-        tree.visit_prefix_value_headers(reader, prefix, |key, _, inline| {
-            check()?;
-            let user_key = if prefix == branch::keys::OVERLAY {
-                branch::keys::decode_branch_overlay_key(key)?.1
-            } else {
-                branch::keys::decode_branch_ohist_key(key)?.1
-            };
-            if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
-                && let Some(val) = inline
-                && let branch::keys::OverlayHistoryEntry::Live(bytes) =
-                    branch::keys::decode_overlay_history_value(val)?
-            {
-                let ext = volume::extent::ExtentRef::decode(bytes)?;
-                emit(ext.address, ext.byte_len as usize)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]

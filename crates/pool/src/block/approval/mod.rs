@@ -3,7 +3,7 @@ mod record;
 
 use super::{
     Access, MAX_BLOCK_IO_BYTES, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, VolumeId,
-    checked_end, cold,
+    checked_end,
 };
 use crate::approval::{
     Footprint, Resource,
@@ -347,7 +347,7 @@ impl View {
         checked_end(state.bytes, offset, output.len())?;
         owner.record_read_access(access, offset, output.len());
         let capacity = state.bytes / SECTOR_BYTES as u64;
-        let mut cold = cold::ReadFrames::default();
+        let mut cold = super::tier::ReadFrames::default();
         for (index, sector) in output
             .as_chunks_mut::<SECTOR_BYTES>()
             .0
@@ -363,9 +363,12 @@ impl View {
                 None => match snapshot.get(&scope.sector(first + index as u64))? {
                     Some(value) => cold.sector(
                         &snapshot,
-                        &scope,
-                        first + index as u64,
-                        capacity,
+                        super::tier::SectorRead {
+                            slab: owner.slab.as_ref(),
+                            scope: &scope,
+                            index: first + index as u64,
+                            limit: capacity,
+                        },
                         &value,
                         sector,
                     )?,

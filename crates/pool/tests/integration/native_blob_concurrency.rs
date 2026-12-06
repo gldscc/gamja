@@ -44,11 +44,20 @@ impl Read for Observed {
 
 #[test]
 fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writer() -> Result<()> {
-    let f = Fixture::new()?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("pool.img");
+    let limits = Limits {
+        memory_bytes: 256 << 20,
+        max_read_views: 128,
+        ..Limits::default()
+    };
+    let group = Group::create_image(&path, 32 << 20)?;
+    let store = Arc::new(Store::new(group, limits)?);
+    let blob = NativeBlob::initialize(store.clone())?;
     let (started, receiver) = mpsc::channel();
     let (mut threads, mut releases) = (Vec::new(), Vec::new());
-    for op in 1..=4u128 {
-        let (blob, started, (release, wait)) = (f.blob.clone(), started.clone(), mpsc::channel());
+    for op in 1..=64u128 {
+        let (blob, started, (release, wait)) = (blob.clone(), started.clone(), mpsc::channel());
         releases.push(release);
         threads.push(thread::spawn(move || {
             blob.prepare(
@@ -63,17 +72,16 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
             )
         }));
     }
-    for _ in 0..4 {
+    for _ in 0..64 {
         receiver.recv_timeout(Duration::from_secs(10)).unwrap();
     }
-    f.store
-        .transaction(|tx| tx.put(b"\x01metadata/while-slow", b"not blocked"))?;
+    store.transaction(|tx| tx.put(b"\x01metadata/while-slow", b"not blocked"))?;
     let observed = Arc::new(AtomicBool::new(false));
     assert!(
         matches!(
-            f.blob.prepare(
+            blob.prepare(
                 DatasetId(7),
-                OperationId(5),
+                OperationId(65),
                 &mut Observed(observed.clone())
             ),
             Err(Error::ResourceExhausted(_))
@@ -85,16 +93,16 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
     for (index, task) in threads.into_iter().enumerate() {
         let receipt = match task.join().unwrap() {
             Ok(receipt) => receipt,
-            Err(Error::ResourceExhausted(_)) => receipt(&f.blob, index as u128 + 1, b"same")?,
+            Err(Error::ResourceExhausted(_)) => receipt(&blob, index as u128 + 1, b"same")?,
             Err(error) => return Err(error),
         };
-        assert_eq!(read(&f.blob, &receipt)?, b"same");
+        assert_eq!(read(&blob, &receipt)?, b"same");
     }
-    let stats = f.blob.stats()?;
+    let stats = blob.stats()?;
     assert!(
-        stats.prepared_operations == 4
+        stats.prepared_operations == 64
             && stats.unique_chunks == 1
-            && f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes
+            && store.budget_stats().peak_bytes <= store.limits().memory_bytes
     );
 
     let directory = tempfile::tempdir()?;

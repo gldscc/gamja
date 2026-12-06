@@ -8,6 +8,8 @@ use crate::engine::{
 use arc_swap::{ArcSwap, Guard};
 use contracts::table::TableId;
 use parking_lot::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
 
 /// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
@@ -145,6 +147,10 @@ pub(super) struct VectorIndexRegistry {
     sparse_indexes: SparseIndexCache,
     multivec_indexes: MultiVectorIndexCache,
     maint_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    payload_rebuilds: Arc<AtomicUsize>,
+    #[cfg(test)]
+    multivec_rebuilds: Arc<AtomicUsize>,
 }
 
 impl VectorIndexRegistry {
@@ -157,7 +163,29 @@ impl VectorIndexRegistry {
             sparse_indexes: Arc::new(CowMap::new()),
             multivec_indexes: Arc::new(CowMap::new()),
             maint_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            payload_rebuilds: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            multivec_rebuilds: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_payload_rebuild(&self) {
+        self.payload_rebuilds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_multivec_rebuild(&self) {
+        self.multivec_rebuilds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn hybrid_rebuild_counts(&self) -> (usize, usize) {
+        (
+            self.payload_rebuilds.load(Ordering::Relaxed),
+            self.multivec_rebuilds.load(Ordering::Relaxed),
+        )
     }
 
     #[inline]

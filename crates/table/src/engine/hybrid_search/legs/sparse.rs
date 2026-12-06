@@ -98,31 +98,31 @@ pub(super) fn run_multivec_leg(
         .get_or_open_multivec_index(ctx.snap, ctx.table_id, input.spec)?;
     let mut q_refs: Vec<&[f32]> = Vec::with_capacity(input.query_vectors.len());
     q_refs.extend(input.query_vectors.iter().map(Vec::as_slice));
+    let guard = mv_cached.state.read();
     let hits = match filter {
         FilterStage::Filtered(state) => match &state.constraint {
             FilterConstraint::ExactIds(ids) => {
                 let mut allowed: HashSet<u64> = HashSet::with_capacity(ids.len());
                 allowed.extend(ids.iter().copied().map(u64::from));
-                mv_cached.index.search_with_scratch(
+                guard.index.search_with_scratch(
                     &q_refs,
                     input.top_k,
                     Some(&allowed),
                     &mut scratch.multivec,
                 )?
             }
-            FilterConstraint::Bitmap(bitset) => mv_cached.index.search_filtered_with_scratch(
+            FilterConstraint::Bitmap(bitset) => guard.index.search_filtered_with_scratch(
                 &q_refs,
                 input.top_k,
                 |id| bitset.contains(id as u32),
                 &mut scratch.multivec,
             )?,
         },
-        FilterStage::Unfiltered => mv_cached.index.search_with_scratch(
-            &q_refs,
-            input.top_k,
-            None,
-            &mut scratch.multivec,
-        )?,
+        FilterStage::Unfiltered => {
+            guard
+                .index
+                .search_with_scratch(&q_refs, input.top_k, None, &mut scratch.multivec)?
+        }
     };
-    Ok((hits, mv_cached.index.len()))
+    Ok((hits, guard.index.len()))
 }

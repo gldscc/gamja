@@ -53,17 +53,24 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     {
         let encoded = blob.encode_frozen_small(dataset, &frozen)?;
         assert_eq!(encoded.hash, borrowed.hash);
-        let mut frames = encoded.payload_frames();
-        let raw = frames.next().unwrap();
-        assert_eq!((raw.as_ptr(), raw.len()), (frozen_ptr, MAX_SMALL_BYTES));
-        assert!(frames.next().is_none());
+        assert_eq!(
+            encoded
+                .chunks
+                .iter()
+                .map(|c| c.logical as usize)
+                .sum::<usize>(),
+            MAX_SMALL_BYTES
+        );
         let mut at = 0;
         for (fc, bc) in encoded.chunks.iter().zip(&borrowed.chunks) {
             let end = at + fc.logical as usize;
             let Some(Payload::SharedRaw(slice)) = &fc.payload else {
                 panic!("incompressible chunk should keep SharedRaw")
             };
-            assert_eq!((fc.hash, slice.as_ptr()), (bc.hash, raw[at..end].as_ptr()));
+            assert_eq!(
+                (fc.hash, slice.as_ptr() as usize),
+                (bc.hash, frozen_ptr as usize + at)
+            );
             at = end;
         }
         assert_eq!(
@@ -107,7 +114,12 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     let zero_copy = blob.encode_frozen_small(dataset, &frozen_copy)?;
     assert!(
         zero_copy.body_backing.is_some()
-            && zero_copy.payload_frames().map(|b| b.len()).sum::<usize>() == MAX_SMALL_BYTES
+            && zero_copy
+                .chunks
+                .iter()
+                .map(|c| c.logical as usize)
+                .sum::<usize>()
+                == MAX_SMALL_BYTES
             && zero_copy
                 .chunks
                 .iter()
@@ -144,7 +156,7 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         assert_eq!((a.hash, a.logical), (b.hash, b.logical));
         for (ac, bc) in a.chunks.iter().zip(&b.chunks) {
             let (ap, bp) = (ac.payload.as_ref().unwrap(), bc.payload.as_ref().unwrap());
-            assert_eq!((ap.codec(), ap.as_slice()), (bp.codec(), bp.as_slice()));
+            assert_eq!(ap.as_slice(), bp.as_slice());
         }
     }
     drop(independent);

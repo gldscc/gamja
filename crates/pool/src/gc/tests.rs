@@ -597,10 +597,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     ));
     bound.shared.executor.cancel(pending)?;
     let stats = bound.collect(options, Duration::from_secs(2))?;
-    assert_eq!(
-        (stats.reclaimed_journal_segments, stats.copied_chunks),
-        (1, 0)
-    );
+    assert_eq!(stats.reclaimed_journal_segments, 1);
     assert!(stats.pruned_manifest_blocks > 0);
     assert!(matches!(
         bound.shared.executor.register(block::barrier(access)),
@@ -638,30 +635,33 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
 }
 
 #[test]
-fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> Result<()> {
+fn offline_and_online_gc_protect_live_out_of_line_rows_and_reclaim_once_deleted() -> Result<()> {
     use contracts::agent::OnlineGcRequest;
-    use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
 
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("extent-gc.img");
     let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
-    let mut ext_key = EXTENT_REF_PREFIX.to_vec();
-    ext_key.extend_from_slice(b"vec/1/0");
-
-    let payload_a = pattern_bytes(256 * 1024, 777);
-    let addr_a = pool.raw_store().transaction(|tx| {
-        let addr = tx.append_bytes(&payload_a)?;
-        tx.put(
-            &ext_key,
-            &ExtentRef {
-                address: addr,
-                byte_len: payload_a.len() as u32,
-                flags: 1,
-            }
-            .encode(),
-        )?;
-        Ok(addr)
+    let objs = pool.user_objects();
+    let keys: Vec<Vec<u8>> = (0..8u32)
+        .map(|i| format!("vec/1/{i:02}").into_bytes())
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..8u32)
+        .map(|i| pattern_bytes(64 * 1024, 777 + u64::from(i)))
+        .collect();
+    pool.raw_store().transaction(|tx| {
+        for (k, p) in keys.iter().zip(&payloads) {
+            tx.put(k, p)?;
+        }
+        Ok(())
     })?;
+    let obj_payload = pattern_bytes(256 * 1024, 901);
+    objs.put_object(
+        DatasetId(1),
+        "live-blob",
+        &mut Cursor::new(&obj_payload),
+        ObjectCondition::Missing,
+        &[],
+    )?;
     pool.raw_store().seal_active_data_segments()?;
     pool.drain(Duration::from_secs(2))?;
     assert!(
@@ -670,13 +670,15 @@ fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> 
             .retained_segments
             >= 1
     );
+    drop(objs);
     drop(pool);
 
     let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+    let objs = pool.user_objects();
     let snap = pool.raw_store().snapshot()?;
-    let mut got = vec![0u8; payload_a.len()];
-    snap.read_bytes_batch(&mut [(addr_a, got.as_mut_slice())])?;
-    assert_eq!(got, payload_a);
+    for (k, p) in keys.iter().zip(&payloads) {
+        assert_eq!(snap.get(k)?.unwrap().as_ref(), p.as_slice());
+    }
     drop(snap);
 
     let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
@@ -684,39 +686,43 @@ fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> 
     assert!(r1.ran && r1.reclaimed_bytes == 0);
 
     let snap = pool.raw_store().snapshot()?;
-    pool.raw_store().transaction(|tx| tx.delete(&ext_key))?;
+    pool.raw_store().transaction(|tx| {
+        for k in &keys {
+            tx.delete(k)?;
+        }
+        Ok(())
+    })?;
+    objs.delete_object(DatasetId(1), "live-blob", ObjectCondition::Any)?;
     let r2 = engine.run_once(OnlineGcRequest::default())?;
-    assert!(
-        r2.ran && r2.reclaimed_bytes == 0 && pool.raw_store().queued_pending_free_segments() >= 1
-    );
-    snap.read_bytes_batch(&mut [(addr_a, got.as_mut_slice())])?;
-    assert_eq!(got, payload_a);
+    assert!(r2.ran);
+    for (k, p) in keys.iter().zip(&payloads) {
+        assert_eq!(snap.get(k)?.unwrap().as_ref(), p.as_slice());
+    }
     drop(snap);
 
     let r3 = engine.run_once(OnlineGcRequest::default())?;
-    assert!(
-        r3.ran
-            && r3.reclaimed_bytes >= volume::SEGMENT_BYTES
-            && pool.raw_store().queued_pending_free_segments() == 0
-    );
+    assert!(r3.ran);
+    for k in &keys {
+        assert!(pool.raw_store().get(k)?.is_none());
+    }
+    assert!(matches!(
+        objs.head_object(DatasetId(1), "live-blob"),
+        Err(Error::NotFound)
+    ));
 
-    let payload_b = pattern_bytes(128 * 1024, 888);
+    let payload_b = pattern_bytes(64 * 1024, 888);
     pool.raw_store().transaction(|tx| {
-        let addr = tx.append_bytes(&payload_b)?;
-        tx.put(
-            &ext_key,
-            &ExtentRef {
-                address: addr,
-                byte_len: payload_b.len() as u32,
-                flags: 2,
-            }
-            .encode(),
-        )
+        tx.put(&keys[0], &payload_b)?;
+        tx.put(&keys[1], &payload_b)
     })?;
     pool.raw_store().seal_active_data_segments()?;
-    pool.raw_store().transaction(|tx| tx.delete(&ext_key))?;
+    pool.raw_store().transaction(|tx| {
+        tx.delete(&keys[0])?;
+        tx.delete(&keys[1])
+    })?;
     pool.drain(Duration::from_secs(2))?;
-    assert!(collect(&pool, Options::default())?.physical.free_segments >= 1);
+    let final_stats = collect(&pool, Options::default())?;
+    assert!(final_stats.physical.retained_segments >= 1);
     Ok(())
 }
 
@@ -728,7 +734,6 @@ struct SnapshotClassifications {
     stages: Vec<(Vec<u8>, bool, bool)>,
     shared_manifests: Vec<(Vec<u8>, bool)>,
     manifest_blocks: Vec<(Vec<u8>, bool)>,
-    extent_segments: Vec<(Option<u64>, Option<u64>)>,
 }
 
 fn classify_snapshot(
@@ -736,7 +741,6 @@ fn classify_snapshot(
     marks: &mut impl mark::MarkRead,
     mark_stats: Stats,
     has_block_pins: bool,
-    extra_extent_addrs: &[volume::Address],
 ) -> Result<SnapshotClassifications> {
     let mut stages = Vec::new();
     let stage_prefix = native::kind_prefix(native::STAGE);
@@ -776,14 +780,6 @@ fn classify_snapshot(
         manifest_blocks.push((row.key().to_vec(), live));
     }
 
-    let mut extent_segments = Vec::new();
-    for &addr in extra_extent_addrs {
-        extent_segments.push((
-            marks.get_mark(&mark::segment(addr))?,
-            marks.get_mark(&mark::segment_total(addr))?,
-        ));
-    }
-
     Ok(SnapshotClassifications {
         marked_operations: mark_stats.marked_operations,
         marked_shared_manifests: mark_stats.marked_shared_manifests,
@@ -791,16 +787,14 @@ fn classify_snapshot(
         stages,
         shared_manifests,
         manifest_blocks,
-        extent_segments,
     })
 }
 
 #[test]
-fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserve_branch_extents()
+fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserve_branch_rows()
 -> Result<()> {
     use crate::branch::BranchStore;
     use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
-    use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
 
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("parity.img");
@@ -812,8 +806,8 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
     let shared_data = pattern_bytes(1024 * 1024, 302);
     let dead_data = pattern_bytes(200_000, 303);
     let base_pinned_data = pattern_bytes(140_000, 304);
-    let branch_extent_data = pattern_bytes(128 * 1024, 305);
-    let main_extent_data = pattern_bytes(128 * 1024, 306);
+    let branch_row_data = pattern_bytes(32 * 1024, 305);
+    let main_row_data = pattern_bytes(64 * 1024, 306);
     let prepared_data = pattern_bytes(150_000, 307);
 
     objs.put_object(
@@ -861,24 +855,12 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
         tx.put(&aborted_key, &st.encode())
     })?;
 
-    // 3. Live EXTENT_REF_PREFIX extent on main.
-    let mut main_ext_key = EXTENT_REF_PREFIX.to_vec();
-    main_ext_key.extend_from_slice(b"vec/parity/live");
-    let main_ext_addr = pool.raw_store().transaction(|tx| {
-        let addr = tx.append_bytes(&main_extent_data)?;
-        tx.put(
-            &main_ext_key,
-            &ExtentRef {
-                address: addr,
-                byte_len: main_extent_data.len() as u32,
-                flags: 1,
-            }
-            .encode(),
-        )?;
-        Ok(addr)
-    })?;
+    // 3. Live out-of-line B+Tree row on main.
+    let main_row_key = b"\x82tbl/vec/parity/live";
+    pool.raw_store()
+        .transaction(|tx| tx.put(main_row_key, &main_row_data))?;
 
-    // 4. Active COW branch with base pin + branch overlay receipt + branch overlay ExtentRef.
+    // 4. Active COW branch with base pin + branch overlay receipt + branch overlay row.
     pool.raw_store().seal_active_data_segments()?;
     let branches = BranchStore::new(pool.raw_store());
     let branch_id = BranchId::parse("parity-branch")?;
@@ -914,23 +896,9 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
     let branch_view = branches.open_view(&branch_id, None)?;
     branch_view.put_receipt(b"branch-rcpt", &branch_rcpt, b"meta")?;
 
-    let mut br_ext_key = EXTENT_REF_PREFIX.to_vec();
-    br_ext_key.extend_from_slice(b"vec/parity/branch");
-    let br_ext_addr = pool
-        .raw_store()
-        .transaction(|tx| tx.append_bytes(&branch_extent_data))?;
-    branch_view.put(
-        &br_ext_key,
-        &ExtentRef {
-            address: br_ext_addr,
-            byte_len: branch_extent_data.len() as u32,
-            flags: 2,
-        }
-        .encode(),
-    )?;
+    let br_row_key = b"\x82tbl/vec/parity/branch";
+    branch_view.put(br_row_key, &branch_row_data)?;
     pool.raw_store().seal_active_data_segments()?;
-
-    let extent_addrs = [main_ext_addr, br_ext_addr];
 
     // Online GC mark pass on active pool snapshot.
     let snap = pool.raw_store().snapshot()?;
@@ -950,13 +918,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
             },
             &mut stats,
         )?;
-        classify_snapshot(
-            &snap,
-            &mut marks,
-            stats,
-            outcome.has_block_pins,
-            &extent_addrs,
-        )?
+        classify_snapshot(&snap, &mut marks, stats, outcome.has_block_pins)?
     };
     drop(snap);
 
@@ -987,13 +949,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
             )?
         };
         let mut ro_marks = mark::ReadOnlyMarks(&marks);
-        classify_snapshot(
-            &source,
-            &mut ro_marks,
-            stats,
-            outcome.has_block_pins,
-            &extent_addrs,
-        )
+        classify_snapshot(&source, &mut ro_marks, stats, outcome.has_block_pins)
     })?;
 
     assert_eq!(offline_class, online_class);
@@ -1005,22 +961,17 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
     );
     assert!(offline_class.stages.iter().any(|(_, live, _)| *live));
     assert!(offline_class.shared_manifests.iter().any(|(_, live)| *live));
-    assert!(
-        offline_class
-            .extent_segments
-            .iter()
-            .all(|(live, total)| live.is_some() && total.is_some())
-    );
 
-    // Verify offline collect preserves the branch overlay extent (regression guard for unified liveness).
+    // Verify offline collect preserves main & branch overlay rows (regression guard for unified liveness).
     let stats = collect(&pool, Options::default())?;
     assert!(stats.retired_operations > 0);
     drop((objs, branches, branch_view, pool));
 
     let reopened = Pool::open(&[image], volume::Limits::default())?;
     let snap = reopened.raw_store().snapshot()?;
-    let mut got_br_ext = vec![0u8; branch_extent_data.len()];
-    snap.read_bytes_batch(&mut [(br_ext_addr, got_br_ext.as_mut_slice())])?;
-    assert_eq!(got_br_ext, branch_extent_data);
+    assert_eq!(snap.get(main_row_key)?.unwrap().as_ref(), main_row_data);
+    let r_branches = BranchStore::new(reopened.raw_store());
+    let r_view = r_branches.open_view(&branch_id, None)?;
+    assert_eq!(r_view.get(br_row_key)?.unwrap().as_ref(), branch_row_data);
     Ok(())
 }

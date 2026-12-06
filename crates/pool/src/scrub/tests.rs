@@ -17,7 +17,6 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize},
     time::{Duration, Instant},
 };
-use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
 
 fn run_repair(
     nodes: u8,
@@ -46,32 +45,10 @@ fn run_repair(
             ObjectCondition::Missing,
             &[],
         )?;
-        let mut ext_key = EXTENT_REF_PREFIX.to_vec();
-        ext_key.extend_from_slice(b"vec/1/0");
-        let mut ext_key2 = EXTENT_REF_PREFIX.to_vec();
-        ext_key2.extend_from_slice(b"vec/1/1");
         let ext_payload = vec![0x3Cu8; 8192];
         store.transaction(|tx| {
-            let addr = tx.append_bytes(&ext_payload)?;
-            tx.put(
-                &ext_key,
-                &ExtentRef {
-                    address: addr,
-                    byte_len: ext_payload.len() as u32,
-                    flags: 1,
-                }
-                .encode(),
-            )?;
-            let addr2 = tx.append_bytes(&ext_payload)?;
-            tx.put(
-                &ext_key2,
-                &ExtentRef {
-                    address: addr2,
-                    byte_len: ext_payload.len() as u32,
-                    flags: 1,
-                }
-                .encode(),
-            )
+            tx.put(b"vec/1/0", &ext_payload)?;
+            tx.put(b"vec/1/1", &ext_payload)
         })?;
         pool.checkpoint()?;
     }
@@ -190,38 +167,38 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
     let pool = Pool::open(&[img], volume::Limits::default())?;
     let store = pool.raw_store();
 
-    // Commit 6 distinct physical extents so partial ticks are directly observable.
+    // Commit 6 distinct out-of-line B+Tree rows so partial ticks are directly observable.
     for idx in 0..6u8 {
-        let mut ext_key = EXTENT_REF_PREFIX.to_vec();
-        ext_key.extend_from_slice(format!("dyn/{idx}").as_bytes());
+        let ext_key = format!("dyn/{idx}");
         let ext_payload = vec![0x40u8 + idx; 4096];
-        store.transaction(|tx| {
-            let addr = tx.append_bytes(&ext_payload)?;
-            tx.put(
-                &ext_key,
-                &ExtentRef {
-                    address: addr,
-                    byte_len: ext_payload.len() as u32,
-                    flags: 1,
-                }
-                .encode(),
-            )
-        })?;
+        store.transaction(|tx| tx.put(ext_key.as_bytes(), &ext_payload))?;
     }
     pool.checkpoint()?;
+    let mut total_pages = 0u64;
+    {
+        let snap = store.snapshot()?;
+        volume::tree::Tree::new(snap.root()).visit_pages(&snap, &mut |_| {
+            total_pages += 1;
+            Ok(())
+        })?;
+    }
+    assert!(total_pages >= 6);
 
     let dynamic_limit = Arc::new(AtomicU32::new(0));
     let scrubber = BitRotScrubber::with_config(
         store,
         ScrubConfig {
-            max_extents_per_tick: 10,
+            max_extents_per_tick: total_pages as usize + 4,
             ..ScrubConfig::default()
         },
     )?
     .with_dynamic_iops_limit(Arc::clone(&dynamic_limit));
 
     // Default 0 falls back to static `config.max_extents_per_tick`.
-    assert_eq!(scrubber.effective_max_extents_per_tick(), 10);
+    assert_eq!(
+        scrubber.effective_max_extents_per_tick(),
+        total_pages as usize + 4
+    );
 
     // Override to 2 extents/tick: next tick checks exactly 2 extents and does not complete pass.
     dynamic_limit.store(2, Ordering::Release);
@@ -245,11 +222,14 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
     dynamic_limit.store(99_999, Ordering::Release);
     assert_eq!(scrubber.effective_max_extents_per_tick(), 4096);
 
-    // Resetting back to 0 restores static limit (10) and finishes the remaining 3 extents.
+    // Resetting back to 0 restores static limit and finishes the remaining pages.
     dynamic_limit.store(0, Ordering::Release);
-    assert_eq!(scrubber.effective_max_extents_per_tick(), 10);
+    assert_eq!(
+        scrubber.effective_max_extents_per_tick(),
+        total_pages as usize + 4
+    );
     let tick3 = scrubber.scrub_once(None, None)?;
-    assert_eq!(tick3.extents_checked, 3);
+    assert_eq!(tick3.extents_checked, total_pages - 3);
     assert!(
         tick3
             .events

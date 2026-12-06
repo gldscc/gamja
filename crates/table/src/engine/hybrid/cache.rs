@@ -34,11 +34,15 @@ use volume::Snapshot;
 pub(crate) const MAX_HOT_SPARSE_BUCKETS: usize = 16;
 const HOT_SPARSE_SHARDS: usize = 16;
 
-pub(crate) struct CachedPayloadIndex {
+pub(crate) struct PayloadIndexState {
     pub version: u64,
     pub index: PayloadIndex,
     pub doc_to_key: HashMap<u32, TableKey>,
     pub key_to_doc: HashMap<Vec<u8>, u32>,
+}
+
+pub(crate) struct CachedPayloadIndex {
+    pub state: RwLock<PayloadIndexState>,
 }
 
 pub(crate) type HotSparseBucket = Arc<BTreeMap<u32, Arc<PostingList>>>;
@@ -188,9 +192,13 @@ impl CachedSparseIndex {
     }
 }
 
-pub(crate) struct CachedMultiVectorIndex {
+pub(crate) struct MultiVectorIndexState {
     pub version: u64,
     pub index: MultiVectorIndex,
+}
+
+pub(crate) struct CachedMultiVectorIndex {
+    pub state: RwLock<MultiVectorIndexState>,
 }
 
 pub(crate) type PayloadIndexCache = Arc<CowMap<TableId, Arc<CachedPayloadIndex>>>;
@@ -198,6 +206,11 @@ pub(crate) type SparseIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedSparseIn
 pub(crate) type MultiVectorIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>;
 
 impl TableEngine {
+    #[cfg(test)]
+    pub(crate) fn hybrid_rebuild_counts(&self) -> (usize, usize) {
+        self.vector_registry.hybrid_rebuild_counts()
+    }
+
     pub(crate) fn get_or_open_payload_index(
         &self,
         snap: &Snapshot,
@@ -214,7 +227,7 @@ impl TableEngine {
             .payload_indexes()
             .load()
             .get(&schema.id)
-            && cached.version == disk_ver
+            && cached.state.read().version == disk_ver
         {
             return Ok(Arc::clone(cached));
         }
@@ -253,16 +266,22 @@ impl TableEngine {
             Ok(true)
         })?;
 
+        #[cfg(test)]
+        self.vector_registry.record_payload_rebuild();
         let opened = Arc::new(CachedPayloadIndex {
-            version: disk_ver,
-            index,
-            doc_to_key,
-            key_to_doc,
+            state: RwLock::new(PayloadIndexState {
+                version: disk_ver,
+                index,
+                doc_to_key,
+                key_to_doc,
+            }),
         });
         Ok(self
             .vector_registry
             .payload_indexes()
-            .insert_unless(schema.id, opened, |existing| existing.version == disk_ver))
+            .insert_unless(schema.id, opened, |existing| {
+                existing.state.read().version == disk_ver
+            }))
     }
 
     pub(crate) fn get_or_open_sparse_index(
@@ -335,7 +354,7 @@ impl TableEngine {
             .multivec_indexes()
             .load()
             .get(&(table_id, mv_id))
-            && cached.version == disk_ver
+            && cached.state.read().version == disk_ver
         {
             return Ok(Arc::clone(cached));
         }
@@ -355,14 +374,18 @@ impl TableEngine {
             Ok(true)
         })?;
 
+        #[cfg(test)]
+        self.vector_registry.record_multivec_rebuild();
         let opened = Arc::new(CachedMultiVectorIndex {
-            version: disk_ver,
-            index,
+            state: RwLock::new(MultiVectorIndexState {
+                version: disk_ver,
+                index,
+            }),
         });
         Ok(self.vector_registry.multivec_indexes().insert_unless(
             (table_id, mv_id),
             opened,
-            |existing| existing.version == disk_ver,
+            |existing| existing.state.read().version == disk_ver,
         ))
     }
 }

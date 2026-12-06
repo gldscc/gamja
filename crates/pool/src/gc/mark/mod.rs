@@ -21,7 +21,6 @@ pub(crate) trait MarkRead {
 /// Read-write operations against an exact 25-byte GC mark table.
 pub(crate) trait MarkTable: MarkRead {
     fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool>;
-    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64>;
 }
 
 struct ProbeLayout {
@@ -110,13 +109,6 @@ impl ProbeLayout {
         seal(&mut page);
         io.write_page(ordinal, &page)
     }
-
-    fn checked_add(old: Option<u64>, value: u64) -> Result<u64> {
-        old.unwrap_or(0)
-            .checked_add(value)
-            .filter(|sum| *sum <= MAX_VALUE)
-            .ok_or_else(|| Error::Corruption("GC mark counter overflow".into()))
-    }
 }
 
 trait MarkPageIo {
@@ -199,20 +191,6 @@ impl Marks {
         self.layout.write_slot(slot, key, value, &mut io)?;
         Ok(true)
     }
-
-    pub(crate) fn add(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<u64> {
-        let mut io = ScratchPageIo {
-            pages: &self.pages,
-            group,
-        };
-        let slots = self.layout.slots;
-        let (slot, old) = self
-            .layout
-            .find(key, |ordinal| io.read_page(ordinal, slots))?;
-        let next = ProbeLayout::checked_add(old, value)?;
-        self.layout.write_slot(slot, key, next, &mut io)?;
-        Ok(next)
-    }
 }
 
 /// Read-only adapter over [`Marks`] so rewrite passes can query marks while borrowing `Group` mutably.
@@ -239,10 +217,6 @@ impl MarkRead for OfflineMarks<'_> {
 impl MarkTable for OfflineMarks<'_> {
     fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
         self.marks.insert(self.group, key, value)
-    }
-
-    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64> {
-        self.marks.add(self.group, key, value)
     }
 }
 
@@ -288,12 +262,6 @@ pub(crate) fn segment(address: volume::Address) -> Key {
     key[1..5].copy_from_slice(&address.device.to_be_bytes());
     key[5..13].copy_from_slice(&address.segment.to_be_bytes());
     key[13..21].copy_from_slice(&address.generation.to_be_bytes());
-    key
-}
-
-pub(crate) fn segment_total(address: volume::Address) -> Key {
-    let mut key = segment(address);
-    key[0] = 4;
     key
 }
 
@@ -382,17 +350,6 @@ impl OnlineMarks {
         self.layout.write_slot(slot, key, value, &mut io)?;
         Ok(true)
     }
-
-    pub(crate) fn add(&mut self, key: &Key, value: u64) -> Result<u64> {
-        let mut io = FilePageIo(&mut self.file);
-        let slots = self.layout.slots;
-        let (slot, old) = self
-            .layout
-            .find(key, |ordinal| io.read_page(ordinal, slots))?;
-        let next = ProbeLayout::checked_add(old, value)?;
-        self.layout.write_slot(slot, key, next, &mut io)?;
-        Ok(next)
-    }
 }
 
 impl MarkRead for OnlineMarks {
@@ -404,10 +361,6 @@ impl MarkRead for OnlineMarks {
 impl MarkTable for OnlineMarks {
     fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
         self.insert(key, value)
-    }
-
-    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64> {
-        self.add(key, value)
     }
 }
 
@@ -492,7 +445,6 @@ mod tests {
                 assert!(marks.insert(group, &first, 7)?);
                 assert!(!marks.insert(group, &first, 99)?);
                 assert_eq!(marks.get(&first)?, Some(7));
-                assert_eq!(marks.add(group, &first, 5)?, 12);
                 assert!(matches!(
                     marks.get(&collision.unwrap()),
                     Err(Error::ResourceExhausted(_))

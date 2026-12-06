@@ -15,6 +15,7 @@ use self::codec::{
 };
 #[cfg(test)]
 use crate::engine::TableEngine;
+use crate::engine::hybrid::delta::{MultiVecDelta, PayloadDelta};
 use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::{TABLE_KEY_PREFIX, TableConflict, TableId},
@@ -60,6 +61,8 @@ pub struct TableWriteTx {
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
+    payload_deltas: Vec<PayloadDelta>,
+    multivec_deltas: Vec<MultiVecDelta>,
     pending_slab_commits: Vec<ExtentPtr>,
     pending_slab_releases: Vec<ExtentPtr>,
     savepoints: Vec<child::SavepointUndo>,
@@ -85,6 +88,8 @@ impl TableWriteTx {
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
+            payload_deltas: Vec::new(),
+            multivec_deltas: Vec::new(),
             pending_slab_commits: Vec::new(),
             pending_slab_releases: Vec::new(),
             savepoints: Vec::new(),
@@ -142,6 +147,21 @@ impl TableWriteTx {
 
     pub(crate) fn take_touched_vec_deltas(&mut self) -> Vec<(TableId, u32)> {
         std::mem::take(&mut self.touched_vec_deltas)
+    }
+
+    pub(crate) fn stage_payload_delta(&mut self, delta: PayloadDelta) {
+        self.payload_deltas.push(delta);
+    }
+
+    pub(crate) fn stage_multivec_delta(&mut self, delta: MultiVecDelta) {
+        self.multivec_deltas.push(delta);
+    }
+
+    pub(crate) fn take_hybrid_deltas(&mut self) -> (Vec<PayloadDelta>, Vec<MultiVecDelta>) {
+        (
+            std::mem::take(&mut self.payload_deltas),
+            std::mem::take(&mut self.multivec_deltas),
+        )
     }
 
     pub(crate) fn record_hybrid_extent_delta(&mut self, added: u64, removed: u64) {

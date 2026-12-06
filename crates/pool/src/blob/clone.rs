@@ -48,7 +48,6 @@ impl NativeBlob {
                         sketch: Sketch::ZERO,
                         logical: ptr.raw_len,
                         payload: None,
-                        journal: None,
                         verified: Some(ptr),
                         staged: None,
                     })
@@ -62,8 +61,6 @@ impl NativeBlob {
                         logical: source.logical_bytes,
                         chunks,
                         body_backing: None,
-                        _verified_view: None,
-                        _journal_reuse: None,
                         _memory: memory,
                     },
                 )
@@ -128,8 +125,6 @@ impl NativeBlob {
                     logical: 0,
                     chunks: Vec::new(),
                     body_backing: None,
-                    _verified_view: None,
-                    _journal_reuse: None,
                     _memory: memory,
                 },
             );

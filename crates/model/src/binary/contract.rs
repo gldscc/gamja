@@ -267,15 +267,15 @@ mod tests {
         let sample = 0xDEAD_BEEF_CAFE_BABEu64;
         assert_unchecksummed_codec_contract(
             &sample,
-            Magic::VolumeExtentRef,
+            Magic::SlabExtentPtr,
             |v| {
                 let mut out = Vec::with_capacity(12);
-                out.extend_from_slice(Magic::VolumeExtentRef.as_bytes());
+                out.extend_from_slice(Magic::SlabExtentPtr.as_bytes());
                 out.extend_from_slice(&v.to_be_bytes());
                 Ok(out)
             },
             |bytes| {
-                if bytes.len() != 12 || &bytes[..4] != Magic::VolumeExtentRef.as_bytes() {
+                if bytes.len() != 12 || &bytes[..4] != Magic::SlabExtentPtr.as_bytes() {
                     return Err(Error::corruption("invalid inline record"));
                 }
                 crate::binary::read_u64_be(&bytes[4..12])

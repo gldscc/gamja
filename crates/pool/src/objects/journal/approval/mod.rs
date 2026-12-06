@@ -10,16 +10,16 @@ use super::{
 use crate::{
     Pool,
     approval::{Footprint, ObjectKey, Resource},
-    blob::{
-        EncodedBlob,
-        journal::{self, Frame},
-    },
+    blob::{MAX_SMALL_BYTES, MaterializedGuard, journal},
 };
 use bytes::Bytes;
 use model::{
-    CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectReference, OperationId,
-    PreparedReceipt, Result, validate_meta,
+    ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectReference,
+    OperationId, PreparedReceipt, Result,
+    cdc::{FastCdcParams, Sketch, slice_with_super_features},
+    validate_meta,
 };
+use std::sync::Arc;
 use volume::{
     Transaction,
     budget::{MemoryLease, WriteCost},
@@ -74,30 +74,54 @@ impl Request {
         }])
     }
 
-    /// Compression and deduplication probes finish before acquiring a proof lane.
+    /// Slice and write object chunks directly into `SlabFabric` before acquiring a proof lane.
     pub fn prepare(self, pool: &Pool, body: &Bytes) -> Result<Mutation> {
         if self.store != pool.store.id() {
             return Err(Error::Conflict(
                 "object request belongs to another Store".into(),
             ));
         }
-        let mut encoded = pool.blob.encode_frozen_small(self.dataset, body)?;
-        pool.blob.refresh_journal_encoded(&mut encoded)?;
+        let body_bytes = body.as_ref();
+        if body_bytes.len() > MAX_SMALL_BYTES {
+            return Err(Error::InvalidArgument(
+                "atomic native input exceeds 1 MiB".into(),
+            ));
+        }
+        let _active = pool.blob.enter()?;
+        let mut slices: Vec<(&[u8], Sketch)> = Vec::new();
+        slice_with_super_features(body_bytes, FastCdcParams::DEFAULT, |raw, sketch| {
+            slices.push((raw, sketch));
+            Ok(())
+        })?;
+        let content_hash = match slices.as_slice() {
+            [(single, _)] if single.len() == body_bytes.len() => ChunkId::from_bytes(single),
+            _ => ChunkId::from_bytes(body_bytes),
+        };
+        let logical_bytes = body_bytes.len() as u64;
+        let ptrs = if slices.is_empty() {
+            Vec::new()
+        } else {
+            pool.blob.slab().put_batch(&slices)?
+        };
+        let staging = MaterializedGuard::new(Arc::clone(pool.blob.slab()), ptrs);
         Ok(Mutation {
             target: self,
-            encoded,
+            content_hash,
+            logical_bytes,
+            staging,
         })
     }
 }
 
 pub struct Mutation {
     target: Request,
-    encoded: EncodedBlob,
+    content_hash: ChunkId,
+    logical_bytes: u64,
+    staging: MaterializedGuard,
 }
 
 /// Validated S3 PUT split into staging buffers and projection context for group commit.
 pub struct PreparedStage {
-    encoded_blob: EncodedBlob,
     descriptor: Vec<u8>,
     encoded: [u8; Decision::HEADER_BYTES + MUTATION_BYTES],
     epoch: u64,
@@ -106,6 +130,7 @@ pub struct PreparedStage {
 
 pub struct PreparedContext {
     object: Option<ObjectInfo>,
+    staging: MaterializedGuard,
 }
 
 impl PreparedStage {
@@ -121,14 +146,16 @@ impl PreparedStage {
             self.epoch,
             &mut self.encoded,
             &self.descriptor,
-            self.encoded_blob.payload_frames(),
+            std::iter::empty::<&[u8]>(),
         )
     }
 }
 
 impl PreparedContext {
     pub fn project(&self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
-        view.project(payload, record, Decision::decode(record)?)
+        view.project(payload, record, Decision::decode(record)?)?;
+        self.staging.disarm();
+        Ok(())
     }
 
     pub fn take_object(&mut self) -> Result<ObjectInfo> {
@@ -171,13 +198,12 @@ impl Mutation {
             .checked_add(1)
             .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
         drop(current);
-        pool.blob.verify_reused_indices(&self.encoded)?;
         let epoch = validate_epoch()?;
         let receipt = PreparedReceipt {
             dataset_id: target.dataset,
             operation_id: OperationId(publication.operation_id(survivor_offset, 0)?),
-            content_hash: self.encoded.content_hash(),
-            logical_bytes: self.encoded.logical_bytes(),
+            content_hash: self.content_hash,
+            logical_bytes: self.logical_bytes,
         };
         let memory = pool.store.reserve_memory(DESCRIPTOR_MEMORY)?;
         let object = ObjectInfo::from_blob(
@@ -189,13 +215,8 @@ impl Mutation {
             },
             target.metadata.clone(),
         )?;
-        let descriptor = encode_descriptor(&object, &self.encoded)?;
-        let (_, specs) = entry::descriptor_parts(&descriptor)?;
-        let frames = specs
-            .iter()
-            .map(Frame::decode)
-            .collect::<Result<Vec<_>>>()?;
-        let cost = checkpoint_cost(pool, &object, &receipt, &frames)?;
+        let descriptor = encode_descriptor(&object, self.staging.ptrs())?;
+        let cost = checkpoint_cost(pool, &object, &receipt, self.staging.ptrs().len())?;
         if !cost.fits(pool.store.limits().write_limit()) {
             return Err(volume::journal::approval::ApprovalJournal::request_unfit(
                 "S3",
@@ -209,7 +230,6 @@ impl Mutation {
         )?);
         Ok((
             PreparedStage {
-                encoded_blob: self.encoded,
                 descriptor,
                 encoded,
                 epoch,
@@ -217,6 +237,7 @@ impl Mutation {
             },
             PreparedContext {
                 object: Some(object),
+                staging: self.staging,
             },
         ))
     }
@@ -230,12 +251,12 @@ fn checkpoint_cost(
     pool: &Pool,
     object: &ObjectInfo,
     receipt: &PreparedReceipt,
-    frames: &[Frame],
+    ptr_count: usize,
 ) -> Result<WriteCost> {
     let (registry, object_cost) = pool.metadata.checkpoint_object_cost(object)?;
     Ok(registry
         + object_cost
-        + journal::checkpoint_cost(receipt, frames)
+        + journal::checkpoint_cost(receipt, ptr_count)
         + journal::checkpoint_counter_cost(object.dataset_id)
         + WriteCost {
             operations: 3,
@@ -255,25 +276,18 @@ pub fn checkpoint<'store>(
             "S3 checkpoint received proof from another Store",
         ));
     }
-    let (entry, description) = describe(&pool.store, &payload, record, &decision)?;
+    let (_, description) = describe(&pool.store, &payload, record, &decision)?;
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(Error::corruption("S3 approval has no Blob receipt"));
     };
-    let cost = checkpoint_cost(pool, &description.object, receipt, &description.frames)?;
+    let cost = checkpoint_cost(pool, &description.object, receipt, description.ptrs.len())?;
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    let address = |offset, bytes| payload.segment_address(entry.body_offset() + offset, bytes);
-    let encoded = pool.blob.restore_encoded(
-        receipt,
-        &description.frames,
-        |_, _| Err(Error::corruption("S3 checkpoint requires canonical frames")),
-        Some(&address),
-    )?;
     pool.metadata
         .stage_native_objects(tx, &[&description.object], |raw| {
             pool.blob
-                .prepare_named_encoded_in(raw, &[&encoded], Some(&[receipt.operation_id]))
+                .checkpoint_extents_in(raw, receipt, &description.ptrs)
         })
         .map(|tx| (tx, true))
 }

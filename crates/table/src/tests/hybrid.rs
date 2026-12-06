@@ -657,3 +657,269 @@ fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn incremental_payload_and_multivec_updates_avoid_full_rebuilds() -> Result<()> {
+    let (_dir, store) = temp_store("hybrid-incremental.img", 32 << 20)?;
+    let tid = TableId(781);
+    let e = TableEngine::new(store.clone());
+    let mut schema = hybrid_schema(tid, "inc-hybrid");
+    schema.multi_vector_indexes.retain(|m| m.name == "mv_f32");
+    e.create_table(&schema)?;
+
+    let mut item1 = make_hybrid_item(
+        "doc",
+        1,
+        [1.0, 0.0, 0.0, 0.0],
+        "rust storage engine",
+        vec![(1, 2.0)],
+        "tech",
+        100,
+        true,
+        &["rust"],
+    );
+    item1.insert(
+        "mv_exact".into(),
+        AttributeValue::MultiVector(vec![vec![0.6, 0.8, 0.0, 0.0]]),
+    );
+    put(&e, tid, item1)?;
+    put(
+        &e,
+        tid,
+        make_hybrid_item(
+            "doc",
+            2,
+            [0.0, 1.0, 0.0, 0.0],
+            "travel guide",
+            vec![(2, 2.0)],
+            "travel",
+            50,
+            false,
+            &["guide"],
+        ),
+    )?;
+
+    // First queries populate both PayloadIndex and MultiVectorIndex caches (1 rebuild each).
+    let q_mv = |cat: &str| MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_f32".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword(cat.into()),
+        }),
+        top_k: 10,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    };
+    let h0 = e.hybrid_query(&mk_hyb(
+        tid,
+        true,
+        Some("rust"),
+        Some("tech"),
+        FusionStrategy::Rrf { k: 60 },
+        false,
+    ))?;
+    assert_eq!(h0.items.len(), 1);
+    assert_eq!(h0.items[0].key.sk, Some(KeyScalar::Number("1".into())));
+
+    let m0 = e.multi_vector_query(&q_mv("tech"))?;
+    assert_eq!(m0.items.len(), 1);
+    assert_eq!(m0.items[0].key.sk, Some(KeyScalar::Number("1".into())));
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+
+    // PutItem updates both cached indexes in O(1) without extra rebuilds.
+    let mut item3 = make_hybrid_item(
+        "doc",
+        3,
+        [0.9, 0.1, 0.0, 0.0],
+        "rust incremental cache",
+        vec![(1, 3.0)],
+        "tech",
+        120,
+        true,
+        &["rust"],
+    );
+    item3.insert(
+        "mv_exact".into(),
+        AttributeValue::MultiVector(vec![vec![0.9, 0.43, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]),
+    );
+    put(&e, tid, item3)?;
+    let h1 = e.hybrid_query(&mk_hyb(
+        tid,
+        true,
+        Some("rust"),
+        Some("tech"),
+        FusionStrategy::Rrf { k: 60 },
+        false,
+    ))?;
+    assert_eq!(h1.items.len(), 2);
+    let m1 = e.multi_vector_query(&q_mv("tech"))?;
+    assert_eq!(m1.items.len(), 2);
+    assert_eq!(m1.items[0].key.sk, Some(KeyScalar::Number("3".into())));
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+
+    // UpdateItem changes both payload attributes and MultiVector attribute -> 0 extra rebuilds.
+    e.update_item(&UpdateItemReq {
+        table_id: tid,
+        key: tkey("doc", Some(2)),
+        update: UpdateExpr {
+            expression: "SET category = :c, mv_exact = :mv".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([
+                (":c".into(), AttributeValue::S("tech".into())),
+                (
+                    ":mv".into(),
+                    AttributeValue::MultiVector(vec![
+                        vec![1.0, 0.0, 0.0, 0.0],
+                        vec![0.0, 1.0, 0.0, 0.0],
+                    ]),
+                ),
+            ]),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let h2 = e.hybrid_query(&mk_hyb(
+        tid,
+        false,
+        Some("guide"),
+        Some("tech"),
+        FusionStrategy::Rrf { k: 60 },
+        false,
+    ))?;
+    assert_eq!(h2.items.len(), 1);
+    assert_eq!(h2.items[0].key.sk, Some(KeyScalar::Number("2".into())));
+    let m2 = e.multi_vector_query(&q_mv("tech"))?;
+    assert_eq!(m2.items.len(), 3);
+    assert_eq!(m2.items[0].key.sk, Some(KeyScalar::Number("2".into())));
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+
+    // DeleteItem removes from both cached indexes -> 0 extra rebuilds.
+    del(&e, tid, tkey("doc", Some(1)))?;
+    let m3 = e.multi_vector_query(&q_mv("tech"))?;
+    let sks: Vec<&str> = m3
+        .items
+        .iter()
+        .filter_map(|it| match it.key.sk.as_ref() {
+            Some(KeyScalar::Number(n)) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sks, vec!["2", "3"]);
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Result<()> {
+    let (_dir, store) = temp_store("hybrid-sp-mismatch.img", 32 << 20)?;
+    let tid = TableId(782);
+    let e = TableEngine::new(store.clone());
+    let mut schema = hybrid_schema(tid, "sp-hybrid");
+    schema.multi_vector_indexes.retain(|m| m.name == "mv_f32");
+    e.create_table(&schema)?;
+
+    put(
+        &e,
+        tid,
+        make_hybrid_item(
+            "doc",
+            1,
+            [1.0, 0.0, 0.0, 0.0],
+            "base item",
+            vec![(1, 1.0)],
+            "alpha",
+            10,
+            true,
+            &["a"],
+        ),
+    )?;
+    let q_alpha = MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_f32".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("alpha".into()),
+        }),
+        top_k: 10,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    };
+    assert_eq!(e.multi_vector_query(&q_alpha)?.items.len(), 1);
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+
+    // Aborted TransactWrite (savepoint rollback on 2nd action) must NOT pollute cached indexes.
+    let res = e.transact_write(&TransactWriteReq {
+        client_request_token: None,
+        items: vec![
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: make_hybrid_item(
+                    "doc",
+                    2,
+                    [1.0, 0.0, 0.0, 0.0],
+                    "rolled back",
+                    vec![(1, 1.0)],
+                    "alpha",
+                    20,
+                    true,
+                    &["a"],
+                ),
+                condition: None,
+            },
+            TransactWriteAction::Put {
+                table_id: tid,
+                item: make_hybrid_item(
+                    "doc",
+                    3,
+                    [1.0, 0.0, 0.0, 0.0],
+                    "will conflict",
+                    vec![(1, 1.0)],
+                    "alpha",
+                    30,
+                    true,
+                    &["a"],
+                ),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_exists(pk)".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
+            },
+        ],
+    });
+    assert!(matches!(res, Err(Error::Conflict(_))));
+    let after_abort = e.multi_vector_query(&q_alpha)?;
+    assert_eq!(after_abort.items.len(), 1);
+    assert_eq!(
+        after_abort.items[0].key.sk,
+        Some(KeyScalar::Number("1".into()))
+    );
+    assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
+
+    // External engine commit bumps disk_ver without touching `e`'s cache -> safe rebuild on next query.
+    let other = TableEngine::new(store);
+    put(
+        &other,
+        tid,
+        make_hybrid_item(
+            "doc",
+            4,
+            [1.0, 0.0, 0.0, 0.0],
+            "external commit",
+            vec![(1, 1.0)],
+            "alpha",
+            40,
+            true,
+            &["a"],
+        ),
+    )?;
+    let after_ext = e.multi_vector_query(&q_alpha)?;
+    assert_eq!(after_ext.items.len(), 2);
+    assert_eq!(e.hybrid_rebuild_counts(), (2, 2));
+    Ok(())
+}
