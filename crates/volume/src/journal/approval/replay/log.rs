@@ -63,8 +63,9 @@ impl ApprovalJournal {
     /// Project every durable record with order `<= order` that is not yet visible, in global
     /// order, and return the new projected order.
     ///
-    /// The caller asserts the records are committed. A projection failure after any record was
-    /// projected fences the journal ([`Error::OutcomeUnknown`]), as on the primary path.
+    /// The caller asserts the records are committed. Leadership barriers commit without reaching
+    /// `project`. A projection failure after any record was projected fences the journal
+    /// ([`Error::OutcomeUnknown`]), as on the primary path.
     pub fn project_through(
         &self,
         order: u64,
@@ -75,6 +76,15 @@ impl ApprovalJournal {
             self.fence();
             Error::OutcomeUnknown("approval replication gate poisoned".into())
         })?;
+        self.project_locked(order, &mut project)
+    }
+
+    /// [`Self::project_through`] for a caller already holding the replication gate.
+    pub(super) fn project_locked(
+        &self,
+        order: u64,
+        project: &mut impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<u64> {
         let _scan = self.scan_lock()?;
         self.healthy()?;
         let target = order.min(self.order.load(Ordering::Acquire));
@@ -95,7 +105,9 @@ impl ApprovalJournal {
                 return Ok(false);
             }
             let order = decision.order;
-            project(payload, record, decision)?;
+            if !decision.is_barrier() {
+                project(payload, record, decision)?;
+            }
             advanced[lane] = record.sequence();
             projected = order;
             Ok(true)

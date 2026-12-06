@@ -143,6 +143,12 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         result
     }
 
+    /// Durably append a leadership barrier in `term` onto lane 0, returning its order
+    /// (see [`ApprovalJournal::append_barrier`]).
+    pub fn append_barrier(&self, term: u64) -> Result<u64> {
+        self.journal.append_barrier(term)
+    }
+
     /// Highest order projected into read views (see [`ApprovalJournal::projected_order`]).
     pub fn projected_order(&self) -> u64 {
         self.journal.projected_order()

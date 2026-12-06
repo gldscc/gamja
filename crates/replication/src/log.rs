@@ -43,6 +43,9 @@ pub trait ApprovalApplyPort: Send + Sync {
     /// Durably append a contiguous batch of replicated records as uncommitted log entries.
     fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
 
+    /// Durably append an uncommitted leadership barrier created in `term`; returns its order.
+    fn append_barrier(&self, term: u64) -> Result<u64>;
+
     /// Project every held entry through `order` (the caller asserts it is committed).
     fn project_through(&self, order: u64) -> Result<u64>;
 
@@ -145,6 +148,28 @@ impl ReplicatedLog {
     pub fn archive_through(&self, order: u64) -> Result<u64> {
         let _commit = self.commit.lock();
         self.archive_locked(order)
+    }
+
+    /// Append a leadership barrier created in `term` after the held log end.
+    ///
+    /// Returns the cursor the barrier follows and the barrier as a shippable entry. Like every
+    /// appended entry it is uncommitted until a quorum of `term` holds it.
+    pub fn append_barrier(&self, term: AuthorityTerm) -> Result<(LogCursor, ReplicatedEntry)> {
+        let _commit = self.commit.lock();
+        let prev = self.last_log()?;
+        let order = self.journal()?.append_barrier(term.get())?;
+        if order != prev.order + 1 {
+            return Err(Error::Corruption(
+                "leadership barrier does not follow the held log end".into(),
+            ));
+        }
+        let mut held = self.held_entries(prev.order, order)?;
+        match (held.pop(), held.is_empty()) {
+            (Some((held_term, barrier)), true) if held_term == term => Ok((prev, barrier)),
+            _ => Err(Error::Corruption(
+                "leadership barrier read back differs from its append".into(),
+            )),
+        }
     }
 
     /// Commit every held entry through `order`: archive it, then project it into read views.

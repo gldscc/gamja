@@ -378,8 +378,12 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     assert_eq!(promoted_order, 4);
     let meta_f1 = f1.state.load_meta()?.unwrap();
     assert_eq!(
-        (meta_f1.current_term, meta_f1.committed_order),
-        (AuthorityTerm(2), 4)
+        (
+            meta_f1.current_term,
+            meta_f1.voted_for,
+            f1.applier.committed_order()
+        ),
+        (AuthorityTerm(2), Some(rep_id(2)), 4)
     );
     assert_eq!(
         f1.applier.read_fence(ReadFenceRequest {

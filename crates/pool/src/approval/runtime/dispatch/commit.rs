@@ -206,10 +206,14 @@ impl Runtime {
         let payload_bytes = replicated_payload_bytes(records);
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
         let wire_payloads = build_wire_payloads(records);
+        let shared = &self.bound.shared;
         publication.commit_batch_replicated(
             term.get(),
             records,
             |_lane, published| replicate_published_entries(coord, published, wire_payloads),
+            |payload, record, decision| {
+                shared.project(&self.bound.pool.store, payload, record, decision)
+            },
             project_fn,
         )
     }

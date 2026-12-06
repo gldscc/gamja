@@ -427,17 +427,18 @@ fn follower_divergent_tail_is_replaced_and_committed_prefix_untouched() -> Resul
     let coordinator = leader
         .applier
         .assume_leadership(config(leader.id, 3), vec![follower.peer()])?;
-    lead(&leader, &coordinator, 4, 3)?;
+    // The uncommitted term-2 entry at order 3 committed through a term-3 leadership barrier at 4.
+    lead(&leader, &coordinator, 5, 3)?;
     coordinator.shutdown();
 
     assert_eq!(
         follower.journal.history(),
-        vec![(1, 1), (2, 1), (3, 2), (4, 3)]
+        vec![(1, 1), (2, 1), (3, 2), (4, 3), (5, 3)]
     );
     assert_eq!(follower.journal.payloads()[..2], committed_payloads);
-    assert_eq!(follower.journal.payloads()[3], payload(4).to_vec());
+    assert_eq!(follower.journal.payloads()[4], payload(5).to_vec());
     let log = follower.applier.replicated_log();
-    assert!(log.committed_floor()? >= 3);
+    assert!(log.committed_floor()? >= 4);
     assert!(matches!(log.truncate_after(1), Err(Error::Conflict(_))));
     Ok(())
 }
@@ -490,24 +491,24 @@ fn crash_between_append_and_archive_reopens_and_keeps_replicating() -> Result<()
     let follower = follower.restart(2)?;
     assert_eq!(follower.applier.replicated_log().committed_floor()?, 1);
 
-    // The primary commits its held log on taking leadership and archives it from the journal.
+    // The primary commits its held earlier-term tail through a term-2 barrier at order 3.
     leader.applier.promote_to_term(AuthorityTerm(2), 2)?;
     let coordinator = leader
         .applier
         .assume_leadership(config(leader.id, 2), vec![follower.peer()])?;
-    assert_eq!(leader.applier.replicated_log().archive().last_order(), 2);
-    lead(&leader, &coordinator, 3, 2)?;
+    assert_eq!(leader.applier.replicated_log().archive().last_order(), 3);
     lead(&leader, &coordinator, 4, 2)?;
+    lead(&leader, &coordinator, 5, 2)?;
 
     assert_eq!(
         follower.journal.history(),
-        vec![(1, 1), (2, 1), (3, 2), (4, 2)]
+        vec![(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)]
     );
-    // The follower learned commit through 3 from the last batch and archived 2..=3 from its
-    // journal; order 4 stays held and uncommitted until the next leader message.
+    // The follower learned commit through 4 from the last batch and archived 2..=4 from its
+    // journal; order 5 stays held and uncommitted until the next leader message.
     let log = follower.applier.replicated_log();
-    assert_eq!(log.committed_floor()?, 3);
-    assert_eq!(follower.applier.replicated_log().archive().last_order(), 3);
+    assert_eq!(log.committed_floor()?, 4);
+    assert_eq!(follower.applier.replicated_log().archive().last_order(), 4);
     let served = follower.applier.fetch_log(FetchLogRequest {
         group: grp_id(GROUP),
         requester: leader.id,
@@ -516,7 +517,7 @@ fn crash_between_append_and_archive_reopens_and_keeps_replicating() -> Result<()
         max_entries: MAX_FETCH_LOG_ENTRIES as u32,
         max_bytes: MAX_FETCH_LOG_BYTES as u32,
     })?;
-    assert_eq!(served.leader_commit, 3);
+    assert_eq!(served.leader_commit, 4);
     let mut orders = Vec::new();
     let mut after = 0;
     let mut reply = served;
@@ -542,12 +543,12 @@ fn crash_between_append_and_archive_reopens_and_keeps_replicating() -> Result<()
             max_bytes: MAX_FETCH_LOG_BYTES as u32,
         })?;
     }
-    assert_eq!(orders, vec![(1, 1), (2, 1), (3, 2), (4, 2)]);
+    assert_eq!(orders, vec![(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)]);
 
     // A graceful shutdown hands the final commit index to the follower.
     coordinator.shutdown();
-    assert_eq!(log.committed_floor()?, 4);
-    assert_eq!(follower.journal.projected_order(), 4);
+    assert_eq!(log.committed_floor()?, 5);
+    assert_eq!(follower.journal.projected_order(), 5);
     Ok(())
 }
 
@@ -627,5 +628,164 @@ fn election_probe_never_commits_a_followers_matched_prefix() -> Result<()> {
     );
     assert_eq!(log.committed_floor()?, 1);
     assert_eq!(follower.journal.projected_order(), 1);
+    Ok(())
+}
+
+/// Raft §5.4.2 / Figure 8 (3 replicas):
+/// - A holds `(1, 1..=5)` with commit `3`; B and C hold `(1, 1..=3)` with commit `3`.
+/// - A claims term 2 while partitioned from B and C: its barrier at order 6 fails to reach
+///   quorum, so orders `4..=5` stay uncommitted and invisible (even through `planned_step_down`).
+/// - B and C elect C in term 3; C commits term-3 entries `4..=5`.
+/// - When A rejoins C, A's uncommitted `(1, 4..=5)` and `(2, 6)` barrier are replaced cleanly
+///   by C's `(3, 4..=5)` with zero committed entries lost or exposed prematurely.
+#[test]
+fn figure_8_earlier_term_tail_never_commits_without_current_term_quorum() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = Replica::create(dir.path(), 1)?;
+    let b = Replica::create(dir.path(), 2)?;
+    let c = Replica::create(dir.path(), 3)?;
+    for r in [&a, &b, &c] {
+        for order in 1..=3 {
+            r.append(order, 1)?;
+        }
+    }
+    // Only A holds uncommitted earlier-term entries 4..=5.
+    a.append_with_commit(4, 1, 3)?;
+    a.append_with_commit(5, 1, 3)?;
+    assert_eq!(a.applier.replicated_log().committed_floor()?, 3);
+    assert_eq!(a.journal.projected_order(), 3);
+
+    // A claims term 2 while partitioned from B and C.
+    a.applier.promote_to_term(AuthorityTerm(2), 5)?;
+    let coord_a = crate::QuorumCoordinator::new(
+        config(a.id, 2),
+        vec![partitioned(b.id), partitioned(c.id)],
+        a.applier.repl_state().clone(),
+        a.applier.replicated_log().clone(),
+    )?;
+    // Barrier appended at order 6 (term 2), but without quorum NOTHING above 3 committed.
+    assert_eq!(a.applier.last_log(), LogCursor::new(AuthorityTerm(2), 6));
+    assert_eq!(coord_a.committed_order(), 3);
+    assert_eq!(a.applier.replicated_log().committed_floor()?, 3);
+    assert_eq!(a.journal.projected_order(), 3);
+    assert_eq!(a.applier.replicated_log().archive().last_order(), 3);
+
+    // planned_step_down must NEVER record uncommitted barrier/tail order 6 as committed.
+    let (fenced_term, final_order) =
+        coord_a.planned_step_down(AuthorityTerm(2), std::time::Duration::from_secs(2))?;
+    assert_eq!((fenced_term, final_order), (AuthorityTerm(2), 3));
+    assert_eq!(
+        a.applier.repl_state().load_meta()?.unwrap().committed_order,
+        3
+    );
+    coord_a.shutdown();
+
+    // B and C form a quorum and elect C in term 3.
+    let ElectionOutcome::Leader {
+        coordinator: coord_c,
+        ..
+    } = run_election(
+        &c.applier,
+        config(c.id, 3),
+        vec![partitioned(a.id), b.peer()],
+        &BTreeSet::new(),
+    )?
+    else {
+        panic!("expected C to win term 3 with B");
+    };
+    lead(&c, &coord_c, 4, 3)?;
+    lead(&c, &coord_c, 5, 3)?;
+    assert_eq!(coord_c.committed_order(), 5);
+    coord_c.shutdown();
+
+    // A reconnects to C and replaces its uncommitted `(1, 4..=5), (2, 6)` with C's `(3, 4..=5)`.
+    let report = a.applier.catch_up_from(c.applier.as_ref())?;
+    assert_eq!(report.durable_order, 5);
+    assert_eq!(
+        a.journal.history(),
+        vec![(1, 1), (2, 1), (3, 1), (4, 3), (5, 3)]
+    );
+    assert_eq!(a.applier.replicated_log().committed_floor()?, 5);
+    assert_eq!(a.journal.projected_order(), 5);
+    Ok(())
+}
+
+/// Restart recovery around the leadership barrier:
+/// - Crash after barrier append but before quorum leaves committed floor at 3 (unprojected 4..=6).
+/// - Once quorum commits barrier 6 and the replica crashes before checkpoint, reopening restores
+///   both `committed_floor == 6` and `projected_order == 6` immediately.
+#[test]
+fn leadership_barrier_restart_before_and_after_quorum_restores_exact_floor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = Replica::create(dir.path(), 1)?;
+    let b = Replica::create(dir.path(), 2)?;
+    let c = Replica::create(dir.path(), 3)?;
+    for r in [&a, &b, &c] {
+        for order in 1..=3 {
+            r.append(order, 1)?;
+        }
+    }
+    a.append_with_commit(4, 1, 3)?;
+    a.append_with_commit(5, 1, 3)?;
+
+    // Crash after barrier appended without quorum.
+    a.applier.promote_to_term(AuthorityTerm(2), 5)?;
+    let coord_a = crate::QuorumCoordinator::new(
+        config(a.id, 2),
+        vec![partitioned(b.id), partitioned(c.id)],
+        a.applier.repl_state().clone(),
+        a.applier.replicated_log().clone(),
+    )?;
+    assert_eq!(coord_a.committed_order(), 3);
+    coord_a.shutdown();
+    drop(coord_a);
+
+    let a = a.restart(1)?;
+    assert_eq!(a.applier.last_log(), LogCursor::new(AuthorityTerm(2), 6));
+    assert_eq!(a.applier.replicated_log().committed_floor()?, 3);
+    assert_eq!(a.journal.projected_order(), 3);
+
+    // Now B is reachable: A wins term 3, appends barrier 7, and commits 4..=7 via quorum.
+    a.applier.promote_to_term(AuthorityTerm(3), 6)?;
+    let coord_a = a
+        .applier
+        .assume_leadership(config(a.id, 3), vec![b.peer(), partitioned(c.id)])?;
+    assert_eq!(coord_a.committed_order(), 7);
+    assert_eq!(a.journal.projected_order(), 7);
+    assert_eq!(b.journal.projected_order(), 7);
+    coord_a.shutdown();
+    drop(coord_a);
+
+    // Crash after quorum (before any checkpoint) and reopen: committed floor AND read-view
+    // projection both recover immediately to 7.
+    let a = a.restart(1)?;
+    let b = b.restart(2)?;
+    assert_eq!(a.applier.replicated_log().committed_floor()?, 7);
+    assert_eq!(a.journal.projected_order(), 7);
+    assert_eq!(b.applier.replicated_log().committed_floor()?, 7);
+    assert_eq!(b.journal.projected_order(), 7);
+    Ok(())
+}
+
+/// Single-replica group commits an uncommitted earlier-term tail through the exact same `GJB1`
+/// leadership barrier with quorum of 1.
+#[test]
+fn single_replica_group_commits_earlier_term_tail_via_barrier_quorum_of_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let solo = Replica::create(dir.path(), 1)?;
+    solo.append(1, 1)?;
+    solo.append_with_commit(2, 1, 1)?;
+    assert_eq!(solo.applier.replicated_log().committed_floor()?, 1);
+    assert_eq!(solo.journal.projected_order(), 1);
+
+    solo.applier.promote_to_term(AuthorityTerm(2), 2)?;
+    let coord = solo.applier.assume_leadership(config(solo.id, 2), vec![])?;
+    assert_eq!(solo.applier.last_log(), LogCursor::new(AuthorityTerm(2), 3));
+    assert_eq!(coord.committed_order(), 3);
+    assert_eq!(solo.applier.replicated_log().committed_floor()?, 3);
+    assert_eq!(solo.journal.projected_order(), 3);
+    lead(&solo, &coord, 4, 2)?;
+    assert_eq!(coord.committed_order(), 4);
+    coord.shutdown();
     Ok(())
 }

@@ -83,6 +83,11 @@ impl ReplicaApplier {
     ) -> Result<Self> {
         let log = ReplicatedLog::new(group, replica, &runtime, catchup)?;
         state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
+        // Re-project any committed prefix already present in the archive after a restart before checkpoint.
+        let committed_floor = log.committed_floor()?.min(runtime.last_order());
+        if committed_floor > runtime.projected_order() {
+            log.commit_through(committed_floor)?;
+        }
         Ok(Self {
             group,
             replica,
@@ -171,6 +176,8 @@ impl ReplicaApplier {
     ///
     /// On success, `ReplMeta.current_term` is durably `new_term` with `voted_for = self`, any
     /// attached lower-term `QuorumCoordinator` is stepped down, and the durable order is returned.
+    /// Nothing is committed here: the held tail commits only through quorum on this term's
+    /// leadership barrier (see [`QuorumCoordinator::new`]).
     pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
         new_term.validate()?;
         let _guard = self.apply_lock.lock();
@@ -203,12 +210,6 @@ impl ReplicaApplier {
                 ));
             }
         }
-        let durable_term = AuthorityTerm(self.runtime.last_term());
-        if durable_order > 0 && durable_term > AuthorityTerm::ZERO {
-            self.state
-                .record_committed(new_term, durable_order, durable_term)?;
-        }
-        self.log.commit_through(durable_order)?;
         self.notify_step_down(new_term);
         Ok(durable_order)
     }

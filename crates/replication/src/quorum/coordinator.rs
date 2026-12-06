@@ -10,7 +10,8 @@ use super::{
 };
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
-    AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, quorum_size,
+    AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, ReplicatedBatch,
+    quorum_size,
 };
 use model::{Error, OrderedMutex, Result};
 #[allow(clippy::disallowed_types)]
@@ -36,9 +37,12 @@ pub struct QuorumCoordinator {
 impl QuorumCoordinator {
     /// Start a Tier 1 Primary coordinator and spawn `peers.len()` persistent peer-sender threads.
     ///
-    /// The leader's whole held log is committed on construction (it owns `config.term` and its
-    /// log is at least as up-to-date as a quorum's), archived, and projected before the first
-    /// new batch can be admitted.
+    /// The coordinator starts from the committed floor of its log, never from the held log end:
+    /// a leader only commits by counting replicas of an entry of its own term (Raft section
+    /// 5.4.2). When it holds an uncommitted tail it appends a leadership barrier in `config.term`
+    /// and replicates it; quorum on the barrier commits the tail before any new write. If that
+    /// quorum is not reached yet the tail stays uncommitted and invisible until the first write
+    /// of this term reaches quorum.
     pub fn new(
         config: QuorumConfig,
         peers: Vec<QuorumPeer>,
@@ -66,7 +70,10 @@ impl QuorumCoordinator {
             ));
         }
 
-        log.commit_through(initial_order)?;
+        let committed = log.committed_floor()?.min(initial_order);
+        if committed > 0 {
+            log.commit_through(committed)?;
+        }
 
         let quorum = quorum_size(1 + peers.len());
         let peer_tracks: Vec<Arc<PeerTrack>> = peers
@@ -93,7 +100,7 @@ impl QuorumCoordinator {
             storage: QuorumStorage { state, log },
             progress: QuorumProgress {
                 current_term: AtomicU64::new(meta.current_term.get()),
-                committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
+                committed_order: AtomicU64::new(committed),
                 stepped_down: AtomicBool::new(false),
                 fenced: AtomicBool::new(false),
             },
@@ -110,11 +117,45 @@ impl QuorumCoordinator {
 
         let handles = spawn_peer_workers(&shared, peers)?;
 
-        Ok(Arc::new(Self {
+        let coordinator = Arc::new(Self {
             shared,
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for quorum worker handles.
             workers: Mutex::new(handles),
-        }))
+        });
+        if committed < initial_order {
+            coordinator.commit_held_tail()?;
+        }
+        Ok(coordinator)
+    }
+
+    /// Append and replicate a leadership barrier so that quorum on it commits the held tail.
+    ///
+    /// Fails only when the barrier cannot be appended or committed locally, or a higher term
+    /// deposed this leader; a barrier still short of quorum is left for the next write.
+    fn commit_held_tail(&self) -> Result<()> {
+        let identity = &self.shared.identity;
+        let log = &self.shared.storage.log;
+        let (prev, barrier) = log.append_barrier(identity.term)?;
+        let order = barrier.order;
+        *self.shared.lifecycle.last_cursor.lock().map_err(|_| {
+            self.shared.fence_poisoned();
+            Error::OutcomeUnknown("quorum cursor lock poisoned".into())
+        })? = (order, identity.term);
+        let batch = ReplicatedBatch {
+            group: identity.group,
+            term: identity.term,
+            leader: identity.replica,
+            prev_order: prev.order,
+            prev_term: prev.term,
+            entry_term: identity.term,
+            leader_commit: self.committed_order(),
+            entries: vec![barrier],
+        };
+        match self.replicate_batch(batch) {
+            Ok(()) => log.commit_through(order).map(|_| ()),
+            Err(error) if self.shared.is_deposed() => Err(error),
+            Err(_) => Ok(()),
+        }
     }
 
     pub fn group(&self) -> ReplicaGroupId {

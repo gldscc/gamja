@@ -68,6 +68,8 @@ define_magics! {
     VolumeApprovalDecision => b"GJA1",
     /// Volume replicated approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
     VolumeApprovalReplicated => b"GJA2",
+    /// Volume replicated approval leadership barrier mutation (`crates/volume/src/journal/approval/replay/mod.rs`).
+    VolumeApprovalBarrier => b"GJB1",
 
     // --- KV storage encoding (crates/kv) ---
     /// Native KV namespace prefix (`crates/kv/src/encoding/mod.rs`).
@@ -327,7 +329,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 84);
+        assert_eq!(Magic::ALL.len(), 85);
     }
 
     #[test]

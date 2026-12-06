@@ -23,6 +23,8 @@ pub(super) const REPLICATED_HEADER: usize = 52;
 pub(super) const MAGIC: &[u8; 4] = &model::binary::Magic::VolumeApprovalDecision.as_4();
 pub(super) const REPLICATED_MAGIC: &[u8; 4] =
     &model::binary::Magic::VolumeApprovalReplicated.as_4();
+/// The whole mutation of a leadership barrier entry (see [`Decision::is_barrier`]).
+pub(super) const BARRIER: &[u8; 4] = &model::binary::Magic::VolumeApprovalBarrier.as_4();
 
 /// One pre-ordered replicated entry for deterministic follower application onto lane 0.
 pub struct ReplicatedRecord<'a> {
@@ -206,6 +208,15 @@ pub struct Decision<'a> {
 impl<'a> Decision<'a> {
     pub const HEADER_BYTES: usize = HEADER;
     pub const REPLICATED_HEADER_BYTES: usize = REPLICATED_HEADER;
+
+    /// Whether this is a leadership barrier: a replicated entry a new leader appends in its own
+    /// term so that quorum on it commits the earlier-term tail before it (Raft section 5.4.2).
+    ///
+    /// A barrier carries no mutation. The journal commits, ships, and checkpoints it like any
+    /// replicated entry but never hands it to a projection, recovery, or checkpoint callback.
+    pub fn is_barrier(&self) -> bool {
+        self.term != 0 && self.mutation == BARRIER
+    }
 
     pub fn decode(record: &'a Record) -> Result<Self> {
         let bytes = record.mutation();
