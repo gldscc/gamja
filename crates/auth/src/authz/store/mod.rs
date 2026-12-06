@@ -12,6 +12,7 @@ use super::types::{
     ActorAuthority, MAX_AUTHZ_RECORD_BYTES, NamespaceCounts, NamespaceRecord, UpsertNamespaceInput,
     validate_optional_text,
 };
+use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
 use contracts::{
     StateCondition, StateMutation, StateStore, StateValue,
     authz::{
@@ -30,7 +31,6 @@ pub(super) const NS_PREFIX: &str = "authz/v1/ns/";
 pub(super) const RESOURCE_S3_PREFIX: &str = "authz-resource/v1/s3/";
 const LEGACY_RBAC_POLICY_KEY: &str = "auth/v1/rbac/policy";
 const LEGACY_MAPPING_PREFIX: &str = "auth/v1/mapping/";
-pub(super) const MAX_CAS_RETRIES: usize = 8;
 
 /// Decode an 8-byte big-endian `u64` `authz/v1/epoch` record.
 pub fn decode_authz_epoch(bytes: &[u8]) -> Result<u64> {
@@ -183,17 +183,18 @@ impl AuthzStore {
     }
 
     pub(super) fn bump_epoch_alone(&self) -> Result<u64> {
-        for _ in 0..MAX_CAS_RETRIES {
-            let (next, mutn) = self.bump_epoch_mutation()?;
-            match self.authz.apply(&[mutn]) {
-                Ok(()) => return Ok(next),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz epoch CAS contention".into(),
-        ))
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz epoch CAS contention",
+            || {
+                let (next, mutn) = self.bump_epoch_mutation()?;
+                Ok(CasStep::Apply {
+                    changes: vec![mutn],
+                    output: next,
+                })
+            },
+        )
     }
 
     pub(super) fn effective_page_limit(&self, limit: usize) -> usize {
@@ -225,78 +226,79 @@ impl AuthzStore {
         let ckey = ns_counts_key(&input.namespace);
         let now = now_secs();
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let existing =
-                self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz namespace CAS contention",
+            || {
+                let existing =
+                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
-            if let Some((mut prev, prev_raw)) = existing {
-                if !actor.is_root_admin && prev.boundary_policy_json != input.boundary_policy_json {
-                    return Err(Error::Unauthorized);
+                if let Some((mut prev, prev_raw)) = existing {
+                    if !actor.is_root_admin
+                        && prev.boundary_policy_json != input.boundary_policy_json
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    prev.display_name = input.display_name.clone();
+                    prev.description = input.description.clone();
+                    prev.boundary_policy_json = input.boundary_policy_json.clone();
+                    prev.updated_at = now;
+                    return Ok(CasStep::Apply {
+                        changes: vec![
+                            StateMutation {
+                                key: nkey.clone(),
+                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                value: Some(encode_json(&prev)?),
+                            },
+                            epoch_mut,
+                        ],
+                        output: (prev, next_epoch),
+                    });
                 }
-                prev.display_name = input.display_name.clone();
-                prev.description = input.description.clone();
-                prev.boundary_policy_json = input.boundary_policy_json.clone();
-                prev.updated_at = now;
-                let changes = [
-                    StateMutation {
-                        key: nkey.clone(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                        value: Some(encode_json(&prev)?),
-                    },
-                    epoch_mut,
-                ];
-                match self.authz.apply(&changes) {
-                    Ok(()) => return Ok((prev, next_epoch)),
-                    Err(Error::Conflict(_)) => continue,
-                    Err(err) => return Err(err),
-                }
-            }
 
-            let (ns_count, count_raw) = load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
-            if self.quotas.max_namespaces > 0 && ns_count >= self.quotas.max_namespaces {
-                return Err(Error::ResourceExhausted(
-                    "authz namespace quota exceeded".into(),
-                ));
-            }
-            let next_count = ns_count
-                .checked_add(1)
-                .ok_or_else(|| Error::Corruption("namespace counter overflow".into()))?;
-            let record = NamespaceRecord {
-                namespace: input.namespace.clone(),
-                display_name: input.display_name.clone(),
-                description: input.description.clone(),
-                boundary_policy_json: input.boundary_policy_json.clone(),
-                created_at: now,
-                updated_at: now,
-            };
-            let changes = [
-                StateMutation {
-                    key: AUTHZ_NS_COUNT_KEY.to_owned(),
-                    condition: condition_for(count_raw.as_ref()),
-                    value: Some(next_count.to_be_bytes().to_vec()),
-                },
-                StateMutation {
-                    key: nkey.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(encode_json(&record)?),
-                },
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(encode_json(&NamespaceCounts::default())?),
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok((record, next_epoch)),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz namespace CAS contention".into(),
-        ))
+                let (ns_count, count_raw) =
+                    load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
+                if self.quotas.max_namespaces > 0 && ns_count >= self.quotas.max_namespaces {
+                    return Err(Error::ResourceExhausted(
+                        "authz namespace quota exceeded".into(),
+                    ));
+                }
+                let next_count = ns_count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corruption("namespace counter overflow".into()))?;
+                let record = NamespaceRecord {
+                    namespace: input.namespace.clone(),
+                    display_name: input.display_name.clone(),
+                    description: input.description.clone(),
+                    boundary_policy_json: input.boundary_policy_json.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: AUTHZ_NS_COUNT_KEY.to_owned(),
+                            condition: condition_for(count_raw.as_ref()),
+                            value: Some(next_count.to_be_bytes().to_vec()),
+                        },
+                        StateMutation {
+                            key: nkey.clone(),
+                            condition: StateCondition::Missing,
+                            value: Some(encode_json(&record)?),
+                        },
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Missing,
+                            value: Some(encode_json(&NamespaceCounts::default())?),
+                        },
+                        epoch_mut,
+                    ],
+                    output: (record, next_epoch),
+                })
+            },
+        )
     }
 
     /// Root-only helper to set or clear a namespace boundary policy (`authz/v1/ns/<ns>`).
@@ -315,32 +317,32 @@ impl AuthzStore {
         }
         let nkey = ns_key(namespace);
         let now = now_secs();
-        for _ in 0..MAX_CAS_RETRIES {
-            let Some((mut record, raw)) =
-                self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            record.boundary_policy_json = boundary_policy_json.clone();
-            record.updated_at = now;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
-            let changes = [
-                StateMutation {
-                    key: nkey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                    value: Some(encode_json(&record)?),
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok((record, next_epoch)),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz boundary CAS contention".into(),
-        ))
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz boundary CAS contention",
+            || {
+                let Some((mut record, raw)) =
+                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                record.boundary_policy_json = boundary_policy_json.clone();
+                record.updated_at = now;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: nkey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                            value: Some(encode_json(&record)?),
+                        },
+                        epoch_mut,
+                    ],
+                    output: (record, next_epoch),
+                })
+            },
+        )
     }
 
     pub fn get_namespace(&self, ns: &str) -> Result<Option<NamespaceRecord>> {
@@ -362,52 +364,52 @@ impl AuthzStore {
         let nkey = ns_key(ns);
         let ckey = ns_counts_key(ns);
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let Some((_, ns_raw)) =
-                self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            let (counts, counts_raw) = self
-                .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
-                .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
-            if counts.policies > 0 || counts.roles > 0 {
-                return Err(Error::Conflict(
-                    "namespace still contains policies or roles".into(),
-                ));
-            }
-            let (ns_count, ns_count_raw) =
-                load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
-            let next_count = ns_count
-                .checked_sub(1)
-                .ok_or_else(|| Error::Corruption("namespace counter underflow".into()))?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
-            let changes = [
-                StateMutation {
-                    key: AUTHZ_NS_COUNT_KEY.to_owned(),
-                    condition: condition_for(ns_count_raw.as_ref()),
-                    value: Some(next_count.to_be_bytes().to_vec()),
-                },
-                StateMutation {
-                    key: nkey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&ns_raw)),
-                    value: None,
-                },
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    value: None,
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok(next_epoch),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz namespace delete contention".into(),
-        ))
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz namespace delete contention",
+            || {
+                let Some((_, ns_raw)) =
+                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                let (counts, counts_raw) = self
+                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
+                if counts.policies > 0 || counts.roles > 0 {
+                    return Err(Error::Conflict(
+                        "namespace still contains policies or roles".into(),
+                    ));
+                }
+                let (ns_count, ns_count_raw) =
+                    load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
+                let next_count = ns_count
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::Corruption("namespace counter underflow".into()))?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: AUTHZ_NS_COUNT_KEY.to_owned(),
+                            condition: condition_for(ns_count_raw.as_ref()),
+                            value: Some(next_count.to_be_bytes().to_vec()),
+                        },
+                        StateMutation {
+                            key: nkey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&ns_raw)),
+                            value: None,
+                        },
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            value: None,
+                        },
+                        epoch_mut,
+                    ],
+                    output: next_epoch,
+                })
+            },
+        )
     }
 }

@@ -27,15 +27,18 @@ impl Attempts {
     }
     pub fn check(&mut self, ip: IpAddr) -> Result<()> {
         let now = Instant::now();
-        if !self.entries.contains_key(&ip)
-            && self.entries.len() >= self.capacity
-            && let Some(key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, a)| a.last)
-                .map(|(ip, _)| *ip)
-        {
-            self.entries.remove(&key);
+        if !self.entries.contains_key(&ip) && self.entries.len() >= self.capacity {
+            let window = self.window;
+            self.entries.retain(|_, a| a.start.elapsed() < window);
+            if self.entries.len() >= self.capacity
+                && let Some(key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, a)| a.last)
+                    .map(|(ip, _)| *ip)
+            {
+                self.entries.remove(&key);
+            }
         }
         let attempt = self.entries.entry(ip).or_insert(Attempt {
             start: now,

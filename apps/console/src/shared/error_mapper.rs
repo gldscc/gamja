@@ -1,7 +1,7 @@
 //! Shared HTTP status and JSON/text error mapping for `gamja-console`.
 
 use super::http::{BoxBody, boxed_text};
-use http::{Response, StatusCode};
+use http::Response;
 use model::Error;
 
 /// Error type for IAM- and tenant-scoped user-space HTTP API operations.
@@ -36,28 +36,6 @@ impl ConsoleErrorMapper {
         match err {
             UserApiError::Forbidden(msg) => boxed_text(403, msg),
             UserApiError::Core(core) => Self::to_response(core),
-        }
-    }
-
-    pub(crate) fn map_authority_status(status: StatusCode) -> ApiResult<()> {
-        match status {
-            StatusCode::OK | StatusCode::ACCEPTED | StatusCode::CREATED => Ok(()),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                Err(UserApiError::Forbidden("operation denied by authority"))
-            }
-            StatusCode::BAD_REQUEST => {
-                Err(Error::InvalidArgument("authority rejected invalid request".into()).into())
-            }
-            StatusCode::NOT_FOUND => Err(Error::NotFound.into()),
-            StatusCode::CONFLICT => Err(Error::Conflict("storage conflict".into()).into()),
-            StatusCode::TOO_MANY_REQUESTS => {
-                Err(Error::ResourceExhausted("authority rate limited".into()).into())
-            }
-            _ => Err(Error::backend_message(format!(
-                "authority returned HTTP {}",
-                status.as_u16()
-            ))
-            .into()),
         }
     }
 }

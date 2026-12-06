@@ -10,14 +10,14 @@ use crate::{
 };
 use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
 use model::{Error, Result};
+use pool::OfflinePool;
 use serde_json::json;
 use std::sync::Arc;
 use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
-use volume::Store;
 
 pub(super) enum ShieldTarget<'a> {
     Remote(RemoteTarget<'a>),
-    Local(Arc<Store>),
+    Local(Arc<OfflinePool>),
 }
 
 pub(super) enum RemoteTarget<'a> {

@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+use contracts::events::mask_secret;
 use http::StatusCode;
 
 /// Test-only in-memory External Auth persistence strategy.

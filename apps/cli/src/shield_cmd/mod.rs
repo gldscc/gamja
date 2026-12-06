@@ -90,7 +90,7 @@ fn cmd_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::status(target, out_fmt),
-        ShieldTarget::Local(store) => present_status(out_fmt, &local::local_status(&store)?),
+        ShieldTarget::Local(pool) => present_status(out_fmt, &local::local_status(pool.pool())?),
     }
 }
 
@@ -99,12 +99,12 @@ fn cmd_policy(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::policy(target, &updates, out_fmt),
-        ShieldTarget::Local(store) => {
-            let mut policy = local::local_policy(&store)?;
+        ShieldTarget::Local(pool) => {
+            let mut policy = local::local_policy(pool.pool())?;
             if updates.has_any() {
                 updates.apply_to(&mut policy);
                 policy.validate()?;
-                local::local_save_policy(&store, &policy)?;
+                local::local_save_policy(pool.pool(), &policy)?;
             }
             present_policy(out_fmt, &policy)
         }
@@ -116,7 +116,7 @@ fn cmd_worm_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::worm_list(target, out_fmt),
-        ShieldTarget::Local(store) => local::local_worm_list(store, out_fmt),
+        ShieldTarget::Local(pool) => local::local_worm_list(pool.pool(), out_fmt),
     }
 }
 
@@ -125,7 +125,7 @@ fn cmd_quarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::quarantine(target, &req, out_fmt),
-        ShieldTarget::Local(store) => out_fmt.present(&local::local_quarantine(&store, &req)?),
+        ShieldTarget::Local(pool) => out_fmt.present(&local::local_quarantine(pool.pool(), &req)?),
     }
 }
 
@@ -134,8 +134,8 @@ fn cmd_unquarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputFor
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::unquarantine(target, &principal_id, &req, out_fmt),
-        ShieldTarget::Local(store) => {
-            local::local_unquarantine_present(&store, &principal_id, out_fmt)
+        ShieldTarget::Local(pool) => {
+            local::local_unquarantine_present(pool.pool(), &principal_id, out_fmt)
         }
     }
 }
@@ -145,8 +145,8 @@ fn cmd_worm_seal(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::worm_seal(target, &req, out_fmt),
-        ShieldTarget::Local(store) => {
-            local::local_worm_seal(store, req, ts, conn.operator_actor(), out_fmt)
+        ShieldTarget::Local(pool) => {
+            local::local_worm_seal(pool.pool(), req, ts, conn.operator_actor(), out_fmt)
         }
     }
 }
@@ -156,7 +156,7 @@ fn cmd_worm_restore(conn: &ConnectionFlags, args: &[OsString], format: OutputFor
     let out_fmt = effective_output_format(bf.json_flag, format);
     match resolve_target(conn, &bf)? {
         ShieldTarget::Remote(target) => remote::worm_restore(target, &req, out_fmt),
-        ShieldTarget::Local(store) => local::local_worm_restore(store, &req.lock_id, out_fmt),
+        ShieldTarget::Local(pool) => local::local_worm_restore(pool.pool(), &req.lock_id, out_fmt),
     }
 }
 

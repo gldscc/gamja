@@ -21,31 +21,37 @@ impl Authority {
                     break;
                 }
                 scanned += 1;
-                for _ in 0..2 {
-                    let Some((mut record, raw)) =
-                        self.json::<ServiceAccountRecord>(key.clone()).await?
-                    else {
-                        break;
-                    };
-                    if record.revoked
-                        || record.owner_identity.provider == IdentityProvider::Local
-                        || !crate::scim::matches_scim_user(user, &record.owner_identity)
-                    {
-                        break;
-                    }
-                    record.revoked = true;
-                    match self
-                        .apply(vec![StateMutation {
-                            key: key.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                            value: Some(records::encode(&record)?),
-                        }])
-                        .await
-                    {
-                        Ok(()) => break,
-                        Err(Error::Conflict(_)) => continue,
-                        Err(err) => return Err(err),
-                    }
+                match crate::cas::cas_mutate_authority(
+                    self,
+                    2,
+                    "service account scim revocation CAS contention",
+                    || async {
+                        let Some((mut record, raw)) =
+                            self.json::<ServiceAccountRecord>(key.clone()).await?
+                        else {
+                            return Ok(crate::cas::CasStep::Done(()));
+                        };
+                        if record.revoked
+                            || record.owner_identity.provider == IdentityProvider::Local
+                            || !crate::scim::matches_scim_user(user, &record.owner_identity)
+                        {
+                            return Ok(crate::cas::CasStep::Done(()));
+                        }
+                        record.revoked = true;
+                        Ok(crate::cas::CasStep::Apply {
+                            changes: vec![StateMutation {
+                                key: key.clone(),
+                                condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                                value: Some(records::encode(&record)?),
+                            }],
+                            output: (),
+                        })
+                    },
+                )
+                .await
+                {
+                    Ok(()) | Err(Error::ResourceExhausted(_)) => {}
+                    Err(err) => return Err(err),
                 }
             }
             if page.next_cursor.is_none() || scanned >= max_items {

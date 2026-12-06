@@ -2,10 +2,11 @@
 
 use crate::{
     ArgCursor,
-    http_client::{console_login, http_post_json, origin_of},
+    http_client::CliSessionClient,
     output::{OutputFormat, print_json_bytes},
     remote::ConnectionFlags,
 };
+use contracts::SecretString;
 use model::{Error, Result};
 use serde_json::json;
 use std::{env, ffi::OsString, time::Duration};
@@ -58,35 +59,24 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let timeout = Duration::from_secs(30);
 
     let (ask_url, resp) = if let Some(autopilot) = autopilot_url {
-        let origin = origin_of(&autopilot)?;
-        let url = format!("{origin}/v1/autopilot/ask");
-        let auth_header = bearer_token.map(|tok| format!("Bearer {tok}"));
-        let mut headers: Vec<(&str, &str)> = Vec::new();
-        if let Some(auth) = auth_header.as_deref() {
-            headers.push(("Authorization", auth));
-        }
-        let resp = http_post_json(&url, &headers, &json!({ "question": question }), timeout)?;
+        let client = CliSessionClient::builder(autopilot)
+            .bearer_token(bearer_token)
+            .timeout(timeout)
+            .build()?;
+        let resp = client.post_json("/v1/autopilot/ask", &json!({ "question": question }))?;
         ("gamja-autopilot", resp)
     } else if let Some(console) = console_url {
-        let origin = origin_of(&console)?;
-        if cookie.is_none()
-            && let (Some(u), Some(p)) = (user_arg.as_deref(), pass_arg.as_deref())
-        {
-            let sess = console_login(&origin, u, p, timeout)?;
-            cookie = sess.cookie;
-            if csrf.is_none() {
-                csrf = sess.csrf_token;
-            }
-        }
-        let mut headers: Vec<(&str, &str)> = vec![("Origin", &origin)];
-        if let Some(c) = cookie.as_deref() {
-            headers.push(("Cookie", c));
-        }
-        if let Some(t) = csrf.as_deref() {
-            headers.push(("X-CSRF-Token", t));
-        }
-        let url = format!("{origin}/console/api/autopilot/ask");
-        let resp = http_post_json(&url, &headers, &json!({ "question": question }), timeout)?;
+        let client = CliSessionClient::builder(console)
+            .cookie(cookie)
+            .csrf_token(csrf)
+            .username(user_arg)
+            .password(pass_arg.map(SecretString::new))
+            .timeout(timeout)
+            .build()?;
+        let resp = client.post_json(
+            "/console/api/autopilot/ask",
+            &json!({ "question": question }),
+        )?;
         ("console autopilot", resp)
     } else {
         return Err(Error::InvalidArgument(

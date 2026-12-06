@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::{
-    auth_gate::{ct_eq, glob_match, request_cookie, verify_mutation_csrf, verify_mutation_origin},
+    auth_gate::{ct_eq, glob_match, request_cookie},
     error_mapper::{ConsoleErrorMapper as M, UserApiError},
     http::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
@@ -171,19 +171,6 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
         forb.status() == S::FORBIDDEN
             && forb.headers().get("x-frame-options") == Some(&HeaderValue::from_static("DENY"))
             && M::user_to_response(&UserApiError::Core(Error::NotFound)).status() == S::NOT_FOUND
-            && M::map_authority_status(S::OK).is_ok()
-            && matches!(
-                M::map_authority_status(S::FORBIDDEN),
-                Err(UserApiError::Forbidden(_))
-            )
-            && matches!(
-                M::map_authority_status(S::NOT_FOUND),
-                Err(UserApiError::Core(Error::NotFound))
-            )
-            && matches!(
-                M::map_authority_status(S::TOO_MANY_REQUESTS),
-                Err(UserApiError::Core(Error::ResourceExhausted(_)))
-            )
     );
 
     let p = parse_query("since_seq=42&limit=25&bucket=logs&empty=");
@@ -215,13 +202,29 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
     ] {
         hdr.insert(k, HeaderValue::from_static(v));
     }
+    let ok_guard = auth::http::front_door::CsrfOriginGuard::new("https://console.local").unwrap();
+    let evil_guard = auth::http::front_door::CsrfOriginGuard::new("https://evil.local").unwrap();
     assert!(
         request_cookie(&hdr, "gamja_session").as_deref() == Some("tok123")
-            && verify_mutation_origin(&Method::POST, &hdr, "https://console.local").is_ok()
-            && verify_mutation_origin(&Method::POST, &hdr, "https://evil.local").is_err()
-            && verify_mutation_origin(&Method::GET, &hdr, "https://evil.local").is_ok()
-            && verify_mutation_csrf(&Method::POST, &hdr, "csrf-abc").is_ok()
-            && verify_mutation_csrf(&Method::POST, &hdr, "bad").is_err()
+            && ok_guard.verify_mutation_origin(&Method::POST, &hdr).is_ok()
+            && evil_guard
+                .verify_mutation_origin(&Method::POST, &hdr)
+                .is_err()
+            && evil_guard
+                .verify_mutation_origin(&Method::GET, &hdr)
+                .is_ok()
+            && auth::http::front_door::CsrfOriginGuard::verify_mutation_csrf(
+                &Method::POST,
+                &hdr,
+                "csrf-abc"
+            )
+            .is_ok()
+            && auth::http::front_door::CsrfOriginGuard::verify_mutation_csrf(
+                &Method::POST,
+                &hdr,
+                "bad"
+            )
+            .is_err()
             && ct_eq(b"secret", b"secret")
             && !ct_eq(b"secret", b"secrex")
             && glob_match("app-*", "app-dev")

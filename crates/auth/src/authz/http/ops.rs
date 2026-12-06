@@ -352,22 +352,23 @@ impl Authority {
         wire::json(&res)
     }
 
-    pub(super) async fn exec_capabilities(
+    async fn eval_capabilities_for_caller(
         &self,
-        caller: CallerAuth,
-        body: HttpCapabilitiesBody,
-    ) -> Result<Response<Full<Bytes>>> {
-        if let Some(ref role_arn) = body.role_arn
+        caller: &CallerAuth,
+        role_arn: Option<&str>,
+        checks: Vec<(String, String)>,
+    ) -> Result<Vec<crate::authz::CapabilityResult>> {
+        if let Some(ra) = role_arn
             && let Some(ref cp) = caller.principal
         {
             let authorizer = self.authorizer().clone();
             let cp_owned = cp.clone();
-            let ra = role_arn.clone();
+            let ra_owned = ra.to_owned();
             let allowed = self
                 .run_authz_blocking(move || {
                     authorizer.authorize(
                         &cp_owned,
-                        &AuthzRequest::new("iam:SimulatePrincipalPolicy", &ra),
+                        &AuthzRequest::new("iam:SimulatePrincipalPolicy", &ra_owned),
                     )
                 })
                 .await?;
@@ -377,24 +378,55 @@ impl Authority {
         }
         let target_principal = resolve_target_principal(
             caller.principal.as_ref(),
-            body.role_arn.as_deref(),
+            role_arn,
             None,
             None,
             BTreeMap::new(),
             BTreeMap::new(),
         )?;
         let authorizer = self.authorizer().clone();
-        let checks = body.checks;
+        self.run_authz_blocking(move || {
+            let reqs: Vec<AuthzRequest<'_>> = checks
+                .iter()
+                .map(|(action, resource)| AuthzRequest::new(action, resource))
+                .collect();
+            authorizer.capabilities(&target_principal, &reqs)
+        })
+        .await
+    }
+
+    pub(super) async fn exec_capabilities(
+        &self,
+        caller: CallerAuth,
+        body: HttpCapabilitiesBody,
+    ) -> Result<Response<Full<Bytes>>> {
+        let checks = body
+            .checks
+            .into_iter()
+            .map(|c| (c.action, c.resource))
+            .collect();
         let results = self
-            .run_authz_blocking(move || {
-                let reqs: Vec<AuthzRequest<'_>> = checks
-                    .iter()
-                    .map(|c| AuthzRequest::new(&c.action, &c.resource))
-                    .collect();
-                authorizer.capabilities(&target_principal, &reqs)
-            })
+            .eval_capabilities_for_caller(&caller, body.role_arn.as_deref(), checks)
             .await?;
         wire::json(&serde_json::json!({ "results": results }))
+    }
+
+    /// Evaluate `(action, resource)` checks directly in-process for a cookie-authenticated session.
+    pub async fn evaluate_session_capabilities(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+        role_arn: Option<&str>,
+        checks: &[(String, String)],
+    ) -> Result<Vec<bool>> {
+        let _permit = self.enter()?;
+        let caller = self
+            .authorize_authz_route_authenticated(cookie, csrf)
+            .await?;
+        let results = self
+            .eval_capabilities_for_caller(&caller, role_arn, checks.to_vec())
+            .await?;
+        Ok(results.into_iter().map(|r| r.decision.is_allow()).collect())
     }
 
     pub(crate) async fn run_authz_blocking<T: Send + 'static>(

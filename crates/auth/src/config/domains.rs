@@ -66,15 +66,20 @@ impl AuthNetworkConfig {
     }
 
     pub fn trusts_proxy(&self, peer: IpAddr) -> bool {
-        trusts_proxy_peer(&self.trusted_proxy_ips, &self.trusted_proxy_cidrs, peer)
+        crate::http::front_door::TrustedProxy::trusts_peer_slices(
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            peer,
+        )
     }
 
     pub fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        if self.trusts_proxy(peer) {
-            forwarded_proto == Some("https")
-        } else {
-            peer.is_loopback()
-        }
+        crate::http::front_door::TrustedProxy::accepts_transport_for(
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            peer,
+            forwarded_proto,
+        )
     }
 }
 
@@ -231,17 +236,6 @@ pub(super) fn validate_auth_identity_providers(
     }
     scim.validate()?;
     Ok(())
-}
-
-pub(super) fn trusts_proxy_peer(
-    trusted_proxy_ips: &[IpAddr],
-    trusted_proxy_cidrs: &[ipnet::IpNet],
-    peer: IpAddr,
-) -> bool {
-    trusted_proxy_ips.contains(&peer)
-        || trusted_proxy_cidrs
-            .iter()
-            .any(|network| network.contains(&peer))
 }
 
 pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {

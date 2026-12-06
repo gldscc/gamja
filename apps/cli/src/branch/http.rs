@@ -1,13 +1,9 @@
 //! Console HTTP & local `BranchStore` backend helpers for `gamja branch`.
 
-use crate::{
-    ArgCursor,
-    http_client::{console_login, http_post_json, http_request, origin_of},
-    output::env_non_empty,
-};
+use crate::{ArgCursor, http_client::CliSessionClient, output::env_non_empty};
 use contracts::{secret::REDACTED, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
-use pool::{blob::NativeBlob, branch::BranchStore, projection::ProjectionStore};
+use pool::{OfflinePool, branch::BranchStore, projection::ProjectionStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -16,7 +12,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use volume::{Limits, Store, device::Group};
+use volume::Limits;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,19 +22,16 @@ struct LocalDevicesConfig {
 }
 
 pub(crate) struct ConsoleEndpoint {
-    pub origin: String,
+    pub client: CliSessionClient,
     pub prefix: &'static str,
-    pub cookie: Option<String>,
-    pub csrf: Option<String>,
 }
 
 impl fmt::Debug for ConsoleEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConsoleEndpoint")
-            .field("origin", &self.origin)
+            .field("origin", &self.client.origin())
             .field("prefix", &self.prefix)
-            .field("cookie", &self.cookie.as_ref().map(|_| REDACTED))
-            .field("csrf", &self.csrf.as_ref().map(|_| REDACTED))
+            .field("client", &self.client)
             .finish()
     }
 }
@@ -46,23 +39,14 @@ impl fmt::Debug for ConsoleEndpoint {
 impl ConsoleEndpoint {
     pub(crate) fn get(&self, suffix: &str) -> Result<Value> {
         let path = format!("{}{suffix}", self.prefix);
-        console_get(
-            &self.origin,
-            &path,
-            self.cookie.as_deref(),
-            self.csrf.as_deref(),
-        )
+        let resp = self.client.get(&path)?;
+        parse_console_http_reply(resp.status, &resp.body)
     }
 
     pub(crate) fn post<T: Serialize>(&self, suffix: &str, payload: &T) -> Result<Value> {
         let path = format!("{}{suffix}", self.prefix);
-        console_post(
-            &self.origin,
-            &path,
-            self.cookie.as_deref(),
-            self.csrf.as_deref(),
-            payload,
-        )
+        let resp = self.client.post_json(&path, payload)?;
+        parse_console_http_reply(resp.status, &resp.body)
     }
 }
 
@@ -162,17 +146,19 @@ impl BackendFlags {
         }
     }
 
-    fn open_local_store(&self) -> Result<Option<Arc<Store>>> {
-        if let Some(img) = &self.image_path {
-            let group = Group::open(std::slice::from_ref(img))?;
-            return Ok(Some(Arc::new(Store::new(group, Limits::default())?)));
-        }
-        if let Some(cfg_path) = &self.config_path {
-            let devices = read_devices_from_toml(cfg_path)?;
-            let group = Group::open(&devices)?;
-            return Ok(Some(Arc::new(Store::new(group, Limits::default())?)));
-        }
-        Ok(None)
+    fn open_local_pool(&self) -> Result<Option<Arc<OfflinePool>>> {
+        let paths = if let Some(img) = &self.image_path {
+            vec![img.clone()]
+        } else if let Some(cfg_path) = &self.config_path {
+            read_devices_from_toml(cfg_path)?
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(OfflinePool::open(
+            &paths,
+            None,
+            Limits::default(),
+        )?)))
     }
 
     fn open_console(
@@ -183,39 +169,24 @@ impl BackendFlags {
         let Some(console) = &self.console_url else {
             return Err(Error::InvalidArgument(missing_err.into()));
         };
-        let origin = origin_of(console)?;
-        let mut cookie = self.cookie.clone();
-        let mut csrf = self.csrf.clone();
-        if cookie.is_none()
-            && let (Some(u), Some(p)) = (
-                self.username.as_deref(),
-                self.password
-                    .as_ref()
-                    .map(contracts::SecretString::expose_secret),
-            )
-        {
-            let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
-            cookie = sess.cookie;
-            if csrf.is_none() {
-                csrf = sess.csrf_token;
-            }
-        }
-        Ok(ConsoleEndpoint {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        })
+        let client = CliSessionClient::builder(console)
+            .cookie(self.cookie.clone())
+            .csrf_token(self.csrf.clone())
+            .username(self.username.clone())
+            .password(self.password.clone())
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(ConsoleEndpoint { client, prefix })
     }
 
     fn open_target<L>(
         &self,
         prefix: &'static str,
         missing_err: &'static str,
-        build_local: impl FnOnce(Arc<Store>) -> Result<L>,
+        build_local: impl FnOnce(Arc<OfflinePool>) -> Result<L>,
     ) -> Result<CliTarget<L>> {
-        if let Some(store) = self.open_local_store()? {
-            return Ok(CliTarget::Local(build_local(store)?));
+        if let Some(pool) = self.open_local_pool()? {
+            return Ok(CliTarget::Local(build_local(pool)?));
         }
         Ok(CliTarget::Console(self.open_console(prefix, missing_err)?))
     }
@@ -229,7 +200,7 @@ impl BackendFlags {
         self.open_target(
             prefix,
             "branch command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
-            |store| Ok(BranchStore::new(store)),
+            |pool| Ok(BranchStore::new(pool.raw_store())),
         )
     }
 
@@ -242,14 +213,11 @@ impl BackendFlags {
         self.open_target(
             prefix,
             "mount command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
-            |store| {
-                let blob = Arc::new(NativeBlob::initialize(Arc::clone(&store))?);
-                Ok(ProjectionStore::new(store, blob))
-            },
+            |pool| Ok(pool.projection_store()),
         )
     }
 
-    pub(crate) fn open_rag_backend(&self) -> Result<CliTarget<Arc<Store>>> {
+    pub(crate) fn open_rag_backend(&self) -> Result<CliTarget<Arc<OfflinePool>>> {
         let prefix = if self.user_space {
             "/console/api/user/autorag"
         } else {
@@ -262,50 +230,13 @@ impl BackendFlags {
         )
     }
 
-    pub(crate) fn open_shield_backend(&self) -> Result<CliTarget<Arc<Store>>> {
+    pub(crate) fn open_shield_backend(&self) -> Result<CliTarget<Arc<OfflinePool>>> {
         self.open_target(
             "/console/api/admin/shield",
             "shield command requires --controller <url> --pki-dir <dir>, --console <url>, --config <storage.toml>, or --image <pool.img>",
             Ok,
         )
     }
-}
-
-fn console_get(
-    origin: &str,
-    path: &str,
-    cookie: Option<&str>,
-    csrf: Option<&str>,
-) -> Result<Value> {
-    let url = format!("{origin}{path}");
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if let Some(c) = cookie {
-        headers.push(("Cookie", c));
-    }
-    if let Some(t) = csrf {
-        headers.push(("X-CSRF-Token", t));
-    }
-    let resp = http_request("GET", &url, &headers, &[], Duration::from_secs(10))?;
-    parse_console_http_reply(resp.status, &resp.body)
-}
-
-fn console_post<T: Serialize>(
-    origin: &str,
-    path: &str,
-    cookie: Option<&str>,
-    csrf: Option<&str>,
-    payload: &T,
-) -> Result<Value> {
-    let url = format!("{origin}{path}");
-    let mut headers: Vec<(&str, &str)> = vec![("Origin", origin)];
-    if let Some(c) = cookie {
-        headers.push(("Cookie", c));
-    }
-    if let Some(t) = csrf {
-        headers.push(("X-CSRF-Token", t));
-    }
-    let resp = http_post_json(&url, &headers, payload, Duration::from_secs(10))?;
-    parse_console_http_reply(resp.status, &resp.body)
 }
 
 fn parse_console_http_reply(status: u16, body: &[u8]) -> Result<Value> {
@@ -388,7 +319,7 @@ mod tests {
         let CliTarget::Console(ep) = flags.open_backend().unwrap() else {
             panic!("expected Console target");
         };
-        assert_eq!(ep.origin, "https://console.example.test");
+        assert_eq!(ep.client.origin(), "https://console.example.test");
         assert_eq!(ep.prefix, "/console/api/admin/branches");
         let ep_dbg = format!("{ep:?}");
         assert!(ep_dbg.contains(REDACTED));

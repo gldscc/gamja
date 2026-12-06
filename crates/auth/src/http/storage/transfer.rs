@@ -56,10 +56,7 @@ impl Authority {
         };
         if !self.config.accepts_transport(
             peer,
-            request
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok()),
+            crate::http::front_door::single_header(request.headers(), "x-forwarded-proto"),
         ) {
             return boxed(text(403, "untrusted transport"));
         }

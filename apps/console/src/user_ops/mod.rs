@@ -22,26 +22,14 @@ use crate::{
     branch_ops::BranchCatalogService,
     ops_proxy::OpsProxyService,
     projection_ops::ProjectionCatalogService,
-    shared::error_mapper::ConsoleErrorMapper,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
 use auth::Authority;
-use bytes::Bytes;
 use contracts::StateStore;
-use http::{HeaderValue, Method, Request, StatusCode};
-use http_body_util::Full;
-use model::{Error, Result};
+use model::Result;
 use serde::Serialize;
-use serde_json::Value;
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-    time::Duration,
-};
-
-const MAX_AUTHORITY_REPLY_BYTES: usize = 512 * 1024;
-const AUTHORITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UserEndpointsResponse {
@@ -177,106 +165,18 @@ impl UserOpsService {
     ) -> ApiResult<Vec<bool>> {
         crate::shared::auth_gate::authorize_batch(&self.authority, auth, checks).await
     }
-
-    pub(crate) async fn delegate_authority_post(
-        &self,
-        auth: &crate::router::user::UserHttpAuth,
-        path: &str,
-        payload: &Value,
-    ) -> ApiResult<Value> {
-        let body = serde_json::to_vec(payload).map_err(Error::backend)?;
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::COOKIE,
-                format!("gamja_session={}", auth.cookie),
-            )
-            .header("origin", self.public_origin.as_str())
-            .header("x-csrf-token", auth.csrf_token.as_str())
-            .body(Full::new(Bytes::from(body)))
-            .map_err(Error::backend)?;
-        req.headers_mut()
-            .insert(http::header::HOST, HeaderValue::from_static("127.0.0.1"));
-        if self.public_origin.starts_with("https://") {
-            req.headers_mut()
-                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        }
-
-        let resp = tokio::time::timeout(
-            AUTHORITY_REQUEST_TIMEOUT,
-            self.authority
-                .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        )
-        .await
-        // The in-process authority may already have applied the command when
-        // the deadline drops it, so a timeout is an unknown outcome, not a
-        // retryable capacity error.
-        .map_err(|_| Error::OutcomeUnknown("authority request timed out".into()))?;
-        let status = resp.status();
-        let body =
-            streaming::http::collect_limited_body(resp.into_body(), MAX_AUTHORITY_REPLY_BYTES)
-                .await;
-        authority_command_reply(status, body)
-    }
-}
-
-/// Decide the result of a delegated authority command from its reply.
-///
-/// A rejection status is final whatever its body. Once the authority accepted
-/// and acted on the command, a reply that cannot be read leaves the caller
-/// without its result, so the outcome is reported as unknown rather than as a
-/// retryable or definite failure.
-fn authority_command_reply(
-    status: StatusCode,
-    body: std::result::Result<Bytes, streaming::http::BodyReadError>,
-) -> ApiResult<Value> {
-    ConsoleErrorMapper::map_authority_status(status)?;
-    let bytes = body.map_err(|err| Error::OutcomeUnknown(err.message().into()))?;
-    if bytes.is_empty() {
-        Ok(serde_json::json!({ "ok": true }))
-    } else {
-        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({ "ok": true })))
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    #[test]
-    fn authority_command_reply_never_turns_a_lost_reply_into_a_definite_failure() {
-        use streaming::http::BodyReadError;
-        for lost in [BodyReadError::TooLarge, BodyReadError::StreamFailed] {
-            assert!(matches!(
-                authority_command_reply(StatusCode::OK, Err(lost)),
-                Err(UserApiError::Core(Error::OutcomeUnknown(_)))
-            ));
-        }
-        assert!(matches!(
-            authority_command_reply(StatusCode::CONFLICT, Err(BodyReadError::TooLarge)),
-            Err(UserApiError::Core(Error::Conflict(_)))
-        ));
-        assert!(matches!(
-            authority_command_reply(StatusCode::FORBIDDEN, Ok(Bytes::new())),
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert_eq!(
-            authority_command_reply(StatusCode::OK, Ok(Bytes::from_static(br#"{"id":7}"#)))
-                .unwrap(),
-            serde_json::json!({ "id": 7 })
-        );
-        assert_eq!(
-            authority_command_reply(StatusCode::CREATED, Ok(Bytes::new())).unwrap(),
-            serde_json::json!({ "ok": true })
-        );
-    }
     use crate::{
-        provider::ClusterProvider, shared::tests::TestStateStore,
-        user_volumes_hooks::VolumeOwnerMeta,
+        provider::ClusterProvider, shared::error_mapper::ConsoleErrorMapper,
+        shared::tests::TestStateStore, user_volumes_hooks::VolumeOwnerMeta,
     };
-    use std::net::SocketAddr;
+    use http::StatusCode;
+    use model::Error;
+    use std::net::{Ipv4Addr, SocketAddr};
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
     pub(crate) async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {

@@ -26,6 +26,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 pub use workload::WorkloadOidcConfig;
+pub(crate) use workload::algorithm_name;
 
 /// Maximum number of issuers cached simultaneously (1 Primary OIDC + 16 Workload OIDC).
 pub(crate) const MAX_CACHED_ISSUERS: usize = 1 + MAX_WORKLOAD_OIDC_ISSUERS;

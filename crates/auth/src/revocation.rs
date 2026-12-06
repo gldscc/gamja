@@ -7,16 +7,16 @@
 //! their local [`StsSessionCache`](crate::sts::StsSessionCache) and
 //! [`ScimDirectoryCache`](crate::scim::ScimDirectoryCache).
 
-use crate::Authority;
+use crate::{
+    Authority,
+    cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
+};
 use contracts::{StateCondition, StateMutation, StateStore, StateValue};
 use model::{ChunkId, Error, Result};
 use std::sync::atomic::Ordering;
 
 /// Canonical 8-byte big-endian `u64` revocation epoch key in the shared `identity` `StateStore`.
 pub const AUTH_REVOCATION_EPOCH_KEY: &str = "auth/revocation_epoch";
-
-/// Maximum CAS attempts before falling back to a monotonic overwrite under heavy contention.
-const MAX_EPOCH_CAS_RETRIES: usize = 8;
 
 pub(crate) fn decode_epoch(bytes: &[u8]) -> Result<u64> {
     let arr: [u8; 8] = bytes.try_into().map_err(|_| {
@@ -33,30 +33,38 @@ fn load_remote_epoch_raw(store: &dyn StateStore) -> Result<(u64, Option<StateVal
 }
 
 fn bump_revocation_epoch_in_store(store: &dyn StateStore, local_epoch: u64) -> Result<u64> {
-    for _ in 0..MAX_EPOCH_CAS_RETRIES {
-        let (remote, raw) = load_remote_epoch_raw(store)?;
-        let next = remote.max(local_epoch).saturating_add(1);
-        let condition = match raw {
-            Some(bytes) => StateCondition::Revision(ChunkId::from_bytes(&bytes)),
-            None => StateCondition::Missing,
-        };
-        let mutation = StateMutation {
-            key: AUTH_REVOCATION_EPOCH_KEY.to_owned(),
-            condition,
-            value: Some(next.to_be_bytes().to_vec()),
-        };
-        match store.apply(&[mutation]) {
-            Ok(()) => return Ok(next),
-            Err(Error::Conflict(_)) => continue,
-            Err(err) => return Err(err),
+    match cas_mutate(
+        store,
+        DEFAULT_CAS_RETRIES,
+        "auth revocation epoch CAS contention",
+        || {
+            let (remote, raw) = load_remote_epoch_raw(store)?;
+            let next = remote.max(local_epoch).saturating_add(1);
+            let condition = match raw {
+                Some(bytes) => StateCondition::Revision(ChunkId::from_bytes(&bytes)),
+                None => StateCondition::Missing,
+            };
+            Ok(CasStep::Apply {
+                changes: vec![StateMutation {
+                    key: AUTH_REVOCATION_EPOCH_KEY.to_owned(),
+                    condition,
+                    value: Some(next.to_be_bytes().to_vec()),
+                }],
+                output: next,
+            })
+        },
+    ) {
+        Ok(next) => Ok(next),
+        Err(Error::ResourceExhausted(_)) => {
+            // Bounded CAS retries exhausted under contention: fall back to a monotonic overwrite strictly
+            // higher than both the latest observed remote epoch and local epoch.
+            let (remote, _) = load_remote_epoch_raw(store)?;
+            let next = remote.max(local_epoch).saturating_add(1);
+            store.save(AUTH_REVOCATION_EPOCH_KEY, &next.to_be_bytes())?;
+            Ok(next)
         }
+        Err(err) => Err(err),
     }
-    // Bounded CAS retries exhausted under contention: fall back to a monotonic overwrite strictly
-    // higher than both the latest observed remote epoch and local epoch.
-    let (remote, _) = load_remote_epoch_raw(store)?;
-    let next = remote.max(local_epoch).saturating_add(1);
-    store.save(AUTH_REVOCATION_EPOCH_KEY, &next.to_be_bytes())?;
-    Ok(next)
 }
 
 enum LocalInvalidation<'a> {
@@ -517,14 +525,14 @@ mod tests {
 
     #[test]
     fn bump_revocation_epoch_handles_cas_retries_fallback_and_corruption() -> Result<()> {
-        // Bounded CAS retry succeeds when conflicts < MAX_EPOCH_CAS_RETRIES.
+        // Bounded CAS retry succeeds when conflicts < DEFAULT_CAS_RETRIES.
         let store_retry = ConflictInjectingStore::new(3);
         let next = bump_revocation_epoch_in_store(&store_retry, 0)?;
         assert_eq!(next, 1);
         assert_eq!(store_retry.conflicts_remaining.load(Ordering::Acquire), 0);
 
-        // Monotonic fallback overwrite succeeds when CAS conflicts exceed MAX_EPOCH_CAS_RETRIES.
-        let store_fallback = ConflictInjectingStore::new(MAX_EPOCH_CAS_RETRIES + 2);
+        // Monotonic fallback overwrite succeeds when CAS conflicts exceed DEFAULT_CAS_RETRIES.
+        let store_fallback = ConflictInjectingStore::new(DEFAULT_CAS_RETRIES + 2);
         store_fallback.save(AUTH_REVOCATION_EPOCH_KEY, &10u64.to_be_bytes())?;
         let next = bump_revocation_epoch_in_store(&store_fallback, 12)?;
         assert_eq!(next, 13);

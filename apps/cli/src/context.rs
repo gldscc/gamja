@@ -12,8 +12,7 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -111,22 +110,7 @@ impl ContextsFile {
             fs::create_dir_all(parent)?;
         }
         let encoded = toml::to_string_pretty(self).map_err(Error::backend)?;
-        let tmp = path.with_extension("toml.tmp");
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(encoded.as_bytes())?;
-        f.sync_data()?;
-        drop(f);
-        model::fs::atomic_rename(&tmp, path)?;
-        Ok(())
+        model::fs::atomic_write(path, encoded.as_bytes(), Some(0o600))
     }
 
     fn lookup_named(&self, name: &str) -> Result<(String, ContextProfile)> {

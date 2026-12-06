@@ -129,16 +129,27 @@ impl Authority {
             .into_iter()
             .map(|u| {
                 let effective_groups = collect_effective_groups(&u, &groups);
+                let ScimUserRecord {
+                    id,
+                    external_id,
+                    user_name,
+                    display_name,
+                    email,
+                    active,
+                    groups: _,
+                    roles,
+                    updated_at,
+                } = u;
                 ScimUserSummary {
-                    id: u.id,
-                    external_id: u.external_id,
-                    user_name: u.user_name,
-                    display_name: u.display_name,
-                    email: u.email,
-                    active: u.active,
+                    id,
+                    external_id,
+                    user_name,
+                    display_name,
+                    email,
+                    active,
                     groups: effective_groups,
-                    roles: u.roles,
-                    updated_at: u.updated_at,
+                    roles,
+                    updated_at,
                 }
             })
             .collect();
@@ -146,12 +157,20 @@ impl Authority {
         let mut tokens = Vec::new();
         for key in page.keys {
             if let Some((t, _)) = self.json::<ScimTokenRecord>(key).await? {
+                let ScimTokenRecord {
+                    id,
+                    name,
+                    prefix,
+                    hash: _,
+                    created_at,
+                    revoked,
+                } = t;
                 tokens.push(ScimTokenSummary {
-                    id: t.id,
-                    name: t.name,
-                    prefix: t.prefix,
-                    created_at: t.created_at,
-                    revoked: t.revoked,
+                    id,
+                    name,
+                    prefix,
+                    created_at,
+                    revoked,
                 });
             }
         }

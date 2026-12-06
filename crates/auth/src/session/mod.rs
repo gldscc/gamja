@@ -101,17 +101,27 @@ impl Authority {
             .decode(fields[3])
             .map_err(|_| Error::Unauthorized)?;
         let payload = &cookie[..cookie.len() - fields[3].len() - 1];
-        if expires <= crate::now()?
-            || !self.verify_signature("console-session", payload.as_bytes(), &tag)
-        {
+        if !self.verify_signature("console-session", payload.as_bytes(), &tag) {
             return Err(Error::Unauthorized);
         }
         let key = format!("{SESSIONS}{}", fields[1]);
+        let now = crate::now()?;
+        if expires <= now {
+            if let Some((expired, raw)) = self.json::<Session>(key.clone()).await?
+                && expired.expires <= now
+            {
+                let _ = self.delete_counted(Kind::Session, &key, &raw).await;
+            }
+            return Err(Error::Unauthorized);
+        }
         let (session, raw) = self
             .json::<Session>(key.clone())
             .await?
             .ok_or(Error::Unauthorized)?;
-        if session.expires != expires {
+        if session.expires != expires || session.expires <= now {
+            if session.expires <= now {
+                let _ = self.delete_counted(Kind::Session, &key, &raw).await;
+            }
             return Err(Error::Unauthorized);
         }
         Ok((key, session, raw))
@@ -200,9 +210,11 @@ impl Authority {
         let binding = URL_SAFE_NO_PAD
             .decode(&flow.binding)
             .map_err(|_| Error::Unauthorized)?;
-        if flow.expires <= crate::now()?
-            || !self.verify_signature("oidc-browser", browser.as_bytes(), &binding)
-        {
+        if flow.expires <= crate::now()? {
+            let _ = self.delete_counted(Kind::Flow, &key, &raw).await;
+            return Err(Error::Unauthorized);
+        }
+        if !self.verify_signature("oidc-browser", browser.as_bytes(), &binding) {
             return Err(Error::Unauthorized);
         }
         self.delete_counted(Kind::Flow, &key, &raw).await?;
@@ -257,6 +269,34 @@ impl Authority {
         after: Option<String>,
         limit: usize,
     ) -> Result<Option<String>> {
+        self.prune_expired_page_counted(prefix, after, limit)
+            .await
+            .map(|(cursor, _)| cursor)
+    }
+
+    pub(crate) async fn prune_expired_for_kind(&self, kind: Kind) -> Result<usize> {
+        let Some(prefix) = kind.ttl_prefix() else {
+            return Ok(0);
+        };
+        let mut cursor = None;
+        let mut deleted = 0usize;
+        for _ in 0..16 {
+            let (next, page_deleted) = self.prune_expired_page_counted(prefix, cursor, 128).await?;
+            deleted = deleted.saturating_add(page_deleted);
+            if deleted > 0 || next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(deleted)
+    }
+
+    async fn prune_expired_page_counted(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<(Option<String>, usize)> {
         let _permit = self.enter()?;
         let kind = match prefix {
             "session" => Kind::Session,
@@ -274,23 +314,124 @@ impl Authority {
                 "maintenance batch must be1..=128".into(),
             ));
         }
+        #[derive(Deserialize)]
+        struct ExpiryHeader {
+            expires: u64,
+        }
         let page = self
             .list(&format!("auth/v1/{prefix}/"), after, limit)
             .await?;
         let now = crate::now()?;
+        let mut deleted = 0usize;
         for key in &page.keys {
-            if let Some((record, raw)) = self.json::<serde_json::Value>(key.clone()).await?
-                && record
-                    .get("expires")
-                    .and_then(|v| v.as_u64())
-                    .is_some_and(|expires| expires <= now)
+            if let Some((record, raw)) = self.json::<ExpiryHeader>(key.clone()).await?
+                && record.expires <= now
             {
                 match self.delete_counted(kind, key, &raw).await {
-                    Ok(()) | Err(Error::Conflict(_)) => {}
+                    Ok(()) => deleted += 1,
+                    Err(Error::Conflict(_)) => {}
                     Err(error) => return Err(error),
                 }
             }
         }
-        Ok(page.next_cursor)
+        Ok((page.next_cursor, deleted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MemState, loopback_cfg};
+    use contracts::StateStore;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn expired_sessions_flows_and_sts_are_deterministically_pruned_at_capacity() -> Result<()>
+    {
+        let store = Arc::new(MemState::default());
+        let mut cfg = loopback_cfg();
+        cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        cfg.limits.max_sessions = 1;
+        cfg.limits.max_flows = 1;
+        cfg.limits.max_credentials = 1;
+        let auth = Authority::new(store.clone(), cfg).await?;
+
+        let past = crate::now()?.saturating_sub(30);
+        auth.create_counted(
+            Kind::Session,
+            format!("{SESSIONS}expired_sess_000000000000000000000000000000"),
+            &Session {
+                principal: Principal::LocalAdmin,
+                expires: past,
+                csrf: "csrf".into(),
+            },
+            1,
+        )
+        .await?;
+        auth.create_counted(
+            Kind::Flow,
+            format!("{FLOWS}expired_flow_000000000000000000000000000000"),
+            &Flow {
+                binding: "bind".into(),
+                verifier: "ver".into(),
+                nonce: "nonce".into(),
+                expires: past,
+            },
+            1,
+        )
+        .await?;
+        auth.create_counted(
+            Kind::Credential,
+            "auth/v1/credential/expired_sts".into(),
+            &serde_json::json!({ "expires": past }),
+            1,
+        )
+        .await?;
+
+        // All three kinds are at capacity (1), yet creating a fresh session succeeds because
+        // `create_counted` deterministically prunes the expired session record.
+        let fresh = auth.create_session(Principal::LocalAdmin).await?;
+        assert!(fresh.expires_at > crate::now()?);
+        assert!(
+            store
+                .load(&format!(
+                    "{SESSIONS}expired_sess_000000000000000000000000000000"
+                ))?
+                .is_none()
+        );
+
+        // Fresh flow insertion at limit=1 succeeds after pruning expired flow.
+        auth.create_counted(
+            Kind::Flow,
+            format!("{FLOWS}fresh_flow_00000000000000000000000000000000"),
+            &Flow {
+                binding: "bind2".into(),
+                verifier: "ver2".into(),
+                nonce: "nonce2".into(),
+                expires: crate::now()? + 60,
+            },
+            1,
+        )
+        .await?;
+        assert!(
+            store
+                .load(&format!(
+                    "{FLOWS}expired_flow_000000000000000000000000000000"
+                ))?
+                .is_none()
+        );
+
+        // Fresh STS credential insertion at limit=1 succeeds after pruning expired STS record.
+        auth.create_counted(
+            Kind::Credential,
+            "auth/v1/credential/fresh_sts".into(),
+            &serde_json::json!({ "expires": crate::now()? + 60 }),
+            1,
+        )
+        .await?;
+        assert!(store.load("auth/v1/credential/expired_sts")?.is_none());
+
+        Ok(())
     }
 }

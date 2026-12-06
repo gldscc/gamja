@@ -310,6 +310,13 @@ impl Authority {
         self.describe_session(cookie).await
     }
 
+    /// Verify a cookie-authenticated session + CSRF token and confirm writes are currently allowed.
+    pub async fn verify_session_write(&self, cookie: &str, csrf: &str) -> Result<()> {
+        let _permit = self.enter()?;
+        let access = self.session_access(cookie, Some(csrf)).await?;
+        self.check_write_allowed(&access.principal, Some(&access.upload_owner))
+    }
+
     pub async fn console_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
         self.authorize_privileged_action(cookie, None, "cluster:Snapshot", "*")
