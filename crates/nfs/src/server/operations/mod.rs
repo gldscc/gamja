@@ -5,7 +5,7 @@ mod namespace;
 mod opens;
 mod support;
 
-use super::Config;
+use super::{Config, compound::AccessStrategy};
 use crate::{filesystem::FileSystem, rpc::Principal, state::State, wire::*};
 pub(super) use support::*;
 
@@ -29,12 +29,57 @@ impl From<u32> for Failure {
 }
 pub(super) type OpResult = std::result::Result<Encoder, Failure>;
 
+pub(in crate::server) enum StateAccess<'a> {
+    ReadWrite(&'a mut State),
+    ReadOnlyFast {
+        secret: &'a [u8; 32],
+        lease_secs: u32,
+    },
+}
+
+impl StateAccess<'_> {
+    pub(super) fn strategy(&self) -> AccessStrategy {
+        match self {
+            Self::ReadWrite(_) => AccessStrategy::ReadWrite,
+            Self::ReadOnlyFast { .. } => AccessStrategy::ReadOnlyFast,
+        }
+    }
+
+    pub(super) fn authority(&self) -> HandleAuthority<'_> {
+        match self {
+            Self::ReadWrite(state) => HandleAuthority::from(&**state),
+            Self::ReadOnlyFast { secret, lease_secs } => HandleAuthority {
+                secret,
+                lease_secs: *lease_secs,
+            },
+        }
+    }
+
+    pub(super) fn verifier(&self) -> Result<[u8; 8]> {
+        match self {
+            Self::ReadWrite(state) => Ok(state.verifier),
+            Self::ReadOnlyFast { .. } => Err(NfsError(ROFS)),
+        }
+    }
+
+    pub(super) fn state_mut(&mut self) -> Result<&mut State> {
+        match self {
+            Self::ReadWrite(state) => Ok(state),
+            Self::ReadOnlyFast { .. } => Err(NfsError(ROFS)),
+        }
+    }
+}
+
 pub(super) struct Context<'a> {
     pub principal: &'a Principal,
-    pub state: &'a mut State,
+    pub state: StateAccess<'a>,
     pub fs: &'a dyn FileSystem,
     pub config: &'a Config,
     pub trace: Option<&'a model::io::trace::Trace>,
+}
+
+pub(super) const fn is_read_only_metadata_op(op: u32) -> bool {
+    matches!(op, 3 | 9 | 10 | 15 | 16 | 22 | 23 | 24 | 26 | 27 | 31 | 32)
 }
 
 pub(super) fn execute(
@@ -44,6 +89,13 @@ pub(super) fn execute(
     saved: &mut Option<Handle>,
     context: &mut Context<'_>,
 ) -> OpResult {
+    if context.state.strategy() == AccessStrategy::ReadOnlyFast && !is_read_only_metadata_op(op) {
+        return Err(if matches!(op, 4..=39) {
+            ROFS.into()
+        } else {
+            OP_ILLEGAL.into()
+        });
+    }
     match op {
         3 => op_access(input, *current, context),
         4 | 18 | 20 | 21 => opens::execute(
@@ -51,7 +103,7 @@ pub(super) fn execute(
             input,
             current,
             context.principal,
-            context.state,
+            context.state.state_mut()?,
             context.fs,
             context.config,
         ),
@@ -71,7 +123,7 @@ pub(super) fn execute(
                 requested,
                 *current,
                 context.fs,
-                context.state,
+                context.state.authority(),
                 context.config,
                 None,
             )?)
@@ -83,7 +135,7 @@ pub(super) fn execute(
             input,
             current,
             context.principal,
-            context.state,
+            context.state.state_mut()?,
             context.fs,
         ),
         15 => namespace::op_lookup(input, current, context),
@@ -105,7 +157,10 @@ pub(super) fn execute(
         28 => namespace::op_remove(input, *current, context),
         29 => namespace::op_rename(input, *current, *saved, context),
         30 => {
-            context.state.renew(input.u64()?, context.principal.uid)?;
+            context
+                .state
+                .state_mut()?
+                .renew(input.u64()?, context.principal.uid)?;
             Ok(Encoder::default())
         }
         31 => {
@@ -129,6 +184,7 @@ pub(super) fn execute(
             let confirm = input.array::<8>()?;
             context
                 .state
+                .state_mut()?
                 .confirm(id, confirm, context.principal.uid, context.fs)?;
             Ok(Encoder::default())
         }
@@ -160,9 +216,9 @@ fn op_access(input: &mut Decoder<'_>, current: Option<Handle>, context: &Context
 fn op_getfh(current: Option<Handle>, context: &Context<'_>) -> OpResult {
     let attrs = attrs(current, context.fs)?;
     let mut out = Encoder::default();
-    out.opaque(&handle(
+    out.opaque(&sign_handle(
         (attrs.inode, attrs.generation),
-        context.state,
+        context.state.authority().secret,
         context.fs.export_id(),
     ));
     Ok(out)
@@ -180,7 +236,7 @@ fn op_verify(
         requested,
         current,
         context.fs,
-        context.state,
+        context.state.authority(),
         context.config,
         None,
     )?;
@@ -205,7 +261,11 @@ fn op_putfh(
     context: &Context<'_>,
 ) -> OpResult {
     let bytes = input.opaque(128)?;
-    let h = decode_handle(bytes, context.state, context.fs.export_id())?;
+    let h = verify_handle(
+        bytes,
+        context.state.authority().secret,
+        context.fs.export_id(),
+    )?;
     attrs(Some(h), context.fs)?;
     *current = Some(h);
     Ok(Encoder::default())
@@ -244,8 +304,13 @@ fn op_readdir(input: &mut Decoder<'_>, current: Option<Handle>, context: &Contex
             Some(_) => return Err(SERVERFAULT.into()),
             None => context.fs.getattr(entry.inode)?,
         };
-        let encoded =
-            getattr::encode_known(requested, attrs, context.fs, context.state, context.config)?;
+        let encoded = getattr::encode_known(
+            requested,
+            attrs,
+            context.fs,
+            context.state.authority(),
+            context.config,
+        )?;
         let mut item = Encoder::default();
         item.bool(true);
         item.u64(entry.cookie);
@@ -283,9 +348,11 @@ fn op_setclientid(input: &mut Decoder<'_>, context: &mut Context<'_>) -> OpResul
     input.string(32)?;
     input.string(128)?;
     input.u32()?;
-    let (id, confirm) = context
-        .state
-        .set_client(name, verifier, context.principal.uid)?;
+    let (id, confirm) =
+        context
+            .state
+            .state_mut()?
+            .set_client(name, verifier, context.principal.uid)?;
     let mut out = Encoder::default();
     out.u64(id);
     out.fixed(&confirm);
@@ -494,7 +561,7 @@ mod tests {
             &mut None,
             &mut Context {
                 principal: &principal,
-                state: &mut state,
+                state: StateAccess::ReadWrite(&mut state),
                 fs: &export,
                 config: &config,
                 trace: None,
@@ -519,7 +586,7 @@ mod tests {
             &mut None,
             &mut Context {
                 principal: &principal,
-                state: &mut state,
+                state: StateAccess::ReadWrite(&mut state),
                 fs: &export,
                 config: &config,
                 trace: None,
@@ -571,7 +638,7 @@ mod tests {
             &mut None,
             &mut Context {
                 principal: &principal,
-                state: &mut routed_state,
+                state: StateAccess::ReadWrite(&mut routed_state),
                 fs: &routed,
                 config: &config,
                 trace: None,

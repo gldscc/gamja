@@ -55,7 +55,7 @@ fn encode_inner(
                     requested,
                     Some(handle),
                     shared.fs.as_ref(),
-                    state,
+                    (&*state).into(),
                     &shared.config,
                     post,
                 )

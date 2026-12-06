@@ -2,7 +2,6 @@
 //! Embedded OCI Distribution protocol adapter over object/state service contracts.
 pub mod authentication;
 mod blob;
-mod cdc;
 pub mod console;
 mod discovery;
 mod manifest;

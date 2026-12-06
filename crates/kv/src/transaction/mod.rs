@@ -1,3 +1,4 @@
+mod backend;
 mod overlay_tx;
 
 use crate::{
@@ -5,6 +6,7 @@ use crate::{
     encoding::{self, Registry},
     table::{ReadOnlyTable, Table},
 };
+use backend::{KvWriteOps, WriterBackend};
 use overlay_tx::OverlayWriter;
 pub(crate) use overlay_tx::ScanBatch;
 use std::{
@@ -40,62 +42,6 @@ pub struct NativeReadStamp<'db> {
 
 pub struct WriteTransaction<'db> {
     writer: Box<RawWriter<'db>>,
-}
-
-pub(crate) enum WriterBackend<'db> {
-    Overlay(OverlayWriter<'db>),
-    Native(volume::Transaction<'db>),
-}
-
-impl WriterBackend<'_> {
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
-        match self {
-            Self::Overlay(overlay) => overlay.get(key),
-            Self::Native(tx) => tx.get(key),
-        }
-    }
-
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        match self {
-            Self::Overlay(overlay) => overlay.put(key, value),
-            Self::Native(tx) => tx.put(key, value),
-        }
-    }
-
-    pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        match self {
-            Self::Overlay(overlay) => overlay.delete(key),
-            Self::Native(tx) => tx.delete(key),
-        }
-    }
-
-    pub fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        match self {
-            Self::Overlay(overlay) => overlay.scan(cursor, reverse, limit),
-            Self::Native(tx) => {
-                let scan = if reverse {
-                    tx.scan_reverse(Some(cursor), limit)?
-                } else {
-                    tx.scan(Some(cursor), limit)?
-                };
-                Ok(ScanBatch::Volume(Arc::new(scan)))
-            }
-        }
-    }
-
-    pub fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value> {
-        match self {
-            Self::Overlay(overlay) => overlay.retain_bytes(bytes),
-            Self::Native(tx) => tx.retain_bytes(bytes),
-        }
-    }
-
-    fn write_budget(&self) -> (WriteCost, WriteCost) {
-        match self {
-            Self::Overlay(overlay) => (overlay.write_cost(), overlay.write_limit()),
-            Self::Native(tx) => (tx.write_cost(), tx.limits().write_limit()),
-        }
-    }
 }
 
 pub(crate) struct RawWriter<'db> {
@@ -307,21 +253,12 @@ impl<'db> WriteTransaction<'db> {
         {
             return false;
         }
-        match &*backend {
-            WriterBackend::Native(transaction) => {
-                transaction.belongs_to(&stamp.database.store)
-                    && transaction.generation() == stamp.generation
-                    && transaction.root() == stamp.root
-                    && !transaction.has_pending_prefix(&stamp.database.namespace)
-            }
-            WriterBackend::Overlay(overlay) => {
-                let snapshot = overlay.snapshot();
-                snapshot.belongs_to(&stamp.database.store)
-                    && snapshot.generation() == stamp.generation
-                    && snapshot.root() == stamp.root
-                    && !overlay.has_pending_prefix(&stamp.database.namespace)
-            }
-        }
+        backend.can_reuse_snapshot(
+            &stamp.database.store,
+            stamp.generation,
+            stamp.root,
+            &stamp.database.namespace,
+        )
     }
 
     pub fn open_table<K: Key + 'static, V: Value + 'static>(
@@ -396,10 +333,7 @@ impl<'db> RawWriter<'db> {
         }
     }
 
-    fn stage_dirty_registries(
-        backend: &mut WriterBackend<'db>,
-        tables: Vec<TableState>,
-    ) -> Result<()> {
+    fn stage_dirty_registries(backend: &mut dyn KvWriteOps, tables: Vec<TableState>) -> Result<()> {
         for state in tables {
             if state.dirty {
                 let encoded = state.registry.encode()?;
@@ -418,66 +352,32 @@ impl<'db> RawWriter<'db> {
             _write_guard,
             ..
         } = self;
-        let backend = backend.into_inner();
+        let mut backend = backend.into_inner();
         let tables = tables.into_inner();
-        let failed = failed.get();
-        match backend {
-            WriterBackend::Overlay(mut overlay) => {
-                if failed {
-                    return Err(Error::Conflict("native facade transaction failed".into()));
-                }
-                for state in tables {
-                    if state.dirty {
-                        let encoded = state.registry.encode()?;
-                        overlay.put(&state.registry_key, &encoded)?;
-                    }
-                }
-                let committed = overlay.commit()?;
-                if committed {
-                    write_epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                drop(_write_guard);
-                Ok(())
-            }
-            WriterBackend::Native(transaction) => {
-                if failed {
-                    transaction.abort()?;
-                    return Err(Error::Conflict("native facade transaction failed".into()));
-                }
-                let mut native_backend = WriterBackend::Native(transaction);
-                Self::stage_dirty_registries(&mut native_backend, tables)?;
-                let WriterBackend::Native(transaction) = native_backend else {
-                    return Err(Error::Conflict("unexpected writer backend".into()));
-                };
-                let prev_gen = transaction.generation();
-                let next_gen = transaction.commit()?;
-                if next_gen != prev_gen {
-                    write_epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                drop(_write_guard);
-                Ok(())
-            }
+        if failed.get() {
+            return backend.abort_failed();
         }
+        Self::stage_dirty_registries(&mut *backend, tables)?;
+        let committed = backend.commit_backend()?;
+        if committed {
+            write_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(_write_guard);
+        Ok(())
     }
 
     fn into_staged_native(self) -> Result<volume::Transaction<'db>> {
-        let mut backend = self.backend.into_inner();
-        if !matches!(backend, WriterBackend::Native(_)) {
+        let WriterBackend::Native(mut transaction) = self.backend.into_inner() else {
             return Err(Error::InvalidArgument(
                 "into_staged_native requires Database::begin_native_write or adopt_native_write"
                     .into(),
             ));
-        }
+        };
         if self.failed.get() {
-            if let WriterBackend::Native(transaction) = backend {
-                transaction.abort()?;
-            }
+            transaction.abort()?;
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
-        Self::stage_dirty_registries(&mut backend, self.tables.into_inner())?;
-        let WriterBackend::Native(transaction) = backend else {
-            return Err(Error::Conflict("unexpected writer backend".into()));
-        };
+        Self::stage_dirty_registries(&mut transaction, self.tables.into_inner())?;
         Ok(transaction)
     }
 

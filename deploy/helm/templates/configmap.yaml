@@ -217,7 +217,6 @@ data:
     bind = {{ printf "0.0.0.0:%d" (int .Values.registry.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.registry.metricsPort) | quote }}
     public_origin = {{ .Values.registry.publicOrigin | quote }}
-    work_directory = "/var/spool/gamja/registry"
     trusted_proxy_ips = {{ .Values.registry.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.registry.trustedProxyCIDRs | toJson }}
     max_connections = {{ int .Values.registry.maxConnections }}

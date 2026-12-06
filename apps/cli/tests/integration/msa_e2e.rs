@@ -928,7 +928,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let nfsp = spawn_nfs(a[6], a[7], &cauth(&co, &t_nfs, &dir.path().join("pki-nfs")), &logs);
         let idp = MockIdp::start();
         let (reg_o, reg_c) = (format!("http://{}", a[8]), dir.path().join("reg.toml"));
-        fs::write(&reg_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{reg_o}\"\nallow_insecure_loopback=true\nwork_directory={:?}\n[auth.oidc]\nissuer={:?}\nclient_id=\"gamja-registry\"\nallowed_algorithms=[\"EdDSA\"]\n[[roles]]\nname=\"publisher\"\nenabled=true\nallow_any_authenticated=true\ncatalog=true\n[[roles.repositories]]\nrepository=\"team/*\"\npull=true\npush=true\ndelete=true\n", a[8], a[9], dir.path().join("reg-sp").to_str().unwrap(), idp.issuer)).unwrap();
+        fs::write(&reg_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{reg_o}\"\nallow_insecure_loopback=true\n[auth.oidc]\nissuer={:?}\nclient_id=\"gamja-registry\"\nallowed_algorithms=[\"EdDSA\"]\n[[roles]]\nname=\"publisher\"\nenabled=true\nallow_any_authenticated=true\ncatalog=true\n[[roles.repositories]]\nrepository=\"team/*\"\npull=true\npush=true\ndelete=true\n", a[8], a[9], idp.issuer)).unwrap();
         let regp = spawn_svc("gamja-gw-registry", "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
 
         let (dav_o, dav_c) = (format!("http://{}", a[10]), dir.path().join("dav.toml"));

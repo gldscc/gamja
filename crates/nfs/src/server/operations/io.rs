@@ -13,12 +13,13 @@ pub(super) fn op_commit(
 ) -> OpResult {
     let offset = input.u64()?;
     let count = input.u32()?;
+    let verifier = context.state.verifier()?;
     let attrs = attrs(current, context.fs)?;
     regular(&attrs)?;
     super::access(&attrs, context.principal, 2)?;
     context.fs.commit(attrs.inode, offset, count)?;
     let mut out = Encoder::default();
-    out.fixed(&context.state.verifier);
+    out.fixed(&verifier);
     Ok(out)
 }
 
@@ -31,7 +32,8 @@ pub(super) fn op_read(
     let offset = input.u64()?;
     let requested = input.u32()?.min(context.config.max_io_bytes);
     let attrs = attrs(current, context.fs)?;
-    check_read(&attrs, context.state, id, context.principal)?;
+    let state = context.state.state_mut()?;
+    check_read(&attrs, state, id, context.principal)?;
     let available = attrs.size.saturating_sub(offset).min(requested as u64) as usize;
     let mut bytes = vec![0; available];
     let count = context.fs.read(attrs.inode, offset, &mut bytes)?;
@@ -56,7 +58,8 @@ pub(super) fn op_setattr(
     setattr_allowed(&attrs, &set, context.principal)?;
     if set.size.is_some() {
         regular(&attrs)?;
-        check_io(context.state, &attrs, id, context.principal, true)?;
+        let state = context.state.state_mut()?;
+        check_io(state, &attrs, id, context.principal, true)?;
     }
     context.fs.setattr(attrs.inode, &set)?;
     let mut out = Encoder::default();
@@ -84,7 +87,11 @@ pub(super) fn op_write(
     }
     writable(context.config)?;
     let attrs = attrs(current, context.fs)?;
-    authorize_write(context.state, &attrs, id, context.principal)?;
+    let verifier = {
+        let state = context.state.state_mut()?;
+        authorize_write(state, &attrs, id, context.principal)?;
+        state.verifier
+    };
     if let Some(trace) = context.trace {
         trace.mark_nfs_write_authorized();
     }
@@ -92,6 +99,6 @@ pub(super) fn op_write(
     let mut out = Encoder::default();
     out.u32(written as u32);
     out.u32(2);
-    out.fixed(&context.state.verifier);
+    out.fixed(&verifier);
     Ok(out)
 }

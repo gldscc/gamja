@@ -14,8 +14,7 @@ fn concurrent_multipart_publish_and_cross_repo_mounts_stay_on_bounded_blocking_p
         let dir = tempfile::tempdir().unwrap();
         let p = pool(&dir.path().join("bounded.img"));
         // Disable native cloning so multi-part uploads exercise `upload/finish/copy.rs::publish`
-        // via Tokio `spawn_blocking`, and keep blobs below `cdc_dedup_min_bytes` (256 KiB)
-        // so cross-repo mounts exercise `server/router/upload.rs::mount_blob` via `spawn_blocking`.
+        // and cross-repo mounts exercise `server/router/upload.rs::mount_blob` via Tokio `spawn_blocking`.
         let mut hooked = HookObjects::new(p.tenant_protocol_objects("bounded-reg").unwrap());
         hooked.allow_clone = false;
         let recs = p.protocol_records("bounded-reg-state").unwrap();

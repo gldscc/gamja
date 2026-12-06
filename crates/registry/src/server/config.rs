@@ -31,7 +31,6 @@ pub struct Config {
     pub max_uploads: u64,
     pub max_spool_bytes: u64,
     pub upload_ttl: Duration,
-    pub cdc_dedup_min_bytes: u64,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
 }
 impl Config {
@@ -53,17 +52,10 @@ impl Config {
             max_uploads: 4096,
             max_spool_bytes: 64 * 1024 * 1024 * 1024,
             upload_ttl: Duration::from_secs(86400),
-            cdc_dedup_min_bytes: 256 * 1024,
             memory_reserve: None,
         }
     }
 
-    /// Compatibility constructor matching callers that still pass a legacy work directory.
-    /// The directory path is ignored because upload staging is fully stateless via
-    /// [`PersistentState`].
-    pub fn new(dataset: DatasetId, _work_dir: PathBuf) -> Self {
-        Self::stateless(dataset)
-    }
     pub fn validate(&self) -> DomainResult<()> {
         if self.max_connections == 0
             || self.max_connections > 128
@@ -89,7 +81,6 @@ impl Config {
             || self.max_spool_bytes > 1024u64.pow(4)
             || self.upload_ttl.is_zero()
             || self.upload_ttl > Duration::from_secs(7 * 86400)
-            || self.cdc_dedup_min_bytes < 16 * 1024
         {
             return Err(model::Error::InvalidArgument(
                 "invalid registry resource limits".into(),

@@ -53,9 +53,6 @@ const fn default_uploads() -> usize {
 const fn default_ttl_secs() -> u64 {
     86_400
 }
-const fn default_cdc_dedup_min_bytes() -> u64 {
-    256 * 1024
-}
 const fn default_security_max_staleness_secs() -> u64 {
     auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
@@ -91,7 +88,7 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 
 pub type AuthSettings = auth::RegistryAuthFileSettings;
 
-/// Connection, stream-buffer, manifest, blob, upload, and CDC storage limits for `gamja-gw-registry`.
+/// Connection, stream-buffer, manifest, blob, and upload limits for `gamja-gw-registry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RegistryStorageLimits {
     #[serde(flatten)]
@@ -102,7 +99,6 @@ pub struct RegistryStorageLimits {
     pub manifest_memory_bytes: usize,
     pub max_uploads: usize,
     pub upload_ttl_seconds: u64,
-    pub cdc_dedup_min_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -119,8 +115,6 @@ struct RegistryStorageBoundsWire {
     max_uploads: usize,
     #[serde(default = "default_ttl_secs")]
     upload_ttl_seconds: u64,
-    #[serde(default = "default_cdc_dedup_min_bytes")]
-    cdc_dedup_min_bytes: u64,
 }
 
 impl RegistryStorageBoundsWire {
@@ -133,7 +127,6 @@ impl RegistryStorageBoundsWire {
             manifest_memory_bytes: self.manifest_memory_bytes,
             max_uploads: self.max_uploads,
             upload_ttl_seconds: self.upload_ttl_seconds,
-            cdc_dedup_min_bytes: self.cdc_dedup_min_bytes,
         }
     }
 }
@@ -152,7 +145,6 @@ impl Default for RegistryStorageLimits {
             manifest_memory_bytes: default_manifest_memory(),
             max_uploads: default_uploads(),
             upload_ttl_seconds: default_ttl_secs(),
-            cdc_dedup_min_bytes: default_cdc_dedup_min_bytes(),
         }
     }
 }
@@ -178,7 +170,6 @@ impl RegistryStorageLimits {
         cfg.max_uploads = self.max_uploads as u64;
         cfg.max_spool_bytes = self.stream.max_spool_bytes;
         cfg.upload_ttl = Duration::from_secs(self.upload_ttl_seconds);
-        cfg.cdc_dedup_min_bytes = self.cdc_dedup_min_bytes;
         cfg
     }
 }
@@ -231,10 +222,6 @@ pub struct RegistryGatewayConfig {
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub limits: RegistryStorageLimits,
-    /// Optional directory config field accepted for TOML manifests; ignored at runtime
-    /// because upload staging is fully stateless via `registry::PersistentState`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_directory: Option<PathBuf>,
     #[serde(default)]
     pub roles: Vec<RegistryRole>,
     #[serde(default)]
@@ -256,8 +243,6 @@ struct RegistryGatewayConfigWire {
     #[serde(flatten)]
     limits: RegistryStorageBoundsWire,
     #[serde(default)]
-    work_directory: Option<PathBuf>,
-    #[serde(default)]
     roles: Vec<RegistryRole>,
     #[serde(default)]
     auth: AuthSettings,
@@ -274,7 +259,6 @@ impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
             origin: w.origin,
             runtime: w.runtime,
             limits: w.limits.into_limits(w.stream),
-            work_directory: w.work_directory,
             roles: w.roles,
             auth: w.auth,
             authz: w.authz,
@@ -289,7 +273,6 @@ impl Default for RegistryGatewayConfig {
             origin: OriginSecurity::default(),
             runtime: RuntimeLimits::default(),
             limits: RegistryStorageLimits::default(),
-            work_directory: None,
             roles: Vec::new(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
@@ -331,9 +314,6 @@ impl RegistryGatewayConfig {
             &env,
             &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
-        if let Some(v) = env.get("GAMJA_REGISTRY_WORK_DIR") {
-            self.work_directory = Some(PathBuf::from(v));
-        }
         if let Some(v) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
             self.authz.bootstrap_file = Some(PathBuf::from(v));
         }
@@ -349,11 +329,7 @@ impl RegistryGatewayConfig {
             self.roles = serde_json::from_str(&v)
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON".into()))?;
         }
-        env.set_parsed(
-            "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
-            &mut self.limits.cdc_dedup_min_bytes,
-            "invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
-        )
+        Ok(())
     }
 
     pub fn origin_url(&self) -> Result<url::Url> {
@@ -408,19 +384,17 @@ mod tests {
 
     #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {
-        let legacy: RegistryGatewayConfig = toml::from_str("").unwrap();
-        assert!(legacy.runtime.io_worker_threads.is_none());
-        assert!(legacy.work_directory.is_none());
-        assert_eq!(legacy.base.bind, default_bind());
-        assert_eq!(legacy.limits.stream.request_timeout_seconds, 60);
-        legacy.validate().unwrap();
-        let with_legacy_dir: RegistryGatewayConfig =
-            toml::from_str("work_directory = \"/var/spool/gamja/registry\"\n").unwrap();
-        assert_eq!(
-            with_legacy_dir.work_directory,
-            Some(PathBuf::from("/var/spool/gamja/registry"))
+        let base_cfg: RegistryGatewayConfig = toml::from_str("").unwrap();
+        assert!(base_cfg.runtime.io_worker_threads.is_none());
+        assert_eq!(base_cfg.base.bind, default_bind());
+        assert_eq!(base_cfg.limits.stream.request_timeout_seconds, 60);
+        base_cfg.validate().unwrap();
+        assert!(
+            toml::from_str::<RegistryGatewayConfig>(
+                "work_directory = \"/var/spool/gamja/registry\"\n"
+            )
+            .is_err()
         );
-        with_legacy_dir.validate().unwrap();
         assert!(
             serde_json::from_str::<RegistryGatewayConfig>("{}")
                 .unwrap()

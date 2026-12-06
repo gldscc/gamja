@@ -98,17 +98,6 @@ impl Gateway {
             return Err(Error::new(416, "SIZE_INVALID", "ambiguous range"));
         }
         if method == http::Method::DELETE {
-            let repo_del = repo.clone();
-            let digest_del = digest.clone();
-            let deleted_cdc = self
-                .work(move |state| {
-                    let _repo = state.lock_repository(&repo_del);
-                    crate::cdc::delete_blob(&state, &repo_del, &digest_del)
-                })
-                .await?;
-            if deleted_cdc {
-                return Ok(wire::empty(202));
-            }
             let key = wire::blob_key(&repo, &digest);
             let object = self
                 .work(move |state| {
@@ -136,28 +125,6 @@ impl Gateway {
             })
             .await?;
             return Ok(wire::empty(202));
-        }
-
-        let repo_cdc = repo.clone();
-        let digest_cdc = digest.clone();
-        if let Some((total, chunks)) = self
-            .work(move |state| crate::cdc::load_blob(&state, &repo_cdc, &digest_cdc))
-            .await?
-        {
-            let range = wire::range(headers.get("range"), total).map_err(|mut error| {
-                error.range = Some(format!("bytes */{total}"));
-                error
-            })?;
-            return self
-                .cdc_reply(
-                    total,
-                    chunks,
-                    "application/octet-stream".into(),
-                    digest,
-                    method == http::Method::HEAD,
-                    range,
-                )
-                .await;
         }
 
         if method == http::Method::GET {
@@ -211,51 +178,6 @@ impl Gateway {
             range,
         )
         .await
-    }
-
-    async fn cdc_reply(
-        &self,
-        total: u64,
-        chunks: Vec<crate::cdc::CdcChunkSpan>,
-        media: String,
-        digest: String,
-        head: bool,
-        range: Option<(u64, u64)>,
-    ) -> Result<Reply> {
-        let (offset, length) = range.unwrap_or((0, total));
-        let mut response = response_headers(total, &media, &digest, range);
-        if !head && length > 0 {
-            let permit = self
-                .state
-                .workers
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::busy())?;
-            let (mut writer, rx) = channel(&self.state, length)?;
-            let objects = self.state.objects.clone();
-            let dataset = self.state.config.dataset;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let result = crate::cdc::stream_range(
-                    objects.as_ref(),
-                    dataset,
-                    &chunks,
-                    total,
-                    offset,
-                    length,
-                    &mut writer,
-                );
-                writer.finish(
-                    result.map_err(|_| std::io::Error::other("registry CDC range read failed")),
-                );
-            });
-            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|value| (value.map(Frame::data), rx))
-            });
-            *response.body_mut() = StreamBody::new(stream).boxed_unsync();
-        }
-        Ok(response)
     }
 }
 

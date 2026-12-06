@@ -32,7 +32,15 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
     {
         let st = f.server.shared.state.lock();
         let mut cached = None;
-        encode(1 << 4, cur, f.fs.as_ref(), &st, cfg, Some(&mut cached)).unwrap();
+        encode(
+            1 << 4,
+            cur,
+            f.fs.as_ref(),
+            (&*st).into(),
+            cfg,
+            Some(&mut cached),
+        )
+        .unwrap();
         assert_eq!(
             (
                 f.fs.getattr_calls.load(Ordering::Relaxed),
@@ -45,7 +53,15 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
 
         let expected = operations::handle((f.inode, 1), &st, [7; 16]);
         for _ in 0..2 {
-            let r = encode(1 << 19, cur, f.fs.as_ref(), &st, cfg, Some(&mut cached)).unwrap();
+            let r = encode(
+                1 << 19,
+                cur,
+                f.fs.as_ref(),
+                (&*st).into(),
+                cfg,
+                Some(&mut cached),
+            )
+            .unwrap();
             let mut d = Decoder::new(&r.bytes);
             assert_eq!(d.bitmap().unwrap(), 1 << 19);
             let mut v = Decoder::new(d.opaque(1024).unwrap());
@@ -57,12 +73,28 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
 
         f.fs.fsid_failures.store(1, Ordering::Relaxed);
         assert_eq!(
-            encode(1 << 8, cur, f.fs.as_ref(), &st, cfg, Some(&mut cached)).unwrap_err(),
+            encode(
+                1 << 8,
+                cur,
+                f.fs.as_ref(),
+                (&*st).into(),
+                cfg,
+                Some(&mut cached)
+            )
+            .unwrap_err(),
             NfsError(IO)
         );
         assert!(cached.as_ref().unwrap().fsid.is_none());
         for _ in 0..2 {
-            encode(1 << 8, cur, f.fs.as_ref(), &st, cfg, Some(&mut cached)).unwrap();
+            encode(
+                1 << 8,
+                cur,
+                f.fs.as_ref(),
+                (&*st).into(),
+                cfg,
+                Some(&mut cached),
+            )
+            .unwrap();
         }
         assert_eq!(
             (
@@ -76,12 +108,28 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
         f.fs.getattr_failures.store(1, Ordering::Relaxed);
         let mut rc = None;
         assert!(
-            encode(1 << 4, cur, f.fs.as_ref(), &st, cfg, Some(&mut rc)).unwrap_err()
+            encode(
+                1 << 4,
+                cur,
+                f.fs.as_ref(),
+                (&*st).into(),
+                cfg,
+                Some(&mut rc)
+            )
+            .unwrap_err()
                 == NfsError(IO)
                 && rc.is_none()
         );
         for _ in 0..2 {
-            encode(1 << 4, cur, f.fs.as_ref(), &st, cfg, Some(&mut rc)).unwrap();
+            encode(
+                1 << 4,
+                cur,
+                f.fs.as_ref(),
+                (&*st).into(),
+                cfg,
+                Some(&mut rc),
+            )
+            .unwrap();
         }
         assert_eq!(f.fs.getattr_calls.load(Ordering::Relaxed), 2);
     }
@@ -103,7 +151,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
             &mut None,
             &mut operations::Context {
                 principal: &p,
-                state: &mut st,
+                state: operations::StateAccess::ReadWrite(&mut st),
                 fs: f.fs.as_ref(),
                 config: cfg,
                 trace: None,
@@ -159,7 +207,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
         .attrs
         .generation = 2;
     assert_eq!(
-        encode(1 << 19, cur, f.fs.as_ref(), &st, cfg, None).unwrap_err(),
+        encode(1 << 19, cur, f.fs.as_ref(), (&*st).into(), cfg, None).unwrap_err(),
         NfsError(STALE)
     );
     assert_eq!(f.fs.export_calls.load(Ordering::Relaxed), 0);
