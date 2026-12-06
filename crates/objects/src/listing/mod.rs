@@ -11,7 +11,7 @@ use crate::{FileObjects, object_error};
 
 mod native;
 
-const MAX_KEY_BYTES: usize = 4096;
+const MAX_KEY_BYTES: usize = contracts::validation::MAX_OBJECT_KEY_BYTES;
 
 struct Frame {
     inode: u64,

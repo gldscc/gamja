@@ -20,8 +20,7 @@ pub use data::atomic::{
 };
 pub use format::BLOCK_BYTES;
 pub use object::{
-    NativeListing, NativeListingNode, NativeObjectHead, PinnedFile, PinnedObject,
-    VersionBaseFramesRequest,
+    NativeListing, NativeListingNode, NativeObjectHead, PinnedObject, VersionBaseFramesRequest,
 };
 pub use projection_port::ProjectedFilesAdapter;
 pub use store::{FileSystem, read_export_identity};

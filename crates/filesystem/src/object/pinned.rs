@@ -18,7 +18,6 @@ type FrameRange<B> =
 
 pub(crate) struct NativeReads<B> {
     copy: CopyRange<B>,
-    whole: WholeBody<B>,
     frames: FrameRange<B>,
 }
 
@@ -29,7 +28,6 @@ pub struct PinnedObject {
     pub body: Box<dyn ReadBody>,
 }
 
-pub type PinnedFile = (FileAttributes, Option<Box<dyn ReadBody>>);
 pub type NativeObjectHead = (FileAttributes, Option<ChunkId>, Vec<u8>);
 
 struct Body<B> {
@@ -147,31 +145,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn with_native_reads(
         mut self,
         copy: CopyRange<B>,
-        whole: WholeBody<B>,
+        _whole: WholeBody<B>,
         frames: FrameRange<B>,
     ) -> Self {
-        self.adapters.native_reads = Some(NativeReads {
-            copy,
-            whole,
-            frames,
-        });
+        self.adapters.native_reads = Some(NativeReads { copy, frames });
         self
     }
 }
 
 impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
-    pub fn pin_file(&self, inode: u64) -> Result<PinnedFile> {
-        let (transaction, pending) = self.read_transaction_for_inode(inode)?;
-        let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
-        let body = match &self.adapters.native_reads {
-            Some(native) if node.attrs.kind == FileKind::File => {
-                Some(self.pin_body(transaction, &node, native, false, pending)?)
-            }
-            _ => None,
-        };
-        Ok((node.attrs, body))
-    }
-
     pub fn pin_object(&self, validated_key: &str) -> Result<Option<PinnedObject>> {
         self.require_approval_healthy()?;
         let Some(native) = &self.adapters.native_reads else {
@@ -180,7 +162,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         let (transaction, pending) = self.read_transaction_for_dataset()?;
         let (node, pending) = self.object_node_at(&transaction, validated_key, pending)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
-        let body = self.pin_body(transaction, &node, native, true, pending)?;
+        let body = self.pin_body(transaction, &node, native, pending)?;
         Ok(Some(PinnedObject {
             attributes: node.attrs,
             hash,
@@ -227,19 +209,9 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         transaction: kv::ReadTransaction,
         node: &Node,
         native: &NativeReads<B>,
-        object_read: bool,
         pending: Option<ApprovedView>,
     ) -> Result<Box<dyn ReadBody>> {
-        let whole_base = whole_base(&transaction, node, self.dataset)?;
-        // NFS sends an already bounded RPC reply. Object GET evaluates conditions before admission to Blob.
-        if !object_read
-            && pending.is_none()
-            && let Some(receipt) = whole_base
-        {
-            return (native.whole)(&self.blob, transaction.into_snapshot()?, receipt)
-                .map_err(Error::from);
-        }
-        let whole_base = whole_base.is_some();
+        let whole_base = whole_base(&transaction, node, self.dataset)?.is_some();
         let frames = (pending.is_none() && whole_base && self.has_verified_frames())
             .then_some(native.frames);
         let memory = self.reserve_read_plan(size_of::<Body<B>>())?;

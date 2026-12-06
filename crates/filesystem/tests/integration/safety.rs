@@ -55,7 +55,13 @@ impl BlobPort for FaultBlob {
     }
 }
 
-fn fault_fs(root: &Path) -> (FileSystem<MetadataStore, FaultBlob>, Arc<FaultBlob>) {
+fn fault_fs(
+    root: &Path,
+) -> (
+    FileSystem<MetadataStore, FaultBlob>,
+    Arc<FaultBlob>,
+    Arc<volume::Store>,
+) {
     let store = create_store(root);
     let meta = Arc::new(
         MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
@@ -70,13 +76,13 @@ fn fault_fs(root: &Path) -> (FileSystem<MetadataStore, FaultBlob>, Arc<FaultBlob
         wrong_receipt: false.into(),
     });
     let fs = FileSystem::initialize(
-        kv::Database::raw(store, b"filesystem").unwrap(),
+        kv::Database::raw(store.clone(), b"filesystem").unwrap(),
         DATASET,
         meta,
         blob.clone(),
     )
     .unwrap();
-    (fs, blob)
+    (fs, blob, store)
 }
 fn mk<B: BlobPort>(fs: &FileSystem<MetadataStore, B>, name: &str) -> u64 {
     fs.create_node(1, name, FileKind::File, &Default::default(), None)
@@ -140,7 +146,7 @@ fn corruption_detection_and_truncate_boundaries_across_reopen() {
 #[test]
 fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     let root = tempfile::tempdir().unwrap();
-    let (fs, blob) = fault_fs(root.path());
+    let (fs, blob, store) = fault_fs(root.path());
 
     // Bounded reads + multi-block prepare rollback + retryable abort + retryable finalize.
     let bounded_src = bytes(17, 3 * BLOCK + 23);
@@ -167,7 +173,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     assert!(
         fs.getattr(rb).unwrap().size == 3
             && &old_buf == b"old"
-            && fs.scan_pending_roots(None, 128).unwrap().is_empty()
+            && pending_decision_count(&store) == 0
     );
 
     blob.prepares.store(0, Ordering::SeqCst);
@@ -190,14 +196,11 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     assert_eq!(fs.write(fin, 0, &payload).unwrap(), payload.len());
     let mut out = vec![0; payload.len()];
     assert_eq!(fs.read(fin, 0, &mut out).unwrap(), payload.len());
-    assert_eq!(
-        (out, fs.scan_pending_roots(None, 128).unwrap().len()),
-        (payload.clone(), 2)
-    );
+    assert_eq!((out, pending_decision_count(&store)), (payload.clone(), 2));
     assert!(fs.reconcile().is_err());
     blob.fail_finalize.store(false, Ordering::SeqCst);
     assert_eq!(fs.reconcile().unwrap(), 2);
-    assert!(fs.scan_pending_roots(None, 128).unwrap().is_empty());
+    assert_eq!(pending_decision_count(&store), 0);
 
     // Misrouted receipt cannot publish or abort next allocated op; restart grace protects open-unlinked orphans.
     let retry = mk(&fs, "retry");
@@ -213,7 +216,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
     fs.open_inode(old).unwrap();
     fs.open_inode(named).unwrap();
     fs.remove(1, "old-orphan").unwrap();
-    drop((fs, blob));
+    drop((fs, blob, store));
 
     let fs = open(root.path());
     assert_eq!(

@@ -632,3 +632,16 @@ fn nested_branch_view_respects_parent_base_target_overlay_gen_cutoff() {
         ]
     );
 }
+
+#[test]
+fn branch_lock_shard_is_deterministic_and_bounded() {
+    let main = BranchId::main();
+    let exp = BranchId::parse("exp/shard-a").unwrap();
+    let other = BranchId::parse("exp/shard-b").unwrap();
+
+    for bid in [&main, &exp, &other] {
+        let shard = branch_lock_shard(bid);
+        assert!(shard < BRANCH_LOCK_SHARDS);
+        assert_eq!(shard, branch_lock_shard(bid));
+    }
+}

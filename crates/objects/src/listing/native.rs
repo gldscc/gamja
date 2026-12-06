@@ -6,7 +6,7 @@ use contracts::{
 use filesystem::{NativeListing, NativeListingNode, model::Error as FsError};
 use model::{Error, MAX_META_BYTES, ObjectInfo, ObjectPage, Result};
 
-const KEY_BYTES: usize = 4096;
+const KEY_BYTES: usize = contracts::validation::MAX_OBJECT_KEY_BYTES;
 const NAME_BYTES: usize = 255;
 
 struct Position {

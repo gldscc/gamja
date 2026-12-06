@@ -15,8 +15,15 @@ pub(crate) struct StagedObject {
     pub intent_key: String,
     pub intent: crate::upload::Intent,
     pub intent_bytes: Vec<u8>,
-    pub sha256: Option<String>,
-    pub object_version: Option<String>,
+    pub sha256: String,
+    pub object_version: String,
+}
+
+struct PendingStage {
+    object_key: String,
+    intent_key: String,
+    intent: crate::upload::Intent,
+    intent_bytes: Vec<u8>,
 }
 
 pub(crate) enum StagedPayload {
@@ -283,7 +290,7 @@ struct StagedPutResult {
 struct ActiveStream {
     tx: Option<mpsc::Sender<StreamMsg>>,
     handle: JoinHandle<DomainResult<StagedPutResult>>,
-    staged: StagedObject,
+    pending: PendingStage,
 }
 
 impl ActiveStream {
@@ -310,26 +317,24 @@ impl ActiveStream {
             })
             .await?;
 
-        let staged = StagedObject {
+        let pending = PendingStage {
             object_key: object_key.clone(),
             intent_key,
             intent,
             intent_bytes,
-            sha256: None,
-            object_version: None,
         };
 
         if state.is_closed() {
-            cleanup_staged_intent(gateway, staged).await;
+            cleanup_pending_intent(gateway, pending).await;
             return Err(Error::busy());
         }
         let Ok(permit) = state.workers.clone().acquire_owned().await else {
-            cleanup_staged_intent(gateway, staged).await;
+            cleanup_pending_intent(gateway, pending).await;
             return Err(Error::busy());
         };
         if state.is_closed() {
             drop(permit);
-            cleanup_staged_intent(gateway, staged).await;
+            cleanup_pending_intent(gateway, pending).await;
             return Err(Error::busy());
         }
 
@@ -344,7 +349,7 @@ impl ActiveStream {
                     Ok(mem) => Some(mem),
                     Err(err) => {
                         drop(permit);
-                        cleanup_staged_intent(gateway, staged).await;
+                        cleanup_pending_intent(gateway, pending).await;
                         return Err(err.into());
                     }
                 }
@@ -377,7 +382,7 @@ impl ActiveStream {
         Ok(Self {
             tx: Some(tx),
             handle,
-            staged,
+            pending,
         })
     }
 
@@ -402,7 +407,7 @@ impl ActiveStream {
         }
         let put_res = self.handle.await;
         if !matches!(put_res, Ok(Err(model::Error::OutcomeUnknown(_)))) {
-            cleanup_staged_intent(gateway, self.staged).await;
+            cleanup_pending_intent(gateway, self.pending).await;
         }
     }
 
@@ -412,16 +417,16 @@ impl ActiveStream {
         match put_res {
             Ok(Err(error)) => {
                 if !matches!(error, model::Error::OutcomeUnknown(_)) {
-                    cleanup_staged_intent(gateway, self.staged).await;
+                    cleanup_pending_intent(gateway, self.pending).await;
                 }
                 error.into()
             }
             Ok(Ok(_)) => {
-                cleanup_staged_intent(gateway, self.staged).await;
+                cleanup_pending_intent(gateway, self.pending).await;
                 Error::new(500, "UNKNOWN", "staged upload terminated unexpectedly")
             }
             Err(_) => {
-                cleanup_staged_intent(gateway, self.staged).await;
+                cleanup_pending_intent(gateway, self.pending).await;
                 Error::new(500, "UNKNOWN", "staged upload worker failed")
             }
         }
@@ -437,36 +442,41 @@ impl ActiveStream {
             Ok(Ok(result))
                 if result.info.size == expected_bytes && result.bytes_read == expected_bytes =>
             {
-                self.staged.sha256 = Some(result.sha256);
-                self.staged.object_version = Some(model::hex::encode(&result.info.version.0));
-                Ok(self.staged)
+                Ok(StagedObject {
+                    object_key: self.pending.object_key,
+                    intent_key: self.pending.intent_key,
+                    intent: self.pending.intent,
+                    intent_bytes: self.pending.intent_bytes,
+                    sha256: result.sha256,
+                    object_version: model::hex::encode(&result.info.version.0),
+                })
             }
             Ok(Ok(_)) => {
-                cleanup_staged_intent(gateway, self.staged).await;
+                cleanup_pending_intent(gateway, self.pending).await;
                 Err(Error::new(500, "UNKNOWN", "staged upload size mismatch"))
             }
             Ok(Err(error)) => {
                 if !matches!(error, model::Error::OutcomeUnknown(_)) {
-                    cleanup_staged_intent(gateway, self.staged).await;
+                    cleanup_pending_intent(gateway, self.pending).await;
                 }
                 Err(error.into())
             }
             Err(_) => {
-                cleanup_staged_intent(gateway, self.staged).await;
+                cleanup_pending_intent(gateway, self.pending).await;
                 Err(Error::new(500, "UNKNOWN", "staged upload worker failed"))
             }
         }
     }
 }
 
-async fn cleanup_staged_intent(gateway: &Gateway, staged: StagedObject) {
+async fn cleanup_pending_intent(gateway: &Gateway, pending: PendingStage) {
     let _ = gateway
         .work(move |state| {
             crate::upload::cleanup_intent(
                 &state,
-                &staged.intent_key,
-                &staged.intent,
-                &staged.intent_bytes,
+                &pending.intent_key,
+                &pending.intent,
+                &pending.intent_bytes,
             )
         })
         .await;

@@ -12,8 +12,6 @@ pub(crate) struct Descriptor {
     pub media: String,
     pub digest: String,
     pub size: u64,
-    #[serde(default, deserialize_with = "annotations")]
-    pub annotations: BTreeMap<String, String>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Document {
@@ -143,9 +141,6 @@ pub(crate) fn parse(bytes: &[u8], media: Option<&str>) -> Result<Document> {
 impl Document {
     pub fn is_index(&self) -> bool {
         matches!(self.media.as_str(), OCI_INDEX | DOCKER_INDEX)
-    }
-    pub fn layers(&self) -> &[Descriptor] {
-        &self.layers
     }
     pub fn dependencies(&self) -> Vec<&Descriptor> {
         if self.is_index() {

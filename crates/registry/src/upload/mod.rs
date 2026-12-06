@@ -25,10 +25,8 @@ pub(crate) struct Upload {
 struct Part {
     key: String,
     bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    object_version: Option<String>,
+    sha256: String,
+    object_version: String,
 }
 fn key(id: &str) -> String {
     format!("upload/{id}")
@@ -60,22 +58,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn part_provenance_fields_are_backward_compatible() {
-        let legacy: Part =
-            serde_json::from_slice(br#"{"key":"upload-data/u1/0","bytes":42}"#).unwrap();
-        assert_eq!(legacy.key, "upload-data/u1/0");
-        assert_eq!(legacy.bytes, 42);
-        assert_eq!(legacy.sha256, None);
-        assert_eq!(legacy.object_version, None);
-        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
-        assert!(!serialized_legacy.contains("sha256"));
-        assert!(!serialized_legacy.contains("object_version"));
+    fn part_provenance_fields_are_required_and_round_trip() {
+        assert!(
+            serde_json::from_slice::<Part>(br#"{"key":"upload-data/u1/0","bytes":42}"#).is_err()
+        );
+        assert!(
+            serde_json::from_slice::<Part>(
+                format!(
+                    r#"{{"key":"upload-data/u1/0","bytes":42,"sha256":"sha256:{}"}}"#,
+                    "a".repeat(64)
+                )
+                .as_bytes(),
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_slice::<Part>(
+                format!(
+                    r#"{{"key":"upload-data/u1/0","bytes":42,"object_version":"{}"}}"#,
+                    "b".repeat(64)
+                )
+                .as_bytes(),
+            )
+            .is_err()
+        );
 
         let enriched = Part {
             key: "upload-data/u1/0".into(),
             bytes: 42,
-            sha256: Some(format!("sha256:{}", "a".repeat(64))),
-            object_version: Some("b".repeat(64)),
+            sha256: format!("sha256:{}", "a".repeat(64)),
+            object_version: "b".repeat(64),
         };
         let encoded = serde_json::to_vec(&enriched).unwrap();
         let decoded: Part = serde_json::from_slice(&encoded).unwrap();

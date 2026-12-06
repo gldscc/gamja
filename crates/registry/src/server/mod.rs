@@ -176,10 +176,6 @@ impl Gateway {
         Self::with_persistent_state(PersistentState::new(objects, records), config, auth)
     }
 
-    /// Bytes currently in flight on this gateway replica prior to durable commit.
-    pub fn inflight_upload_bytes(&self) -> u64 {
-        self.state.inflight_bytes()
-    }
     pub(crate) async fn work<T: Send + 'static>(
         &self,
         work: impl FnOnce(Arc<State>) -> Result<T> + Send + 'static,

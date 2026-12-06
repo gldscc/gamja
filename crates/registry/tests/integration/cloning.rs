@@ -1,12 +1,9 @@
 use crate::support::*;
 use contracts::{ObjectService, StateStore};
 use model::*;
-use std::{
-    io::{Read, Seek, SeekFrom, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 struct Counters {
@@ -127,8 +124,8 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     );
     assert_eq!(srv.get(&path(&res.location())).await.body, body);
 
-    // 4. Legacy part (without ingress provenance) falls back to streaming get_range and catches
-    // on-disk corruption before clone publication.
+    // 4. Staged part record missing provenance (`sha256`/`object_version`) fails deserialization
+    // cleanly without cloning or falling back to a blind copy.
     let corrupt = pattern(128 * 1024, 99);
     let loc = srv.begin("corrupt").await;
     assert_eq!(
@@ -140,58 +137,25 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     let upload_id = path(&loc).rsplit('/').next().unwrap().to_owned();
     let pkey = format!("part/{upload_id}/00000000");
     let raw_part = recs.load(&pkey).unwrap().unwrap();
-    let mut legacy_part: serde_json::Value = serde_json::from_slice(&raw_part).unwrap();
-    legacy_part.as_object_mut().unwrap().remove("sha256");
-    legacy_part
+    let mut incomplete_part: serde_json::Value = serde_json::from_slice(&raw_part).unwrap();
+    incomplete_part.as_object_mut().unwrap().remove("sha256");
+    incomplete_part
         .as_object_mut()
         .unwrap()
         .remove("object_version");
     recs.apply(&[contracts::StateMutation {
         key: pkey,
         condition: contracts::StateCondition::Any,
-        value: Some(serde_json::to_vec(&legacy_part).unwrap()),
+        value: Some(serde_json::to_vec(&incomplete_part).unwrap()),
     }])
     .unwrap();
 
-    let src = objs
-        .list_objects(DATASET, "upload-data/", None, 128)
-        .unwrap()
-        .objects
-        .pop()
-        .unwrap();
-    let ObjectReference::Blob(rcpt) = src.reference else {
-        panic!()
-    };
-    let (shard_path, off) = {
-        let mut cur = p.blob().manifest(&rcpt).unwrap();
-        let (_entry, ptr) = cur.next_extent().unwrap().unwrap();
-        let ptr = ptr.unwrap();
-        let loc = p.blob().slab().slab_location(ptr.slab_id).unwrap();
-        let mut slab_dir = img.canonicalize().unwrap().into_os_string();
-        slab_dir.push(".slab");
-        let shard = std::path::PathBuf::from(slab_dir)
-            .join(model::hex::encode(&loc.shards[0].replica_id))
-            .join(format!("slab-{:016x}-00.slab", ptr.slab_id.0));
-        (shard, 71 + u64::from(ptr.byte_offset))
-    };
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&shard_path)
-        .unwrap();
-    f.seek(SeekFrom::Start(off)).unwrap();
-    let mut byte = [0];
-    f.read_exact(&mut byte).unwrap();
-    byte[0] ^= 0x40;
-    f.seek(SeekFrom::Start(off)).unwrap();
-    f.write_all(&byte).unwrap();
-    f.sync_all().unwrap();
-
     let before = ctr.clones.load(Ordering::Relaxed);
+    let reads_before = ctr.read_calls.load(Ordering::Relaxed);
     let d = digest(&corrupt);
     assert_eq!(srv.put(&param(&loc, "digest", &d), &[]).await.status, 500);
     assert_eq!(ctr.clones.load(Ordering::Relaxed), before);
-    assert_eq!(ctr.read_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ctr.read_calls.load(Ordering::Relaxed), reads_before);
     assert_eq!(
         srv.head(&format!("/v2/corrupt/blobs/{d}")).await.status,
         404

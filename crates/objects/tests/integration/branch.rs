@@ -187,12 +187,25 @@ impl ObjectBranchStore for BranchStore {
 
 type BranchFo = Arc<FileObjects<MetadataStore, TestBlob>>;
 
-fn open_fo(img: &Path, create: bool) -> (Arc<BranchStore>, BranchFo, Arc<BranchedObjectService>) {
-    let (store, fs) = open_fs(img, create);
+fn open_fo(
+    img: &Path,
+    create: bool,
+) -> (
+    Arc<BranchStore>,
+    Arc<TestBlob>,
+    BranchFo,
+    Arc<BranchedObjectService>,
+) {
+    let (store, meta, blob, fs) = open_fs_ports(img, create);
     let bs = Arc::new(BranchStore::new(store));
     let fo = Arc::new(FileObjects::new(fs).unwrap().with_branch_store(bs.clone()));
-    let branched = Arc::new(BranchedObjectService::new(fo.clone(), bs.clone()));
-    (bs, fo, branched)
+    let branched = Arc::new(BranchedObjectService::new(
+        fo.clone(),
+        bs.clone(),
+        blob.clone(),
+        meta,
+    ));
+    (bs, blob, fo, branched)
 }
 
 fn sel(name: &str, as_of_ms: Option<u64>) -> BranchSelector {
@@ -273,7 +286,7 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     let img = dir.path().join("obj-branch.img");
     let (fa, fb) = (sel("feat/a", None), sel("feat/b", None));
     {
-        let (_, fo, branched) = open_fo(&img, true);
+        let (_, _, fo, branched) = open_fo(&img, true);
         put_br(&branched, "shared.txt", b"main-v1", b"meta-main", None);
         put_br(
             &branched,
@@ -319,7 +332,7 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
         assert_eq!(list(None), vec!["shared.txt", "to-delete.txt"]);
         assert_eq!(list(Some(&fa)), vec!["only-a.txt", "shared.txt"]);
     }
-    let (bs, fo, branched) = open_fo(&img, false);
+    let (bs, blob, fo, branched) = open_fo(&img, false);
     assert_eq!(read_all(fo.as_ref(), "shared.txt").unwrap(), b"main-v1");
     assert_eq!(read_br(&branched, "shared.txt", Some(&fa)).1, b"feat-a-v1");
     assert!(matches!(
@@ -327,21 +340,43 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
         Err(Error::NotFound)
     ));
 
+    // Large (> 48 KiB) and small payloads both route through SyncBlobPort and support rename.
+    let large = vec![0x5Au8; 64 * 1024];
+    put_br(&branched, "large.bin", &large, b"meta-lg", Some(&fa));
+    assert_eq!(read_br(&branched, "large.bin", Some(&fa)).1, large);
+    branched
+        .rename_object_branch(DATASET, "large.bin", "large-renamed.bin", Some(&fa))
+        .unwrap();
+    assert!(matches!(
+        branched.head_object_branch(DATASET, "large.bin", Some(&fa)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(read_br(&branched, "large-renamed.bin", Some(&fa)).1, large);
+    branched
+        .delete_object_branch(
+            DATASET,
+            "large-renamed.bin",
+            ObjectCondition::Any,
+            Some(&fa),
+        )
+        .unwrap();
+
     // 3. as_of time-travel and read-only guard.
     put_any(fo.as_ref(), "doc.txt", b"v1-main", b"");
     let g1 = bs.store.generation().unwrap();
     bs.ts.lock().unwrap().insert(1_000, g1);
+    let rcpt = blob
+        .prepare(DATASET, OperationId(999), &mut Cursor::new(b"v1-main"))
+        .unwrap();
     let v1 = [
-        b"\x82BROBJ1\0".as_slice(),
-        &[1],
-        &7u64.to_be_bytes(),
-        &[0],
+        contracts::branch::BRANCH_RECEIPT_MAGIC,
+        &rcpt.dataset_id.0.to_be_bytes(),
+        &rcpt.operation_id.0.to_be_bytes(),
+        &rcpt.content_hash.0,
+        &rcpt.logical_bytes.to_be_bytes(),
+        &[0u8],
         &0u64.to_be_bytes(),
-        &[1],
-        &ChunkId::from_bytes(b"v1-main").0,
         &0u32.to_be_bytes(),
-        &7u32.to_be_bytes(),
-        b"v1-main",
     ]
     .concat();
     let okey = [
@@ -353,23 +388,24 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     put_any(fo.as_ref(), "doc.txt", b"v2-main", b"");
     bs.hist.lock().unwrap().insert((okey, g1 + 1), Some(v1));
 
-    let hist = branched.scoped(sel("exp/tt", Some(1_000)));
-    assert_eq!(read_all(&hist, "doc.txt").unwrap(), b"v1-main");
+    let hist_sel = sel("exp/tt", Some(1_000));
+    assert_eq!(read_br(&branched, "doc.txt", Some(&hist_sel)).1, b"v1-main");
     assert!(matches!(
-        hist.put_object(
+        branched.put_object_branch(
             DATASET,
             "doc.txt",
             &mut Cursor::new(b"m"),
             ObjectCondition::Any,
-            b""
+            b"",
+            Some(&hist_sel),
         ),
         Err(Error::InvalidArgument(_))
     ));
-    let live = branched.scoped(sel("exp/tt", None));
-    put_any(&live, "doc.txt", b"v3-branch", b"");
+    let live_sel = sel("exp/tt", None);
+    put_br(&branched, "doc.txt", b"v3-branch", b"", Some(&live_sel));
     assert_eq!(
         (
-            read_all(&live, "doc.txt").unwrap(),
+            read_br(&branched, "doc.txt", Some(&live_sel)).1,
             read_all(fo.as_ref(), "doc.txt").unwrap()
         ),
         (b"v3-branch".to_vec(), b"v2-main".to_vec())

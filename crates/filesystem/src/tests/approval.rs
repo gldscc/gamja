@@ -467,13 +467,18 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
         (16, &b"hello GAMJA!\0\0!!"[..])
     );
 
-    let (pa, pb) = fs.pin_file(ed.inode).unwrap();
-    let body = pb.unwrap();
-    assert!(pa == proj && !body.supports_frames());
+    let pinned_ed = fs.pin_object("edited").unwrap().unwrap();
+    assert!(pinned_ed.attributes == proj && !pinned_ed.body.supports_frames());
     let mut out = Vec::new();
-    body.copy(0, 16, &mut out).unwrap();
+    pinned_ed.body.copy(0, 16, &mut out).unwrap();
     assert!(
-        out == b"hello GAMJA!\0\0!!" && fs.pin_file(cl.inode).unwrap().1.unwrap().supports_frames()
+        out == b"hello GAMJA!\0\0!!"
+            && fs
+                .pin_object("clean")
+                .unwrap()
+                .unwrap()
+                .body
+                .supports_frames()
     );
 
     let mut vb = [0u8; 16];
@@ -836,7 +841,6 @@ fn fenced_approval_fails_closed_across_reads_and_mutations() {
 
     fenced(fs.getattr(file));
     fenced(fs.read(file, 0, &mut buf));
-    fenced(fs.pin_file(file));
     fenced(fs.pin_object("f"));
     fenced(fs.head_native_object("f"));
     fenced(fs.native_listing());

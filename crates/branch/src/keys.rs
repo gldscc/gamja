@@ -23,6 +23,20 @@ pub const STATE: &[u8] = b"\x82branch_state/";
 /// Main trunk mutation tracker key.
 pub const MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 
+/// Number of striped lock shards for per-branch overlay serialization.
+pub const BRANCH_LOCK_SHARDS: usize = 64;
+
+/// Map `branch_id` to a deterministic 64-shard overlay lock index (`0..BRANCH_LOCK_SHARDS`).
+#[inline]
+pub fn branch_lock_shard(branch_id: &BranchId) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in branch_id.as_str().as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (BRANCH_LOCK_SHARDS - 1)
+}
+
 /// Overlay tombstone marker byte (`0x00`).
 pub const OVERLAY_TOMBSTONE: u8 = 0x00;
 /// Overlay live payload marker byte (`0x01 || value`).
