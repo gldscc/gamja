@@ -306,7 +306,12 @@ impl EvidencePlaybook {
                 Err(err) => format!("error: {err}"),
             };
             let scrubbed = scrub_outbound(&raw).sanitized;
-            let bounded = truncate_utf8(&scrubbed, MAX_EVIDENCE_VALUE_BYTES, &mut truncated);
+            let (bounded, did_truncate) = model::text::truncate_utf8_with_suffix(
+                &scrubbed,
+                MAX_EVIDENCE_VALUE_BYTES,
+                "...[truncated]",
+            );
+            truncated |= did_truncate;
             items.push(EvidenceItem {
                 tool: tool.name().to_owned(),
                 summary: bounded,
@@ -359,16 +364,4 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
         return true;
     }
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize, truncated: &mut bool) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    *truncated = true;
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...[truncated]", &s[..end])
 }

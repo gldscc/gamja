@@ -32,23 +32,43 @@ pub fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
         || octets[0] >= 240
 }
 
+#[inline]
+const fn embedded_ipv4(segs: &[u16; 8], hi: usize, lo: usize) -> Ipv4Addr {
+    Ipv4Addr::from_bits(((segs[hi] as u32) << 16) | (segs[lo] as u32))
+}
+
 /// Returns `true` when `ip` falls in any non-public IPv6 range (IPv4-mapped forbidden/loopback,
 /// unspecified, multicast, ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`,
-/// documentation `2001:db8::/32`, NAT64 `64:ff9b::/32`, or deprecated IPv4-compatible `::/96`).
+/// documentation `2001:db8::/32`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48` (`64:ff9b::/32`),
+/// SIIT IPv4-translated `::ffff:0:0/96`, 6to4 `2002::/16` embedding non-public IPv4, or
+/// deprecated IPv4-compatible `::/96`).
 pub fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return v4.is_loopback() || is_forbidden_ipv4(v4);
     }
     let segs = ip.segments();
     let seg0 = segs[0];
+    let is_nat64_well_known = segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    let is_nat64_local = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_nat64_prefix = seg0 == 0x0064 && segs[1] == 0xff9b;
+    let is_ipv4_compat = segs[..6] == [0; 6] && !ip.is_loopback();
+    let is_ipv4_translated = segs[..4] == [0; 4] && segs[4] == 0xffff && segs[5] == 0;
+    let is_6to4_non_global = seg0 == 0x2002 && {
+        let v4 = embedded_ipv4(&segs, 1, 2);
+        v4.is_loopback() || is_forbidden_ipv4(v4)
+    };
     ip.is_unspecified()
         || ip.is_multicast()
         || (seg0 & 0xfe00) == 0xfc00
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xffc0) == 0xfec0
         || (seg0 == 0x2001 && segs[1] == 0x0db8)
-        || (seg0 == 0x0064 && segs[1] == 0xff9b)
-        || (segs[..6] == [0; 6] && !ip.is_loopback())
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_nat64_prefix
+        || is_ipv4_compat
+        || is_ipv4_translated
+        || is_6to4_non_global
 }
 
 /// Returns `true` when `host` is an obfuscated integer, hex, octal, or shorthand
@@ -245,6 +265,12 @@ mod tests {
             "https://[fe80::1]/internal",
             "https://[fd00::1]/internal",
             "https://[64:ff9b::169.254.169.254]/meta",
+            "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b:1::10.0.0.1]/hook",
+            "https://[::127.0.0.1]/hook",
+            "https://[::169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:0:169.254.169.254]/latest/meta-data/",
+            "https://[2002:7f00:0001::1]/hook",
             "https://0x7f000001/hook",
             "https://2130706433/hook",
             "https://0177.0.0.1/hook",
@@ -311,6 +337,14 @@ mod tests {
             "fd00::1",
             "::ffff:169.254.169.254",
             "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b::8.8.8.8",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "2002:a9fe:a9fe::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(verify_resolved_ip(ip, true, false).is_err(), "{blocked}");

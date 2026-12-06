@@ -3,6 +3,10 @@
 
 use model::{Error, Result};
 
+#[path = "validation/value_objects.rs"]
+mod value_objects;
+pub use value_objects::{AsciiIdent, ObjectKey, PosixRelPath};
+
 /// Maximum UTF-8 byte length of a TOML/JSON configuration file read by daemons, gateways, or CLI.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
@@ -155,6 +159,17 @@ pub fn validate_posix_object_key(key: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validate a relative POSIX path (`1..=4096` bytes total, each `/`-separated component non-empty,
+/// `<= 255` bytes, free of control characters, and neither `"."` nor `".."`).
+pub fn validate_posix_rel_path(path: &str) -> Result<()> {
+    non_empty_text(
+        path,
+        MAX_OBJECT_KEY_BYTES,
+        "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096",
+    )?;
+    validate_posix_object_key(path)
 }
 
 /// Validate a bucket label (`1..=63` ASCII `[a-z0-9.-]`).

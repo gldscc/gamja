@@ -27,3 +27,26 @@ pub(super) fn shard_index<Q: std::hash::Hash + ?Sized>(key: &Q, shard_mask: usiz
     let h = hasher.finish();
     ((h ^ (h >> 32)) as usize) & shard_mask
 }
+
+pub(super) fn build_shards<T>(
+    total: usize,
+    shard_count: usize,
+    min_per_shard: usize,
+    mut make_shard: impl FnMut(usize) -> T,
+) -> (usize, Box<[crate::CachePadded<parking_lot::RwLock<T>>]>) {
+    let desired = shard_count.max(1).next_power_of_two();
+    let min_total = desired.saturating_mul(min_per_shard.max(1));
+    let actual_shards = if total >= min_total { desired } else { 1 };
+    let shard_mask = actual_shards - 1;
+    let base = total / actual_shards;
+    let rem = total % actual_shards;
+    let shards = (0..actual_shards)
+        .map(|idx| {
+            crate::CachePadded::new(parking_lot::RwLock::new(make_shard(
+                base + usize::from(idx < rem),
+            )))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    (shard_mask, shards)
+}

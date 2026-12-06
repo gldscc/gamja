@@ -208,21 +208,9 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     /// Creates a sharded TTL CLOCK cache with `shard_count` rounded up to a power of two
     /// (falling back to 1 shard when `capacity < shard_count`).
     pub fn with_shards(capacity: usize, shard_count: usize, ttl: Duration) -> Self {
-        let cap = capacity.max(1);
-        let desired = shard_count.max(1).next_power_of_two();
-        let actual_shards = if cap >= desired { desired } else { 1 };
-        let shard_mask = actual_shards - 1;
-        let base = cap / actual_shards;
-        let rem = cap % actual_shards;
-        let shards = (0..actual_shards)
-            .map(|idx| {
-                CachePadded::new(RwLock::new(TtlCache::new(
-                    base + usize::from(idx < rem),
-                    ttl,
-                )))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let (shard_mask, shards) = super::build_shards(capacity.max(1), shard_count, 1, |cap| {
+            TtlCache::new(cap, ttl)
+        });
         Self { shard_mask, shards }
     }
 

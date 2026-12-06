@@ -45,7 +45,12 @@ impl EvidenceAccumulator {
         self.seen_tools.insert(item.tool.clone());
         let clean = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.summary) {
             let (scrubbed_val, _) = scrub_json_value(&parsed);
-            let bounded = truncate_utf8(&scrubbed_val.to_string(), MAX_DOSSIER_TEXT_BYTES);
+            let bounded = model::text::truncate_utf8_with_suffix(
+                &scrubbed_val.to_string(),
+                MAX_DOSSIER_TEXT_BYTES,
+                "...[truncated]",
+            )
+            .0;
             if let Some(slot) = self.slot_mut(item.tool.as_str())
                 && slot.is_none()
             {
@@ -72,7 +77,12 @@ impl EvidenceAccumulator {
             Ok(val) => {
                 let (scrubbed_val, _) = scrub_json_value(&val);
                 if self.preflight_results.len() < MAX_PREFLIGHT_ITEMS_IN_DOSSIER {
-                    let bounded = truncate_utf8(&scrubbed_val.to_string(), MAX_DOSSIER_TEXT_BYTES);
+                    let bounded = model::text::truncate_utf8_with_suffix(
+                        &scrubbed_val.to_string(),
+                        MAX_DOSSIER_TEXT_BYTES,
+                        "...[truncated]",
+                    )
+                    .0;
                     self.preflight_results
                         .push(format!("{tool_name}: {bounded}"));
                 }
@@ -162,16 +172,5 @@ fn resolve_target_id(alert: &AlertEvent, action: &Tier2Action) -> String {
 
 pub(super) fn scrub_text_bounded(raw: &str, max_bytes: usize) -> String {
     let clean = scrub_outbound(raw).sanitized;
-    truncate_utf8(&clean, max_bytes)
-}
-
-pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...[truncated]", &text[..end])
+    model::text::truncate_utf8_with_suffix(&clean, max_bytes, "...[truncated]").0
 }

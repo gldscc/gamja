@@ -132,6 +132,39 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
             .filter_map(|slot| slot.as_ref().map(|entry| &entry.value))
     }
 
+    /// Looks up the slot at `idx` without modifying its reference bit.
+    #[inline]
+    pub(super) fn peek_at(&self, idx: usize) -> Option<&V> {
+        self.slots.get(idx)?.as_ref().map(|slot| &slot.value)
+    }
+
+    /// Inserts or updates `(key, value)` without evicting, setting the new slot's reference bit.
+    pub(super) fn insert_slot(&mut self, key: K, value: V, referenced: bool) -> usize
+    where
+        K: Clone,
+    {
+        if let Some(&idx) = self.index.get(&key)
+            && let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut)
+        {
+            slot.value = value;
+            *slot.referenced.get_mut() = referenced;
+            return idx;
+        }
+        let idx = if let Some(slot_idx) = self.free.pop() {
+            slot_idx
+        } else {
+            self.slots.push(None);
+            self.slots.len() - 1
+        };
+        self.slots[idx] = Some(ClockSlot {
+            key: key.clone(),
+            value,
+            referenced: AtomicBool::new(referenced),
+        });
+        self.index.insert(key, idx);
+        idx
+    }
+
     /// Inserts or updates `(key, value)`, returning the previous value if `key` existed.
     pub fn insert(&mut self, key: K, value: V) -> Option<V>
     where
@@ -147,18 +180,7 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         if self.index.len() >= self.capacity {
             self.evict_one();
         }
-        let idx = if let Some(slot_idx) = self.free.pop() {
-            slot_idx
-        } else {
-            self.slots.push(None);
-            self.slots.len() - 1
-        };
-        self.slots[idx] = Some(ClockSlot {
-            key: key.clone(),
-            value,
-            referenced: AtomicBool::new(false),
-        });
-        self.index.insert(key, idx);
+        self.insert_slot(key, value, false);
         None
     }
 
@@ -176,9 +198,17 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
 
     /// Retains only entries for which `keep(&key, &value)` returns `true`, returning the number
     /// of evicted entries.
-    pub fn retain<F>(&mut self, mut keep: F) -> usize
+    pub fn retain<F>(&mut self, keep: F) -> usize
     where
         F: FnMut(&K, &V) -> bool,
+    {
+        self.retain_with(keep, |_, _| {})
+    }
+
+    pub(super) fn retain_with<F, E>(&mut self, mut keep: F, mut on_evict: E) -> usize
+    where
+        F: FnMut(&K, &V) -> bool,
+        E: FnMut(&K, V),
     {
         let mut removed = 0usize;
         for idx in 0..self.slots.len() {
@@ -189,6 +219,7 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
             if evict && let Some(slot) = self.slots[idx].take() {
                 self.index.remove(&slot.key);
                 self.free.push(idx);
+                on_evict(&slot.key, slot.value);
                 removed += 1;
             }
         }
@@ -215,9 +246,13 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
     }
 
     fn evict_one(&mut self) {
+        let _ = self.evict_one_entry();
+    }
+
+    pub(super) fn evict_one_entry(&mut self) -> Option<(K, V)> {
         let len = self.slots.len();
-        if len == 0 {
-            return;
+        if len == 0 || self.index.is_empty() {
+            return None;
         }
         if self.hand >= len {
             self.hand = 0;
@@ -238,13 +273,15 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
                 }
             };
             if evict {
-                if let Some(entry) = self.slots[idx].take() {
+                let evicted = self.slots[idx].take().map(|entry| {
                     self.index.remove(&entry.key);
-                }
+                    (entry.key, entry.value)
+                });
                 self.free.push(idx);
-                return;
+                return evicted;
             }
         }
+        None
     }
 }
 
@@ -322,18 +359,8 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         ttl_ms: Option<u64>,
         clock: Option<Arc<dyn Clock>>,
     ) -> Self {
-        let cap = capacity.max(1);
-        let desired = shard_count.max(1).next_power_of_two();
-        let actual_shards = if cap >= desired { desired } else { 1 };
-        let shard_mask = actual_shards - 1;
-        let base = cap / actual_shards;
-        let rem = cap % actual_shards;
-        let shards = (0..actual_shards)
-            .map(|idx| {
-                CachePadded::new(RwLock::new(ClockCache::new(base + usize::from(idx < rem))))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let (shard_mask, shards) =
+            super::build_shards(capacity.max(1), shard_count, 1, ClockCache::new);
         Self {
             shard_mask,
             shards,

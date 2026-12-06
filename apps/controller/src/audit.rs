@@ -8,7 +8,7 @@ use contracts::controller::{
     verify_audit_chain,
 };
 use kv::{ReadOnlyTable, Table};
-use model::{Error, Result};
+use model::{Error, Result, text::truncate_utf8_in_place};
 use serde::{Deserialize, Serialize};
 
 /// Unhashed deterministic audit event input carried inside a replicated [`crate::store::ControllerCommand`].
@@ -29,14 +29,14 @@ pub struct AuditInput {
 
 impl AuditInput {
     pub fn bounded(mut self) -> Self {
-        truncate_utf8(&mut self.actor, MAX_AUDIT_FIELD_BYTES);
-        truncate_utf8(&mut self.action, MAX_AUDIT_FIELD_BYTES);
-        truncate_utf8(&mut self.target, MAX_AUDIT_FIELD_BYTES);
+        truncate_utf8_in_place(&mut self.actor, MAX_AUDIT_FIELD_BYTES);
+        truncate_utf8_in_place(&mut self.action, MAX_AUDIT_FIELD_BYTES);
+        truncate_utf8_in_place(&mut self.target, MAX_AUDIT_FIELD_BYTES);
         if let Some(d) = &mut self.confirmation_digest {
-            truncate_utf8(d, MAX_AUDIT_FIELD_BYTES);
+            truncate_utf8_in_place(d, MAX_AUDIT_FIELD_BYTES);
         }
-        truncate_utf8(&mut self.outcome, MAX_AUDIT_FIELD_BYTES);
-        truncate_utf8(&mut self.detail, MAX_AUDIT_DETAIL_BYTES);
+        truncate_utf8_in_place(&mut self.outcome, MAX_AUDIT_FIELD_BYTES);
+        truncate_utf8_in_place(&mut self.detail, MAX_AUDIT_DETAIL_BYTES);
         self
     }
 }
@@ -159,15 +159,4 @@ pub fn verify_stored_audit_chain(
         ));
     }
     Ok(entries.len())
-}
-
-fn truncate_utf8(s: &mut String, max: usize) {
-    if s.len() <= max {
-        return;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
 }

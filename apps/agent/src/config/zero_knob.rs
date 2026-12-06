@@ -18,9 +18,10 @@ pub fn resolve_zero_knob_limits(
     config: &AgentConfig,
     limits: &volume::Limits,
 ) -> ZeroKnobRuntimeTuning {
-    let sys_mem = volume::Limits::detect_system_memory();
+    let sys_mem = model::sys_mem::detect();
     let total_ram_bytes = sys_mem
-        .host_memory_bytes
+        .host_total_bytes
+        .filter(|&b| b > 0)
         .unwrap_or(limits.memory_bytes as u64);
     let cgroup_ram_limit_bytes = config
         .limits

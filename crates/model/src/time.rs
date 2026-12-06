@@ -186,6 +186,37 @@ fn parse_ascii_digits_u8(raw: &str, err: &'static str) -> Result<u8> {
         .map_err(|_| Error::InvalidArgument(err.into()))
 }
 
+fn parse_mmdd_hhmmss(year: i64, mmdd: &str, hhmmss: &str, err: &'static str) -> Result<u64> {
+    let dt = UtcDateTime {
+        year,
+        month: parse_ascii_digits_u8(&mmdd[0..2], err)?,
+        day: parse_ascii_digits_u8(&mmdd[2..4], err)?,
+        hour: parse_ascii_digits_u8(&hhmmss[0..2], err)?,
+        minute: parse_ascii_digits_u8(&hhmmss[2..4], err)?,
+        second: parse_ascii_digits_u8(&hhmmss[4..6], err)?,
+    };
+    dt.to_unix_secs().ok_or(Error::InvalidArgument(err.into()))
+}
+
+/// Parse a strict proleptic Gregorian calendar date (`YYYY-MM-DD`) into `(year, month, day)`.
+///
+/// Rejects out-of-range months/days including invalid leap days (e.g. `2025-02-29`),
+/// `2025-02-31`, `2025-04-31`, month `0`/`13`, and day `0`/`32`.
+pub fn parse_civil_date(raw: &str) -> Result<(i64, u8, u8)> {
+    const ERR: &str = "invalid civil calendar date";
+    let b = raw.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
+    let month = parse_ascii_digits_u8(&raw[5..7], ERR)?;
+    let day = parse_ascii_digits_u8(&raw[8..10], ERR)?;
+    if days_from_civil(year, month, day).is_none() {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    Ok((year, month, day))
+}
+
 /// Parse an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`) into Unix epoch seconds.
 pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
     const ERR: &str = "invalid SigV4 UTC timestamp";
@@ -193,15 +224,31 @@ pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
-    let dt = UtcDateTime {
-        year: parse_ascii_digits_u64(&raw[0..4], ERR)? as i64,
-        month: parse_ascii_digits_u8(&raw[4..6], ERR)?,
-        day: parse_ascii_digits_u8(&raw[6..8], ERR)?,
-        hour: parse_ascii_digits_u8(&raw[9..11], ERR)?,
-        minute: parse_ascii_digits_u8(&raw[11..13], ERR)?,
-        second: parse_ascii_digits_u8(&raw[13..15], ERR)?,
-    };
-    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR.into()))
+    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
+    parse_mmdd_hhmmss(year, &raw[4..8], &raw[9..15], ERR)
+}
+
+/// Parse an X.509 ASN.1 `UTCTime` (`YYMMDDHHMMSSZ`, RFC 5280 §4.1.2.5.1) into Unix epoch seconds.
+pub fn parse_asn1_utctime(raw: &str) -> Result<u64> {
+    const ERR: &str = "invalid ASN.1 UTCTime timestamp";
+    let b = raw.as_bytes();
+    if b.len() != 13 || b[12] != b'Z' {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    let yy = i64::from(parse_ascii_digits_u8(&raw[0..2], ERR)?);
+    let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+    parse_mmdd_hhmmss(year, &raw[2..6], &raw[6..12], ERR)
+}
+
+/// Parse an X.509 ASN.1 `GeneralizedTime` (`YYYYMMDDHHMMSSZ`, RFC 5280 §4.1.2.5.2) into Unix epoch seconds.
+pub fn parse_asn1_generalized_time(raw: &str) -> Result<u64> {
+    const ERR: &str = "invalid ASN.1 GeneralizedTime timestamp";
+    let b = raw.as_bytes();
+    if b.len() != 15 || b[14] != b'Z' {
+        return Err(Error::InvalidArgument(ERR.into()));
+    }
+    let year = parse_ascii_digits_u64(&raw[0..4], ERR)? as i64;
+    parse_mmdd_hhmmss(year, &raw[4..8], &raw[8..14], ERR)
 }
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into Unix epoch seconds.
@@ -220,19 +267,15 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
         None => stem,
     };
     let b = core.as_bytes();
-    if b.len() != 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+    if b.len() != 19 || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
         return Err(Error::InvalidArgument(ERR.into()));
     }
+    let (year, month, day) =
+        parse_civil_date(&core[0..10]).map_err(|_| Error::InvalidArgument(ERR.into()))?;
     let dt = UtcDateTime {
-        year: parse_ascii_digits_u64(&core[0..4], ERR)? as i64,
-        month: parse_ascii_digits_u8(&core[5..7], ERR)?,
-        day: parse_ascii_digits_u8(&core[8..10], ERR)?,
+        year,
+        month,
+        day,
         hour: parse_ascii_digits_u8(&core[11..13], ERR)?,
         minute: parse_ascii_digits_u8(&core[14..16], ERR)?,
         second: parse_ascii_digits_u8(&core[17..19], ERR)?,
@@ -405,6 +448,13 @@ mod tests {
             "",
             "1969-12-31T23:59:59Z",
             "2023-02-29T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2025-02-31T00:00:00Z",
+            "2025-04-31T00:00:00Z",
+            "2025-00-01T00:00:00Z",
+            "2025-13-01T00:00:00Z",
+            "2025-01-00T00:00:00Z",
+            "2025-01-32T00:00:00Z",
             "2100-02-29T00:00:00Z",
             "2024-02-29T24:00:00Z",
             "2024-02-29T00:60:00Z",
@@ -415,6 +465,55 @@ mod tests {
             "2024/02/29T00:00:00Z",
         ] {
             assert!(parse_rfc3339_utc(bad_rfc).is_err(), "bad_rfc={bad_rfc}");
+        }
+
+        assert_eq!(parse_civil_date("2024-02-29").unwrap(), (2024, 2, 29));
+        for bad_date in [
+            "",
+            "2025-02-29",
+            "2025-02-31",
+            "2025-04-31",
+            "2025-00-10",
+            "2025-13-10",
+            "2025-01-00",
+            "2025-01-32",
+            "2024/02/29",
+        ] {
+            assert!(parse_civil_date(bad_date).is_err(), "bad_date={bad_date}");
+        }
+
+        assert_eq!(parse_asn1_utctime("240229000000Z").unwrap(), 1_709_164_800);
+        assert_eq!(
+            parse_asn1_generalized_time("20240229000000Z").unwrap(),
+            1_709_164_800
+        );
+        for bad_utc in [
+            "250229000000Z",
+            "250231000000Z",
+            "250431000000Z",
+            "250001000000Z",
+            "251301000000Z",
+            "250100000000Z",
+            "250132000000Z",
+            "+40229000000Z",
+            "240229000000",
+        ] {
+            assert!(parse_asn1_utctime(bad_utc).is_err(), "bad_utc={bad_utc}");
+        }
+        for bad_gen in [
+            "20250229000000Z",
+            "20250231000000Z",
+            "20250431000000Z",
+            "20250001000000Z",
+            "20251301000000Z",
+            "20250100000000Z",
+            "20250132000000Z",
+            "20240229000000",
+        ] {
+            assert!(
+                parse_asn1_generalized_time(bad_gen).is_err(),
+                "bad_gen={bad_gen}"
+            );
         }
 
         for bad_amz in [

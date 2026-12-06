@@ -3,6 +3,7 @@
 
 use crate::error::{HookError, Result};
 use contracts::events::{CloudEvent, EventSeverity, HookTargetPreset};
+use model::text::truncate_utf8;
 use serde_json::{Value, json};
 
 /// Strategy trait for formatting a [`CloudEvent`] into a target preset's JSON payload.
@@ -329,15 +330,4 @@ fn opsgenie_priority(severity: EventSeverity) -> &'static str {
         EventSeverity::Warning => "P3",
         EventSeverity::Info => "P5",
     }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }

@@ -129,6 +129,11 @@ mod tests {
             (true, true, vec![addr("fe80::1", 443)]),
             (true, true, vec![addr("fd00::1", 443)]),
             (true, true, vec![addr("::ffff:169.254.169.254", 443)]),
+            (true, true, vec![addr("64:ff9b::169.254.169.254", 443)]),
+            (true, true, vec![addr("64:ff9b::127.0.0.1", 443)]),
+            (true, true, vec![addr("64:ff9b:1::10.0.0.1", 443)]),
+            (true, true, vec![addr("::127.0.0.1", 443)]),
+            (true, true, vec![addr("::169.254.169.254", 443)]),
             (
                 true,
                 true,

@@ -140,14 +140,19 @@ impl BinaryWriter {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
-    /// Write a bounded `u8` length after enforcing `len <= max_len` and [`checked_u8_len`].
-    pub fn write_len_u8(&mut self, len: usize, max_len: usize, field: &'static str) -> Result<u8> {
+    fn check_write_len(len: usize, max_len: usize, field: &'static str) -> Result<()> {
         if len > max_len {
             return Err(Error::invalid_input(
                 field,
                 format!("length {len} exceeds bound {max_len}"),
             ));
         }
+        Ok(())
+    }
+
+    /// Write a bounded `u8` length after enforcing `len <= max_len` and [`checked_u8_len`].
+    pub fn write_len_u8(&mut self, len: usize, max_len: usize, field: &'static str) -> Result<u8> {
+        Self::check_write_len(len, max_len, field)?;
         let wire = checked_u8_len(len, field)?;
         self.write_u8(wire);
         Ok(wire)
@@ -161,12 +166,7 @@ impl BinaryWriter {
         field: &'static str,
         endian: Endian,
     ) -> Result<u16> {
-        if len > max_len {
-            return Err(Error::invalid_input(
-                field,
-                format!("length {len} exceeds bound {max_len}"),
-            ));
-        }
+        Self::check_write_len(len, max_len, field)?;
         let wire = checked_u16_len(len, field)?;
         self.write_u16(wire, endian);
         Ok(wire)
@@ -180,12 +180,7 @@ impl BinaryWriter {
         field: &'static str,
         endian: Endian,
     ) -> Result<u32> {
-        if len > max_len {
-            return Err(Error::invalid_input(
-                field,
-                format!("length {len} exceeds bound {max_len}"),
-            ));
-        }
+        Self::check_write_len(len, max_len, field)?;
         let wire = checked_u32_len(len, field)?;
         self.write_u32(wire, endian);
         Ok(wire)

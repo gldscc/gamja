@@ -2,7 +2,7 @@
 
 use super::{
     ClusterSummary, MaintenanceStatus, TargetMetrics, TimelineEvent,
-    collector::{MAX_DOSSIER_TEXT_BYTES, scrub_text_bounded, truncate_utf8},
+    collector::{MAX_DOSSIER_TEXT_BYTES, scrub_text_bounded},
 };
 use crate::{
     coalescer::{AlertEvent, MaintenanceConflictGuard},
@@ -277,7 +277,9 @@ fn parse_log_event(item: &serde_json::Value) -> TimelineEvent {
     let summary = item
         .get("summary")
         .and_then(|v| v.as_str())
-        .map(|s| truncate_utf8(s, MAX_DOSSIER_TEXT_BYTES))
+        .map(|s| {
+            model::text::truncate_utf8_with_suffix(s, MAX_DOSSIER_TEXT_BYTES, "...[truncated]").0
+        })
         .unwrap_or_else(|| format!("{event_type} on {subject}"));
     TimelineEvent {
         time_ms,
