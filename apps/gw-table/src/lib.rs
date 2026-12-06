@@ -29,9 +29,9 @@ mod tests;
 use config::TableGatewayConfig;
 use gateway::TableGatewayNode;
 
-use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, net::SocketAddr, path::Path, pin::Pin};
 
 impl GatewayConfig for TableGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -59,34 +59,41 @@ const CLI_SPEC: CliSpec = CliSpec::new(
 
 /// Execute the `gamja-gw-table` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
-}
-
-fn runtime_for_config(config: &TableGatewayConfig) -> GatewayRuntime {
-    GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
-}
-
-fn serve_blocking(config: TableGatewayConfig) -> Result<()> {
-    let runtime = runtime_for_config(&config);
-    gateway_kit::run_async(
-        runtime,
-        || async move {
-            let node = TableGatewayNode::start(config).await?;
-            let http_addr = node.http_addr();
-            let metrics_addr = node.metrics_addr();
-            model::log::info(
-                "gamja-gw-table",
-                "ready",
-                &[
-                    model::log::Field::display("http", &http_addr),
-                    model::log::Field::debug("metrics", &metrics_addr),
-                ],
-            );
-            Ok(node)
-        },
-        TableGatewayNode::exit_future,
-        TableGatewayNode::shutdown,
+    gateway_kit::run_cli(
+        &CLI_SPEC,
+        args,
+        gateway_kit::serve_async_gateway::<TableGatewayNode>,
     )
+}
+
+impl AsyncGateway for TableGatewayNode {
+    type Config = TableGatewayConfig;
+    const SERVICE_NAME: &'static str = "gamja-gw-table";
+    const ENDPOINT_LABEL: &'static str = "http";
+
+    fn runtime(config: &TableGatewayConfig) -> GatewayRuntime {
+        GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
+    }
+
+    fn start(config: TableGatewayConfig) -> impl std::future::Future<Output = Result<Self>> + Send {
+        Self::start(config)
+    }
+
+    fn endpoint_addr(&self) -> SocketAddr {
+        self.http_addr()
+    }
+
+    fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr()
+    }
+
+    fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        self.exit_future()
+    }
+
+    fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.shutdown()
+    }
 }
 
 #[cfg(test)]
@@ -97,7 +104,7 @@ mod lib_runtime_tests {
     fn runtime_for_config_selects_multithread() {
         let mut cfg = TableGatewayConfig::default();
         assert!(matches!(
-            runtime_for_config(&cfg),
+            TableGatewayNode::runtime(&cfg),
             GatewayRuntime::MultiThread {
                 worker_threads,
                 max_blocking_workers: Some(_),
@@ -107,7 +114,7 @@ mod lib_runtime_tests {
 
         cfg.io_worker_threads = Some(5);
         assert!(matches!(
-            runtime_for_config(&cfg),
+            TableGatewayNode::runtime(&cfg),
             GatewayRuntime::MultiThread {
                 worker_threads: 5,
                 max_blocking_workers: Some(_),

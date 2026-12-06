@@ -1,7 +1,6 @@
 use super::{ControllerStore, commands::StoredExternalAuthConfig};
 use contracts::{
-    auto_rag::{AutoRagDlqEntry, AutoRagStats, AutoRagStatusReply},
-    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
+    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{
         ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
@@ -185,43 +184,6 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_branches_arc(&self, scope: Option<&BranchScope>) -> Result<Vec<Arc<BranchRef>>> {
-        if let Some(s) = scope {
-            s.validate()?;
-        }
-        let snap = self.snapshot.load();
-        Ok(snap
-            .ops
-            .branches
-            .values()
-            .filter(|b| scope.is_none_or(|wanted| &b.scope == wanted))
-            .cloned()
-            .collect())
-    }
-
-    pub fn resolve_branch_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
-        as_of.validate()?;
-        let snap = self.snapshot.load();
-        let current_rev = snap.topology.meta.revision;
-        match as_of {
-            AsOfPoint::Latest => Ok(current_rev),
-            AsOfPoint::Generation(g) => {
-                if g > current_rev {
-                    Err(Error::NotFound)
-                } else {
-                    Ok(g)
-                }
-            }
-            AsOfPoint::TimestampMs(ts) => snap
-                .ops
-                .branch_timestamps
-                .range(..=ts)
-                .next_back()
-                .map(|(_, gen_num)| *gen_num)
-                .ok_or(Error::NotFound),
-        }
-    }
-
     pub fn get_projection_arc(&self, projection_id: &ProjectionId) -> Result<Arc<ProjectionRef>> {
         self.snapshot
             .load()
@@ -236,17 +198,6 @@ impl ControllerStore {
         self.get_projection_arc(projection_id).map(|p| (*p).clone())
     }
 
-    pub fn list_projections_arc(&self) -> Result<Vec<Arc<ProjectionRef>>> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .projections
-            .values()
-            .cloned()
-            .collect())
-    }
-
     pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
         Ok(self
             .snapshot
@@ -256,78 +207,6 @@ impl ControllerStore {
             .values()
             .map(|p| (**p).clone())
             .collect())
-    }
-
-    pub fn list_autorag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .autorag_dlq
-            .values()
-            .filter(|e| policy_id.is_none_or(|pid| e.policy_id == pid))
-            .map(|e| (**e).clone())
-            .collect())
-    }
-
-    pub fn get_autorag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        let snap = self.snapshot.load();
-        let policy = snap
-            .ops
-            .autorag_policies
-            .get(policy_id)
-            .map(|p| p.masked())
-            .ok_or(Error::NotFound)?;
-        let stats = snap
-            .ops
-            .autorag_stats
-            .get(policy_id)
-            .map(|s| (**s).clone())
-            .unwrap_or_else(|| AutoRagStats {
-                policy_id: policy_id.to_owned(),
-                ..AutoRagStats::default()
-            });
-        let dlq_entries = snap
-            .ops
-            .autorag_dlq
-            .values()
-            .filter(|e| e.policy_id == policy_id)
-            .map(|e| (**e).clone())
-            .collect();
-        Ok(AutoRagStatusReply {
-            policy,
-            stats,
-            dlq_entries,
-        })
-    }
-
-    pub fn list_autorag_statuses(&self) -> Result<Vec<AutoRagStatusReply>> {
-        let snap = self.snapshot.load();
-        let mut out = Vec::with_capacity(snap.ops.autorag_policies.len());
-        for policy in snap.ops.autorag_policies.values() {
-            let stats = snap
-                .ops
-                .autorag_stats
-                .get(policy.policy_id.as_str())
-                .map(|s| (**s).clone())
-                .unwrap_or_else(|| AutoRagStats {
-                    policy_id: policy.policy_id.clone(),
-                    ..AutoRagStats::default()
-                });
-            let dlq_entries = snap
-                .ops
-                .autorag_dlq
-                .values()
-                .filter(|e| e.policy_id == policy.policy_id)
-                .map(|e| (**e).clone())
-                .collect();
-            out.push(AutoRagStatusReply {
-                policy: policy.masked(),
-                stats,
-                dlq_entries,
-            });
-        }
-        Ok(out)
     }
 
     pub fn shield_policy(&self) -> Arc<ShieldPolicy> {

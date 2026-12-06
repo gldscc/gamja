@@ -49,8 +49,6 @@ pub struct DenialEmitter {
     sink: Option<DenialEventSink>,
     clock: Arc<dyn Clock>,
     seq: AtomicU64,
-    emitted: AtomicU64,
-    suppressed: AtomicU64,
 }
 
 impl DenialEmitter {
@@ -64,17 +62,7 @@ impl DenialEmitter {
             sink,
             clock,
             seq: AtomicU64::new(1),
-            emitted: AtomicU64::new(0),
-            suppressed: AtomicU64::new(0),
         }
-    }
-
-    pub fn emitted_count(&self) -> u64 {
-        self.emitted.load(Ordering::Acquire)
-    }
-
-    pub fn suppressed_count(&self) -> u64 {
-        self.suppressed.load(Ordering::Acquire)
     }
 
     pub fn emit(&self, principal: &Principal, action: &str, resource: &str, reason: DenyReason) {
@@ -84,11 +72,9 @@ impl DenialEmitter {
             reason,
         };
         if self.limiter.get(&key).is_some() {
-            self.suppressed.fetch_add(1, Ordering::AcqRel);
             return;
         }
         self.limiter.insert(key, ());
-        self.emitted.fetch_add(1, Ordering::AcqRel);
 
         let Some(ref sink) = self.sink else {
             return;

@@ -123,11 +123,6 @@ pub enum MultiVectorDoc {
 }
 
 impl MultiVectorDoc {
-    /// Creates an `ExactF32` [`MultiVectorDoc`] from token slices.
-    pub fn from_f32_tokens(dim: usize, tokens: &[&[f32]]) -> Result<Self> {
-        Self::from_f32_slices(dim, tokens)
-    }
-
     pub(crate) fn from_f32_slices<T: AsRef<[f32]>>(dim: usize, tokens: &[T]) -> Result<Self> {
         validate_tokens(dim, tokens)?;
         let mut flat = Vec::with_capacity(tokens.len() * dim);
@@ -139,11 +134,6 @@ impl MultiVectorDoc {
             num_tokens: tokens.len(),
             flat,
         })
-    }
-
-    /// Creates a quantized `RaBitQ4` [`MultiVectorDoc`] packed into [`FastScanBlock32`] blocks.
-    pub fn from_rabitq4_tokens(quantizer: &RaBitQ4Quantizer, tokens: &[&[f32]]) -> Result<Self> {
-        Self::from_rabitq4_slices(quantizer, tokens)
     }
 
     pub(crate) fn from_rabitq4_slices<T: AsRef<[f32]>>(

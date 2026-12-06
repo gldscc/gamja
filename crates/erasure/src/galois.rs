@@ -60,12 +60,6 @@ pub const fn gf_add(a: u8, b: u8) -> u8 {
     a ^ b
 }
 
-/// Subtraction in `GF(2^8)` (identical to addition in characteristic 2).
-#[inline]
-pub const fn gf_sub(a: u8, b: u8) -> u8 {
-    a ^ b
-}
-
 /// Multiplication in `GF(2^8)`.
 #[inline]
 pub const fn gf_mul(a: u8, b: u8) -> u8 {

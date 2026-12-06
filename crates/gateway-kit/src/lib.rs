@@ -23,19 +23,21 @@ pub use config::{
     RuntimeLimits, TransferBounds, TransferLimits, TransferLimitsWire, load_env, read_config,
 };
 pub use defaults::{
-    DEFAULT_METRICS_PORT, EnvReader, check_distinct_port, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_nfs_host,
-    default_nfs_port, default_public_origin, default_spool_bytes, default_stream_bytes,
-    default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
-    parse_bool_env, resolve_relative_path, split_csv_entries,
+    DEFAULT_METRICS_PORT, DEFAULT_SECURITY_MAX_STALENESS_SECS, EnvReader, check_distinct_port,
+    default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
+    default_nfs_host, default_nfs_port, default_public_origin, default_security_max_staleness_secs,
+    default_spool_bytes, default_stream_bytes, default_stream_count, default_timeout_secs,
+    default_true, default_workers, loopback_addr, parse_bool_env, resolve_relative_path,
+    split_csv_entries,
 };
 pub use lifecycle::{
     bootstrap_gateway_async, bootstrap_gateway_sync, capture_error, remaining_drain, shutdown_all,
     shutdown_runtime_async, start_gateway_metrics,
 };
 pub use runtime::{
-    GatewayRuntime, default_io_worker_threads, run_async, run_async_gateway, run_sync_gateway,
-    spawn_periodic_blocking_task, wait_shutdown_signal,
+    AsyncGateway, GatewayRuntime, SyncGateway, default_io_worker_threads, listener_exit_future,
+    log_gateway_ready, run_async, run_async_gateway, run_sync_gateway, serve_async_gateway,
+    serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,
 };
 pub use security::{
     SecuritySyncStatus, SecuritySyncTracker, sync_security_state, sync_security_state_tracked,

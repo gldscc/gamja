@@ -38,7 +38,7 @@ impl OpsProxyService {
             id
         } else if let Some(id) = req.hook_id {
             if self.hook_engine.get_hook(&id).is_none()
-                && let Some(upsert) = self.backend.resolve_hook_for_test(&id)?
+                && let Some(upsert) = self.backend.resolve_hook_upsert(&id)?
             {
                 let _ = self.hook_engine.upsert_hook(&upsert);
             }

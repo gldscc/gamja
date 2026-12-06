@@ -95,44 +95,6 @@ impl FastScanBlock32 {
         pack_vector_into_blocks(&mut self.blocks, self.padded_dim, lane, per_vec_code)
     }
 
-    /// Packs `count <= 32` contiguous per-vector codes into `dst_blocks`, zeroing unused lanes.
-    pub fn pack_from_codes(
-        codes_flat: &[u8],
-        count: usize,
-        padded_dim: usize,
-        dst_blocks: &mut [AlignedBlock32],
-    ) -> Result<()> {
-        if padded_dim < 2 || !padded_dim.is_multiple_of(2) {
-            return Err(Error::InvalidArgument(
-                "FastScanBlock32 requires even padded_dim >= 2".into(),
-            ));
-        }
-        if count > FASTSCAN_BLOCK_LANES {
-            return Err(Error::InvalidArgument(
-                "FastScanBlock32 count exceeds 32 lanes".into(),
-            ));
-        }
-        let code_bytes = padded_dim / 2;
-        if codes_flat.len() != count * code_bytes {
-            return Err(Error::InvalidArgument(
-                "FastScanBlock32 source codes length mismatch".into(),
-            ));
-        }
-        if dst_blocks.len() != code_bytes {
-            return Err(Error::InvalidArgument(
-                "FastScanBlock32 destination buffer length mismatch".into(),
-            ));
-        }
-        dst_blocks.fill(AlignedBlock32::default());
-        for lane in 0..count {
-            let src = &codes_flat[lane * code_bytes..(lane + 1) * code_bytes];
-            for (dst, &byte) in dst_blocks.iter_mut().zip(src.iter()) {
-                dst.0[lane] = byte;
-            }
-        }
-        Ok(())
-    }
-
     /// Accumulates quantized 4-bit LUT dot sums across all 32 vector lanes into `out_u32`.
     #[inline]
     pub fn accumulate(&self, query_lut: &QueryLut4, out_u32: &mut [u32; FASTSCAN_BLOCK_LANES]) {

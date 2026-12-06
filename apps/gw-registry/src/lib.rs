@@ -13,9 +13,9 @@ mod identity;
 pub use config::RegistryGatewayConfig;
 pub use gateway::RegistryGatewayNode;
 
-use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, net::SocketAddr, path::Path, pin::Pin};
 
 impl GatewayConfig for RegistryGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -43,34 +43,43 @@ const CLI_SPEC: CliSpec = CliSpec::new(
 
 /// Execute the `gamja-gw-registry` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
-}
-
-fn runtime_for_config(config: &RegistryGatewayConfig) -> GatewayRuntime {
-    config.runtime.into_runtime()
-}
-
-fn serve_blocking(config: RegistryGatewayConfig) -> Result<()> {
-    let runtime = runtime_for_config(&config);
-    gateway_kit::run_async(
-        runtime,
-        || async move {
-            let node = RegistryGatewayNode::start(config).await?;
-            let registry_addr = node.registry_addr();
-            let metrics_addr = node.metrics_addr();
-            model::log::info(
-                "gamja-gw-registry",
-                "ready",
-                &[
-                    model::log::Field::display("registry", &registry_addr),
-                    model::log::Field::debug("metrics", &metrics_addr),
-                ],
-            );
-            Ok(node)
-        },
-        RegistryGatewayNode::exit_future,
-        RegistryGatewayNode::shutdown,
+    gateway_kit::run_cli(
+        &CLI_SPEC,
+        args,
+        gateway_kit::serve_async_gateway::<RegistryGatewayNode>,
     )
+}
+
+impl AsyncGateway for RegistryGatewayNode {
+    type Config = RegistryGatewayConfig;
+    const SERVICE_NAME: &'static str = "gamja-gw-registry";
+    const ENDPOINT_LABEL: &'static str = "registry";
+
+    fn runtime(config: &RegistryGatewayConfig) -> GatewayRuntime {
+        config.runtime.into_runtime()
+    }
+
+    fn start(
+        config: RegistryGatewayConfig,
+    ) -> impl std::future::Future<Output = Result<Self>> + Send {
+        Self::start(config)
+    }
+
+    fn endpoint_addr(&self) -> SocketAddr {
+        self.registry_addr()
+    }
+
+    fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr()
+    }
+
+    fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        self.exit_future()
+    }
+
+    fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.shutdown()
+    }
 }
 
 #[cfg(test)]
@@ -83,7 +92,7 @@ mod tests {
             let mut cfg = RegistryGatewayConfig::default();
             cfg.runtime.io_worker_threads = override_n;
             assert!(matches!(
-                runtime_for_config(&cfg),
+                RegistryGatewayNode::runtime(&cfg),
                 GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }
                     if override_n.map_or(worker_threads >= check, |_| worker_threads == check)
             ));

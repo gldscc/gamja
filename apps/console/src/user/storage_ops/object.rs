@@ -5,7 +5,7 @@ use crate::{
     user_ops::{ApiResult, UserOpsService, now_secs},
 };
 use auth::{
-    sigv4::{SigV4Credentials, SigV4PresignRequest, format_amz_date, presign_v4},
+    sigv4::{SigV4Credentials, SigV4PresignRequest, presign_v4},
     sts::{IssueUserStsRequest, UserStsScope},
     user::storage::Storage,
 };
@@ -197,7 +197,7 @@ impl UserOpsService {
         }
         let effective_expires_secs = req.expires_secs.min(sts_remaining);
         let expires_at = now.saturating_add(effective_expires_secs);
-        let amz_date = format_amz_date(now);
+        let amz_date = model::time::format_amz_date(now);
         let endpoint = self.endpoints.s3.as_deref().unwrap_or(&self.public_origin);
         let path = format!("/{}/{}", req.bucket, req.key);
         let url = presign_v4(SigV4PresignRequest {

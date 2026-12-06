@@ -38,6 +38,14 @@ pub const fn default_timeout_secs() -> u64 {
     30
 }
 
+/// Default authorization security-sync staleness threshold in seconds (`120`).
+pub const DEFAULT_SECURITY_MAX_STALENESS_SECS: u64 = 120;
+
+/// Default authorization security-sync staleness threshold in seconds (`120`).
+pub const fn default_security_max_staleness_secs() -> u64 {
+    DEFAULT_SECURITY_MAX_STALENESS_SECS
+}
+
 /// Default maximum concurrent connections (`64`).
 pub const fn default_connections() -> usize {
     64

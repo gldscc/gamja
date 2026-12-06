@@ -1,10 +1,7 @@
 use super::{
     SCIM_GROUPS, SCIM_TOKENS, SCIM_USERS,
     http::validate_scim_id,
-    types::{
-        DirectorySnapshot, ScimEnrichment, ScimGroupRecord, ScimTokenIssued, ScimTokenRecord,
-        ScimTokenSummary, ScimUserRecord, ScimUserSummary,
-    },
+    types::{ScimEnrichment, ScimGroupRecord, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
 };
 use crate::{
     Authority,
@@ -19,21 +16,6 @@ pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> b
     user.external_id.as_deref() == Some(identity.subject.as_str())
         || user.user_name == identity.subject
         || (identity.email.is_some() && user.email == identity.email)
-}
-
-fn collect_effective_groups(user: &ScimUserRecord, all_groups: &[ScimGroupRecord]) -> Vec<String> {
-    let mut groups = user.groups.clone();
-    for grp in all_groups {
-        if grp
-            .members
-            .iter()
-            .any(|m| m.value == user.id || m.value == user.user_name)
-            && !groups.contains(&grp.display_name)
-        {
-            groups.push(grp.display_name.clone());
-        }
-    }
-    groups
 }
 
 impl Authority {
@@ -117,69 +99,6 @@ impl Authority {
     ) -> Result<Option<ScimEnrichment>> {
         let dir = self.scim_directory().await?;
         Ok(dir.enrichment(identity))
-    }
-
-    pub async fn list_directory(&self, cookie: &str) -> Result<DirectorySnapshot> {
-        let _permit = self.enter()?;
-        self.authorize_privileged_action(cookie, None, "cluster:ExternalAuthGet", "*")
-            .await?;
-        let users_raw = self.load_all_scim_users().await?;
-        let groups = self.load_all_scim_groups().await?;
-        let users = users_raw
-            .into_iter()
-            .map(|u| {
-                let effective_groups = collect_effective_groups(&u, &groups);
-                let ScimUserRecord {
-                    id,
-                    external_id,
-                    user_name,
-                    display_name,
-                    email,
-                    active,
-                    groups: _,
-                    roles,
-                    updated_at,
-                } = u;
-                ScimUserSummary {
-                    id,
-                    external_id,
-                    user_name,
-                    display_name,
-                    email,
-                    active,
-                    groups: effective_groups,
-                    roles,
-                    updated_at,
-                }
-            })
-            .collect();
-        let page = self.list(SCIM_TOKENS, None, 64).await?;
-        let mut tokens = Vec::new();
-        for key in page.keys {
-            if let Some((t, _)) = self.json::<ScimTokenRecord>(key).await? {
-                let ScimTokenRecord {
-                    id,
-                    name,
-                    prefix,
-                    hash: _,
-                    created_at,
-                    revoked,
-                } = t;
-                tokens.push(ScimTokenSummary {
-                    id,
-                    name,
-                    prefix,
-                    created_at,
-                    revoked,
-                });
-            }
-        }
-        Ok(DirectorySnapshot {
-            scim_enabled: self.with_external_auth(|ext| ext.scim.enabled),
-            users,
-            groups,
-            tokens,
-        })
     }
 
     pub async fn issue_scim_token(

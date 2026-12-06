@@ -2,8 +2,8 @@
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_true, load_env,
-    loopback_addr, read_config,
+    default_connections, default_drain_secs, default_metrics_bind,
+    default_security_max_staleness_secs, default_true, load_env, loopback_addr, read_config,
 };
 use ipnet::IpNet;
 use model::{Error, Result, env as gamja_env};
@@ -51,9 +51,6 @@ const fn default_replay_bytes() -> usize {
 }
 const fn default_lease_secs() -> u64 {
     90
-}
-const fn default_security_max_staleness_secs() -> u64 {
-    120
 }
 
 /// Unified authorization settings (`[authz]` TOML / `GAMJA_AUTHZ_*` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).

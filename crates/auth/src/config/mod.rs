@@ -47,24 +47,6 @@ impl Config {
         self
     }
 
-    /// Apply a cohesive [`AuthIdentityProviders`] block to this authority configuration.
-    pub fn with_identity_providers(mut self, providers: AuthIdentityProviders) -> Self {
-        self.providers = providers;
-        self
-    }
-
-    /// Apply a cohesive [`AuthBackendPorts`] block to this authority configuration.
-    pub fn with_backend_ports(mut self, ports: AuthBackendPorts) -> Self {
-        self.ports = ports;
-        self
-    }
-
-    /// Apply a cohesive [`AuthzConfig`] block to this authority configuration.
-    pub fn with_authz(mut self, authz: AuthzConfig) -> Self {
-        self.authz = authz;
-        self
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.network.validate()?;
         self.limits.validate()?;

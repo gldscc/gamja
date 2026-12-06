@@ -16,9 +16,9 @@ pub use gateway::NfsGatewayNode;
 pub use projection::{PROJECTION_STATE_NS, ProjectionMountContext};
 pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
 
-use gateway_kit::{CliSpec, GatewayConfig};
+use gateway_kit::{CliSpec, GatewayConfig, SyncGateway};
 use model::Result;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, net::SocketAddr, path::Path};
 
 impl GatewayConfig for NfsGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -46,25 +46,31 @@ const CLI_SPEC: CliSpec = CliSpec::new(
 
 /// Execute the `gamja-gw-nfs` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(
+        &CLI_SPEC,
+        args,
+        gateway_kit::serve_sync_gateway::<NfsGatewayNode>,
+    )
 }
 
-fn serve_blocking(config: NfsGatewayConfig) -> Result<()> {
-    gateway_kit::run_sync_gateway(
-        || {
-            let node = NfsGatewayNode::start(config, None)?;
-            let nfs_addr = node.nfs_addr();
-            let metrics_addr = node.metrics_addr();
-            model::log::info(
-                "gamja-gw-nfs",
-                "ready",
-                &[
-                    model::log::Field::display("nfs", &nfs_addr),
-                    model::log::Field::debug("metrics", &metrics_addr),
-                ],
-            );
-            Ok(node)
-        },
-        NfsGatewayNode::shutdown,
-    )
+impl SyncGateway for NfsGatewayNode {
+    type Config = NfsGatewayConfig;
+    const SERVICE_NAME: &'static str = "gamja-gw-nfs";
+    const ENDPOINT_LABEL: &'static str = "nfs";
+
+    fn start(config: NfsGatewayConfig) -> Result<Self> {
+        Self::start(config, None)
+    }
+
+    fn endpoint_addr(&self) -> SocketAddr {
+        self.nfs_addr()
+    }
+
+    fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr()
+    }
+
+    fn shutdown(self) -> Result<()> {
+        self.shutdown()
+    }
 }

@@ -15,9 +15,9 @@ pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
 pub use storage::RemoteFilesStorage;
 
-use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, net::SocketAddr, path::Path};
 
 impl GatewayConfig for WebdavGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -45,33 +45,39 @@ const CLI_SPEC: CliSpec = CliSpec::new(
 
 /// Execute the `gamja-gw-webdav` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
-}
-
-fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {
-    GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
-}
-
-fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
-    let runtime = runtime_for_config(&config);
-    gateway_kit::run_async_gateway(
-        runtime,
-        || async move {
-            let node = WebdavGatewayNode::start(config).await?;
-            let webdav_addr = node.webdav_addr();
-            let metrics_addr = node.metrics_addr();
-            model::log::info(
-                "gamja-gw-webdav",
-                "ready",
-                &[
-                    model::log::Field::display("webdav", &webdav_addr),
-                    model::log::Field::debug("metrics", &metrics_addr),
-                ],
-            );
-            Ok(node)
-        },
-        WebdavGatewayNode::shutdown,
+    gateway_kit::run_cli(
+        &CLI_SPEC,
+        args,
+        gateway_kit::serve_async_gateway::<WebdavGatewayNode>,
     )
+}
+
+impl AsyncGateway for WebdavGatewayNode {
+    type Config = WebdavGatewayConfig;
+    const SERVICE_NAME: &'static str = "gamja-gw-webdav";
+    const ENDPOINT_LABEL: &'static str = "webdav";
+
+    fn runtime(config: &WebdavGatewayConfig) -> GatewayRuntime {
+        GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
+    }
+
+    fn start(
+        config: WebdavGatewayConfig,
+    ) -> impl std::future::Future<Output = Result<Self>> + Send {
+        Self::start(config)
+    }
+
+    fn endpoint_addr(&self) -> SocketAddr {
+        self.webdav_addr()
+    }
+
+    fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr()
+    }
+
+    fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.shutdown()
+    }
 }
 
 #[cfg(test)]
@@ -82,7 +88,7 @@ mod tests {
     fn runtime_for_config_selects_multithread() {
         let mut cfg = WebdavGatewayConfig::default();
         assert!(matches!(
-            runtime_for_config(&cfg),
+            WebdavGatewayNode::runtime(&cfg),
             GatewayRuntime::MultiThread {
                 worker_threads,
                 max_blocking_workers: Some(_),
@@ -92,7 +98,7 @@ mod tests {
 
         cfg.io_worker_threads = Some(5);
         assert!(matches!(
-            runtime_for_config(&cfg),
+            WebdavGatewayNode::runtime(&cfg),
             GatewayRuntime::MultiThread {
                 worker_threads: 5,
                 max_blocking_workers: Some(_),
