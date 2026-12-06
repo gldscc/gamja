@@ -1062,3 +1062,221 @@ fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> mode
     assert!(matches!(ff_err, model::Error::Conflict(_)));
     Ok(())
 }
+
+#[test]
+fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum() -> model::Result<()>
+{
+    use crate::{
+        approval::Runtime,
+        branch::BranchDurabilityBridge,
+        test_support::{DispatchWorkers, create_image, grp_id, rep_id},
+    };
+    use contracts::replication::AuthorityTerm;
+    use parking_lot::Mutex;
+    use replication::{
+        ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
+        QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct FencingPoolBranchBridge {
+        fenced: AtomicBool,
+        before_writes: AtomicU64,
+        kv_commits: Mutex<Vec<Vec<u8>>>,
+        after_commits: AtomicU64,
+    }
+
+    impl FencingPoolBranchBridge {
+        fn new() -> Self {
+            Self {
+                fenced: AtomicBool::new(false),
+                before_writes: AtomicU64::new(0),
+                kv_commits: Mutex::new(Vec::new()),
+                after_commits: AtomicU64::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.before_writes.store(0, Ordering::Relaxed);
+            self.kv_commits.lock().clear();
+            self.after_commits.store(0, Ordering::Relaxed);
+        }
+    }
+
+    impl BranchDurabilityBridge for FencingPoolBranchBridge {
+        fn before_write(&self) -> model::Result<()> {
+            self.before_writes.fetch_add(1, Ordering::Relaxed);
+            if self.fenced.load(Ordering::Acquire) {
+                return Err(model::Error::OutcomeUnknown("branch bridge fenced".into()));
+            }
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, encoded_ops: &[u8]) -> model::Result<bool> {
+            assert_eq!(&encoded_ops[..4], b"TKV1");
+            self.kv_commits.lock().push(encoded_ops.to_vec());
+            Ok(false)
+        }
+
+        fn after_commit(&self, _generation: u64) -> model::Result<()> {
+            self.after_commits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("bridge-pool.img"), 64 << 20);
+    let bridge = Arc::new(FencingPoolBranchBridge::new());
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    let b1 = BranchId::parse("exp/bridge-1")?;
+    let b2 = BranchId::parse("exp/bridge-2")?;
+    bridge.reset();
+    branches.record_timestamp(5_000)?;
+    create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into()))?;
+    create_branch(&branches, &b2, None, BranchScope::Namespace("ns".into()))?;
+    let view1 = branches.open_view(&b1, None)?;
+    view1.put(b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1", b"v1")?;
+    assert_eq!(bridge.before_writes.load(Ordering::Relaxed), 4);
+    assert_eq!(bridge.kv_commits.lock().len(), 4);
+    assert_eq!(bridge.after_commits.load(Ordering::Relaxed), 4);
+
+    // Branch-to-branch merge and delete_branch both invoke the bridge.
+    bridge.reset();
+    branches.merge_branch(&MergeBranchReq {
+        source_branch: b1.clone(),
+        target_branch: b2.clone(),
+        strategy: MergeStrategy::SourceWins,
+    })?;
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: b1.clone(),
+    })?;
+    assert_eq!(bridge.kv_commits.lock().len(), 3);
+
+    // Fencing rejects every branch catalog, overlay, pre-image, and merge operation fail-closed.
+    bridge.fenced.store(true, Ordering::Release);
+    assert!(matches!(
+        branches.record_timestamp(6_000),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        branches.put_main(b"app/blocked", b"v"),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert!(store.get(b"app/blocked")?.is_none());
+    assert!(matches!(
+        branches.delete_main(b"app/blocked"),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        create_branch(
+            &branches,
+            &BranchId::parse("exp/fenced")?,
+            None,
+            BranchScope::Namespace("ns".into())
+        ),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    let view2 = branches.open_view(&b2, None)?;
+    assert!(matches!(
+        view2.put(b"k/blocked", b"v"),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(view2.get(b"k/blocked")?, None);
+    assert!(matches!(
+        branches.merge_branch(&MergeBranchReq {
+            source_branch: b2.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::SourceWins,
+        }),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        branches.delete_branch(&DeleteBranchReq {
+            branch_id: b2.clone()
+        }),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    assert!(branches.get_branch(&b2).is_ok());
+
+    // Real Tier-1 Follower fencing + Primary quorum replication via PoolApprovalBranchBridge.
+    let limits = Limits::default();
+    let img_p = create_image(dir.path(), "br-p.img", 256 << 20, limits.clone())?;
+    let img_f = create_image(dir.path(), "br-f.img", 256 << 20, limits.clone())?;
+    let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
+    let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits)?;
+    rt_f.set_follower_mode();
+
+    let (group, rep_p, rep_f) = (grp_id(77), rep_id(1), rep_id(2));
+    let applier_f = Arc::new(ReplicaApplier::new(
+        group,
+        rep_f,
+        rt_f.clone(),
+        Arc::new(ReplState::new(rt_f.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("br-cl-f"),
+            rt_f.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, rep_p, AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: rep_f,
+            node: "follower".into(),
+            client: applier_f,
+        }],
+        Arc::new(ReplState::new(rt_p.pool().raw_store())),
+        ReplicatedLog::new(
+            group,
+            rep_p,
+            &(rt_p.clone() as Arc<dyn ApprovalApplyPort>),
+            Arc::new(CatchupLog::open(
+                dir.path().join("br-cl-p"),
+                rt_p.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?,
+    )?;
+    rt_p.attach_quorum(coord.clone())?;
+    let workers = DispatchWorkers::start(&rt_p, 1);
+
+    let f_branches = BranchStore::with_runtime(rt_f.pool().raw_store(), rt_f.clone());
+    assert!(matches!(
+        create_branch(
+            &f_branches,
+            &BranchId::parse("exp/follower-blocked")?,
+            None,
+            BranchScope::Namespace("ns".into())
+        ),
+        Err(model::Error::Conflict(_))
+    ));
+
+    let p_branches = BranchStore::with_runtime(rt_p.pool().raw_store(), rt_p.clone());
+    let rep_b = BranchId::parse("exp/replicated")?;
+    create_branch(
+        &p_branches,
+        &rep_b,
+        None,
+        BranchScope::Namespace("ns".into()),
+    )?;
+    let p_view = p_branches.open_view(&rep_b, None)?;
+    p_view.put(b"tbl/row-1", b"quorum-val-1")?;
+    // Commit one follow-up op so follower learns commit order of `p_view.put`.
+    p_branches.record_timestamp(9_999)?;
+    // Follower has replicated branch catalog + overlay entry via Tier-1 TKV1 projection.
+    assert_eq!(f_branches.get_branch(&rep_b)?.branch_id, rep_b);
+    let f_view = f_branches.open_view(&rep_b, None)?;
+    assert_eq!(
+        f_view.get(b"tbl/row-1")?.as_deref(),
+        Some(b"quorum-val-1".as_slice())
+    );
+    assert!(matches!(
+        f_view.put(b"tbl/row-1", b"follower-bypass"),
+        Err(model::Error::Conflict(_))
+    ));
+
+    workers.shutdown()?;
+    coord.shutdown();
+    Ok(())
+}

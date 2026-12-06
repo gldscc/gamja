@@ -1,6 +1,11 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
-use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC};
+use contracts::{
+    auto_rag::{
+        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
+    },
+    table::{TABLE_KEY_PREFIX, TKV1_MAGIC},
+};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use volume::{
@@ -23,6 +28,26 @@ fn is_ddl_schema_key(key: &[u8]) -> bool {
         || (key.starts_with(TABLE_KEY_PREFIX)
             && key.len() == LOCAL_SCHEMA_KEY_LEN
             && key.ends_with(b"/meta/schema"))
+}
+
+fn is_auto_rag_kv_key(key: &[u8]) -> bool {
+    key.starts_with(AUTO_RAG_POLICY_PREFIX)
+        || key.starts_with(AUTO_RAG_STATS_PREFIX)
+        || key.starts_with(AUTO_RAG_IDX_PREFIX)
+        || key.starts_with(AUTO_RAG_DLQ_PREFIX)
+}
+
+pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
+    key.starts_with(TABLE_KEY_PREFIX)
+        || branch::keys::is_internal_branch_key(key)
+        || is_auto_rag_kv_key(key)
+}
+
+fn is_cow_gen_key(key: &[u8]) -> bool {
+    is_ddl_schema_key(key)
+        || key.starts_with(branch::keys::HIST)
+        || key.starts_with(branch::keys::PIN)
+        || key == branch::keys::MAIN_LAST_GEN
 }
 
 const OP_PUT: u8 = 1;
@@ -129,9 +154,9 @@ fn decode_put_op<'a>(
     key: &'a [u8],
     cost: &mut WriteCost,
 ) -> Result<TableKvOp<'a>> {
-    if !key.starts_with(TABLE_KEY_PREFIX) {
+    if !is_allowed_tkv1_kv_key(key) {
         return Err(Error::InvalidArgument(
-            "TKV1 OP_PUT key must start with \\x82tbl/ namespace prefix".into(),
+            "TKV1 OP_PUT key must belong to \\x82tbl/, \\x82rag_*, or branch namespace".into(),
         ));
     }
     let vlen = cursor.read_u32_be("truncated TKV1 value length")? as usize;
@@ -147,9 +172,10 @@ fn decode_put_op<'a>(
 }
 
 fn decode_delete_op<'a>(key: &'a [u8], cost: &mut WriteCost) -> Result<TableKvOp<'a>> {
-    if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
+    if !is_allowed_tkv1_kv_key(key) && !key.starts_with(EXTENT_REF_PREFIX) {
         return Err(Error::InvalidArgument(
-            "TKV1 OP_DELETE key must start with \\x82tbl/ or \\x82ext/ prefix".into(),
+            "TKV1 OP_DELETE key must belong to \\x82tbl/, \\x82ext/, \\x82rag_*, or branch namespace"
+                .into(),
         ));
     }
     cost.operations = cost.operations.saturating_add(1);
@@ -233,11 +259,11 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
     if ops.is_empty() {
         return Ok(());
     }
-    // DDL schema mutations must advance `store.generation()` on every replica so
-    // `table::SchemaCatalog` invalidates cached schemas immediately on `CreateTable`/`DeleteTable`.
+    // DDL schema and COW branch generation/pin/history mutations must advance
+    // `store.generation()` on every replica so caches and `as_of` snapshots stay coherent.
     let needs_cow = ops.iter().any(|op| match op {
         TableKvOp::ExtentPut { .. } => true,
-        TableKvOp::Put(k, _) | TableKvOp::Delete(k) => is_ddl_schema_key(k),
+        TableKvOp::Put(k, _) | TableKvOp::Delete(k) => is_cow_gen_key(k),
     });
     if !needs_cow {
         let mut kv_ops = Vec::with_capacity(ops.len());
@@ -250,7 +276,16 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
         }
         return store.commit_kv_ops(&kv_ops, Duration::from_secs(10));
     }
-    store.transaction_wait(Duration::from_secs(10), |tx| {
+    let puts_pin = ops
+        .iter()
+        .any(|op| matches!(op, TableKvOp::Put(k, _) if k.starts_with(branch::keys::PIN)));
+    let deletes_pin = ops
+        .iter()
+        .any(|op| matches!(op, TableKvOp::Delete(k) if k.starts_with(branch::keys::PIN)));
+    if puts_pin {
+        crate::branch::pin_cache_for_store(store.id()).note_pin_created();
+    }
+    let res = store.transaction_wait(Duration::from_secs(10), |tx| {
         for op in ops {
             match op {
                 TableKvOp::Put(k, v) => tx.put(k, v)?,
@@ -273,7 +308,11 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
             }
         }
         Ok(())
-    })
+    });
+    if (res.is_err() && puts_pin) || (res.is_ok() && deletes_pin) {
+        crate::branch::pin_cache_for_store(store.id()).note_pin_deleted();
+    }
+    res
 }
 
 pub(crate) struct TableKvPreparedStage {

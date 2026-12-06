@@ -20,6 +20,8 @@ pub enum WriteOpKind {
     GsiApply,
     SplitImport,
     SplitSeal,
+    BranchTimestamp,
+    AutoRagMeta,
 }
 
 /// Contextual metadata for a durable table mutation.

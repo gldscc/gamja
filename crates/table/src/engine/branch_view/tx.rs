@@ -1,24 +1,22 @@
-//! Transaction-scoped branch overlay reads, row decoding, and mutation transitions.
+//! Transaction-scoped branch overlay mutation transitions over [`TableWriteTx`].
 
-use super::{branch_blob_chunk_key, decode_branch_row};
+use super::branch_blob_chunk_key;
 use crate::{
-    engine::codec::{INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, encode_lsi_value},
+    engine::{
+        codec::{INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, encode_lsi_value},
+        write_tx::TableWriteTx,
+    },
     keys,
 };
 use branch::{
     codec::{State, decode_ref, encode_ref},
-    keys::{
-        self as br_keys, OverlayEntry, branch_hist_key, branch_hist_prefix, branch_meta_key,
-        branch_overlay_key, branch_state_key, decode_overlay_value, decode_overlay_value_owner,
-    },
+    keys::{self as br_keys, branch_meta_key, branch_overlay_key, branch_state_key},
 };
-use bytes::Bytes;
 use contracts::{
     branch::{BranchId, BranchSelector, BranchStatus},
-    table::{Item, TableKey, TableSchema, encode_item_into},
+    table::{Item, TableConflict, TableKey, TableSchema, encode_item_into},
 };
 use model::{Error, Result};
-use volume::Transaction;
 
 const BLOB_CHUNK_BYTES: usize = 48 * 1024;
 
@@ -38,85 +36,51 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
     Ok(bid)
 }
 
-pub(crate) fn get_key_in_tx(
-    tx: &mut Transaction<'_>,
-    chain: &[BranchId],
-    as_of_gen: u64,
-    user_key: &[u8],
-) -> Result<Option<Bytes>> {
-    for bid in chain {
-        let okey = branch_overlay_key(bid, user_key)?;
-        if let Some(raw) = tx.get(&okey)? {
-            return decode_overlay_value_owner(raw);
-        }
-    }
-    if tx.generation() == as_of_gen {
-        return Ok(tx.get(user_key)?.map(Bytes::from_owner));
-    }
-    let hist_pfx = branch_hist_prefix(user_key)?;
-    let mut cursor = branch_hist_key(user_key, as_of_gen)?;
-    let page = tx.scan(Some(&cursor), 2)?;
-    for (hk, hv) in &page.entries {
-        if hk.starts_with(&hist_pfx) && hk.as_slice() > cursor.as_slice() {
-            return match decode_overlay_value(hv)? {
-                OverlayEntry::Live(bytes) => Ok(Some(Bytes::copy_from_slice(bytes))),
-                OverlayEntry::Tombstone => Ok(None),
-            };
-        }
-        cursor.clear();
-        cursor.extend_from_slice(hk);
-    }
-    Ok(tx.get(user_key)?.map(Bytes::from_owner))
-}
-
-pub(crate) fn decode_row_in_tx(
-    tx: &mut Transaction<'_>,
-    chain: &[BranchId],
-    as_of_gen: u64,
-    raw: &[u8],
-) -> Result<Item> {
-    decode_branch_row(
-        tx,
-        raw,
-        |tx, addr, buf| tx.read_bytes(addr, buf),
-        |tx, ckey| get_key_in_tx(tx, chain, as_of_gen, ckey),
-    )
-}
-
 fn write_overlay_kv(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     branch_id: &BranchId,
     user_key: &[u8],
     val_opt: Option<&[u8]>,
     added_keys: &mut u64,
 ) -> Result<()> {
     let okey = branch_overlay_key(branch_id, user_key)?;
-    if tx.get(&okey)?.is_none() {
+    if !tx.contains_key(&okey)? {
         *added_keys = added_keys.saturating_add(1);
     }
     match val_opt {
-        Some(v) => tx.put(&okey, &br_keys::encode_live_value(v)?)?,
-        None => tx.put(&okey, &br_keys::encode_tombstone())?,
+        Some(v) => tx.put_branch_kv(&okey, &br_keys::encode_live_value(v)?)?,
+        None => tx.put_branch_kv(&okey, &br_keys::encode_tombstone())?,
     }
     Ok(())
 }
 
 pub(crate) fn apply_branch_transition(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     branch_id: &BranchId,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    let meta_raw = tx
-        .get(&branch_meta_key(branch_id))?
-        .ok_or(Error::NotFound)?;
+    let snap_gen = tx
+        .snapshot_ref()
+        .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
+        .generation();
+    let meta_key = branch_meta_key(branch_id);
+    let meta_raw = tx.get(&meta_key)?.ok_or(Error::NotFound)?;
     let mut meta = decode_ref(&meta_raw)?;
     if meta.status != BranchStatus::Active {
         return Err(contracts::table::branch_not_active(branch_id));
     }
-    let write_gen = tx.generation().saturating_add(1);
+    let state_key = branch_state_key(branch_id);
+    let mut state = match tx.get(&state_key)? {
+        Some(existing) if existing.len() == State::ENCODED_BYTES => State::decode(&existing)?,
+        _ => State::default(),
+    };
+    let write_gen = state
+        .last_overlay_gen
+        .saturating_add(1)
+        .max(snap_gen.saturating_add(1));
     let mut added = 0u64;
     let r_key = keys::row_key(schema.id, key)?;
 
@@ -190,13 +154,8 @@ pub(crate) fn apply_branch_transition(
 
     meta.overlay_key_count = meta.overlay_key_count.saturating_add(added);
     let encoded_meta = encode_ref(&meta)?;
-    tx.put(&branch_meta_key(branch_id), &encoded_meta)?;
-    let state_key = branch_state_key(branch_id);
-    let mut state = match tx.get(&state_key)? {
-        Some(existing) if existing.len() == State::ENCODED_BYTES => State::decode(&existing)?,
-        _ => State::default(),
-    };
+    tx.put_branch_kv(&meta_key, &encoded_meta)?;
     state.last_overlay_gen = write_gen;
-    tx.put(&state_key, &state.encode())?;
+    tx.put_branch_kv(&state_key, &state.encode())?;
     Ok(())
 }

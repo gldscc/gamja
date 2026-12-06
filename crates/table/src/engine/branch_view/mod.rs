@@ -2,9 +2,7 @@
 
 mod tx;
 
-pub(crate) use tx::{
-    apply_branch_transition, decode_row_in_tx, get_key_in_tx, require_writable_branch,
-};
+pub(crate) use tx::{apply_branch_transition, require_writable_branch};
 
 use crate::{
     engine::codec::{

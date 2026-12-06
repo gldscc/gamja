@@ -3,6 +3,10 @@
 
 mod write;
 
+use crate::{
+    approval::Runtime,
+    branch::commit::{BranchDurabilityBridge, NoopBranchBridge, PoolApprovalBranchBridge},
+};
 use contracts::branch::{AsOfPoint, BranchId};
 use model::Result;
 use std::sync::Arc;
@@ -12,6 +16,7 @@ use volume::{Snapshot, Store};
 #[derive(Clone)]
 pub struct BranchOverlayView {
     inner: branch::OverlayView,
+    bridge: Arc<dyn BranchDurabilityBridge>,
 }
 
 impl BranchOverlayView {
@@ -19,13 +24,26 @@ impl BranchOverlayView {
     pub fn open(store: Arc<Store>, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
         Ok(Self {
             inner: branch::OverlayView::open(store, branch_id, as_of)?,
+            bridge: Arc::new(NoopBranchBridge),
         })
+    }
+
+    /// Attach a [`BranchDurabilityBridge`] (builder-style).
+    pub fn with_bridge(mut self, bridge: Arc<dyn BranchDurabilityBridge>) -> Self {
+        self.bridge = bridge;
+        self
+    }
+
+    /// Attach a `pool::approval::Runtime` for Tier-1 fencing and replication (builder-style).
+    pub fn with_approval_runtime(self, runtime: Arc<Runtime>) -> Self {
+        self.with_bridge(Arc::new(PoolApprovalBranchBridge::new(runtime)))
     }
 
     /// Attach an exact pinned base `Snapshot` matching `as_of_generation` for direct base reads.
     pub fn with_base_snapshot(self, base: Arc<Snapshot>) -> Result<Self> {
         Ok(Self {
             inner: self.inner.with_base_snapshot(base)?,
+            bridge: self.bridge,
         })
     }
 

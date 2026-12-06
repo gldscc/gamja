@@ -65,15 +65,13 @@ impl TableEngine {
         if wtx.is_empty() {
             return Ok(());
         }
+        let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
+        self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let touched_deltas = wtx.take_touched_vec_deltas();
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
         let mutations = wtx.staged_mutations();
         self.bridge.on_tx_staged(ctx, &mutations)?;
-        let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
-        if let Some(snap) = wtx.snapshot_ref() {
-            self.record_main_preimages_if_branched(snap, &mutations)?;
-        }
         drop(mutations);
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
@@ -94,6 +92,20 @@ impl TableEngine {
                 .perf()
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
+        Ok(())
+    }
+
+    pub(crate) fn commit_auto_rag_tx(
+        &self,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<()>,
+    ) -> Result<()> {
+        let ctx = WriteContext {
+            table_id: TableId(0),
+            kind: WriteOpKind::AutoRagMeta,
+        };
+        self.bridge.before_write(&ctx)?;
+        self.execute_write_tx(TableId(0), &ctx, f)?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)?;
         Ok(())
     }
 }

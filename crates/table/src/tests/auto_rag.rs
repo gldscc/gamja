@@ -517,3 +517,247 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     );
     Ok(())
 }
+
+#[test]
+fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Result<()> {
+    use crate::engine::{DurabilityBridge, TableEngine, WriteContext};
+    use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX};
+    use parking_lot::Mutex;
+    use std::time::Duration;
+    use volume::extent::ExtentRef;
+
+    struct FencingRagBridge {
+        store: Arc<volume::Store>,
+        fenced: AtomicBool,
+        fail_commit: AtomicBool,
+        before_writes: AtomicUsize,
+        staged_calls: AtomicUsize,
+        after_commits: AtomicUsize,
+        commits: Mutex<Vec<(TableId, Vec<u8>)>>,
+    }
+
+    impl FencingRagBridge {
+        fn new(store: Arc<volume::Store>) -> Self {
+            Self {
+                store,
+                fenced: AtomicBool::new(false),
+                fail_commit: AtomicBool::new(false),
+                before_writes: AtomicUsize::new(0),
+                staged_calls: AtomicUsize::new(0),
+                after_commits: AtomicUsize::new(0),
+                commits: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset(&self) {
+            self.before_writes.store(0, Ordering::Relaxed);
+            self.staged_calls.store(0, Ordering::Relaxed);
+            self.after_commits.store(0, Ordering::Relaxed);
+            self.commits.lock().clear();
+        }
+    }
+
+    impl DurabilityBridge for FencingRagBridge {
+        fn before_write(&self, _ctx: &WriteContext) -> Result<()> {
+            self.before_writes.fetch_add(1, Ordering::Relaxed);
+            if self.fenced.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("rag bridge fenced".into()));
+            }
+            Ok(())
+        }
+
+        fn on_tx_staged(
+            &self,
+            _ctx: &WriteContext,
+            _mutations: &[crate::engine::StagedMutation<'_>],
+        ) -> Result<()> {
+            self.staged_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> Result<bool> {
+            if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("rag quorum lost".into()));
+            }
+            assert_eq!(&buf[..4], b"TKV1");
+            let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
+            let (count, mut pos) = (u32_at(4) as usize, 8usize);
+            let mut ops = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tag = buf[pos];
+                let klen = u32_at(pos + 1) as usize;
+                let key = buf[pos + 5..pos + 5 + klen].to_vec();
+                pos += 5 + klen;
+                match tag {
+                    1 => {
+                        let vl = u32_at(pos) as usize;
+                        ops.push((1u8, key, 0u32, buf[pos + 4..pos + 4 + vl].to_vec()));
+                        pos += 4 + vl;
+                    }
+                    2 => ops.push((2u8, key, 0u32, Vec::new())),
+                    3 => {
+                        let (fl, pl) = (u32_at(pos), u32_at(pos + 4) as usize);
+                        ops.push((3u8, key, fl, buf[pos + 8..pos + 8 + pl].to_vec()));
+                        pos += 8 + pl;
+                    }
+                    other => panic!("unexpected TKV1 tag {other}"),
+                }
+            }
+            assert_eq!(pos, buf.len());
+            self.store.transaction_wait(Duration::from_secs(5), |tx| {
+                for (tag, k, flags, p) in &ops {
+                    match tag {
+                        1 => tx.put(k, p)?,
+                        2 => tx.delete(k)?,
+                        _ => {
+                            let address = tx.append_bytes(p)?;
+                            tx.put(
+                                k,
+                                &ExtentRef {
+                                    address,
+                                    byte_len: p.len() as u32,
+                                    flags: *flags,
+                                }
+                                .encode(),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            self.commits.lock().push((table_id, buf.to_vec()));
+            Ok(true)
+        }
+
+        fn after_commit(&self, _ctx: &WriteContext, _gen: u64) -> Result<()> {
+            self.after_commits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::open_store(&dir.path().join("rag-bridge.img"));
+    let bridge = Arc::new(FencingRagBridge::new(Arc::clone(&store)));
+    let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+    let pol = mk_pol(
+        "rag-bridge-1",
+        "corpus",
+        "docs/",
+        "rag_bridge_tbl",
+        32,
+        4,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
+            model: "bge-m3".into(),
+            api_key: Some("sk-bridge".into()),
+            dimensions: 4,
+            allow_local_loopback: false,
+        }),
+    );
+    ensure_rag_table(&engine, TableId(820), &pol)?;
+
+    // 1. Policy upsert invokes DurabilityBridge with \x82rag_policy/ + \x82rag_stats/.
+    let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
+    bridge.reset();
+    healthy.upsert_policy(&pol)?;
+    assert_eq!(
+        (
+            bridge.before_writes.load(Ordering::Relaxed),
+            bridge.staged_calls.load(Ordering::Relaxed),
+            bridge.commits.lock().len(),
+            bridge.after_commits.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1, 1)
+    );
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(AUTO_RAG_POLICY_PREFIX.len())
+            .any(|w| w == AUTO_RAG_POLICY_PREFIX)
+            && bridge.commits.lock()[0]
+                .1
+                .windows(AUTO_RAG_STATS_PREFIX.len())
+                .any(|w| w == AUTO_RAG_STATS_PREFIX)
+    );
+
+    // 2. Large (>48 KiB) DLQ failure exercises extent-backed metadata commit through DurabilityBridge.
+    let failing = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, true)));
+    let large_payload = vec![b'a'; 56 * 1024];
+    bridge.reset();
+    let dlq_res = failing.process_cloud_event(
+        &s3_ev(
+            "e-big",
+            "object.put",
+            1_700_000_050_000,
+            "corpus",
+            "docs/large.txt",
+            Some("et-big"),
+        ),
+        Some(&large_payload),
+    )?;
+    assert!(!dlq_res[0].succeeded);
+    assert_eq!(bridge.commits.lock().len(), 1);
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(AUTO_RAG_DLQ_PREFIX.len())
+            .any(|w| w == AUTO_RAG_DLQ_PREFIX)
+    );
+    assert_eq!(healthy.list_dlq(Some(&pol.policy_id))?.len(), 1);
+
+    // 3. DLQ replay commits recovery + DLQ clear through DurabilityBridge.
+    bridge.reset();
+    let replay = healthy.replay_dlq(Some(&pol.policy_id), 8)?;
+    assert_eq!((replay.attempted, replay.recovered), (1, 1));
+    assert!(bridge.commits.lock().len() >= 2);
+    assert!(healthy.list_dlq(Some(&pol.policy_id))?.is_empty());
+
+    // 4. Fenced bridge rejects upsert_policy, delete_policy, and event DLQ/idx commits fail-closed.
+    bridge.fenced.store(true, Ordering::Release);
+    let pol2 = mk_pol(
+        "rag-bridge-blocked",
+        "corpus",
+        "other/",
+        "rag_bridge_tbl",
+        32,
+        4,
+        None,
+    );
+    assert!(matches!(
+        healthy.upsert_policy(&pol2),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(healthy.get_policy(&pol2.policy_id)?.is_none());
+
+    assert!(matches!(
+        healthy.delete_policy(&pol.policy_id),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(healthy.get_policy(&pol.policy_id)?.is_some());
+
+    assert!(matches!(
+        failing.process_cloud_event(
+            &s3_ev(
+                "e-fence",
+                "object.put",
+                1_700_000_060_000,
+                "corpus",
+                "docs/fenced.txt",
+                Some("et-f"),
+            ),
+            Some(b"blocked dlq write"),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(healthy.list_dlq(Some(&pol.policy_id))?.is_empty());
+
+    // 5. Failing commit_kv_ops after staging fails closed without mutating Store.
+    bridge.fenced.store(false, Ordering::Release);
+    bridge.fail_commit.store(true, Ordering::Release);
+    assert!(matches!(
+        healthy.upsert_policy(&pol2),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(healthy.get_policy(&pol2.policy_id)?.is_none());
+    Ok(())
+}

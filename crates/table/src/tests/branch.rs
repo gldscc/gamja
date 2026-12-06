@@ -379,3 +379,323 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
     let engine = TableEngine::new(open_store(&img));
     assert!(get_br(&engine, tid, "a1", 2, Some(&branch_ctx("feat-a", None))).is_some());
 }
+
+#[test]
+fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_closed_when_fenced()
+-> model::Result<()> {
+    use crate::engine::{DurabilityBridge, WriteContext};
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use volume::extent::ExtentRef;
+
+    struct FencingBranchBridge {
+        store: Arc<volume::Store>,
+        fenced: AtomicBool,
+        fail_commit: AtomicBool,
+        before_writes: AtomicU64,
+        staged_calls: AtomicU64,
+        after_commits: AtomicU64,
+        commits: Mutex<Vec<(TableId, Vec<u8>)>>,
+    }
+
+    impl FencingBranchBridge {
+        fn new(store: Arc<volume::Store>) -> Self {
+            Self {
+                store,
+                fenced: AtomicBool::new(false),
+                fail_commit: AtomicBool::new(false),
+                before_writes: AtomicU64::new(0),
+                staged_calls: AtomicU64::new(0),
+                after_commits: AtomicU64::new(0),
+                commits: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset(&self) {
+            self.before_writes.store(0, Ordering::Relaxed);
+            self.staged_calls.store(0, Ordering::Relaxed);
+            self.after_commits.store(0, Ordering::Relaxed);
+            self.commits.lock().clear();
+        }
+    }
+
+    impl DurabilityBridge for FencingBranchBridge {
+        fn before_write(&self, _ctx: &WriteContext) -> model::Result<()> {
+            self.before_writes.fetch_add(1, Ordering::Relaxed);
+            if self.fenced.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("bridge fenced".into()));
+            }
+            Ok(())
+        }
+
+        fn on_tx_staged(
+            &self,
+            _ctx: &WriteContext,
+            _mutations: &[crate::engine::StagedMutation<'_>],
+        ) -> model::Result<()> {
+            self.staged_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> model::Result<bool> {
+            if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("quorum unavailable".into()));
+            }
+            assert_eq!(&buf[..4], b"TKV1");
+            let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
+            let (count, mut pos) = (u32_at(4) as usize, 8usize);
+            let mut ops = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tag = buf[pos];
+                let klen = u32_at(pos + 1) as usize;
+                let key = buf[pos + 5..pos + 5 + klen].to_vec();
+                pos += 5 + klen;
+                match tag {
+                    1 => {
+                        let vl = u32_at(pos) as usize;
+                        ops.push((1u8, key, 0u32, buf[pos + 4..pos + 4 + vl].to_vec()));
+                        pos += 4 + vl;
+                    }
+                    2 => ops.push((2u8, key, 0u32, Vec::new())),
+                    3 => {
+                        let (fl, pl) = (u32_at(pos), u32_at(pos + 4) as usize);
+                        ops.push((3u8, key, fl, buf[pos + 8..pos + 8 + pl].to_vec()));
+                        pos += 8 + pl;
+                    }
+                    other => panic!("unexpected TKV1 tag {other}"),
+                }
+            }
+            assert_eq!(pos, buf.len());
+            self.store.transaction_wait(Duration::from_secs(5), |tx| {
+                for (tag, k, flags, p) in &ops {
+                    match tag {
+                        1 => tx.put(k, p)?,
+                        2 => tx.delete(k)?,
+                        _ => {
+                            let address = tx.append_bytes(p)?;
+                            tx.put(
+                                k,
+                                &ExtentRef {
+                                    address,
+                                    byte_len: p.len() as u32,
+                                    flags: *flags,
+                                }
+                                .encode(),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            self.commits.lock().push((table_id, buf.to_vec()));
+            Ok(true)
+        }
+
+        fn after_commit(&self, _ctx: &WriteContext, _gen: u64) -> model::Result<()> {
+            self.after_commits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("branch-bridge.img"));
+    let bridge = Arc::new(FencingBranchBridge::new(Arc::clone(&store)));
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let engine =
+        TableEngine::with_bridge(Arc::clone(&store), bridge.clone()).with_clock(Arc::new({
+            let c = Arc::clone(&clock);
+            move || c.load(Ordering::Relaxed)
+        }));
+
+    let tid = TableId(601);
+    engine.create_table(&branch_schema(tid, "bridge-branch"))?;
+    put(
+        &engine,
+        tid,
+        bitem("p1", 1, "t1", "main-v1", "fin", [1.0, 0.0, 0.0, 0.0]),
+    )?;
+
+    bridge.reset();
+    let ts_gen = engine.record_branch_timestamp(1_000)?;
+    assert_eq!(
+        (
+            bridge.before_writes.load(Ordering::Relaxed),
+            bridge.staged_calls.load(Ordering::Relaxed),
+            bridge.commits.lock().len(),
+            bridge.after_commits.load(Ordering::Relaxed),
+        ),
+        (1, 1, 1, 1)
+    );
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(branch::keys::TS.len())
+            .any(|w| w == branch::keys::TS)
+    );
+
+    create_branch_meta(&store, "feat-br", None, "bridge-branch", None, 1_000);
+    let bctx = branch_ctx("feat-br", None);
+
+    // Branch overlay put/update/delete all invoke DurabilityBridge.
+    bridge.reset();
+    engine.put_item_branch(
+        &PutItemReq {
+            table_id: tid,
+            item: bitem("p1", 2, "t2", "br-v1", "fin", [0.0, 1.0, 0.0, 0.0]),
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        Some(&bctx),
+    )?;
+    engine.update_item_branch(
+        &UpdateItemReq {
+            table_id: tid,
+            key: tkey("p1", Some(2)),
+            update: UpdateExpr {
+                expression: "SET body = :b".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":b".into(),
+                    AttributeValue::S("br-v2".into()),
+                )]),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        Some(&bctx),
+    )?;
+    engine.delete_item_branch(
+        &DeleteItemReq {
+            table_id: tid,
+            key: tkey("p1", Some(2)),
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        Some(&bctx),
+    )?;
+    assert_eq!(
+        (
+            bridge.before_writes.load(Ordering::Relaxed),
+            bridge.staged_calls.load(Ordering::Relaxed),
+            bridge.commits.lock().len(),
+            bridge.after_commits.load(Ordering::Relaxed),
+        ),
+        (3, 3, 3, 3)
+    );
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(branch::keys::OVERLAY.len())
+            .any(|w| w == branch::keys::OVERLAY)
+    );
+
+    // Main overwrite while branch/timestamp exist stages pre-images atomically in the SAME TKV1 commit.
+    bridge.reset();
+    clock.store(2_000, Ordering::Relaxed);
+    put(
+        &engine,
+        tid,
+        bitem("p1", 1, "t1", "main-v2", "fin", [0.0, 1.0, 0.0, 0.0]),
+    )?;
+    assert_eq!(bridge.commits.lock().len(), 1);
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(branch::keys::HIST.len())
+            .any(|w| w == branch::keys::HIST),
+        "expected \\x82branch_hist/ pre-image inside main write TKV1 batch"
+    );
+    assert_eq!(
+        get_br(
+            &engine,
+            tid,
+            "p1",
+            1,
+            Some(&branch_ctx("main", Some(1_000)))
+        )
+        .unwrap()
+        .get("body"),
+        Some(&AttributeValue::S("main-v1".into()))
+    );
+    assert!(ts_gen > 0);
+
+    // Fencing the bridge rejects timestamp, branch overlay writes, and main pre-image writes fail-closed.
+    bridge.fenced.store(true, Ordering::Release);
+    assert!(matches!(
+        engine.record_branch_timestamp(3_000),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        engine.put_item_branch(
+            &PutItemReq {
+                table_id: tid,
+                item: bitem("p1", 3, "t3", "blocked", "fin", [1.0, 0.0, 0.0, 0.0]),
+                condition: None,
+                return_values: ReturnValues::None,
+            },
+            Some(&bctx),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        engine.update_item_branch(
+            &UpdateItemReq {
+                table_id: tid,
+                key: tkey("p1", Some(1)),
+                update: UpdateExpr {
+                    expression: "SET body = :b".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":b".into(),
+                        AttributeValue::S("blocked".into()),
+                    )]),
+                },
+                condition: None,
+                return_values: ReturnValues::None,
+            },
+            Some(&bctx),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        engine.delete_item_branch(
+            &DeleteItemReq {
+                table_id: tid,
+                key: tkey("p1", Some(1)),
+                condition: None,
+                return_values: ReturnValues::None,
+            },
+            Some(&bctx),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        put(
+            &engine,
+            tid,
+            bitem("p1", 1, "t1", "fenced-main", "fin", [1.0, 0.0, 0.0, 0.0]),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+
+    // Failing at commit_kv_ops after pre-image staging leaks ZERO pre-images or main changes.
+    bridge.fenced.store(false, Ordering::Release);
+    bridge.fail_commit.store(true, Ordering::Release);
+    let gen_before_fail = store.generation()?;
+    assert!(matches!(
+        put(
+            &engine,
+            tid,
+            bitem("p1", 1, "t1", "leaked-main", "fin", [1.0, 0.0, 0.0, 0.0]),
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(store.generation()?, gen_before_fail);
+    assert_eq!(
+        get_br(&engine, tid, "p1", 1, None).unwrap().get("body"),
+        Some(&AttributeValue::S("main-v2".into()))
+    );
+    assert!(get_br(&engine, tid, "p1", 3, Some(&bctx)).is_none());
+    Ok(())
+}

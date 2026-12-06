@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `volume::Store` keyspace encoding and 1-hop `\x82ext/` overflow persistence for Auto-RAG.
 
+use crate::engine::write_tx::TableWriteTx;
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
     AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
@@ -10,9 +11,8 @@ use contracts::auto_rag::{
     },
 };
 use model::{Error, Result};
-use std::time::Duration;
 use volume::{
-    Snapshot, Store,
+    Snapshot,
     extent::{EXTENT_REF_PREFIX, ExtentRef},
     tree::MAX_VALUE_BYTES,
 };
@@ -117,30 +117,19 @@ pub(crate) struct ExtentTaggedUpdate<'a> {
     pub(crate) encoded_stats: &'a [u8],
 }
 
-pub(crate) fn commit_extent_tagged_update(
-    store: &Store,
-    timeout: Duration,
+pub(crate) fn stage_extent_tagged_update(
+    tx: &mut TableWriteTx,
     update: ExtentTaggedUpdate<'_>,
 ) -> Result<()> {
-    let byte_len = u32::try_from(update.payload.len())
-        .map_err(|_| Error::InvalidArgument("Auto-RAG record exceeds u32 extent size".into()))?;
-    store.transaction_wait(timeout, |tx| {
-        let addr = tx.append_bytes(update.payload)?;
-        let ext = ExtentRef {
-            address: addr,
-            byte_len,
-            flags: EXTENT_FLAG_AUTO_RAG,
-        };
-        tx.put(update.ext_key, &ext.encode())?;
-        let mut ptr = Vec::with_capacity(1 + update.ext_key.len());
-        ptr.push(EXTENT_TAG);
-        ptr.extend_from_slice(update.ext_key);
-        tx.put(update.key, &ptr)?;
-        for del_key in update.extra_deletes {
-            tx.delete(del_key)?;
-        }
-        tx.put(update.stats_key, update.encoded_stats)
-    })
+    tx.put_extent(update.ext_key, update.payload, EXTENT_FLAG_AUTO_RAG)?;
+    let mut ptr = Vec::with_capacity(1 + update.ext_key.len());
+    ptr.push(EXTENT_TAG);
+    ptr.extend_from_slice(update.ext_key);
+    tx.put_auto_rag_kv(update.key, &ptr)?;
+    for del_key in update.extra_deletes {
+        tx.delete_auto_rag_kv(del_key)?;
+    }
+    tx.put_auto_rag_kv(update.stats_key, update.encoded_stats)
 }
 
 fn read_tagged_bytes_snap<T>(

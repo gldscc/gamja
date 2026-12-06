@@ -9,8 +9,9 @@ mod exec;
 mod tests;
 
 use self::codec::{
-    entry_wire_len, entry_wire_len_parts, validate_extent_key, validate_extent_payload,
-    validate_table_key, validate_table_or_extent_key,
+    entry_wire_len, entry_wire_len_parts, validate_auto_rag_delete_key, validate_auto_rag_key,
+    validate_branch_key, validate_extent_key, validate_extent_payload, validate_table_key,
+    validate_table_or_extent_key,
 };
 #[cfg(test)]
 use crate::engine::TableEngine;
@@ -216,14 +217,37 @@ impl TableWriteTx {
         snap.get_with(key, |raw| Ok(u64::from(ExtentRef::decode(raw)?.byte_len)))
     }
 
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        validate_table_key(key)?;
+    fn stage_validated_put(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        validate_key: fn(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        validate_key(key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "table value exceeds volume max value bytes".into(),
             ));
         }
         self.stage_entry(key, StagedValue::Put(value.to_vec()));
+        Ok(())
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.stage_validated_put(key, value, validate_table_key)
+    }
+
+    pub(crate) fn put_branch_kv(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.stage_validated_put(key, value, validate_branch_key)
+    }
+
+    pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.stage_validated_put(key, value, validate_auto_rag_key)
+    }
+
+    pub(crate) fn delete_auto_rag_kv(&mut self, key: &[u8]) -> Result<()> {
+        validate_auto_rag_delete_key(key)?;
+        self.stage_entry(key, StagedValue::Delete);
         Ok(())
     }
 

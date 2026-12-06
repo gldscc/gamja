@@ -10,6 +10,7 @@ pub use bytes::Bytes;
 pub use manifests::ManifestView;
 pub use owner::Owner;
 pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
+pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
 
 use crate::{Files, Pool, block, files_approval, object_approval};

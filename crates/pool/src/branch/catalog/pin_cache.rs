@@ -8,7 +8,7 @@
 //! O(1) ~1 ns fast path when no pins exist while remaining strictly fail-closed and
 //! ABA-free under concurrent branch creation and deletion.
 
-use super::query::has_any_branch_pins_tx;
+use super::query::{has_any_branch_pins_snap, has_any_branch_pins_tx};
 use model::{CachePadded, Result};
 use parking_lot::RwLock;
 use std::{
@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use volume::Transaction;
+use volume::{Snapshot, Transaction};
 
 /// Pin presence is unknown (initial or post-delete); next write must scan `keys::PIN` once.
 pub(crate) const STATE_UNKNOWN: u8 = 0;
@@ -109,6 +109,12 @@ impl BranchPinPresenceCache {
     /// fast path when cached as [`STATE_ABSENT`].
     pub(crate) fn has_any_pins_tx(&self, tx: &mut Transaction<'_>) -> Result<bool> {
         self.has_any_pins_with(|| has_any_branch_pins_tx(tx))
+    }
+
+    /// Return whether any `\x82branch_pin/` entries exist in `snap`, hitting an O(1) atomic
+    /// fast path when cached as [`STATE_ABSENT`].
+    pub(crate) fn has_any_pins_snap(&self, snap: &Snapshot) -> Result<bool> {
+        self.has_any_pins_with(|| has_any_branch_pins_snap(snap))
     }
 
     /// Generic scan-backed presence check guarded by the packed `(epoch, state)` CAS.
