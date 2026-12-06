@@ -71,9 +71,9 @@ pub(in crate::branch) fn read_internal_state_snap(
     if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
         return Ok(state);
     }
-    if let Some(state) = snap.get_with(
+    if let Some(Some(state)) = snap.get_with(
         &keys::branch_pin_key(base_generation, branch_id),
-        State::decode,
+        State::decode_pin,
     )? {
         return Ok(state);
     }

@@ -3,15 +3,11 @@
 
 use super::BranchOverlayView;
 use crate::branch::{
-    catalog::has_active_child_branch_snap,
+    catalog::{has_active_child_branch_snap, read_internal_state_snap},
     commit::{commit_kv_ops, lock_overlay},
     keys as pool_keys,
 };
-use branch::{
-    codec::{State, encode_ref},
-    keys,
-    view::get_branch_from_snapshot,
-};
+use branch::{codec::encode_ref, keys, view::get_branch_from_snapshot};
 use contracts::branch::BranchStatus;
 use model::{Error, PreparedReceipt, Result};
 use std::collections::HashSet;
@@ -68,13 +64,7 @@ impl BranchOverlayView {
             ));
         }
         let state_key = keys::branch_state_key(&branch_id);
-        let mut state = match snap.get_with(&state_key, State::decode)? {
-            Some(state) => state,
-            None => {
-                let pin_key = keys::branch_pin_key(meta.base_generation, &branch_id);
-                snap.get_with(&pin_key, State::decode)?.unwrap_or_default()
-            }
-        };
+        let mut state = read_internal_state_snap(&snap, &branch_id, meta.base_generation)?;
         let write_gen = state
             .last_overlay_gen
             .saturating_add(1)

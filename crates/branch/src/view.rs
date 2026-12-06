@@ -164,10 +164,12 @@ fn read_branch_state_snap(
     if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
         return Ok(Some(state));
     }
-    snap.get_with(
-        &keys::branch_pin_key(base_generation, branch_id),
-        State::decode,
-    )
+    Ok(snap
+        .get_with(
+            &keys::branch_pin_key(base_generation, branch_id),
+            State::decode_pin,
+        )?
+        .flatten())
 }
 
 /// Resolved ancestor overlay chain + base generation over an already-captured `volume::Snapshot`.
