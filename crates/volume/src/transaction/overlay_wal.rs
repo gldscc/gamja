@@ -56,6 +56,10 @@ pub(super) struct OverlayWal {
     write_offset: u64,
     is_image: bool,
     frame_buf: Option<AlignedBuf>,
+    #[cfg(test)]
+    fail_next_checkpoint: bool,
+    #[cfg(test)]
+    syncs: usize,
 }
 
 impl OverlayWal {
@@ -135,6 +139,10 @@ impl OverlayWal {
             write_offset: PAGE_BYTES as u64,
             is_image,
             frame_buf: None,
+            #[cfg(test)]
+            fail_next_checkpoint: false,
+            #[cfg(test)]
+            syncs: 0,
         };
         if !is_image || !path.exists() {
             return Ok((wal, BTreeMap::new()));
@@ -326,12 +334,32 @@ impl OverlayWal {
         #[cfg(test)]
         WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         file.sync_data()?;
+        #[cfg(test)]
+        {
+            self.syncs += 1;
+        }
         self.next_seq = next_seq;
         self.write_offset = next_offset;
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn inject_next_checkpoint_failure(&mut self) {
+        self.fail_next_checkpoint = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn syncs(&self) -> usize {
+        self.syncs
+    }
+
     pub(super) fn checkpoint(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_checkpoint) {
+            return Err(Error::Io(std::io::Error::other(
+                "injected overlay WAL checkpoint failure",
+            )));
+        }
         if self
             .frame_buf
             .as_ref()

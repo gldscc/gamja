@@ -44,6 +44,8 @@ pub(super) struct DeltaOverlayState {
     pub(super) flushing: Option<Arc<FlushingEpoch>>,
     pub(super) lease: Lease,
     pub(super) wal: OverlayWal,
+    #[cfg(test)]
+    pub(super) fail_lease_resize_after: usize,
 }
 
 fn merge_runs(mut older: Arc<OverlayMap>, mut newer: Arc<OverlayMap>) -> Arc<OverlayMap> {
@@ -191,18 +193,28 @@ impl DeltaOverlayState {
         Some(epoch)
     }
 
-    /// Settle a completed background CoW B+Tree flush.
+    /// Clear the completed background-flush epoch and shrink the memory lease.
     ///
-    /// Preserves RPO=0: `wal.checkpoint()` only executes once no newer active entries remain.
-    pub(super) fn finish_bg_flush(&mut self) -> Result<bool> {
+    /// Callers MUST publish the cleared state before inspecting any error or
+    /// running `checkpoint_wal`, and fence the `Store` on any failure.
+    pub(super) fn finish_bg_flush_state(&mut self) -> Result<()> {
         self.flushing = None;
-        self.lease.resize(self.charged())?;
-        if self.is_empty() {
-            self.wal.checkpoint()?;
-            Ok(false)
-        } else {
-            Ok(true)
+        self.resize_post_mutation_lease(self.charged())
+    }
+
+    pub(super) fn checkpoint_wal(&mut self) -> Result<()> {
+        self.wal.checkpoint()
+    }
+
+    pub(super) fn resize_post_mutation_lease(&mut self, bytes: usize) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_lease_resize_after > 0 {
+            self.fail_lease_resize_after -= 1;
+            if self.fail_lease_resize_after == 0 {
+                return Err(crate::budget::exhausted());
+            }
         }
+        self.lease.resize(bytes)
     }
 
     /// Restore an aborted background flush epoch (for example when `Store::drain` closed admission
@@ -227,18 +239,19 @@ impl DeltaOverlayState {
             self.active_unique_entries = unique;
             self.active_charged = charged;
         }
-        self.lease.resize(self.charged())?;
-        Ok(())
+        self.resize_post_mutation_lease(self.charged())
     }
 
-    pub(super) fn clear_after_flush(&mut self) -> Result<()> {
+    /// Clear all flushed overlay entries and shrink the memory lease to zero.
+    ///
+    /// Callers MUST publish the cleared state before checkpointing the WAL or
+    /// returning any error, and fence the `Store` on any failure.
+    pub(super) fn clear_entries_after_flush(&mut self) -> Result<()> {
         self.flushing = None;
         self.runs.clear();
         self.hot.clear();
         self.active_charged = 0;
         self.active_unique_entries = 0;
-        self.lease.resize(0)?;
-        self.wal.checkpoint()?;
-        Ok(())
+        self.resize_post_mutation_lease(0)
     }
 }

@@ -206,6 +206,16 @@ impl GroupCommitter {
             })?;
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn is_leader_active(&self) -> bool {
+        self.queue.lock().map(|q| q.leader_active).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_batches(&self) -> usize {
+        self.queue.lock().map(|q| q.pending.len()).unwrap_or(0)
+    }
 }
 
 struct LeaderGuard<'a> {

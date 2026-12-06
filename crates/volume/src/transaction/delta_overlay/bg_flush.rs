@@ -12,6 +12,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::{
     Error, Result,
+    fault::{WritePhase, must_fence},
     transaction::{Inner, Store, fenced},
 };
 
@@ -191,10 +192,12 @@ fn run_one_bg_flush_cycle(store: &Store) -> bool {
             store.inner.fenced.store(true, Ordering::Release);
         }
         if let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) {
-            if state.restore_aborted_bg_flush(&epoch).is_err() {
+            let restore_res = state.restore_aborted_bg_flush(&epoch);
+            store.publish_overlay_state(&state);
+            if let Err(restore_err) = restore_res
+                && must_fence(&restore_err, WritePhase::Published)
+            {
                 store.inner.fenced.store(true, Ordering::Release);
-            } else {
-                store.publish_overlay_state(&state);
             }
         }
         return false;
@@ -203,9 +206,18 @@ fn run_one_bg_flush_cycle(store: &Store) -> bool {
     let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) else {
         return false;
     };
-    let Ok(more_work) = store.settle_after_tree_commit(|| state.finish_bg_flush()) else {
+    let lease_res = state.finish_bg_flush_state();
+    store.publish_overlay_state(&state);
+    let Ok(more_work) = store.settle_after_tree_commit(|| {
+        lease_res?;
+        if state.is_empty() {
+            state.checkpoint_wal()?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }) else {
         return false;
     };
-    store.publish_overlay_state(&state);
     more_work
 }
