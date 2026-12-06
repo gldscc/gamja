@@ -179,6 +179,7 @@ impl GatewayApp {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
 
+        let is_write = auth_meta.is_write;
         let app = Arc::clone(self);
         let result = tokio::time::timeout(
             self.request_timeout,
@@ -196,7 +197,7 @@ impl GatewayApp {
         )
         .await;
 
-        map_blocking_result(result, DYNAMO_JSON_CONTENT_TYPE, req_id)
+        map_blocking_result(result, is_write, DYNAMO_JSON_CONTENT_TYPE, req_id)
     }
 
     async fn handle_vector_post(
@@ -266,6 +267,7 @@ impl GatewayApp {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
 
+        let is_write = spec.is_write;
         let app = Arc::clone(self);
         let result = tokio::time::timeout(
             self.request_timeout,
@@ -295,7 +297,7 @@ impl GatewayApp {
         )
         .await;
 
-        map_blocking_result(result, "application/json", req_id)
+        map_blocking_result(result, is_write, "application/json", req_id)
     }
 
     async fn authorize_tables(
@@ -335,22 +337,35 @@ fn map_blocking_result(
         std::result::Result<std::result::Result<Value, DynamoError>, tokio::task::JoinError>,
         tokio::time::error::Elapsed,
     >,
+    is_write: bool,
     content_type: &'static str,
     req_id: &str,
 ) -> Response<Full<Bytes>> {
     match result {
         Ok(Ok(Ok(val))) => json_ok_response(&val, content_type, req_id),
         Ok(Ok(Err(err))) => DynamoErrorMapper::to_http_response(&err, req_id),
-        Ok(Err(_)) => DynamoErrorMapper::to_http_response(
-            &DynamoErrorMapper::from_model_error(Error::ResourceExhausted(
-                "gateway worker failed".into(),
-            )),
-            req_id,
-        ),
-        Err(_) => DynamoErrorMapper::to_http_response(
-            &DynamoError::throughput_exceeded("request timed out"),
-            req_id,
-        ),
+        Ok(Err(_)) => {
+            let err = if is_write {
+                DynamoErrorMapper::from_model_error(Error::outcome_unknown(
+                    "write worker failed after dispatch; outcome unknown",
+                ))
+            } else {
+                DynamoErrorMapper::from_model_error(Error::ResourceExhausted(
+                    "gateway worker failed".into(),
+                ))
+            };
+            DynamoErrorMapper::to_http_response(&err, req_id)
+        }
+        Err(_) => {
+            let err = if is_write {
+                DynamoErrorMapper::from_model_error(Error::outcome_unknown(
+                    "write request timed out after dispatch; outcome unknown",
+                ))
+            } else {
+                DynamoError::throughput_exceeded("request timed out")
+            };
+            DynamoErrorMapper::to_http_response(&err, req_id)
+        }
     }
 }
 

@@ -424,3 +424,281 @@ async fn gateway_rejects_table_name_alias_and_empty_table_sets_before_authz() {
     let _ = tx.send(true);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_throttled() {
+    use crate::{
+        coordinator_2pc::PartitionExecutor,
+        gateway::{GatewayApp, serve_http},
+        mapper::TableControlPlane,
+        vector::VectorGatewayBackend,
+    };
+    use contracts::table::{
+        BatchWriteReq, BatchWriteResp, DeleteItemReq, DeleteItemResp, PartitionDirectorySnapshot,
+        PartitionRange, TableMetricsSnapshot, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    };
+    use tokio::net::TcpListener;
+    use transport::{
+        CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply,
+        ListTablesReply, ListTablesRequest,
+    };
+
+    struct SlowWriteCluster {
+        inner: Arc<MapCluster<SlowPort>>,
+        delay: Duration,
+    }
+
+    struct SlowPort {
+        delay: Duration,
+    }
+
+    impl TestTablePort for SlowPort {
+        fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
+            std::thread::sleep(self.delay);
+            Ok(PutItemResp { attributes: None })
+        }
+        fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+            std::thread::sleep(self.delay);
+            Ok(UpdateItemResp { attributes: None })
+        }
+        fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+            std::thread::sleep(self.delay);
+            Ok(DeleteItemResp { attributes: None })
+        }
+        fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
+            std::thread::sleep(self.delay);
+            Ok(GetItemResp { item: None })
+        }
+        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+            std::thread::sleep(self.delay);
+            Ok(BatchWriteResp {
+                unprocessed: vec![],
+            })
+        }
+        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+            std::thread::sleep(self.delay);
+            Ok(TransactWriteResp { committed_at_ms: 1 })
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            Ok(TableMetricsSnapshot {
+                table_id,
+                ..Default::default()
+            })
+        }
+    }
+    impl_table_port!(SlowPort);
+
+    impl VectorSearchPort for SlowPort {
+        fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
+            Err(Error::NotFound)
+        }
+        fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+            std::thread::sleep(self.delay);
+            Ok(CompactVectorsResp {
+                compacted_vectors: 0,
+                segment_bytes: 0,
+            })
+        }
+    }
+
+    impl TableControlPlane for SlowWriteCluster {
+        fn create_table(
+            &self,
+            _: &CreateTableRequest,
+        ) -> std::result::Result<CreateTableReply, DynamoError> {
+            std::thread::sleep(self.delay);
+            Err(DynamoError::not_found("unreachable"))
+        }
+        fn describe_table(
+            &self,
+            name: &str,
+        ) -> std::result::Result<DescribeTableReply, DynamoError> {
+            self.inner.describe_table(name)
+        }
+        fn list_tables(
+            &self,
+            req: &ListTablesRequest,
+        ) -> std::result::Result<ListTablesReply, DynamoError> {
+            self.inner.list_tables(req)
+        }
+        fn delete_table(&self, _: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
+            std::thread::sleep(self.delay);
+            Err(DynamoError::not_found("unreachable"))
+        }
+    }
+
+    impl PartitionExecutor for SlowWriteCluster {
+        fn resolve_schema(
+            &self,
+            table_name: &str,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            self.inner.resolve_schema(table_name)
+        }
+        fn resolve_schema_by_id(
+            &self,
+            table_id: TableId,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            self.inner.resolve_schema_by_id(table_id)
+        }
+        fn directory(
+            &self,
+            table_id: TableId,
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            self.inner.directory(table_id)
+        }
+        fn refresh_directory(
+            &self,
+            table_id: TableId,
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            self.inner.refresh_directory(table_id)
+        }
+        fn route_key(
+            &self,
+            table_id: TableId,
+            pk_bytes: &[u8],
+        ) -> std::result::Result<PartitionRange, DynamoError> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn port_for_partition(
+            &self,
+            table_id: TableId,
+            partition_id: PartitionId,
+        ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            self.inner.port_for_partition(table_id, partition_id)
+        }
+        fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            self.inner.primary_port()
+        }
+    }
+
+    impl VectorGatewayBackend for SlowWriteCluster {
+        fn vector_port_for_partition(
+            &self,
+            table_id: TableId,
+            partition_id: PartitionId,
+        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            self.inner.vector_port_for_partition(table_id, partition_id)
+        }
+        fn primary_vector_port(
+            &self,
+        ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            self.inner.primary_vector_port()
+        }
+        fn compact_vectors_cluster(
+            &self,
+            req: &CompactVectorsReq,
+        ) -> std::result::Result<CompactVectorsResp, DynamoError> {
+            self.inner.compact_vectors_cluster(req)
+        }
+    }
+
+    let schema = make_schema(30, "orders", false, 0, 0);
+    let dir = split_dir(schema.id, 1, &[]);
+    let slow_port = Arc::new(SlowPort {
+        delay: Duration::from_millis(120),
+    });
+    let inner = MapCluster::with_ports(
+        Some(schema),
+        Some(dir),
+        BTreeMap::from([(PartitionId(1), slow_port)]),
+    );
+    let backend = Arc::new(SlowWriteCluster {
+        inner,
+        delay: Duration::from_millis(120),
+    });
+    let app = GatewayApp::new(
+        backend.clone(),
+        backend.clone(),
+        backend,
+        Arc::new(test_adm()),
+        make_verifier(false, None),
+        4 << 20,
+        Duration::from_millis(25),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let srv = tokio::spawn(async move {
+        serve_http(listener, app, 16, Duration::from_secs(5), rx)
+            .await
+            .unwrap();
+    });
+
+    let write_cases = [
+        (
+            "DynamoDB_20120810.PutItem",
+            json!({"TableName":"orders","Item":{"pk":{"S":"k1"}}}),
+        ),
+        (
+            "DynamoDB_20120810.UpdateItem",
+            json!({"TableName":"orders","Key":{"pk":{"S":"k1"}},"UpdateExpression":"SET v = :v","ExpressionAttributeValues":{":v":{"S":"x"}}}),
+        ),
+        (
+            "DynamoDB_20120810.DeleteItem",
+            json!({"TableName":"orders","Key":{"pk":{"S":"k1"}}}),
+        ),
+        (
+            "DynamoDB_20120810.BatchWriteItem",
+            json!({"RequestItems":{"orders":[{"PutRequest":{"Item":{"pk":{"S":"k1"}}}}]}}),
+        ),
+        (
+            "DynamoDB_20120810.TransactWriteItems",
+            json!({"TransactItems":[{"Put":{"TableName":"orders","Item":{"pk":{"S":"k1"}}}}]}),
+        ),
+        (
+            "DynamoDB_20120810.CreateTable",
+            json!({
+                "TableName":"new_tbl",
+                "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+                "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+                "ProvisionedThroughput":{"ReadCapacityUnits":5,"WriteCapacityUnits":5}
+            }),
+        ),
+        (
+            "DynamoDB_20120810.DeleteTable",
+            json!({"TableName":"orders"}),
+        ),
+    ];
+
+    for (target, body) in write_cases {
+        let (status, err) = http_post_json(addr, "/", Some(target), None, &body).await;
+        assert_eq!(status, 500, "write timeout for {target} must return 500");
+        assert!(
+            err["__type"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("InternalServerError"),
+            "write timeout for {target} must map to InternalServerError, got {err}"
+        );
+        assert!(
+            !err["__type"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ProvisionedThroughputExceeded"),
+            "write timeout for {target} must never map to ProvisionedThroughputExceeded"
+        );
+    }
+
+    // Read timeout remains retryable ProvisionedThroughputExceededException (400).
+    let (read_status, read_err) = http_post_json(
+        addr,
+        "/",
+        Some("DynamoDB_20120810.GetItem"),
+        None,
+        &json!({"TableName":"orders","Key":{"pk":{"S":"k1"}}}),
+    )
+    .await;
+    assert_eq!(read_status, 400);
+    assert!(
+        read_err["__type"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("ProvisionedThroughputExceededException"),
+        "read timeout must map to ProvisionedThroughputExceededException, got {read_err}"
+    );
+
+    let _ = tx.send(true);
+    srv.await.unwrap();
+}

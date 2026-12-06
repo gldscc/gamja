@@ -41,6 +41,53 @@ pub const MAX_CDC_POLL_LIMIT: usize = 1024;
 pub struct TransactId(pub [u8; 16]);
 
 impl TransactId {
+    /// Generates a collision-free, nonzero 128-bit transaction identifier from the OS CSPRNG.
+    #[cfg(feature = "object")]
+    pub fn random() -> Result<Self> {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(Error::backend)?;
+        if raw == [0; 16] {
+            raw[0] = 1;
+        }
+        Ok(Self(raw))
+    }
+
+    /// Derives a deterministic, nonzero 128-bit `base_tx` from `(client_request_token, req_digest)`
+    /// via domain-separated BLAKE3 so idempotent retries across stateless gateways converge on
+    /// the exact same transaction identity.
+    pub fn from_token_and_digest(token: &str, req_digest: [u8; 32]) -> Self {
+        const DOMAIN: &[u8] = b"gamja/table/2pc/base_tx/v1";
+        let token_bytes = token.as_bytes();
+        let mut input = Vec::with_capacity(DOMAIN.len() + 4 + token_bytes.len() + 32);
+        input.extend_from_slice(DOMAIN);
+        input.extend_from_slice(&(token_bytes.len() as u32).to_be_bytes());
+        input.extend_from_slice(token_bytes);
+        input.extend_from_slice(&req_digest);
+        let hash = model::ChunkId::from_bytes(&input).0;
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&hash[..16]);
+        if raw == [0; 16] {
+            raw[0] = 1;
+        }
+        Self(raw)
+    }
+
+    /// Derives a deterministic, nonzero per-participant sub-transaction ID from `(self, index)`.
+    pub fn derive_sub_tx_id(self, index: usize) -> Self {
+        const DOMAIN: &[u8] = b"gamja/table/2pc/sub_tx/v1";
+        let mut input = [0u8; 25 + 16 + 8];
+        input[..25].copy_from_slice(DOMAIN);
+        input[25..41].copy_from_slice(&self.0);
+        input[41..49].copy_from_slice(&(index as u64).to_be_bytes());
+        let hash = model::ChunkId::from_bytes(&input).0;
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&hash[..16]);
+        if raw == [0; 16] {
+            raw[0] = 1;
+        }
+        Self(raw)
+    }
+
     pub fn validate(self) -> Result<()> {
         if self.0 == [0; 16] {
             return Err(Error::InvalidArgument(

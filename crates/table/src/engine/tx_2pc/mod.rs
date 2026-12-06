@@ -10,23 +10,18 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
         projection::{enforce_split_range_tx, load_row_tx},
+        store_io::scan_snapshot_prefix,
         write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
-    MAX_WIRE_FRAME_BYTES, PartitionId, PrepareTransactReq, PrepareTransactResp, TableConflict,
-    TableId, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-    encode_transact_action_into,
+    AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
+    TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    hash_transact_write_req,
 };
-use model::{
-    Error, Result,
-    binary::{BinaryWriter, Endian, Magic},
-};
+use model::{Error, Result};
 use std::collections::BTreeSet;
-
-const TX_REQ_HASH_MAGIC: &[u8; 6] = &Magic::TableTxReqHash.as_6();
 
 /// Default 2PC prepared-item lock lease TTL (30 seconds).
 pub const DEFAULT_2PC_LOCK_TTL_MS: u64 = 30_000;
@@ -69,7 +64,7 @@ fn abort_prepared_record_tx(
 
 /// Enforces that `r_key` has no active 2PC prepare lock held by another transaction at `now_ms`.
 ///
-/// If a lock exists for another `holder_tx_id`, loads its `PreparedTxRecord`:
+/// If a lock exists for another `(holder_tx_id, holder_partition_id)`, loads its `PreparedTxRecord`:
 /// - If `now_ms >= rec.expires_at_ms` (or the prepared record is missing/already aborted),
 ///   atomically aborts and reclaims the expired lock inside `tx` by deleting `lock_key`,
 ///   deleting `rec_key`, and writing `2pc_done = [0]` so any late `Commit` from the dead
@@ -79,7 +74,7 @@ fn abort_prepared_record_tx(
 pub(crate) fn enforce_no_active_2pc_lock(
     tx: &mut TableWriteTx,
     r_key: &[u8],
-    current_tx_id: Option<TransactId>,
+    current_holder: Option<(TransactId, PartitionId)>,
     now_ms: u64,
 ) -> Result<()> {
     let lock_key = PreparedTxRecord::global_lock_key(r_key)?;
@@ -87,7 +82,7 @@ pub(crate) fn enforce_no_active_2pc_lock(
     else {
         return Ok(());
     };
-    if current_tx_id == Some(holder_tx_id) {
+    if current_holder == Some((holder_tx_id, holder_partition_id)) {
         return Ok(());
     }
 
@@ -118,38 +113,77 @@ pub(crate) fn enforce_no_active_2pc_lock(
     }
 }
 
-/// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
-/// length-prefixed `GJTB01` binary action frames instead of JSON serialization.
-pub(crate) fn hash_transact_write_req(req: &TransactWriteReq) -> Result<blake3::Hash> {
-    let mut writer = BinaryWriter::with_capacity(128 + req.items.len() * 64);
-    writer.write_bytes(TX_REQ_HASH_MAGIC);
-    writer.write_opt_str_u16(
-        req.client_request_token.as_deref(),
-        MAX_REQ_TOKEN_BYTES,
-        "client_request_token",
-        Endian::Big,
-    )?;
-    writer.write_len_u32(
-        req.items.len(),
-        MAX_TRANSACT_WRITE_ITEMS,
-        "transact_write_items",
-        Endian::Big,
-    )?;
-    let mut action_buf = Vec::with_capacity(128);
-    for action in &req.items {
-        action_buf.clear();
-        encode_transact_action_into(action, &mut action_buf)?;
-        writer.write_bytes_u32(
-            &action_buf,
-            MAX_WIRE_FRAME_BYTES,
-            "transact_write_action",
-            Endian::Big,
-        )?;
-    }
-    Ok(blake3::hash(writer.as_bytes()))
-}
-
 impl TableEngine {
+    /// Sweeps up to `batch_limit` expired 2PC prepared lock records whose lease TTL has elapsed,
+    /// aborting them cleanly (`2pc_done = [0]`, removing `rec_key` and `lock_key`) unless already
+    /// committed via `2pc_done = [1]`.
+    pub fn sweep_expired_2pc_locks_once(&self, batch_limit: usize) -> Result<usize> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let now_ms = (self.now_ms)();
+        let prefix = keys::global_meta_key(b"2pc/")?;
+        let snap = self.store.snapshot()?;
+        let mut expired = Vec::new();
+        scan_snapshot_prefix(&snap, &prefix, None, true, |_, raw| {
+            let rec = PreparedTxRecord::decode(raw)?;
+            if now_ms >= rec.expires_at_ms {
+                expired.push((rec.tx_id, rec.partition_id, rec.table_id));
+            }
+            Ok(expired.len() < batch_limit)
+        })?;
+        drop(snap);
+
+        let mut swept = 0usize;
+        for (tx_id, partition_id, table_id) in expired {
+            let rec_key = PreparedTxRecord::global_record_key(tx_id, partition_id)?;
+            let done_key = tx_done_key(tx_id, partition_id)?;
+            let expected_lock_holder = encode_lock_holder(tx_id, partition_id);
+            let ctx = WriteContext {
+                table_id,
+                kind: WriteOpKind::AbortTransact,
+            };
+            self.bridge.before_write(&ctx)?;
+            let did_sweep = self.execute_write_tx(table_id, &ctx, |tx| {
+                let now_ms = (self.now_ms)();
+                if let Some(committed) = tx.with_value(&done_key, decode_done_marker)? {
+                    if !committed
+                        && let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)?
+                    {
+                        abort_prepared_record_tx(
+                            tx,
+                            &rec_key,
+                            &done_key,
+                            &rec.lock_key,
+                            &expected_lock_holder,
+                        )?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? else {
+                    return Ok(false);
+                };
+                if now_ms < rec.expires_at_ms {
+                    return Ok(false);
+                }
+                abort_prepared_record_tx(
+                    tx,
+                    &rec_key,
+                    &done_key,
+                    &rec.lock_key,
+                    &expected_lock_holder,
+                )?;
+                Ok(true)
+            })?;
+            if did_sweep {
+                self.bridge.after_commit(&ctx, self.store.generation()?)?;
+                swept += 1;
+            }
+        }
+        Ok(swept)
+    }
+
     pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         req.validate()?;
         for action in &req.items {
@@ -162,7 +196,7 @@ impl TableEngine {
         let token_entry = req
             .client_request_token
             .as_deref()
-            .map(|token| -> Result<(Vec<u8>, blake3::Hash)> {
+            .map(|token| -> Result<(Vec<u8>, [u8; 32])> {
                 Ok((tx_token_key(token)?, hash_transact_write_req(req)?))
             })
             .transpose()?;
@@ -185,7 +219,7 @@ impl TableEngine {
                         if raw.len() != 40 {
                             return Err(Error::corruption("invalid client_request_token record"));
                         }
-                        if &raw[..32] != req_digest.as_bytes() {
+                        if &raw[..32] != req_digest {
                             return Err(TableConflict::ClientRequestTokenReused.into());
                         }
                         model::binary::read_u64_be(&raw[32..40])
@@ -219,7 +253,7 @@ impl TableEngine {
 
                 if let Some((tk, req_digest)) = &token_entry {
                     let mut val = Vec::with_capacity(40);
-                    val.extend_from_slice(req_digest.as_bytes());
+                    val.extend_from_slice(req_digest);
                     val.extend_from_slice(&now_ms.to_be_bytes());
                     tx.put(tk, &val)?;
                 }
@@ -291,7 +325,7 @@ impl TableEngine {
             let key = extract_action_key(&req.action, &schema)?;
             enforce_split_range_tx(tx, table_id, &key.pk)?;
             let r_key = keys::row_key(table_id, &key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, Some(req.tx_id), now_ms)?;
+            enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)), now_ms)?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
 
             let old_item = load_row_tx(tx, table_id, &key)?.map(|(doc, _)| doc);
@@ -413,6 +447,13 @@ impl TableEngine {
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
+        if let Some(done) = snap.get(&done_key)? {
+            return if decode_done_marker(&done)? {
+                Err(TableConflict::TransactionCommitted.into())
+            } else {
+                Ok(())
+            };
+        }
         let table_id = if let Some(raw) = snap.get(&rec_key)? {
             PreparedTxRecord::decode(&raw)?.table_id
         } else {
