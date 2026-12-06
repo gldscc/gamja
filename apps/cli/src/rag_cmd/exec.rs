@@ -1,12 +1,13 @@
 //! Execution backends (Console HTTP and offline `Pool`) for `gamja rag ...`.
 
 use super::parse::{ParsedRagCommand, RagAction};
-use crate::branch::http::{CliTarget, encode_query_component};
+use crate::branch::http::CliTarget;
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
     AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
     codec::{decode_dlq_record, decode_policy, decode_stats, encode_policy, encode_stats},
 };
+use model::encoding::uri_encode;
 use model::{Error, Result, time::now_ms};
 use pool::PoolStorageAccess;
 use serde_json::json;
@@ -34,7 +35,7 @@ pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
         }
         (CliTarget::Console(ep), RagAction::List { bucket }) => {
             let suffix = match &bucket {
-                Some(b) => format!("?bucket={}", encode_query_component(b)),
+                Some(b) => format!("?bucket={}", uri_encode(b.as_bytes())),
                 None => String::new(),
             };
             format.present(&ep.get(&suffix)?)
@@ -43,7 +44,7 @@ pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
             format.present(&local_get_status(pool.pool(), &policy_id)?)
         }
         (CliTarget::Console(ep), RagAction::Status { policy_id }) => {
-            format.present(&ep.get(&format!("/{}", encode_query_component(&policy_id)))?)
+            format.present(&ep.get(&format!("/{}", uri_encode(policy_id.as_bytes())))?)
         }
         (CliTarget::Local(pool), RagAction::Delete { policy_id }) => {
             local_delete_policy(pool.pool(), &policy_id)?;
@@ -53,7 +54,7 @@ pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
             }))
         }
         (CliTarget::Console(ep), RagAction::Delete { policy_id }) => format.present(&ep.post(
-            &format!("/{}/delete", encode_query_component(&policy_id)),
+            &format!("/{}/delete", uri_encode(policy_id.as_bytes())),
             &json!({}),
         )?),
     }

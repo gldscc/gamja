@@ -85,6 +85,16 @@ pub fn validate_non_empty_text(value: &str, max_bytes: usize, err: &'static str)
     crate::validation::non_empty_trimmed_text(value, max_bytes, err)
 }
 
+/// Derive a deterministic, bounded WORM lock ID from a base generation and snapshot ID.
+pub fn derive_worm_lock_id(base_generation: u64, snapshot_id: &str) -> String {
+    let raw = format!("worm-{base_generation}-{snapshot_id}");
+    if raw.len() <= MAX_SHIELD_ID_BYTES {
+        raw
+    } else {
+        raw[..MAX_SHIELD_ID_BYTES].to_owned()
+    }
+}
+
 /// Configurable policy governing zero-ms ransomware burst detection and automated defense.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

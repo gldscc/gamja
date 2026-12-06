@@ -105,6 +105,7 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
     }
 
     /// Inserts or updates `(key, value)` with the cache's default TTL at monotonic `now`.
+    #[cfg(test)]
     #[inline]
     pub fn insert_at(&mut self, key: K, value: V, now: Instant) -> Option<V>
     where

@@ -291,7 +291,6 @@ mod tests {
         };
         let evidence = EvidenceBundle {
             playbook: PlaybookKind::QuorumDegraded,
-            collected_at_ms: 1_700_000_000_000,
             items: vec![EvidenceItem {
                 tool: "explain_placement".into(),
                 summary: "dsn=https://admin:hunter2@db.internal/gamja".into(),

@@ -8,27 +8,12 @@ use crate::{Error, Result};
 pub trait Encode {
     /// Encode `self` into `writer`, failing closed on invalid or out-of-bounds fields.
     fn encode(&self, writer: &mut BinaryWriter) -> Result<()>;
-
-    /// Encode `self` into a newly allocated byte buffer.
-    fn encode_to_vec(&self) -> Result<Vec<u8>> {
-        let mut writer = BinaryWriter::new();
-        self.encode(&mut writer)?;
-        Ok(writer.into_bytes())
-    }
 }
 
 /// Checked deterministic binary decoder.
 pub trait Decode: Sized {
     /// Decode one value from `reader`, failing closed with [`Error::Corruption`] on malformed input.
     fn decode(reader: &mut BinaryReader<'_>) -> Result<Self>;
-
-    /// Decode one value from `bytes`, verifying no trailing bytes remain.
-    fn decode_exact(bytes: &[u8], label: &'static str) -> Result<Self> {
-        let mut reader = BinaryReader::new(bytes, label);
-        let value = Self::decode(&mut reader)?;
-        reader.finish()?;
-        Ok(value)
-    }
 }
 
 /// Build and seal a `magic || version(u16) || body || 32-byte BLAKE3` frame in a single allocation

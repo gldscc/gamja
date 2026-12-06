@@ -20,11 +20,9 @@ pub use plan::LrcDecodePlan;
 
 use std::ops::Range;
 
-use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
-use plan::LocalXorStep;
-
+#[cfg(test)]
+use crate::RecoveryReport;
 use crate::{
-    RecoveryReport,
     galois::{GF_EXP, gf_pow},
     simd,
     stripe::{
@@ -32,6 +30,10 @@ use crate::{
         gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
     },
 };
+#[cfg(test)]
+use model::ChunkId;
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
+use plan::LocalXorStep;
 
 /// Local Reconstruction Code `LRC(k, l, r)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,7 +354,8 @@ impl LocalReconstructionCode {
     /// Fails closed with [`Error::Corruption`] if any local peer or the
     /// reconstructed shard fails BLAKE3 verification (caller can escalate to
     /// full [`crate::reconstruct_verified`]).
-    pub fn reconstruct_local_verified<S: AsRef<[u8]>>(
+    #[cfg(test)]
+    pub(crate) fn reconstruct_local_verified<S: AsRef<[u8]>>(
         &self,
         missing_shard: usize,
         peer_shards: &[S],

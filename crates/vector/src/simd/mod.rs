@@ -524,16 +524,6 @@ pub fn fastscan32_lut_blocks(
     fastscan32_lut_blocks_scalar(packed_blocks, luts, out_u32);
 }
 
-/// Alias for [`fastscan32_lut_blocks`].
-#[inline]
-pub fn fastscan32_accumulate_blocks(
-    packed_blocks: &[AlignedBlock32],
-    luts: &[[u8; 16]],
-    out_u32: &mut [u32; 32],
-) {
-    fastscan32_lut_blocks(packed_blocks, luts, out_u32);
-}
-
 /// Accumulates 4-bit FastScan64 LUT lookups across 64 vectors per pair (`32` bytes low + `32` bytes high)
 /// and per-dimension `[u8; 16]` lookup tables `luts` into `out_u32` (overwriting `out_u32`).
 ///

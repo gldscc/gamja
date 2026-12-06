@@ -1289,12 +1289,6 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
     // At now=62_500, ttl=60_000: 1,2 are expired (age >= 60_000) and 3,4,5 remain; cap=2 evicts 3.
     let purged = ledger.purge_deleted(62_500, 60_000, 2)?;
     assert_eq!(purged, 3);
-    for purged_i in 1..=3u64 {
-        assert!(!ledger.has_witness(&format!("{purged_i:032x}"), 0)?);
-    }
-    for kept_i in 4..=5u64 {
-        assert!(ledger.has_witness(&format!("{kept_i:032x}"), 0)?);
-    }
     let mut remaining = Vec::new();
     ledger.visit(|v| {
         remaining.push(v.name);

@@ -8,9 +8,10 @@ mod assign;
 mod rebalance;
 
 pub use crate::policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
+#[cfg(test)]
+pub(crate) use assign::plan_quorum_group_with_policy;
 pub use assign::{
-    plan_erasure_stripe, plan_quorum_bytes, plan_quorum_file, plan_quorum_group,
-    plan_quorum_group_with_policy, plan_quorum_json, plan_stripe_bytes, plan_stripe_file,
+    plan_erasure_stripe, plan_quorum_bytes, plan_quorum_group, plan_quorum_json, plan_stripe_bytes,
     plan_stripe_json, plan_stripe_with_policy,
 };
 pub use rebalance::{plan_shard_replacement, plan_shard_replacement_with_policy};

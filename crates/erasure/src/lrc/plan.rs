@@ -43,7 +43,8 @@ impl LrcDecodePlan {
 
     /// Returns true if reconstruction uses ONLY local XOR steps (no global
     /// parities or matrix elimination).
-    pub fn is_local_only(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_local_only(&self) -> bool {
         self.matrix_step.is_none() && self.missing_global.is_empty()
     }
 

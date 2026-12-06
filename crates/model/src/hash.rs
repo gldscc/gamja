@@ -95,41 +95,6 @@ impl Hasher for FxIntHasher {
         self.add_word(i as u64);
         self.add_word((i >> 64) as u64);
     }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add_word(i as u64);
-    }
-
-    #[inline]
-    fn write_i8(&mut self, i: i8) {
-        self.add_word(u64::from(i as u8));
-    }
-
-    #[inline]
-    fn write_i16(&mut self, i: i16) {
-        self.add_word(u64::from(i as u16));
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.add_word(u64::from(i as u32));
-    }
-
-    #[inline]
-    fn write_i64(&mut self, i: i64) {
-        self.add_word(i as u64);
-    }
-
-    #[inline]
-    fn write_i128(&mut self, i: i128) {
-        self.write_u128(i as u128);
-    }
-
-    #[inline]
-    fn write_isize(&mut self, i: isize) {
-        self.add_word(i as u64);
-    }
 }
 
 /// [`HashMap`] using [`FxIntHasher`] via [`BuildHasherDefault`] for trusted integer keys.

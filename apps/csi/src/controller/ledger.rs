@@ -211,14 +211,6 @@ impl Ledger {
         transaction.commit()?;
         Ok(purged)
     }
-
-    #[cfg(test)]
-    pub fn has_witness(&self, id: &str, lane: usize) -> Result<bool> {
-        let transaction = self.0.begin_read()?;
-        let table = transaction.open_table(RECORDS)?;
-        let witness = format!("published-owner/{id}/{lane}");
-        Ok(table.get(witness.as_str())?.is_some())
-    }
 }
 
 fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
@@ -275,6 +267,56 @@ mod tests {
             Ledger::open(&corrupt, &cluster),
             Err(Error::Corruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn purge_deleted_removes_witness_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("ctrl.img");
+        let cluster = [9u8; 16];
+        let ledger = Ledger::open(&state, &cluster)?;
+        let route = Route {
+            pool: "pool-1".into(),
+            shard: 1,
+            epoch: 2,
+            address: "127.0.0.1:9601".parse().unwrap(),
+        };
+        for i in 1..=2u64 {
+            let id = format!("{i:032x}");
+            let record = Volume {
+                name: format!("vol-{i}"),
+                id: id.clone(),
+                bytes: 4096,
+                routes: [route.clone(), route.clone()],
+                phase: Phase::Deleted,
+                deleted_at_ms: Some(i * 1_000),
+                generation: 1,
+                attachment: Attachment::Detached,
+            };
+            ledger.publish_relocation(
+                &record,
+                0,
+                placement::PublishedOwner {
+                    source: [1u8; 16],
+                    destination: [2u8; 16],
+                    epoch: route.epoch,
+                },
+            )?;
+        }
+        assert_eq!(ledger.purge_deleted(61_500, 60_000, 2)?, 1);
+        let tx = ledger.0.begin_read()?;
+        let table = tx.open_table(RECORDS)?;
+        assert!(
+            table
+                .get(format!("published-owner/{:032x}/0", 1).as_str())?
+                .is_none()
+        );
+        assert!(
+            table
+                .get(format!("published-owner/{:032x}/0", 2).as_str())?
+                .is_some()
+        );
         Ok(())
     }
 }

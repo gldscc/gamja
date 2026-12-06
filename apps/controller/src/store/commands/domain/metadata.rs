@@ -50,6 +50,7 @@ macro_rules! register_controller_commands {
             ];
 
             /// Look up static metadata by the exact snake_case Raft wire `cmd` tag name.
+            #[cfg(test)]
             pub fn metadata_by_name(cmd_name: &str) -> Option<CommandMetadata> {
                 Self::METADATA
                     .iter()

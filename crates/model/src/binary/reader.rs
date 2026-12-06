@@ -72,26 +72,6 @@ impl<'a> BinaryReader<'a> {
         self.read_u16(endian)
     }
 
-    /// Read and validate both `magic` and an exact `expected_version`.
-    pub fn expect_header(
-        &mut self,
-        magic: &[u8],
-        expected_version: u16,
-        endian: Endian,
-    ) -> Result<()> {
-        let version = self.read_header(magic, endian)?;
-        if version != expected_version {
-            return Err(Error::Corruption(
-                format!(
-                    "corrupt {}: unsupported version {version} (expected {expected_version})",
-                    self.label
-                )
-                .into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Read a single byte.
     pub fn read_u8(&mut self) -> Result<u8> {
         self.cursor
@@ -174,14 +154,6 @@ impl<'a> BinaryReader<'a> {
         self.cursor
             .read_u64_le()
             .map_err(|_| self.corrupt("truncated u64"))
-    }
-
-    /// Read a `u128` in explicit `endian` byte order.
-    pub fn read_u128(&mut self, endian: Endian) -> Result<u128> {
-        match endian {
-            Endian::Big => self.read_u128_be(),
-            Endian::Little => self.read_u128_le(),
-        }
     }
 
     /// Read a big-endian `u128`.
@@ -280,12 +252,6 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<&'a [u8]> {
         let len = self.read_len_u32(max_len, field, endian)?;
         self.read_slice(len)
-    }
-
-    /// Read a `u8`-length-prefixed UTF-8 string bounded by `max_len` bytes.
-    pub fn read_str_u8(&mut self, max_len: usize, field: &'static str) -> Result<&'a str> {
-        let bytes = self.read_bytes_u8(max_len, field)?;
-        self.decode_utf8(bytes, field)
     }
 
     /// Read a `u16`-length-prefixed UTF-8 string bounded by `max_len` bytes.

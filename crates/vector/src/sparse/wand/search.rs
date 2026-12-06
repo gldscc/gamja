@@ -180,7 +180,7 @@ fn eval_block_ub(block: &PostingBlock, term_scale: f32, mode: SparseScoreMode<'_
 
 impl BlockMaxWandIndex {
     /// Executes exact Top-K BM25 retrieval using Block-Max WAND, reusing `scratch` buffers.
-    pub fn search_bm25_with_scratch<F: FnMut(u64) -> bool>(
+    pub(crate) fn search_bm25_with_scratch<F: FnMut(u64) -> bool>(
         &self,
         query_terms: &[(u32, u32)],
         top_k: usize,
@@ -228,7 +228,7 @@ impl BlockMaxWandIndex {
     }
 
     /// Executes exact Top-K sparse inner-product retrieval using Block-Max WAND, reusing `scratch`.
-    pub fn search_sparse_dot_with_scratch<F: FnMut(u64) -> bool>(
+    pub(crate) fn search_sparse_dot_with_scratch<F: FnMut(u64) -> bool>(
         &self,
         query_sv: &[(u32, f32)],
         top_k: usize,

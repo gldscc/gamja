@@ -11,10 +11,7 @@ pub struct ObjectVersion(pub [u8; 32]);
 
 impl fmt::Display for ObjectVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
+        formatter.write_str(&crate::hex::encode(&self.0))
     }
 }
 

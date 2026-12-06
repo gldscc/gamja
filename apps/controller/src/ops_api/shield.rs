@@ -1,12 +1,10 @@
-use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
+use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES, authenticate_peer};
 use crate::{
-    api::{
-        error_json, error_response, ok_json, propose_error_response, require_roles, run_blocking,
-    },
+    api::{error_json, error_response, ok_json, propose_error_response, run_blocking},
     consensus::ConsensusEngine,
     svc::shield::ShieldService,
 };
-use contracts::{controller::PeerRole, security_shield::ShieldPolicy};
+use contracts::security_shield::ShieldPolicy;
 use model::Error;
 use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
@@ -140,17 +138,6 @@ fn no_pre_validation<T>(_body: &T) -> model::Result<()> {
     Ok(())
 }
 
-fn authenticate_peer(
-    req: &ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-) -> Result<PeerPrincipal, ControllerHttpResponse> {
-    let Some(peer) = req.peer.as_ref() else {
-        return Err(error_response(Error::Unauthorized));
-    };
-    require_roles(Some(peer), allowed_roles)?;
-    Ok(peer.clone())
-}
-
 async fn dispatch_admin_command<Req, F>(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
@@ -213,6 +200,7 @@ fn map_delete_worm_error(err: Error) -> ControllerHttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::controller::PeerRole;
 
     fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
         ControllerHttpRequest {

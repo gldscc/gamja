@@ -1,7 +1,8 @@
+#[cfg(test)]
+use super::placement_key_parts;
 use super::{
     AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE, PartitionDirectory,
-    TableCatalog, commands::ClientDedupRecord, placement_key, placement_key_parts,
-    read_raft_meta_in_read,
+    TableCatalog, commands::ClientDedupRecord, placement_key, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -141,6 +142,7 @@ impl ControllerStore {
             .collect())
     }
 
+    #[cfg(test)]
     pub fn get_placement(
         &self,
         gateway_pool: [u8; 16],
@@ -151,6 +153,7 @@ impl ControllerStore {
         Ok(self.snapshot.load().topology.placements.get(&key).cloned())
     }
 
+    #[cfg(test)]
     pub fn list_placements(&self) -> Result<Vec<Arc<Placement>>> {
         Ok(self
             .snapshot
@@ -287,6 +290,7 @@ impl ControllerStore {
             .cloned())
     }
 
+    #[cfg(test)]
     pub fn allocate_table_id(&self) -> TableId {
         let snap = self.snapshot.load();
         let max_existing = snap

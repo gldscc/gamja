@@ -8,9 +8,12 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
 use model::IntHashMap;
 
-use super::super::{DocBitset, PayloadFieldType, PayloadValue};
+#[cfg(test)]
+use super::super::DocBitset;
+use super::super::{PayloadFieldType, PayloadValue};
 use super::{FieldIndex, OrderedNumeric, PayloadIndex};
 use crate::{Error, Result};
 
@@ -80,7 +83,8 @@ impl PayloadIndex {
 
     /// Upserts a document identified by `u64` external ID, allocating or reusing a compact
     /// `u32` internal `doc_id` cleanly without `u32` wraparound under churn.
-    pub fn upsert_doc_u64(
+    #[cfg(test)]
+    pub(crate) fn upsert_doc_u64(
         &mut self,
         external_id: u64,
         attrs: &[(&str, PayloadValue)],
@@ -117,7 +121,8 @@ impl PayloadIndex {
     }
 
     /// Removes a document by its `u64` external ID and frees its `u32` internal slot for reuse.
-    pub fn remove_doc_u64(&mut self, external_id: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn remove_doc_u64(&mut self, external_id: u64) -> bool {
         let Some(internal_id) = self.ext_to_internal.remove(&external_id) else {
             return false;
         };
@@ -129,7 +134,8 @@ impl PayloadIndex {
 
     /// Compacts sparse live internal `u32` document IDs into dense `0..total_docs()` slots,
     /// returning `(external_id, new_internal_id)` mappings for `u64`-tracked documents.
-    pub fn compact_doc_ids(&mut self) -> Result<Vec<(u64, u32)>> {
+    #[cfg(test)]
+    pub(crate) fn compact_doc_ids(&mut self) -> Result<Vec<(u64, u32)>> {
         let old_ids = self.live_docs.to_sorted_vec();
         let new_count = u32::try_from(old_ids.len())
             .map_err(|_| Error::ResourceExhausted("compacted doc_id exceeds u32".into()))?;
@@ -468,6 +474,7 @@ fn apply_tagset_diff(
     Ok(())
 }
 
+#[cfg(test)]
 fn remap_field_postings(fidx: &mut FieldIndex, remap: &IntHashMap<u32, u32>) {
     let remap_vec = |vec: &mut Vec<u32>| {
         for id in vec.iter_mut() {

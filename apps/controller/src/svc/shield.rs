@@ -10,9 +10,9 @@ use contracts::{
     StateStore,
     controller::{AgentRecord, PeerRole},
     security_shield::{
-        MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, SHIELD_STATE_NS,
-        ShieldPolicy, ShieldStatusReply, WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY,
-        WormLockRecord, validate_path_safe_id,
+        MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, SHIELD_STATE_NS, ShieldPolicy,
+        ShieldStatusReply, WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY, WormLockRecord,
+        derive_worm_lock_id, validate_path_safe_id,
     },
 };
 use model::{Error, Result, time::now_ms};
@@ -98,6 +98,7 @@ impl<'a> ShieldService<'a> {
     }
 
     /// Construct a [`ShieldService`] with an explicit [`WormStorageExecutor`] port.
+    #[cfg(test)]
     pub fn with_worm_executor(
         consensus: &'a ConsensusEngine,
         actor: impl Into<String>,
@@ -109,10 +110,6 @@ impl<'a> ShieldService<'a> {
             consensus,
             worm_executor: Some(worm_executor),
         }
-    }
-
-    fn online_storage_agents(&self, op: &str) -> Result<Vec<Arc<AgentRecord>>> {
-        super::online_storage_agents(self.consensus, "WORM", op)
     }
 
     fn execute_worm_seal(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
@@ -210,7 +207,7 @@ impl<'a> ShieldService<'a> {
                 format!("WORM lock '{lock_id}' already exists and is immutable").into(),
             ));
         }
-        let agents = self.online_storage_agents("seal")?;
+        let agents = super::online_storage_agents(self.consensus, "WORM", "seal")?;
         let agent_req = SealWormRequest {
             lock_id: Some(lock.lock_id.clone()),
             target: lock.target.clone(),
@@ -257,7 +254,7 @@ impl<'a> ShieldService<'a> {
             .reason
             .clone()
             .unwrap_or_else(|| "operator-approved WORM snapshot restore".to_owned());
-        let agents = self.online_storage_agents("restore")?;
+        let agents = super::online_storage_agents(self.consensus, "WORM", "restore")?;
         self.execute_worm_restore(&agents, req)?;
         let now_ms = now_ms();
         let audit = self.ctx.audit(
@@ -298,7 +295,7 @@ impl<'a> ShieldService<'a> {
         if !prior.can_expire_at(now_ms) {
             return Err(Error::Unauthorized);
         }
-        let agents = self.online_storage_agents("delete")?;
+        let agents = super::online_storage_agents(self.consensus, "WORM", "delete")?;
         self.execute_worm_delete(&agents, lock_id)?;
         let audit = self.ctx.audit(
             now_ms,
@@ -383,15 +380,6 @@ impl<'a> ShieldService<'a> {
             unquarantined: true,
             principal: existing,
         })
-    }
-}
-
-fn derive_worm_lock_id(base_generation: u64, snapshot_id: &str) -> String {
-    let raw = format!("worm-{base_generation}-{snapshot_id}");
-    if raw.len() <= MAX_SHIELD_ID_BYTES {
-        raw
-    } else {
-        raw[..MAX_SHIELD_ID_BYTES].to_owned()
     }
 }
 

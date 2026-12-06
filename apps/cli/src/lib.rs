@@ -137,13 +137,7 @@ pub(crate) fn read_tls_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
 
 pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
-pub(crate) fn split_csv(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
+pub(crate) use model::text::split_csv;
 
 pub fn run_args(args: &[OsString]) -> Result<()> {
     let (global, positional) = extract_global_flags(args)?;

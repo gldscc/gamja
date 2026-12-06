@@ -187,7 +187,7 @@ impl DecisionEngine {
         let maintenance_marker_id = active_marker.map(|m| m.marker_id.clone());
 
         let evidence = match PlaybookKind::from_alert(alert) {
-            Some(pb) => Some(collect_preflight_evidence(pb, &alert.subject, backend, now_ms).await),
+            Some(pb) => Some(collect_preflight_evidence(pb, &alert.subject, backend).await),
             None => None,
         };
         let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);

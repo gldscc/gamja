@@ -115,13 +115,6 @@ impl AuditLog {
         Self::default()
     }
 
-    pub fn with_max_entries(limit: usize) -> Self {
-        Self {
-            max_entries: Some(limit.max(1)),
-            ..Self::default()
-        }
-    }
-
     pub fn from_entries(entries: Vec<AuditEntry>) -> Self {
         let next_seq = entries.last().map_or(1, |e| e.seq.saturating_add(1));
         let head_hash = entries.last().map(|e| e.entry_hash.clone());
@@ -393,7 +386,10 @@ mod tests {
             ));
         }
 
-        let mut rolled = AuditLog::with_max_entries(16);
+        let mut rolled = AuditLog {
+            max_entries: Some(16),
+            ..AuditLog::default()
+        };
         for i in 1..=100u64 {
             let e = rolled.append(
                 1_700_000_000_000 + i,

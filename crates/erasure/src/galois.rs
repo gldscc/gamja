@@ -71,8 +71,9 @@ pub const fn gf_mul(a: u8, b: u8) -> u8 {
 }
 
 /// Multiplicative inverse in `GF(2^8)`. Returns `None` for `0`.
+#[cfg(test)]
 #[inline]
-pub const fn gf_inv(a: u8) -> Option<u8> {
+pub(crate) const fn gf_inv(a: u8) -> Option<u8> {
     if a == 0 {
         None
     } else {
@@ -81,8 +82,9 @@ pub const fn gf_inv(a: u8) -> Option<u8> {
 }
 
 /// Division `a / b` in `GF(2^8)`. Returns `None` if `b == 0`.
+#[cfg(test)]
 #[inline]
-pub const fn gf_div(a: u8, b: u8) -> Option<u8> {
+pub(crate) const fn gf_div(a: u8, b: u8) -> Option<u8> {
     if b == 0 {
         None
     } else if a == 0 {
@@ -238,7 +240,8 @@ pub fn select_and_invert_rows(rows: &[Vec<u8>], cols: usize) -> Option<(Vec<usiz
 }
 
 /// Row-major matrix multiplication `A (a_rows x inner) * B (inner x b_cols)` over `GF(2^8)`.
-pub fn mat_mul(a: &[u8], a_rows: usize, inner: usize, b: &[u8], b_cols: usize) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn mat_mul(a: &[u8], a_rows: usize, inner: usize, b: &[u8], b_cols: usize) -> Vec<u8> {
     assert_eq!(a.len(), a_rows * inner);
     assert_eq!(b.len(), inner * b_cols);
     let mut out = vec![0u8; a_rows * b_cols];

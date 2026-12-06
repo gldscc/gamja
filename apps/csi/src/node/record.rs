@@ -2,8 +2,7 @@
 use crate::{controller::LiveRelocation, protocol::PublishGrant};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -43,22 +42,23 @@ impl Record {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path
+        if path
             .parent()
-            .ok_or_else(|| io::Error::other("private record has no parent"))?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut temporary, self).map_err(io::Error::other)?;
-        temporary.flush()?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        File::open(parent)?.sync_all()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .is_none()
+        {
+            return Err(io::Error::other("private record has no parent"));
+        }
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        model::fs::atomic_write(path, &bytes, Some(0o600)).map_err(io::Error::other)
     }
 
     pub fn remove(path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or_else(|| io::Error::other("private record has no parent"))?;
         std::fs::remove_file(path)?;
-        File::open(parent)?.sync_all()
+        model::fs::sync_dir(parent).map_err(io::Error::other)
     }
 }

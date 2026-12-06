@@ -229,11 +229,19 @@ fn sample_snapshot(maint_on_node1: Vec<MaintenanceKind>) -> (ClusterSnapshot, Re
     (snap, gid)
 }
 
+fn system_native() -> ExecutionContext {
+    ExecutionContext::new(
+        "decision-ai:native",
+        "decision-ai:native",
+        "autonomous tier-1 remediation",
+    )
+}
+
 #[test]
 fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
     let (snap, _) = sample_snapshot(Vec::new());
     let ctrl = FakeControllerOps::ok(snap);
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     let scrub_action = Tier1Action::AdjustScrubIops {
@@ -314,7 +322,7 @@ fn tier1_maintenance_suppression_is_scoped_and_bypassed_for_ack() {
         ls.in_flight_maintenance = vec![MaintenanceKind::Scrub];
     }
     let ctrl = FakeControllerOps::ok(snap);
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     // Scoped to node-1 -> suppressed.
@@ -376,7 +384,7 @@ fn tier1_controller_rejection_and_rpc_error_propagate() {
         detail: "quorum busy".to_owned(),
         payload_json: None,
     });
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let ctx = CommandContext::new(Some(&ctrl), &native_exec);
     let err = dispatch_tier1_action(
         &Tier1Action::SetRebalanceThrottle {
@@ -406,7 +414,7 @@ fn tier1_controller_rejection_and_rpc_error_propagate() {
 fn tier1_promote_and_shield_commands_route_through_port() {
     let (snap, gid) = sample_snapshot(Vec::new());
     let ctrl = FakeControllerOps::ok(snap);
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     let promo = dispatch_tier1_action(
@@ -634,7 +642,7 @@ fn tier0_snapshot_and_shield_fail_closed_without_controller() {
         );
     }
 
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let seal_err = seal_worm_snapshot_blocking(
         None,
         &Tier1Action::SealWormSnapshot {
@@ -743,7 +751,7 @@ fn maintenance_conflict_detects_draining_and_ocp_custom_command_dispatches() {
     }
 
     let ctrl = FakeControllerOps::ok(snap);
-    let native_exec = ExecutionContext::system_native();
+    let native_exec = system_native();
     let ctx = CommandContext::new(Some(&ctrl), &native_exec);
     let blocked = dispatch_command(&CustomDiagnosticCommand, &ctx).unwrap_err();
     assert!(blocked.contains("suppressed by controller in_flight_maintenance"));

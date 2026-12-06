@@ -141,7 +141,9 @@ pub struct PayloadIndex {
     pub(super) limits: PayloadIndexLimits,
     pub(super) total_postings: usize,
     pub(super) doc_id_allocator: DocIdAllocator,
+    #[cfg(test)]
     pub(super) ext_to_internal: IntHashMap<u64, u32>,
+    #[cfg(test)]
     pub(super) internal_to_ext: IntHashMap<u32, u64>,
 }
 
@@ -181,14 +183,16 @@ impl PayloadIndex {
     }
 
     /// Resolves the `u64` external document ID mapped to an internal `u32` slot, if any.
+    #[cfg(test)]
     #[inline]
-    pub fn resolve_external_id(&self, doc_id: u32) -> Option<u64> {
+    pub(crate) fn resolve_external_id(&self, doc_id: u32) -> Option<u64> {
         self.internal_to_ext.get(&doc_id).copied()
     }
 
     /// Resolves the internal `u32` slot mapped to a `u64` external document ID, if any.
+    #[cfg(test)]
     #[inline]
-    pub fn resolve_internal_id(&self, external_id: u64) -> Option<u32> {
+    pub(crate) fn resolve_internal_id(&self, external_id: u64) -> Option<u32> {
         self.ext_to_internal.get(&external_id).copied()
     }
 

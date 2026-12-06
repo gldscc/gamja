@@ -24,7 +24,6 @@ prost.workspace = true
 prost-types.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "sync", "macros", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 toml.workspace = true
@@ -40,6 +39,7 @@ protoc-bin-vendored.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 contracts = { path = "../../crates/contracts", features = ["control"] }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }

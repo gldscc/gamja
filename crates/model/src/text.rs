@@ -36,6 +36,15 @@ pub fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> (St
     (out, true)
 }
 
+/// Splits a comma-separated string into trimmed, non-empty owned values.
+pub fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +92,15 @@ mod tests {
         assert_eq!(
             truncate_utf8_with_suffix("감자🚀", 4, "...[truncated]"),
             ("감...[truncated]".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn split_csv_trims_and_skips_empty_items() {
+        assert!(split_csv(" , , ").is_empty());
+        assert_eq!(
+            split_csv(" alpha, ,beta,gamma "),
+            vec!["alpha", "beta", "gamma"]
         );
     }
 }

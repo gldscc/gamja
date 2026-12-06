@@ -41,6 +41,7 @@ use transport::{
 static QUORUM_RESTORE_PROPOSE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// Total Raft proposal failures observed while clearing `sub_quorum_fail_closed`.
+#[cfg(test)]
 pub fn quorum_restore_propose_errors() -> u64 {
     QUORUM_RESTORE_PROPOSE_ERRORS.load(Ordering::Relaxed)
 }

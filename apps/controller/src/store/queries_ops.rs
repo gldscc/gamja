@@ -11,7 +11,9 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::sync::Arc;
-use transport::control::{RebalanceThrottleRecord, RuntimeLimitsReply, ScrubIopsLimitRecord};
+use transport::control::RuntimeLimitsReply;
+#[cfg(test)]
+use transport::control::ScrubIopsLimitRecord;
 
 impl ControllerStore {
     pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<OutboxEventRecord> {
@@ -255,21 +257,13 @@ impl ControllerStore {
         }
     }
 
+    #[cfg(test)]
     pub fn get_scrub_iops_limit(&self, target_node_id: &str) -> Option<Arc<ScrubIopsLimitRecord>> {
         self.snapshot
             .load()
             .ops
             .scrub_iops_limits
             .get(target_node_id)
-            .cloned()
-    }
-
-    pub fn get_rebalance_throttle(&self, target: &str) -> Option<Arc<RebalanceThrottleRecord>> {
-        self.snapshot
-            .load()
-            .ops
-            .rebalance_throttles
-            .get(target)
             .cloned()
     }
 

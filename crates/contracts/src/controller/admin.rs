@@ -218,6 +218,12 @@ pub enum AdminOpKind {
     },
 }
 
+pub(crate) fn join_token_target_label(role: PeerRole, node_hint: Option<&str>) -> String {
+    node_hint
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("role:{}", role.as_str()))
+}
+
 impl AdminOpKind {
     pub fn action_name(&self) -> &'static str {
         match self {
@@ -238,10 +244,9 @@ impl AdminOpKind {
 
     pub fn target_label(&self) -> String {
         match self {
-            Self::IssueJoinToken(spec) => spec
-                .node_hint
-                .clone()
-                .unwrap_or_else(|| format!("role:{}", spec.role.as_str())),
+            Self::IssueJoinToken(spec) => {
+                join_token_target_label(spec.role, spec.node_hint.as_deref())
+            }
             Self::RevokeJoinToken { token_id } => model::hex::encode(token_id),
             Self::SetNodeState { target_node_id, .. }
             | Self::TriggerOnlineGc { target_node_id, .. }

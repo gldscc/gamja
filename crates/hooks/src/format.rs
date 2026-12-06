@@ -55,11 +55,6 @@ pub fn formatter_for(preset: HookTargetPreset) -> &'static dyn TargetFormatter {
     }
 }
 
-/// Format a [`CloudEvent`] into the target preset's JSON payload.
-pub fn format_hook_payload(preset: HookTargetPreset, event: &CloudEvent) -> Result<Value> {
-    format_hook_payload_with_secret(preset, event, None)
-}
-
 /// Format a [`CloudEvent`] into the target preset's JSON payload, applying configured
 /// preset routing metadata (e.g., PagerDuty `routing_key` from `event.data` or `secret`).
 pub fn format_hook_payload_with_secret(

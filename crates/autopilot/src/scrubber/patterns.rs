@@ -31,7 +31,7 @@ pub(super) fn redact_prefixed_keys(input: &str, report: &mut ScrubReport) -> Str
     let bytes = input.as_bytes();
     let mut i = 0;
     while let Some(ch) = input[i..].chars().next() {
-        if is_boundary_before(bytes, i) && bytes[i] != b'-' {
+        if redact::is_boundary_before(bytes, i) && bytes[i] != b'-' {
             if input[i..].starts_with("sk-or-") {
                 let end = scan_key_tail(bytes, i + 6);
                 if end - (i + 6) >= 6 {
@@ -144,7 +144,7 @@ pub(super) fn redact_ssns(input: &str, report: &mut ScrubReport) -> String {
     let mut i = 0;
     while let Some(ch) = input[i..].chars().next() {
         if i + 11 <= bytes.len()
-            && is_boundary_before(bytes, i)
+            && redact::is_boundary_before(bytes, i)
             && bytes[i].is_ascii_digit()
             && bytes[i + 1].is_ascii_digit()
             && bytes[i + 2].is_ascii_digit()
@@ -176,7 +176,7 @@ pub(super) fn redact_credit_cards(input: &str, report: &mut ScrubReport) -> Stri
     let mut i = 0;
     while let Some(ch) = input[i..].chars().next() {
         if bytes[i].is_ascii_digit()
-            && is_boundary_before(bytes, i)
+            && redact::is_boundary_before(bytes, i)
             && let Some(end) = match_credit_card(bytes, i)
         {
             out.push_str(RedactionKind::CreditCard.tag());
@@ -235,10 +235,6 @@ fn luhn_valid(digits: &[u8]) -> bool {
         double = !double;
     }
     sum.is_multiple_of(10)
-}
-
-fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
-    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
 }
 
 fn is_boundary_after(bytes: &[u8], idx: usize) -> bool {

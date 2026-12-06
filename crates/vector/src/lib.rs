@@ -42,12 +42,12 @@ pub use rabitq4::RaBitQ4Quantizer;
 pub use sparse::{
     BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, HybridFuseHit, LinearNorm, SearchStats,
     WandSearchScratch, rrf_fuse, rrf_fuse_detailed, tokenize_for_bm25, tokenize_unicode_cjk,
-    weighted_linear_fuse, weighted_linear_fuse_with_norm,
+    weighted_linear_fuse_with_norm,
 };
 pub use spfresh::cascade::CascadeStats;
 pub use spfresh::microbatch::{
-    BatchQuery, FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats,
-    search_spfresh_batch, search_spfresh_batch_with_rerank,
+    BatchQuery, MicroBatchConfig, MicroBatchFusion, MicroBatchStats, search_spfresh_batch,
+    search_spfresh_batch_with_rerank,
 };
 pub use spfresh::search::{
     SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_cascade,

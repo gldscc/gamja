@@ -3,10 +3,6 @@
 
 use model::{Error, Result};
 
-#[path = "validation/value_objects.rs"]
-mod value_objects;
-pub use value_objects::{AsciiIdent, ObjectKey, PosixRelPath};
-
 /// Maximum UTF-8 byte length of a TOML/JSON configuration file read by daemons, gateways, or CLI.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 

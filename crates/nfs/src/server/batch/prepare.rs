@@ -5,7 +5,7 @@ use super::{
 };
 use crate::rpc;
 use bytes::Bytes;
-use std::{io, net::IpAddr, sync::atomic::Ordering};
+use std::{io, net::IpAddr};
 
 pub(super) fn coordinate(
     input: &mut impl receive::Input,
@@ -20,26 +20,17 @@ pub(super) fn coordinate(
     }
     let Some(first_write) = pair::shape::parse(first, &shared.config) else {
         if first.len() >= WRITE_BYTES {
-            shared
-                .batches
-                .first_shape_rejections
-                .fetch_add(1, Ordering::Relaxed);
+            shared.batches.record_first_shape_rejection();
         }
         return Ok(None);
     };
     match input.has_write(WRITE_BYTES)? {
         receive::Marker::Missing => {
-            shared
-                .batches
-                .lookahead_marker_missing
-                .fetch_add(1, Ordering::Relaxed);
+            shared.batches.record_lookahead_marker_missing();
             return Ok(None);
         }
         receive::Marker::Invalid => {
-            shared
-                .batches
-                .lookahead_marker_invalid
-                .fetch_add(1, Ordering::Relaxed);
+            shared.batches.record_lookahead_marker_invalid();
             return Ok(None);
         }
         receive::Marker::Present => {}
@@ -48,25 +39,19 @@ pub(super) fn coordinate(
         return Ok(None);
     };
     let Some(Ok(limit)) = shared.fs.write_batch_limit(inode) else {
-        shared
-            .batches
-            .batch_limit_unavailable
-            .fetch_add(1, Ordering::Relaxed);
+        shared.batches.record_batch_limit_unavailable();
         return Ok(None);
     };
     if limit <= 2 {
-        shared
-            .batches
-            .batch_limit_pair_only
-            .fetch_add(1, Ordering::Relaxed);
+        shared.batches.record_batch_limit_pair_only();
         return Ok(None);
     }
     let Some(Ok(first_lease)) = capacity
         .checked_add(receive::RECORD_OVERHEAD)
         .and_then(|bytes| shared.fs.reserve_write_buffer(inode, bytes))
     else {
-        shared.batches.refused.fetch_add(1, Ordering::Relaxed);
-        shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
+        shared.batches.record_refused();
+        shared.batches.record_fallback();
         return Ok(None);
     };
     let mut credits = Default::default();
@@ -115,7 +100,7 @@ impl PreflightPreview {
     fn capture(available: io::Result<receive::Available>, batches: &Counters) -> Self {
         let digest = match &available {
             Ok(receive::Available::Frame(frame)) => {
-                batches.preflight_ready.fetch_add(1, Ordering::Relaxed);
+                batches.record_preflight_ready();
                 Some(*blake3::hash(frame.body()).as_bytes())
             }
             _ => None,
@@ -196,7 +181,7 @@ fn prepare(
         Err(reply) => {
             preflight.discard();
             execute.remember(peer, [(first_digest, reply.clone())])?;
-            shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
+            shared.batches.record_fallback();
             return Ok(vec![reply]);
         }
     };
@@ -239,10 +224,7 @@ fn validate_first_batch_entry(
     else {
         return None;
     };
-    shared
-        .batches
-        .first_state_rejections
-        .fetch_add(1, Ordering::Relaxed);
+    shared.batches.record_first_state_rejection();
     Some(Bytes::from(rpc::accepted(
         first_write.xid,
         0,
@@ -259,10 +241,7 @@ fn early_or_validate_handle(
     match pair::validate(first_write, shared, state) {
         Ok(handle) => Ok(handle),
         Err(_) => {
-            shared
-                .batches
-                .first_state_rejections
-                .fetch_add(1, Ordering::Relaxed);
+            shared.batches.record_first_state_rejection();
             Err(Bytes::from(original(first, shared, state)))
         }
     }
@@ -307,32 +286,24 @@ fn next_follower_frame(
 ) -> Option<receive::Frame> {
     match available {
         receive::Available::MarkerMissing => {
-            batches
-                .preview_marker_missing
-                .fetch_add(1, Ordering::Relaxed);
+            batches.record_preview_marker_missing();
             None
         }
         receive::Available::MarkerInvalid => {
-            batches
-                .preview_marker_invalid
-                .fetch_add(1, Ordering::Relaxed);
+            batches.record_preview_marker_invalid();
             None
         }
         receive::Available::BodyShort => {
-            batches.preview_body_short.fetch_add(1, Ordering::Relaxed);
+            batches.record_preview_body_short();
             None
         }
         receive::Available::CreditRefused => {
-            batches
-                .follower_credit_refusals
-                .fetch_add(1, Ordering::Relaxed);
+            batches.record_follower_credit_refusal();
             None
         }
         receive::Available::Refused => {
-            batches
-                .preview_buffer_refusals
-                .fetch_add(1, Ordering::Relaxed);
-            batches.refused.fetch_add(1, Ordering::Relaxed);
+            batches.record_preview_buffer_refusal();
+            batches.record_refused();
             None
         }
         receive::Available::Frame(frame) => Some(frame),
@@ -380,24 +351,15 @@ where
         Some((candidate, digest))
     });
     let Some((candidate, digest)) = accepted else {
-        ctx.shared
-            .batches
-            .follower_shape_rejections
-            .fetch_add(1, Ordering::Relaxed);
+        ctx.shared.batches.record_follower_shape_rejection();
         return Ok(None);
     };
     if (ctx.is_replay)(digest)? {
-        ctx.shared
-            .batches
-            .follower_shape_rejections
-            .fetch_add(1, Ordering::Relaxed);
+        ctx.shared.batches.record_follower_shape_rejection();
         return Ok(None);
     }
     let Ok(candidate_handle) = pair::validate(&candidate, ctx.shared, ctx.state) else {
-        ctx.shared
-            .batches
-            .follower_state_rejections
-            .fetch_add(1, Ordering::Relaxed);
+        ctx.shared.batches.record_follower_state_rejection();
         return Ok(None);
     };
     Ok(Some(AcceptedFollower {

@@ -11,7 +11,7 @@ use contracts::events::{
 };
 use hooks::{
     CircuitBreakerConfig, CircuitState, GAMJA_SIGNATURE_HEADER, HookDispatcherConfig, HookEngine,
-    HookSecret, derive_dedup_key, format_hook_payload, sign_hmac_sha256, verify_hmac_sha256,
+    derive_dedup_key, format_hook_payload_with_secret, sign_hmac_sha256, verify_hmac_sha256,
 };
 use serde_json::json;
 use std::{
@@ -147,17 +147,29 @@ fn add_hook(
 
 #[test]
 fn hmac_secret_redaction_and_all_six_preset_payloads() {
-    let secret = HookSecret::new("top-secret-signing-key-9876");
+    let secret = contracts::SecretString::new("top-secret-signing-key-9876");
     assert_eq!(
-        (format!("{secret:?}"), format!("{secret}"), secret.masked()),
+        (
+            format!("{secret:?}"),
+            format!("{secret}"),
+            contracts::events::mask_secret(secret.expose_secret())
+        ),
         ("[REDACTED]".into(), "[REDACTED]".into(), "****9876".into())
     );
     let payload = br#"{"hello":"world"}"#;
-    let sig = sign_hmac_sha256(secret.as_bytes(), payload);
+    let sig = sign_hmac_sha256(secret.expose_secret().as_bytes(), payload);
     assert!(sig.starts_with("sha256=") && sig.len() == 71);
-    assert!(verify_hmac_sha256(secret.as_bytes(), payload, &sig));
+    assert!(verify_hmac_sha256(
+        secret.expose_secret().as_bytes(),
+        payload,
+        &sig
+    ));
     assert!(!verify_hmac_sha256(b"wrong-key", payload, &sig));
-    assert!(!verify_hmac_sha256(secret.as_bytes(), b"tampered", &sig));
+    assert!(!verify_hmac_sha256(
+        secret.expose_secret().as_bytes(),
+        b"tampered",
+        &sig
+    ));
 
     let trig = evt("io.gamja.node.degraded", "node-42", EventSeverity::Critical);
     let res = evt(
@@ -165,12 +177,12 @@ fn hmac_secret_redaction_and_all_six_preset_payloads() {
         "node-42",
         EventSeverity::Info,
     );
-    let wh = format_hook_payload(HookTargetPreset::Webhook, &trig).unwrap();
+    let wh = format_hook_payload_with_secret(HookTargetPreset::Webhook, &trig, None).unwrap();
     assert_eq!(
         (&wh["specversion"], &wh["type"]),
         (&json!("1.0"), &json!("io.gamja.node.degraded"))
     );
-    let sl = format_hook_payload(HookTargetPreset::Slack, &trig).unwrap();
+    let sl = format_hook_payload_with_secret(HookTargetPreset::Slack, &trig, None).unwrap();
     assert!(
         sl["blocks"].is_array()
             && sl["text"]
@@ -178,25 +190,25 @@ fn hmac_secret_redaction_and_all_six_preset_payloads() {
                 .unwrap()
                 .contains("io.gamja.node.degraded")
     );
-    let dc = format_hook_payload(HookTargetPreset::Discord, &trig).unwrap();
+    let dc = format_hook_payload_with_secret(HookTargetPreset::Discord, &trig, None).unwrap();
     assert_eq!(
         (&dc["embeds"][0]["title"], &dc["embeds"][0]["color"]),
         (&json!("io.gamja.node.degraded"), &json!(0xEB5757))
     );
-    let tm = format_hook_payload(HookTargetPreset::Teams, &trig).unwrap();
+    let tm = format_hook_payload_with_secret(HookTargetPreset::Teams, &trig, None).unwrap();
     assert_eq!(
         (&tm["type"], &tm["attachments"][0]["content"]["type"]),
         (&json!("message"), &json!("AdaptiveCard"))
     );
-    let pd_t = format_hook_payload(HookTargetPreset::PagerDuty, &trig).unwrap();
-    let pd_r = format_hook_payload(HookTargetPreset::PagerDuty, &res).unwrap();
+    let pd_t = format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &trig, None).unwrap();
+    let pd_r = format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &res, None).unwrap();
     assert_eq!(
         (&pd_t["event_action"], &pd_r["event_action"]),
         (&json!("trigger"), &json!("resolve"))
     );
     assert_eq!(pd_t["dedup_key"], pd_r["dedup_key"]);
     assert_eq!(pd_t["dedup_key"], derive_dedup_key(&trig));
-    let og = format_hook_payload(HookTargetPreset::Opsgenie, &trig).unwrap();
+    let og = format_hook_payload_with_secret(HookTargetPreset::Opsgenie, &trig, None).unwrap();
     assert_eq!(
         (&og["priority"], &og["alias"]),
         (&json!("P1"), &json!(derive_dedup_key(&trig)))

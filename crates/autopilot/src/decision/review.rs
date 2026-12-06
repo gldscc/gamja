@@ -45,7 +45,6 @@ pub struct Tier2AiReview {
     pub model: String,
     pub actor: String,
     pub evidence_hash: String,
-    pub reviewed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
 }
@@ -168,7 +167,6 @@ pub fn parse_tier2_review_response(
     model: &str,
     actor: &str,
     evidence_hash: &str,
-    now_ms: u64,
 ) -> Result<Tier2AiReview, String> {
     let json_slice = extract_json_object(raw_content)
         .ok_or_else(|| "Decision AI response did not contain a JSON object".to_owned())?;
@@ -195,7 +193,6 @@ pub fn parse_tier2_review_response(
         model: model.to_owned(),
         actor: actor.to_owned(),
         evidence_hash: evidence_hash.to_owned(),
-        reviewed_at_ms: now_ms,
         fallback_reason: None,
     })
 }
@@ -256,7 +253,6 @@ mod tests {
             "anthropic/claude-sonnet-4",
             "decision-ai:openrouter:anthropic/claude-sonnet-4",
             "deadbeef",
-            42,
         )
         .unwrap();
         assert_eq!(review.decision, ReviewVerdict::Approve);
@@ -270,7 +266,6 @@ mod tests {
                 "m",
                 "a",
                 "h",
-                1
             )
             .is_err()
         );

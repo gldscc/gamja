@@ -198,6 +198,7 @@ pub(super) fn format_record_into(
 }
 
 /// Format a single structured log record (without trailing newline).
+#[cfg(test)]
 pub fn format_record(
     format: LogFormat,
     timestamp_ms: u64,

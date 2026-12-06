@@ -8,7 +8,7 @@ use crate::sparse::{
     },
     rrf_fuse, rrf_fuse_detailed,
     tokenizer::{term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens},
-    wand_search_lists_with_scratch, weighted_linear_fuse, weighted_linear_fuse_with_norm,
+    wand_search_lists_with_scratch, weighted_linear_fuse_with_norm,
 };
 
 fn assert_hits_close(got: &[(u64, f32)], exp: &[(u64, f32)]) {
@@ -44,7 +44,11 @@ fn tokenizer_unicode_cjk_and_hybrid_fusion() {
     let det = rrf_fuse_detailed(&dense, &sparse, 60, 4);
     assert_eq!((det[0].dense_rank, det[0].sparse_rank), (Some(2), Some(1)));
 
-    let lin = weighted_linear_fuse(&dense, &sparse, 0.6, 0.4, true, 3);
+    let lin: Vec<(u64, f32)> =
+        weighted_linear_fuse_with_norm(&dense, &sparse, 0.6, 0.4, true, LinearNorm::MinMax, 3)
+            .into_iter()
+            .map(|h| (h.id, h.score))
+            .collect();
     assert_eq!((lin[0].0, lin[1].0), (20, 10));
     assert!((lin[0].1 - 0.88).abs() < 1e-5 && (lin[1].1 - 0.60).abs() < 1e-5);
 

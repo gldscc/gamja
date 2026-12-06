@@ -236,12 +236,10 @@ pub(super) fn handle_rotate_scim_token(
     if let Err(err) = getrandom::fill(raw.as_mut()) {
         return error_response(model::Error::backend(err));
     }
+    let encoded = Zeroizing::new(model::hex::encode(raw.as_ref()));
     let mut hex_buf = Zeroizing::new(String::with_capacity(69));
     hex_buf.push_str("scim_");
-    for byte in raw.iter() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut *hex_buf, "{byte:02x}");
-    }
+    hex_buf.push_str(&encoded);
     let token_hash = blake3::hash(hex_buf.as_bytes()).to_hex().to_string();
     let token_masked = mask_secret(&hex_buf);
 

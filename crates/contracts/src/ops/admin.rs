@@ -238,9 +238,7 @@ impl ConsoleAdminOp {
         match self {
             Self::JoinTokenIssue {
                 role, node_hint, ..
-            } => node_hint
-                .clone()
-                .unwrap_or_else(|| format!("role:{}", role.as_str())),
+            } => crate::controller::join_token_target_label(*role, node_hint.as_deref()),
             Self::JoinTokenRevoke { token_id } => token_id.clone(),
             Self::TableSplitPartition {
                 table,

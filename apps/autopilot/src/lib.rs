@@ -139,18 +139,6 @@ impl AutopilotNode {
         Self::start_internal(config, controller, bootstrap).await
     }
 
-    /// Start `gamja-autopilot` with an explicitly constructed `ControllerClient` (useful in tests).
-    pub async fn start_with_controller(
-        mut config: AutopilotAppConfig,
-        controller: Option<ControllerClient>,
-    ) -> Result<Self> {
-        config.ai.apply_process_decision_ai_env().map_err(|_| {
-            Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into())
-        })?;
-        config.validate()?;
-        Self::start_internal(config, controller, None).await
-    }
-
     async fn start_internal(
         config: AutopilotAppConfig,
         controller: Option<ControllerClient>,

@@ -112,13 +112,7 @@ async fn fetch_and_parse_review(
         .and_then(|c| c.message.content)
         .unwrap_or_default();
 
-    parse_tier2_review_response(
-        &raw_content,
-        &ctx.model,
-        &ctx.actor,
-        evidence_hash,
-        ctx.now_ms,
-    )
+    parse_tier2_review_response(&raw_content, &ctx.model, &ctx.actor, evidence_hash)
     .map_err(|parse_err| {
         let clean_err = scrub_outbound(&parse_err).sanitized;
         ReviewFetchError {
@@ -167,7 +161,6 @@ impl AutopilotEngine {
                         &ctx.model,
                         &ctx.actor,
                         &evidence_hash,
-                        ctx.now_ms,
                         "Decision AI LLM unconfigured (air-gapped); awaiting human operator approval",
                         "llm_unconfigured",
                     );
@@ -248,7 +241,6 @@ impl AutopilotEngine {
                         &ctx.model,
                         &ctx.actor,
                         &item.evidence_hash,
-                        ctx.now_ms,
                         &err.reasoning,
                         err.fallback_reason,
                     );
@@ -472,7 +464,6 @@ fn make_fallback_review(
     model: &str,
     actor: &str,
     evidence_hash: &str,
-    now_ms: u64,
     reasoning: &str,
     fallback_reason: &str,
 ) -> Tier2AiReview {
@@ -484,7 +475,6 @@ fn make_fallback_review(
         model: model.to_owned(),
         actor: actor.to_owned(),
         evidence_hash: evidence_hash.to_owned(),
-        reviewed_at_ms: now_ms,
         fallback_reason: Some(fallback_reason.to_owned()),
     }
 }

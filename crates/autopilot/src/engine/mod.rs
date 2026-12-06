@@ -329,11 +329,6 @@ impl AutopilotEngine {
             .map_err(AutopilotError::InvalidConfig)
     }
 
-    pub fn reload_decision_rules_json(&mut self, json: &str) -> Result<usize, AutopilotError> {
-        let rules = RuleSet::from_json_str(json).map_err(AutopilotError::InvalidConfig)?;
-        self.reload_rules(rules)
-    }
-
     pub fn approval_cards(&self) -> &[HumanApprovalCard] {
         &self.cards
     }
