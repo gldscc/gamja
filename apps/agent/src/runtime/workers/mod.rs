@@ -17,7 +17,7 @@ use crate::{
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
 };
 use contracts::{
-    agent::{AgentAdmin, NodeState},
+    agent::NodeState,
     containers::{Directory, Kind as ContainerKind},
     controller::{HeartbeatReply, WatchTopologyDeltaRequest},
 };
@@ -159,7 +159,7 @@ struct LiveHeartbeatClient {
 
 impl HeartbeatClient for LiveHeartbeatClient {
     fn send_heartbeat(&self, signal: &ShutdownSignal) -> Option<HeartbeatReply> {
-        let status = self.admin.status().ok()?;
+        let status = self.admin.heartbeat_status().ok()?;
         let req = self.admin.build_heartbeat_request(status);
         match self.tree_state.select_heartbeat_target() {
             HeartbeatTarget::DirectController => {}

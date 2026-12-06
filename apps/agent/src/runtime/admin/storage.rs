@@ -13,7 +13,16 @@ const MAX_DRAIN_TIMEOUT_MS: u64 = 3_600_000;
 
 impl AgentAdminService {
     pub(super) fn build_telemetry(&self) -> Result<AgentTelemetry> {
-        let stats = self.store.probe_stats()?;
+        self.build_telemetry_with_stats(self.store.probe_stats()?)
+    }
+
+    pub(in crate::runtime) fn heartbeat_status(&self) -> Result<AgentStatus> {
+        Ok(self
+            .build_telemetry_with_stats(self.store.nonblocking_probe_stats()?)?
+            .status)
+    }
+
+    fn build_telemetry_with_stats(&self, stats: volume::device::Stats) -> Result<AgentTelemetry> {
         let mem = self.store.memory_telemetry();
         let activity = self.store.activity();
         let io_raw = self.store.telemetry();
