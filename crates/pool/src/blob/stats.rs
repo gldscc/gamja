@@ -1,10 +1,11 @@
 use super::{
     NativeBlob,
-    format::{self, Block, Locator, SharedManifest, Stage, StageKind},
+    format::{self, Block, SharedManifest, Stage, StageKind},
     keys,
 };
+use contracts::slab::ContentId;
 use model::{DatasetId, Error, OperationCursor, OperationId, PreparedReceipt, Result};
-use std::{mem::size_of, ops::Deref};
+use std::{collections::HashSet, mem::size_of, ops::Deref};
 use volume::budget::MemoryLease;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +68,7 @@ impl NativeBlob {
             ..NativeBlobStats::default()
         };
         let mut rows = 0u64;
+        let mut seen_chunks: HashSet<ContentId> = HashSet::new();
         while let Some(row) = export.next_row()? {
             let Some(rest) = row.key().strip_prefix(keys::PREFIX) else {
                 break;
@@ -83,22 +85,6 @@ impl NativeBlob {
                 .checked_add((row.key().len() + row.value().len()) as u64)
                 .ok_or_else(|| Error::corruption("metadata size overflow"))?;
             match *kind {
-                keys::LOCATOR => {
-                    let (dataset, handle) = keys::decode_locator(row.key())?;
-                    let locator = Locator::decode(dataset, handle, row.value())?;
-                    stats.unique_chunks = stats
-                        .unique_chunks
-                        .checked_add(1)
-                        .ok_or_else(|| Error::corruption("native chunk count overflow"))?;
-                    stats.logical_chunk_bytes = stats
-                        .logical_chunk_bytes
-                        .checked_add(u64::from(locator.logical_bytes))
-                        .ok_or_else(|| Error::corruption("native logical byte count overflow"))?;
-                    stats.stored_chunk_bytes = stats
-                        .stored_chunk_bytes
-                        .checked_add(u64::from(locator.stored_bytes))
-                        .ok_or_else(|| Error::corruption("native stored byte count overflow"))?;
-                }
                 keys::STAGE => {
                     keys::decode_stage(row.key())?;
                     match Stage::decode(row.value())?.kind {
@@ -111,23 +97,32 @@ impl NativeBlob {
                 keys::MANIFEST => {
                     stats.manifest_blocks += 1;
                     let block = Block::decode(row.value())?;
-                    stats.manifest_references += block.count as u64;
-                    for entry in &block.entries[..block.count] {
+                    stats.manifest_references += block.ptrs.len() as u64;
+                    for ptr in &block.ptrs {
+                        if seen_chunks.insert(ptr.content_id) {
+                            stats.unique_chunks += 1;
+                            stats.logical_chunk_bytes = stats
+                                .logical_chunk_bytes
+                                .checked_add(u64::from(ptr.raw_len))
+                                .ok_or_else(|| {
+                                    Error::corruption("native logical byte count overflow")
+                                })?;
+                            stats.stored_chunk_bytes = stats
+                                .stored_chunk_bytes
+                                .checked_add(u64::from(ptr.stored_len))
+                                .ok_or_else(|| {
+                                    Error::corruption("native stored byte count overflow")
+                                })?;
+                        }
                         stats.referenced_logical_bytes = stats
                             .referenced_logical_bytes
-                            .checked_add(entry.length as u64)
+                            .checked_add(u64::from(ptr.raw_len))
                             .ok_or_else(|| Error::corruption("reference size overflow"))?;
                     }
                 }
                 keys::SHARED_MANIFEST => {
                     keys::decode_shared_manifest_key(row.key())?;
                     SharedManifest::decode(row.value())?;
-                }
-                keys::INDEX => {
-                    format::handle(row.value())?;
-                }
-                b'h' => {
-                    format::handle(row.value())?;
                 }
                 b'o' => {
                     if row.value().len() != 16 {

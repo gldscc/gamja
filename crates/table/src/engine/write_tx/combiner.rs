@@ -241,7 +241,7 @@ fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>)
         }
     };
 
-    let mut wtx = TableWriteTx::new(snap).with_cold_tier(engine.cold_runtime.cold_tier_cloned());
+    let mut wtx = TableWriteTx::new(snap, engine.cold_runtime.slab_port_cloned());
     let mut results = Vec::with_capacity(batch.len());
     let mut commit_ctx: Option<WriteContext> = None;
 

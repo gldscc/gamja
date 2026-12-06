@@ -50,7 +50,7 @@ impl TableEngine {
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<T> {
         let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_runtime.cold_tier_cloned());
+        let mut wtx = TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
         let out = f(&mut wtx)?;
         self.commit_write_tx_locked(table_id, ctx, wtx)?;
         Ok(out)
@@ -84,6 +84,11 @@ impl TableEngine {
             } else {
                 wtx.apply_to_store(&self.store, self.write_timeout)?;
             }
+        }
+        let slab = Arc::clone(wtx.slab_port_arc());
+        let releases = wtx.commit_slab_actions();
+        for ptr in releases {
+            let _ = slab.release_extent(&ptr);
         }
         self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));

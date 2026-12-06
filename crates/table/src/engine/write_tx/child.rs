@@ -10,6 +10,8 @@ pub(super) struct SavepointUndo {
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas_len: usize,
+    pending_slab_commits_len: usize,
+    pending_slab_releases_len: usize,
 }
 
 impl SavepointUndo {
@@ -21,6 +23,8 @@ impl SavepointUndo {
             hybrid_extent_added: tx.hybrid_extent_added,
             hybrid_extent_removed: tx.hybrid_extent_removed,
             touched_vec_deltas_len: tx.touched_vec_deltas.len(),
+            pending_slab_commits_len: tx.pending_slab_commits.len(),
+            pending_slab_releases_len: tx.pending_slab_releases.len(),
         }
     }
 
@@ -77,6 +81,16 @@ impl Drop for SavepointGuard<'_> {
         self.tx
             .touched_vec_deltas
             .truncate(sp.touched_vec_deltas_len);
+        for ptr in self
+            .tx
+            .pending_slab_commits
+            .drain(sp.pending_slab_commits_len..)
+        {
+            let _ = self.tx.slab_port.release_extent(&ptr);
+        }
+        self.tx
+            .pending_slab_releases
+            .truncate(sp.pending_slab_releases_len);
     }
 }
 

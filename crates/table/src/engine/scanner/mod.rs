@@ -151,16 +151,17 @@ impl TableEngine {
     pub(crate) fn query_impl(&self, req: &QueryReq) -> Result<QueryResp> {
         let prepared = self.prepare_query(req)?;
         let snap = self.store.snapshot()?;
+        let slab = self.slab_port().as_ref();
         let resp = match prepared.index() {
             ResolvedIndex::Primary => {
                 enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
-                execute_primary_query(&snap, req, &prepared)?
+                execute_primary_query(&snap, slab, req, &prepared)?
             }
             ResolvedIndex::Lsi(lsi) => {
                 enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
-                execute_lsi_query(&snap, req, &prepared, lsi)?
+                execute_lsi_query(&snap, slab, req, &prepared, lsi)?
             }
-            ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, req, &prepared, gsi)?,
+            ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, slab, req, &prepared, gsi)?,
         };
         self.record_read(req.table_id);
         Ok(resp)
@@ -169,7 +170,7 @@ impl TableEngine {
     pub(crate) fn scan_impl(&self, req: &ScanReq) -> Result<ScanResp> {
         let prepared = self.prepare_scan(req)?;
         let snap = self.store.snapshot()?;
-        let resp = execute_base_scan(&snap, req, &prepared)?;
+        let resp = execute_base_scan(&snap, self.slab_port().as_ref(), req, &prepared)?;
         self.record_read(req.table_id);
         Ok(resp)
     }

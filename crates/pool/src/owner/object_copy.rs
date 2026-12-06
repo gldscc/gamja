@@ -113,7 +113,12 @@ impl OfflinePool {
         let src_anchor = self.shared_anchor()?;
         let mut destination = NewDestination::create(destination)?;
         let staged = destination.path.join(".pool.stage");
+        let staged_slab = destination.path.join(".pool.stage.slab");
         let dst_anchor = destination.path.join("pool.img.store-approval");
+        let dst_slab = destination.path.join("pool.img.slab");
+        let src_slab = self
+            .control_image_sidecar_path(".slab", "object owner copy requires regular image")
+            .ok();
         let limits = self.store.limits().clone();
         let mut instance = [0; 16];
         getrandom::fill(&mut instance).map_err(Error::backend)?;
@@ -132,6 +137,11 @@ impl OfflinePool {
                 copier.copy(input, &mut new_file(&staged)?, metadata.len())
             })?;
             copy_settled_approval(&src_anchor, &dst_anchor, binding, &mut copier)?;
+            if let Some(src_slab) = &src_slab
+                && src_slab.is_dir()
+            {
+                copy_dir_recursive(src_slab, &staged_slab, &mut copier)?;
+            }
         }
 
         let paths = std::slice::from_ref(&staged);
@@ -160,6 +170,9 @@ impl OfflinePool {
         directory.sync_all()?;
         fs::hard_link(&staged, &final_image)?;
         fs::remove_file(&staged)?;
+        if staged_slab.is_dir() {
+            model::fs::atomic_rename(&staged_slab, &dst_slab)?;
+        }
         directory.sync_all()?;
         destination.committed = true;
         Ok(final_image)
@@ -228,6 +241,23 @@ fn copy_settled_approval(
     }
     File::open(&dst_instance)?.sync_all()?;
     File::open(dst_anchor)?.sync_all()?;
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, copier: &mut SparseCopy) -> Result<()> {
+    private_dir(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path, copier)?;
+        } else if meta.is_file() {
+            copy_regular_file(&src_path, &dst_path, copier)?;
+        }
+    }
     Ok(())
 }
 

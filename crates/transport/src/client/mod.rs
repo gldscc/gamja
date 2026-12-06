@@ -7,6 +7,7 @@ mod metadata;
 mod objects;
 mod pool;
 mod pool_wrappers;
+pub(crate) mod slab;
 mod state;
 mod table;
 mod table_pooled;
@@ -22,6 +23,7 @@ pub use pool::{
     AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
     PooledCatalogClient, PooledFilesClient, PooledObjectClient, PooledStateClient,
 };
+pub use slab::SlabClient;
 pub use state::StateClient;
 pub use table::TableClient;
 pub use table_pooled::{DirectoryFetcher, PooledTableClient};

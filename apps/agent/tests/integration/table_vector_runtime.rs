@@ -2,15 +2,13 @@
 //! TaskSupervisor workers, Tier 1 TKV1 durability bridge, and online partition split.
 
 use super::{
-    asymmetric_replication::{CountingShardStore, QuorumTcpCluster, flip_shard_byte},
+    asymmetric_replication::{QuorumTcpCluster, flip_shard_byte},
     base_cfg, gid, http_get, j, make_target, rid,
 };
 use contracts::{
     agent::AgentAdmin,
-    replication::{
-        AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceRequest, ReplicaId, ShardKey,
-        ShardStore,
-    },
+    replication::{AuthorityTerm, QuorumReplica, ReadFenceRequest, ReplicaId},
+    slab::SlabPort,
     table::{
         AckCdcReq, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         CompactVectorsReq, ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item,
@@ -21,17 +19,18 @@ use contracts::{
 };
 use gamja_agent::{
     AgentNode,
-    table_runtime::{
-        ColdTierArgs, GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig,
-    },
+    table_runtime::{GsiRecordSink, TableRuntime, TableRuntimeConfig},
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
 use parking_lot::Mutex;
 use pool::approval::{Owner, Runtime};
 use replication::{
-    CatchupLog, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicaApplier,
+    CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier,
+    slab::{
+        LocalSlabTransport, SlabErasureProfile, SlabFabric, SlabFabricConfig, SlabShardTransport,
+        select_erasure_profile,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,9 +40,8 @@ use std::{
 };
 use table::{
     engine::{
-        TableEngine,
-        hybrid::codec::ColdSparseManifest,
-        vector_tiering::{ColdVectorManifest, ColdVectorTierPort},
+        TableEngine, codec::decode_raw_or_slab, hybrid::codec::ColdSparseManifest,
+        vector_tiering::ColdVectorManifest,
     },
     workers::SpfreshMaintainer,
 };
@@ -515,11 +513,18 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
     let dir = tempfile::tempdir()?;
     let grp = gid(88);
     let mut c = QuorumTcpCluster::start(dir.path(), grp, AuthorityTerm(1), TOK, 64 << 20, true)?;
+    let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::new(
+        SlabFabricConfig::new(vec![make_target(1, 0)]),
+        Arc::new(LocalSlabTransport::open(dir.path().join("cluster-slabs"))?),
+    )?);
     let open_tr = |rt: &Arc<Runtime>| {
-        TableRuntime::open(
+        TableRuntime::open_with_slab_and_maintenance(
             rt.pool().raw_store(),
             rt.clone(),
             TableRuntimeConfig::default(),
+            Arc::clone(&cluster_slab),
+            |engine| Arc::new(gamja_agent::table_runtime::LocalGsiRecordSink::new(engine)),
+            None,
         )
     };
     let (tbl_p, tbl_f1, tbl_f2) = (open_tr(&c.rt_p)?, open_tr(&c.rt_f1)?, open_tr(&c.rt_f2)?);
@@ -761,36 +766,21 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
     let dir = tempfile::tempdir()?;
     let store = pool::Pool::create_image(dir.path().join("cold.img"), 64 << 20, Limits::default())?
         .raw_store();
-    let (mut targets, mut locals, mut counts, mut stores) = (
-        vec![],
-        vec![],
-        vec![],
-        BTreeMap::<ReplicaId, Arc<dyn ShardStore>>::new(),
+    let targets: Vec<_> = (1..=16u8).map(|i| make_target(i, 4)).collect();
+    assert_eq!(
+        select_erasure_profile(targets.len(), targets.len()),
+        Some(SlabErasureProfile::LRC_12_2_2)
     );
-    for i in 1..=16u8 {
-        let l = Arc::new(LocalShardStore::open(
-            rid(i),
-            dir.path().join(format!("s-{i:02}")),
-            store.clone(),
-        )?);
-        let c = CountingShardStore::new(l.clone());
-        targets.push(make_target(i, 4));
-        locals.push(l);
-        counts.push(c.clone());
-        stores.insert(rid(i), c);
-    }
-    let cold = Arc::new(PoolColdVectorTier::new(ColdTierArgs {
-        store: store.clone(),
-        scratch_root: dir.path().join("scr"),
-        group: gid(66),
-        configured_scheme: None,
-        targets,
-        stores,
-        manifests: Arc::new(replication::ReplState::new(store.clone())),
-    })?);
-    assert_eq!(cold.scheme(), ErasureScheme::LRC_12_2_2);
+    let local_slab = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let mut fabric_cfg = SlabFabricConfig::new(targets);
+    fabric_cfg.cache_budget_bytes = 0;
+    let fabric = Arc::new(SlabFabric::new(
+        fabric_cfg,
+        Arc::clone(&local_slab) as Arc<dyn SlabShardTransport>,
+    )?);
 
-    let engine = TableEngine::new(store.clone()).with_cold_tier(cold.clone());
+    let engine =
+        TableEngine::new(store.clone()).with_slab_port(Arc::clone(&fabric) as Arc<dyn SlabPort>);
     let (t_dense, t_sp) = (TableId(950), TableId(961));
     engine.create_table(&hybrid_schema(950, "cold-dense", 16))?;
     let mut ds0 = Vec::new();
@@ -819,8 +809,38 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         ))?;
     }
     SpfreshMaintainer::new(&engine).maintain_once(t_dense, "dense_idx")?;
-    let seal = engine.seal_cold_vector_lists(t_dense, "dense_idx", None, cold.as_ref())?;
+    let seal = engine.seal_cold_vector_lists(t_dense, "dense_idx", None)?;
     assert!(seal.sealed_lists >= 2 && engine.vector_perf_metrics().hot_extent_bytes == 0);
+    let raw_cm = store
+        .snapshot()?
+        .get(&ColdVectorManifest::meta_key(
+            t_dense,
+            table::keys::deterministic_index_id("dense_idx"),
+        )?)?
+        .unwrap();
+    let cm = ColdVectorManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_cm)?)?;
+    for fl in cm.lists.values() {
+        let dense_loc = fabric
+            .directory()
+            .slab_location(fl.posting_ptr.slab_id)
+            .unwrap();
+        let dense_rec = fabric
+            .directory()
+            .lookup_stripe(fl.posting_ptr.slab_id, fl.posting_ptr.byte_offset)?;
+        let dense_rel = fl.posting_ptr.byte_offset - dense_rec.header.logical_offset;
+        let dense_shard = (dense_rel / dense_rec.header.shard_bytes) as usize;
+        let dense_off = dense_rec.shard_disk_offsets[dense_shard].unwrap()
+            + u64::from(dense_rel % dense_rec.header.shard_bytes);
+        flip_shard_byte(
+            &local_slab.shard_path(
+                ReplicaId(dense_loc.shards[dense_shard].replica_id),
+                fl.posting_ptr.slab_id,
+                dense_shard as u8,
+            ),
+            dense_off,
+        );
+    }
+    let repairs_before_dense = fabric.stats().reads.hedged_ec_repairs;
     assert_eq!(
         engine
             .vector_query(&vq(
@@ -837,39 +857,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
             .len(),
         5
     );
-    let cm = ColdVectorManifest::decode(
-        &store
-            .snapshot()?
-            .get(&ColdVectorManifest::meta_key(
-                t_dense,
-                table::keys::deterministic_index_id("dense_idx"),
-            )?)?
-            .unwrap(),
-    )?;
-    flip_shard_byte(
-        &locals[(cm.stripe_manifest.shards[0].replica.0[15] - 1) as usize].shard_path(ShardKey {
-            segment: cm.segment_id,
-            shard_index: 0,
-        }),
-        4096,
-    );
-    let fl = cm.lists.values().next().unwrap();
-    counts.iter().for_each(|c| c.reset());
-    let mut rec = Vec::new();
-    let rr = cold.reader().read_range_direct(
-        &cm.stripe_manifest,
-        fl.offset,
-        u64::from(fl.byte_len),
-        Some(fl.digest),
-        &mut rec,
-    )?;
-    assert!(
-        *blake3::hash(&rec).as_bytes() == fl.digest
-            && rr.degraded
-            && rr.local_lrc_repair
-            && rr.shards_read == vec![1, 2, 3, 4, 5, 12]
-    );
-    assert!(counts[(cm.stripe_manifest.shards[6].replica.0[15] - 1) as usize].reads() == 0);
+    assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before_dense);
 
     engine.create_table(&hybrid_schema(961, "cold-sparse", 4))?;
     for i in 0..40i64 {
@@ -885,38 +873,39 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
     }
     assert!(
         engine
-            .seal_cold_sparse_lists(t_sp, "bm25_idx", None, cold.as_ref())?
+            .seal_cold_sparse_lists(t_sp, "bm25_idx", None)?
             .sealed_lists
             > 0
     );
-    let csm = ColdSparseManifest::decode(
-        &store
-            .snapshot()?
-            .get(&ColdSparseManifest::meta_key(
-                t_sp,
-                table::keys::deterministic_index_id("bm25_idx"),
-            )?)?
-            .unwrap(),
-    )?;
-    flip_shard_byte(
-        &locals[(csm.stripe_manifest.shards[0].replica.0[15] - 1) as usize].shard_path(ShardKey {
-            segment: csm.segment_id,
-            shard_index: 0,
-        }),
-        4096,
-    );
-    let fb = csm.buckets.values().next().unwrap();
-    let mut sp_rec = Vec::new();
-    let srr = cold.reader().read_range_direct(
-        &csm.stripe_manifest,
-        fb.offset,
-        u64::from(fb.byte_len),
-        Some(fb.digest),
-        &mut sp_rec,
-    )?;
-    assert!(srr.degraded && srr.local_lrc_repair && srr.shards_read == vec![1, 2, 3, 4, 5, 12]);
+    let raw_csm = store
+        .snapshot()?
+        .get(&ColdSparseManifest::meta_key(
+            t_sp,
+            table::keys::deterministic_index_id("bm25_idx"),
+        )?)?
+        .unwrap();
+    let csm = ColdSparseManifest::decode(&decode_raw_or_slab(fabric.as_ref(), &raw_csm)?)?;
+    for fb in csm.buckets.values() {
+        let sparse_loc = fabric.directory().slab_location(fb.slab_id).unwrap();
+        let sparse_rec = fabric
+            .directory()
+            .lookup_stripe(fb.slab_id, fb.byte_offset)?;
+        let sparse_rel = fb.byte_offset - sparse_rec.header.logical_offset;
+        let sparse_shard = (sparse_rel / sparse_rec.header.shard_bytes) as usize;
+        let sparse_off = sparse_rec.shard_disk_offsets[sparse_shard].unwrap()
+            + u64::from(sparse_rel % sparse_rec.header.shard_bytes);
+        flip_shard_byte(
+            &local_slab.shard_path(
+                ReplicaId(sparse_loc.shards[sparse_shard].replica_id),
+                fb.slab_id,
+                sparse_shard as u8,
+            ),
+            sparse_off,
+        );
+    }
+    let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
     let q = TableEngine::new(store)
-        .with_cold_tier(cold)
+        .with_slab_port(Arc::clone(&fabric) as Arc<dyn SlabPort>)
         .hybrid_query(&hyb_req(
             t_sp,
             None,
@@ -926,6 +915,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
             false,
         ))?;
     assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
+    assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before_sparse);
     Ok(())
 }
 

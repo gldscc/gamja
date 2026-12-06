@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{
-        codec::decode_raw_or_chunked_tx,
+        codec::decode_raw_or_slab_tx,
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
             encode_mv_doc_tokens, encode_payload_doc, encode_sparse_bucket, extract_payload_attrs,
@@ -235,10 +235,7 @@ fn load_touched_sparse_buckets(
         } else if let Some(cm) = &cold_manifest
             && cm.buckets.contains_key(&bucket_id)
         {
-            let tier = tx.cold_tier().ok_or(Error::InvalidArgument(
-                "cold vector tier port not configured on TableEngine".into(),
-            ))?;
-            let (decoded, _) = load_cold_sparse_bucket_direct(tier, cm, bucket_id)?;
+            let (decoded, _) = load_cold_sparse_bucket_direct(tx.slab_port(), cm, bucket_id)?;
             buckets.insert(bucket_id, (decoded, 0, true));
         } else {
             buckets.insert(bucket_id, (BTreeMap::new(), 0, false));
@@ -360,7 +357,7 @@ fn load_cold_sparse_tx(
 ) -> Result<Option<ColdSparseManifest>> {
     let key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
     tx.with_value(&key, |raw| {
-        let bytes = decode_raw_or_chunked_tx(tx, raw)?;
+        let bytes = decode_raw_or_slab_tx(tx, raw)?;
         ColdSparseManifest::decode(&bytes)
     })
 }

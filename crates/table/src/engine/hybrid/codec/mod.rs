@@ -9,7 +9,7 @@ pub use multivec::{
 };
 pub use payload::{decode_payload_doc, encode_payload_doc, extract_payload_attrs};
 pub use sparse::{
-    ColdSparseExtent, ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
+    ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
     encode_sparse_bucket,
 };
 
@@ -152,26 +152,26 @@ fn convert_query_value(ftype: CType, value: &CVal) -> Result<VQVal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::dummy_stripe_manifest;
-    use contracts::replication::SegmentId;
+    use contracts::slab::{ContentId, ExtentPtr, SlabCodec, SlabId};
     use std::collections::BTreeMap;
 
     #[test]
     fn cold_sparse_manifest_binary_roundtrip_and_hardcut_rejections() -> Result<()> {
-        let seg = SegmentId([0x24u8; 16]);
-        let payload = vec![0x5Au8; 128];
         let mut buckets = BTreeMap::new();
         buckets.insert(
             3,
-            ColdSparseExtent {
-                offset: 0,
-                byte_len: 128,
-                digest: *blake3::hash(&payload).as_bytes(),
+            ExtentPtr {
+                content_id: ContentId::from_bytes(b"cold-sparse-sample"),
+                slab_id: SlabId(4),
+                byte_offset: 0,
+                stored_len: 128,
+                raw_len: 256,
+                codec: SlabCodec::Zstd,
+                delta_base: None,
             },
         );
         let manifest = ColdSparseManifest {
-            segment_id: seg,
-            stripe_manifest: dummy_stripe_manifest(seg, 128, 64, &payload),
+            manifest_epoch: 1,
             buckets,
         };
         model::binary::assert_sealed_codec_contract(

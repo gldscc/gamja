@@ -183,7 +183,7 @@ impl TableEngine {
             let Some(raw_row) = snap.get(&r_key)? else {
                 continue;
             };
-            let mut item = decode_row_from_snapshot(snap, &raw_row)?;
+            let mut item = decode_row_from_snapshot(snap, self.slab_port().as_ref(), &raw_row)?;
             if let Some(f) = &filter
                 && !f.eval(&item)?
             {

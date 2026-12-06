@@ -85,6 +85,7 @@ pub(crate) fn gsi_query_start_after(
 
 pub(super) fn execute_lsi_query(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
     lsi: &LocalSecondaryIndex,
@@ -116,7 +117,8 @@ pub(super) fn execute_lsi_query(
                 pk: row_pk.clone(),
                 sk: Some(base_sk),
             };
-            let Some(item) = resolve_lsi_item_from_snap(snap, prepared.schema.id, &base_key, v)?
+            let Some(item) =
+                resolve_lsi_item_from_snap(snap, slab, prepared.schema.id, &base_key, v)?
             else {
                 return Ok(true);
             };
@@ -135,6 +137,7 @@ pub(super) fn execute_lsi_query(
 
 pub(super) fn execute_gsi_query(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
     gsi: &GlobalSecondaryIndex,
@@ -162,7 +165,8 @@ pub(super) fn execute_gsi_query(
                 return Ok(false);
             }
             let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
-            let Some(item) = resolve_gsi_item_from_snap(snap, &prepared.schema, gsi, &base_key, v)?
+            let Some(item) =
+                resolve_gsi_item_from_snap(snap, slab, &prepared.schema, gsi, &base_key, v)?
             else {
                 return Ok(true);
             };

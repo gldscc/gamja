@@ -117,7 +117,7 @@ impl QueryPlan for HybridPlan {
         prepared: &Self::Prepared<'_>,
         state: &mut Self::State,
     ) -> Result<()> {
-        let item = row.view.decode_row(row.snap, row.raw_val)?;
+        let item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
         let idx = state.rows.len();
         let matched = match &prepared.v_pred {
             Some(pred) => {

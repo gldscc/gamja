@@ -133,36 +133,14 @@ pub(super) fn mark_operation(
             return Err(Error::corruption("native Manifest continuity mismatch"));
         }
         let block = native::Block::decode(row.value())?;
-        for item in &block.entries[..block.count] {
-            let location = native::read_locator(source, dataset, item.handle)?;
-            if location.logical_bytes != item.length {
-                return Err(Error::corruption("Manifest item and locator length differ"));
-            }
-            if policy.verify_payloads {
-                let indexed = source
-                    .get(&native::index(dataset, location.hash))?
-                    .ok_or_else(|| Error::corruption("live chunk missing hash index"))?;
-                if native::handle(&indexed)? != item.handle {
-                    return Err(Error::corruption("live hash index points to another chunk"));
-                }
-            }
-            if marks.insert_mark(&gc_mark::chunk(dataset, item.handle), 1)? {
-                if policy.verify_payloads {
-                    // Verify each unique physical chunk once, rather than rereading every logical duplicate.
-                    native::chunk(source, location)?;
-                }
-                let live = marks.add_mark(
-                    &gc_mark::segment(location.address),
-                    u64::from(location.stored_bytes),
-                )?;
-                if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                    return Err(Error::corruption(
-                        "live chunk bytes exceed segment capacity",
-                    ));
-                }
+        for ptr in &block.ptrs {
+            ptr.validate()?;
+            let cid_tag =
+                u64::from_be_bytes(model::binary::read_bytes::<8>(&ptr.content_id.0[..8])?);
+            if marks.insert_mark(&gc_mark::chunk(dataset, cid_tag), 1)? {
                 stats.record_marked_chunk()?;
             }
-            add(&mut offset, u64::from(item.length))?;
+            add(&mut offset, u64::from(ptr.raw_len))?;
             add(&mut chunks, 1)?;
         }
     }

@@ -176,12 +176,20 @@ impl Pool {
         store: Arc<Store>,
         approval_dir: Option<&Path>,
     ) -> Result<SharedPool<D, SLOTS>> {
+        Self::open_bound_shared_with_fabric(store, approval_dir, None)
+    }
+
+    pub fn open_bound_shared_with_fabric<D, const SLOTS: usize>(
+        store: Arc<Store>,
+        approval_dir: Option<&Path>,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<SharedPool<D, SLOTS>> {
         if !Self::has_shared_binding_in(&store)? {
             return Err(Error::Conflict(
                 "Pool has no shared approval binding".into(),
             ));
         }
-        let pool = Self::from_open_store(store, approval_dir)?;
+        let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
         let instance = pool.shared_binding()?;
         let shared = Shared::recover(&pool, pool.open_shared_lanes(instance)?)?;
         Ok(SharedPool { pool, shared })

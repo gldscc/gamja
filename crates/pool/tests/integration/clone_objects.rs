@@ -84,7 +84,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
                 .get(&key(b's', dataset, receipt(&four_clone).operation_id))
                 .unwrap()
                 .unwrap()[..4],
-            b"NBS1"
+            b"NBS2"
         );
         assert!(
             store
@@ -261,8 +261,8 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
             expected_generation: 0,
         }))
         .unwrap();
-        let mut pending = [0u8; 61];
-        pending[..4].copy_from_slice(b"NBS1");
+        let mut pending = [0u8; 77];
+        pending[..4].copy_from_slice(b"NBS2");
         pending[5..13].copy_from_slice(&1u64.to_be_bytes());
         store
             .transaction(|tx| tx.put(&key(b's', dataset, OperationId(55)), &pending))

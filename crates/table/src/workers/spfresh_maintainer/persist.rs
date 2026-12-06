@@ -7,7 +7,8 @@ use crate::{
         TableEngine, WriteContext,
         codec::{
             SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key,
-            encode_raw_or_chunked_owned_tx, encode_spfresh_table_key, pk_hash_u64,
+            encode_raw_or_slab_owned_tx, encode_spfresh_table_key, pk_hash_u64,
+            release_slab_blob_tx,
         },
         store_io,
         vector_tiering::ColdVectorManifest,
@@ -15,7 +16,7 @@ use crate::{
     },
     keys,
 };
-use contracts::table::TableId;
+use contracts::{slab::ExtentPtr, table::TableId};
 use model::Error;
 use model::Result;
 use std::collections::HashMap;
@@ -45,6 +46,7 @@ pub(super) struct PersistPlan<'a> {
 
 pub(super) struct PersistState {
     updated_cold_manifest: Option<ColdVectorManifest>,
+    removed_cold_ptrs: Vec<ExtentPtr>,
     list_idx: usize,
     del_list_idx: usize,
     kv_idx: usize,
@@ -60,10 +62,12 @@ pub(super) struct PersistState {
 impl PersistState {
     pub(super) fn new(
         updated_cold_manifest: Option<ColdVectorManifest>,
+        removed_cold_ptrs: Vec<ExtentPtr>,
         initial_total_bytes: u64,
     ) -> Self {
         Self {
             updated_cold_manifest,
+            removed_cold_ptrs,
             list_idx: 0,
             del_list_idx: 0,
             kv_idx: 0,
@@ -313,7 +317,10 @@ fn stage_directory_and_manifest(
     }
 
     if let Some(cold_m) = state.updated_cold_manifest.take() {
-        persist_cold_manifest(tx, target, cold_m)?;
+        persist_cold_manifest(tx, target, &cold_m)?;
+        for ptr in state.removed_cold_ptrs.drain(..) {
+            tx.schedule_slab_release(ptr);
+        }
     }
 
     let (old_dir_b, new_dir_b) = store_io::write_centroid_directory_tx(
@@ -345,24 +352,18 @@ fn stage_directory_and_manifest(
 fn persist_cold_manifest(
     tx: &mut TableWriteTx,
     target: &IndexTarget,
-    cold_m: ColdVectorManifest,
+    cold_m: &ColdVectorManifest,
 ) -> Result<()> {
     let cold_key = ColdVectorManifest::meta_key(target.table_id, target.vidx_id)?;
     if cold_m.lists.is_empty() {
         if let Some(old_raw) = tx.get(&cold_key)? {
-            crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&old_raw), 0)?;
+            release_slab_blob_tx(tx, Some(&old_raw))?;
             tx.delete(&cold_key)?;
         }
     } else {
         let encoded_cold = cold_m.encode()?;
         let old_raw = tx.get(&cold_key)?;
-        let stored = encode_raw_or_chunked_owned_tx(
-            tx,
-            target.table_id,
-            &cold_key,
-            encoded_cold,
-            old_raw.as_deref(),
-        )?;
+        let stored = encode_raw_or_slab_owned_tx(tx, encoded_cold, old_raw.as_deref())?;
         tx.put_owned(cold_key, stored)?;
     }
     Ok(())

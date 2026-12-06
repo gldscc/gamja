@@ -1,10 +1,7 @@
-use super::{
-    Active, Block, Locator, ManifestId, NativeBlob,
-    format::{self, SharedManifest, Stage},
-    keys,
-};
-use crate::blob::compression;
-use crate::blob::{StageKind, encoded, gc};
+use super::{Active, Block, ManifestId, NativeBlob, keys};
+use crate::blob::format::{SharedManifest, Stage};
+use crate::blob::{StageKind, gc};
+use contracts::slab::ExtentPtr;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::borrow::Borrow;
 use volume::{Export, Snapshot, Value, budget::MemoryLease};
@@ -55,114 +52,6 @@ pub(super) fn manifest_id_from(
         SharedManifest::decode(&header)?.check_stage(stage)?;
     }
     Ok(id)
-}
-
-pub(crate) fn locator(snapshot: &Snapshot, dataset: DatasetId, handle: u64) -> Result<Locator> {
-    locator_from(|key| snapshot.get(key), dataset, handle)
-}
-
-pub(super) fn locator_from(
-    mut get: impl FnMut(&[u8]) -> Result<Option<Value>>,
-    dataset: DatasetId,
-    handle: u64,
-) -> Result<Locator> {
-    Locator::decode(
-        dataset,
-        handle,
-        get(&keys::locator(dataset, handle))?
-            .ok_or_else(|| Error::corruption("Manifest references missing native locator"))?
-            .as_ref(),
-    )
-}
-
-pub(crate) fn lookup(
-    snapshot: &Snapshot,
-    dataset: DatasetId,
-    hash: ChunkId,
-) -> Result<Option<Locator>> {
-    let Some(value) = snapshot.get(&keys::index(dataset, hash))? else {
-        return Ok(None);
-    };
-    let handle = format::handle(value.as_ref())?;
-    drop(value);
-    let location = locator(snapshot, dataset, handle)?;
-    if location.hash != hash {
-        return Err(Error::corruption("native hash index and locator disagree"));
-    }
-    Ok(Some(location))
-}
-
-/// Resolve the entire prepared object's index and locator rows from one immutable root.
-pub(crate) fn lookup_batch(
-    snapshot: &Snapshot,
-    dataset: DatasetId,
-    chunks: &[encoded::Chunk],
-) -> Result<Vec<Option<Locator>>> {
-    let mut hits = {
-        let mut keys: Vec<_> = chunks
-            .iter()
-            .enumerate()
-            .map(|(i, chunk)| (keys::index(dataset, chunk.hash), i))
-            .collect();
-        keys.sort_unstable_by_key(|(key, _)| *key);
-        let sorted: Vec<_> = keys.iter().map(|(key, _)| key.as_slice()).collect();
-        let mut hits = Vec::with_capacity(chunks.len());
-        snapshot.visit_inline_sorted(&sorted, |i, value| {
-            if let Some(value) = value {
-                hits.push((format::handle(value)?, keys[i].1));
-            }
-            Ok(())
-        })?;
-        hits
-    };
-    let mut locations = vec![None; chunks.len()];
-    if hits.is_empty() {
-        return Ok(locations);
-    }
-    hits.sort_unstable_by_key(|&(handle, _)| handle);
-    let keys: Vec<_> = hits
-        .iter()
-        .map(|&(handle, _)| keys::locator(dataset, handle))
-        .collect();
-    let sorted: Vec<_> = keys.iter().map(|key| key.as_slice()).collect();
-    snapshot.visit_inline_sorted(&sorted, |i, value| {
-        let (handle, index) = hits[i];
-        let bytes =
-            value.ok_or_else(|| Error::corruption("hash index references a missing locator"))?;
-        let location = Locator::decode(dataset, handle, bytes)?;
-        if location.hash != chunks[index].hash {
-            return Err(Error::corruption("native hash index and locator disagree"));
-        }
-        locations[index] = Some(location);
-        Ok(())
-    })?;
-    Ok(locations)
-}
-
-pub(crate) fn chunk(snapshot: &Snapshot, location: Locator) -> Result<Vec<u8>> {
-    chunk_with(location, &mut |address, output| {
-        snapshot.read_bytes(address, output)
-    })
-}
-
-pub(in crate::blob) fn chunk_with(
-    location: Locator,
-    read: &mut dyn FnMut(volume::Address, &mut [u8]) -> Result<()>,
-) -> Result<Vec<u8>> {
-    if location.stored_bytes == 0
-        || location.stored_bytes as usize > model::cdc::MAX_BYTES
-        || location.logical_bytes == 0
-        || location.logical_bytes as usize > model::cdc::MAX_BYTES
-    {
-        return Err(Error::corruption("native chunk exceeds bounded length"));
-    }
-    let mut encoded = vec![0; location.stored_bytes as usize];
-    read(location.address, &mut encoded)?;
-    let raw = compression::decode_owned(location.codec, encoded, location.logical_bytes as usize)?;
-    if ChunkId::from_bytes(&raw) != location.hash {
-        return Err(Error::corruption("native chunk digest mismatch"));
-    }
-    Ok(raw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,25 +117,29 @@ impl WholeDigest {
 
 impl<S: Borrow<Snapshot>> ManifestCursor<S> {
     pub fn next_chunk(&mut self) -> Result<Option<ManifestChunk>> {
+        Ok(self.next_extent()?.map(|(chunk, _)| chunk))
+    }
+
+    pub fn next_extent(&mut self) -> Result<Option<(ManifestChunk, Option<ExtentPtr>)>> {
         if self.finished {
             return Ok(None);
         }
         loop {
             if let Some(block) = &self.block
-                && self.index < block.count
+                && self.index < block.ptrs.len()
             {
-                let item = block.entries[self.index];
+                let ptr = block.ptrs[self.index];
                 let end = self
                     .position
-                    .checked_add(u64::from(item.length))
+                    .checked_add(u64::from(ptr.raw_len))
                     .ok_or_else(|| Error::corruption("Manifest range overflow"))?;
                 if end > self.receipt.logical_bytes {
                     return Err(Error::corruption("Manifest exceeds receipt length"));
                 }
                 let entry = ManifestChunk {
                     logical_offset: self.position,
-                    logical_bytes: item.length,
-                    handle: item.handle,
+                    logical_bytes: ptr.raw_len,
+                    handle: (self.seen) + 1,
                 };
                 self.position = end;
                 self.index += 1;
@@ -254,7 +147,7 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
                     .seen
                     .checked_add(1)
                     .ok_or_else(|| Error::corruption("Manifest chunk count overflow"))?;
-                return Ok(Some(entry));
+                return Ok(Some((entry, Some(ptr))));
             }
             let next = self.export.next_row()?;
             let Some(row) = next.filter(|row| row.key().starts_with(&self.prefix)) else {
@@ -282,10 +175,6 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
             self.block = Some(block);
             self.index = 0;
         }
-    }
-
-    pub fn locator(&self, handle: u64) -> Result<Locator> {
-        locator(self.export.snapshot(), self.receipt.dataset_id, handle)
     }
 }
 

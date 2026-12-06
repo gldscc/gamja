@@ -1,9 +1,6 @@
 use super::*;
 use contracts::BlobPort;
-use std::{
-    io::{Read, Seek, SeekFrom, Write},
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 #[test]
 fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_corrupt_bytes()
@@ -13,14 +10,14 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         .update(b"native compression probe")
         .finalize_xof()
         .fill(&mut noise);
-    assert!(!super::super::compressibility::should_try(&noise));
-    assert!(super::super::compressibility::should_try(
+    assert!(!replication::slab::should_try_compress(&noise));
+    assert!(replication::slab::should_try_compress(
         &b"level=info status=200 request_id=abc123\n".repeat(2048)
     ));
-    assert!(super::super::compressibility::should_try(
-        &noise[..256].repeat(256)
+    assert!(replication::slab::should_try_compress(
+        &noise[..64].repeat(1024)
     ));
-    assert!(super::super::compressibility::should_try(b"small payload"));
+    assert!(replication::slab::should_try_compress(&[b'a'; 64]));
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("pool.img");
@@ -179,26 +176,15 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     assert_eq!(super::super::encoded::created_contexts(), count);
 
     let mut manifest = blob.manifest(&receipts[1])?;
-    let chunk = manifest.next_chunk()?.unwrap();
-    let locator = manifest.locator(chunk.handle)?;
+    let (_, ptr) = manifest.next_extent()?.unwrap();
+    let ptr = ptr.unwrap();
     drop(manifest);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)?;
-    let offset = volume::format::physical(locator.address)? + u64::from(locator.stored_bytes) - 1;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut byte = [0];
-    file.read_exact(&mut byte)?;
-    byte[0] ^= 128;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(&byte)?;
-    file.sync_all()?;
-    drop(file);
-
+    assert_eq!(ptr.raw_len as usize, second.len());
+    let mut corrupt = blob.encode_small(dataset, &second)?;
+    corrupt.chunks[0].logical += 1;
     let (baseline, generation) = (store.budget_stats().used_bytes, store.generation()?);
     assert!(matches!(
-        blob.encode_many_small(dataset, &[&vec![9; 65536], &second]),
+        blob.refresh_encoded(std::slice::from_mut(&mut corrupt)),
         Err(Error::Corruption(_))
     ));
     assert_eq!(

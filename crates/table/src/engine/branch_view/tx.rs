@@ -1,9 +1,8 @@
 //! Transaction-scoped branch overlay mutation transitions over [`TableWriteTx`].
 
-use super::branch_blob_chunk_key;
 use crate::{
     engine::{
-        codec::{INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, encode_lsi_value},
+        codec::{encode_lsi_value, encode_row_for_write_tx},
         write_tx::TableWriteTx,
     },
     keys,
@@ -14,11 +13,9 @@ use branch::{
 };
 use contracts::{
     branch::{BranchId, BranchSelector, BranchStatus},
-    table::{Item, TableConflict, TableKey, TableSchema, encode_item_into},
+    table::{Item, TableConflict, TableKey, TableSchema},
 };
 use model::{Error, Result};
-
-const BLOB_CHUNK_BYTES: usize = 48 * 1024;
 
 pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<BranchId> {
     selector.validate()?;
@@ -91,30 +88,8 @@ pub(crate) fn apply_branch_transition(
                 "item primary key attributes do not match target key".into(),
             ));
         }
-        let mut encoded = Vec::with_capacity(256);
-        encoded.push(ROW_TAG_INLINE);
-        encode_item_into(item, &mut encoded)?;
-        if encoded.len() - 1 <= INLINE_ROW_LIMIT {
-            write_overlay_kv(tx, branch_id, &r_key, Some(&encoded), &mut added)?;
-        } else {
-            let payload = &encoded[1..];
-            let key_hash = *blake3::hash(&r_key).as_bytes();
-            let chunk_count = u32::try_from(payload.chunks(BLOB_CHUNK_BYTES).len())
-                .map_err(|_| Error::InvalidArgument("branch row chunks exceed u32".into()))?;
-            for (idx, chunk) in payload.chunks(BLOB_CHUNK_BYTES).enumerate() {
-                let ckey = branch_blob_chunk_key(schema.id, &key_hash, idx as u32)?;
-                write_overlay_kv(tx, branch_id, &ckey, Some(chunk), &mut added)?;
-            }
-            let payload_len =
-                model::binary::checked_u32_len(payload.len(), "branch chunked row payload")?;
-            let mut ptr = Vec::with_capacity(49);
-            ptr.push(ROW_TAG_CHUNKED);
-            ptr.extend_from_slice(&schema.id.get().to_be_bytes());
-            ptr.extend_from_slice(&payload_len.to_be_bytes());
-            ptr.extend_from_slice(&chunk_count.to_be_bytes());
-            ptr.extend_from_slice(&key_hash);
-            write_overlay_kv(tx, branch_id, &r_key, Some(&ptr), &mut added)?;
-        }
+        let encoded = encode_row_for_write_tx(tx, item, None)?;
+        write_overlay_kv(tx, branch_id, &r_key, Some(&encoded), &mut added)?;
     } else if old_item.is_some() {
         write_overlay_kv(tx, branch_id, &r_key, None, &mut added)?;
     }

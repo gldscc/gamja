@@ -130,7 +130,7 @@ impl TableEngine {
                 enforce_split_range_snapshot(snap, write.table_id, &write.key.pk)?;
                 let r_key = keys::row_key(write.table_id, write.key)?;
                 let old_item = match view.get_key(snap, &r_key)? {
-                    Some(raw) => Some(view.decode_row(snap, &raw)?),
+                    Some(raw) => Some(view.decode_row(snap, tx.slab_port(), &raw)?),
                     None => None,
                 };
                 check_condition(write.cond, old_item.as_ref(), write.cond_check)?;

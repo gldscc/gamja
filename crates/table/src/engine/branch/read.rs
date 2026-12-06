@@ -54,7 +54,7 @@ impl TableEngine {
         let r_key = keys::row_key(req.table_id, &req.key)?;
         let item = match view.get_key(&snap, &r_key)? {
             Some(raw) => {
-                let doc = view.decode_row(&snap, &raw)?;
+                let doc = view.decode_row(&snap, self.slab_port().as_ref(), &raw)?;
                 match &proj {
                     Some(p) => Some(p.apply(&doc)?),
                     None => Some(doc),
@@ -95,6 +95,7 @@ impl TableEngine {
             PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
         let ctx = BranchQueryCtx {
             snap: &snap,
+            slab: self.slab_port().as_ref(),
             view: &view,
             req,
             prepared: &prepared,
@@ -152,7 +153,7 @@ impl TableEngine {
                     return Ok(false);
                 }
                 let key = keys::decode_row_key(req.table_id, k)?;
-                let item = view.decode_row(&snap, v)?;
+                let item = view.decode_row(&snap, self.slab_port().as_ref(), v)?;
                 page.accept(key, item)
             },
         )?;
@@ -164,6 +165,7 @@ impl TableEngine {
 
 struct BranchQueryCtx<'a> {
     snap: &'a volume::Snapshot,
+    slab: &'a dyn contracts::slab::SlabPort,
     view: &'a View,
     req: &'a QueryReq,
     prepared: &'a PreparedQuery<'a>,
@@ -190,7 +192,7 @@ fn scan_branch_primary(ctx: &BranchQueryCtx<'_>, page: &mut PageCollector<'_>) -
                 return Ok(false);
             }
             let key = keys::decode_row_key(ctx.req.table_id, k)?;
-            let item = ctx.view.decode_row(ctx.snap, v)?;
+            let item = ctx.view.decode_row(ctx.snap, ctx.slab, v)?;
             page.accept(key, item)
         },
     )
@@ -232,7 +234,7 @@ fn scan_branch_lsi(
                 None => {
                     let r_key = keys::row_key(ctx.prepared.schema.id, &base_key)?;
                     match ctx.view.get_key(ctx.snap, &r_key)? {
-                        Some(raw) => ctx.view.decode_row(ctx.snap, &raw)?,
+                        Some(raw) => ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?,
                         None => return Ok(true),
                     }
                 }
@@ -280,7 +282,7 @@ fn scan_branch_gsi(
                     let r_key = keys::row_key(ctx.prepared.schema.id, &base_key)?;
                     match ctx.view.get_key(ctx.snap, &r_key)? {
                         Some(raw) => {
-                            let full = ctx.view.decode_row(ctx.snap, &raw)?;
+                            let full = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
                             project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
                         }
                         None => return Ok(true),

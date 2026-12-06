@@ -3,14 +3,14 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, append_chunk_from_snapshot,
-            decode_chunked_payload, decode_item_bytes, encode_inline_or_chunked_tx,
-            encode_item_bytes, parse_overflow_ptr,
+            ROW_TAG_INLINE, ROW_TAG_OVERFLOW, ROW_TAG_SLAB, decode_item_bytes,
+            encode_inline_or_slab_tx, encode_item_bytes, parse_overflow_ptr,
         },
         write_tx::TableWriteTx,
     },
     keys,
 };
+use contracts::slab::{ExtentPtr, SlabPort};
 use contracts::table::{
     AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, PartitionId, QuantizationKind,
     TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
@@ -176,20 +176,17 @@ fn read_bounded_slice<'a>(
     cur.read_slice(len)
 }
 
-/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage without double-copying.
-pub fn encode_cdc_for_write_tx(
-    tx: &mut TableWriteTx,
-    table_id: TableId,
-    cdc_key: &[u8],
-    rec: &TableStreamRecord,
-) -> Result<Vec<u8>> {
-    encode_inline_or_chunked_tx(tx, table_id, cdc_key, None, |out| {
-        encode_cdc_record_into(rec, out)
-    })
+/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling `>= 4 KiB` to `SlabPort`.
+pub fn encode_cdc_for_write_tx(tx: &mut TableWriteTx, rec: &TableStreamRecord) -> Result<Vec<u8>> {
+    encode_inline_or_slab_tx(tx, None, |out| encode_cdc_record_into(rec, out))
 }
 
-/// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot`.
-pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStreamRecord> {
+/// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot` + `SlabPort`.
+pub fn decode_cdc_from_snapshot(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    raw: &[u8],
+) -> Result<TableStreamRecord> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored CDC record"))?;
@@ -201,10 +198,10 @@ pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStre
             snap.read_bytes(addr, &mut buf)?;
             decode_cdc_record(&buf)
         }
-        ROW_TAG_CHUNKED => {
-            let buf =
-                decode_chunked_payload(rest, |k, buf| append_chunk_from_snapshot(snap, k, buf))?;
-            decode_cdc_record(&buf)
+        ROW_TAG_SLAB => {
+            let ptr = ExtentPtr::decode(rest)?;
+            let bytes = slab.get_extent(&ptr)?;
+            decode_cdc_record(&bytes)
         }
         _ => Err(Error::corruption("unknown stored CDC tag")),
     }

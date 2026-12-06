@@ -126,6 +126,7 @@ impl AgentAdminService {
                 } else {
                     self.store.grow_online_device(device)?
                 };
+                self.pool.pool().blob().refresh_slab_capacity();
                 Ok(DeviceOpOutcome {
                     detail: format!("Device {device} expanded at generation {generation}"),
                     analysis: None,
@@ -150,6 +151,7 @@ impl AgentAdminService {
                 } else {
                     self.store.join_online_blank_device(path)?
                 };
+                self.pool.pool().blob().refresh_slab_capacity();
                 Ok(DeviceOpOutcome {
                     detail: format!("Device {id} joined from {}", path.display()),
                     analysis: None,
@@ -257,6 +259,7 @@ impl AgentAdminService {
                 Ok(())
             },
         )?;
+        self.pool.pool().blob().refresh_slab_capacity();
         Ok(DeviceOpOutcome {
             detail: format!(
                 "Device {device} evacuated and removed at generation {} ({} chunks, {} bytes relocated across {} rows)",

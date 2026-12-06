@@ -159,7 +159,7 @@ impl TableEngine {
         let mut pos = 0usize;
         loop {
             let snap = self.store.snapshot()?;
-            let mut wtx = write_tx::TableWriteTx::new(snap);
+            let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
             while pos < plan.data_keys.len() {
                 let k = &plan.data_keys[pos];
                 if wtx.staged_len() >= max_ops.saturating_sub(3)
@@ -167,6 +167,34 @@ impl TableEngine {
                         && wtx.estimated_tkv1_bytes() + k.len() + 8 >= max_bytes)
                 {
                     break;
+                }
+                if let Some(raw) = wtx.get(k)? {
+                    if let Some(ptr) = crate::engine::codec::decode_slab_row_ptr(&raw)? {
+                        wtx.schedule_slab_release(ptr);
+                    }
+                    if k.windows(b"/meta/spfresh_cold/".len())
+                        .any(|w| w == b"/meta/spfresh_cold/")
+                        && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
+                        && let Ok(cm) =
+                            crate::engine::vector_tiering::ColdVectorManifest::decode(&bytes)
+                    {
+                        for ext in cm.lists.values() {
+                            wtx.schedule_slab_release(ext.posting_ptr);
+                            for &raw_ptr in &ext.raw_ptrs {
+                                wtx.schedule_slab_release(raw_ptr);
+                            }
+                        }
+                    } else if k
+                        .windows(b"/meta/sparse_cold/".len())
+                        .any(|w| w == b"/meta/sparse_cold/")
+                        && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
+                        && let Ok(sm) =
+                            crate::engine::hybrid::codec::ColdSparseManifest::decode(&bytes)
+                    {
+                        for &ptr in sm.buckets.values() {
+                            wtx.schedule_slab_release(ptr);
+                        }
+                    }
                 }
                 wtx.delete(k)?;
                 pos += 1;

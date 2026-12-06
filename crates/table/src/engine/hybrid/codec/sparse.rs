@@ -1,8 +1,7 @@
-//! Binary codecs and BM25 adapter for sparse inverted indexes and Cold Tier 2 manifests.
+//! Binary codecs and BM25 adapter for sparse inverted indexes and `SlabPort` cold manifests.
 
-use crate::engine::vector_tiering::codec::{read_stripe_manifest, write_stripe_manifest};
 use contracts::{
-    replication::{SegmentId, StripeManifest},
+    slab::{EXTENT_PTR_DELTA_BYTES, EXTENT_PTR_INLINE_BYTES, ExtentPtr},
     table::TableId,
 };
 use model::{
@@ -20,9 +19,8 @@ const SPARSE_META_MAGIC: &[u8; 6] = &Magic::TableSparseMeta.as_6();
 const SPARSE_DOC_MAGIC: &[u8; 6] = &Magic::TableSparseDoc.as_6();
 const SPARSE_BUCKET_MAGIC: &[u8; 6] = &Magic::TableSparseBucket.as_6();
 pub(super) const COLD_SPARSE_MAGIC: &[u8; 6] = &Magic::TableColdSparse.as_6();
-const COLD_SPARSE_VERSION: u16 = 1;
+const COLD_SPARSE_VERSION: u16 = 2;
 const MAX_COLD_BUCKETS: usize = 1_000_000;
-const COLD_SPARSE_EXTENT_BYTES: usize = 4 + 8 + 4 + 32;
 
 /// Persisted corpus statistics and monotonic version for one sparse index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,20 +134,11 @@ pub fn decode_sparse_bucket(bytes: &[u8]) -> Result<BTreeMap<u32, PostingList>> 
     Ok(out)
 }
 
-/// Byte span and BLAKE3 integrity descriptor of one sealed sparse bucket in Cold Tier 2.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColdSparseExtent {
-    pub offset: u64,
-    pub byte_len: u32,
-    pub digest: [u8; 32],
-}
-
-/// Persisted Cold Tier 2 `LRC(12,2,2)` segment manifest for one sparse index.
+/// Persisted `SlabPort` cold manifest for one sparse index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdSparseManifest {
-    pub segment_id: SegmentId,
-    pub stripe_manifest: StripeManifest,
-    pub buckets: BTreeMap<u32, ColdSparseExtent>,
+    pub manifest_epoch: u64,
+    pub buckets: BTreeMap<u32, ExtentPtr>,
 }
 
 impl ColdSparseManifest {
@@ -158,15 +147,13 @@ impl ColdSparseManifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.segment_id.validate()?;
-        let body_hint =
-            2 + 16 + 256 + 4 + self.buckets.len().saturating_mul(COLD_SPARSE_EXTENT_BYTES);
+        let entry_hint = 4 + EXTENT_PTR_INLINE_BYTES;
+        let body_hint = 2 + 8 + 4 + self.buckets.len().saturating_mul(entry_hint);
         seal_blake3_frame_with(COLD_SPARSE_MAGIC, body_hint, |out| {
             let mut w = BinaryWriter::from_vec(std::mem::take(out));
             let res = (|| -> Result<()> {
                 w.write_u16_le(COLD_SPARSE_VERSION);
-                w.write_bytes(&self.segment_id.0);
-                write_stripe_manifest(&mut w, &self.stripe_manifest)?;
+                w.write_u64_le(self.manifest_epoch);
                 w.write_len_u32(
                     self.buckets.len(),
                     MAX_COLD_BUCKETS,
@@ -175,9 +162,7 @@ impl ColdSparseManifest {
                 )?;
                 for (&bucket_id, extent) in &self.buckets {
                     w.write_u32_le(bucket_id);
-                    w.write_u64_le(extent.offset);
-                    w.write_u32_le(extent.byte_len);
-                    w.write_bytes(&extent.digest);
+                    w.write_bytes_u8(&extent.encode()?, EXTENT_PTR_DELTA_BYTES, "bucket_ptr")?;
                 }
                 Ok(())
             })();
@@ -187,7 +172,7 @@ impl ColdSparseManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 2 + 16 + 4)?;
+        let body = verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 2 + 8 + 4)?;
         let mut r = BinaryReader::new(body, "ColdSparseManifest");
         let version = r.read_u16_le()?;
         if version != COLD_SPARSE_VERSION {
@@ -195,30 +180,12 @@ impl ColdSparseManifest {
                 format!("corrupt ColdSparseManifest: unsupported version {version}").into(),
             ));
         }
-        let segment_id = SegmentId(r.read_bytes::<16>()?);
-        segment_id
-            .validate()
-            .map_err(|_| Error::Corruption("corrupt ColdSparseManifest: zero segment_id".into()))?;
-        let stripe_manifest = read_stripe_manifest(&mut r)?;
+        let manifest_epoch = r.read_u64_le()?;
         let bucket_count = r.read_len_u32(MAX_COLD_BUCKETS, "buckets", Endian::Little)?;
-        let min_remaining = bucket_count
-            .checked_mul(COLD_SPARSE_EXTENT_BYTES)
-            .ok_or_else(|| {
-                Error::Corruption("corrupt ColdSparseManifest: bucket count overflow".into())
-            })?;
-        if r.len() < min_remaining {
-            return Err(Error::Corruption(
-                "corrupt ColdSparseManifest: truncated buckets payload".into(),
-            ));
-        }
         let mut buckets = BTreeMap::new();
         for _ in 0..bucket_count {
             let bucket_id = r.read_u32_le()?;
-            let extent = ColdSparseExtent {
-                offset: r.read_u64_le()?,
-                byte_len: r.read_u32_le()?,
-                digest: r.read_bytes::<32>()?,
-            };
+            let extent = ExtentPtr::decode(r.read_bytes_u8(EXTENT_PTR_DELTA_BYTES, "bucket_ptr")?)?;
             if buckets.insert(bucket_id, extent).is_some() {
                 return Err(Error::Corruption(
                     "corrupt ColdSparseManifest: duplicate bucket_id".into(),
@@ -227,8 +194,7 @@ impl ColdSparseManifest {
         }
         r.finish()?;
         Ok(Self {
-            segment_id,
-            stripe_manifest,
+            manifest_epoch,
             buckets,
         })
     }

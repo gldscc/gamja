@@ -320,10 +320,10 @@ fn committed_stored_bytes(blob: &NativeBlob, info: &ObjectInfo, sample: &[u8]) -
         return estimate_compressed_bytes(info.size, sample);
     };
     let mut stored = 0u64;
-    while let Ok(Some(chunk)) = cursor.next_chunk() {
-        match cursor.locator(chunk.handle) {
-            Ok(loc) => stored = stored.saturating_add(u64::from(loc.stored_bytes)),
-            Err(_) => return estimate_compressed_bytes(info.size, sample),
+    while let Ok(Some((_, ptr))) = cursor.next_extent() {
+        match ptr {
+            Some(p) => stored = stored.saturating_add(u64::from(p.stored_len)),
+            None => return estimate_compressed_bytes(info.size, sample),
         }
     }
     if stored == 0 {

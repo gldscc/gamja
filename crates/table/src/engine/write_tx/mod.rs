@@ -13,10 +13,13 @@ use self::codec::{
     validate_branch_key, validate_extent_key, validate_extent_payload, validate_table_key,
     validate_table_or_extent_key,
 };
+use crate::engine::StagedMutation;
 #[cfg(test)]
 use crate::engine::TableEngine;
-use crate::engine::{StagedMutation, vector_tiering::ColdVectorTierPort};
-use contracts::table::{TableConflict, TableId};
+use contracts::{
+    slab::{ExtentPtr, SlabPort},
+    table::{TableConflict, TableId},
+};
 use model::{Error, Result};
 #[cfg(test)]
 use std::time::Duration;
@@ -74,38 +77,66 @@ pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u
 /// `DurabilityBridge::commit_kv_ops` or `Store::transaction_wait`.
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
-    cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
+    slab_port: Arc<dyn SlabPort>,
     pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
     pub(super) estimated_bytes: usize,
     tx_ops: usize,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
+    pending_slab_commits: Vec<ExtentPtr>,
+    pending_slab_releases: Vec<ExtentPtr>,
     savepoints: Vec<child::SavepointUndo>,
 }
 
+impl Drop for TableWriteTx {
+    fn drop(&mut self) {
+        for ptr in self.pending_slab_commits.drain(..) {
+            let _ = self.slab_port.release_extent(&ptr);
+        }
+    }
+}
+
 impl TableWriteTx {
-    pub fn new(snapshot: Snapshot) -> Self {
+    pub fn new(snapshot: Snapshot, slab_port: Arc<dyn SlabPort>) -> Self {
         Self {
             snapshot: Some(snapshot),
-            cold_tier: None,
+            slab_port,
             staged: BTreeMap::new(),
             estimated_bytes: 8,
             tx_ops: 0,
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
+            pending_slab_commits: Vec::new(),
+            pending_slab_releases: Vec::new(),
             savepoints: Vec::new(),
         }
     }
 
-    pub(crate) fn with_cold_tier(mut self, cold_tier: Option<Arc<dyn ColdVectorTierPort>>) -> Self {
-        self.cold_tier = cold_tier;
-        self
+    #[inline]
+    pub(crate) fn slab_port(&self) -> &dyn SlabPort {
+        self.slab_port.as_ref()
     }
 
-    pub(crate) fn cold_tier(&self) -> Option<&dyn ColdVectorTierPort> {
-        self.cold_tier.as_deref()
+    #[inline]
+    pub(crate) fn slab_port_arc(&self) -> &Arc<dyn SlabPort> {
+        &self.slab_port
+    }
+
+    pub(crate) fn slab_put_chunk(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
+        let ptr = self.slab_port.put_chunk(raw)?;
+        self.pending_slab_commits.push(ptr);
+        Ok(ptr)
+    }
+
+    pub(crate) fn schedule_slab_release(&mut self, ptr: ExtentPtr) {
+        self.pending_slab_releases.push(ptr);
+    }
+
+    pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
+        self.pending_slab_commits.clear();
+        std::mem::take(&mut self.pending_slab_releases)
     }
 
     pub(crate) fn snapshot_ref(&self) -> Option<&Snapshot> {

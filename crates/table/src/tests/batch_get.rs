@@ -1,5 +1,5 @@
 use crate::{
-    engine::codec::{INLINE_ROW_LIMIT, stored_row_logical_bytes},
+    engine::codec::{ROW_TAG_SLAB, SLAB_SPILL_THRESHOLD_BYTES, stored_row_logical_bytes},
     keys,
     test_support::{del, get, put, simple_schema, temp_engine, tkey},
 };
@@ -145,12 +145,15 @@ fn batch_get_handles_inline_flushed_medium_and_chunked_extent_rows() -> Result<(
     put(&engine, tid, medium.clone())?;
     put(&engine, tid, chunked.clone())?;
 
-    // Verify chunked row actually used ROW_TAG_CHUNKED header.
+    // Verify large row spilled via ROW_TAG_SLAB header.
     let snap = store.snapshot()?;
     let chunked_raw = snap
         .get(&keys::row_key(tid, &tkey("c-chunked", Some(3)))?)?
         .expect("chunked row key present");
-    assert!(stored_row_logical_bytes(&chunked_raw)? > INLINE_ROW_LIMIT && chunked_raw.len() == 49);
+    assert!(
+        chunked_raw[0] == ROW_TAG_SLAB
+            && stored_row_logical_bytes(&chunked_raw)? >= SLAB_SPILL_THRESHOLD_BYTES
+    );
     drop(snap);
 
     let req_keys = vec![

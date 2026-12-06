@@ -1,16 +1,16 @@
 use super::{
     BASE_WORK_BYTES, MAX_ATOMIC_BLOBS, MAX_ATOMIC_BYTES, MAX_SMALL_BYTES, NativeBlob,
+    batch::{materialize_and_store_extents, release_extents, write_manifest},
     encoded::{Chunk, Context, Payload, RawInput},
     format::{Stage, StageKind},
-    keys,
+    keys, slice_bytes,
 };
-use crate::blob::chunking;
 use bytes::Bytes;
+use contracts::slab::{ContentId, ExtentPtr};
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
 use std::mem::size_of;
 use volume::{Snapshot, Transaction, budget::MemoryLease};
 
-mod reuse;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +30,7 @@ pub struct EncodedBlob {
     pub(super) _journal_reuse: Option<super::JournalReuseGuard>,
     pub(super) _memory: MemoryLease,
 }
+
 impl EncodedBlob {
     pub fn dataset(&self) -> DatasetId {
         self.dataset
@@ -67,6 +68,7 @@ impl EncodedBlob {
         None
     }
 }
+
 impl NativeBlob {
     pub(crate) fn encode_checkpoint_block(
         &self,
@@ -116,6 +118,7 @@ impl NativeBlob {
     ) -> Result<EncodedBlob> {
         self.encode_small_with_context(dataset, SmallInput::Frozen(bytes), &mut None)
     }
+
     /// Reuse only request-local codec state; each block retains its own snapshot/active checks.
     pub(crate) fn encode_many_small(
         &self,
@@ -150,6 +153,7 @@ impl NativeBlob {
         drop(compressor);
         Ok(encoded)
     }
+
     fn encode_small_with_context(
         &self,
         dataset: DatasetId,
@@ -172,7 +176,6 @@ impl NativeBlob {
                 None,
                 self.inner.store.reserve_memory(BASE_WORK_BYTES)?,
             ),
-            // Frozen bytes own the same Store's existing charge.
             SmallInput::Frozen(body) => (
                 &[][..],
                 Some(body.clone()),
@@ -180,10 +183,10 @@ impl NativeBlob {
             ),
         };
         let bytes = body_backing.as_deref().unwrap_or(borrowed);
-        let snapshot = self.inner.store.snapshot()?;
+        let fabric = self.inner.fabric.as_deref();
         let mut chunks = Vec::new();
         let mut position = 0;
-        chunking::slice(bytes, |raw| {
+        slice_bytes(bytes, |raw| {
             let source = match &body_backing {
                 Some(body) => {
                     let start = position;
@@ -193,15 +196,13 @@ impl NativeBlob {
                 None => RawInput::Borrowed(raw),
             };
             chunks.push(Chunk::encode_input(
-                &snapshot,
-                dataset,
+                fabric,
                 source,
                 compressor,
                 &self.inner.store,
             )?);
             Ok(())
         })?;
-        drop(snapshot);
         let hash = match chunks.as_slice() {
             [chunk] if chunk.logical as usize == logical => chunk.hash,
             _ => ChunkId::from_bytes(bytes),
@@ -227,11 +228,11 @@ impl NativeBlob {
         encoded.resize_payload_memory()?;
         Ok(encoded)
     }
+
     pub(crate) fn refresh_encoded(&self, encoded: &mut [EncodedBlob]) -> Result<()> {
         let _active = self.enter()?;
-        let snapshot = self.inner.store.snapshot()?;
         for blob in encoded {
-            self.refresh_blob(blob, &snapshot)?;
+            self.refresh_blob(blob)?;
         }
         Ok(())
     }
@@ -240,7 +241,7 @@ impl NativeBlob {
     pub(crate) fn refresh_journal_encoded(&self, blob: &mut EncodedBlob) -> Result<()> {
         let _active = self.enter()?;
         let snapshot = self.inner.store.snapshot()?;
-        self.refresh_blob(blob, &snapshot)?;
+        self.refresh_blob(blob)?;
         if blob.body_backing.is_some()
             && !blob
                 .chunks
@@ -257,17 +258,19 @@ impl NativeBlob {
         Ok(())
     }
 
-    /// Re-verify that every deduplicated chunk index referenced by `blob` still exists in the
-    /// current published root before emitting `Frame::Reused` into a shared approval lane.
+    /// Re-verify that every deduplicated chunk index referenced by `blob` still exists in CAS
+    /// before emitting `Frame::Reused` into a shared approval lane.
     pub(crate) fn verify_reused_indices(&self, blob: &EncodedBlob) -> Result<()> {
         if !blob.has_verified_reuse() {
             return Ok(());
         }
-        let snapshot = self.inner.store.snapshot()?;
         for chunk in &blob.chunks {
             if chunk.verified.is_some()
-                && snapshot
-                    .get(&keys::index(blob.dataset, chunk.hash))?
+                && self
+                    .inner
+                    .fabric
+                    .as_ref()
+                    .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)))
                     .is_none()
             {
                 return Err(super::gc::ChunkRetired::EncodeAgain.into());
@@ -276,33 +279,20 @@ impl NativeBlob {
         Ok(())
     }
 
-    fn refresh_blob(&self, blob: &mut EncodedBlob, snapshot: &Snapshot) -> Result<()> {
+    fn refresh_blob(&self, blob: &mut EncodedBlob) -> Result<()> {
         if blob.store_id != self.inner.store.id() {
             return Err(Error::InvalidArgument(
                 "encoded data belongs to another pool".into(),
             ));
         }
-        let count = blob.chunks.len();
-        // Fixed keys, sorted views, and decoded locators stay charged until verification ends.
-        if (2..=volume::tree::MAX_INLINE_LOOKUPS).contains(&count)
-            && let Ok(_memory) = self.inner.store.reserve_memory(count * 256 + 1024)
-        {
-            match super::read::lookup_batch(snapshot, blob.dataset, &blob.chunks) {
-                Ok(locations) => {
-                    return reuse::refresh_located(
-                        &self.inner.store,
-                        snapshot,
-                        &mut blob.chunks,
-                        &locations,
-                    );
-                }
-                Err(Error::ResourceExhausted(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        let _ = self.inner.store.snapshot()?.get(&keys::schema())?;
         for chunk in &mut blob.chunks {
-            let location = super::read::lookup(snapshot, blob.dataset, chunk.hash)?;
-            refresh_chunk(snapshot, chunk, location)?;
+            let live_ptr = self
+                .inner
+                .fabric
+                .as_ref()
+                .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)));
+            refresh_chunk(self.inner.slab.as_ref(), chunk, live_ptr)?;
         }
         Ok(())
     }
@@ -316,7 +306,8 @@ impl NativeBlob {
         let mut receipts = self.prepare_many_encoded_in(tx, &[encoded])?;
         Ok(receipts.remove(0))
     }
-    /// Append all encoded payload first, then index/Manifest/stage metadata in the caller's root.
+
+    /// Store all encoded payload chunks on `SlabFabric`, then write compact Manifest/Stage rows.
     pub fn prepare_many_encoded_in(
         &self,
         tx: &mut Transaction<'_>,
@@ -351,7 +342,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, names, false)
+        self.prepare_encoded_batch_in(tx, encoded, names)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -360,7 +351,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, Some(names), true)
+        self.prepare_encoded_batch_in(tx, encoded, Some(names))
     }
 
     fn prepare_encoded_batch_in(
@@ -368,7 +359,6 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
-        reuse_canonical: bool,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
@@ -418,45 +408,69 @@ impl NativeBlob {
                 operations.push(super::identity::choose(tx, blob.dataset, &mut next)?);
             }
         }
-        let sources: Vec<_> = encoded
-            .iter()
-            .map(|blob| (blob.dataset, blob.chunks.as_slice()))
-            .collect();
-        let plan = if names.is_some() {
-            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical)?
-        } else {
-            super::batch::plan(tx, &sources)?.ready()?
-        };
-        let assignments = super::batch::append_and_publish(tx, &sources, plan)?;
-        let mut receipts = Vec::with_capacity(encoded.len());
-        for ((blob, operation), handles) in encoded.iter().zip(operations).zip(assignments) {
-            super::batch::write_manifest(tx, blob.dataset, operation, 0, &blob.chunks, &handles)?;
-            let stage = Stage {
-                kind: StageKind::Committed,
-                epoch: 1,
-                logical: blob.logical,
-                chunks: blob.chunks.len() as u64,
-                hash: blob.hash,
-                shared: None,
-            };
-            tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
-            receipts.push(stage.receipt(blob.dataset, operation)?);
+        let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
+        let stored_ptrs =
+            materialize_and_store_extents(tx, self.store(), self.inner.slab.as_ref(), &sources)?;
+        let write_result = (|| -> Result<Vec<PreparedReceipt>> {
+            let mut receipts = Vec::with_capacity(encoded.len());
+            for ((blob, operation), ptrs) in encoded.iter().zip(operations).zip(&stored_ptrs) {
+                write_manifest(tx, blob.dataset, operation, 0, ptrs)?;
+                let stage = Stage {
+                    kind: StageKind::Committed,
+                    epoch: 1,
+                    logical: blob.logical,
+                    chunks: blob.chunks.len() as u64,
+                    hash: blob.hash,
+                    shared: None,
+                };
+                tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
+                receipts.push(stage.receipt(blob.dataset, operation)?);
+            }
+            if names.is_none() {
+                tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
+            }
+            Ok(receipts)
+        })();
+        if write_result.is_err() {
+            for ptrs in &stored_ptrs {
+                release_extents(self.inner.slab.as_ref(), ptrs);
+            }
         }
-        if names.is_none() {
-            tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
-        }
-        Ok(receipts)
+        write_result
     }
 }
 
 fn refresh_chunk(
-    snapshot: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     chunk: &mut Chunk,
-    location: Option<super::format::Locator>,
+    live_ptr: Option<ExtentPtr>,
 ) -> Result<()> {
-    match location {
-        Some(location) if chunk.verified != Some(location) => chunk.verify(snapshot, location),
+    match live_ptr {
+        Some(ptr) => {
+            if ptr.raw_len != chunk.logical {
+                return Err(Error::corruption(
+                    "concurrent native deduplication candidate differs",
+                ));
+            }
+            if let Some(payload) = &chunk.payload {
+                let raw = Chunk::decode_raw_owned(
+                    payload.codec(),
+                    payload.as_slice(),
+                    chunk.logical as usize,
+                )?;
+                let expected = slab.get_extent(&ptr)?;
+                if raw.as_slice() != expected.as_ref() {
+                    return Err(Error::corruption(
+                        "hash collision on concurrent native insertion",
+                    ));
+                }
+            }
+            if chunk.verified != Some(ptr) {
+                chunk.mark_verified(ptr);
+            }
+            Ok(())
+        }
         None if chunk.verified.is_some() => Err(super::gc::ChunkRetired::PrepareAgain.into()),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }

@@ -78,11 +78,11 @@ impl TableEngine {
         let gen_before = gen_state.epoch.load(AtomicOrdering::Acquire);
         let Some(opened) = CachedSpfreshIndex::open(
             snap,
+            self.slab_port().as_ref(),
             table_id,
             vidx_id,
             Arc::clone(&gen_state),
-            gen_before,
-            snap_gen,
+            (gen_before, snap_gen),
             Arc::clone(self.cold_runtime.perf()),
         )?
         else {
@@ -192,8 +192,8 @@ impl TableEngine {
                 )
             },
             |targets, out_f32| {
-                let meta = loaded_meta.borrow();
-                self.fetch_raw_rerank_vectors(snap, cached, &meta, targets, out_f32)
+                let mut meta = loaded_meta.borrow_mut();
+                self.fetch_raw_rerank_vectors(snap, cached, &mut meta, targets, out_f32)
             },
         )?;
 

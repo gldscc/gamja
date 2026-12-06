@@ -2,7 +2,7 @@ use super::decode_u64_meta;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{cleanup_chunked_blob_tx, decode_cdc_from_snapshot, encode_lsi_value},
+        codec::{decode_cdc_from_snapshot, encode_lsi_value, release_slab_blob_tx},
         projection::{extract_gsi_keys, load_counters_tx, project_gsi_item, save_counters_tx},
         store_io::scan_snapshot_range,
         write_tx::TableWriteTx,
@@ -33,8 +33,14 @@ impl<'a> GsiApplier<'a> {
         let snap = self.engine.store.snapshot()?;
         let raw_seq = snap.get(&keys::meta_key(req.table_id, b"cdc_seq")?)?;
         let high_watermark = decode_u64_meta(raw_seq.as_deref(), "invalid cdc_seq metadata")?;
-        let records =
-            scan_cdc_after_snap(&snap, req.table_id, req.after_sequence, req.limit, None)?;
+        let records = scan_cdc_after_snap(
+            &snap,
+            self.engine.slab_port().as_ref(),
+            req.table_id,
+            req.after_sequence,
+            req.limit,
+            None,
+        )?;
         Ok(PollCdcResp {
             records,
             high_watermark,
@@ -178,6 +184,7 @@ impl<'a> GsiApplier<'a> {
         let mut cdc_keys = Vec::new();
         let records = scan_cdc_after_snap(
             &snap,
+            self.engine.slab_port().as_ref(),
             table_id,
             cur_ack,
             effective_limit,
@@ -231,6 +238,7 @@ impl<'a> GsiApplier<'a> {
 
 fn scan_cdc_after_snap(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     table_id: TableId,
     after_sequence: u64,
     limit: usize,
@@ -240,7 +248,7 @@ fn scan_cdc_after_snap(
     let end = keys::prefix_end(&keys::cdc_prefix(table_id)?);
     let mut records = Vec::new();
     scan_snapshot_range(snap, &start, end.as_deref(), None, true, |k, v| {
-        let rec = decode_cdc_from_snapshot(snap, v)?;
+        let rec = decode_cdc_from_snapshot(snap, slab, v)?;
         if let Some(keys_out) = cdc_keys.as_deref_mut() {
             keys_out.push(k.to_vec());
         }
@@ -324,7 +332,7 @@ fn delete_cdc_keys_tx(tx: &mut TableWriteTx, keys: &[Vec<u8>]) -> Result<u64> {
     let mut deleted = 0u64;
     for dk in keys {
         if let Some(raw) = tx.get(dk)? {
-            cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
+            release_slab_blob_tx(tx, Some(&raw))?;
             tx.delete(dk)?;
             deleted += 1;
         }

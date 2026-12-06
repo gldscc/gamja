@@ -67,7 +67,8 @@ impl<'a> SpfreshMaintainer<'a> {
         let observed_delta_state = delta_tracker.snapshot_state();
 
         let snap = self.engine.store.snapshot()?;
-        let (old_manifest, dir, manifest_key) = load_index_state(&snap, &target, config)?;
+        let (old_manifest, dir, manifest_key) =
+            load_index_state(&snap, self.engine.slab_port().as_ref(), &target, config)?;
         let batch = collect_delta_batch(&snap, &target, &old_manifest)?;
 
         if batch.delta_keys_to_clear.is_empty() {
@@ -90,7 +91,7 @@ impl<'a> SpfreshMaintainer<'a> {
             });
         }
 
-        let (outcome, updated_cold_manifest) =
+        let (outcome, updated_cold_manifest, removed_cold_ptrs) =
             apply_delta_mutations(self.engine, &snap, &target, &dir, &batch)?;
         let kv_batch = build_kv_ops(&snap, &target, &batch, &outcome.moved_records)?;
         drop(snap);
@@ -118,7 +119,11 @@ impl<'a> SpfreshMaintainer<'a> {
             max_ops,
             max_bytes,
         };
-        let mut state = PersistState::new(updated_cold_manifest, old_manifest.total_bytes);
+        let mut state = PersistState::new(
+            updated_cold_manifest,
+            removed_cold_ptrs,
+            old_manifest.total_bytes,
+        );
         persist_mutation_batches(self.engine, &target, &ctx, &plan, &mut state)?;
         self.record_perf_metrics(&outcome, &state);
 

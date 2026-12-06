@@ -36,6 +36,7 @@ pub(crate) fn primary_query_start_after(
 
 pub(super) fn execute_primary_query(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
 ) -> Result<QueryResp> {
@@ -60,7 +61,7 @@ pub(super) fn execute_primary_query(
                 return Ok(false);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot(snap, v)?;
+            let item = decode_row_from_snapshot(snap, slab, v)?;
             page.accept(key, item)
         },
     )?;
@@ -70,6 +71,7 @@ pub(super) fn execute_primary_query(
 
 pub(super) fn execute_base_scan(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     req: &ScanReq,
     prepared: &PreparedScan<'_>,
 ) -> Result<ScanResp> {
@@ -94,7 +96,7 @@ pub(super) fn execute_base_scan(
                 return Ok(false);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot(snap, v)?;
+            let item = decode_row_from_snapshot(snap, slab, v)?;
             page.accept(key, item)
         },
     )?;

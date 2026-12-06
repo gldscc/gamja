@@ -48,6 +48,8 @@ fn run_repair(
         )?;
         let mut ext_key = EXTENT_REF_PREFIX.to_vec();
         ext_key.extend_from_slice(b"vec/1/0");
+        let mut ext_key2 = EXTENT_REF_PREFIX.to_vec();
+        ext_key2.extend_from_slice(b"vec/1/1");
         let ext_payload = vec![0x3Cu8; 8192];
         store.transaction(|tx| {
             let addr = tx.append_bytes(&ext_payload)?;
@@ -55,6 +57,16 @@ fn run_repair(
                 &ext_key,
                 &ExtentRef {
                     address: addr,
+                    byte_len: ext_payload.len() as u32,
+                    flags: 1,
+                }
+                .encode(),
+            )?;
+            let addr2 = tx.append_bytes(&ext_payload)?;
+            tx.put(
+                &ext_key2,
+                &ExtentRef {
+                    address: addr2,
                     byte_len: ext_payload.len() as u32,
                     flags: 1,
                 }

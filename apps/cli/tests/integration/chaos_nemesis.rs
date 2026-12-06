@@ -569,15 +569,18 @@ fn chaos_disk_full_quota_pressure_enforcement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("full.img");
     let pool = Pool::create_image(&img, 16 << 20, lim.clone())?;
-    let (objs, ds, anchor) = (pool.user_objects(), DatasetId(5), vec![0x44u8; 32 * 1024]);
+    let (objs, ds) = (pool.user_objects(), DatasetId(5));
+    let anchor = vec![0x44u8; 32 * 1024];
     objs.put_object_bytes(ds, "anchor", &anchor, ObjectCondition::Missing, &[])?;
     pool.checkpoint()?;
-    let base: Vec<u8> = (0..(1024 * 1024))
-        .map(|i| ((i * 131) ^ (i >> 5)) as u8)
-        .collect();
     assert!((0..64u32).any(|i| {
-        let mut c = base.clone();
-        c[..4].copy_from_slice(&i.to_le_bytes());
+        let mut c = vec![0u8; 1024 * 1024];
+        let seed_offset = u64::from(i)
+            .wrapping_add(1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for (idx, chunk) in c.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *chunk = model::splitmix64((idx as u64).wrapping_add(seed_offset)).to_le_bytes();
+        }
         objs.put_object_bytes(
             ds,
             &format!("fill-{i:02}"),

@@ -77,6 +77,7 @@ impl TableEngine {
         let (mut out, row_count_pos) =
             begin_split_snapshot(&schema, fence.epoch, start_pk, end_pk)?;
         let mut row_count = 0u32;
+        let slab = self.slab_port().as_ref();
         scan_snapshot_range(
             &snap,
             &range_start,
@@ -85,7 +86,7 @@ impl TableEngine {
             true,
             |k, v| {
                 let key = keys::decode_row_key(table_id, k)?;
-                let item = decode_row_from_snapshot(&snap, v)?;
+                let item = decode_row_from_snapshot(&snap, slab, v)?;
                 append_split_snapshot_row(&mut out, &key, &item)?;
                 row_count = row_count.checked_add(1).ok_or_else(|| {
                     Error::InvalidArgument("split snapshot row count exceeds u32".into())

@@ -512,6 +512,16 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         *b = s as u8;
     }
     let live = vec![0x42u8; 256 * 1024];
+    let dead_ext_k = [volume::extent::EXTENT_REF_PREFIX, b"gc-dead-seg"].concat();
+    store.transaction(|tx| {
+        let addr = tx.append_bytes(&dead)?;
+        let ext = volume::extent::ExtentRef {
+            address: addr,
+            byte_len: dead.len() as u32,
+            flags: 1,
+        };
+        tx.put(&dead_ext_k, &ext.encode())
+    })?;
     objs.put_object(
         DatasetId(10),
         "dead",
@@ -521,13 +531,16 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
     )?;
     let linfo =
         objs.put_object_bytes(DatasetId(10), "live", &live, ObjectCondition::Missing, &[])?;
+    let pinned = store.snapshot()?;
     objs.delete_object(DatasetId(10), "dead", ObjectCondition::Any)?;
+    store.transaction(|tx| {
+        tx.delete(&dead_ext_k)?;
+        Ok(())
+    })?;
     let prt = node.pool_runtime().unwrap();
     while prt.checkpoint(prt.checkpoint_batch_limit())? != 0 {}
     drop(prt);
     store.seal_active_data_segments()?;
-
-    let pinned = store.snapshot()?;
     let dry = adm.trigger_online_gc(OnlineGcRequest {
         mark_timeout_ms: 10_000,
         dry_run: true,

@@ -45,6 +45,29 @@ pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
     Ok(Owner::open_for_serving(&[image.to_path_buf()], None, Limits::default())?.into_runtime())
 }
 
+pub fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
+    let transport = Arc::new(replication::slab::LocalSlabTransport::open(root)?);
+    let mut cfg = replication::slab::SlabFabricConfig::new(vec![make_target(1, "rack-0")]);
+    cfg.fault_tolerance = 0;
+    cfg.meta_root = Some(root.to_path_buf());
+    Ok(Arc::new(replication::slab::SlabFabric::new(
+        cfg, transport,
+    )?))
+}
+
+pub fn open_shared_runtime_with_fabric(
+    image: &Path,
+    fabric: Arc<replication::slab::SlabFabric>,
+) -> Result<Arc<Runtime>> {
+    Ok(Owner::open_for_serving_with_fabric(
+        &[image.to_path_buf()],
+        None,
+        Limits::default(),
+        Some(fabric),
+    )?
+    .into_runtime())
+}
+
 pub fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
     ReplicaTarget {
         replica: rep_id(idx),
@@ -338,12 +361,26 @@ impl ReplicaNode {
         idx: u8,
         create: bool,
     ) -> Result<Self> {
+        Self::open_with_slab(dir, tag, group, idx, create, None)
+    }
+
+    pub fn open_with_slab(
+        dir: &Path,
+        tag: &str,
+        group: ReplicaGroupId,
+        idx: u8,
+        create: bool,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
         let img = if create {
             create_image(dir, &format!("{tag}.img"), 128 << 20, Limits::default())?
         } else {
             dir.join(format!("{tag}.img"))
         };
-        let rt = open_shared_runtime(&img)?;
+        let rt = match fabric {
+            Some(f) => open_shared_runtime_with_fabric(&img, f)?,
+            None => open_shared_runtime(&img)?,
+        };
         let state = Arc::new(ReplState::new(rt.pool().raw_store()));
         let archive = Arc::new(CatchupLog::open(
             dir.join(format!("clog-{tag}")),

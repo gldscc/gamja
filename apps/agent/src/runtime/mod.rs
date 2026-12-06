@@ -8,6 +8,7 @@ mod projection_state;
 pub mod quota;
 pub mod shield;
 mod shield_service;
+mod slab;
 mod start;
 mod telemetry;
 mod tree;
@@ -23,6 +24,7 @@ pub use shield::{
     AgentShieldRuntime, SHIELD_STATE_NS, ShieldEventSink, with_principal as with_shield_principal,
 };
 pub use shield_service::ShieldStateHandler;
+pub use slab::{DirectPeerSlabTransport, LocalSlabRpcHandler};
 pub use telemetry::{AgentTelemetryEngine, resolve_telemetry_state_dir};
 pub use tree::{HeartbeatTarget, TreeSyncState};
 

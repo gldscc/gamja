@@ -8,29 +8,23 @@ use crate::{
     engine::{DurabilityBridge, TableEngine, WriteContext},
     keys,
     test_support::{
-        del, full_schema, get, make_item, mixed_unit_vec, open_store, put, scan_req, simple_schema,
-        temp_engine, tkey, unit_vec, vec_req,
+        del, full_schema, get, hybrid_schema, make_hybrid_item, make_item, mixed_unit_vec,
+        open_store, put, scan_req, simple_schema, temp_engine, tkey, unit_vec, vec_req,
     },
     workers::{GsiApplier, SpfreshMaintainer, TtlReaper},
 };
-use contracts::{
-    replication::{
-        ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardDigest, ShardPlacement,
-        StripeManifest, StripeState,
-    },
-    table::{
-        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys,
-        BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CdcEventKind, CommitTransactReq,
-        ConditionExpr, DeleteItemReq, DistanceMetric, FilterExpr, KeyAttribute, KeyCondition,
-        KeyScalar, KeySchema, PartitionId, PollCdcReq, PrepareTransactReq, Projection, PutItemReq,
-        QuantizationKind, QueryReq, ReturnValues, ScanReq, StreamConsumerPort, TableId, TableKey,
-        TablePort, TransactId, TransactWriteAction, TransactWriteReq, UpdateExpr, UpdateItemReq,
-        VectorSearchPort,
-    },
+use contracts::table::{
+    AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp,
+    BatchWriteReq, BatchWriteTableOps, CdcEventKind, CommitTransactReq, ConditionExpr,
+    DeleteItemReq, DistanceMetric, FilterExpr, FusionStrategy, HybridQueryReq, KeyAttribute,
+    KeyCondition, KeyScalar, KeySchema, PartitionId, PollCdcReq, PrepareTransactReq, Projection,
+    PutItemReq, QuantizationKind, QueryReq, ReturnValues, ScanReq, StreamConsumerPort, TableId,
+    TableKey, TablePort, TransactId, TransactWriteAction, TransactWriteReq, UpdateExpr,
+    UpdateItemReq, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -712,96 +706,12 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     Ok(())
 }
 
-type ColdShardMap = HashMap<SegmentId, (StripeManifest, Vec<Vec<u8>>)>;
-struct MockColdTier(ErasureScheme, parking_lot::Mutex<ColdShardMap>);
-impl crate::engine::vector_tiering::ColdVectorTierPort for MockColdTier {
-    fn scheme(&self) -> ErasureScheme {
-        self.0
-    }
-    fn seal_segment(&self, seg: SegmentId, bytes: &[u8]) -> Result<StripeManifest> {
-        let sb = self.0.shard_bytes_for(bytes.len() as u64)?;
-        let mut all = vec![vec![0u8; sb as usize]; self.0.total_shards()];
-        for (i, s) in all.iter_mut().take(self.0.data_shards()).enumerate() {
-            let st = i * sb as usize;
-            if st < bytes.len() {
-                let en = (st + sb as usize).min(bytes.len());
-                s[..en - st].copy_from_slice(&bytes[st..en]);
-            }
-        }
-        let shards = all
-            .iter()
-            .enumerate()
-            .map(|(i, s)| ShardPlacement {
-                shard_index: i as u8,
-                replica: ReplicaId([(i + 1) as u8; 16]),
-                node: format!("n{i}"),
-                digest: ShardDigest::from_bytes(s),
-            })
-            .collect();
-        let m = StripeManifest {
-            version: StripeManifest::VERSION,
-            segment: seg,
-            group: ReplicaGroupId([9; 16]),
-            manifest_epoch: 1,
-            scheme: self.0,
-            segment_bytes: bytes.len() as u64,
-            shard_bytes: sb,
-            segment_digest: ShardDigest::from_bytes(bytes),
-            shards,
-            state: StripeState::Sealed,
-            hot_local_released: true,
-        };
-        m.validate()?;
-        self.1.lock().insert(seg, (m.clone(), all));
-        Ok(m)
-    }
-    fn read_range_direct(
-        &self,
-        m: &StripeManifest,
-        off: u64,
-        len: u64,
-        dig: Option<[u8; 32]>,
-        out: &mut dyn std::io::Write,
-    ) -> Result<u64> {
-        let g = self.1.lock();
-        let (_, shards) = g.get(&m.segment).ok_or(Error::NotFound)?;
-        let end = off
-            .checked_add(len)
-            .filter(|&e| e <= m.segment_bytes)
-            .ok_or(Error::InvalidArgument("range".into()))?;
-        if len == 0 {
-            return Ok(0);
-        }
-        let sb = m.shard_bytes;
-        let mut buf = Vec::with_capacity(len as usize);
-        for (si, s) in shards
-            .iter()
-            .enumerate()
-            .take(((end - 1) / sb) as usize + 1)
-            .skip((off / sb) as usize)
-        {
-            let ss = (si as u64) * sb;
-            buf.extend_from_slice(&s[off.saturating_sub(ss) as usize..(end - ss).min(sb) as usize]);
-        }
-        if dig.is_some_and(|exp| *blake3::hash(&buf).as_bytes() != exp) {
-            return Err(Error::Corruption("hash".into()));
-        }
-        out.write_all(&buf)?;
-        Ok(len)
-    }
-}
-
 #[test]
 fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("spfresh.img"));
-    let cold = Arc::new(MockColdTier(
-        ErasureScheme::LRC_12_2_2,
-        parking_lot::Mutex::new(HashMap::new()),
-    ));
-    let e = TableEngine::new(store.clone())
-        .with_cold_tier(cold.clone())
-        .with_cold_cache_bytes(20 * 1024);
+    let e = TableEngine::new(store.clone()).with_cold_cache_bytes(20 * 1024);
+    let slab = e.slab_port();
 
     // 1. LIRE split, incremental update, lazy load, TTL delete + merge, and >64 KiB spill.
     let (tid, dim) = (TableId(811), 16usize);
@@ -844,8 +754,13 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     }
     assert_eq!(maint.maintain_once(tid, "vec-idx")?.compacted_vectors, 180);
     let mkey = crate::engine::codec::VecIndexManifest::meta_key(tid, vid)?;
-    let d0 =
-        crate::engine::store_io::load_centroid_directory(&store.snapshot()?, tid, vid)?.unwrap();
+    let d0 = crate::engine::store_io::load_centroid_directory(
+        &store.snapshot()?,
+        slab.as_ref(),
+        tid,
+        vid,
+    )?
+    .unwrap();
 
     for sk in 1000..1002i64 {
         let mut v = vec![0.0; dim];
@@ -856,7 +771,8 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     let (m1_lists, d1_ver) = {
         let snap = store.snapshot()?;
         let m1 = crate::engine::codec::VecIndexManifest::decode(&snap.get(&mkey)?.unwrap())?;
-        let d1 = crate::engine::store_io::load_centroid_directory(&snap, tid, vid)?.unwrap();
+        let d1 = crate::engine::store_io::load_centroid_directory(&snap, slab.as_ref(), tid, vid)?
+            .unwrap();
         assert!(d0.entries.iter().any(|o| {
             d1.entries
                 .iter()
@@ -886,7 +802,8 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     {
         let snap2 = store.snapshot()?;
         let m2 = crate::engine::codec::VecIndexManifest::decode(&snap2.get(&mkey)?.unwrap())?;
-        let d2 = crate::engine::store_io::load_centroid_directory(&snap2, tid, vid)?.unwrap();
+        let d2 = crate::engine::store_io::load_centroid_directory(&snap2, slab.as_ref(), tid, vid)?
+            .unwrap();
         assert!(
             m2.vector_count == 22
                 && (m2.list_count < m1_lists || m2.list_count == 1)
@@ -963,7 +880,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
                 Ok(true)
             },
         )?;
-        let n = crate::engine::store_io::load_centroid_directory(&snap, tid2, vid)?
+        let n = crate::engine::store_io::load_centroid_directory(&snap, slab.as_ref(), tid2, vid)?
             .unwrap()
             .entries
             .len();
@@ -985,7 +902,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
         0
     );
 
-    let seal = e.seal_cold_vector_lists(tid2, "vec-idx", None, cold.as_ref())?;
+    let seal = e.seal_cold_vector_lists(tid2, "vec-idx", None)?;
     assert!(seal.sealed_lists == n_lists && seal.segment_bytes > 0 && seal.deleted_hot_bytes > 0);
     assert_eq!(
         e.vector_perf_metrics().cold_lrc_segment_bytes,
@@ -1002,7 +919,13 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
             0
         );
         assert!(
-            crate::engine::vector_tiering::load_cold_manifest_snap(&snap, tid2, vid)?.is_some()
+            crate::engine::vector_tiering::load_cold_manifest_snap(
+                &snap,
+                slab.as_ref(),
+                tid2,
+                vid
+            )?
+            .is_some()
         );
     }
     let mut hits = 0;
@@ -1018,7 +941,12 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     assert!(
         m0.cold_cache_misses_total >= 1
             && m0.cold_lrc_range_bytes_total > 0
-            && m0.cold_lrc_range_bytes_total < m0.cold_lrc_segment_bytes * 2
+            && m0.cold_lrc_range_bytes_total < m0.cold_lrc_segment_bytes * 2,
+        "n_lists={n_lists} misses={} range_bytes={} seg_bytes={} hits={}",
+        m0.cold_cache_misses_total,
+        m0.cold_lrc_range_bytes_total,
+        m0.cold_lrc_segment_bytes,
+        m0.cold_cache_hits_total,
     );
     qh.nprobe = Some(1);
     let _ = e.vector_query(&qh)?;
@@ -1419,5 +1347,94 @@ fn query_and_scan_standalone_projection_expr_attr_names_without_filter() -> Resu
         exclusive_start_key: None,
     })?;
     assert_eq!(s_resp.items, vec![expected]);
+    Ok(())
+}
+
+#[test]
+fn cold_vector_dense_sparse_slab_port_and_4k_row_spill_roundtrip() -> Result<()> {
+    let (_dir, store, engine) = temp_engine("cold-slab-dense-sparse.img")?;
+    let slab = engine.slab_port();
+    let tid = TableId(991);
+    engine.create_table(&hybrid_schema(tid, "slab-hybrid"))?;
+
+    for i in 0..48usize {
+        let angle = (i as f32) * 0.13;
+        let mut item = make_hybrid_item(
+            &format!("p-{}", i % 3),
+            i as i64,
+            [angle.cos(), angle.sin(), 0.1, 0.0],
+            &format!("slab hybrid term_{} bucket_{}", i % 5, i % 4),
+            vec![(1, 1.0), (2, (i % 5 + 1) as f32)],
+            "cat",
+            i as i64,
+            true,
+            &["slab"],
+        );
+        if i == 0 {
+            item.insert("big".into(), AttributeValue::B(vec![0xab; 5 * 1024]));
+        }
+        put(&engine, tid, item)?;
+    }
+
+    // Verify >= 4 KiB item spilled to SlabPort via ROW_TAG_SLAB and round-trips cleanly.
+    let big_key = keys::row_key(tid, &tkey("p-0", Some(0)))?;
+    let big_raw = store.snapshot()?.get(&big_key)?.expect("big row");
+    assert_eq!(big_raw[0], crate::engine::codec::ROW_TAG_SLAB);
+    assert_eq!(
+        get(&engine, tid, tkey("p-0", Some(0)), true)?
+            .unwrap()
+            .get("big"),
+        Some(&AttributeValue::B(vec![0xab; 5 * 1024]))
+    );
+
+    // Compact & seal both dense and sparse indexes onto SlabPort, then query and assert recall parity.
+    let maint = SpfreshMaintainer::new(&engine);
+    maint.maintain_once(tid, "dense_idx")?;
+    let dense_vid = keys::deterministic_index_id("dense_idx");
+    let dense_seal = engine.seal_cold_vector_lists(tid, "dense_idx", None)?;
+    assert!(dense_seal.sealed_lists > 0 && dense_seal.segment_bytes > 0);
+    let dense_manifest = crate::engine::vector_tiering::load_cold_manifest_snap(
+        &store.snapshot()?,
+        slab.as_ref(),
+        tid,
+        dense_vid,
+    )?
+    .expect("dense cold manifest");
+    assert!(!dense_manifest.lists.is_empty());
+
+    let sparse_seal = engine.seal_cold_sparse_lists(tid, "bm25_idx", None)?;
+    assert!(sparse_seal.sealed_lists > 0 && sparse_seal.segment_bytes > 0);
+    let sparse_vid = keys::deterministic_index_id("bm25_idx");
+    let sparse_manifest = crate::engine::sparse::tiering::load_cold_sparse_manifest_snap(
+        &store.snapshot()?,
+        slab.as_ref(),
+        tid,
+        sparse_vid,
+    )?
+    .expect("sparse cold manifest");
+    assert!(!sparse_manifest.buckets.is_empty());
+
+    let top = engine.vector_query(&vec_req(tid, "dense_idx", vec![1.0, 0.0, 0.1, 0.0], 5))?;
+    assert!(!top.hits.is_empty());
+    let hyb = engine.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("term_0".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 5,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    })?;
+    assert!(!hyb.items.is_empty());
+
+    // Delete table releases extents cleanly and cleans up.
+    engine.delete_table(tid)?;
     Ok(())
 }

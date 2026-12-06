@@ -81,17 +81,19 @@ impl Drop for CachedSpfreshIndex {
 impl CachedSpfreshIndex {
     pub(super) fn open(
         snap: &Snapshot,
+        slab: &dyn contracts::slab::SlabPort,
         table_id: TableId,
         vidx_id: u32,
         gen_state: Arc<SpfreshIndexGeneration>,
-        cached_gen: u64,
-        store_generation: u64,
+        gens: (u64, u64),
         vector_perf: Arc<AtomicVectorPerfMetrics>,
     ) -> Result<Option<Self>> {
-        let Some(directory) = store_io::load_centroid_directory(snap, table_id, vidx_id)? else {
+        let (cached_gen, store_generation) = gens;
+        let Some(directory) = store_io::load_centroid_directory(snap, slab, table_id, vidx_id)?
+        else {
             return Ok(None);
         };
-        let cold_manifest = load_cold_manifest_snap(snap, table_id, vidx_id)?.map(Arc::new);
+        let cold_manifest = load_cold_manifest_snap(snap, slab, table_id, vidx_id)?.map(Arc::new);
         let maps = scan_spfresh_record_maps(snap, table_id, vidx_id)?;
         let initial_cap = nlist_hint(&maps.pk_index);
 
@@ -288,6 +290,7 @@ pub(crate) struct LoadedSearchList {
     pub(crate) raw_base_addr: Option<Address>,
     pub(crate) raw_byte_len: u32,
     pub(crate) is_cold: bool,
+    pub(crate) cold_raw_chunks: HashMap<usize, bytes::Bytes>,
 }
 
 #[cfg(test)]
@@ -302,9 +305,9 @@ mod tests {
             },
             vector_tiering::ColdListExtent,
         },
-        test_support::{dummy_stripe_manifest, temp_store, tkey},
+        test_support::{temp_store, tkey},
     };
-    use contracts::replication::SegmentId;
+    use contracts::slab::ExtentPtr;
     use model::CachePadded;
     use parking_lot::RwLock;
     use std::{collections::BTreeMap, time::Duration};
@@ -322,26 +325,21 @@ mod tests {
     }
     fn mk_idx(max: usize, cold: &[PostingListId]) -> Result<CachedSpfreshIndex> {
         let cold_manifest = (!cold.is_empty()).then(|| {
-            let seg = SegmentId([3u8; 16]);
             let lists = cold
                 .iter()
                 .map(|&l| {
                     (
                         l,
                         ColdListExtent {
-                            offset: 0,
-                            byte_len: 1,
-                            digest: [0; 32],
-                            raw_offset: 0,
-                            raw_byte_len: 0,
-                            raw_digest: [0; 32],
+                            posting_ptr: ExtentPtr::zero(1),
+                            raw_chunk_vecs: 8,
+                            raw_ptrs: Vec::new(),
                         },
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
             Arc::new(ColdVectorManifest {
-                segment_id: seg,
-                stripe_manifest: dummy_stripe_manifest(seg, 1, 1, &[1]),
+                manifest_epoch: 1,
                 lists,
             })
         });
@@ -475,13 +473,14 @@ mod tests {
             })?;
         }
         let snap2 = store.snapshot()?;
+        let slab = crate::engine::local_slab::shared_arc_for_store(&store);
         let opened = CachedSpfreshIndex::open(
             &snap2,
+            slab.as_ref(),
             tid,
             vidx,
             Arc::default(),
-            1,
-            snap2.generation(),
+            (1, snap2.generation()),
             Arc::default(),
         )?
         .unwrap();

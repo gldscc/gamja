@@ -76,19 +76,6 @@ impl Stats {
         add(&mut self.pruned_manifest_blocks, 1)
     }
 
-    pub(super) fn record_pruned_locator(&mut self) -> Result<()> {
-        add(&mut self.pruned_locators, 1)
-    }
-
-    pub(super) fn record_pruned_hash_entry(&mut self) -> Result<()> {
-        add(&mut self.pruned_hash_entries, 1)
-    }
-
-    pub(super) fn record_copied_chunk(&mut self, bytes: u64) -> Result<()> {
-        add(&mut self.copied_chunks, 1)?;
-        add(&mut self.copied_bytes, bytes)
-    }
-
     pub(super) fn record_output_row(&mut self) -> Result<()> {
         add(&mut self.output_rows, 1)
     }
@@ -102,31 +89,6 @@ pub(super) fn add(target: &mut u64, value: u64) -> Result<()> {
 }
 
 /// Prefix-scan all native blob `LOCATOR` rows in `source`, invoking `check` every `check_every`
-/// rows (when `check_every > 0`) and passing each decoded `(dataset, handle, locator)` to `visit`.
-pub(super) fn for_each_native_locator(
-    source: &Snapshot,
-    check_every: u64,
-    check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(model::DatasetId, u64, native::Locator) -> Result<()>,
-) -> Result<()> {
-    let prefix = native::kind_prefix(native::LOCATOR);
-    let mut rows = source.try_clone()?.export(Some(&prefix))?;
-    let mut seen = 0u64;
-    while let Some(row) = rows.next_row()? {
-        if check_every > 0 && seen.is_multiple_of(check_every) {
-            check()?;
-        }
-        seen += 1;
-        if !row.key().starts_with(&prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let location = native::Locator::decode(dataset, handle, row.value())?;
-        visit(dataset, handle, location)?;
-    }
-    Ok(())
-}
-
 /// Validate a root receipt against native blob stage/retired state and classify whether it retains
 /// its operation body (`Some`) or is a non-retaining [`crate::roots::RootReason::DecisionReplay`]
 /// entry (`None`).
@@ -275,9 +237,7 @@ fn collect_marked(
                 &source,
                 &mut offline_marks,
                 trace::TracePolicy {
-                    verify_payloads: true,
                     has_block_references: survey.block_references != 0,
-                    check_every: 0,
                     check: &|| Ok(()),
                 },
                 &mut stats,
@@ -315,10 +275,21 @@ fn collect_marked(
                 "insufficient empty extents for GC relocation and root rewrite".into(),
             ));
         }
-        let root = rewrite::run(&source, &marks, session.group(), candidate, &mut stats)?;
+        let mut pruned_extents = Vec::new();
+        let root = rewrite::run(
+            &source,
+            &marks,
+            session.group(),
+            candidate,
+            &mut stats,
+            &mut pruned_extents,
+        )?;
         drop(source);
         before_publish(session.group())?;
         stats.published_generation = session.group().commit(root.root())?;
+        for ptr in &pruned_extents {
+            let _ = pool.blob().slab().release_extent(ptr);
+        }
         stats.reclaimed_journal_segments = reclaim(session, &mut |address| {
             if trace_outcome.has_block_pins
                 && marks.get(&mark::pinned_block_segment(address))?.is_some()
@@ -374,7 +345,28 @@ pub(crate) fn visit_group_payloads_checked(
         }
         Ok(())
     })?;
-    volume::extent::visit_extent_refs_checked(reader, root, check, emit)
+    volume::extent::visit_extent_refs_checked(reader, root, check, emit)?;
+    let tree = volume::tree::Tree::new(root);
+    for prefix in [branch::keys::OVERLAY, branch::keys::OHIST] {
+        tree.visit_prefix_value_headers(reader, prefix, |key, _, inline| {
+            check()?;
+            let user_key = if prefix == branch::keys::OVERLAY {
+                branch::keys::decode_branch_overlay_key(key)?.1
+            } else {
+                branch::keys::decode_branch_ohist_key(key)?.1
+            };
+            if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
+                && let Some(val) = inline
+                && let branch::keys::OverlayHistoryEntry::Live(bytes) =
+                    branch::keys::decode_overlay_history_value(val)?
+            {
+                let ext = volume::extent::ExtentRef::decode(bytes)?;
+                emit(ext.address, ext.byte_len as usize)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

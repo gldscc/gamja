@@ -5,6 +5,7 @@ use contracts::{
     BlobPort,
     frames::{FrameCredit, FrameSink},
 };
+use model::{DatasetId, OperationId};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -160,54 +161,18 @@ fn owned_and_pinned_frames_retain_views_loans_and_reuse_buffers_until_drop() {
         }
 
         let mut cursor = blob.manifest(&receipt).unwrap();
-        let item = cursor.next_chunk().unwrap().unwrap();
-        let locator = cursor.locator(item.handle).unwrap();
+        let (_, ptr) = cursor.next_extent().unwrap().unwrap();
+        let ptr = ptr.unwrap();
         let scope = owned::Scope::new(
             store.reserve_memory(READ_BYTES).unwrap(),
             cursor.export.snapshot().try_clone().unwrap(),
             blob.inner.frame_reads.clone(),
         );
-        let _producer = owned::Producer(scope.clone());
-        let mut reader = owned::Reader::default();
-        let first = reader
-            .read(cursor.export.snapshot(), locator, scope.acquire())
-            .unwrap();
-        let (ptr, expected) = (first.as_ptr(), first.to_vec());
+        let first = owned::wrap_slab(blob.slab().get_extent(&ptr).unwrap(), scope.acquire());
+        assert_eq!(&first[..], &bytes[..ptr.raw_len as usize]);
         drop(first);
-        let second = reader
-            .read(cursor.export.snapshot(), locator, scope.acquire())
-            .unwrap();
-        assert_eq!((second.as_ptr(), &second[..]), (ptr, expected.as_slice()));
     }
     assert!(blob.frame_read_stats().peak_chunk_loans <= 2);
-
-    let raw = vec![7; 200000];
-    let mut tx = store.begin_write().unwrap();
-    let address = tx.append_bytes(&raw).unwrap();
-    tx.commit().unwrap();
-    let snapshot = store.snapshot().unwrap();
-    let location = Locator {
-        dataset_id: DatasetId(1),
-        handle: 1,
-        address,
-        stored_bytes: raw.len() as u32,
-        logical_bytes: raw.len() as u32,
-        codec: compression::RAW,
-        hash: ChunkId::from_bytes(&raw),
-    };
-    let (mut cr, mut ptr, mut growths) = (ChunkReader::default(), None, 0);
-    for _ in 0..8 {
-        let cap = cr.encoded.capacity();
-        let out = cr.read(&snapshot, location).unwrap();
-        assert_eq!(out, raw);
-        assert_eq!(ptr.get_or_insert(out.as_ptr()), &out.as_ptr());
-        growths += usize::from(cap != cr.encoded.capacity());
-        assert!(cr.encoded.capacity() <= model::cdc::MAX_BYTES);
-    }
-    assert_eq!(growths, 1);
-    let mut corrupt = location;
-    corrupt.hash = ChunkId([0; 32]);
-    assert!(cr.read(&snapshot, corrupt).is_err());
 }
 
 #[test]
@@ -288,10 +253,7 @@ fn frame_receipt_or_terminal_mismatch_and_canceled_sink_withhold_final_chunk_and
                     receipt.operation_id,
                     receipt.logical_bytes,
                 ),
-                &Block::encode(&[format::Item {
-                    handle: 1,
-                    length: 1,
-                }])?,
+                &Block::encode_extents(1, &[contracts::slab::ExtentPtr::ZERO_EXTENT])?,
             )
         })
         .unwrap();

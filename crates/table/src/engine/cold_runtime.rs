@@ -1,34 +1,36 @@
-//! Cold Tier 2 runtime subsystem: range-read port, S3-FIFO posting/sparse caches, and vector perf counters.
+//! Cold Tier 2 runtime subsystem: universal `SlabPort`, S3-FIFO posting/sparse caches, and vector perf counters.
 
-use crate::engine::vector_tiering::{
-    AtomicVectorPerfMetrics, ColdPostingCache, ColdSparseCache, ColdVectorTierPort,
-    DEFAULT_COLD_CACHE_BYTES,
+use crate::engine::{
+    local_slab::LocalDirSlabPort,
+    vector_tiering::{
+        AtomicVectorPerfMetrics, ColdPostingCache, ColdSparseCache, DEFAULT_COLD_CACHE_BYTES,
+    },
 };
-use contracts::table::TableId;
-use model::{Error, Result};
+use contracts::{slab::SlabPort, table::TableId};
 use std::sync::Arc;
+use volume::Store;
 
-/// Cohesive Cold Tier 2 runtime owned by [`crate::engine::TableEngine`].
+/// Cohesive Cold Tier 2 + `SlabPort` runtime owned by [`crate::engine::TableEngine`].
 #[derive(Clone)]
 pub(super) struct ColdTierRuntime {
-    cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
+    slab_port: Arc<dyn SlabPort>,
     cold_cache: Arc<ColdPostingCache>,
     cold_sparse_cache: Arc<ColdSparseCache>,
     vector_perf: Arc<AtomicVectorPerfMetrics>,
 }
 
 impl ColdTierRuntime {
-    pub(super) fn new() -> Self {
+    pub(super) fn with_store(store: &Store) -> Self {
         Self {
-            cold_tier: None,
+            slab_port: Arc::new(LocalDirSlabPort::open_for_store(store)),
             cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
             cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
             vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
         }
     }
 
-    pub(super) fn set_cold_tier(&mut self, tier: Arc<dyn ColdVectorTierPort>) {
-        self.cold_tier = Some(tier);
+    pub(super) fn set_slab_port(&mut self, slab_port: Arc<dyn SlabPort>) {
+        self.slab_port = slab_port;
     }
 
     pub(super) fn set_cold_cache_bytes(&mut self, max_bytes: usize) {
@@ -37,20 +39,13 @@ impl ColdTierRuntime {
     }
 
     #[inline]
-    pub(super) fn cold_tier(&self) -> Option<&Arc<dyn ColdVectorTierPort>> {
-        self.cold_tier.as_ref()
+    pub(super) fn slab_port(&self) -> &Arc<dyn SlabPort> {
+        &self.slab_port
     }
 
     #[inline]
-    pub(super) fn cold_tier_cloned(&self) -> Option<Arc<dyn ColdVectorTierPort>> {
-        self.cold_tier.clone()
-    }
-
-    #[inline]
-    pub(super) fn require_cold_tier(&self) -> Result<&dyn ColdVectorTierPort> {
-        self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
-            "cold vector tier port not configured on TableEngine".into(),
-        ))
+    pub(super) fn slab_port_cloned(&self) -> Arc<dyn SlabPort> {
+        Arc::clone(&self.slab_port)
     }
 
     #[inline]

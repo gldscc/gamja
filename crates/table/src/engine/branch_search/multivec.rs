@@ -106,7 +106,7 @@ impl QueryPlan for MultiVecPlan {
         prepared: &Self::Prepared<'_>,
         state: &mut Self::State,
     ) -> Result<()> {
-        let item = row.view.decode_row(row.snap, row.raw_val)?;
+        let item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
         state.total_rows += 1;
         if let Some(pred) = &prepared.v_pred {
             let attrs = extract_payload_attrs(&item, row.schema)?;

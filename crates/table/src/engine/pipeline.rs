@@ -58,9 +58,7 @@ pub(crate) fn check_condition(
     old_item: Option<&Item>,
     check: ConditionCheck,
 ) -> Result<()> {
-    let Some(c) = cond else {
-        return Ok(());
-    };
+    let Some(c) = cond else { return Ok(()) };
     if !c.eval_opt(old_item)? {
         return Err(TableConflict::Condition(check).into());
     }
@@ -69,10 +67,11 @@ pub(crate) fn check_condition(
 
 fn decode_and_project_row(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     raw: &[u8],
     proj: Option<&CompiledProjection>,
 ) -> Result<Item> {
-    let doc = decode_row_from_snapshot(snap, raw)?;
+    let doc = decode_row_from_snapshot(snap, slab, raw)?;
     match proj {
         Some(p) => p.apply(&doc),
         None => Ok(doc),
@@ -81,12 +80,13 @@ fn decode_and_project_row(
 
 fn load_projected_row(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     table_id: TableId,
     key: &TableKey,
     proj: Option<&CompiledProjection>,
 ) -> Result<Option<Item>> {
     let r_key = keys::row_key(table_id, key)?;
-    snap.get_with(&r_key, |raw| decode_and_project_row(snap, raw, proj))
+    snap.get_with(&r_key, |raw| decode_and_project_row(snap, slab, raw, proj))
 }
 
 fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
@@ -130,6 +130,7 @@ fn dedup_sorted_keys(keyed: &[(Vec<u8>, usize)]) -> (Vec<&[u8]>, Vec<std::ops::R
 
 fn visit_sorted_batch_chunk(
     snap: &Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     keys: &[&[u8]],
     spans: &[std::ops::Range<usize>],
     keyed: &[(Vec<u8>, usize)],
@@ -144,7 +145,7 @@ fn visit_sorted_batch_chunk(
             visited = rel_idx + 1;
             if let Some(raw) = opt_raw {
                 let item =
-                    decode_and_project_row(snap, raw, proj).inspect_err(|_| cb_err = true)?;
+                    decode_and_project_row(snap, slab, raw, proj).inspect_err(|_| cb_err = true)?;
                 let span = &spans[cursor + rel_idx];
                 store_projected_item(item, &keyed[span.start..span.end], results);
             }
@@ -160,7 +161,7 @@ fn visit_sorted_batch_chunk(
                     return res;
                 }
                 if let Some(item) = snap.get_with(keys[overflow_idx], |raw| {
-                    decode_and_project_row(snap, raw, proj)
+                    decode_and_project_row(snap, slab, raw, proj)
                 })? {
                     let span = &spans[overflow_idx];
                     store_projected_item(item, &keyed[span.start..span.end], results);
@@ -322,7 +323,13 @@ impl TableEngine {
 
         let snap = self.store.snapshot()?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
-        let item = load_projected_row(&snap, req.table_id, &req.key, proj.as_ref())?;
+        let item = load_projected_row(
+            &snap,
+            self.slab_port().as_ref(),
+            req.table_id,
+            &req.key,
+            proj.as_ref(),
+        )?;
         self.record_read(req.table_id);
         Ok(GetItemResp { item })
     }
@@ -504,6 +511,7 @@ impl TableEngine {
                 let offset = chunk_idx * chunk_cap;
                 visit_sorted_batch_chunk(
                     snap,
+                    self.slab_port().as_ref(),
                     key_chunk,
                     &spans[offset..offset + key_chunk.len()],
                     &keyed,
@@ -559,13 +567,11 @@ impl TableEngine {
         let commit_gen = self.store.generation()?;
         for table_ops in &req.tables {
             self.record_write(table_ops.table_id);
-            self.bridge.after_commit(
-                &WriteContext {
-                    table_id: table_ops.table_id,
-                    kind: WriteOpKind::BatchWrite,
-                },
-                commit_gen,
-            )?;
+            let ctx = WriteContext {
+                table_id: table_ops.table_id,
+                kind: WriteOpKind::BatchWrite,
+            };
+            self.bridge.after_commit(&ctx, commit_gen)?;
         }
         Ok(BatchWriteResp {
             unprocessed: Vec::new(),
@@ -592,21 +598,19 @@ impl TableEngine {
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
         seen_keys.insert(r_key);
         let (old_item, old_bytes) = load_existing_row(tx, table_id, &key)?;
-        if new_item.is_none() && old_item.is_none() {
+        if let (None, None) = (&new_item, &old_item) {
             return Ok(());
         }
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema,
-                partition_id: self.default_partition_id,
-                key: &key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
-                new_item,
-                timestamp_ms: now_ms,
-                emit_cdc: true,
-            },
-        )
+        let transition = ItemTransition {
+            schema,
+            partition_id: self.default_partition_id,
+            key: &key,
+            old_item: old_item.as_ref(),
+            old_logical_bytes: old_bytes,
+            new_item,
+            timestamp_ms: now_ms,
+            emit_cdc: true,
+        };
+        apply_item_transition(tx, transition)
     }
 }

@@ -16,6 +16,7 @@ use crate::{
 use branch::{View, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
+    slab::SlabPort,
     table::{
         HybridQueryReq, HybridQueryResp, Item, MultiVectorQueryReq, MultiVectorQueryResp,
         TableBranchContext, TableId, TableKey, TableSchema, VectorQueryReq, VectorQueryResp,
@@ -42,6 +43,7 @@ pub(super) struct PreparedBranchScan<P, S> {
 
 pub(super) struct RowVisitCtx<'a> {
     pub snap: &'a Snapshot,
+    pub slab: &'a dyn SlabPort,
     pub view: &'a View,
     pub schema: &'a TableSchema,
     pub key: TableKey,
@@ -140,6 +142,7 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
                 self.plan.visit_row(
                     RowVisitCtx {
                         snap: &snap,
+                        slab: engine.slab_port().as_ref(),
                         view: &view,
                         schema: &schema,
                         key,

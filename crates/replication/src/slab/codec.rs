@@ -245,6 +245,32 @@ impl PooledCompressor<'_> {
             .compress_to_buffer(source, &mut state.output)?;
         Ok(state.output.clone())
     }
+
+    pub fn encode_slice<'b>(&'b mut self, source: &'b [u8]) -> Result<(bool, &'b [u8])> {
+        let max_len = MAX_SLAB_CHUNK_BYTES as usize;
+        if source.len() > max_len {
+            return Err(Error::InvalidArgument(
+                "compression input exceeds MAX_SLAB_CHUNK_BYTES".into(),
+            ));
+        }
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::InvalidArgument("pooled compressor already returned".into()))?;
+        state.output.clear();
+        state
+            .output
+            .try_reserve_exact(zstd::zstd_safe::compress_bound(source.len()))
+            .map_err(|_| Error::ResourceExhausted("compression output allocation failed".into()))?;
+        state
+            .context
+            .compress_to_buffer(source, &mut state.output)?;
+        if state.output.len() < source.len() {
+            Ok((true, state.output.as_slice()))
+        } else {
+            Ok((false, source))
+        }
+    }
 }
 
 impl Drop for PooledCompressor<'_> {
@@ -262,19 +288,33 @@ pub struct PooledDecoder<'a> {
 
 impl PooledDecoder<'_> {
     pub fn decompress(&mut self, bytes: &[u8], logical_len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(logical_len);
+        self.decompress_into(bytes, logical_len, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn decompress_into(
+        &mut self,
+        bytes: &[u8],
+        logical_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let state = self
             .state
             .as_mut()
             .ok_or_else(|| Error::InvalidArgument("pooled decoder already returned".into()))?;
-        let mut out = Vec::with_capacity(logical_len);
+        out.clear();
+        out.try_reserve(logical_len).map_err(|_| {
+            Error::ResourceExhausted("decompression output allocation failed".into())
+        })?;
         let written = state
             .context
-            .decompress_to_buffer(bytes, &mut out)
+            .decompress_to_buffer(bytes, out)
             .map_err(|err| Error::Corruption(format!("invalid Zstd chunk: {err}").into()))?;
         if written != logical_len || out.len() != logical_len {
             return Err(Error::Corruption("decoded Zstd length mismatch".into()));
         }
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 //! Drain-only evacuation: preserve every logical row and copy only locators and `\x82ext/`
 //! extents on the removed member.
-use crate::{Pool, blob::gc as native};
+use crate::Pool;
 use branch::keys as br_keys;
 use model::{Error, Result};
 use replication::RebalanceThrottle;
@@ -117,24 +117,7 @@ pub fn remove_with_throttle(
                 continue;
             }
             let mut value: Option<Vec<u8>> = None;
-            if row.key().starts_with(&native::kind_prefix(native::LOCATOR)) {
-                let (dataset, handle) = native::decode_locator(row.key())?;
-                let mut locator = native::Locator::decode(dataset, handle, row.value())?;
-                if locator.address.device == device {
-                    let encoded = native::encoded_chunk(&source, locator)?;
-                    if let Some(throttle) = throttle {
-                        throttle.pace_checked(encoded.len() as u64, || {
-                            progress(stats.copied_bytes, total)
-                        })?;
-                    }
-                    locator.address = session.group().append_bytes(&encoded)?;
-                    stats.copied_chunks += 1;
-                    stats.copied_bytes += encoded.len() as u64;
-                    value = Some(locator.encode().to_vec());
-                    progress(stats.copied_bytes, total)?;
-                }
-            } else if let Some((mut ext, in_branch_overlay)) =
-                extract_extent_ref(row.key(), row.value())?
+            if let Some((mut ext, in_branch_overlay)) = extract_extent_ref(row.key(), row.value())?
                 && !volume::journal::is_segment_address(ext.address)
                 && ext.address.device == device
             {

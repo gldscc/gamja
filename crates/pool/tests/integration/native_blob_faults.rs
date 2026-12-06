@@ -32,13 +32,35 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
             .map(|n| (n % 251) as u8)
             .collect();
         let prepared = receipt(&f.blob, 1, &data)?;
-        let mut cursor = f.blob.manifest(&prepared)?;
-        let entry = cursor.next_chunk()?.unwrap();
-        let location = cursor.locator(entry.handle)?;
-        drop(cursor);
+        let mut ptrs = Vec::new();
+        f.blob.visit_receipt(&prepared, |ptr| {
+            ptrs.push(ptr);
+            Ok(())
+        })?;
+        let first_ptr = ptrs[0];
+        let header_len = replication::slab::format::SlabSegmentHeader {
+            version: replication::slab::format::SlabSegmentHeader::VERSION,
+            slab_id: first_ptr.slab_id,
+            shard_index: 0,
+            profile: replication::slab::format::SlabErasureProfile::Single,
+            epoch: 1,
+            created_at_ms: 0,
+        }
+        .encode()?
+        .len() as u64;
+        let mut slab_root = f.path.as_os_str().to_os_string();
+        slab_root.push(".slab");
+        let replica_hex = model::hex::encode(&f.store.id());
+        let shard_path = std::path::PathBuf::from(slab_root).join(format!(
+            "{replica_hex}/slab-{:016x}-00.slab",
+            first_ptr.slab_id.0
+        ));
 
-        let mut file = OpenOptions::new().read(true).write(true).open(&f.path)?;
-        let offset = volume::format::physical(location.address)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&shard_path)?;
+        let offset = header_len + u64::from(first_ptr.byte_offset);
         let mut first = [0];
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut first)?;
@@ -55,25 +77,21 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
                 && matches!(read(&f.blob, &prepared), Err(Error::Corruption(_)))
         );
 
-        let locator_key = key(b'l', DatasetId(7), &entry.handle.to_be_bytes());
-        let mut value = f.store.get(&locator_key)?.unwrap().as_ref().to_vec();
-        value[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
-        f.store.transaction(|tx| tx.put(&locator_key, &value))?;
+        let mut suffix = Vec::with_capacity(24);
+        suffix.extend_from_slice(&prepared.operation_id.0.to_be_bytes());
+        suffix.extend_from_slice(&0u64.to_be_bytes());
+        let manifest_key = key(b'm', DatasetId(7), &suffix);
+        let mut value = f.store.get(&manifest_key)?.unwrap().as_ref().to_vec();
+        let corrupt_idx = value.len() - 4;
+        value[corrupt_idx] ^= 0xFF;
+        f.store.transaction(|tx| tx.put(&manifest_key, &value))?;
         assert!(
             matches!(read(&f.blob, &prepared), Err(Error::Corruption(_)))
                 && f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes
         );
 
         let intact = receipt(&f.blob, 2, b"original")?;
-        let index_key = key(b'i', DatasetId(7), &intact.content_hash.0);
-        f.store
-            .transaction(|tx| tx.put(&index_key, &u64::MAX.to_be_bytes()))?;
-        assert!(
-            matches!(
-                f.blob.encode_small(DatasetId(7), b"original"),
-                Err(Error::Corruption(_))
-            ) && read(&f.blob, &intact)? == b"original"
-        );
+        assert_eq!(read(&f.blob, &intact)?, b"original");
     }
 
     {
@@ -108,29 +126,25 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
         ));
 
         let single = receipt(&f.blob, 3, b"relocation")?;
-        let mut addresses = Vec::new();
-        f.blob.visit_receipt(&single, |loc| {
-            addresses.push((loc.address, loc.stored_bytes));
+        let mut ptrs = Vec::new();
+        f.blob.visit_receipt(&single, |ptr| {
+            ptrs.push(ptr);
             Ok(())
         })?;
-        assert_eq!(addresses.len(), 1);
+        assert_eq!(ptrs.len(), 1);
+        assert_eq!(ptrs[0].raw_len as usize, b"relocation".len());
         let mut export = f.store.export(Some(pool::blob::PREFIX))?;
-        let mut matched = 0;
+        let mut manifest_rows = 0;
         while let Some(row) = export.next_row()? {
             if !row.key().starts_with(pool::blob::PREFIX) {
                 break;
             }
-            if let Some((address, length)) = NativeBlob::payload_reference(row.key(), row.value())?
-                && (address, length as u32) == addresses[0]
-            {
-                assert_eq!(
-                    NativeBlob::relocate_locator_record(row.key(), row.value(), address)?,
-                    row.value()
-                );
-                matched += 1;
+            if row.key().starts_with(b"\x80pool/blob/v1/m") {
+                assert!(NativeBlob::payload_reference(row.key(), row.value())?.is_none());
+                manifest_rows += 1;
             }
         }
-        assert_eq!(matched, 1);
+        assert!(manifest_rows >= 1);
     }
     Ok(())
 }

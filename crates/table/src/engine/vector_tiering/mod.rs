@@ -1,9 +1,8 @@
-//! Cold Tier 2 `LRC(12,2,2)` range-read tiering, bounded S3-FIFO posting cache,
+//! Cold Tier 2 `SlabPort` range-read tiering, bounded S3-FIFO posting cache,
 //! and lock-free atomic vector performance metrics.
 
 mod cache;
 pub(crate) mod codec;
-mod sealer;
 
 pub use cache::ColdPostingCache;
 pub(crate) use cache::{
@@ -11,19 +10,22 @@ pub(crate) use cache::{
     approx_sparse_bucket_mem_bytes,
 };
 pub use codec::{ColdListExtent, ColdVectorManifest};
-pub(crate) use sealer::{
-    ColdTierSealer, EncodedColdManifest, PreparedColdSegment, append_segment_blob,
-    run_cold_tier_seal,
-};
 
-use crate::engine::{TableEngine, codec::decode_raw_or_chunked_snap};
+use crate::{
+    engine::{
+        TableEngine, WriteContext, WriteOpKind,
+        codec::{decode_raw_or_slab, encode_raw_or_slab_owned_tx},
+        store_io,
+    },
+    keys,
+};
 use contracts::{
-    replication::{ErasureScheme, SegmentId, StripeManifest},
+    slab::{ExtentPtr, SlabPort},
     table::TableId,
 };
-use model::{Error, Result, ShardedCounter};
+use model::{Error, Result, ShardedCounter, io};
 use std::{
-    io::Write,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -35,25 +37,9 @@ use vector::{
 };
 use volume::Snapshot;
 
-/// Hexagonal port bridging `TableEngine` Cold Tier 2 `LRC(12,2,2)` sealing and direct
-/// sub-range reading without introducing a `pool` dependency into `crates/table`.
-pub trait ColdVectorTierPort: Send + Sync {
-    fn scheme(&self) -> ErasureScheme;
-    fn seal_segment(&self, segment_id: SegmentId, bytes: &[u8]) -> Result<StripeManifest>;
-    fn read_range_direct(
-        &self,
-        manifest: &StripeManifest,
-        offset: u64,
-        length: u64,
-        expected_digest: Option<[u8; 32]>,
-        output: &mut dyn Write,
-    ) -> Result<u64>;
-}
-
-/// Result summary returned by [`TableEngine::seal_cold_vector_lists`].
+/// Result summary returned by [`TableEngine::seal_cold_vector_lists`] and [`TableEngine::seal_cold_sparse_lists`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColdSealReport {
-    pub segment_id: Option<SegmentId>,
     pub sealed_lists: usize,
     pub segment_bytes: u64,
     pub deleted_hot_bytes: u64,
@@ -182,8 +168,45 @@ impl AtomicVectorPerfMetrics {
     }
 }
 
+pub(crate) struct SlabCommitGuard<'a> {
+    slab: &'a dyn SlabPort,
+    pub(crate) committed_ptrs: Vec<ExtentPtr>,
+    active: bool,
+}
+
+impl<'a> SlabCommitGuard<'a> {
+    pub(crate) fn new(slab: &'a dyn SlabPort) -> Self {
+        Self {
+            slab,
+            committed_ptrs: Vec::new(),
+            active: true,
+        }
+    }
+
+    pub(crate) fn put_chunk(&mut self, bytes: &[u8]) -> Result<ExtentPtr> {
+        let ptr = self.slab.put_chunk(bytes)?;
+        self.committed_ptrs.push(ptr);
+        Ok(ptr)
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SlabCommitGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            for ptr in self.committed_ptrs.drain(..) {
+                let _ = self.slab.release_extent(&ptr);
+            }
+        }
+    }
+}
+
 pub(crate) fn load_cold_manifest_snap(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
 ) -> Result<Option<ColdVectorManifest>> {
@@ -191,33 +214,180 @@ pub(crate) fn load_cold_manifest_snap(
     let Some(raw) = snap.get(&key)? else {
         return Ok(None);
     };
-    let bytes = decode_raw_or_chunked_snap(snap, &raw)?;
+    let bytes = decode_raw_or_slab(slab, &raw)?;
     ColdVectorManifest::decode(&bytes).map(Some)
 }
 
 pub(crate) fn load_full_cold_posting_list(
-    tier: &dyn ColdVectorTierPort,
+    slab: &dyn SlabPort,
     manifest: &ColdVectorManifest,
     list_id: PostingListId,
 ) -> Result<PostingList> {
     let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-    let mut buf = Vec::with_capacity(entry.byte_len as usize);
-    let _read = tier.read_range_direct(
-        &manifest.stripe_manifest,
-        entry.offset,
-        u64::from(entry.byte_len),
-        Some(entry.digest),
-        &mut buf,
-    )?;
-    if buf.len() != entry.byte_len as usize {
-        return Err(Error::corruption(
-            "Cold Tier 2 posting list range length mismatch",
-        ));
+    let bytes = slab.get_extent(&entry.posting_ptr)?;
+    let mut list = PostingList::decode(&bytes)?;
+    if list.raw_vecs.is_empty() && !entry.raw_ptrs.is_empty() {
+        let raw_chunks = slab.get_extents_parallel(&entry.raw_ptrs)?;
+        for chunk in raw_chunks {
+            list.raw_vecs.extend_from_slice(&chunk);
+        }
     }
-    PostingList::decode(&buf)
+    Ok(list)
 }
 
 impl TableEngine {
+    /// Seals selected (or all) hot SPFresh posting lists 1-pass directly into `SlabPort`,
+    /// persists [`ColdVectorManifest`] carrying `ExtentPtr`s, and atomically deletes hot extents.
+    pub fn seal_cold_vector_lists(
+        &self,
+        table_id: TableId,
+        index_name: &str,
+        list_ids: Option<&[PostingListId]>,
+    ) -> Result<ColdSealReport> {
+        io::with_class(io::Class::Background, || {
+            self.seal_cold_vector_lists_inner(table_id, index_name, list_ids)
+        })
+    }
+
+    fn seal_cold_vector_lists_inner(
+        &self,
+        table_id: TableId,
+        index_name: &str,
+        list_ids: Option<&[PostingListId]>,
+    ) -> Result<ColdSealReport> {
+        let schema = self.get_table_schema(table_id)?;
+        schema
+            .vector_indexes
+            .iter()
+            .find(|v| v.name == index_name)
+            .ok_or(Error::InvalidArgument("vector index not found".into()))?;
+        let vidx_id = keys::deterministic_index_id(index_name);
+        let _maint_guard = self.vector_maint_lock.lock();
+
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::VectorCompact,
+        };
+        self.bridge.before_write(&ctx)?;
+
+        let snap = self.store.snapshot()?;
+        let slab = self.slab_port().as_ref();
+        let existing_cold = load_cold_manifest_snap(&snap, slab, table_id, vidx_id)?;
+        let ext_prefix = keys::vec_list_extent_index_prefix(table_id, vidx_id)?;
+        let mut hot_lists = BTreeSet::new();
+        store_io::scan_snapshot_prefix(&snap, &ext_prefix, None, true, |k, _v| {
+            let list_id = model::binary::read_u32_be(
+                k.get(ext_prefix.len()..)
+                    .ok_or_else(|| Error::corruption("truncated vec list extent key"))?,
+            )?;
+            hot_lists.insert(list_id);
+            Ok(true)
+        })?;
+
+        let to_seal: Vec<PostingListId> = match list_ids {
+            Some(ids) => {
+                let mut selected = BTreeSet::new();
+                for &lid in ids {
+                    if hot_lists.contains(&lid) {
+                        selected.insert(lid);
+                    } else if !existing_cold
+                        .as_ref()
+                        .is_some_and(|c| c.lists.contains_key(&lid))
+                    {
+                        return Err(Error::NotFound);
+                    }
+                }
+                selected.into_iter().collect()
+            }
+            None => hot_lists.into_iter().collect(),
+        };
+        if to_seal.is_empty() {
+            return Ok(ColdSealReport {
+                sealed_lists: 0,
+                segment_bytes: 0,
+                deleted_hot_bytes: 0,
+            });
+        }
+
+        let mut lists = existing_cold
+            .as_ref()
+            .map_or_else(BTreeMap::new, |c| c.lists.clone());
+        let mut slab_guard = SlabCommitGuard::new(slab);
+        let mut sealed_bytes = 0u64;
+        let mut replaced_ptrs = Vec::new();
+
+        const RAW_VECS_PER_SLAB_CHUNK: usize = 2;
+        for &lid in &to_seal {
+            let list = store_io::load_posting_list(&snap, table_id, vidx_id, lid)?;
+            let encoded_codes = list.encode()?;
+            let mut raw_ptrs = Vec::new();
+            let raw_chunk_vecs = RAW_VECS_PER_SLAB_CHUNK as u32;
+            if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
+                let raw_stride = list.raw_vecs.len() / list.record_ids.len();
+                let chunk_bytes = (RAW_VECS_PER_SLAB_CHUNK * raw_stride).max(raw_stride);
+                for slice in list.raw_vecs.chunks(chunk_bytes) {
+                    sealed_bytes = sealed_bytes.saturating_add(slice.len() as u64);
+                    raw_ptrs.push(slab_guard.put_chunk(slice)?);
+                }
+            }
+            sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
+            let posting_ptr = slab_guard.put_chunk(&encoded_codes)?;
+            if let Some(prev) = lists.insert(
+                lid,
+                ColdListExtent {
+                    posting_ptr,
+                    raw_chunk_vecs,
+                    raw_ptrs,
+                },
+            ) {
+                replaced_ptrs.push(prev.posting_ptr);
+                replaced_ptrs.extend(prev.raw_ptrs);
+            }
+        }
+        drop(snap);
+
+        let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
+        let cold_key = ColdVectorManifest::meta_key(table_id, vidx_id)?;
+        let encoded_manifest = ColdVectorManifest {
+            manifest_epoch: next_epoch,
+            lists,
+        }
+        .encode()?;
+        let sealed_lists = to_seal.len();
+        let mut deleted_hot_bytes = 0u64;
+
+        self.execute_write_tx(table_id, &ctx, |tx| {
+            let old_raw = tx.get(&cold_key)?;
+            let stored = encode_raw_or_slab_owned_tx(tx, encoded_manifest, old_raw.as_deref())?;
+            tx.put_owned(cold_key, stored)?;
+            for &lid in &to_seal {
+                deleted_hot_bytes = deleted_hot_bytes
+                    .saturating_add(store_io::delete_posting_list(tx, table_id, vidx_id, lid)?);
+            }
+            for ptr in replaced_ptrs {
+                tx.schedule_slab_release(ptr);
+            }
+            Ok(())
+        })?;
+
+        slab_guard.disarm();
+        let post_gen = self.store.generation()?;
+        self.invalidate_spfresh_index(table_id, vidx_id);
+        let perf = self.cold_runtime.perf();
+        perf.cold_lrc_segment_bytes
+            .store(sealed_bytes, Ordering::Relaxed);
+        if deleted_hot_bytes > 0 {
+            perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
+        }
+        self.bridge.after_commit(&ctx, post_gen)?;
+
+        Ok(ColdSealReport {
+            sealed_lists,
+            segment_bytes: sealed_bytes,
+            deleted_hot_bytes,
+        })
+    }
+
     pub(crate) fn load_cold_posting_list(
         &self,
         table_id: TableId,
@@ -226,8 +396,7 @@ impl TableEngine {
         list_id: PostingListId,
     ) -> Result<Arc<PostingList>> {
         let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-        let version = manifest.stripe_manifest.manifest_epoch;
-        let cache_key = (table_id, vidx_id, list_id, version);
+        let cache_key = (table_id, vidx_id, list_id, manifest.manifest_epoch);
         let perf = self.cold_runtime.perf();
         if let Some(hit) = self.cold_runtime.cold_cache().get(&cache_key) {
             perf.cold_cache_hits_total.inc();
@@ -235,22 +404,9 @@ impl TableEngine {
         }
 
         perf.cold_cache_misses_total.inc();
-        let tier = self.cold_runtime.require_cold_tier()?;
-        let mut buf = Vec::with_capacity(entry.byte_len as usize);
-        let fetched = tier.read_range_direct(
-            &manifest.stripe_manifest,
-            entry.offset,
-            u64::from(entry.byte_len),
-            Some(entry.digest),
-            &mut buf,
-        )?;
-        perf.cold_lrc_range_bytes_total.add(fetched);
-        if buf.len() != entry.byte_len as usize {
-            return Err(Error::corruption(
-                "Cold Tier 2 posting list range length mismatch",
-            ));
-        }
-        let mut list = PostingList::decode(&buf)?;
+        let bytes = self.slab_port().get_extent(&entry.posting_ptr)?;
+        perf.cold_lrc_range_bytes_total.add(bytes.len() as u64);
+        let mut list = PostingList::decode(&bytes)?;
         list.raw_vecs.clear();
         list.raw_vecs.shrink_to_fit();
         let approx = approx_posting_list_mem_bytes(&list);
@@ -266,67 +422,69 @@ impl TableEngine {
         manifest: &ColdVectorManifest,
         raw_encoding: RawEncoding,
         dim: usize,
-        targets: &[(usize, PostingListId, usize)], // (out_idx, list_id, slot)
+        meta: &mut std::collections::HashMap<
+            PostingListId,
+            crate::engine::vector_search::LoadedSearchList,
+        >,
+        targets: &[(usize, PostingListId, usize)],
         out_f32: &mut [f32],
     ) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
         }
-        let tier = self.cold_runtime.require_cold_tier()?;
         let raw_stride = raw_encoding.bytes_per_vec(dim);
-
-        // Targets arrive sorted by (list_id, slot); coalesce contiguous spans per list.
-        let mut i = 0usize;
-        let mut span_buf = Vec::new();
-        while i < targets.len() {
-            let (first_out_idx, list_id, first_slot) = targets[i];
+        let mut missing_keys: Vec<(PostingListId, usize)> = Vec::new();
+        let mut ptrs = Vec::new();
+        for &(_, list_id, slot) in targets {
             let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
-            let mut end_slot = first_slot + 1;
-            let mut j = i + 1;
-            while j < targets.len() && targets[j].1 == list_id && targets[j].2 == end_slot {
-                end_slot += 1;
-                j += 1;
+            let chunk_vecs = usize::try_from(entry.raw_chunk_vecs.max(1)).unwrap_or(1);
+            let sub_idx = slot / chunk_vecs;
+            let already_loaded = meta
+                .get(&list_id)
+                .is_some_and(|e| e.cold_raw_chunks.contains_key(&sub_idx));
+            if !already_loaded && !missing_keys.contains(&(list_id, sub_idx)) {
+                let raw_ptr = entry.raw_ptrs.get(sub_idx).ok_or_else(|| {
+                    Error::corruption("cold raw vector chunk missing for posting list")
+                })?;
+                missing_keys.push((list_id, sub_idx));
+                ptrs.push(*raw_ptr);
             }
-            let end_byte = end_slot
-                .checked_mul(raw_stride)
-                .ok_or_else(|| Error::corruption("cold raw vector span overflow"))?;
-            if end_byte > entry.raw_byte_len as usize {
-                return Err(Error::corruption("cold raw vector slot out of bounds"));
-            }
-            let span_offset = entry.raw_offset + (first_slot * raw_stride) as u64;
-            let span_len = (end_slot - first_slot) * raw_stride;
-            span_buf.clear();
-            span_buf.reserve(span_len);
-            let fetched = tier.read_range_direct(
-                &manifest.stripe_manifest,
-                span_offset,
-                span_len as u64,
-                None,
-                &mut span_buf,
-            )?;
+        }
+        if !ptrs.is_empty() {
+            let raw_chunks = self.slab_port().get_extents_parallel(&ptrs)?;
+            let total_bytes: u64 = raw_chunks.iter().map(|b| b.len() as u64).sum();
             self.cold_runtime
                 .perf()
                 .cold_lrc_range_bytes_total
-                .add(fetched);
-            if span_buf.len() != span_len {
-                return Err(Error::corruption(
-                    "Cold Tier 2 raw vector range length mismatch",
-                ));
+                .add(total_bytes);
+            for ((list_id, sub_idx), chunk) in missing_keys.into_iter().zip(raw_chunks) {
+                if let Some(entry) = meta.get_mut(&list_id) {
+                    entry.cold_raw_chunks.insert(sub_idx, chunk);
+                }
             }
-            for k in 0..(j - i) {
-                let out_idx = if k == 0 {
-                    first_out_idx
-                } else {
-                    targets[i + k].0
-                };
-                let raw_slice = &span_buf[k * raw_stride..(k + 1) * raw_stride];
-                decode_raw_slice_to_f32(
-                    raw_encoding,
-                    raw_slice,
-                    &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
-                );
-            }
-            i = j;
+        }
+
+        for &(out_idx, list_id, slot) in targets {
+            let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
+            let chunk_vecs = usize::try_from(entry.raw_chunk_vecs.max(1)).unwrap_or(1);
+            let sub_idx = slot / chunk_vecs;
+            let local_slot = slot % chunk_vecs;
+            let raw_buf = meta
+                .get(&list_id)
+                .and_then(|e| e.cold_raw_chunks.get(&sub_idx).map(bytes::Bytes::as_ref))
+                .ok_or(Error::NotFound)?;
+            let start = local_slot
+                .checked_mul(raw_stride)
+                .ok_or_else(|| Error::corruption("cold raw vector slot overflow"))?;
+            let end = start
+                .checked_add(raw_stride)
+                .filter(|&e| e <= raw_buf.len())
+                .ok_or_else(|| Error::corruption("cold raw vector slot out of bounds"))?;
+            decode_raw_slice_to_f32(
+                raw_encoding,
+                &raw_buf[start..end],
+                &mut out_f32[out_idx * dim..(out_idx + 1) * dim],
+            );
         }
         Ok(())
     }

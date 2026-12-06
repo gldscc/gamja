@@ -338,7 +338,25 @@ fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted
     ));
     let rep = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
         .run_once(OnlineGcRequest::default())?;
-    assert!(rep.ran && rep.reclaimed_bytes >= 2 * volume::SEGMENT_BYTES);
+    assert!(rep.ran);
+    assert!(matches!(
+        pool.blob().read_range(
+            &base_receipt,
+            0,
+            base_receipt.logical_bytes,
+            &mut Vec::new()
+        ),
+        Err(model::Error::NotFound)
+    ));
+    assert!(matches!(
+        pool.blob().read_range(
+            &branch_receipt,
+            0,
+            branch_receipt.logical_bytes,
+            &mut Vec::new()
+        ),
+        Err(model::Error::NotFound)
+    ));
     Ok(())
 }
 

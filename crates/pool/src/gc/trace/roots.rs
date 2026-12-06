@@ -1,11 +1,9 @@
-use super::super::mark::{self as gc_mark, MarkTable};
+use super::super::mark::MarkTable;
 use super::super::*;
 use super::mark::{mark_block_pin, mark_extent, mark_operation, mark_root_receipt};
 
 pub(crate) struct TracePolicy<'a> {
-    pub verify_payloads: bool,
     pub has_block_references: bool,
-    pub check_every: u64,
     pub check: &'a dyn Fn() -> Result<()>,
 }
 
@@ -20,37 +18,51 @@ pub(crate) fn live_set(
     policy: TracePolicy<'_>,
     stats: &mut Stats,
 ) -> Result<TraceOutcome> {
-    // 1. Accumulate total indexed payload bytes per segment across all locators.
-    for_each_native_locator(
-        source,
-        policy.check_every,
-        policy.check,
-        |_, _, location| {
-            let key = gc_mark::segment_total(location.address);
-            let total = if volume::journal::is_segment_address(location.address) {
-                if let Some(total) = marks.get_mark(&key)? {
-                    total
-                } else {
-                    let size = source.journal_segment_bytes(location.address)?;
-                    marks.add_mark(&key, size)?
-                }
-            } else {
-                marks.add_mark(&key, u64::from(location.stored_bytes))?
-            };
-            if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                return Err(Error::corruption(
-                    "indexed payload bytes exceed segment capacity",
-                ));
-            }
-            Ok(())
-        },
-    )?;
-
-    // 2. Trace all authoritative live receipts (Objects, Files, Protocol state, Branches, WORM).
+    // 1. Trace all authoritative live receipts (Objects, Files, Protocol state, Branches, WORM).
     crate::roots::visit_live_receipts(source, &mut |root| {
         (policy.check)()?;
         mark_root_receipt(source, marks, root, &policy, stats)
     })?;
+
+    // 2b. Retain committed slab-backed base stages created at or before active branch/WORM pins.
+    let branch_pin = crate::branch::max_active_pin_generation(source)?;
+    let worm_pin = crate::backup::max_worm_pin_generation(source)?;
+    let max_pin_gen = match (branch_pin, worm_pin) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(pin_gen) = max_pin_gen {
+        let stage_prefix = native::kind_prefix(native::STAGE);
+        if source.may_contain_prefix(&stage_prefix) {
+            let mut pinned_scan = source.try_clone()?.export(Some(&stage_prefix))?;
+            while let Some(row) = pinned_scan.next_row()? {
+                (policy.check)()?;
+                if !row.key().starts_with(&stage_prefix) {
+                    break;
+                }
+                let (dataset, id) = native::decode_stage(row.key())?;
+                let stage = native::Stage::decode(row.value())?;
+                if stage.kind != native::StageKind::Committed
+                    || stage.logical == 0
+                    || native::retired(source, dataset, id)?.is_some()
+                {
+                    continue;
+                }
+                let body = stage.manifest_id(id);
+                let first_key = native::manifest_prefix(dataset, body);
+                let mut mscan = source.try_clone()?.export(Some(&first_key))?;
+                if let Some(mrow) = mscan.next_row()?
+                    && mrow.key().starts_with(&first_key)
+                    && let Ok(block) = native::Block::decode(mrow.value())
+                    && block.store_generation != 0
+                    && block.store_generation <= pin_gen
+                {
+                    mark_operation(source, marks, dataset, id, &stage, &policy, stats)?;
+                }
+            }
+        }
+    }
 
     // 3. Retain in-flight Pending & Prepared blob stages.
     let stage_prefix = native::kind_prefix(native::STAGE);

@@ -125,20 +125,13 @@ fn survey_native_row(
                 }
             }
         }
-        native::LOCATOR => {
-            if strict {
-                let (dataset, handle) = native::decode_locator(key)?;
-                native::Locator::decode(dataset, handle, value)?;
-            }
-            add(&mut survey.locators, 1)?;
-        }
-        native::INDEX if strict => {
-            native::decode_index_key(key)?;
-            native::handle(value)?;
-        }
         native::MANIFEST if strict => {
             native::decode_manifest_key(key)?;
-            native::Block::decode(value)?;
+            let block = native::Block::decode(value)?;
+            add(&mut survey.locators, block.ptrs.len() as u64)?;
+        }
+        native::MANIFEST => {
+            add(&mut survey.locators, 16)?;
         }
         b'v' if strict => {
             if key.len() != native::PREFIX.len() + 1 || value != native::SCHEMA {
@@ -149,12 +142,6 @@ fn survey_native_row(
             if key.len() != native::PREFIX.len() + 1 || value.len() != 16 {
                 return Err(Error::corruption("invalid native operation counter"));
             }
-        }
-        b'h' if strict => {
-            if key.len() != native::PREFIX.len() + 9 {
-                return Err(Error::corruption("invalid native handle counter key"));
-            }
-            native::handle(value)?;
         }
         _ if strict => {
             return Err(Error::corruption(

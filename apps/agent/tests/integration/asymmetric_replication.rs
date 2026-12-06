@@ -777,6 +777,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let primary = AgentNode::start(fixes[0].config.clone()).unwrap();
     let maddr = primary.metrics_addr().unwrap();
 
+    let seg_payload = pat(160 * 1024 + 23, 0x6d);
     ObjectClient::with_config(ClientConfig::new(a[0], TOK), 1)
         .unwrap()
         .with_scope("user")
@@ -784,12 +785,27 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         .put_object_bytes(
             DatasetId(10),
             "auto.bin",
-            &pat(160 * 1024 + 23, 0x6d),
+            &seg_payload,
             ObjectCondition::Missing,
             &[],
         )
         .unwrap();
     let rt1 = primary.pool_runtime().unwrap();
+    rt1.pool()
+        .raw_store()
+        .transaction(|tx| {
+            let addr = tx.append_bytes(&seg_payload)?;
+            let ext = volume::extent::ExtentRef {
+                address: addr,
+                byte_len: seg_payload.len() as u32,
+                flags: 1,
+            };
+            let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
+            k.extend_from_slice(b"auto-seal-seg");
+            tx.put(&k, &ext.encode())?;
+            Ok(())
+        })
+        .unwrap();
     while rt1.checkpoint(rt1.checkpoint_batch_limit()).unwrap() != 0 {}
     drop(rt1);
     let store1 = primary.raw_store().unwrap();

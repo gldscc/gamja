@@ -50,6 +50,7 @@ impl TableEngine {
                     raw_base_addr: None,
                     raw_byte_len: 0,
                     is_cold: true,
+                    cold_raw_chunks: HashMap::new(),
                 },
             );
             return Ok(list);
@@ -62,6 +63,7 @@ impl TableEngine {
                 raw_base_addr: entry.raw_base_addr,
                 raw_byte_len: entry.raw_byte_len,
                 is_cold: false,
+                cold_raw_chunks: HashMap::new(),
             },
         );
         Ok(entry.list)
@@ -71,7 +73,7 @@ impl TableEngine {
         &self,
         snap: &Snapshot,
         cached: &CachedSpfreshIndex,
-        meta: &HashMap<PostingListId, LoadedSearchList>,
+        meta: &mut HashMap<PostingListId, LoadedSearchList>,
         targets: &[(PostingListId, usize, VectorRecordId)],
         out_f32: &mut [f32],
     ) -> Result<()> {
@@ -133,7 +135,14 @@ impl TableEngine {
         if !cold_targets.is_empty() {
             let cold_manifest = cached.cold_manifest.as_ref().ok_or(Error::NotFound)?;
             cold_targets.sort_unstable_by_key(|&(_, list_id, slot)| (list_id, slot));
-            self.fetch_cold_raw_vectors(cold_manifest, raw_encoding, dim, &cold_targets, out_f32)?;
+            self.fetch_cold_raw_vectors(
+                cold_manifest,
+                raw_encoding,
+                dim,
+                meta,
+                &cold_targets,
+                out_f32,
+            )?;
         }
 
         Ok(())
@@ -441,13 +450,14 @@ mod tests {
             Ok(())
         })?;
         let snap1 = store.snapshot()?;
+        let slab = crate::engine::local_slab::shared_arc_for_store(&store);
         let cached = CachedSpfreshIndex::open(
             &snap1,
+            slab.as_ref(),
             tid,
             vidx,
             Arc::default(),
-            1,
-            snap1.generation(),
+            (1, snap1.generation()),
             Arc::default(),
         )?
         .expect("cached index");
