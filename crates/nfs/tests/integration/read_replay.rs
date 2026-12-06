@@ -37,7 +37,6 @@ fn read_data(bytes: &[u8]) -> Vec<u8> {
 }
 
 struct Fix {
-    _dir: tempfile::TempDir,
     fs: Arc<MemoryFs>,
     inode: u64,
     srv: nfs::RunningServer,
@@ -47,7 +46,6 @@ struct Fix {
     open: nfs_v4::Stateid4,
 }
 fn fixture() -> Fix {
-    let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let sa = FileSetAttributes {
         mode: Some(0o666),
@@ -55,7 +53,7 @@ fn fixture() -> Fix {
     };
     let inode = fs.create(1, "file", FileKind::File, &sa, None).unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
-    let mut cfg = Config::new(dir.path().join("state"));
+    let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
     cfg.max_record_bytes = cfg.max_reply_bytes;
     let srv = start_srv(fs.clone(), cfg);
@@ -63,7 +61,6 @@ fn fixture() -> Fix {
     let (root, id) = (c.root(), c.identity(b"client"));
     let (file, open) = open_existing(&mut c, &root, id, "file", b"owner");
     Fix {
-        _dir: dir,
         fs,
         inode,
         srv,
@@ -77,7 +74,6 @@ fn fixture() -> Fix {
 #[test]
 fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     let Fix {
-        _dir,
         fs,
         inode,
         srv,
@@ -185,7 +181,6 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
         mut c,
         file,
         open,
-        _dir,
         ..
     } = fixture();
     fs.pinned_reads.store(true, Ordering::Release);
@@ -223,7 +218,6 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
         mut c,
         file,
         open,
-        _dir,
         ..
     } = fixture();
     let gate = Arc::new(WriteGate::default());
@@ -258,7 +252,6 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
 
     // 3. Ready reads overlap while keeping the following WRITE and subsequent READ in order.
     let Fix {
-        _dir,
         fs,
         inode,
         srv,

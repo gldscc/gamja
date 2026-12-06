@@ -13,13 +13,6 @@ pub(crate) trait KvWriteOps {
     fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch>;
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value>;
     fn write_budget(&self) -> (WriteCost, WriteCost);
-    fn can_reuse_snapshot(
-        &self,
-        store: &volume::Store,
-        generation: u64,
-        root: Option<volume::Address>,
-        namespace: &[u8],
-    ) -> bool;
 }
 
 impl KvWriteOps for OverlayWriter<'_> {
@@ -45,20 +38,6 @@ impl KvWriteOps for OverlayWriter<'_> {
 
     fn write_budget(&self) -> (WriteCost, WriteCost) {
         (self.write_cost(), self.write_limit())
-    }
-
-    fn can_reuse_snapshot(
-        &self,
-        store: &volume::Store,
-        generation: u64,
-        root: Option<volume::Address>,
-        namespace: &[u8],
-    ) -> bool {
-        let snapshot = self.snapshot();
-        snapshot.belongs_to(store)
-            && snapshot.generation() == generation
-            && snapshot.root() == root
-            && !self.has_pending_prefix(namespace)
     }
 }
 
@@ -90,19 +69,6 @@ impl KvWriteOps for volume::Transaction<'_> {
 
     fn write_budget(&self) -> (WriteCost, WriteCost) {
         (self.write_cost(), self.limits().write_limit())
-    }
-
-    fn can_reuse_snapshot(
-        &self,
-        store: &volume::Store,
-        generation: u64,
-        root: Option<volume::Address>,
-        namespace: &[u8],
-    ) -> bool {
-        self.belongs_to(store)
-            && self.generation() == generation
-            && self.root() == root
-            && !self.has_pending_prefix(namespace)
     }
 }
 

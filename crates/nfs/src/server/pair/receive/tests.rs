@@ -36,7 +36,9 @@ fn ready(s: &TcpStream, len: usize) {
     }
 }
 fn cfg() -> Config {
-    Config::new(std::path::PathBuf::new())
+    Config::with_state_store(std::sync::Arc::new(
+        crate::server::pair::tests::support::MemoryStateStore::default(),
+    ))
 }
 
 #[test]

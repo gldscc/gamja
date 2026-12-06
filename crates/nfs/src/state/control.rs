@@ -1,6 +1,5 @@
-use super::{HandoffToken, persistence};
 use crate::wire::*;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 pub(super) fn validate_limits(clients: usize, states: usize, lease: Duration) -> Result<()> {
     if clients == 0 || clients > 1024 || states == 0 || states > 8192 || lease.is_zero() {
@@ -27,38 +26,6 @@ pub(super) struct Control {
     pub(super) owner: [u8; 16],
     pub(super) frozen: Option<[u8; 16]>,
     pub(super) identities: BTreeSet<[u8; 32]>,
-}
-
-/// Carry the filehandle signing identity and boot epoch to an offline successor.
-/// Existing client and lock state belongs to a planned handoff, not a cold move.
-pub fn copy_cold_identity(
-    source: Arc<dyn contracts::StateStore>,
-    target: Arc<dyn contracts::StateStore>,
-    export: [u8; 16],
-) -> Result<()> {
-    let source = persistence::Persistence::native(source, export);
-    let target = persistence::Persistence::native(target, export);
-    let incoming = source.load_control()?;
-    let existing = target.load_control()?;
-    let Some(incoming) = incoming else {
-        return if existing.is_none() {
-            Ok(())
-        } else {
-            Err(NfsError(STALE_CLIENTID))
-        };
-    };
-    let mut control = Control::decode(&incoming, export)?;
-    if control.frozen.is_some() {
-        return Err(NfsError(DELAY));
-    }
-    control.identities.clear();
-    control.sequence = 0;
-    let record = control.encode()?;
-    match existing {
-        None => target.replace_control(&record),
-        Some(existing) if existing.as_ref() == record => Ok(()),
-        Some(_) => Err(NfsError(STALE_CLIENTID)),
-    }
 }
 
 impl Control {
@@ -95,9 +62,7 @@ impl Control {
         }
         let mut input = Decoder::new(&bytes[..bytes.len() - 32]);
         let magic = input.fixed(8)?;
-        if magic != model::binary::Magic::NfsControlV1.as_bytes()
-            && magic != model::binary::Magic::NfsControlV2.as_bytes()
-        {
+        if magic != model::binary::Magic::NfsControlV2.as_bytes() {
             return Err(NfsError(SERVERFAULT));
         }
         if input.fixed(16)? != export {
@@ -105,18 +70,14 @@ impl Control {
         }
         let secret = input.array()?;
         let epoch = input.u32()?;
-        let (sequence, owner, frozen) = if magic == model::binary::Magic::NfsControlV2.as_bytes() {
-            let sequence = input.u64()?;
-            let owner = input.array()?;
-            let present = input.bool()?;
-            let token = input.array()?;
-            if !present && token != [0; 16] {
-                return Err(NfsError(SERVERFAULT));
-            }
-            (sequence, owner, if present { Some(token) } else { None })
-        } else {
-            (0, [0; 16], None)
-        };
+        let sequence = input.u64()?;
+        let owner = input.array()?;
+        let present = input.bool()?;
+        let token = input.array()?;
+        if !present && token != [0; 16] {
+            return Err(NfsError(SERVERFAULT));
+        }
+        let frozen = if present { Some(token) } else { None };
         let count = input.u32()? as usize;
         if count > 2048 || count.checked_mul(32).is_none_or(|n| n > input.remaining()) {
             return Err(NfsError(SERVERFAULT));
@@ -140,46 +101,41 @@ impl Control {
     }
 }
 
-/// Check an owner-private saved transfer before deciding between warm resume and crash grace.
-pub fn pending_handoff(
-    store: Arc<dyn contracts::StateStore>,
-    token: &HandoffToken,
-) -> Result<bool> {
-    let persistence = persistence::Persistence::native(store, token.export);
-    let Some(control) = persistence.load_control()? else {
-        return Err(NfsError(STALE_CLIENTID));
-    };
-    let control = Control::decode(&control, token.export)?;
-    let Some(id) = control.frozen else {
-        return Ok(false);
-    };
-    if id != token.id {
-        return Err(NfsError(STALE_CLIENTID));
-    }
-    let bytes = persistence.load_handoff(id)?.ok_or(NfsError(SERVERFAULT))?;
-    if blake3::hash(&bytes).as_bytes() != &token.digest {
-        return Err(NfsError(SERVERFAULT));
-    }
-    Ok(true)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Recover a planned transfer token from the authoritative raw protocol records after host restart.
-pub fn frozen_handoff(
-    store: Arc<dyn contracts::StateStore>,
-    export: [u8; 16],
-) -> Result<Option<HandoffToken>> {
-    let persistence = persistence::Persistence::native(store, export);
-    let Some(bytes) = persistence.load_control()? else {
-        return Ok(None);
-    };
-    let control = Control::decode(&bytes, export)?;
-    let Some(id) = control.frozen else {
-        return Ok(None);
-    };
-    let bytes = persistence.load_handoff(id)?.ok_or(NfsError(SERVERFAULT))?;
-    Ok(Some(HandoffToken {
-        export,
-        id,
-        digest: *blake3::hash(&bytes).as_bytes(),
-    }))
+    #[test]
+    fn control_decode_roundtrips_v2_and_rejects_v1_gamjan01() {
+        let export = [0x11; 16];
+        let secret = [0x22; 32];
+        let control = Control {
+            export,
+            secret,
+            epoch: 7,
+            sequence: 3,
+            owner: [0x33; 16],
+            frozen: Some([0x44; 16]),
+            identities: BTreeSet::from([[0x55; 32]]),
+        };
+        let encoded = control.encode().unwrap();
+        let decoded = Control::decode(&encoded, export).unwrap();
+        assert_eq!(decoded.epoch, 7);
+        assert_eq!(decoded.sequence, 3);
+        assert_eq!(decoded.frozen, Some([0x44; 16]));
+        assert_eq!(decoded.identities, control.identities);
+
+        let mut v1 = Encoder::default();
+        v1.fixed(b"GAMJAN01");
+        v1.fixed(&export);
+        v1.fixed(&secret);
+        v1.u32(7);
+        v1.u32(0);
+        let sum = blake3::hash(&v1.bytes);
+        v1.fixed(sum.as_bytes());
+        assert_eq!(
+            Control::decode(&v1.bytes, export).err(),
+            Some(NfsError(SERVERFAULT))
+        );
+    }
 }

@@ -1,7 +1,7 @@
 use super::{
     ports::{
         ComposedFilesPort, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-        FilesReadIoPort, FilesReadOnlyPort, FilesWriteIoPort, SegregatedFilesPort,
+        FilesReadIoPort, FilesWriteIoPort, SegregatedFilesPort,
     },
     *,
 };
@@ -351,7 +351,7 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
         crate::delegate_files_read_io_port!(self => guard self.check() => self.inner; all);
     }
 
-    fn inspect_ro(port: &dyn FilesReadOnlyPort) -> (u64, Vec<u8>) {
+    fn inspect_ro<P: FilesNamespaceReadPort + FilesReadIoPort>(port: &P) -> (u64, Vec<u8>) {
         let ds = port.export_info().unwrap().dataset;
         let mut out = Vec::new();
         port.read_stream(7, None, 0, 5, &mut out).unwrap();

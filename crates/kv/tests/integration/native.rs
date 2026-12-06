@@ -140,34 +140,10 @@ fn native_hook_typed_rows_and_staged_writer_publish_in_one_root() {
     assert_eq!(tr.get("shared").unwrap().unwrap().value(), 22);
     assert!(tr.get("left-only").unwrap().is_none());
 
-    let stamp = left.native_read_stamp(&rl, 0).unwrap();
-    assert!(right.native_read_stamp(&rl, 0).is_none());
-    let tx = right.begin_native_write().unwrap();
-    assert!(!tx.can_reuse_native_read(&stamp));
-    tx.open_table(TABLE)
-        .unwrap()
-        .insert("unrelated", 23)
-        .unwrap();
-    let tx = left
-        .adopt_native_write(tx.into_staged_native().unwrap())
-        .unwrap();
-    assert!(tx.can_reuse_native_read(&stamp));
-    let pfx = Database::native_namespace_prefix(b"native").unwrap();
-    tx.with_native(|r| r.delete(&pfx)).unwrap();
-    assert!(!tx.can_reuse_native_read(&stamp));
-    drop(tx);
-
     let clone = dir.path().join("same-uuid.img");
     std::fs::copy(&spath, &clone).unwrap();
     let other = Arc::new(Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap());
     assert_eq!(other.id(), st.id());
-    assert!(
-        !Database::raw(other.clone(), b"native")
-            .unwrap()
-            .begin_native_write()
-            .unwrap()
-            .can_reuse_native_read(&stamp)
-    );
     let mut foreign = other.begin_write().unwrap();
     foreign.put(b"unpublished", b"foreign").unwrap();
     assert!(matches!(
@@ -323,33 +299,13 @@ fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
         ));
     }
 
-    // Read stamp before WAL writes (with empty overlay) is reusable by both WAL and native writers.
-    let rd_clean = db.begin_read().unwrap();
-    let stamp_clean = db.native_read_stamp(&rd_clean, 0).unwrap();
-    assert!(
-        db.begin_write()
-            .unwrap()
-            .can_reuse_native_read(&stamp_clean)
-    );
-    assert!(
-        db.begin_native_write()
-            .unwrap()
-            .can_reuse_native_read(&stamp_clean)
-    );
-    drop(rd_clean);
-
-    // Read stamp after a WAL write is still reusable by WAL writer while write_epoch matches.
+    // Commit WAL-backed writes: zero CoW B+Tree flushes, bumps write_epoch.
     let tx = db.begin_write().unwrap();
     tx.open_table(TABLE).unwrap().insert("seed", 10).unwrap();
     tx.commit().unwrap();
     assert_eq!(store.generation().unwrap(), gen_before);
     assert_eq!(db.write_epoch(), epoch_before + 1);
 
-    let rd = db.begin_read().unwrap();
-    let stamp = db.native_read_stamp(&rd, 0).unwrap();
-    assert!(db.begin_write().unwrap().can_reuse_native_read(&stamp));
-
-    // Commit another WAL-backed write: zero CoW B+Tree flushes, bumps write_epoch, invalidates stamp.
     for i in 0..8u64 {
         let tx = db.begin_write().unwrap();
         tx.open_table(TABLE)
@@ -360,13 +316,7 @@ fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
     }
     assert_eq!(store.generation().unwrap(), gen_before);
     assert_eq!(db.write_epoch(), epoch_before + 9);
-    assert!(!db.begin_write().unwrap().can_reuse_native_read(&stamp));
-    assert!(
-        !db.begin_native_write()
-            .unwrap()
-            .can_reuse_native_read(&stamp)
-    );
-    drop((rd, db, store));
+    drop((db, store));
 
     // Reopen without ever calling flush_delta_overlay: RPO=0 WAL replay restores all keys.
     let reopened = Arc::new(Store::open(&[path], Limits::default()).unwrap());

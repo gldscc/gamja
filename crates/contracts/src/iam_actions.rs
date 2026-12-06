@@ -58,13 +58,6 @@ impl IamService {
     }
 }
 
-/// Split an IAM action string (`"<service>:<operation>"`) into its [`IamService`] and operation.
-pub fn split_action(action: &str) -> Option<(IamService, &str)> {
-    let (service, op) = action.split_once(':')?;
-    let service = IamService::parse_ignore_ascii_case(service)?;
-    Some((service, op))
-}
-
 /// Canonical Amazon S3 IAM action identifiers.
 pub mod s3 {
     pub const ALL: &str = "s3:*";
@@ -549,22 +542,6 @@ pub fn is_read_only_action(action: &str) -> bool {
     lookup_action(action).is_some_and(|spec| spec.read_only)
 }
 
-/// All strictly read-only S3 inspection actions permitted when quarantine does not block reads.
-pub const READ_ONLY_S3_ACTIONS: &[&str] = &[
-    s3::GET_OBJECT,
-    s3::GET_OBJECT_VERSION,
-    s3::GET_OBJECT_ATTRIBUTES,
-    s3::GET_OBJECT_TAGGING,
-    s3::GET_BUCKET_LOCATION,
-    s3::LIST_BUCKET,
-    s3::LIST_BUCKET_VERSIONS,
-    s3::LIST_BUCKET_MULTIPART_UPLOADS,
-    s3::LIST_MULTIPART_UPLOAD_PARTS,
-    s3::LIST_ALL_MY_BUCKETS,
-    s3::HEAD_OBJECT,
-    s3::HEAD_BUCKET,
-];
-
 /// Returns `true` when an S3/IAM action string is strictly read-only inspection.
 ///
 /// Used by both `crates/auth` quarantine enforcement and `apps/gw-s3` SigV4 shield checks.
@@ -584,30 +561,6 @@ pub fn is_read_only_s3_action(action: &str) -> bool {
             | s3::HEAD_OBJECT
             | s3::HEAD_BUCKET
     )
-}
-
-/// Normalize an S3 operation name (without the `s3:` prefix) case-insensitively to its
-/// canonical RBAC-mapped `"s3:<Action>"` constant.
-pub fn canonical_s3_rbac_action(op: &str) -> Option<&'static str> {
-    const RBAC_S3_ACTIONS: &[&str] = &[
-        s3::LIST_ALL_MY_BUCKETS,
-        s3::LIST_BUCKET,
-        s3::CREATE_BUCKET,
-        s3::DELETE_BUCKET,
-        s3::GET_BUCKET_LOCATION,
-        s3::LIST_BUCKET_MULTIPART_UPLOADS,
-        s3::LIST_MULTIPART_UPLOAD_PARTS,
-        s3::GET_OBJECT,
-        s3::HEAD_OBJECT,
-        s3::PUT_OBJECT,
-        s3::ABORT_MULTIPART_UPLOAD,
-        s3::DELETE_OBJECT,
-    ];
-    RBAC_S3_ACTIONS.iter().copied().find(|action| {
-        action
-            .strip_prefix("s3:")
-            .is_some_and(|name| op.eq_ignore_ascii_case(name))
-    })
 }
 
 #[cfg(test)]
@@ -666,7 +619,20 @@ mod tests {
 
     #[test]
     fn read_only_s3_classification_matches_constant_table() {
-        for &action in READ_ONLY_S3_ACTIONS {
+        for &action in &[
+            s3::GET_OBJECT,
+            s3::GET_OBJECT_VERSION,
+            s3::GET_OBJECT_ATTRIBUTES,
+            s3::GET_OBJECT_TAGGING,
+            s3::GET_BUCKET_LOCATION,
+            s3::LIST_BUCKET,
+            s3::LIST_BUCKET_VERSIONS,
+            s3::LIST_BUCKET_MULTIPART_UPLOADS,
+            s3::LIST_MULTIPART_UPLOAD_PARTS,
+            s3::LIST_ALL_MY_BUCKETS,
+            s3::HEAD_OBJECT,
+            s3::HEAD_BUCKET,
+        ] {
             assert!(is_read_only_s3_action(action), "{action} must be read-only");
             assert!(is_read_only_action(action), "{action} must be read-only");
         }
@@ -687,37 +653,5 @@ mod tests {
                 "{mutating} must not be read-only"
             );
         }
-    }
-
-    #[test]
-    fn service_splitting_and_canonical_s3_normalization_are_case_insensitive() {
-        assert_eq!(
-            split_action("S3:GetObject"),
-            Some((IamService::S3, "GetObject"))
-        );
-        assert_eq!(
-            split_action("DynamoDB:PutItem"),
-            Some((IamService::DynamoDb, "PutItem"))
-        );
-        assert_eq!(
-            split_action("GamjaVector:QueryVectors"),
-            Some((IamService::GamjaVector, "QueryVectors"))
-        );
-        assert_eq!(
-            split_action("STS:AssumeRole"),
-            Some((IamService::Sts, "AssumeRole"))
-        );
-        assert_eq!(split_action("ec2:RunInstances"), None);
-        assert_eq!(split_action("invalid"), None);
-        assert_eq!(canonical_s3_rbac_action("getobject"), Some(s3::GET_OBJECT));
-        assert_eq!(
-            canonical_s3_rbac_action("LISTALLMYBUCKETS"),
-            Some(s3::LIST_ALL_MY_BUCKETS)
-        );
-        assert_eq!(
-            canonical_s3_rbac_action("AbortMultipartUpload"),
-            Some(s3::ABORT_MULTIPART_UPLOAD)
-        );
-        assert_eq!(canonical_s3_rbac_action("UnknownOp"), None);
     }
 }

@@ -39,14 +39,6 @@ impl RollupWindow {
         }
     }
 
-    pub const fn bucket_secs(self) -> u64 {
-        match self {
-            Self::OneMin => 60,
-            Self::FiveMin => 300,
-            Self::OneHour => 3600,
-        }
-    }
-
     pub const fn ttl_secs(self) -> u64 {
         match self {
             Self::OneMin => 86_400,

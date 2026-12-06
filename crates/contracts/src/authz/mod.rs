@@ -23,8 +23,6 @@ pub use arn::{
     AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, canonical_role_key, format_assumed_role_user_arn,
     match_arn, normalize_account_to_namespace, parse_arn,
 };
-#[cfg(feature = "control")]
-pub use builtin::peer_policy;
 pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
 pub use compile::{compile_policy, lint_policy};
 pub use condition::{

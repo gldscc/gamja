@@ -71,10 +71,6 @@ impl<'db> OverlayWriter<'db> {
         }
     }
 
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
-    }
-
     pub fn write_cost(&self) -> WriteCost {
         WriteCost {
             operations: self.operations,
@@ -84,13 +80,6 @@ impl<'db> OverlayWriter<'db> {
 
     pub fn write_limit(&self) -> WriteCost {
         self.write_limit
-    }
-
-    pub fn has_pending_prefix(&self, prefix: &[u8]) -> bool {
-        self.staged
-            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
-            .next()
-            .is_some_and(|(key, _)| key.starts_with(prefix))
     }
 
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {

@@ -34,9 +34,11 @@ fn open_op(cid: u64, owner: &[u8], seqid: u32, openhow: OpenFlag4, claim: OpenCl
 
 #[test]
 fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
-    let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
-    let srv = start_srv(fs.clone(), Config::new(dir.path().join("state")));
+    let srv = start_srv(
+        fs.clone(),
+        Config::with_state_store(Arc::new(MemoryStateStore::default())),
+    );
     let mut c = Client::connect(srv.local_addr());
     let (root, id) = (c.root(), c.identity(b"client-a"));
     let mut empty = Encoder::default();
@@ -104,12 +106,11 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
 
 #[test]
 fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state");
+    let store = Arc::new(MemoryStateStore::default());
     let fs = Arc::new(MemoryFs::new());
     fs.create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
-    let srv = start_srv(fs.clone(), Config::new(&path));
+    let srv = start_srv(fs.clone(), Config::with_state_store(store.clone()));
     let mut a = Client::connect(srv.local_addr());
     let (root, aid) = (a.root(), a.identity(b"recovering-client"));
     let (file, open) = open_existing(&mut a, &root, aid, "file", b"a-owner");
@@ -161,7 +162,7 @@ fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
     assert_eq!(fs.opens(2), 0);
 
     // Restart preserves filehandles, rotates verifier, enforces GRACE and reclaim eligibility.
-    let srv = start_srv(fs.clone(), Config::new(&path));
+    let srv = start_srv(fs.clone(), Config::with_state_store(store));
     let mut c = Client::connect(srv.local_addr());
     assert_eq!(c.root(), root);
     let id = c.identity(b"recovering-client");
@@ -215,7 +216,6 @@ fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
 
 #[test]
 fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
-    let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
         .create(1, "file", FileKind::File, &Default::default(), None)
@@ -223,7 +223,10 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
     fs.write(inode, 0, b"abcdefghij").unwrap();
     fs.create(1, "remove-me", FileKind::File, &Default::default(), None)
         .unwrap();
-    let srv = start_srv(fs.clone(), Config::new(dir.path().join("state")));
+    let srv = start_srv(
+        fs.clone(),
+        Config::with_state_store(Arc::new(MemoryStateStore::default())),
+    );
     let mut c = Client::connect(srv.local_addr());
     let (root, id) = (c.root(), c.identity(b"attributes"));
     let (file, sid) = open_confirm(
@@ -362,13 +365,12 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
 
 #[test]
 fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
-    let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
         .create(1, "private", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, b"secret").unwrap();
-    let mut cfg = Config::new(dir.path().join("state"));
+    let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     cfg.max_clients = 1;
     let srv = start_srv(fs.clone(), cfg);
     let mut c = Client::connect(srv.local_addr());
@@ -432,7 +434,7 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     srv.shutdown().unwrap();
 
     // Read-only export rejects WRITE with ROFS.
-    let mut ro = Config::new(dir.path().join("readonly"));
+    let mut ro = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     ro.read_only = true;
     let srv = start_srv(fs.clone(), ro);
     let mut c = Client::connect(srv.local_addr());
@@ -457,7 +459,7 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     srv.shutdown().unwrap();
 
     // Denied peer CIDR closes socket immediately.
-    let mut rest = Config::new(dir.path().join("restricted"));
+    let mut rest = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     rest.allowed_peers = vec!["192.0.2.123".parse().unwrap()];
     let srv = start_srv(fs, rest);
     let mut sock = TcpStream::connect(srv.local_addr()).unwrap();

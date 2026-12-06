@@ -264,14 +264,6 @@ impl ExtentPtr {
         }
     }
 
-    /// Borrow the base extent if this is a `Depth-1` delta extent.
-    pub const fn as_delta_base(&self) -> Option<ExtentPtr> {
-        match self.delta_base {
-            Some(base) => Some(base.into_extent_ptr()),
-            None => None,
-        }
-    }
-
     /// Attempt to convert this extent into a [`DeltaBasePtr`]; returns `None` for `Zero` and
     /// `ZstdDeltaDepth1`, enforcing `Depth == 1` structurally.
     pub const fn try_as_delta_base(&self) -> Option<DeltaBasePtr> {

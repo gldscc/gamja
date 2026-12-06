@@ -27,17 +27,6 @@ pub struct ObjectMeta {
     pub version: u8,
 }
 
-/// Optional branch & point-in-time selector for object metadata and S3/WebDAV requests.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObjectBranchTarget {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<ObjectMeta>,
-}
-
 /// Encode `metadata` into its canonical `GAMJA_S3_META\0` wire representation.
 pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     if metadata.version != S3_METADATA_VERSION {

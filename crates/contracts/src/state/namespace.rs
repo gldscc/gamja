@@ -62,12 +62,6 @@ impl StateNamespaceSpec {
             None
         }
     }
-
-    /// Returns `Some(false)` for read-write, `Some(true)` for read-only, or `None` if denied.
-    #[cfg(feature = "control")]
-    pub fn access_for_role(&self, role: crate::controller::PeerRole) -> Option<bool> {
-        self.access_for_role_name(role.as_str())
-    }
 }
 
 /// Canonical Single Source of Truth table of every registered `StateStore` namespace.

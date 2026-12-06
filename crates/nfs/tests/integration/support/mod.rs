@@ -1,7 +1,11 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
 #![allow(clippy::disallowed_types)]
-use contracts::files::{
-    DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
+use contracts::{
+    StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    files::{
+        DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
+    },
+    state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BYTES, MAX_STATE_MUTATIONS},
 };
 use nfs::{
     Config, RunningServer, Server,
@@ -24,6 +28,88 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+pub struct MemoryStateStore {
+    pub values: Mutex<BTreeMap<String, Vec<u8>>>,
+    pub fail_after_apply: AtomicBool,
+}
+impl StateStore for MemoryStateStore {
+    fn load(&self, key: &str) -> model::Result<Option<StateValue>> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .map(Into::into))
+    }
+    fn save(&self, key: &str, bytes: &[u8]) -> model::Result<()> {
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(model::Error::ResourceExhausted("large".into()));
+        }
+        self.values.lock().unwrap().insert(key.into(), bytes.into());
+        Ok(())
+    }
+    fn remove(&self, key: &str) -> model::Result<()> {
+        self.values.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> model::Result<StatePage> {
+        if limit == 0 || limit > 128 {
+            return Err(model::Error::InvalidArgument("limit".into()));
+        }
+        let mut keys: Vec<_> = self
+            .values
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let next_cursor = (keys.len() > limit).then(|| {
+            keys.pop();
+            keys.last().unwrap().clone()
+        });
+        Ok(StatePage { keys, next_cursor })
+    }
+    fn apply(&self, changes: &[StateMutation]) -> model::Result<()> {
+        if changes.is_empty()
+            || changes.len() > MAX_STATE_MUTATIONS
+            || changes.iter().any(|c| {
+                c.value
+                    .as_ref()
+                    .is_some_and(|v| v.len() > MAX_ATOMIC_STATE_BYTES)
+            })
+        {
+            return Err(model::Error::InvalidArgument("bad batch".into()));
+        }
+        let mut vals = self.values.lock().unwrap();
+        for c in changes {
+            let ok = match c.condition {
+                StateCondition::Any => true,
+                StateCondition::Missing => !vals.contains_key(&c.key),
+                StateCondition::Revision(r) => vals
+                    .get(&c.key)
+                    .is_some_and(|v| model::ChunkId::from_bytes(v) == r),
+            };
+            if !ok {
+                return Err(model::Error::Conflict("changed".into()));
+            }
+        }
+        for c in changes {
+            match &c.value {
+                Some(v) => vals.insert(c.key.clone(), v.clone()),
+                None => vals.remove(&c.key),
+            };
+        }
+        if self.fail_after_apply.swap(false, Ordering::SeqCst) {
+            return Err(model::Error::OutcomeUnknown("lost reply".into()));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub struct WriteGate {

@@ -148,4 +148,4 @@ pub(super) fn dispatch(
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;

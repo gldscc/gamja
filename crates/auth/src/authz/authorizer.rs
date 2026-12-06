@@ -86,11 +86,6 @@ impl Authorizer {
         self
     }
 
-    pub fn with_revoked_check(mut self, check: CredentialRevokedCheck) -> Self {
-        self.is_credential_revoked = check;
-        self
-    }
-
     pub fn with_shared_epochs(
         mut self,
         last_security_sync_ms: Arc<AtomicU64>,
@@ -124,14 +119,6 @@ impl Authorizer {
 
     pub fn record_security_sync(&self) {
         self.record_security_sync_at(self.clock.now_ms());
-    }
-
-    pub fn set_last_security_sync_ms_for_test(&self, ts_ms: u64) {
-        self.last_security_sync_ms.store(ts_ms, Ordering::Release);
-    }
-
-    pub fn set_revocation_epoch(&self, epoch: u64) {
-        self.revocation_epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 
     /// Execute the canonical 4-stage pipeline (`Credential` -> `Quarantine` -> `Staleness` -> `Policy`).

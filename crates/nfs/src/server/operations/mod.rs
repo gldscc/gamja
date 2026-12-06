@@ -533,16 +533,16 @@ mod tests {
             }
         }
         let export = RemoteExport::new(port.clone()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = State::load(
-            dir.path(),
+        let store = Arc::new(crate::server::pair::tests::support::MemoryStateStore::default());
+        let mut state = State::load_store(
+            store.clone(),
             export.export_id(),
             64,
             64,
             Duration::from_secs(90),
         )
         .unwrap();
-        let mut config = Config::new(dir.path().join("state"));
+        let mut config = Config::with_state_store(store);
         config.max_io_bytes = 65_536;
         let principal = Principal {
             uid: 0,
@@ -621,9 +621,8 @@ mod tests {
         .unwrap();
         let share_root = routed.lookup(EXPORT_ROOT, "share-a").unwrap();
         let share_attrs = routed.getattr(share_root).unwrap();
-        let routed_dir = tempfile::tempdir().unwrap();
-        let mut routed_state = State::load(
-            routed_dir.path(),
+        let mut routed_state = State::load_store(
+            Arc::new(crate::server::pair::tests::support::MemoryStateStore::default()),
             routed.export_id(),
             64,
             64,

@@ -17,12 +17,11 @@ use std::{
 };
 #[allow(dead_code)]
 #[path = "../../../tests/integration/support/mod.rs"]
-pub(in crate::server) mod support;
-use support::MemoryFs;
+pub(crate) mod support;
+use support::{MemoryFs, MemoryStateStore};
 
 const IO_BYTES: usize = 4096;
 pub(in crate::server) struct Fixture {
-    _dir: tempfile::TempDir,
     pub(in crate::server) server: Server,
     pub(in crate::server) fs: Arc<MemoryFs>,
     pub(in crate::server) inode: u64,
@@ -33,7 +32,6 @@ impl Fixture {
         Self::with_io_bytes(supported, IO_BYTES)
     }
     pub(in crate::server) fn with_io_bytes(supported: bool, bytes: usize) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(MemoryFs::new());
         fs.pair_supported.store(supported, Ordering::Relaxed);
         let inode = fs
@@ -45,12 +43,11 @@ impl Fixture {
                 None,
             )
             .unwrap();
-        let mut cfg = Config::new(dir.path().join("state"));
+        let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
         (cfg.max_io_bytes, cfg.max_record_bytes) = (bytes as u32, bytes + 4096);
         let server = Server::bind("127.0.0.1:0", fs.clone(), cfg).unwrap();
         let handle = operations::handle((inode, 1), &server.shared.state.lock(), fs.export_id());
         Self {
-            _dir: dir,
             server,
             fs,
             inode,

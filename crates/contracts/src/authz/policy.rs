@@ -271,12 +271,3 @@ pub struct CompiledPolicy {
     pub kind: PolicyKind,
     pub statements: Vec<CompiledStatement>,
 }
-
-impl CompiledPolicy {
-    /// True when the policy contains at least one explicit `Deny` statement.
-    pub fn has_deny(&self) -> bool {
-        self.statements
-            .iter()
-            .any(|stmt| stmt.effect == Effect::Deny)
-    }
-}

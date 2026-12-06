@@ -114,10 +114,6 @@ impl ErasureScheme {
         self.data_shards() + self.parity_shards()
     }
 
-    pub const fn min_surviving_shards(self) -> usize {
-        self.data_shards()
-    }
-
     /// Number of arbitrary simultaneous shard losses guaranteed recoverable by this code.
     pub const fn guaranteed_tolerable_losses(self) -> usize {
         match self {
