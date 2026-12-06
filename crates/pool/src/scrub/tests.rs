@@ -665,3 +665,52 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     assert!(!read_report.degraded && read_report.corrupted_shards.is_empty());
     Ok(())
 }
+
+#[test]
+fn scrub_repair_buffer_deletes_temp_file_on_drop_and_sweeps_stale_temps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = create_image(
+        dir.path(),
+        "scrub-tmp.img",
+        16 << 20,
+        volume::Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], volume::Limits::default())?;
+    let tmp_dir = dir.path().join("scrub-tmp");
+    std::fs::create_dir_all(&tmp_dir)?;
+
+    // Plant an unrelated file and a stale scrub temp file.
+    let keep_file = tmp_dir.join("keep-me.txt");
+    let stale_tmp = tmp_dir.join("gamja-scrub-repair-deadbeef00000001.tmp");
+    model::fs::atomic_write(&keep_file, b"keep", None)?;
+    model::fs::atomic_write(&stale_tmp, b"stale", None)?;
+
+    // Dropping `ScrubRepairBuffer` directly (simulating repair error before `into_reader`)
+    // must delete its temp file immediately!
+    let mut buf = super::tier2::ScrubRepairBuffer::new_in(
+        &pool,
+        super::MAX_IN_MEMORY_REPAIR_BYTES + 4096,
+        &tmp_dir,
+    )?;
+    buf.write_all(b"partial-repair-bytes")?;
+    let active_count = std::fs::read_dir(&tmp_dir)?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("gamja-scrub-repair-"))
+        })
+        .count();
+    assert!(active_count >= 1);
+    drop(buf);
+
+    // Explicitly sweep stale files with max_age = 0 and verify zero scrub temp files remain
+    // while `keep-me.txt` is preserved.
+    super::tier2::sweep_stale_repair_temps_in(&tmp_dir, Duration::ZERO);
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining, vec!["keep-me.txt".to_owned()]);
+    Ok(())
+}

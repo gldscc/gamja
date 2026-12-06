@@ -228,13 +228,97 @@ fn verify_shard_integrity(
     }
 }
 
-enum ScrubRepairBuffer {
+const SCRUB_REPAIR_TMP_PREFIX: &str = "gamja-scrub-repair-";
+const SCRUB_REPAIR_TMP_SUFFIX: &str = ".tmp";
+const STALE_SCRUB_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Sweep stale `gamja-scrub-repair-*.tmp` files older than `max_age` in `dir`.
+pub(super) fn sweep_stale_repair_temps_in(dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now_ms = model::time::now_ms();
+    let max_age_ms = u64::try_from(max_age.as_millis()).unwrap_or(u64::MAX);
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(SCRUB_REPAIR_TMP_PREFIX) || !name.ends_with(SCRUB_REPAIR_TMP_SUFFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_stale = max_age_ms == 0
+            || meta
+                .modified()
+                .ok()
+                .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+                .is_some_and(|mtime_ms| now_ms.saturating_sub(mtime_ms) >= max_age_ms);
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(super) struct TempRepairFile {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl TempRepairFile {
+    fn create_in(dir: &std::path::Path) -> Result<Self> {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+        let path = dir.join(format!(
+            "{SCRUB_REPAIR_TMP_PREFIX}{:016x}{SCRUB_REPAIR_TMP_SUFFIX}",
+            u64::from_be_bytes(nonce)
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        Ok(Self {
+            file: Some(file),
+            path,
+        })
+    }
+
+    fn file_mut(&mut self) -> std::io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("scrub temp file closed"))
+    }
+}
+
+impl Drop for TempRepairFile {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(super) enum ScrubRepairBuffer {
     Memory { bytes: Vec<u8>, _lease: MemoryLease },
-    TempFile { file: File, path: PathBuf },
+    TempFile(TempRepairFile),
 }
 
 impl ScrubRepairBuffer {
     fn new(storage: &dyn PoolStorageAccess, shard_bytes: u64) -> Result<Self> {
+        Self::new_in(storage, shard_bytes, &std::env::temp_dir())
+    }
+
+    pub(super) fn new_in(
+        storage: &dyn PoolStorageAccess,
+        shard_bytes: u64,
+        dir: &std::path::Path,
+    ) -> Result<Self> {
         if shard_bytes <= MAX_IN_MEMORY_REPAIR_BYTES
             && let Ok(lease) = storage.reserve_memory(shard_bytes as usize)
         {
@@ -243,30 +327,29 @@ impl ScrubRepairBuffer {
                 _lease: lease,
             });
         }
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let path = std::env::temp_dir().join(format!(
-            "gamja-scrub-repair-{:016x}.tmp",
-            u64::from_be_bytes(nonce)
-        ));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        Ok(Self::TempFile { file, path })
+        sweep_stale_repair_temps_in(dir, STALE_SCRUB_TMP_AGE);
+        Ok(Self::TempFile(TempRepairFile::create_in(dir)?))
     }
 
-    fn into_reader(self) -> Result<ScrubRepairReader> {
-        match self {
-            Self::Memory { bytes, _lease } => Ok(ScrubRepairReader::Memory {
-                cursor: std::io::Cursor::new(bytes),
-                _lease,
-            }),
-            Self::TempFile { mut file, path } => {
+    fn into_reader(mut self) -> Result<ScrubRepairReader> {
+        match &mut self {
+            Self::Memory { .. } => {
+                let Self::Memory { bytes, _lease } = self else {
+                    unreachable!();
+                };
+                Ok(ScrubRepairReader::Memory {
+                    cursor: std::io::Cursor::new(bytes),
+                    _lease,
+                })
+            }
+            Self::TempFile(temp) => {
+                let file = temp.file_mut()?;
                 file.flush()?;
                 file.seek(SeekFrom::Start(0))?;
-                Ok(ScrubRepairReader::TempFile { file, path })
+                let Self::TempFile(temp) = self else {
+                    unreachable!();
+                };
+                Ok(ScrubRepairReader::TempFile(temp))
             }
         }
     }
@@ -279,14 +362,14 @@ impl Write for ScrubRepairBuffer {
                 bytes.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            Self::TempFile { file, .. } => file.write(buf),
+            Self::TempFile(temp) => temp.file_mut()?.write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Memory { .. } => Ok(()),
-            Self::TempFile { file, .. } => file.flush(),
+            Self::TempFile(temp) => temp.file_mut()?.flush(),
         }
     }
 }
@@ -296,10 +379,7 @@ enum ScrubRepairReader {
         cursor: std::io::Cursor<Vec<u8>>,
         _lease: MemoryLease,
     },
-    TempFile {
-        file: File,
-        path: PathBuf,
-    },
+    TempFile(TempRepairFile),
 }
 
 impl Read for ScrubRepairReader {
@@ -307,15 +387,7 @@ impl Read for ScrubRepairReader {
         let cap = buf.len().min(STRIPE_CHUNK_BYTES);
         match self {
             Self::Memory { cursor, .. } => cursor.read(&mut buf[..cap]),
-            Self::TempFile { file, .. } => file.read(&mut buf[..cap]),
-        }
-    }
-}
-
-impl Drop for ScrubRepairReader {
-    fn drop(&mut self) {
-        if let Self::TempFile { path, .. } = self {
-            let _ = fs::remove_file(path);
+            Self::TempFile(temp) => temp.file_mut()?.read(&mut buf[..cap]),
         }
     }
 }

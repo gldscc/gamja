@@ -152,6 +152,21 @@ pub(crate) fn random_nonce_u64() -> Result<u64> {
     Ok(u64::from_be_bytes(nonce))
 }
 
+/// Sweep any leftover crash-orphan files or subdirectories inside a dedicated Tier-2 scratch dir.
+pub(crate) fn sweep_scratch_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub(crate) struct TempDirGuard {
     path: PathBuf,
 }

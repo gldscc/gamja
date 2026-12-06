@@ -321,6 +321,15 @@ pub struct FetchLogReply {
     pub has_more: bool,
 }
 
+impl FetchLogReply {
+    /// Returns `true` when `after_order` precedes `earliest_retained_order` so log catch-up
+    /// cannot close the gap without snapshot/rebuild.
+    pub const fn is_cursor_pruned(&self, after_order: u64) -> bool {
+        self.earliest_retained_order > 1
+            && after_order.saturating_add(1) < self.earliest_retained_order
+    }
+}
+
 /// Synchronous Tier 1 peer replication port.
 ///
 /// Implemented by `replication::ReplicaApplier` locally and by

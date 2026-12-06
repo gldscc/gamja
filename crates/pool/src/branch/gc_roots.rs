@@ -7,7 +7,7 @@ use crate::{
     blob::{format as blob_format, keys as blob_keys},
     roots::{RootReason, RootReference},
 };
-use branch::keys::{self, OverlayEntry};
+use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
 use model::Result;
 use volume::{Snapshot, extent::ExtentRef};
 
@@ -107,38 +107,47 @@ pub fn visit_branch_live_receipts(
         return Ok(());
     };
     visit_overlay_receipts(source, keys::HIST, emit)?;
+    visit_overlay_receipts(source, keys::OHIST, emit)?;
     visit_pinned_base_stages(source, max_pin, emit)?;
     Ok(())
 }
 
-/// Emit every physical [`ExtentRef`] stored inside active branch overlays (`\x82br/`).
+/// Emit every physical [`ExtentRef`] stored inside active branch overlays (`\x82br/`) and
+/// parent-overlay pre-images (`\x82branch_ohist/`).
 pub fn visit_branch_live_extents(
     source: &Snapshot,
     emit: &mut dyn FnMut(ExtentRef) -> Result<()>,
 ) -> Result<()> {
-    if !source.may_contain_prefix(keys::OVERLAY) {
-        return Ok(());
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(keys::OVERLAY, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
+    for prefix in [keys::OVERLAY, keys::OHIST] {
+        if !source.may_contain_prefix(prefix) {
+            continue;
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(keys::OVERLAY) {
-                return Ok(());
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let page = source.scan_prefix(prefix, cursor.as_deref(), SCAN_PAGE)?;
+            if page.entries.is_empty() {
+                break;
             }
-            let (_, user_key) = keys::decode_branch_overlay_key(key)?;
-            if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
-                && let OverlayEntry::Live(bytes) = keys::decode_overlay_value(value)?
-            {
-                emit(ExtentRef::decode(bytes)?)?;
+            for (key, value) in &page.entries {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                let user_key = if prefix == keys::OVERLAY {
+                    keys::decode_branch_overlay_key(key)?.1
+                } else {
+                    keys::decode_branch_ohist_key(key)?.1
+                };
+                if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
+                    && let OverlayHistoryEntry::Live(bytes) =
+                        keys::decode_overlay_history_value(value)?
+                {
+                    emit(ExtentRef::decode(bytes)?)?;
+                }
             }
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                break;
+            }
         }
     }
     Ok(())
@@ -195,7 +204,7 @@ fn visit_overlay_receipts(
             if !key.starts_with(prefix) {
                 return Ok(());
             }
-            if let OverlayEntry::Live(payload) = keys::decode_overlay_value(value)?
+            if let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)?
                 && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
             {
                 emit(RootReference {

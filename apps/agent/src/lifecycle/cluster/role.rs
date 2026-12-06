@@ -77,36 +77,51 @@ impl ReplicationCluster {
         if self.role() != ReplicationRole::Follower {
             return Ok(());
         }
-        let peers = self.role.role_state.load().peers.clone();
-        let initial_order = self.engines.applier.applied_order();
+        let quorum_peers: Vec<_> = self
+            .role
+            .role_state
+            .load()
+            .peers
+            .iter()
+            .filter(|peer| peer.config.quorum)
+            .cloned()
+            .collect();
+        if quorum_peers.is_empty() {
+            return Ok(());
+        }
         let mut pruned_conflict: Option<Error> = None;
-        for peer in peers.iter().filter(|peer| peer.config.quorum) {
-            match self.engines.applier.catch_up_from(peer.client.as_ref()) {
-                Ok(report) => {
-                    if report.applied_entries > 0 {
-                        model::log::info(
-                            "gamja-agent",
-                            "follower caught up",
-                            &[
-                                model::log::Field::str("peer", &peer.config.node),
-                                model::log::Field::display("entries", &report.applied_entries),
-                                model::log::Field::display("order", &report.durable_order),
-                                model::log::Field::display("term", &report.term),
-                            ],
-                        );
+        for _round in 0..quorum_peers.len() {
+            let before = self.engines.applier.applied_order();
+            pruned_conflict = None;
+            for peer in &quorum_peers {
+                match self.engines.applier.catch_up_from(peer.client.as_ref()) {
+                    Ok(report) => {
+                        if report.applied_entries > 0 {
+                            model::log::info(
+                                "gamja-agent",
+                                "follower caught up",
+                                &[
+                                    model::log::Field::str("peer", &peer.config.node),
+                                    model::log::Field::display("entries", &report.applied_entries),
+                                    model::log::Field::display("order", &report.durable_order),
+                                    model::log::Field::display("term", &report.term),
+                                ],
+                            );
+                        }
                     }
-                }
-                Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
-                    if pruned_conflict.is_none() {
-                        pruned_conflict = Some(error);
+                    Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
+                        if pruned_conflict.is_none() {
+                            pruned_conflict = Some(error);
+                        }
                     }
+                    Err(_) => {}
                 }
-                Err(_) => {}
+            }
+            if pruned_conflict.is_none() || self.engines.applier.applied_order() == before {
+                break;
             }
         }
-        if let Some(conflict) = pruned_conflict
-            && self.engines.applier.applied_order() == initial_order
-        {
+        if let Some(conflict) = pruned_conflict {
             return Err(conflict);
         }
         Ok(())
@@ -213,5 +228,245 @@ impl ReplicationCluster {
         }
         self.engines.runtime.require_healthy()?;
         Ok(coord)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole};
+    use arc_swap::ArcSwap;
+    use contracts::{
+        agent::{PromotePeer, PromoteTermRequest},
+        replication::{
+            AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+            ReconcilePolicy, ReplicaGroupId, ReplicaId, ReplicatedBatch, ReplicatedEntry,
+        },
+    };
+    use gateway_kit::ShutdownSignal;
+    use placement::PlacementPolicy;
+    use pool::approval::{Owner, Runtime};
+    use replication::{ApprovalApplyPort, CatchupLog, ReplState, ReplicaApplier};
+    use std::sync::atomic::AtomicU32;
+    use volume::{Limits, Store, device::Group};
+
+    fn test_id(seed: u8) -> [u8; 16] {
+        [seed; 16]
+    }
+
+    fn make_batch(
+        group: ReplicaGroupId,
+        leader: ReplicaId,
+        order: u64,
+        payload_bytes: usize,
+    ) -> ReplicatedBatch {
+        let raw = vec![(order & 0xff) as u8; payload_bytes];
+        let payload_hash = model::ChunkId::from_bytes(&raw);
+        let entry = ReplicatedEntry {
+            order,
+            epoch: 1,
+            origin_incarnation: [9; 16],
+            origin_sequence: order,
+            mutation: b"TST1batch".to_vec(),
+            payload_hash,
+            payload: raw.into(),
+        };
+        ReplicatedBatch {
+            group,
+            term: AuthorityTerm(1),
+            leader,
+            prev_order: order - 1,
+            prev_term: AuthorityTerm(u64::from(order > 1)),
+            entry_term: AuthorityTerm(1),
+            leader_commit: order,
+            entries: vec![entry],
+        }
+    }
+
+    fn make_peer_cfg(
+        replica_id: ReplicaId,
+        node: &str,
+        address: std::net::SocketAddr,
+    ) -> ReplicationPeer {
+        ReplicationPeer {
+            replica_id,
+            node: node.to_owned(),
+            rack: None,
+            pool: None,
+            address,
+            quorum: true,
+            backing_devices: Vec::new(),
+            capacity_bytes: 100 << 30,
+            unavailable_bytes: 0,
+            weight: 1,
+            draining: false,
+            unhealthy: false,
+        }
+    }
+
+    #[test]
+    fn startup_follower_catchup_and_promote_term_fail_closed_when_catchup_log_pruned() -> Result<()>
+    {
+        const TEST_TOKEN: &str = "b10-test-bearer-token-32bytes-ok";
+        let dir = tempfile::tempdir()?;
+        let group = ReplicaGroupId(test_id(10));
+        let leader_id = ReplicaId(test_id(1));
+        let stale_peer_id = ReplicaId(test_id(2));
+        let follower_id = ReplicaId(test_id(3));
+
+        // 1. Build a leader peer whose CatchupLog has pruned earliest_retained_order > 1.
+        let l_img = dir.path().join("leader.img");
+        drop(pool::Pool::create_image(
+            &l_img,
+            32 << 20,
+            Limits::default(),
+        )?);
+        let l_rt = Runtime::open(&[l_img], Limits::default())?;
+        let l_state_img = dir.path().join("leader-state.img");
+        let l_store = Arc::new(Store::new(
+            Group::create_image(&l_state_img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let l_catchup = Arc::new(CatchupLog::open(
+            dir.path().join("leader-clog"),
+            l_store.clone(),
+            64 * 1024,
+        )?);
+        for order in 1..=12u64 {
+            l_catchup.append(&make_batch(group, leader_id, order, 20 * 1024))?;
+        }
+        let earliest = l_catchup.earliest_retained_order();
+        assert!(earliest > 2, "expected pruned catchup log, got {earliest}");
+        let l_state = Arc::new(ReplState::new(l_store));
+        l_state.ensure_meta(group, leader_id, AuthorityTerm(1))?;
+        let l_applier = Arc::new(ReplicaApplier::new(
+            group,
+            leader_id,
+            l_rt as Arc<dyn ApprovalApplyPort>,
+            l_state,
+            l_catchup,
+        )?);
+        let l_srv = transport::start_replication(
+            transport::ServerConfig::loopback(0, TEST_TOKEN),
+            Some(l_applier),
+            None,
+        )?;
+
+        // 2. Build a lagging peer holding only order 1 so follower makes partial progress (0 -> 1)
+        //    which is still strictly below `earliest_retained_order`.
+        let s_img = dir.path().join("stale.img");
+        drop(pool::Pool::create_image(
+            &s_img,
+            32 << 20,
+            Limits::default(),
+        )?);
+        let s_rt = Runtime::open(&[s_img], Limits::default())?;
+        let s_state_img = dir.path().join("stale-state.img");
+        let s_store = Arc::new(Store::new(
+            Group::create_image(&s_state_img, 32 << 20)?,
+            Limits::default(),
+        )?);
+        let s_catchup = Arc::new(CatchupLog::open(
+            dir.path().join("stale-clog"),
+            s_store.clone(),
+            64 * 1024,
+        )?);
+        s_catchup.append(&make_batch(group, stale_peer_id, 1, 1024))?;
+        let s_state = Arc::new(ReplState::new(s_store));
+        s_state.ensure_meta(group, stale_peer_id, AuthorityTerm(1))?;
+        let s_applier = Arc::new(ReplicaApplier::new(
+            group,
+            stale_peer_id,
+            s_rt as Arc<dyn ApprovalApplyPort>,
+            s_state,
+            s_catchup,
+        )?);
+        let s_srv = transport::start_replication(
+            transport::ServerConfig::loopback(0, TEST_TOKEN),
+            Some(s_applier),
+            None,
+        )?;
+
+        // 3. Open follower ReplicationCluster with both peers.
+        let f_img = dir.path().join("follower.img");
+        drop(pool::Pool::create_image(
+            &f_img,
+            32 << 20,
+            Limits::default(),
+        )?);
+        let f_owner = Owner::open_for_serving(&[f_img], None, Limits::default())?;
+        let f_cfg = ReplicationConfig {
+            replica_id: follower_id,
+            group_id: group,
+            role: ReplicationRole::Follower,
+            term: 1,
+            shard_directory: dir.path().join("f-shards"),
+            catchup_directory: dir.path().join("f-clog"),
+            max_catchup_bytes: 64 * 1024,
+            rpc_timeout_ms: 2_000,
+            backing_devices: Vec::new(),
+            peers: vec![
+                make_peer_cfg(stale_peer_id, "stale", s_srv.address()),
+                make_peer_cfg(leader_id, "leader", l_srv.address()),
+            ],
+            erasure: ErasureScheme::RS_2_1,
+            reconcile: ReconcilePolicy::default(),
+        };
+        let cluster = ReplicationCluster::open(crate::lifecycle::cluster::ReplicationOpenParams {
+            node_id: "follower",
+            rack: "r1",
+            config: &f_cfg,
+            ec: &EcSettings::default(),
+            owner: &f_owner,
+            tls: None,
+            bearer: Some(TEST_TOKEN),
+            heartbeat_wake: ShutdownSignal::new(),
+            rebalance_throttle_mbps: Arc::new(AtomicU32::new(0)),
+            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
+        })?;
+
+        // Even though `stale` advanced order 0 -> 1, `leader` has pruned past 1 so
+        // `startup_follower_catchup` must FAIL CLOSED rather than starting healthy!
+        let startup_err = cluster.startup_follower_catchup().unwrap_err();
+        assert!(
+            replication::CatchupLog::is_log_gap_pruned(&startup_err),
+            "expected pruned cursor error from startup_follower_catchup, got: {startup_err}"
+        );
+
+        // `promote_term` requiring `min_required_order = 12` must also surface the pruned
+        // catch-up conflict instead of swallowing it.
+        let promote_err = cluster
+            .promote_term(PromoteTermRequest {
+                group,
+                new_term: AuthorityTerm(2),
+                min_required_order: 12,
+                peers: vec![PromotePeer {
+                    replica: leader_id,
+                    node: "leader".into(),
+                    rpc_addr: l_srv.address().to_string(),
+                }],
+                force_subquorum: false,
+            })
+            .unwrap_err();
+        assert!(
+            replication::CatchupLog::is_log_gap_pruned(&promote_err),
+            "expected pruned cursor error from promote_term, got: {promote_err}"
+        );
+
+        let _ = (
+            <ReplicaApplier as QuorumReplica>::read_fence,
+            ReadFenceReply::Confirmed {
+                term: AuthorityTerm(1),
+                durable_order: 0,
+                durable_term: AuthorityTerm(0),
+            },
+            ReadFenceRequest {
+                group,
+                term: AuthorityTerm(1),
+                leader: leader_id,
+                read_order: 0,
+            },
+        );
+        Ok(())
     }
 }

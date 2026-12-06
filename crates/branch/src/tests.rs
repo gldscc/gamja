@@ -543,3 +543,83 @@ fn corrupt_overlay_record_fails_closed_instead_of_falling_back_to_base() {
         Err(Error::Corruption(_))
     ));
 }
+
+#[test]
+fn nested_branch_view_respects_parent_base_target_overlay_gen_cutoff() {
+    let (_dir, store) = temp_store("branch-cutoff.img", 32 << 20);
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(b"k/main-only", b"main-val")?;
+            tx.put(b"k/override", b"main-orig")?;
+            Ok(())
+        })
+        .unwrap();
+    let base_gen = store.generation().unwrap();
+    let parent = put_branch_meta(&store, "p-cut", None, base_gen, BranchStatus::Active);
+    let child = put_branch_meta(
+        &store,
+        "c-cut",
+        Some("p-cut"),
+        base_gen,
+        BranchStatus::Active,
+    );
+
+    // Parent writes at gen 5 before child branches (`base_target_overlay_gen = 5`).
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"k/override")?,
+                &keys::encode_live_value(b"parent-at-5")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"k/main-only")?,
+                &keys::encode_live_value(b"parent-after-5")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"k/only-after")?,
+                &keys::encode_live_value(b"parent-new-7")?,
+            )?;
+            // Pre-images recorded at gen 6 and 7 (> cutoff 5) for parent's post-branch writes.
+            tx.put(
+                &keys::branch_ohist_key(&parent, b"k/override", 6)?,
+                &keys::encode_live_value(b"parent-at-5")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"k/override")?,
+                &keys::encode_live_value(b"parent-at-6")?,
+            )?;
+            tx.put(
+                &keys::branch_ohist_key(&parent, b"k/main-only", 7)?,
+                &keys::encode_absent(),
+            )?;
+            tx.put(
+                &keys::branch_ohist_key(&parent, b"k/only-after", 7)?,
+                &keys::encode_absent(),
+            )?;
+            let child_state = codec::State {
+                base_main_write_gen: base_gen,
+                base_target_overlay_gen: 5,
+                last_overlay_gen: 0,
+            };
+            tx.put(&keys::branch_state_key(&child), &child_state.encode())
+        })
+        .unwrap();
+
+    let view = OverlayView::open(Arc::clone(&store), &child, None).unwrap();
+    assert_eq!(
+        view.get(b"k/override").unwrap().as_deref(),
+        Some(b"parent-at-5".as_slice())
+    );
+    assert_eq!(
+        view.get(b"k/main-only").unwrap().as_deref(),
+        Some(b"main-val".as_slice())
+    );
+    assert_eq!(view.get(b"k/only-after").unwrap(), None);
+    assert_eq!(
+        view.scan_merged(b"k/", None, 16).unwrap(),
+        vec![
+            (b"k/main-only".to_vec(), b"main-val".to_vec()),
+            (b"k/override".to_vec(), b"parent-at-5".to_vec()),
+        ]
+    );
+}

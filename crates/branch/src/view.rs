@@ -3,9 +3,9 @@
 //! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
 
 use crate::{
-    codec::decode_ref,
+    codec::{State, decode_ref},
     iter::{ScanRange, scan_merged_layers},
-    keys::{self, OverlayEntry},
+    keys::{self, OverlayEntry, OverlayHistoryEntry},
 };
 use bytes::Bytes;
 use contracts::branch::{
@@ -109,10 +109,72 @@ pub fn read_base_at(
     Ok(snap.get(key)?.map(Bytes::from_owner))
 }
 
+/// Read one branch overlay key as of `cutoff`, returning:
+/// - `Ok(Some(Some(bytes)))`: live value in this branch overlay
+/// - `Ok(Some(None))`: tombstone in this branch overlay (masks ancestor/base)
+/// - `Ok(None)`: absent in this branch overlay (fall through to parent/base)
+fn read_branch_overlay_at(
+    snap: &Snapshot,
+    branch_id: &BranchId,
+    cutoff: Option<u64>,
+    user_key: &[u8],
+) -> Result<Option<Option<Bytes>>> {
+    if let Some(cutoff_gen) = cutoff
+        && snap.may_contain_prefix(&keys::branch_ohist_branch_prefix(branch_id))
+    {
+        let ohist_pfx = keys::branch_ohist_prefix(branch_id, user_key)?;
+        let mut cursor = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
+        loop {
+            let page = snap.scan_prefix(&ohist_pfx, Some(&cursor), 8)?;
+            if page.entries.is_empty() {
+                break;
+            }
+            for (hkey, hval) in &page.entries {
+                if !hkey.starts_with(&ohist_pfx) {
+                    break;
+                }
+                let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
+                if hk_user == user_key {
+                    return match keys::decode_overlay_history_value(hval)? {
+                        OverlayHistoryEntry::Live(bytes) => {
+                            Ok(Some(Some(Bytes::copy_from_slice(bytes))))
+                        }
+                        OverlayHistoryEntry::Tombstone => Ok(Some(None)),
+                        OverlayHistoryEntry::Absent => Ok(None),
+                    };
+                }
+            }
+            match page.next_cursor.as_deref() {
+                Some(next) if next.starts_with(&ohist_pfx) => cursor = next.to_vec(),
+                _ => break,
+            }
+        }
+    }
+    let okey = keys::branch_overlay_key(branch_id, user_key)?;
+    snap.get(&okey)?
+        .map(keys::decode_overlay_value_owner)
+        .transpose()
+}
+
+fn read_branch_state_snap(
+    snap: &Snapshot,
+    branch_id: &BranchId,
+    base_generation: u64,
+) -> Result<Option<State>> {
+    if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
+        return Ok(Some(state));
+    }
+    snap.get_with(
+        &keys::branch_pin_key(base_generation, branch_id),
+        State::decode,
+    )
+}
+
 /// Resolved ancestor overlay chain + base generation over an already-captured `volume::Snapshot`.
 #[derive(Clone, Debug)]
 pub struct View {
     pub chain: Vec<BranchId>,
+    pub overlay_cutoffs: Vec<Option<u64>>,
     pub as_of_gen: u64,
 }
 
@@ -137,11 +199,13 @@ impl View {
             };
             return Ok(Self {
                 chain: Vec::new(),
+                overlay_cutoffs: Vec::new(),
                 as_of_gen,
             });
         }
 
         let mut chain = Vec::new();
+        let mut overlay_cutoffs = vec![None];
         let mut cur = branch_id.clone();
         let mut root_base_gen = snap.generation();
         for depth in 0..MAX_BRANCH_DEPTH {
@@ -152,9 +216,19 @@ impl View {
             if depth == 0 {
                 root_base_gen = meta.base_generation;
             }
+            let next_cutoff = match meta.parent_branch {
+                Some(ref parent) if !parent.is_main() => {
+                    read_branch_state_snap(snap, &cur, meta.base_generation)?
+                        .map(|s| s.base_target_overlay_gen)
+                }
+                _ => None,
+            };
             chain.push(meta.branch_id);
             match meta.parent_branch {
-                Some(parent) if !parent.is_main() => cur = parent,
+                Some(parent) if !parent.is_main() => {
+                    overlay_cutoffs.push(next_cutoff);
+                    cur = parent;
+                }
                 _ => break,
             }
             if depth + 1 == MAX_BRANCH_DEPTH {
@@ -167,7 +241,11 @@ impl View {
             Some(AsOfPoint::Latest) | None => root_base_gen,
             Some(point) => resolve_as_of_snapshot(snap, point)?,
         };
-        Ok(Self { chain, as_of_gen })
+        Ok(Self {
+            chain,
+            overlay_cutoffs,
+            as_of_gen,
+        })
     }
 
     /// Point lookup across ancestor overlays, falling back to `as_of_gen`.
@@ -182,10 +260,10 @@ impl View {
         base_snapshot: Option<&Snapshot>,
         user_key: &[u8],
     ) -> Result<Option<Bytes>> {
-        for bid in &self.chain {
-            let okey = keys::branch_overlay_key(bid, user_key)?;
-            if let Some(raw) = snap.get(&okey)? {
-                return keys::decode_overlay_value_owner(raw);
+        for (idx, bid) in self.chain.iter().enumerate() {
+            let cutoff = self.overlay_cutoffs.get(idx).copied().flatten();
+            if let Some(resolved) = read_branch_overlay_at(snap, bid, cutoff, user_key)? {
+                return Ok(resolved);
             }
         }
         read_base_at(snap, base_snapshot, self.as_of_gen, user_key)
@@ -227,6 +305,7 @@ impl View {
             snap,
             args.base_snapshot,
             &self.chain,
+            &self.overlay_cutoffs,
             self.as_of_gen,
             args.range,
             visit,

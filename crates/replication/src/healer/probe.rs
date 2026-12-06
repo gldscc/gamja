@@ -84,13 +84,55 @@ pub(super) fn count_cluster_nodes(targets: &[ReplicaTarget]) -> (usize, usize) {
     (unhealthy, total)
 }
 
-pub(super) enum HealBuffer {
+pub(crate) struct TempHealFile {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl TempHealFile {
+    fn create() -> Result<Self> {
+        let nonce = crate::sealer::random_nonce_u64()?;
+        let path = std::env::temp_dir().join(format!("gamja-tier2-heal-{nonce:016x}.tmp"));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        Ok(Self {
+            file: Some(file),
+            path,
+        })
+    }
+
+    fn file_mut(&mut self) -> std::io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("heal temp file closed"))
+    }
+}
+
+impl Drop for TempHealFile {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) enum HealBuffer {
     Memory { bytes: Vec<u8>, _lease: MemoryLease },
-    TempFile { file: File, path: PathBuf },
+    TempFile(TempHealFile),
 }
 
 impl HealBuffer {
-    pub(super) fn new(store: &Store, shard_bytes: u64) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn temp_path_for_test(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::TempFile(temp) => Some(temp.path.as_path()),
+            Self::Memory { .. } => None,
+        }
+    }
+
+    pub(crate) fn new(store: &Store, shard_bytes: u64) -> Result<Self> {
         if shard_bytes <= MAX_IN_MEMORY_HEAL_BYTES
             && let Ok(lease) = store.reserve_memory(shard_bytes as usize)
         {
@@ -99,26 +141,28 @@ impl HealBuffer {
                 _lease: lease,
             });
         }
-        let nonce = crate::sealer::random_nonce_u64()?;
-        let path = std::env::temp_dir().join(format!("gamja-tier2-heal-{nonce:016x}.tmp"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        Ok(Self::TempFile { file, path })
+        Ok(Self::TempFile(TempHealFile::create()?))
     }
 
-    pub(super) fn into_reader(self) -> Result<HealReader> {
-        match self {
-            Self::Memory { bytes, _lease } => Ok(HealReader::Memory {
-                cursor: std::io::Cursor::new(bytes),
-                _lease,
-            }),
-            Self::TempFile { mut file, path } => {
+    pub(super) fn into_reader(mut self) -> Result<HealReader> {
+        match &mut self {
+            Self::Memory { .. } => {
+                let Self::Memory { bytes, _lease } = self else {
+                    unreachable!();
+                };
+                Ok(HealReader::Memory {
+                    cursor: std::io::Cursor::new(bytes),
+                    _lease,
+                })
+            }
+            Self::TempFile(temp) => {
+                let file = temp.file_mut()?;
                 file.flush()?;
                 file.seek(SeekFrom::Start(0))?;
-                Ok(HealReader::TempFile { file, path })
+                let Self::TempFile(temp) = self else {
+                    unreachable!();
+                };
+                Ok(HealReader::TempFile(temp))
             }
         }
     }
@@ -131,14 +175,14 @@ impl Write for HealBuffer {
                 bytes.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            Self::TempFile { file, .. } => file.write(buf),
+            Self::TempFile(temp) => temp.file_mut()?.write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Memory { .. } => Ok(()),
-            Self::TempFile { file, .. } => file.flush(),
+            Self::TempFile(temp) => temp.file_mut()?.flush(),
         }
     }
 }
@@ -148,10 +192,7 @@ pub(super) enum HealReader {
         cursor: std::io::Cursor<Vec<u8>>,
         _lease: MemoryLease,
     },
-    TempFile {
-        file: File,
-        path: PathBuf,
-    },
+    TempFile(TempHealFile),
 }
 
 impl Read for HealReader {
@@ -159,15 +200,7 @@ impl Read for HealReader {
         let cap = buf.len().min(STRIPE_CHUNK_BYTES);
         match self {
             Self::Memory { cursor, .. } => cursor.read(&mut buf[..cap]),
-            Self::TempFile { file, .. } => file.read(&mut buf[..cap]),
-        }
-    }
-}
-
-impl Drop for HealReader {
-    fn drop(&mut self) {
-        if let Self::TempFile { path, .. } = self {
-            let _ = fs::remove_file(path);
+            Self::TempFile(temp) => temp.file_mut()?.read(&mut buf[..cap]),
         }
     }
 }

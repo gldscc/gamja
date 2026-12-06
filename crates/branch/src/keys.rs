@@ -16,6 +16,8 @@ pub const TS: &[u8] = b"\x82branch_ts/";
 pub const OVERLAY: &[u8] = b"\x82br/";
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hist/<user_key>\0<gen_u64_be>`.
 pub const HIST: &[u8] = b"\x82branch_hist/";
+/// Historical COW pre-image prefix for parent branch overlays: `\x82branch_ohist/<branch_id>\0<user_key>\0<gen_u64_be>`.
+pub const OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const STATE: &[u8] = b"\x82branch_state/";
 /// Main trunk mutation tracker key.
@@ -25,12 +27,22 @@ pub const MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 pub const OVERLAY_TOMBSTONE: u8 = 0x00;
 /// Overlay live payload marker byte (`0x01 || value`).
 pub const OVERLAY_LIVE: u8 = 0x01;
+/// Overlay-history absent marker byte (`0x02`: key was not in the parent overlay at cutoff).
+pub const OVERLAY_ABSENT: u8 = 0x02;
 
 /// Decoded branch overlay or historical pre-image entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayEntry<'a> {
     Live(&'a [u8]),
     Tombstone,
+}
+
+/// Decoded parent-overlay pre-image entry, distinguishing tombstones from absent keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayHistoryEntry<'a> {
+    Live(&'a [u8]),
+    Tombstone,
+    Absent,
 }
 
 /// Returns `true` if `key` belongs to internal branch catalog/overlay metadata.
@@ -40,6 +52,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(TS)
         || key.starts_with(OVERLAY)
         || key.starts_with(HIST)
+        || key.starts_with(OHIST)
         || key.starts_with(STATE)
         || key == MAIN_LAST_GEN
 }
@@ -76,8 +89,24 @@ pub const fn encode_tombstone() -> [u8; 1] {
     [OVERLAY_TOMBSTONE]
 }
 
+/// Encode an overlay-history absent pre-image (`[0x02]`).
+pub const fn encode_absent() -> [u8; 1] {
+    [OVERLAY_ABSENT]
+}
+
 /// Decode an overlay value into [`OverlayEntry`].
 pub fn decode_overlay_value(raw: &[u8]) -> Result<OverlayEntry<'_>> {
+    match decode_overlay_history_value(raw)? {
+        OverlayHistoryEntry::Live(rest) => Ok(OverlayEntry::Live(rest)),
+        OverlayHistoryEntry::Tombstone => Ok(OverlayEntry::Tombstone),
+        OverlayHistoryEntry::Absent => {
+            Err(Error::Corruption("unknown branch overlay entry tag".into()))
+        }
+    }
+}
+
+/// Decode a parent-overlay pre-image value into [`OverlayHistoryEntry`].
+pub fn decode_overlay_history_value(raw: &[u8]) -> Result<OverlayHistoryEntry<'_>> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Err(Error::Corruption("empty branch overlay value".into()));
     };
@@ -88,9 +117,17 @@ pub fn decode_overlay_value(raw: &[u8]) -> Result<OverlayEntry<'_>> {
                     "invalid branch tombstone payload length".into(),
                 ));
             }
-            Ok(OverlayEntry::Tombstone)
+            Ok(OverlayHistoryEntry::Tombstone)
         }
-        OVERLAY_LIVE => Ok(OverlayEntry::Live(rest)),
+        OVERLAY_LIVE => Ok(OverlayHistoryEntry::Live(rest)),
+        OVERLAY_ABSENT => {
+            if !rest.is_empty() {
+                return Err(Error::Corruption(
+                    "invalid branch absent payload length".into(),
+                ));
+            }
+            Ok(OverlayHistoryEntry::Absent)
+        }
         _ => Err(Error::Corruption("unknown branch overlay entry tag".into())),
     }
 }
@@ -244,6 +281,11 @@ pub fn decode_branch_hist_key(key: &[u8]) -> Result<(&[u8], u64)> {
     let rest = key
         .strip_prefix(HIST)
         .ok_or_else(|| Error::Corruption("invalid branch history key prefix".into()))?;
+    decode_hist_suffix(rest)
+}
+
+/// Decode `<user_key>\0<write_gen_u64_be>` after stripping a history prefix.
+pub fn decode_hist_suffix(rest: &[u8]) -> Result<(&[u8], u64)> {
     if rest.len() < 9 || rest[rest.len() - 9] != 0 {
         return Err(Error::Corruption(
             "invalid branch history key suffix".into(),
@@ -252,4 +294,56 @@ pub fn decode_branch_hist_key(key: &[u8]) -> Result<(&[u8], u64)> {
     let user_key = &rest[..rest.len() - 9];
     let write_gen = model::binary::read_u64_be(&rest[rest.len() - 8..])?;
     Ok((user_key, write_gen))
+}
+
+/// Prefix for all overlay pre-images belonging to `branch_id`: `\x82branch_ohist/<branch_id>\0`.
+pub fn branch_ohist_branch_prefix(branch_id: &BranchId) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(OHIST.len() + branch_id.as_bytes().len() + 1);
+    prefix.extend_from_slice(OHIST);
+    prefix.extend_from_slice(branch_id.as_bytes());
+    prefix.push(0);
+    prefix
+}
+
+/// Prefix for overlay pre-images of `user_key` on `branch_id`:
+/// `\x82branch_ohist/<branch_id>\0<user_key>\0`.
+pub fn branch_ohist_prefix(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u8>> {
+    let branch_pfx_len = OHIST.len() + branch_id.as_bytes().len() + 1;
+    let total = branch_pfx_len
+        .checked_add(user_key.len())
+        .and_then(|n| n.checked_add(9))
+        .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
+        .ok_or(Error::InvalidArgument(
+            "branch overlay history key exceeds tree key limit".into(),
+        ))?;
+    let mut key = Vec::with_capacity(total - 8);
+    key.extend_from_slice(OHIST);
+    key.extend_from_slice(branch_id.as_bytes());
+    key.push(0);
+    key.extend_from_slice(user_key);
+    key.push(0);
+    Ok(key)
+}
+
+/// Full parent-overlay pre-image key: `\x82branch_ohist/<branch_id>\0<user_key>\0<write_gen_u64_be>`.
+pub fn branch_ohist_key(branch_id: &BranchId, user_key: &[u8], write_gen: u64) -> Result<Vec<u8>> {
+    let mut key = branch_ohist_prefix(branch_id, user_key)?;
+    key.extend_from_slice(&write_gen.to_be_bytes());
+    Ok(key)
+}
+
+/// Decode `\x82branch_ohist/<branch_id>\0<user_key>\0<write_gen_u64_be>`.
+pub fn decode_branch_ohist_key(key: &[u8]) -> Result<(BranchId, &[u8], u64)> {
+    let rest = key
+        .strip_prefix(OHIST)
+        .ok_or_else(|| Error::Corruption("invalid branch overlay history key prefix".into()))?;
+    let sep = rest.iter().position(|&b| b == 0).ok_or_else(|| {
+        Error::Corruption("missing branch delimiter in overlay history key".into())
+    })?;
+    let id_str = std::str::from_utf8(&rest[..sep])
+        .map_err(|_| Error::Corruption("non-UTF8 branch_id in overlay history key".into()))?;
+    let branch_id = BranchId::parse(id_str)
+        .map_err(|_| Error::Corruption("invalid branch_id in overlay history key".into()))?;
+    let (user_key, write_gen) = decode_hist_suffix(&rest[sep + 1..])?;
+    Ok((branch_id, user_key, write_gen))
 }

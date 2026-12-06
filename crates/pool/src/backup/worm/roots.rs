@@ -78,7 +78,16 @@ pub fn visit_worm_live_receipts(
     source: &Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    if source.may_contain_prefix(WORM_RCPT_PREFIX) {
+    let active_locks: std::collections::BTreeSet<String> =
+        if source.may_contain_prefix(WORM_RCPT_PREFIX) {
+            list_worm_locks_from_snapshot(source)?
+                .into_iter()
+                .map(|record| record.lock_id)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+    if !active_locks.is_empty() {
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let page = source.scan_prefix(WORM_RCPT_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
@@ -88,6 +97,10 @@ pub fn visit_worm_live_receipts(
             for (key, value) in &page.entries {
                 if !key.starts_with(WORM_RCPT_PREFIX) {
                     break;
+                }
+                let lock_id = decode_worm_rcpt_lock_id(key)?;
+                if !active_locks.contains(lock_id) {
+                    continue;
                 }
                 let receipt = decode_receipt(value)?;
                 emit(RootReference {
@@ -181,6 +194,18 @@ pub(super) fn worm_rcpt_key(lock_id: &str, receipt: &PreparedReceipt) -> Vec<u8>
     key.extend_from_slice(&receipt.dataset_id.0.to_be_bytes());
     key.extend_from_slice(&receipt.operation_id.0.to_be_bytes());
     key
+}
+
+fn decode_worm_rcpt_lock_id(key: &[u8]) -> Result<&str> {
+    let rest = key
+        .strip_prefix(WORM_RCPT_PREFIX)
+        .ok_or_else(|| Error::Corruption("invalid WORM receipt key prefix".into()))?;
+    let sep = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| Error::Corruption("missing delimiter in WORM receipt key".into()))?;
+    std::str::from_utf8(&rest[..sep])
+        .map_err(|_| Error::Corruption("non-UTF8 lock_id in WORM receipt key".into()))
 }
 
 pub(super) fn worm_snap_key(lock_id: &str) -> Vec<u8> {

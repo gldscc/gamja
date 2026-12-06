@@ -1,7 +1,8 @@
 use super::*;
-use crate::test_support::make_target_ex;
+use crate::test_support::{create_store, grp_id, make_target_ex, rep_id};
 use contracts::events::EventSeverity;
 use placement::{MediaClass, TierRole};
+use volume::Limits;
 
 fn make_node_target(id: u8, node: &str, devices: &[&str]) -> ReplicaTarget {
     make_target_ex(
@@ -378,5 +379,45 @@ fn plan_stripe_for_request_matches_with_and_without_cluster_map_across_rs_and_lr
         )?;
         assert_eq!(m_cached, m_rebuilt);
     }
+    Ok(())
+}
+
+#[test]
+fn sealer_and_auto_sealer_sweep_stale_scratch_on_startup_and_heal_buffer_cleans_on_drop()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "scratch-sweep.img", 16 << 20, Limits::default())?;
+    let scratch_root = dir.path().join("scratch");
+    let stale_seal = scratch_root.join(".seal-tmp").join("orphan-seg-dir");
+    let stale_auto = scratch_root.join(".auto-seal-tmp").join("orphan-auto-dir");
+    std::fs::create_dir_all(&stale_seal)?;
+    std::fs::create_dir_all(&stale_auto)?;
+    model::fs::atomic_write(&stale_seal.join("parity-00.tmp"), b"orphan-parity", None)?;
+    model::fs::atomic_write(&stale_auto.join("source.seg"), b"orphan-spool", None)?;
+
+    let sealer = Arc::new(SegmentSealer::new(store.clone(), scratch_root.clone())?);
+    assert!(
+        !stale_seal.exists(),
+        ".seal-tmp orphan must be swept on init"
+    );
+
+    let _auto = crate::AutoSealer::with_system_clock(
+        store.clone(),
+        sealer,
+        scratch_root,
+        crate::AutoSealerConfig::new(grp_id(1), rep_id(1), ErasureScheme::RS_2_1),
+    )?;
+    assert!(
+        !stale_auto.exists(),
+        ".auto-seal-tmp orphan must be swept on init"
+    );
+
+    // Dropping `HealBuffer` directly before `into_reader` must unlink its temp file.
+    let mut heal_buf = crate::healer::probe::HealBuffer::new(&store, 4 * 1024 * 1024)?;
+    std::io::Write::write_all(&mut heal_buf, b"partial-heal")?;
+    let temp_path = heal_buf.temp_path_for_test().map(PathBuf::from);
+    assert!(temp_path.as_ref().is_some_and(|p| p.exists()));
+    drop(heal_buf);
+    assert!(temp_path.as_ref().is_some_and(|p| !p.exists()));
     Ok(())
 }
