@@ -38,6 +38,22 @@ pub(super) fn apply_issue_join_token(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
+    if let Some(existing) = JOIN_TOKENS_TABLE.get_from(&tbl, record.summary.token_id.as_slice())? {
+        if existing.secret_hash == record.secret_hash
+            && existing.summary.role == record.summary.role
+            && existing.summary.node_hint == record.summary.node_hint
+            && existing.summary.max_uses == record.summary.max_uses
+        {
+            return Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: None,
+                },
+                SnapshotDelta::default(),
+            ));
+        }
+        return Err(ApplyRejection::conflict("join token ID already exists").into());
+    }
     if tbl.len()? >= MAX_RECORDS {
         return Err(ApplyRejection::resource_exhausted("join_tokens table limit reached").into());
     }

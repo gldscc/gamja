@@ -26,7 +26,7 @@ impl ControllerCommand {
         allow_loopback_hooks: bool,
     ) -> std::result::Result<(), (RejectedKind, String)> {
         match self.domain() {
-            CommandDomain::Control => self.validate_control(),
+            CommandDomain::Control => self.validate_control(allow_loopback_hooks),
             CommandDomain::Pki => self.validate_pki(),
             CommandDomain::Topology => self.validate_topology(),
             CommandDomain::Tables => self.validate_tables(),
@@ -44,12 +44,34 @@ impl ControllerCommand {
             .map_err(|(kind, message)| kind.into_error(message))
     }
 
-    fn validate_control(&self) -> std::result::Result<(), (RejectedKind, String)> {
+    fn validate_control(
+        &self,
+        allow_loopback_hooks: bool,
+    ) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
             Self::Noop => Ok(()),
+            Self::Deduplicated(inner) => {
+                contracts::controller::validate_request_id(&inner.request_id)
+                    .map_err(map_invalid_arg)?;
+                if matches!(inner.command, Self::Deduplicated(_)) {
+                    return Err(invalid_domain_arg(
+                        "nested deduplicated command is disallowed",
+                    ));
+                }
+                if inner
+                    .reply_json
+                    .as_ref()
+                    .is_some_and(|reply| reply.len() > 64 * 1024)
+                {
+                    return Err(invalid_domain_arg("cached reply_json exceeds 64 KiB bound"));
+                }
+                inner
+                    .command
+                    .validate_payload_with_loopback(allow_loopback_hooks)
+            }
             Self::Batch { commands } => {
                 for cmd in commands {
-                    cmd.validate_payload()?;
+                    cmd.validate_payload_with_loopback(allow_loopback_hooks)?;
                 }
                 Ok(())
             }

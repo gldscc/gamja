@@ -89,6 +89,7 @@ macro_rules! register_controller_commands {
     (@audit_mode optional) => { CommandAuditMode::Optional };
     (@audit_mode required) => { CommandAuditMode::Required };
     (@audit_mode batch) => { CommandAuditMode::Batch };
+    (@audit_mode dedup) => { CommandAuditMode::Batch };
 
     (@build_match $target:expr; $( $pat:pat => $body:expr, )*) => {
         match $target {
@@ -196,6 +197,13 @@ macro_rules! register_controller_commands {
             $( $rest )*
         )
     };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident (boxed), dedup), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant(payload) => payload.command.has_audit(), ]
+            $( $rest )*
+        )
+    };
     (@match_audit $target:expr; [ $( $acc:tt )* ]) => {
         register_controller_commands!(@build_match $target; $( $acc )*)
     };
@@ -204,6 +212,7 @@ macro_rules! register_controller_commands {
 register_controller_commands! {
     Control => {
         Noop(unit) => ("noop", none),
+        Deduplicated(boxed) => ("deduplicated", dedup),
         Batch => ("batch", batch),
     },
     Pki => {

@@ -99,6 +99,17 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
     enroll.pubkey_sec1 = pubkey;
     assert!(enroll.validate().is_err());
 
+    validate_request_id("req-abc_123:01.test")?;
+    assert!(validate_request_id("").is_err());
+    assert!(validate_request_id("bad space").is_err());
+    assert!(validate_request_id(&"x".repeat(MAX_REQUEST_ID_BYTES + 1)).is_err());
+    let tid1 = derive_join_token_id("req-join-1")?;
+    let tid2 = derive_join_token_id("req-join-1")?;
+    let tid3 = derive_join_token_id("req-join-2")?;
+    assert_ne!(tid1, [0u8; 16]);
+    assert_eq!(tid1, tid2);
+    assert_ne!(tid1, tid3);
+
     let (group_id, target_replica) = (ReplicaGroupId([0xaa; 16]), ReplicaId([0xbb; 16]));
     let mut fr = ForceRecoverRequest {
         group_id,

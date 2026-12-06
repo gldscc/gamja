@@ -3,7 +3,7 @@ use contracts::controller::PeerRole;
 use model::Error;
 use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use transport::{ControllerHttpRequest, ControllerHttpResponse, http_json};
 
 pub(crate) fn require_roles<'a>(
@@ -48,6 +48,54 @@ where
         Err(err) => return error_response(err),
     };
     run_blocking(worker_label, move || handler(peer, body)).await
+}
+
+pub(crate) fn extract_request_id(
+    body: &[u8],
+) -> std::result::Result<(Option<String>, Cow<'_, [u8]>), Error> {
+    let field = contracts::controller::REQUEST_ID_JSON_FIELD;
+    if !body.windows(field.len()).any(|w| w == field.as_bytes()) {
+        return Ok((None, Cow::Borrowed(body)));
+    }
+    let mut val: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| Error::InvalidArgument("invalid JSON request body".into()))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Ok((None, Cow::Borrowed(body)));
+    };
+    let Some(raw_id) = obj.remove(field) else {
+        return Ok((None, Cow::Borrowed(body)));
+    };
+    let Some(id_str) = raw_id.as_str() else {
+        return Err(Error::InvalidArgument("request_id must be a string".into()));
+    };
+    contracts::controller::validate_request_id(id_str)?;
+    let stripped = serde_json::to_vec(&val).map_err(Error::backend)?;
+    Ok((Some(id_str.to_owned()), Cow::Owned(stripped)))
+}
+
+pub(crate) async fn dispatch_with_roles_request_id<Req, F>(
+    req: ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(PeerPrincipal, Req, Option<String>) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+        Ok(p) => p.clone(),
+        Err(resp) => return resp,
+    };
+    let (request_id, stripped) = match extract_request_id(&req.body) {
+        Ok(parts) => parts,
+        Err(err) => return error_response(err),
+    };
+    let body: Req = match http_json::parse_json_body(&stripped) {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    run_blocking(worker_label, move || handler(peer, body, request_id)).await
 }
 
 pub(crate) async fn dispatch_optional_with_roles<Req, F>(

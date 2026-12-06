@@ -13,8 +13,10 @@ pub(crate) use agent::{
 use crate::{
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
+    store::ApplyOutcome,
 };
 use contracts::controller::{AdminOpKind, AdminOpReply, AdminOpRequest, PeerRole};
+use model::{ChunkId, Error};
 use pki::{PeerPrincipal, now_ms};
 
 pub(super) struct AdminOpMeta {
@@ -25,6 +27,7 @@ pub(super) struct AdminOpMeta {
     pub(super) action: String,
     pub(super) target: String,
     pub(super) confirmation_digest: Option<String>,
+    pub(super) dedup: Option<(String, [u8; 32])>,
 }
 
 impl AdminOpMeta {
@@ -55,16 +58,57 @@ impl AdminOpMeta {
 }
 
 /// Execute a guarded administrative operation on the active controller leader
-/// (`Validate -> Authorize -> Execute -> Audit/Event`).
+/// (`Validate -> Authorize -> Execute -> Audit/Event`) with optional `request_id` deduplication.
 pub fn execute_admin_op(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
     req: AdminOpRequest,
+    request_id: Option<String>,
 ) -> std::result::Result<AdminOpReply, ProposeError> {
     // 1. Validate
     req.validate()?;
+    if let Some(ref rid) = request_id {
+        contracts::controller::validate_request_id(rid)?;
+    }
     // 2. Authorize
     let _ = consensus.require_leader()?;
+    let dedup = match request_id {
+        Some(rid) => {
+            let bytes = serde_json::to_vec(&req).map_err(Error::backend)?;
+            let digest = ChunkId::from_bytes(&bytes).0;
+            if let Some(cached) = consensus.store().get_client_dedup(&rid)? {
+                if cached.request_digest != digest {
+                    return Err(ProposeError::Other(Error::Conflict(
+                        "request_id already used for a different request".into(),
+                    )));
+                }
+                match cached.outcome {
+                    ApplyOutcome::Rejected { kind, message } => {
+                        return Err(ProposeError::Other(kind.into_error(message)));
+                    }
+                    ApplyOutcome::Ok {
+                        audit: Some(entry), ..
+                    } if !matches!(req.op, AdminOpKind::IssueJoinToken(_)) => {
+                        return Ok(AdminOpReply {
+                            ok: true,
+                            audit_seq: entry.seq,
+                            audit_hash: entry.entry_hash,
+                            outcome: "ok".into(),
+                            detail: entry.detail,
+                            payload_json: cached.reply_json,
+                        });
+                    }
+                    _ => {
+                        return Err(ProposeError::Other(Error::Conflict(
+                            "request_id already applied".into(),
+                        )));
+                    }
+                }
+            }
+            Some((rid, digest))
+        }
+        None => None,
+    };
     let meta = AdminOpMeta {
         now_ms: now_ms(),
         actor: caller.node_id().to_owned(),
@@ -73,6 +117,7 @@ pub fn execute_admin_op(
         action: req.op.action_name().to_owned(),
         target: req.op.target_label(),
         confirmation_digest: Some(req.confirmation_digest.clone()),
+        dedup,
     };
 
     // 3. Execute -> 4. Audit

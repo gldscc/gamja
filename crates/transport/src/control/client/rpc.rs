@@ -97,6 +97,27 @@ impl ControllerClient {
         self.request_json(path, req, timeout_override, Replay::AtMostOnce)
     }
 
+    /// Mutating controller request carrying an explicit client idempotency `request_id`.
+    pub(crate) fn post_json_with_request_id<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &Req,
+        request_id: &str,
+        timeout_override: Option<Duration>,
+    ) -> Result<Resp> {
+        contracts::controller::validate_request_id(request_id)?;
+        let mut val = serde_json::to_value(req).map_err(Error::backend)?;
+        let obj = val.as_object_mut().ok_or_else(|| {
+            Error::InvalidArgument("request_id requires a JSON object payload".into())
+        })?;
+        obj.insert(
+            contracts::controller::REQUEST_ID_JSON_FIELD.to_owned(),
+            serde_json::Value::String(request_id.to_owned()),
+        );
+        let payload = serde_json::to_vec(&val).map_err(Error::backend)?;
+        self.request_payload(path, payload, timeout_override, Replay::AtMostOnce)
+    }
+
     /// Read-only or convergent controller request ([`Replay::Idempotent`]).
     pub(crate) fn query_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
@@ -115,6 +136,16 @@ impl ControllerClient {
         replay: Replay,
     ) -> Result<Resp> {
         let payload = serde_json::to_vec(req).map_err(Error::backend)?;
+        self.request_payload(path, payload, timeout_override, replay)
+    }
+
+    fn request_payload<Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: Vec<u8>,
+        timeout_override: Option<Duration>,
+        replay: Replay,
+    ) -> Result<Resp> {
         let (http, order, base_timeout) = {
             let guard = self.inner.read();
             let mut order = Vec::with_capacity(guard.seeds.len() + 1);
@@ -384,6 +415,219 @@ mod tests {
             1,
             "all 6 sequential consensus RPCs must reuse one keep-alive mTLS connection"
         );
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockReply {
+        Ok,
+        OutcomeUnknown503,
+        DropPostSend,
+        RedirectTo(&'static str),
+    }
+
+    fn spawn_mock_controller(
+        rt: &tokio::runtime::Runtime,
+        acceptor: tokio_rustls::TlsAcceptor,
+        mode: MockReply,
+        hits: Arc<AtomicUsize>,
+        redirect_target: Option<String>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = streaming::net::accept_resilient(&listener).await;
+                    let acc = acceptor.clone();
+                    let hits = Arc::clone(&hits);
+                    let redirect_target = redirect_target.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acc.accept(stream).await else {
+                            return;
+                        };
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            let redirect_target = redirect_target.clone();
+                            async move {
+                                let _ = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map_err(std::io::Error::other)?;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                match mode {
+                                    MockReply::Ok => {
+                                        let body = br#"{"ok":true}"#.to_vec();
+                                        Response::builder()
+                                            .status(200)
+                                            .header(CONTENT_LENGTH, body.len().to_string())
+                                            .body(Full::new(Bytes::from(body)))
+                                            .map_err(std::io::Error::other)
+                                    }
+                                    MockReply::OutcomeUnknown503 => {
+                                        let (status, body) =
+                                            crate::rpc::http_json::encode_domain_error(
+                                                &Error::outcome_unknown("staged, no quorum"),
+                                            );
+                                        Response::builder()
+                                            .status(status)
+                                            .header(CONTENT_LENGTH, body.len().to_string())
+                                            .body(Full::new(Bytes::from(body)))
+                                            .map_err(std::io::Error::other)
+                                    }
+                                    MockReply::DropPostSend => {
+                                        Err(std::io::Error::other("drop post-send"))
+                                    }
+                                    MockReply::RedirectTo(fallback) => {
+                                        let addr =
+                                            redirect_target.unwrap_or_else(|| fallback.to_owned());
+                                        let body = serde_json::to_vec(&LeaderRedirect {
+                                            leader_id: None,
+                                            leader_addr: Some(addr),
+                                            term: AuthorityTerm(5),
+                                            message: "not leader".into(),
+                                        })
+                                        .unwrap();
+                                        Response::builder()
+                                            .status(421)
+                                            .header(CONTENT_LENGTH, body.len().to_string())
+                                            .body(Full::new(Bytes::from(body)))
+                                            .map_err(std::io::Error::other)
+                                    }
+                                }
+                            }
+                        });
+                        let _ = crate::http_server::hardened_http1_builder()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await;
+                    });
+                }
+            });
+            (format!("https://127.0.0.1:{port}"), handle)
+        })
+    }
+
+    #[test]
+    fn controller_client_post_json_failover_safety_across_mtls_replicas() -> Result<()> {
+        let pair = crate::tests::mtls_pair(
+            "ctrl-failover-safety",
+            PeerRole::Controller,
+            PeerRole::Controller,
+        )?;
+        let acceptor =
+            pki::tls::server_with_client_auth(&pair.srv_cert, &pair.srv_key, &pair.ca_pem, true)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Replica 1 returns 503 OutcomeUnknown -> post_json MUST NOT fail over to Replica 2.
+        let hits_r1 = Arc::new(AtomicUsize::new(0));
+        let hits_r2 = Arc::new(AtomicUsize::new(0));
+        let (r1, h1) = spawn_mock_controller(
+            &rt,
+            acceptor.clone(),
+            MockReply::OutcomeUnknown503,
+            Arc::clone(&hits_r1),
+            None,
+        );
+        let (r2, h2) = spawn_mock_controller(
+            &rt,
+            acceptor.clone(),
+            MockReply::Ok,
+            Arc::clone(&hits_r2),
+            None,
+        );
+        let client = ControllerClient::connect_mtls(
+            vec![r1, r2.clone()],
+            &pair.ca_pem,
+            &pair.cli_cert,
+            &pair.cli_key,
+        )?;
+        let err = client
+            .post_json::<_, serde_json::Value>(
+                "/v1/ctrl/mutate",
+                &serde_json::json!({"op": 1}),
+                None,
+            )
+            .expect_err("503 OutcomeUnknown must stay sticky and never fail over");
+        assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
+        assert_eq!(hits_r1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_r2.load(Ordering::SeqCst), 0);
+        h1.abort();
+
+        // 2. Replica 1 drops connection post-send -> post_json MUST NOT fail over to Replica 2.
+        let hits_drop = Arc::new(AtomicUsize::new(0));
+        let (r_drop, h_drop) = spawn_mock_controller(
+            &rt,
+            acceptor.clone(),
+            MockReply::DropPostSend,
+            Arc::clone(&hits_drop),
+            None,
+        );
+        let client_drop = ControllerClient::connect_mtls(
+            vec![r_drop, r2.clone()],
+            &pair.ca_pem,
+            &pair.cli_cert,
+            &pair.cli_key,
+        )?;
+        let err = client_drop
+            .post_json::<_, serde_json::Value>(
+                "/v1/ctrl/mutate",
+                &serde_json::json!({"op": 2}),
+                None,
+            )
+            .expect_err("post-send drop must stay OutcomeUnknown and never fail over");
+        assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
+        assert_eq!(hits_drop.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_r2.load(Ordering::SeqCst), 0);
+        h_drop.abort();
+
+        // 3. Replica 1 returns 421 NotLeader -> post_json DOES fail over to Replica 2.
+        let hits_redir = Arc::new(AtomicUsize::new(0));
+        let (r_redir, h_redir) = spawn_mock_controller(
+            &rt,
+            acceptor,
+            MockReply::RedirectTo(""),
+            Arc::clone(&hits_redir),
+            Some(r2.clone()),
+        );
+        let client_redir = ControllerClient::connect_mtls(
+            vec![r_redir],
+            &pair.ca_pem,
+            &pair.cli_cert,
+            &pair.cli_key,
+        )?;
+        let ok: serde_json::Value =
+            client_redir.post_json("/v1/ctrl/mutate", &serde_json::json!({"op": 3}), None)?;
+        assert_eq!(ok["ok"], true);
+        assert_eq!(hits_redir.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_r2.load(Ordering::SeqCst), 1);
+        h_redir.abort();
+
+        // 4. Replica 1 connection refused -> post_json DOES fail over to Replica 2.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_origin = format!("https://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let client_refused = ControllerClient::connect_mtls(
+            vec![refused_origin, r2],
+            &pair.ca_pem,
+            &pair.cli_cert,
+            &pair.cli_key,
+        )?;
+        let ok2: serde_json::Value = client_refused.post_json_with_request_id(
+            "/v1/ctrl/mutate",
+            &serde_json::json!({"op": 4}),
+            "req-failover-4",
+            None,
+        )?;
+        assert_eq!(ok2["ok"], true);
+        assert_eq!(hits_r2.load(Ordering::SeqCst), 2);
+        h2.abort();
+
         Ok(())
     }
 }

@@ -810,6 +810,154 @@ fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     assert_eq!(reopened.raft_meta().domain_revisions, expected);
 }
 
+#[test]
+fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_join_tokens() {
+    use crate::store::{
+        ApplyOutcome, JoinTokenRecord,
+        commands::{DeduplicatedCommand, RejectedKind},
+    };
+    use contracts::controller::{PeerRole, derive_join_token_id};
+
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([31; 16]), ReplicaId([1; 16]));
+    let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    store.persist_term_and_vote(1, Some(rid)).unwrap();
+    store.set_max_dedup_entries(3).unwrap();
+
+    let owner = |pool_byte: u8| -> transport::control::Owner {
+        de(&format!(
+            r#"{{"pool":[{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte}],"address":"127.0.0.1:7100","epoch":1,"dataset":42,"start":"a","end":"z"}}"#
+        ))
+    };
+
+    // 1. Deterministic join-token ID + request_id deduplication.
+    let tok_req_id = "req-join-deterministic-1";
+    let det_token_id = derive_join_token_id(tok_req_id).unwrap();
+    let tok_rec = JoinTokenRecord {
+        summary: contracts::controller::JoinTokenSummary {
+            token_id: det_token_id,
+            role: PeerRole::Agent,
+            node_hint: Some("agent-1".into()),
+            created_by: "admin".into(),
+            created_at_ms: 100,
+            expires_at_ms: 10_000,
+            max_uses: 1,
+            used_count: 0,
+            revoked: false,
+        },
+        secret_hash: [0x55; 32],
+    };
+    let issue_cmd = Cmd::Deduplicated(Box::new(DeduplicatedCommand {
+        request_id: tok_req_id.into(),
+        request_digest: None,
+        reply_json: None,
+        command: Cmd::IssueJoinToken {
+            record: Box::new(tok_rec.clone()),
+            audit: Box::new(de(AUD)),
+        },
+    }));
+
+    let apply_outcome = |s: &ControllerStore, cmd: &Cmd| -> ApplyOutcome {
+        let b = s.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        s.apply_committed_up_to(b.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    };
+
+    let first = apply_outcome(&store, &issue_cmd);
+    let (first_rev, first_seq) = match first {
+        ApplyOutcome::Ok {
+            revision,
+            audit: Some(entry),
+        } => (revision, entry.seq),
+        other => panic!("expected Ok with audit, got {other:?}"),
+    };
+    assert_eq!(store.list_join_tokens().unwrap().len(), 1);
+    assert_eq!(store.list_audit(0, 32).unwrap().0.len(), 1);
+
+    // Replay exact same request_id -> cached outcome returned, zero double-apply or duplicate token.
+    let replay = apply_outcome(&store, &issue_cmd);
+    match replay {
+        ApplyOutcome::Ok {
+            revision,
+            audit: Some(entry),
+        } => {
+            assert_eq!(revision, first_rev);
+            assert_eq!(entry.seq, first_seq);
+        }
+        other => panic!("expected cached Ok outcome on replay, got {other:?}"),
+    }
+    assert_eq!(store.raft_meta().revision, first_rev);
+    assert_eq!(store.list_join_tokens().unwrap().len(), 1);
+    assert_eq!(store.list_audit(0, 32).unwrap().0.len(), 1);
+
+    // Reusing same request_id with a different command is rejected with Conflict.
+    let conflict_cmd = Cmd::Deduplicated(Box::new(DeduplicatedCommand {
+        request_id: tok_req_id.into(),
+        request_digest: None,
+        reply_json: None,
+        command: Cmd::RegisterOwner {
+            owner: Box::new(owner(9)),
+            audit: Box::new(de(AUD)),
+        },
+    }));
+    assert!(matches!(
+        apply_outcome(&store, &conflict_cmd),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+    assert_eq!(store.raft_meta().revision, first_rev);
+    assert_eq!(store.list_audit(0, 32).unwrap().0.len(), 1);
+
+    // 2. Bounded eviction (cap = 3): insert req-2, req-3, req-4 -> req-join-deterministic-1 is evicted.
+    for (idx, rid_str) in ["req-2", "req-3", "req-4"].iter().enumerate() {
+        let cmd = Cmd::Deduplicated(Box::new(DeduplicatedCommand {
+            request_id: (*rid_str).into(),
+            request_digest: None,
+            reply_json: Some(format!(r#"{{"ok":true,"idx":{idx}}}"#)),
+            command: Cmd::RegisterOwner {
+                owner: Box::new(owner((idx + 10) as u8)),
+                audit: Box::new(de(AUD)),
+            },
+        }));
+        assert!(matches!(
+            apply_outcome(&store, &cmd),
+            ApplyOutcome::Ok { .. }
+        ));
+    }
+    assert_eq!(store.client_dedup_count().unwrap(), 3);
+    assert!(store.get_client_dedup(tok_req_id).unwrap().is_none());
+    assert!(store.get_client_dedup("req-2").unwrap().is_some());
+    assert!(store.get_client_dedup("req-3").unwrap().is_some());
+    assert!(store.get_client_dedup("req-4").unwrap().is_some());
+
+    // Even after ring eviction of tok_req_id, deterministic token_id guards against duplicate token mint.
+    let late_same_tok = Cmd::IssueJoinToken {
+        record: Box::new(tok_rec),
+        audit: Box::new(de(AUD)),
+    };
+    let rev_before = store.raft_meta().revision;
+    assert!(matches!(
+        apply_outcome(&store, &late_same_tok),
+        ApplyOutcome::Ok { audit: None, .. }
+    ));
+    assert_eq!(store.raft_meta().revision, rev_before);
+    assert_eq!(store.list_join_tokens().unwrap().len(), 1);
+
+    // 3. Dedup table persists across store reopen.
+    drop(store);
+    let reopened = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    let saved = reopened
+        .get_client_dedup("req-4")
+        .unwrap()
+        .expect("req-4 dedup entry must persist across restart");
+    assert_eq!(saved.reply_json.as_deref(), Some(r#"{"ok":true,"idx":2}"#));
+}
+
 mod log_matching {
     use super::{Cmd, ControllerStore};
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicateReply};

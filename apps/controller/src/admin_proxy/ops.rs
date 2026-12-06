@@ -4,11 +4,11 @@ use super::AdminOpMeta;
 use crate::{
     ca::JoinTokenRecord,
     consensus::{ConsensusEngine, ProposeError},
-    store::ControllerCommand,
+    store::{ControllerCommand, DeduplicatedCommand},
 };
 use contracts::{
     agent::NodeState,
-    controller::{AdminOpReply, IssuedJoinToken, JoinTokenSpec},
+    controller::{AdminOpReply, IssuedJoinToken, JoinTokenSpec, derive_join_token_id},
     replication::ReplicaId,
 };
 use model::{Error, Result};
@@ -17,14 +17,29 @@ use transport::{control::RebalanceThrottleRecord, control::ScrubIopsLimitRecord}
 
 fn commit_audited_command(
     consensus: &ConsensusEngine,
+    meta: &AdminOpMeta,
     cmd: ControllerCommand,
     missing_audit_msg: &'static str,
+    cache_payload: bool,
     build_payload: impl FnOnce() -> Result<Option<String>>,
 ) -> std::result::Result<AdminOpReply, ProposeError> {
+    let payload_json = build_payload()?;
+    let cmd = match &meta.dedup {
+        Some((rid, digest)) => ControllerCommand::Deduplicated(Box::new(DeduplicatedCommand {
+            request_id: rid.clone(),
+            request_digest: Some(*digest),
+            reply_json: if cache_payload {
+                payload_json.clone()
+            } else {
+                None
+            },
+            command: cmd,
+        })),
+        None => cmd,
+    };
     let outcome = consensus.propose(cmd)?;
     let (_, entry) = outcome.into_result()?;
     let entry = entry.ok_or_else(|| Error::Corruption(missing_audit_msg.into()))?;
-    let payload_json = build_payload()?;
     Ok(AdminOpReply {
         ok: true,
         audit_seq: entry.seq,
@@ -51,7 +66,16 @@ pub(super) fn handle_issue_join_token(
         .store()
         .get_ca_root()?
         .ok_or_else(|| ProposeError::NoQuorum("controller Root CA is not initialized".into()))?;
-    let token = JoinToken::generate(ca.ca_sha256_pin)?;
+    let mut token = JoinToken::generate(ca.ca_sha256_pin)?;
+    if let Some((rid, _)) = &meta.dedup {
+        let det_id = derive_join_token_id(rid)?;
+        if consensus.store().get_join_token(&det_id)?.is_some() {
+            return Err(ProposeError::Other(Error::Conflict(
+                "join token already issued for request_id".into(),
+            )));
+        }
+        token.token_id = det_id;
+    }
     let expires_at_ms = meta
         .now_ms
         .saturating_add(spec.ttl_secs.saturating_mul(1_000));
@@ -76,11 +100,13 @@ pub(super) fn handle_issue_join_token(
     );
     commit_audited_command(
         consensus,
+        meta,
         ControllerCommand::IssueJoinToken {
             record: Box::new(record),
             audit: Box::new(audit),
         },
         "missing audit entry after IssueJoinToken commit",
+        false,
         || {
             let issued = IssuedJoinToken {
                 token: token.encode().to_string(),
@@ -99,11 +125,13 @@ pub(super) fn handle_revoke_join_token(
     let audit = meta.audit("ok", "join token revoked");
     commit_audited_command(
         consensus,
+        meta,
         ControllerCommand::RevokeJoinToken {
             token_id,
             audit: Box::new(audit),
         },
         "missing audit entry after RevokeJoinToken commit",
+        true,
         || Ok(None),
     )
 }
@@ -125,11 +153,13 @@ pub(super) fn handle_adjust_scrub_iops(
     );
     commit_audited_command(
         consensus,
+        meta,
         ControllerCommand::SetScrubIops {
             config: config.clone(),
             audit: Box::new(audit),
         },
         "missing audit entry after AdjustScrubIops commit",
+        true,
         || encode_payload(&config),
     )
 }
@@ -151,11 +181,13 @@ pub(super) fn handle_set_rebalance_throttle(
     );
     commit_audited_command(
         consensus,
+        meta,
         ControllerCommand::SetRebalanceThrottle {
             config: config.clone(),
             audit: Box::new(audit),
         },
         "missing audit entry after SetRebalanceThrottle commit",
+        true,
         || encode_payload(&config),
     )
 }
@@ -188,11 +220,13 @@ pub(super) fn handle_drain_rack(
     let audit = meta.audit("ok", detail);
     commit_audited_command(
         consensus,
+        meta,
         ControllerCommand::SetAgentsState {
             updates,
             audit: Some(Box::new(audit)),
         },
         "missing audit entry after DrainRack commit",
+        true,
         || {
             encode_payload(&serde_json::json!({
                 "rack_id": rack_id,

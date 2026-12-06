@@ -3,6 +3,7 @@ mod autopilot;
 pub(in crate::store) mod autorag;
 pub(in crate::store) mod branches;
 mod cluster;
+mod dedup;
 mod events;
 pub(in crate::store) mod ops;
 mod pki;
@@ -19,6 +20,7 @@ use self::{
     autorag::apply_autorag_command,
     branches::apply_branches_command,
     cluster::{apply_create_placement, apply_register_owner, apply_upsert_replica_group},
+    dedup::apply_deduplicated_command,
     ops::apply_ops_command,
     pki::apply_pki_command,
     projections::apply_projections_command,
@@ -142,6 +144,12 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ApplyContext {
+    pub(super) allow_loopback_hooks: bool,
+    pub(super) max_dedup_entries: usize,
+}
+
 pub(super) fn apply_locked(
     db: &Database,
     snapshot: &ArcSwap<ControllerReadSnapshot>,
@@ -150,6 +158,10 @@ pub(super) fn apply_locked(
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
     let mut results = Vec::new();
+    let ctx = ApplyContext {
+        allow_loopback_hooks: guard.allow_loopback_hooks,
+        max_dedup_entries: guard.max_dedup_entries,
+    };
     if target_commit > guard.meta.committed_order {
         guard.meta.committed_order = target_commit;
     }
@@ -176,8 +188,7 @@ pub(super) fn apply_locked(
         next_meta.applied_order = next_order;
         next_meta.applied_term = batch.entry_term.0;
 
-        let (outcome, delta) =
-            apply_command_in_tx(&tx, &mut next_meta, cmd, guard.allow_loopback_hooks)?;
+        let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd, ctx)?;
         let outbox_events = delta.ops.outbox_events.clone();
         save_raft_meta(&tx, &next_meta)?;
         tx.commit()?;
@@ -196,21 +207,23 @@ fn apply_command_in_tx(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    allow_loopback_hooks: bool,
+    ctx: ApplyContext,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     // Batch sub-commands carry independent outcomes, so validate only leaf commands upfront.
     if !matches!(cmd, ControllerCommand::Batch { .. })
-        && let Err((kind, message)) = cmd.validate_payload_with_loopback(allow_loopback_hooks)
+        && let Err((kind, message)) = cmd.validate_payload_with_loopback(ctx.allow_loopback_hooks)
     {
         return Ok(ApplyOutcome::rejected(kind, message));
     }
 
     match cmd.domain() {
-        CommandDomain::Control => apply_control_command(tx, meta, cmd, allow_loopback_hooks),
+        CommandDomain::Control => apply_control_command(tx, meta, cmd, ctx),
         CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
         CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
         CommandDomain::Tables => finish_apply(apply_tables_command(tx, meta, cmd)),
-        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd, allow_loopback_hooks)),
+        CommandDomain::Ops => {
+            finish_apply(apply_ops_command(tx, meta, cmd, ctx.allow_loopback_hooks))
+        }
         CommandDomain::Branches => finish_apply(apply_branches_command(tx, meta, cmd)),
         CommandDomain::Projections => finish_apply(apply_projections_command(tx, meta, cmd)),
         CommandDomain::AutoRag => finish_apply(apply_autorag_command(tx, meta, cmd)),
@@ -222,7 +235,7 @@ fn apply_control_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-    allow_loopback_hooks: bool,
+    ctx: ApplyContext,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     match cmd {
         ControllerCommand::Noop => Ok((
@@ -232,12 +245,12 @@ fn apply_control_command(
             },
             SnapshotDelta::default(),
         )),
+        ControllerCommand::Deduplicated(dedup) => apply_deduplicated_command(tx, meta, *dedup, ctx),
         ControllerCommand::Batch { commands: cmds } => {
             let mut outcomes = Vec::with_capacity(cmds.len());
             let mut combined_delta = SnapshotDelta::default();
             for sub in cmds {
-                let (outcome, sub_delta) =
-                    apply_command_in_tx(tx, meta, sub, allow_loopback_hooks)?;
+                let (outcome, sub_delta) = apply_command_in_tx(tx, meta, sub, ctx)?;
                 outcomes.push(outcome);
                 combined_delta.merge(sub_delta);
             }

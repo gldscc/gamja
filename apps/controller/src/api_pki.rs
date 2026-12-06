@@ -3,17 +3,20 @@
 
 use crate::{
     api::{
-        ApiState, GuardedMutation, error_json, error_response, ok_json, ok_json_arcs,
-        propose_error_response, run_guarded_op,
+        ApiState, GuardedMutation, error_json, error_response,
+        guarded_op::{GuardedOpInput, run_guarded_op_dedup},
+        ok_json, ok_json_arcs, propose_error_response,
     },
     audit::AuditInput,
     ca::{self, JoinTokenRecord},
+    consensus::ProposeError,
     store::ControllerCommand,
 };
 use contracts::controller::{
     AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec,
-    JoinTokenSummary, RenewReply, RenewRequest, RevokeJoinTokenRequest,
+    JoinTokenSummary, RenewReply, RenewRequest, RevokeJoinTokenRequest, derive_join_token_id,
 };
+use model::Error;
 use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, now_secs};
 use transport::{ControllerHttpResponse, control::Owner, control::Placement};
 
@@ -177,19 +180,30 @@ pub(crate) fn handle_issue_token(
     state: &ApiState,
     peer: PeerPrincipal,
     spec: JoinTokenSpec,
+    request_id: Option<String>,
 ) -> ControllerHttpResponse {
-    run_guarded_op(
-        &state.consensus,
-        &peer,
-        spec,
+    run_guarded_op_dedup(
+        GuardedOpInput {
+            consensus: &state.consensus,
+            peer: &peer,
+            req: spec,
+            request_id,
+        },
         |s| s.validate(),
         |ctx, s| {
             let ca = ctx.consensus.store().get_ca_root()?.ok_or_else(|| {
-                crate::consensus::ProposeError::NoQuorum(
-                    "controller Root CA is not initialized".into(),
-                )
+                ProposeError::NoQuorum("controller Root CA is not initialized".into())
             })?;
-            let token = JoinToken::generate(ca.ca_sha256_pin)?;
+            let mut token = JoinToken::generate(ca.ca_sha256_pin)?;
+            if let Some(ref rid) = ctx.request_id {
+                let det_id = derive_join_token_id(rid)?;
+                if ctx.consensus.store().get_join_token(&det_id)?.is_some() {
+                    return Err(ProposeError::Other(Error::Conflict(
+                        "join token already issued for request_id".into(),
+                    )));
+                }
+                token.token_id = det_id;
+            }
             let summary = JoinTokenSummary {
                 token_id: token.token_id,
                 role: s.role,
@@ -222,7 +236,8 @@ pub(crate) fn handle_issue_token(
                     token: token.encode().to_string(),
                     summary,
                 },
-            ))
+            )
+            .without_reply_cache())
         },
         |_, _| {},
     )
@@ -242,11 +257,15 @@ pub(crate) fn handle_revoke_token(
     state: &ApiState,
     peer: PeerPrincipal,
     req: RevokeJoinTokenRequest,
+    request_id: Option<String>,
 ) -> ControllerHttpResponse {
-    run_guarded_op(
-        &state.consensus,
-        &peer,
-        req,
+    run_guarded_op_dedup(
+        GuardedOpInput {
+            consensus: &state.consensus,
+            peer: &peer,
+            req,
+            request_id,
+        },
         |r| r.validate(),
         |ctx, r| {
             let audit = ctx.audit(
@@ -288,11 +307,15 @@ pub(crate) fn handle_register_owner(
     state: &ApiState,
     peer: PeerPrincipal,
     owner: Owner,
+    request_id: Option<String>,
 ) -> ControllerHttpResponse {
-    run_guarded_op(
-        &state.consensus,
-        &peer,
-        owner,
+    run_guarded_op_dedup(
+        GuardedOpInput {
+            consensus: &state.consensus,
+            peer: &peer,
+            req: owner,
+            request_id,
+        },
         |o| o.validate(),
         |ctx, o| {
             let audit = ctx.audit(
@@ -316,11 +339,15 @@ pub(crate) fn handle_create_placement(
     state: &ApiState,
     peer: PeerPrincipal,
     placement: Placement,
+    request_id: Option<String>,
 ) -> ControllerHttpResponse {
-    run_guarded_op(
-        &state.consensus,
-        &peer,
-        placement,
+    run_guarded_op_dedup(
+        GuardedOpInput {
+            consensus: &state.consensus,
+            peer: &peer,
+            req: placement,
+            request_id,
+        },
         |p| p.validate(),
         |ctx, p| {
             let audit = ctx.audit(

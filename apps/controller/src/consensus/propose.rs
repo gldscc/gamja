@@ -272,10 +272,18 @@ impl ConsensusEngine {
         }
 
         // Quorum (>= q replicas) has durably fsynced `batch` -> commit & apply locally!
-        let outcomes = self.store.apply_committed_up_to(target_order)?;
+        let outcomes = self
+            .store
+            .apply_committed_up_to(target_order)
+            .map_err(|err| ProposeError::from(err).after_local_append())?;
         let meta = self.store.raft_meta();
         let _ = self.revision_tx.send(meta.revision);
-        if self.store.get_ca_root()?.is_some() {
+        if self
+            .store
+            .get_ca_root()
+            .map_err(|err| ProposeError::from(err).after_local_append())?
+            .is_some()
+        {
             self.state.lock().ca_initialized = true;
         }
 

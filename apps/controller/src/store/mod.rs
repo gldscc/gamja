@@ -17,9 +17,9 @@ mod typed;
 mod tests;
 
 pub use commands::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, CommandDomain, ControllerCommand,
-    RaftMeta, RecordPromotionAuditCmd, RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd,
-    RotateScimTokenCmd, StoredExternalAuthConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
+    ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
+    ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
 pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
@@ -114,6 +114,10 @@ pub(super) const ILM_POLICIES_TABLE: TypedStoreTable<IlmPolicy> =
     TypedStoreTable::new("ilm_policies", "corrupt ilm_policies record");
 pub(super) const SNAPSHOT_SCHEDULES_TABLE: TypedStoreTable<SnapshotSchedule> =
     TypedStoreTable::new("snapshot_schedules", "corrupt snapshot_schedules record");
+pub(super) const CLIENT_DEDUP_TABLE: TypedStoreTable<ClientDedupRecord> =
+    TypedStoreTable::new("client_dedup", "corrupt client_dedup record");
+pub(super) const CLIENT_DEDUP_RING: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("client_dedup_ring");
 pub(super) const OPS_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ops_state");
 
 pub(super) const COMMAND_CODEC: TypedKvCodec<ControllerCommand> =
@@ -146,6 +150,7 @@ pub(super) const REBALANCE_THROTTLE_CODEC: TypedKvCodec<RebalanceThrottleRecord>
     TypedKvCodec::new("corrupt ops_state rebalance_throttle record");
 
 pub(super) const MAX_OUTBOX_EVENTS: usize = 4096;
+pub const MAX_CLIENT_DEDUP_ENTRIES: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
 pub(super) const OPS_FEATURE_GATE_KEY: &[u8] = b"feature_gate";
@@ -172,6 +177,7 @@ pub(in crate::store) struct StoreInner {
     pub(in crate::store) meta: RaftMeta,
     pub(in crate::store) log: CatchupLog,
     pub(in crate::store) allow_loopback_hooks: bool,
+    pub(in crate::store) max_dedup_entries: usize,
 }
 
 impl ControllerStore {
@@ -225,6 +231,8 @@ impl ControllerStore {
         tx.open_table(TENANT_QUOTAS_TABLE.def())?;
         tx.open_table(ILM_POLICIES_TABLE.def())?;
         tx.open_table(SNAPSHOT_SCHEDULES_TABLE.def())?;
+        tx.open_table(CLIENT_DEDUP_TABLE.def())?;
+        tx.open_table(CLIENT_DEDUP_RING)?;
         tx.open_table(OPS_STATE)?;
         tx.commit()?;
 
@@ -245,6 +253,7 @@ impl ControllerStore {
                 meta,
                 log,
                 allow_loopback_hooks: false,
+                max_dedup_entries: MAX_CLIENT_DEDUP_ENTRIES,
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,
@@ -274,6 +283,13 @@ impl ControllerStore {
         self.inner
             .lock()
             .is_ok_and(|guard| guard.allow_loopback_hooks)
+    }
+
+    /// Adjust the bounded client `request_id` deduplication ring capacity (`[1, MAX_CLIENT_DEDUP_ENTRIES]`).
+    pub fn set_max_dedup_entries(&self, cap: usize) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.max_dedup_entries = cap.clamp(1, MAX_CLIENT_DEDUP_ENTRIES);
+        Ok(())
     }
 
     pub fn wal_sync_count(&self) -> u64 {

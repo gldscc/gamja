@@ -839,3 +839,37 @@ fn repair_from_classifies_follower_cursor_against_leader_log() {
     assert_eq!(repair_from(&leader, 3, 3, AuthorityTerm(2)), Some(2));
     assert_eq!(repair_from(&leader, 3, 5, t1), None);
 }
+
+#[test]
+fn post_stage_no_quorum_encodes_as_503_outcome_unknown() {
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([14; 16]), ReplicaId([1; 16]));
+    let peers = vec![peer_cfg(2), peer_cfg(3)];
+    let transport = Arc::new(ScriptedPeerTransport::new(&[
+        (ReplicaId([2; 16]), false),
+        (ReplicaId([3; 16]), false),
+    ]));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+    let eng = ConsensusEngine::with_test_transport(
+        test_config(dir.path(), gid, rid, peers),
+        store,
+        transport,
+    )
+    .unwrap();
+    force_leader_for_test(&eng, 2);
+
+    let err = eng
+        .propose(ControllerCommand::RemoveHookDlq {
+            entry_id: "dlq-no-quorum".into(),
+        })
+        .expect_err("post-stage NoQuorum must fail");
+    assert!(matches!(err, ProposeError::Other(Error::OutcomeUnknown(_))));
+    assert_eq!(eng.store().last_log_cursor(), (1, AuthorityTerm(2)));
+
+    let resp = crate::api::propose_error_response(err);
+    assert_eq!(resp.status, 503);
+    let decoded = transport::http_json::decode_domain_reply(resp.status, &resp.body);
+    assert!(decoded.typed);
+    assert_eq!(decoded.error.kind(), model::ErrorKind::OutcomeUnknown);
+    eng.shutdown();
+}

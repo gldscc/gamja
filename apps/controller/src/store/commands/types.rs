@@ -248,6 +248,8 @@ pub struct RaftMeta {
     pub outbox_dispatch_cursor: u64,
     #[serde(default)]
     pub domain_revisions: ControlDomainRevisions,
+    #[serde(default)]
+    pub dedup_head_seq: u64,
 }
 
 impl Default for RaftMeta {
@@ -267,8 +269,32 @@ impl Default for RaftMeta {
             outbox_head_seq: 0,
             outbox_dispatch_cursor: 0,
             domain_revisions: ControlDomainRevisions::default(),
+            dedup_head_seq: 0,
         }
     }
+}
+
+/// Boxed payload for [`super::ControllerCommand::Deduplicated`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeduplicatedCommand {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_json: Option<String>,
+    pub command: super::ControllerCommand,
+}
+
+/// Persisted bounded client `request_id` deduplication record (`CLIENT_DEDUP_TABLE`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientDedupRecord {
+    pub seq: u64,
+    pub request_digest: [u8; 32],
+    pub outcome: ApplyOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_json: Option<String>,
 }
 
 /// Atomic per-agent role/state update applied alongside a Tier 1 failover or recovery commit.
@@ -288,7 +314,7 @@ pub struct AgentRoleUpdate {
 }
 
 /// Result produced by deterministically applying one `ControllerCommand`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyOutcome {
     Ok {
         revision: u64,
@@ -301,7 +327,7 @@ pub enum ApplyOutcome {
     Batch(Vec<ApplyOutcome>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectedKind {
     NotFound,
     Unauthorized,
