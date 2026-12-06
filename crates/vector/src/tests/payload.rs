@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use crate::payload::{
-    DocBitset, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType, PayloadIndex,
-    PayloadPredicate, PayloadQueryValue, PayloadValue, plan_filter,
+    DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
+    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadQueryValue, PayloadValue,
+    plan_filter,
 };
 
 fn kw_eq(field: &str, v: &str) -> PayloadPredicate {
@@ -263,4 +264,186 @@ fn doc_id_set_mixed_and_and_arc_interning() {
         kw_eq("tenant", "no-such-tenant"),
     ]);
     assert!(idx.evaluate(&empty).unwrap().is_empty());
+}
+
+#[test]
+fn doc_id_allocator_reuse_overflow_guard_and_compaction() {
+    // 1. Bounded allocator reuses freed IDs and fails closed on exhaustion without wraparound.
+    let mut alloc = DocIdAllocator::with_max_id(3);
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(alloc.alloc().unwrap());
+    }
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+    assert!(matches!(
+        alloc.alloc(),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    assert!(alloc.free(99).is_err());
+    alloc.free(1).unwrap();
+    assert!(alloc.free(1).is_err());
+    alloc.free(3).unwrap();
+    assert_eq!(alloc.live_count(), 2);
+    assert_eq!(alloc.free_count(), 2);
+    assert_eq!(alloc.alloc().unwrap(), 3);
+    assert_eq!(alloc.alloc().unwrap(), 1);
+    assert!(matches!(
+        alloc.alloc(),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+
+    // 2. High-churn u64 upsert/delete reuses freed internal u32 IDs cleanly and compacts.
+    let limits = PayloadIndexLimits {
+        max_docs: 4,
+        ..PayloadIndexLimits::default()
+    };
+    let mut idx = PayloadIndex::with_limits(limits).unwrap();
+    for round in 0..20u64 {
+        let ext = 10_000 + round;
+        let slot = idx
+            .upsert_doc_u64(
+                ext,
+                &[
+                    ("k", PayloadValue::Keyword(format!("v{round}"))),
+                    ("n", PayloadValue::Numeric(round as f64)),
+                ],
+            )
+            .unwrap();
+        assert!(slot < 4);
+        assert_eq!(idx.resolve_external_id(slot), Some(ext));
+        assert_eq!(idx.resolve_internal_id(ext), Some(slot));
+        assert!(idx.remove_doc_u64(ext));
+        assert_eq!(idx.total_docs(), 0);
+        assert_eq!(idx.total_postings(), 0);
+    }
+
+    let s0 = idx
+        .upsert_doc_u64(100, &[("k", PayloadValue::Keyword("keep-a".into()))])
+        .unwrap();
+    let s1 = idx
+        .upsert_doc_u64(200, &[("k", PayloadValue::Keyword("drop".into()))])
+        .unwrap();
+    let s2 = idx
+        .upsert_doc_u64(300, &[("k", PayloadValue::Keyword("keep-b".into()))])
+        .unwrap();
+    assert!(idx.remove_doc_u64(200));
+    assert_ne!(s0, s1);
+    assert_ne!(s1, s2);
+
+    let remapped = idx.compact_doc_ids().unwrap();
+    assert_eq!(remapped, vec![(100, 0), (300, 1)]);
+    assert_eq!(idx.total_docs(), 2);
+    assert_eq!(
+        idx.evaluate(&kw_eq("k", "keep-a")).unwrap().to_sorted_vec(),
+        vec![0]
+    );
+    assert_eq!(
+        idx.evaluate(&kw_eq("k", "keep-b")).unwrap().to_sorted_vec(),
+        vec![1]
+    );
+
+    // 3. Sparse extreme doc_ids work in DocBitset without 512 MiB allocation.
+    let mut bs = DocBitset::from_sorted_ids(&[2, u32::MAX - 1, u32::MAX]);
+    assert!(bs.contains(2) && bs.contains(u32::MAX - 1) && bs.contains(u32::MAX));
+    assert_eq!(bs.to_sorted_vec(), vec![2, u32::MAX - 1, u32::MAX]);
+    assert!(bs.remove(u32::MAX));
+    assert!(!bs.contains(u32::MAX));
+    assert_eq!(
+        bs.intersect(&DocBitset::from_sorted_ids(&[u32::MAX - 1, 5]))
+            .to_sorted_vec(),
+        vec![u32::MAX - 1]
+    );
+}
+
+#[test]
+fn payload_index_incremental_updates_and_bounds_are_atomic() {
+    let limits = PayloadIndexLimits {
+        max_docs: 3,
+        max_fields: 3,
+        max_terms_per_field: 2,
+        max_tags_per_doc: 2,
+        max_value_bytes: 16,
+        max_total_postings: 5,
+    };
+    let mut idx = PayloadIndex::with_limits(limits).unwrap();
+    idx.upsert_doc(
+        1,
+        &[
+            ("cat", PayloadValue::Keyword("books".into())),
+            ("tags", PayloadValue::TagSet(vec!["a".into(), "b".into()])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(idx.total_postings(), 3);
+
+    // Incremental update changing only tag `b` -> `c` keeps `cat` and `a` accurate.
+    idx.upsert_doc(
+        1,
+        &[
+            ("cat", PayloadValue::Keyword("books".into())),
+            ("tags", PayloadValue::TagSet(vec!["a".into(), "c".into()])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(idx.total_postings(), 3);
+    assert_eq!(
+        idx.evaluate(&kw_eq("cat", "books"))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![1]
+    );
+    assert!(idx.evaluate(&tags_all("tags", &["b"])).unwrap().is_empty());
+    assert_eq!(
+        idx.evaluate(&tags_all("tags", &["a", "c"]))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![1]
+    );
+
+    // Violations fail closed atomically with zero partial state mutation.
+    assert!(
+        idx.upsert_doc(2, &[("cat", PayloadValue::Keyword("x".repeat(17)))])
+            .is_err()
+    );
+    assert!(
+        idx.upsert_doc(
+            2,
+            &[(
+                "tags",
+                PayloadValue::TagSet(vec!["x".into(), "y".into(), "z".into()])
+            )]
+        )
+        .is_err()
+    );
+    // `max_terms_per_field = 2`: `tags` already has `a` and `c`; adding `d` must fail cleanly.
+    assert!(matches!(
+        idx.upsert_doc(
+            2,
+            &[
+                ("cat", PayloadValue::Keyword("music".into())),
+                ("tags", PayloadValue::TagSet(vec!["d".into()]))
+            ]
+        ),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(idx.total_docs(), 1);
+    assert_eq!(idx.total_postings(), 3);
+    assert!(idx.evaluate(&kw_eq("cat", "music")).unwrap().is_empty());
+
+    // `max_total_postings = 5`: adding 2 postings fits (`3 + 2 == 5`), 6th posting rejects.
+    idx.upsert_doc(
+        2,
+        &[
+            ("cat", PayloadValue::Keyword("music".into())),
+            ("tags", PayloadValue::TagSet(vec!["a".into()])),
+        ],
+    )
+    .unwrap();
+    assert_eq!(idx.total_postings(), 5);
+    assert!(matches!(
+        idx.upsert_doc(3, &[("cat", PayloadValue::Keyword("books".into()))]),
+        Err(crate::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(idx.total_docs(), 2);
+    assert_eq!(idx.total_postings(), 5);
 }

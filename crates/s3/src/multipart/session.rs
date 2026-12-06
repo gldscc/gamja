@@ -24,6 +24,7 @@ pub(crate) async fn create(
         req.input.content_encoding.as_deref(),
         &metadata,
     )?;
+    let branch = request_branch_scope()?;
     let params = CreateParams {
         bucket: req.input.bucket,
         key: req.input.key,
@@ -34,6 +35,7 @@ pub(crate) async fn create(
         content_encoding,
         metadata,
         checksum_algorithm: req.input.checksum_algorithm,
+        branch,
     };
     let (bucket, key, id) = gateway
         .state
@@ -65,10 +67,13 @@ pub(crate) async fn abort(
             if matches!(upload.value.phase, Phase::Done) {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
-            mark_aborting(&state, &mut upload)?;
-            // A durable abort is visible immediately; bounded reclamation may continue in maintenance.
-            let _ = quota::reap_upload(&state, &req.input.upload_id, &mut 32);
-            Ok(())
+            let branch = upload.value.session.branch.clone();
+            with_upload_branch(branch.as_ref(), || {
+                mark_aborting(&state, &mut upload)?;
+                // A durable abort is visible immediately; bounded reclamation may continue in maintenance.
+                let _ = quota::reap_upload(&state, &req.input.upload_id, &mut 32);
+                Ok(())
+            })
         })
         .await?;
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))

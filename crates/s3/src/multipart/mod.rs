@@ -71,6 +71,8 @@ struct Session {
     completed: Option<Completion>,
     #[serde(default)]
     checksum_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<contracts::branch::BranchSelector>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

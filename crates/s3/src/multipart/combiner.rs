@@ -52,6 +52,7 @@ pub(crate) struct CreateParams {
     pub(crate) content_encoding: Option<String>,
     pub(crate) metadata: BTreeMap<String, String>,
     pub(crate) checksum_algorithm: Option<ChecksumAlgorithm>,
+    pub(crate) branch: Option<contracts::branch::BranchSelector>,
 }
 
 struct QuotaGuard {
@@ -326,6 +327,7 @@ fn prepare_create(
         content_encoding: params.content_encoding,
         metadata: params.metadata,
         checksum_algorithm: params.checksum_algorithm,
+        branch: params.branch,
     });
     let upload = Upload {
         id: id.clone(),
@@ -614,6 +616,7 @@ mod tests {
             content_encoding: None,
             metadata: BTreeMap::new(),
             checksum_algorithm: None,
+            branch: None,
         }
     }
 

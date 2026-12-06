@@ -1,13 +1,20 @@
 //! Non-PK payload inverted index types, compact `u32` doc-id sets, dense bitsets,
-//! and cost-based query plan optimizer.
+//! `doc_id` reuse allocator, and cost-based query plan optimizer.
 
 #![forbid(unsafe_code)]
 
+pub mod doc_id;
 pub mod index;
 pub mod optimizer;
 
-pub use index::PayloadIndex;
+use std::collections::BTreeMap;
+
+pub use doc_id::DocIdAllocator;
+pub use index::{PayloadIndex, PayloadIndexLimits};
 pub use optimizer::{FilterExecutionPlan, OptimizerConfig, PlannedFilter, plan_filter};
+
+const DENSE_BITSET_CAP_BITS: usize = 16_777_216;
+const DENSE_BITSET_CAP_WORDS: usize = DENSE_BITSET_CAP_BITS / 64;
 
 /// Indexed payload field type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +88,12 @@ pub enum PayloadPredicate {
     Or(Vec<PayloadPredicate>),
 }
 
-/// Compact dense bitset over `u32` document IDs backed by `u64` words.
+/// Compact dense bitset over `u32` document IDs backed by `u64` words with a bounded
+/// dense slice (`<= 2 MiB`) and sparse overflow map for high/sparse document IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DocBitset {
     words: Vec<u64>,
+    overflow: BTreeMap<u32, u64>,
     count: usize,
 }
 
@@ -94,28 +103,46 @@ impl DocBitset {
         Self::default()
     }
 
-    /// Creates a [`DocBitset`] pre-sized for `num_bits` documents.
+    /// Creates a [`DocBitset`] pre-sized for `num_bits` documents (capped at dense limit).
     pub fn with_capacity_bits(num_bits: usize) -> Self {
-        let words = num_bits.div_ceil(64);
+        let words = num_bits.div_ceil(64).min(DENSE_BITSET_CAP_WORDS);
         Self {
             words: Vec::with_capacity(words),
+            overflow: BTreeMap::new(),
             count: 0,
         }
     }
 
     /// Builds a [`DocBitset`] from a slice of `u32` document IDs.
     pub fn from_sorted_ids(ids: &[u32]) -> Self {
-        let Some(&max_id) = ids.iter().max() else {
-            return Self::new();
-        };
+        let max_dense_word = ids
+            .iter()
+            .map(|&id| (id as usize) / 64)
+            .filter(|&w| w < DENSE_BITSET_CAP_WORDS)
+            .max();
         let mut bs = Self {
-            words: vec![0u64; (max_id as usize) / 64 + 1],
+            words: match max_dense_word {
+                Some(w) => vec![0u64; w + 1],
+                None => Vec::new(),
+            },
+            overflow: BTreeMap::new(),
             count: 0,
         };
         for &id in ids {
             bs.insert(id);
         }
+        bs.trim_trailing_zeros();
         bs
+    }
+
+    fn trim_trailing_zeros(&mut self) {
+        while self.words.last() == Some(&0) {
+            self.words.pop();
+        }
+        if self.words.capacity() > 64 && self.words.len().saturating_mul(4) <= self.words.capacity()
+        {
+            self.words.shrink_to_fit();
+        }
     }
 
     /// Number of set document IDs.
@@ -135,10 +162,19 @@ impl DocBitset {
     pub fn insert(&mut self, doc_id: u32) -> bool {
         let word_idx = (doc_id as usize) / 64;
         let bit = 1u64 << ((doc_id as usize) % 64);
-        if word_idx >= self.words.len() {
-            self.words.resize(word_idx + 1, 0);
+        if word_idx < DENSE_BITSET_CAP_WORDS {
+            if word_idx >= self.words.len() {
+                self.words.resize(word_idx + 1, 0);
+            }
+            let w = &mut self.words[word_idx];
+            let existed = (*w & bit) != 0;
+            if !existed {
+                *w |= bit;
+                self.count += 1;
+            }
+            return !existed;
         }
-        let w = &mut self.words[word_idx];
+        let w = self.overflow.entry(word_idx as u32).or_insert(0);
         let existed = (*w & bit) != 0;
         if !existed {
             *w |= bit;
@@ -151,27 +187,52 @@ impl DocBitset {
     #[inline]
     pub fn remove(&mut self, doc_id: u32) -> bool {
         let word_idx = (doc_id as usize) / 64;
-        let Some(w) = self.words.get_mut(word_idx) else {
+        let bit = 1u64 << ((doc_id as usize) % 64);
+        if word_idx < DENSE_BITSET_CAP_WORDS {
+            let words_len = self.words.len();
+            let Some(w) = self.words.get_mut(word_idx) else {
+                return false;
+            };
+            let existed = (*w & bit) != 0;
+            if existed {
+                *w &= !bit;
+                let became_zero = *w == 0;
+                self.count -= 1;
+                if word_idx + 1 == words_len && became_zero {
+                    self.trim_trailing_zeros();
+                }
+            }
+            return existed;
+        }
+        let key = word_idx as u32;
+        let Some(w) = self.overflow.get_mut(&key) else {
             return false;
         };
-        let bit = 1u64 << ((doc_id as usize) % 64);
         let existed = (*w & bit) != 0;
         if existed {
             *w &= !bit;
             self.count -= 1;
+            if *w == 0 {
+                self.overflow.remove(&key);
+            }
         }
         existed
     }
 
-    /// Returns `true` if `doc_id` is set in O(1).
+    /// Returns `true` if `doc_id` is set in O(1) (O(log S) for sparse overflow IDs).
     #[inline]
     pub fn contains(&self, doc_id: u32) -> bool {
         let word_idx = (doc_id as usize) / 64;
-        let Some(&w) = self.words.get(word_idx) else {
-            return false;
-        };
         let bit = 1u64 << ((doc_id as usize) % 64);
-        (w & bit) != 0
+        if word_idx < DENSE_BITSET_CAP_WORDS {
+            let Some(&w) = self.words.get(word_idx) else {
+                return false;
+            };
+            return (w & bit) != 0;
+        }
+        self.overflow
+            .get(&(word_idx as u32))
+            .is_some_and(|&w| (w & bit) != 0)
     }
 
     /// Computes word-wise intersection `self & other`.
@@ -187,7 +248,23 @@ impl DocBitset {
             count += w.count_ones() as usize;
             words.push(w);
         }
-        Self { words, count }
+        let mut overflow = BTreeMap::new();
+        for (&word_idx, &a) in &self.overflow {
+            if let Some(&b) = other.overflow.get(&word_idx) {
+                let w = a & b;
+                if w != 0 {
+                    count += w.count_ones() as usize;
+                    overflow.insert(word_idx, w);
+                }
+            }
+        }
+        let mut out = Self {
+            words,
+            overflow,
+            count,
+        };
+        out.trim_trailing_zeros();
+        out
     }
 
     /// Computes word-wise union `self | other`.
@@ -202,22 +279,48 @@ impl DocBitset {
             count += w.count_ones() as usize;
             words.push(w);
         }
-        Self { words, count }
+        let mut overflow = self.overflow.clone();
+        for (&word_idx, &b) in &other.overflow {
+            overflow
+                .entry(word_idx)
+                .and_modify(|a| *a |= b)
+                .or_insert(b);
+        }
+        for &w in overflow.values() {
+            count += w.count_ones() as usize;
+        }
+        let mut out = Self {
+            words,
+            overflow,
+            count,
+        };
+        out.trim_trailing_zeros();
+        out
     }
 
     /// Collects all set document IDs in ascending order.
     pub fn to_sorted_vec(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.count);
         for (word_idx, &word_val) in self.words.iter().enumerate() {
-            let mut w = word_val;
-            let base = (word_idx as u32) * 64;
-            while w != 0 {
-                let tz = w.trailing_zeros();
-                out.push(base + tz);
-                w &= w - 1;
-            }
+            push_word_bits(word_idx as u32, word_val, &mut out);
+        }
+        for (&word_idx, &word_val) in &self.overflow {
+            push_word_bits(word_idx, word_val, &mut out);
         }
         out
+    }
+}
+
+fn push_word_bits(word_idx: u32, mut w: u64, out: &mut Vec<u32>) {
+    let Some(base) = word_idx.checked_mul(64) else {
+        return;
+    };
+    while w != 0 {
+        let tz = w.trailing_zeros();
+        if let Some(doc_id) = base.checked_add(tz) {
+            out.push(doc_id);
+        }
+        w &= w - 1;
     }
 }
 

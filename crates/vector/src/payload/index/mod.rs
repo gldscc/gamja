@@ -14,8 +14,50 @@ use std::{
 
 use model::IntHashMap;
 
-use super::{DocBitset, PayloadFieldType, PayloadValue};
+use super::{DocBitset, DocIdAllocator, PayloadFieldType, PayloadValue};
 use crate::{Error, Result};
+
+/// Configurable memory and entry guards for [`PayloadIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadIndexLimits {
+    pub max_docs: usize,
+    pub max_fields: usize,
+    pub max_terms_per_field: usize,
+    pub max_tags_per_doc: usize,
+    pub max_value_bytes: usize,
+    pub max_total_postings: usize,
+}
+
+impl Default for PayloadIndexLimits {
+    fn default() -> Self {
+        Self {
+            max_docs: 4_194_304,
+            max_fields: 1_024,
+            max_terms_per_field: 1_000_000,
+            max_tags_per_doc: 1_024,
+            max_value_bytes: 16_384,
+            max_total_postings: 64_000_000,
+        }
+    }
+}
+
+impl PayloadIndexLimits {
+    /// Validates all limits are strictly positive.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_docs == 0
+            || self.max_fields == 0
+            || self.max_terms_per_field == 0
+            || self.max_tags_per_doc == 0
+            || self.max_value_bytes == 0
+            || self.max_total_postings == 0
+        {
+            return Err(Error::InvalidArgument(
+                "payload index limits must be strictly positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Finite `f64` wrapper normalizing `-0.0` to `+0.0` for deterministic `BTreeMap` ordering.
 #[derive(Debug, Clone, Copy)]
@@ -79,20 +121,57 @@ impl FieldIndex {
             Self::TagSet(_) => PayloadFieldType::TagSet,
         }
     }
+
+    pub(super) fn term_count(&self) -> usize {
+        match self {
+            Self::Keyword(m) | Self::TagSet(m) => m.len(),
+            Self::Numeric(m) => m.len(),
+            Self::Bool(_) => 2,
+        }
+    }
 }
 
-/// In-memory inverted index over non-PK payload attributes for `u32` document IDs.
+/// In-memory inverted index over non-PK payload attributes for `u32` document IDs
+/// with incremental updates, `doc_id` reuse/compaction, and bounded memory guards.
 #[derive(Debug, Clone, Default)]
 pub struct PayloadIndex {
     pub(super) fields: HashMap<Arc<str>, FieldIndex>,
     pub(super) live_docs: DocBitset,
     pub(super) doc_values: IntHashMap<u32, Vec<(Arc<str>, PayloadValue)>>,
+    pub(super) limits: PayloadIndexLimits,
+    pub(super) total_postings: usize,
+    pub(super) doc_id_allocator: DocIdAllocator,
+    pub(super) ext_to_internal: IntHashMap<u64, u32>,
+    pub(super) internal_to_ext: IntHashMap<u32, u64>,
 }
 
 impl PayloadIndex {
-    /// Creates an empty [`PayloadIndex`].
+    /// Creates an empty [`PayloadIndex`] with default [`PayloadIndexLimits`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`PayloadIndex`] enforcing custom [`PayloadIndexLimits`].
+    pub fn with_limits(limits: PayloadIndexLimits) -> Result<Self> {
+        limits.validate()?;
+        let max_doc_id = u32::try_from(limits.max_docs.saturating_sub(1)).unwrap_or(u32::MAX);
+        Ok(Self {
+            limits,
+            doc_id_allocator: DocIdAllocator::with_max_id(max_doc_id),
+            ..Self::default()
+        })
+    }
+
+    /// Configured memory and cardinality bounds.
+    #[inline]
+    pub fn limits(&self) -> PayloadIndexLimits {
+        self.limits
+    }
+
+    /// Total number of postings currently stored across all inverted lists.
+    #[inline]
+    pub fn total_postings(&self) -> usize {
+        self.total_postings
     }
 
     /// Total number of live indexed documents.
@@ -105,6 +184,18 @@ impl PayloadIndex {
     #[inline]
     pub fn live_docs_bitset(&self) -> &DocBitset {
         &self.live_docs
+    }
+
+    /// Resolves the `u64` external document ID mapped to an internal `u32` slot, if any.
+    #[inline]
+    pub fn resolve_external_id(&self, doc_id: u32) -> Option<u64> {
+        self.internal_to_ext.get(&doc_id).copied()
+    }
+
+    /// Resolves the internal `u32` slot mapped to a `u64` external document ID, if any.
+    #[inline]
+    pub fn resolve_internal_id(&self, external_id: u64) -> Option<u32> {
+        self.ext_to_internal.get(&external_id).copied()
     }
 
     #[cfg(test)]

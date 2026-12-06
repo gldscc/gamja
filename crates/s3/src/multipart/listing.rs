@@ -106,6 +106,7 @@ pub(crate) async fn uploads(
             )
         })
         .filter(|after| after >= &search);
+    let req_branch = request_branch_scope()?;
     let state = gateway.state.clone();
     let outbucket = bucket.clone();
     let outprefix = prefix.clone();
@@ -141,7 +142,9 @@ pub(crate) async fn uploads(
                 {
                     return Err(s3s::s3_error!(InternalError));
                 }
-                if !matches!(upload.value.phase, Phase::Open | Phase::Completing { .. }) {
+                if upload.value.session.branch != req_branch
+                    || !matches!(upload.value.phase, Phase::Open | Phase::Completing { .. })
+                {
                     continue;
                 }
                 values.push(upload_dto(object_key, id, upload.value.session.created));

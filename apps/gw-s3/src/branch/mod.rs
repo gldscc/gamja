@@ -105,13 +105,14 @@ fn parse_branch_headers_from_meta(req: &RequestMeta<'_>) -> Result<BranchSelecto
     })
 }
 
-fn path_contains_control_separator(raw_path: &str) -> bool {
-    let bytes = raw_path.as_bytes();
-    if bytes.contains(&b'\x1e') {
+fn contains_control_separator(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.contains(&b'\x1e') || bytes.contains(&b'\0') {
         return true;
     }
     bytes.contains(&b'%')
-        && percent_decode_form_utf8(raw_path).is_ok_and(|decoded| decoded.contains('\x1e'))
+        && percent_decode_form_utf8(raw)
+            .is_ok_and(|decoded| decoded.contains('\x1e') || decoded.contains('\0'))
 }
 
 fn invalid_argument(message: impl Into<String>) -> MiddlewareError {
@@ -132,10 +133,18 @@ impl HttpMiddleware for BranchMiddleware {
         &self,
         req: &RequestMeta<'_>,
     ) -> std::result::Result<MiddlewareDecision, MiddlewareError> {
-        if path_contains_control_separator(req.raw_path()) {
+        if contains_control_separator(req.raw_path()) {
             return Err(invalid_argument(
                 "object key must not contain control separator",
             ));
+        }
+        for val in req.header_values("x-amz-copy-source") {
+            let text = val.map_err(|_| invalid_argument("invalid x-amz-copy-source header"))?;
+            if contains_control_separator(text) {
+                return Err(invalid_argument(
+                    "copy source must not contain control separator",
+                ));
+            }
         }
 
         let selector =

@@ -197,8 +197,7 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
                 first: 0,
                 last: Some(1023),
             }),
-            if_match: None,
-            if_none_match: None,
+            condition: crate::object::ObjectCondition::default(),
         })
         .await
         .unwrap();
@@ -221,8 +220,7 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
             dataset: DatasetId(7),
             key: "large".into(),
             range: None,
-            if_match: None,
-            if_none_match: None,
+            condition: crate::object::ObjectCondition::default(),
         })
         .await
         .unwrap();
@@ -242,8 +240,12 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
             dataset: DatasetId(7),
             key: "cond".into(),
             range: None,
-            if_match: Some(ETagCondition::ETag(ETag::Strong("wrong".into()))),
-            if_none_match: None,
+            condition: crate::object::ObjectCondition::from_etags(
+                Some(s3s::dto::ETagCondition::ETag(s3s::dto::ETag::Strong(
+                    "wrong".into(),
+                ))),
+                None,
+            ),
         })
         .await
         .err()
@@ -258,8 +260,7 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
                 first: DATA.len() as u64 + 10,
                 last: None,
             }),
-            if_match: None,
-            if_none_match: None,
+            condition: crate::object::ObjectCondition::default(),
         })
         .await
         .err()

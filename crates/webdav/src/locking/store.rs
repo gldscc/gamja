@@ -8,6 +8,7 @@ use xmltree::Element;
 
 pub(super) const MAX_LOCKS: u64 = 256;
 pub(super) const MAX_PRUNE_PER_SCAN: usize = contracts::state::MAX_STATE_MUTATIONS - 1;
+pub(super) const MAX_CAS_RETRIES: usize = 16;
 
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct Control {
@@ -51,12 +52,69 @@ pub(super) fn now() -> u64 {
     model::time::now_secs()
 }
 
-pub(super) fn mutation(key: String, value: Option<Vec<u8>>) -> contracts::StateMutation {
+pub(super) fn revision_mutation(
+    key: String,
+    rev: model::ChunkId,
+    value: Option<Vec<u8>>,
+) -> contracts::StateMutation {
     contracts::StateMutation {
         key,
-        condition: contracts::StateCondition::Any,
+        condition: contracts::StateCondition::Revision(rev),
         value,
     }
+}
+
+pub(super) fn load_control(store: &dyn StateStore) -> Result<(Control, Option<model::ChunkId>)> {
+    match load_with_rev::<Control>(store, "control")? {
+        Some((control, rev)) => Ok((control, Some(rev))),
+        None => Ok((Control::default(), None)),
+    }
+}
+
+pub(super) fn control_mutation(
+    control: &Control,
+    rev: Option<model::ChunkId>,
+) -> Result<contracts::StateMutation> {
+    Ok(contracts::StateMutation {
+        key: "control".into(),
+        condition: match rev {
+            Some(rev) => contracts::StateCondition::Revision(rev),
+            None => contracts::StateCondition::Missing,
+        },
+        value: Some(encode(control)?),
+    })
+}
+
+pub(super) struct ScannedLocks {
+    pub(super) active: Vec<(String, Record, model::ChunkId)>,
+    pub(super) expired: Vec<(String, model::ChunkId)>,
+}
+
+pub(super) fn scan_prefix_with_revs(store: &dyn StateStore, prefix: &str) -> Result<ScannedLocks> {
+    let mut active = Vec::new();
+    let mut expired = Vec::new();
+    let mut after = None;
+    let cutoff = now();
+    loop {
+        let page = store.list(prefix, after.as_deref(), 16)?;
+        for key in page.keys {
+            if let Some((record, rev)) = load_with_rev::<Record>(store, &key)? {
+                if record.expires > cutoff {
+                    active.push((key, record, rev));
+                    if active.len() > MAX_LOCKS as usize {
+                        return Err(Error::Corruption("DAV lock count exceeds bounds".into()));
+                    }
+                } else if expired.len() < MAX_PRUNE_PER_SCAN {
+                    expired.push((key, rev));
+                }
+            }
+        }
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(ScannedLocks { active, expired })
 }
 
 pub(super) fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
@@ -86,6 +144,7 @@ pub(super) fn load_with_rev<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
+#[cfg(test)]
 pub(super) fn load<T: serde::de::DeserializeOwned>(
     store: &dyn StateStore,
     key: &str,
@@ -142,50 +201,20 @@ impl Locks {
     }
 
     pub(super) async fn scan(&self) -> Result<Vec<Record>> {
-        self.scan_inner(false).await
-    }
-
-    pub(super) async fn scan_serialized(&self) -> Result<Vec<Record>> {
-        self.scan_inner(true).await
-    }
-
-    async fn scan_inner(&self, holding_mutation: bool) -> Result<Vec<Record>> {
         let state = self.scope.state().clone();
         let prefix = self.prefix.clone();
         let (result, expired) = self
             .scope
             .state()
             .work(move || {
-                let mut result = Vec::new();
-                let mut expired = Vec::new();
-                let mut after = None;
-                let cutoff = now();
-                loop {
-                    let page = state.records.list(&prefix, after.as_deref(), 16)?;
-                    for key in page.keys {
-                        if let Some(record) = load::<Record>(state.records.as_ref(), &key)? {
-                            if record.expires > cutoff {
-                                result.push(record);
-                                if result.len() > MAX_LOCKS as usize {
-                                    return Err(Error::Corruption(
-                                        "DAV lock count exceeds bounds".into(),
-                                    ));
-                                }
-                            } else if expired.len() < MAX_PRUNE_PER_SCAN {
-                                expired.push(key);
-                            }
-                        }
-                    }
-                    after = page.next_cursor;
-                    if after.is_none() {
-                        break;
-                    }
-                }
-                if holding_mutation && !expired.is_empty() {
-                    let _ = prune_expired(state.records.as_ref(), &expired);
-                    expired.clear();
-                }
-                Ok((result, expired))
+                let scanned = scan_prefix_with_revs(state.records.as_ref(), &prefix)?;
+                let result = scanned.active.into_iter().map(|(_, rec, _)| rec).collect();
+                let expired_keys = scanned
+                    .expired
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect::<Vec<_>>();
+                Ok((result, expired_keys))
             })
             .await?;
         if !expired.is_empty()

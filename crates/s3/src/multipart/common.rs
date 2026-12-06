@@ -32,6 +32,7 @@ pub(super) struct NewSessionParams {
     pub(super) content_encoding: Option<String>,
     pub(super) metadata: BTreeMap<String, String>,
     pub(super) checksum_algorithm: Option<ChecksumAlgorithm>,
+    pub(super) branch: Option<contracts::branch::BranchSelector>,
 }
 
 pub(super) fn validate_create_request(
@@ -72,6 +73,7 @@ pub(super) fn new_session(params: NewSessionParams) -> Session {
         checksum_algorithm: params
             .checksum_algorithm
             .map(|algorithm| algorithm.as_str().to_owned()),
+        branch: params.branch,
     }
 }
 
