@@ -75,14 +75,45 @@ impl PrescriptionHistory {
     pub(super) fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
         let new_status = match status {
             ApprovalCardStatus::Pending => PrescriptionStatus::PendingApproval,
+            ApprovalCardStatus::InFlight => PrescriptionStatus::InFlight,
             ApprovalCardStatus::Approved => PrescriptionStatus::Approved,
             ApprovalCardStatus::Rejected => PrescriptionStatus::Rejected,
         };
+        self.set_card_prescription_status(card_id, new_status);
+    }
+
+    pub(super) fn set_card_prescription_status(
+        &mut self,
+        card_id: &str,
+        new_status: PrescriptionStatus,
+    ) {
         for rx in &mut self.prescriptions {
             if rx.approval_card_id.as_deref() == Some(card_id) {
                 rx.status = new_status;
             }
         }
+    }
+
+    pub(super) fn card_prescription_status(&self, card_id: &str) -> Option<PrescriptionStatus> {
+        self.prescriptions
+            .iter()
+            .rev()
+            .find(|rx| rx.approval_card_id.as_deref() == Some(card_id))
+            .map(|rx| rx.status)
+    }
+
+    pub(super) fn restore(&mut self, mut prescriptions: Vec<DecisionPrescription>) {
+        if prescriptions.len() > MAX_RETAINED_PRESCRIPTIONS {
+            let drain_count = prescriptions.len() - MAX_RETAINED_PRESCRIPTIONS;
+            prescriptions.drain(0..drain_count);
+        }
+        let max_seq = prescriptions
+            .iter()
+            .filter_map(|rx| rx.prescription_id.strip_prefix("rx-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_prescription_seq = max_seq.saturating_add(1).max(1);
+        self.prescriptions = prescriptions;
     }
 
     pub(super) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {

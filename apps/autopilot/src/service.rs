@@ -11,9 +11,9 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, HumanApprovalCard,
-    OperatorAnswer, PreparedAsk, PreparedDecide, PreparedTicket, TicketOutcome, Tier2ApprovalMode,
-    now_ms, scrub_outbound,
+    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotDurabilityPort,
+    AutopilotEngine, FileAutopilotStore, HumanApprovalCard, OperatorAnswer, PreparedAsk,
+    PreparedDecide, PreparedTicket, TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
@@ -42,8 +42,24 @@ pub struct AutopilotService {
 
 impl AutopilotService {
     pub fn new(config: AutopilotConfig, backend: Arc<ControllerBackend>) -> Result<Self> {
+        Self::new_with_store(config, backend, None)
+    }
+
+    pub fn new_with_store(
+        config: AutopilotConfig,
+        backend: Arc<ControllerBackend>,
+        store: Option<Arc<FileAutopilotStore>>,
+    ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
-        let engine = AutopilotEngine::new(config, backend.clone()).map_err(Error::backend)?;
+        let engine = match store {
+            Some(s) => AutopilotEngine::with_durability(
+                config,
+                backend.clone(),
+                s as Arc<dyn AutopilotDurabilityPort>,
+            ),
+            None => AutopilotEngine::new(config, backend.clone()),
+        }
+        .map_err(Error::backend)?;
         let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
         Ok(Self {
             backend,
@@ -52,6 +68,14 @@ impl AutopilotService {
             card_windows: parking_lot::Mutex::new(HashMap::new()),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
+    }
+
+    pub(crate) async fn reload_state_snapshot(&self) -> Result<()> {
+        let mut engine = self.engine.lock().await;
+        engine.reload_from_durability().map_err(Error::backend)?;
+        self.record_card_windows(&engine);
+        self.sync_after_card_decision(&engine);
+        Ok(())
     }
 
     pub fn metrics(&self) -> &Arc<AutopilotMetrics> {
@@ -486,7 +510,16 @@ impl AutopilotService {
         // Restore the decision-AI backend actor even if approval fails or is cancelled mid-await.
         let _restore_actor = self.actor_restore_guard(&engine);
         self.set_backend_human_actor(actor);
-        let exec = engine.approve_card(card_id, actor, now_ms()).await?;
+        let exec = match engine.approve_card(card_id, actor, now_ms()).await {
+            Ok(exec) => exec,
+            Err(err) => {
+                if !engine.pending_cards().iter().any(|c| c.card_id == card_id) {
+                    self.remove_card_window(card_id);
+                }
+                self.sync_after_card_decision(&engine);
+                return Err(err.into());
+            }
+        };
         self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({

@@ -154,6 +154,16 @@ impl AuditLog {
             .unwrap_or(GENESIS_PREV_HASH)
     }
 
+    pub(crate) fn checkpoint(&self) -> (usize, u64, Option<String>) {
+        (self.entries.len(), self.next_seq, self.head_hash.clone())
+    }
+
+    pub(crate) fn rollback(&mut self, checkpoint: (usize, u64, Option<String>)) {
+        self.entries.truncate(checkpoint.0);
+        self.next_seq = checkpoint.1;
+        self.head_hash = checkpoint.2;
+    }
+
     fn effective_max_entries(&self) -> usize {
         self.max_entries
             .unwrap_or(MAX_IN_MEMORY_AUDIT_ENTRIES)

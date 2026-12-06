@@ -412,6 +412,10 @@ impl AutopilotEngine {
                             "fallback_pending_human",
                             detail,
                         );
+                        if let Some(stored) = self.cards.iter().find(|c| c.card_id == card_id) {
+                            *card = stored.clone();
+                        }
+                        self.sync_prescription_from_history(prescription);
                     }
                 }
             }

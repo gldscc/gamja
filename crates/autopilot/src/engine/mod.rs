@@ -15,6 +15,7 @@ use crate::{
         CircuitBreakerStatus, CoalescedDecisionOutcome, DecisionEngine, DecisionEvalResult,
         DecisionPrescription, HourlyCircuitBreaker, RuleSet, VerificationOutcome,
     },
+    persistence::AutopilotDurabilityPort,
     playbooks::{ClusterBackend, EvidenceBundle},
     policy::{ApprovalCardStatus, HumanApprovalCard},
     provider::{LlmClient, ProviderError},
@@ -225,6 +226,7 @@ pub struct AutopilotEngine {
     pub(super) cards: Vec<HumanApprovalCard>,
     pub(super) next_card_seq: u64,
     pub(super) backend: Arc<dyn ClusterBackend>,
+    pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
     pub(super) circuit_breaker: HourlyCircuitBreaker,
 }
@@ -234,11 +236,29 @@ impl AutopilotEngine {
         config: AutopilotConfig,
         backend: Arc<dyn ClusterBackend>,
     ) -> Result<Self, AutopilotError> {
+        Self::create_internal(config, backend, None)
+    }
+
+    /// Construct an [`AutopilotEngine`] backed by a durable [`AutopilotDurabilityPort`],
+    /// recovering persisted approval cards, prescriptions, and BLAKE3 audit chain on startup.
+    pub fn with_durability(
+        config: AutopilotConfig,
+        backend: Arc<dyn ClusterBackend>,
+        durability: Arc<dyn AutopilotDurabilityPort>,
+    ) -> Result<Self, AutopilotError> {
+        Self::create_internal(config, backend, Some(durability))
+    }
+
+    fn create_internal(
+        config: AutopilotConfig,
+        backend: Arc<dyn ClusterBackend>,
+        durability: Option<Arc<dyn AutopilotDurabilityPort>>,
+    ) -> Result<Self, AutopilotError> {
         let coalesce_secs = config.coalesce_window_secs;
         let tier2_approval_mode = config.tier2_approval_mode;
         let hourly_cap = config.tier2_max_auto_approvals_per_hour;
         let client = Arc::new(LlmClient::new(config)?);
-        Ok(Self {
+        let mut engine = Self {
             client,
             coalescer: IncidentCoalescer::new(coalesce_secs),
             maintenance: MaintenanceConflictGuard::new(),
@@ -247,9 +267,12 @@ impl AutopilotEngine {
             cards: Vec::new(),
             next_card_seq: 1,
             backend,
+            durability,
             tier2_approval_mode,
             circuit_breaker: HourlyCircuitBreaker::new(hourly_cap),
-        })
+        };
+        engine.reload_from_durability()?;
+        Ok(engine)
     }
 
     pub fn config(&self) -> &AutopilotConfig {
@@ -350,14 +373,19 @@ impl AutopilotEngine {
         self.prune_cards_with_limit(MAX_RETAINED_CARDS);
     }
 
-    /// Evict the oldest non-`Pending` approval cards while `self.cards.len() > max_retained`.
+    /// Evict the oldest non-`Pending`/non-`InFlight` approval cards while `self.cards.len() > max_retained`.
     pub fn prune_cards_with_limit(&mut self, max_retained: usize) {
         if self.cards.len() <= max_retained {
             return;
         }
         let mut to_evict = self.cards.len() - max_retained;
         self.cards.retain(|card| {
-            if to_evict > 0 && card.status != ApprovalCardStatus::Pending {
+            if to_evict > 0
+                && !matches!(
+                    card.status,
+                    ApprovalCardStatus::Pending | ApprovalCardStatus::InFlight
+                )
+            {
                 to_evict -= 1;
                 false
             } else {
@@ -418,6 +446,7 @@ impl AutopilotEngine {
                 let review_now_ms = eval.prescription.created_at_ms;
                 if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
                     self.prune_cards();
+                    let _ = self.persist_engine_state();
                     return Ok(PreparedTicket::NeedsTier2Review(Box::new(
                         PendingTicketReview {
                             incident_id,
@@ -428,6 +457,7 @@ impl AutopilotEngine {
                     )));
                 }
                 self.prune_cards();
+                let _ = self.persist_engine_state();
                 Ok(PreparedTicket::Done(Box::new(
                     build_completed_ticket_outcome(incident_id, eval, scrub_report),
                 )))
@@ -445,6 +475,7 @@ impl AutopilotEngine {
         } = completed;
         self.commit_tier2_reviews(&mut eval, completed_reviews)
             .await;
+        let _ = self.persist_engine_state();
         build_completed_ticket_outcome(incident_id, eval, scrub_report)
     }
 
@@ -500,11 +531,13 @@ impl AutopilotEngine {
             .await;
         if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
             self.prune_cards();
+            let _ = self.persist_engine_state();
             return Ok(PreparedDecide::NeedsTier2Review(Box::new(
                 PendingDecideReview { eval, review_plan },
             )));
         }
         self.prune_cards();
+        let _ = self.persist_engine_state();
         Ok(PreparedDecide::Done(Box::new(eval)))
     }
 
@@ -516,6 +549,7 @@ impl AutopilotEngine {
         } = completed;
         self.commit_tier2_reviews(&mut eval, completed_reviews)
             .await;
+        let _ = self.persist_engine_state();
         eval
     }
 

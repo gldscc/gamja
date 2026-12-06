@@ -14,12 +14,24 @@ pub use backend::ControllerBackend;
 pub use config::{AutopilotAppConfig, AutopilotTokenConfig};
 pub use service::{AskRequest, AutopilotService, SetModeRequest};
 
+use autopilot::FileAutopilotStore;
 use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::{Error, Result};
 use server::{AutopilotHttpServer, start_api_server, start_ops_server};
-use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use subscriber::EventSubscriberHandle;
 use transport::{BootstrapHandle, ControllerClient, MetricsServerHandle, bootstrap};
+
+static REPLICA_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const USAGE: &str = "Usage:
   gamja-autopilot serve [config.toml]
@@ -87,6 +99,7 @@ pub struct AutopilotNode {
     api_server: Option<AutopilotHttpServer>,
     ops_server: Option<MetricsServerHandle>,
     subscriber: Option<EventSubscriberHandle>,
+    state_store: Option<Arc<FileAutopilotStore>>,
     bootstrap: Option<BootstrapHandle>,
 }
 
@@ -145,8 +158,28 @@ impl AutopilotNode {
     ) -> Result<Self> {
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let poll_interval = Duration::from_millis(config.event_poll_interval_ms);
+        let state_store = match &config.state_dir {
+            Some(dir) => {
+                let seq = REPLICA_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let holder_id = format!("{}-pid{}-{seq}", config.node_id, std::process::id());
+                let store = Arc::new(FileAutopilotStore::open(
+                    dir,
+                    holder_id,
+                    config.replica_lease_ttl_ms,
+                )?);
+                store
+                    .try_become_leader(autopilot::now_ms())
+                    .map_err(Error::backend_message)?;
+                Some(store)
+            }
+            None => None,
+        };
         let backend = Arc::new(ControllerBackend::new(controller.clone()));
-        let service = Arc::new(AutopilotService::new(config.ai, backend)?);
+        let service = Arc::new(AutopilotService::new_with_store(
+            config.ai,
+            backend,
+            state_store.clone(),
+        )?);
 
         let api_server = start_api_server(
             config.listen_addr,
@@ -166,8 +199,13 @@ impl AutopilotNode {
             (None, None)
         };
 
-        let subscriber =
-            EventSubscriberHandle::start(controller, Arc::clone(&service), poll_interval).await;
+        let subscriber = EventSubscriberHandle::start(
+            controller,
+            Arc::clone(&service),
+            poll_interval,
+            state_store.clone(),
+        )
+        .await;
         service.metrics().set_ready(true);
 
         Ok(Self {
@@ -177,6 +215,7 @@ impl AutopilotNode {
             api_server: Some(api_server),
             ops_server,
             subscriber: Some(subscriber),
+            state_store,
             bootstrap,
         })
     }
@@ -197,6 +236,9 @@ impl AutopilotNode {
         self.service.metrics().set_ready(false);
         if let Some(sub) = self.subscriber.take() {
             sub.shutdown().await;
+        }
+        if let Some(store) = self.state_store.take() {
+            let _ = store.release_lease();
         }
         let mut first_err: Option<Error> = None;
         if let Some(api) = self.api_server.take()

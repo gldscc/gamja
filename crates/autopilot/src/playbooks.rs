@@ -21,6 +21,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Narrow cluster backend port: exposes ONLY metadata/health/metrics/scrub/placement/log-metadata
 /// and Tier-1/approved-Tier-2 operational mutations. Zero data-body read methods exist.
 pub trait ClusterBackend: Send + Sync {
+    /// Returns `false` when no cluster controller endpoint is configured (pre-dispatch fail-closed).
+    fn is_configured(&self) -> bool {
+        true
+    }
+
     fn execute_tier0<'a>(
         &'a self,
         tool: &'a Tier0Tool,
