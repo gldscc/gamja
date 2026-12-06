@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! RBAC-scoped User Space Wave 2.5 HTTP router (`/console/api/user/*`).
+//! IAM-scoped User Space Wave 2.5 HTTP router (`/console/api/user/*`).
 
 mod exact;
 mod routes;
@@ -13,60 +13,18 @@ use super::{
         read_json_body,
     },
 };
+pub use crate::shared::auth_gate::{
+    ConsoleHttpAuth as UserHttpAuth, authorize_http_caller as authorize_user_http,
+};
 use crate::{
-    shared::{
-        auth_gate::{request_cookie, verify_mutation_csrf, verify_mutation_origin},
-        error_mapper::ConsoleErrorMapper,
-    },
+    shared::error_mapper::ConsoleErrorMapper,
     user_ops::{ApiResult, UserApiError},
 };
-use auth::{
-    Authority,
-    rbac::range::{EffectiveRule, ViewerRange},
-};
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, Response};
+use http::{Method, Request, Response};
 use hyper::body::Incoming;
 use model::{Error, Result};
 use routes::{EXACT_ROUTES, UserDomain, match_domain_route, match_exact_route};
-
-pub struct UserHttpAuth {
-    pub principal: String,
-    pub is_admin: bool,
-    pub cookie: String,
-    pub csrf_token: String,
-    pub viewer_range: Option<ViewerRange>,
-}
-
-impl UserHttpAuth {
-    pub fn effective_rules(&self) -> &[EffectiveRule] {
-        self.viewer_range
-            .as_ref()
-            .map_or(&[], |r| r.effective_rules.as_slice())
-    }
-}
-
-pub async fn authorize_user_http(
-    authority: &Authority,
-    method: &Method,
-    headers: &HeaderMap,
-    public_origin: &str,
-) -> Result<UserHttpAuth> {
-    verify_mutation_origin(method, headers, public_origin)?;
-
-    let cookie = request_cookie(headers, "gamja_session").unwrap_or_default();
-    let session = authority.user_session(&cookie).await?;
-
-    verify_mutation_csrf(method, headers, &session.csrf_token)?;
-
-    Ok(UserHttpAuth {
-        principal: session.principal,
-        is_admin: session.is_admin,
-        cookie,
-        csrf_token: session.csrf_token,
-        viewer_range: session.viewer_range,
-    })
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UserRouteMethod {
@@ -164,6 +122,8 @@ impl RouterState {
 
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
+        self.enforce_route_requirement(&auth, req.method(), &path, &query)
+            .await?;
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
         if let Some(ref b) = branch_hdr {

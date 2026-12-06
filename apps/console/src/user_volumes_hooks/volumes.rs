@@ -5,7 +5,6 @@ use crate::{
     encode_hex,
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService, now_ms},
-    user_tables_ops::eval_effective_rules,
 };
 use contracts::{
     block::{BlockBranchCloneReq, BlockVolumeRestoreReq, BlockVolumeStatus, VolumeId},
@@ -18,19 +17,24 @@ use std::cmp::Reverse;
 
 impl UserOpsService {
     pub async fn list_volumes(&self, auth: &UserHttpAuth) -> ApiResult<UserVolumesResponse> {
-        let rbac = self.is_rbac_configured().await?;
         let storage_volumes = self.block_volumes.list_volumes()?;
         let meta_map = self.user_state.load_volume_meta()?;
-        let volumes = storage_volumes
+        let mut candidates: Vec<ResolvedVolume> = storage_volumes
             .into_iter()
             .filter(|info| info.status != BlockVolumeStatus::Retired)
             .map(|info| {
                 let meta = meta_map.get(&info.volume_id).cloned();
                 ResolvedVolume::from_storage(info, meta)
             })
-            .filter(|rec| can_access_volume(auth, rbac, rec, "get"))
-            .map(|rec| rec.volume)
             .collect();
+        let checks: Vec<(String, String)> = candidates
+            .iter()
+            .map(|rec| ("volumes:Get".to_owned(), volume_arn(rec)))
+            .collect();
+        let allowed = self.authorize_authz_batch(auth, &checks).await?;
+        let mut allowed_iter = allowed.into_iter();
+        candidates.retain(|_| allowed_iter.next().unwrap_or(false));
+        let volumes = candidates.into_iter().map(|rec| rec.volume).collect();
         Ok(UserVolumesResponse {
             volumes,
             storage_classes: vec!["gamja-block".to_owned(), "gamja-nvme-hot".to_owned()],
@@ -43,11 +47,10 @@ impl UserOpsService {
         volume_id: &str,
     ) -> ApiResult<Vec<VolumeSnapshot>> {
         validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
-        let rbac = self.is_rbac_configured().await?;
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !can_access_volume(auth, rbac, &vol, "get") {
+        if !self.authorize_volume(auth, &vol, "get").await? {
             return Err(UserApiError::Forbidden("volume snapshot access denied"));
         }
         let scope = BranchScope::Volume(vol.info.volume_id.clone());
@@ -77,11 +80,10 @@ impl UserOpsService {
         validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         let snap_name = req.name.trim();
         validate_identifier(snap_name, MAX_IDENTIFIER_BYTES, "invalid snapshot name")?;
-        let rbac = self.is_rbac_configured().await?;
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !can_access_volume(auth, rbac, &vol, "snapshot") {
+        if !self.authorize_volume(auth, &vol, "snapshot").await? {
             return Err(UserApiError::Forbidden("volume snapshot creation denied"));
         }
         let source_volume = VolumeId::from_hex(&vol.info.volume_id)?;
@@ -115,11 +117,10 @@ impl UserOpsService {
         validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         validate_identifier(snap_id, MAX_IDENTIFIER_BYTES, "invalid snapshot id")?;
         let _ = BranchId::parse(snap_id)?;
-        let rbac = self.is_rbac_configured().await?;
         let vol = self
             .resolve_real_volume(volume_id)?
             .ok_or(Error::NotFound)?;
-        if !can_access_volume(auth, rbac, &vol, "restore") {
+        if !self.authorize_volume(auth, &vol, "restore").await? {
             return Err(UserApiError::Forbidden("volume restore denied"));
         }
         let restored = self
@@ -194,60 +195,42 @@ const fn snapshot_state(status: BranchStatus) -> &'static str {
     }
 }
 
-pub(crate) fn can_access_volume(
-    auth: &UserHttpAuth,
-    rbac: bool,
-    rec: &ResolvedVolume,
-    action: &str,
-) -> bool {
-    can_access_volume_with_rules(
-        &auth.principal,
-        auth.is_admin,
-        auth.effective_rules(),
-        rbac,
-        rec,
-        action,
-    )
+impl UserOpsService {
+    pub(crate) async fn authorize_volume(
+        &self,
+        auth: &UserHttpAuth,
+        rec: &ResolvedVolume,
+        action: &str,
+    ) -> ApiResult<bool> {
+        let iam_action = match action {
+            "get" => "volumes:Get",
+            "snapshot" => "volumes:Snapshot",
+            "restore" => "volumes:Promote",
+            _ => "volumes:Get",
+        };
+        self.authorize_authz(auth, iam_action, &volume_arn(rec))
+            .await
+    }
 }
 
-fn can_access_volume_with_rules(
-    principal: &str,
-    is_admin: bool,
-    rules: &[auth::rbac::range::EffectiveRule],
-    rbac: bool,
-    rec: &ResolvedVolume,
-    action: &str,
-) -> bool {
-    let rule_allows = |rules| {
-        eval_effective_rules(rules, "volumes", action, &rec.volume.id)
-            || rec.volume.namespace.as_deref().is_some_and(|ns| {
-                eval_effective_rules(rules, "volumes", action, &format!("{ns}/{}", rec.volume.id))
-            })
-    };
-    if is_admin {
-        if rbac && !rules.is_empty() && !rule_allows(rules) {
-            return false;
-        }
-        return true;
-    }
-    if let Some(owner) = rec.owner.as_deref()
-        && owner != principal
-    {
-        return false;
-    }
-    if rbac {
-        return rule_allows(rules);
-    }
-    let owner_matches = rec.owner.as_deref() == Some(principal);
-    let ns_matches = rec.volume.namespace.as_deref() == Some(principal);
-    owner_matches || ns_matches
+pub(crate) fn volume_arn(rec: &ResolvedVolume) -> String {
+    let ns = rec
+        .volume
+        .namespace
+        .as_deref()
+        .or(rec.owner.as_deref())
+        .unwrap_or("root");
+    format!("arn:gamja:volumes::{ns}:volume/{}", rec.volume.id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{shared::tests::TestStateStore, user_volumes_hooks::VolumeOwnerMeta};
-    use auth::rbac::range::EffectiveRule;
+    use auth::{
+        Authority,
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    };
     use contracts::{
         StateMutation, StatePage, StateStore, StateValue,
         block::{BlockBranchCloneResp, BlockVolumeInfo, BlockVolumeRestoreResp, BlockVolumeStatus},
@@ -260,15 +243,61 @@ mod tests {
         state::RecordVisit,
     };
     use parking_lot::Mutex;
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{
+        collections::BTreeMap,
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+    };
 
-    fn make_auth(principal: &str, is_admin: bool) -> UserHttpAuth {
+    async fn setup_test_auth(authority: &Authority, inline_policy_json: &str) -> UserHttpAuth {
+        let store = authority.authz_store();
+        let actor = ActorAuthority::root();
+        if store.get_namespace("root").unwrap().is_none() {
+            store
+                .upsert_namespace(
+                    &actor,
+                    UpsertNamespaceInput {
+                        namespace: "root".into(),
+                        display_name: None,
+                        description: None,
+                        boundary_policy_json: None,
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "Administrator".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: Vec::new(),
+                    inline_policy_json: Some(inline_policy_json.to_owned()),
+                    permission_boundary: None,
+                    max_session_secs: 3_600,
+                    allow_console_admin: true,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let sess = authority
+            .local_login(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "admin",
+                zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()),
+            )
+            .await
+            .unwrap();
         UserHttpAuth {
-            principal: principal.to_owned(),
-            is_admin,
-            cookie: "sess".into(),
-            csrf_token: "csrf".into(),
-            viewer_range: None,
+            principal: sess.principal,
+            public_origin: "http://127.0.0.1:8080".into(),
+            cookie: sess.cookie,
+            csrf_token: sess.csrf_token,
+            signing_access_key: None,
+            signing_credential: None,
+            authz_principal: None,
         }
     }
 
@@ -290,84 +319,72 @@ mod tests {
         )
     }
 
-    #[test]
-    fn can_access_volume_enforces_rbac_strictly_without_owner_fallback_bypass() {
+    #[tokio::test]
+    async fn authorize_volume_enforces_iam_policy_without_owner_bypass() -> Result<()> {
         let vol_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let rec = sample_resolved(vol_id, Some("alice"), Some("alice"));
+        let rec_alice = sample_resolved(vol_id, Some("alice"), Some("alice"));
+        let rec_bob = sample_resolved("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Some("bob"), Some("bob"));
 
-        // Read-only owner/namespace user under RBAC MUST be denied snapshot and restore!
-        let ro_rules = vec![EffectiveRule {
-            source: "role:ro".into(),
-            resource: "volumes".into(),
-            action: "get".into(),
-            object: "*".into(),
-            effect: "allow".into(),
-        }];
-        assert!(can_access_volume_with_rules(
-            "alice", false, &ro_rules, true, &rec, "get"
-        ));
-        assert!(!can_access_volume_with_rules(
-            "alice", false, &ro_rules, true, &rec, "snapshot"
-        ));
-        assert!(!can_access_volume_with_rules(
-            "alice", false, &ro_rules, true, &rec, "restore"
-        ));
+        let svc_ro =
+            crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let ro_auth = setup_test_auth(
+            &svc_ro.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:Get","Resource":"arn:gamja:volumes::alice:volume/*"}]}"#,
+        )
+        .await;
+        assert!(
+            svc_ro
+                .authorize_volume(&ro_auth, &rec_alice, "get")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc_ro
+                .authorize_volume(&ro_auth, &rec_alice, "snapshot")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc_ro
+                .authorize_volume(&ro_auth, &rec_alice, "restore")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc_ro
+                .authorize_volume(&ro_auth, &rec_bob, "get")
+                .await
+                .unwrap()
+        );
 
-        // Owner/namespace user with empty rules under RBAC is denied everything.
-        let alice = make_auth("alice", false);
-        assert!(!can_access_volume(&alice, true, &rec, "get"));
-        assert!(!can_access_volume(&alice, true, &rec, "snapshot"));
-        assert!(!can_access_volume(&alice, true, &rec, "restore"));
-
-        // Explicit snapshot+restore permission succeeds for owner, but still denies other tenant!
-        let full_rules = vec![EffectiveRule {
-            source: "role:rw".into(),
-            resource: "volumes".into(),
-            action: "*".into(),
-            object: format!("alice/{vol_id}"),
-            effect: "allow".into(),
-        }];
-        assert!(can_access_volume_with_rules(
-            "alice",
-            false,
-            &full_rules,
-            true,
-            &rec,
-            "snapshot"
-        ));
-        assert!(can_access_volume_with_rules(
-            "alice",
-            false,
-            &full_rules,
-            true,
-            &rec,
-            "restore"
-        ));
-        assert!(!can_access_volume_with_rules(
-            "bob",
-            false,
-            &full_rules,
-            true,
-            &rec,
-            "get"
-        ));
-        assert!(!can_access_volume_with_rules(
-            "bob",
-            false,
-            &full_rules,
-            true,
-            &rec,
-            "snapshot"
-        ));
-
-        // Without RBAC configured, owner/namespace matches allow access and cross-tenant is denied.
-        assert!(can_access_volume(&alice, false, &rec, "snapshot"));
-        assert!(!can_access_volume(
-            &make_auth("bob", false),
-            false,
-            &rec,
-            "get"
-        ));
+        let svc_rw =
+            crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let rw_auth = setup_test_auth(
+            &svc_rw.authority,
+            &format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::alice:volume/{vol_id}"}}]}}"#
+            ),
+        )
+        .await;
+        assert!(
+            svc_rw
+                .authorize_volume(&rw_auth, &rec_alice, "snapshot")
+                .await
+                .unwrap()
+        );
+        assert!(
+            svc_rw
+                .authorize_volume(&rw_auth, &rec_alice, "restore")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !svc_rw
+                .authorize_volume(&rw_auth, &rec_bob, "get")
+                .await
+                .unwrap()
+        );
+        Ok(())
     }
 
     struct MockBlockBranchStore {
@@ -512,7 +529,11 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        let alice = make_auth("alice", false);
+        let alice = setup_test_auth(
+            &svc.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"*"}]}"#,
+        )
+        .await;
         assert!(svc.list_volumes(&alice).await.unwrap().volumes.is_empty());
         assert!(matches!(
             svc.list_volume_snapshots(&alice, vol_id).await,

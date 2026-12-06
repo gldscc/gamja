@@ -5,9 +5,10 @@
 //! `Authority::signing_session()`, `Authority::authorize()`, `Authority::revoke()`, and live
 //! `QuarantineSet` checks.
 
-use super::{ApiResult, UserApiError, UserOpsService};
-use crate::{router::user::UserHttpAuth, user_tables_ops::eval_effective_rules};
+use super::{ApiResult, UserOpsService};
+use crate::router::user::UserHttpAuth;
 use auth::sts::{IssueUserStsRequest, UserStsScope};
+use contracts::iam_actions::sts as sts_actions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -37,16 +38,13 @@ impl UserOpsService {
         req: StsCredentialsRequest,
     ) -> ApiResult<StsCredentialsResponse> {
         let scope = UserStsScope::parse(&req.scope)?;
-        if self.is_rbac_configured().await?
-            && !auth.is_admin
-            && auth
-                .effective_rules()
-                .iter()
-                .any(|r| r.effect == "deny" && r.resource == "credentials")
-            && !eval_effective_rules(auth.effective_rules(), "credentials", "create", "*")
-        {
-            return Err(UserApiError::Forbidden("STS issuance denied by RBAC"));
-        }
+        self.require_authz(
+            auth,
+            sts_actions::ASSUME_ROLE,
+            "*",
+            "STS issuance denied by IAM policy",
+        )
+        .await?;
 
         let issued = self
             .authority

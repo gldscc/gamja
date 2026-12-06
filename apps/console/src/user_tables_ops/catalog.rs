@@ -1,14 +1,11 @@
-//! RBAC-scoped User Table catalog CRUD and schema resolution.
+//! User Table catalog CRUD and schema resolution.
 
-use super::{
-    CreateUserTableRequest, UserTablesResponse, authorize_table_access, rules_can_attempt,
-};
+use super::CreateUserTableRequest;
 use crate::{
     shared::error_mapper::{ApiResult, UserApiError},
     table_view::{TableOverviewView, collect_table_observability, models::build_table_view},
     user_table_codec::build_schema_from_req,
 };
-use auth::rbac::range::EffectiveRule;
 use contracts::table::{
     PartitionDirectoryPort, PartitionDirectorySnapshot, TableName, TableSchema,
 };
@@ -18,38 +15,12 @@ use transport::{
     AgentPool, ControllerClient, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
 };
 
-/// Query scope and RBAC context for [`list_scoped_tables`].
-pub struct ScopedTableQuery<'a> {
-    pub pool: &'a AgentPool,
-    pub controller: Option<&'a ControllerClient>,
-    pub principal: &'a str,
-    pub is_admin: bool,
-    pub rbac_configured: bool,
-    pub rules: &'a [EffectiveRule],
-    pub owners: &'a BTreeMap<String, String>,
-}
-
-pub fn list_scoped_tables(query: &ScopedTableQuery<'_>) -> UserTablesResponse {
-    let (mut tables, _) =
-        collect_table_observability(query.pool, query.controller, &[], &BTreeMap::new());
-    tables.retain(|t| {
-        let owner = query.owners.get(&t.name).map(String::as_str);
-        authorize_table_access(
-            query.principal,
-            query.is_admin,
-            query.rbac_configured,
-            query.rules,
-            &t.name,
-            "get",
-            owner,
-        )
-        .is_ok()
-    });
-    let can_create = query.controller.is_some()
-        && (query.is_admin
-            || (query.rbac_configured && rules_can_attempt(query.rules, "tables", "create"))
-            || !query.rbac_configured);
-    UserTablesResponse { tables, can_create }
+pub fn list_all_tables(
+    pool: &AgentPool,
+    controller: Option<&ControllerClient>,
+) -> Vec<TableOverviewView> {
+    let (tables, _) = collect_table_observability(pool, controller, &[], &BTreeMap::new());
+    tables
 }
 
 pub fn create_user_table(

@@ -96,7 +96,7 @@ docker compose --env-file .env --profile nfs up -d gamja-gw-nfs
 ### 4.2 OCI Container Registry (`--profile registry`, `/v2/*`)
 
 ```sh
-# Configure repository RBAC JSON in .env (empty array denies all by default)
+# Repository access is governed by Pure Role-Only IAM (`registry:Pull` / `registry:Push` on `arn:gamja:registry:::repository/*`) or `GAMJA_REGISTRY_ROLES_JSON` fallback
 # GAMJA_REGISTRY_ROLES_JSON='[{"name":"engineering","enabled":true,"groups_any":["engineering"],"repositories":[{"repository":"engineering/*","pull":true,"push":true}]}]'
 docker compose --env-file .env --profile registry up -d gamja-gw-registry
 ```
@@ -139,7 +139,8 @@ curl --cacert ./local-ca.crt https://localhost/console/
 
 - Trust `./local-ca.crt` in your browser and open `https://localhost/console/`. The recovery username is `admin` and the password is in `secrets/admin-password`.
 - Configure S3 clients with `AWS_CA_BUNDLE=./local-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) match before `/console/*`, `/v2/*`, `/dav/*`, and `/v1/tables/*` and route to `gamja-gw-s3:9000`.
-- Cluster admin actions in Console (join tokens, node cordon/drain, online GC, replication step-down/promote) are gated by Admin RBAC, `Origin`/CSRF checks, 60-second HMAC 2-step Preview/Confirm, and the controller's BLAKE3 hash-chained audit log.
+- Cluster admin actions in Console (join tokens, node cordon/drain, online GC, replication step-down/promote) are gated by Pure Role-Only IAM (`Authorizer`), `Origin`/CSRF checks, 60-second HMAC 2-step Preview/Confirm, and the controller's BLAKE3 hash-chained audit log.
+- Declarative IAM namespaces, managed policies, and External-IdP variable-templated roles are managed via `gamja authz apply -f authz.yaml` and traced with `gamja authz explain`.
 
 ## 6. Stateless Gateway Rolling Restarts
 

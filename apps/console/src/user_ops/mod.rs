@@ -144,8 +144,38 @@ impl UserOpsService {
         &self.endpoints
     }
 
-    pub(crate) async fn is_rbac_configured(&self) -> Result<bool> {
-        Ok(self.authority.status().await?.rbac_configured)
+    pub(crate) async fn authorize_authz(
+        &self,
+        auth: &crate::router::user::UserHttpAuth,
+        action: &str,
+        resource: &str,
+    ) -> ApiResult<bool> {
+        crate::shared::auth_gate::authorize_action(&self.authority, auth, action, resource).await
+    }
+
+    pub(crate) async fn require_authz(
+        &self,
+        auth: &crate::router::user::UserHttpAuth,
+        action: &str,
+        resource: &str,
+        denied_msg: &'static str,
+    ) -> ApiResult<()> {
+        crate::shared::auth_gate::require_authorized(
+            &self.authority,
+            auth,
+            action,
+            resource,
+            denied_msg,
+        )
+        .await
+    }
+
+    pub(crate) async fn authorize_authz_batch(
+        &self,
+        auth: &crate::router::user::UserHttpAuth,
+        checks: &[(String, String)],
+    ) -> ApiResult<Vec<bool>> {
+        crate::shared::auth_gate::authorize_batch(&self.authority, auth, checks).await
     }
 
     pub(crate) async fn delegate_authority_post(
@@ -252,6 +282,8 @@ pub(crate) mod tests {
     pub(crate) async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         cfg.network.allow_insecure_loopback = true;
+        cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg)
             .await
             .unwrap();

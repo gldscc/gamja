@@ -9,23 +9,34 @@
 mod autorag;
 mod branch;
 mod codec;
+mod console_ui;
 mod events_hooks;
 mod ops;
 mod projection;
+mod requirements;
+mod requirements_routes;
 mod shield;
 mod sse_hub;
 pub mod user;
 
 use crate::{
-    admin::{authorize_admin_http, shield::ConsoleShieldService},
+    admin::shield::ConsoleShieldService,
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
+    shared::{
+        auth_gate::{ConsoleHttpAuth, authorize_http_caller, require_authorized},
+        error_mapper::ApiResult,
+    },
     user_ops::UserOpsService,
 };
-use auth::{Authority, http::HttpReply};
+use auth::{
+    Authority,
+    http::{HttpReply, console::ConsoleUi},
+};
 use bytes::Bytes;
+use console_ui::is_console_ui_api_route;
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, service::service_fn};
@@ -48,6 +59,7 @@ use codec::{
     RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, parse_as_of_header,
     parse_branch_header, read_json_body, reject_as_of_for_unsupported_endpoint,
 };
+use requirements::{ResolvedRequirement, is_removed_route, resolve_route_requirement};
 
 /// Maximum concurrent Console HTTP/1.1 TCP connections.
 ///
@@ -109,6 +121,7 @@ pub struct ConsoleRouterParams {
     pub bind: SocketAddr,
     pub authority: Arc<Authority>,
     pub auth_ops: Arc<ConsoleAuthService>,
+    pub console_ui: Arc<dyn ConsoleUi>,
     pub autopilot: Arc<AutopilotProxy>,
     pub ops: Arc<OpsProxyService>,
     pub shield: Arc<ConsoleShieldService>,
@@ -122,6 +135,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
         bind,
         authority,
         auth_ops,
+        console_ui,
         autopilot,
         ops,
         shield,
@@ -140,6 +154,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
     let ctx = Arc::new(RouterState {
         authority,
         auth_ops,
+        console_ui,
         autopilot,
         ops,
         sse_hub,
@@ -195,6 +210,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
 pub(super) struct RouterState {
     pub(super) authority: Arc<Authority>,
     pub(super) auth_ops: Arc<ConsoleAuthService>,
+    console_ui: Arc<dyn ConsoleUi>,
     pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
     sse_hub: Arc<sse_hub::OutboxSseHub>,
@@ -244,60 +260,114 @@ impl RouterState {
         if !self.cfg.accepts_transport(peer, forwarded_proto) {
             return into_http_reply(boxed_text(403, "untrusted transport"));
         }
-        if is_wave2_route(req.uri().path()) {
+        let path = req.uri().path();
+        if is_removed_route(path) {
+            return into_http_reply(map_error_response(&Error::NotFound));
+        }
+        if is_console_ui_api_route(path) {
+            into_http_reply(match self.handle_console_ui_api(req).await {
+                Ok(resp) => resp,
+                Err(err) => user::map_user_error_response(&err),
+            })
+        } else if is_wave2_route(path) {
             into_http_reply(match self.handle_wave2(req).await {
                 Ok(resp) => resp,
-                Err(err) => map_error_response(&err),
+                Err(err) => user::map_user_error_response(&err),
             })
-        } else if user::is_user_wave25_route(req.uri().path()) {
+        } else if user::is_user_wave25_route(path) {
             into_http_reply(match self.handle_user_wave25(req).await {
                 Ok(resp) => resp,
                 Err(err) => user::map_user_error_response(&err),
             })
         } else {
-            let branch_hdr = match parse_branch_header(req.headers()) {
-                Ok(v) => v,
-                Err(err) => return into_http_reply(map_error_response(&err)),
-            };
-            let as_of_hdr = match parse_as_of_header(req.headers()) {
-                Ok(v) => v,
-                Err(err) => return into_http_reply(map_error_response(&err)),
-            };
-            if req.uri().path().starts_with("/console/api/user/")
-                && (branch_hdr.is_some() || as_of_hdr.is_some())
-            {
-                match user::authorize_user_http(
-                    &self.authority,
-                    req.method(),
-                    req.headers(),
-                    &self.cfg.public_origin,
-                )
-                .await
-                {
-                    Ok(auth) => {
-                        if let Some(ref b) = branch_hdr
-                            && let Err(err) = self
-                                .user_ops
-                                .validate_user_branch_selector(&auth, Some(b))
-                                .await
-                        {
-                            return into_http_reply(user::map_user_error_response(&err));
-                        }
-                    }
-                    Err(err) => return into_http_reply(map_error_response(&err)),
-                }
-            }
-            if req.uri().path().starts_with("/console/api/")
-                && let Err(err) = reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)
-            {
-                return into_http_reply(map_error_response(&err));
-            }
-            self.authority.handle_http_request(req, peer).await
+            self.handle_authority_fallback(req, peer).await
         }
     }
 
-    async fn handle_wave2(&self, req: Request<Incoming>) -> Result<Response<BoxBody>> {
-        let session = authorize_admin_http(
+    pub(super) async fn enforce_route_requirement(
+        &self,
+        auth: &ConsoleHttpAuth,
+        method: &Method,
+        path: &str,
+        query: &str,
+    ) -> ApiResult<()> {
+        let Some(req) = resolve_route_requirement(method, path, query) else {
+            if path.starts_with("/console/api/") || path.starts_with("/auth/v1/authz/") {
+                return Err(Error::NotFound.into());
+            }
+            return Ok(());
+        };
+        if let ResolvedRequirement::Authorize { action, resource } = req {
+            require_authorized(
+                &self.authority,
+                auth,
+                action,
+                &resource,
+                "operation denied by IAM policy",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_authority_fallback(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
+        let branch_hdr = match parse_branch_header(req.headers()) {
+            Ok(v) => v,
+            Err(err) => return into_http_reply(map_error_response(&err)),
+        };
+        let as_of_hdr = match parse_as_of_header(req.headers()) {
+            Ok(v) => v,
+            Err(err) => return into_http_reply(map_error_response(&err)),
+        };
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or("").to_owned();
+        if path.starts_with("/console/api/")
+            && let Err(err) = reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)
+        {
+            return into_http_reply(map_error_response(&err));
+        }
+        if let Some(requirement) = resolve_route_requirement(req.method(), &path, &query)
+            && !matches!(requirement, ResolvedRequirement::Public)
+        {
+            let auth = match authorize_http_caller(
+                &self.authority,
+                req.method(),
+                req.headers(),
+                &self.cfg.public_origin,
+            )
+            .await
+            {
+                Ok(auth) => auth,
+                Err(err) => return into_http_reply(map_error_response(&err)),
+            };
+            if let ResolvedRequirement::Authorize { action, resource } = requirement
+                && let Err(err) = require_authorized(
+                    &self.authority,
+                    &auth,
+                    action,
+                    &resource,
+                    "operation denied by IAM policy",
+                )
+                .await
+            {
+                return into_http_reply(user::map_user_error_response(&err));
+            }
+            if path.starts_with("/console/api/user/")
+                && (branch_hdr.is_some() || as_of_hdr.is_some())
+                && let Some(ref b) = branch_hdr
+                && let Err(err) = self
+                    .user_ops
+                    .validate_user_branch_selector(&auth, Some(b))
+                    .await
+            {
+                return into_http_reply(user::map_user_error_response(&err));
+            }
+        }
+        self.authority.handle_http_request(req, peer).await
+    }
+
+    async fn handle_wave2(&self, req: Request<Incoming>) -> ApiResult<Response<BoxBody>> {
+        let session = authorize_http_caller(
             &self.authority,
             req.method(),
             req.headers(),
@@ -313,6 +383,9 @@ impl RouterState {
         let is_post = method == AdminRouteMethod::Post;
         let is_put = method == AdminRouteMethod::Put;
         let path = req.uri().path().to_owned();
+        let raw_query = req.uri().query().unwrap_or("");
+        self.enforce_route_requirement(&session, req.method(), &path, raw_query)
+            .await?;
 
         if is_get && path == "/console/api/events/stream" {
             let last_event_id = req
@@ -320,9 +393,9 @@ impl RouterState {
                 .get("last-event-id")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
-            return self
+            return Ok(self
                 .handle_sse(req.uri().query().unwrap_or(""), last_event_id)
-                .await;
+                .await?);
         }
         let query = if is_get
             && (matches!(
@@ -346,7 +419,7 @@ impl RouterState {
         };
 
         if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
-            return self.handle_autopilot(method, &path, body_bytes).await;
+            return Ok(self.handle_autopilot(method, &path, body_bytes).await?);
         }
 
         let admin_ctx = AdminRouteCtx {
@@ -414,10 +487,10 @@ impl RouterState {
         } else if is_post && path.starts_with("/console/api/tables/") {
             self.handle_table_search(&path, &body_bytes).await?
         } else {
-            return Err(Error::NotFound);
+            return Err(Error::NotFound.into());
         };
 
-        json_response(&val)
+        Ok(json_response(&val)?)
     }
 }
 
@@ -441,7 +514,7 @@ fn is_wave2_route(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         fs,
@@ -488,7 +561,7 @@ mod tests {
         }
     }
 
-    fn extract_exact_console_api_routes(source: &str) -> BTreeSet<String> {
+    pub(super) fn extract_exact_console_api_routes(source: &str) -> BTreeSet<String> {
         let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
         let bytes = prod.as_bytes();
         let mut routes = BTreeSet::new();
@@ -528,7 +601,7 @@ mod tests {
         routes
     }
 
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    pub(super) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let mut entries: Vec<_> = fs::read_dir(dir)
             .unwrap_or_else(|err| {
                 panic!("failed to read router directory {}: {err}", dir.display())

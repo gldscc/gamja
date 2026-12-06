@@ -370,6 +370,7 @@ async fn start_console_http_server(
         bind: config.bind,
         authority,
         auth_ops,
+        console_ui: services.console_ui,
         autopilot: services.autopilot,
         ops: services.ops_proxy,
         shield,
@@ -438,6 +439,7 @@ impl ConsoleNode {
 
         let authority =
             auth::Authority::new(Arc::clone(&backends.identity_state), auth_cfg).await?;
+        crate::shared::auth_gate::ensure_root_admin_role(&authority).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let (router, auth_sync) = start_console_http_server(
             &config,

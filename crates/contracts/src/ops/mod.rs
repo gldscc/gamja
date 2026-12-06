@@ -2,6 +2,8 @@
 //! Canonical operability, telemetry, zero-knob sizing, doctor/preflight, backup,
 //! ILM, tenant quota, upgrade, and topology planning contracts.
 
+#[cfg(feature = "control")]
+pub mod admin;
 pub mod auth;
 mod doctor;
 mod lifecycle;
@@ -9,6 +11,12 @@ mod limits;
 #[cfg(any(feature = "control", feature = "table"))]
 pub mod table_telemetry;
 pub mod telemetry;
+
+#[cfg(feature = "control")]
+pub use admin::{
+    AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest, CONFIRMATION_TTL_SECS,
+    ConsoleAdminOp,
+};
 
 pub use auth::{
     ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq,

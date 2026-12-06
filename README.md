@@ -22,7 +22,7 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 - **OCI Container Registry**: `gamja-gw-registry` implements OCI Distribution v1.1.1 with FastCDC Gear chunk deduplication and HTTP `206` `Range` lazy-pull for large model and container layers.
 - **NFSv4.0 & WebDAV**: `gamja-gw-nfs` (`:2049` TCP, CIDR allowlisted) and `gamja-gw-webdav` (`/dav/*`, persistent locks) share a unified `crates/filesystem` inode namespace and zero-copy S3/OCI unified projections.
 - **Kubernetes Block CSI**: `gamja-csi` pairs with the Linux `drivers/block` (`blk-mq` + kTLS) driver for direct `:7000` striped block I/O, Redfish BMC fencing, and `O(1)` COW volume cloning.
-- **Multi-Tenant Auth, IAM, STS & OIDC**: `crates/auth` enforces RBAC, OIDC, SAML 2.0, SCIM 2.0, AWS IRSA-compatible `AssumeRoleWithWebIdentity`, managed `GJSA...` service accounts, and fail-closed ransomware quarantine (`gamja shield`).
+- **Pure Role-Only Multi-Tenant IAM, STS & OIDC**: `crates/auth` enforces pure Role-Only AWS-compatible IAM (`auth::authz` namespaces, policies, trust policies, variable-templated Role policies with `aws:PrincipalTag/*`, permission boundaries), OIDC, SAML 2.0, SCIM 2.0, AWS IRSA-compatible `AssumeRoleWithWebIdentity`, managed `GJSA...` service accounts, declarative `gamja authz {apply,explain}`, and fail-closed ransomware quarantine (`gamja shield`).
 - **Web Console & Optional AI Ops**: `gamja-console` (`:8080`) embeds a React 19 + shadcn/ui operations console under strict CSP, with optional proxying to the isolated 2-plane `gamja-autopilot` (`:8082`) daemon.
 
 ## Quick Start
@@ -86,7 +86,7 @@ Gamja splits into a **2-Zone / 4-Port** microservice architecture: Zone 1 (`gamj
 | **Contracts & Primitives** | `model` (IDs, binary codecs, FastCDC, backoff, `Blake3Sink`, lock-order guards), `contracts` (feature-isolated wire-safe ports & DTOs), `streaming` (bounded `Bytes` pools), `placement` (`O(log N)` `ClusterMap`), `pki` (ECDSA P-256 CA & SPIFFE mTLS) |
 | **Storage Engine & Pool** | `volume` (COW B+Tree, `OverlayWal`, `S3-FIFO`), `kv`, `erasure` (`RS`/`LRC`), `replication` (quorum replication, `CatchupLog`, `SegmentSealer`), `pool` (`MicroStoreRouter`, blob store, online GC, shield, WORM), `metadata`, `filesystem`, `objects` |
 | **Table, Vector & AI Ops** | `table` (NoSQL, 2PC, Auto-RAG), `vector` (`SPFresh`, `RaBitQ4`, `Block-Max WAND`, `MaxSim`), `hooks` (CloudEvents webhooks & DLQ), `autopilot` |
-| **Transport, Auth & Gateways** | `transport` (`GJRPC01` QUIC/TCP mTLS, `RpcServiceExtension`, `P0`/`P1`/`P2` QoS, `:9090` metrics), `gateway-kit` (shared HTTP/TLS/ops runtime), `auth` (OIDC/SAML/STS/IRSA/RBAC), `s3`, `nfs`, `webdav`, `registry`, `dashboard` |
+| **IAM CLI & Authz** | `gamja authz {apply,explain}` manages declarative YAML/JSON namespaces, policies, and External-IdP variable-templated IAM roles without local passwords |
 
 ## Development & Verification
 

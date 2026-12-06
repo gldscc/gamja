@@ -203,7 +203,6 @@ impl ConsoleAuthService {
         scim_cfg.enabled = req.scim.enabled;
         scim_cfg.static_bearer_token = current_scim_token.clone();
 
-        let admin_claim = build_admin_claim(&req.oidc.admin_claim, &req.oidc.admin_value);
         let workload_oidc = req
             .workload_oidc_issuers
             .iter()
@@ -214,8 +213,8 @@ impl ConsoleAuthService {
             oidc: oidc_cfg,
             saml: saml_cfg,
             scim: scim_cfg,
-            admin_claim,
             workload_oidc,
+            ..Default::default()
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
@@ -306,12 +305,12 @@ impl ConsoleAuthService {
             oidc,
             saml,
             scim,
-            admin_claim: build_admin_claim(&cfg.oidc.admin_claim, &cfg.oidc.admin_value),
             workload_oidc: cfg
                 .workload_oidc_issuers
                 .iter()
                 .map(WorkloadOidcConfig::try_from)
                 .collect::<Result<Vec<_>>>()?,
+            ..Default::default()
         };
         state.validate(self.allow_insecure_loopback)?;
         Ok((state, oidc_secret, scim_token))
@@ -369,25 +368,11 @@ fn build_oidc_config(
     Some(cfg)
 }
 
-fn build_admin_claim(claim: &str, value: &str) -> Option<(String, String)> {
-    let claim = claim.trim();
-    let value = value.trim();
-    if !claim.is_empty() && !value.is_empty() {
-        Some((claim.to_owned(), value.to_owned()))
-    } else {
-        None
-    }
-}
-
 pub(super) fn build_config_from_authority(
     active: &ExternalAuthState,
     public_origin: &str,
 ) -> ExternalAuthConfig {
     let base = public_origin.trim_end_matches('/');
-    let (admin_claim, admin_value) = active.admin_claim.as_ref().map_or_else(
-        || (String::new(), String::new()),
-        |(c, v)| (c.clone(), v.clone()),
-    );
     ExternalAuthConfig {
         oidc: match &active.oidc {
             Some(o) => OidcExternalAuthConfig {
@@ -396,8 +381,7 @@ pub(super) fn build_config_from_authority(
                 issuer_url: o.issuer.clone(),
                 client_id: o.client_id.clone(),
                 client_secret_masked: o.client_secret.as_deref().map(|s| mask_secret(s)),
-                admin_claim,
-                admin_value,
+                ..Default::default()
             },
             None => OidcExternalAuthConfig::default(),
         },

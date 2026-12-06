@@ -175,6 +175,9 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     let authority = Authority::new(Arc::new(TestStateStore::mem()), auth_cfg)
         .await
         .unwrap();
+    crate::shared::auth_gate::ensure_root_admin_role(&authority)
+        .await
+        .unwrap();
     let admin_sess = authority
         .local_login(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -185,10 +188,12 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         .unwrap();
     let user_auth = UserHttpAuth {
         principal: admin_sess.principal.clone(),
-        is_admin: admin_sess.is_admin,
+        public_origin: "http://127.0.0.1:8080".into(),
         cookie: admin_sess.cookie.clone(),
         csrf_token: admin_sess.csrf_token.clone(),
-        viewer_range: None,
+        signing_access_key: None,
+        signing_credential: None,
+        authz_principal: None,
     };
 
     // Start a live S3 gateway using Authority as its credential provider.

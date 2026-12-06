@@ -10,7 +10,6 @@ pub mod pipeline;
 pub mod shield;
 
 pub use ops::{AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest};
-pub use pipeline::authorize_admin_http;
 
 use contracts::controller::{AdminOpReply, AuditListReply, AuditListRequest};
 use model::Result;

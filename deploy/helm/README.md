@@ -74,7 +74,7 @@ Standard Kubernetes workload Pod/Deployment configuration (see [`examples/k8s-ir
 
 - Set `automountServiceAccountToken: false` on the Pod/ServiceAccount and mount a dedicated `projected.sources[].serviceAccountToken` volume with `audience: gamja-sts`, `expirationSeconds: 3600`, and `path: token`.
 - Set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token` on the workload container.
-- Bind `k8s_namespace`, `k8s_service_account`, and `k8s_pod` claims in RBAC or match `system:serviceaccount:<ns>:<sa>` in `/auth/mapping` (`AssumeRoleWithWebIdentity` -> `GJAS...` temporary credentials, optional `Policy` narrowing and single-hop `AssumeRole`).
+- Bind `k8s_namespace`, `k8s_service_account`, and `k8s_pod` claims in Role trust/identity policies using `${aws:PrincipalTag/*}` and External-IdP `AssumeRoleWithWebIdentity` (declaratively applied via `gamja authz apply -f authz.yaml` and verified with `gamja authz explain` -> `GJAS...` temporary credentials, optional `Policy` narrowing and single-hop `AssumeRole`).
 
 ## 5. Production High Availability (PDB, HPA, Topology Spread, and Affinity)
 

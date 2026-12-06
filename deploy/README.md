@@ -8,7 +8,7 @@ This directory holds container Dockerfiles, Docker Compose stacks, Kubernetes He
   - **`:443` (HTTPS)** via TLS edge proxy/Ingress to `gamja-gw-s3:9000`, `gamja-gw-registry:5000` (`/v2/*`), `gamja-gw-webdav:8081` (`/dav/*`), `gamja-gw-table:8000` (`X-Amz-Target` / `/v1/*`), and `gamja-console:8080` (`/console/*`, `/auth/*`, `/sts`; stateless internal UI with zero LLM keys or external egress, optionally proxying to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`)
   - **`:2049` (TCP, optional)** to `gamja-gw-nfs` (explicitly restricted by `allowed_peers` IP/CIDR allowlist)
 - **Zone 2 (`gamja-internal`)**: Internal-only network (`internal: true` in Compose, `NetworkPolicy` in Kubernetes; never expose externally)
-  - **`:7000` (`GJRPC01` QUIC TLS 1.3 + TCP mTLS)** to `gamja-agent` (per-disk storage owner with SPIFFE role RBAC)
+  - **`:7000` (`GJRPC01` QUIC TLS 1.3 + TCP mTLS)** to `gamja-agent` (per-disk storage owner with SPIFFE peer IAM policies)
   - **`:7443` (mTLS)** to `gamja-controller` (1-node or 3-node Raft quorum, built-in ECDSA P-256 CA, discovery, BLAKE3 audit log)
   - **`:8082` (HTTP, optional)** to `gamja-autopilot` (headless controller outbox subscriber + 3-tier Policy Gate; sole component holding `GAMJA_AI_API_KEY` and outbound LLM egress)
   - **`:9090` (internal HTTP)** on all 10 server, agent, gateway, CSI, and autopilot daemon binaries for `/livez`, `/readyz`, and `/metrics` (Prometheus/OpenMetrics)

@@ -55,8 +55,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
                 issuer_url: req.oidc.issuer_url.trim().to_owned(),
                 client_id: req.oidc.client_id.trim().to_owned(),
                 client_secret_masked: masked_secret,
-                admin_claim: req.oidc.admin_claim.trim().to_owned(),
-                admin_value: req.oidc.admin_value.trim().to_owned(),
+                ..Default::default()
             },
             saml: SamlExternalAuthConfig {
                 enabled: req.saml.enabled,
@@ -237,8 +236,7 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
             issuer_url: "https://idp.example.test".into(),
             client_id: "console-app".into(),
             client_secret: Some(SecretString::new("oidc-boot-secret-7777")),
-            admin_claim: "groups".into(),
-            admin_value: "cluster-admins".into(),
+            ..Default::default()
         },
         saml: contracts::ops::SamlExternalAuthUpsertReq {
             enabled: true,
@@ -297,16 +295,11 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
             .map(String::as_str),
         Some(rotated.token.as_str())
     );
-    assert_eq!(
-        restored.admin_claim,
-        Some(("groups".into(), "cluster-admins".into()))
-    );
     assert_eq!(restored.workload_oidc.len(), 1);
 
     // Follow-up edit on restarted Console with client_secret: None must preserve both secrets.
     let mut follow_up = req;
     follow_up.oidc.client_secret = None;
-    follow_up.oidc.admin_value = "platform-admins".into();
     let saved = svc2.upsert_config(follow_up).await?;
     let saved_json = serde_json::to_string(&saved).unwrap();
     assert!(

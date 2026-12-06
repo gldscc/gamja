@@ -1,16 +1,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::{
-    auth_gate::{
-        check_owner_or_admin, ct_eq, eval_effective_rules, glob_match, request_cookie,
-        rules_can_attempt, verify_mutation_csrf, verify_mutation_origin,
-    },
+    auth_gate::{ct_eq, glob_match, request_cookie, verify_mutation_csrf, verify_mutation_origin},
     error_mapper::{ConsoleErrorMapper as M, UserApiError},
     http::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
     },
     validate_segment_id,
 };
-use auth::rbac::range::EffectiveRule;
 use bytes::Bytes;
 use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode as S};
@@ -219,14 +215,6 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
     ] {
         hdr.insert(k, HeaderValue::from_static(v));
     }
-    let r = |e: &str, a: &str, o: &str| EffectiveRule {
-        effect: e.into(),
-        resource: "tables".into(),
-        action: a.into(),
-        object: o.into(),
-        source: "role:dev".into(),
-    };
-    let rules = vec![r("allow", "*", "app-*"), r("deny", "delete", "app-prod")];
     assert!(
         request_cookie(&hdr, "gamja_session").as_deref() == Some("tok123")
             && verify_mutation_origin(&Method::POST, &hdr, "https://console.local").is_ok()
@@ -236,16 +224,8 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
             && verify_mutation_csrf(&Method::POST, &hdr, "bad").is_err()
             && ct_eq(b"secret", b"secret")
             && !ct_eq(b"secret", b"secrex")
-            && check_owner_or_admin(false, "a", "a", "d").is_ok()
-            && check_owner_or_admin(true, "b", "a", "d").is_ok()
-            && matches!(
-                check_owner_or_admin(false, "b", "a", "d"),
-                Err(UserApiError::Forbidden("d"))
-            )
             && glob_match("app-*", "app-dev")
-            && eval_effective_rules(&rules, "tables", "query", "app-prod")
-            && !eval_effective_rules(&rules, "tables", "delete", "app-prod")
-            && rules_can_attempt(&rules, "tables", "create")
+            && !glob_match("app-*", "other-dev")
     );
 }
 

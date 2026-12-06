@@ -1564,7 +1564,8 @@ pub struct Session {
     pub cookie: String,
     pub csrf: String,
     pub principal: String,
-    pub info: Value,
+    pub access_key_id: Option<String>,
+    pub session_token: Option<String>,
 }
 impl Session {
     pub fn anon() -> transport::http_client::HttpClient {
@@ -1586,7 +1587,54 @@ impl Session {
             cookie,
             csrf,
             principal,
-            info,
+            access_key_id: None,
+            session_token: None,
+        }
+    }
+    pub async fn login_web_identity_role(
+        origin: &str,
+        role_arn: &str,
+        jwt: &str,
+        principal: &str,
+    ) -> Self {
+        let c = Self::anon();
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("Action", "AssumeRoleWithWebIdentity"),
+                ("Version", "2011-06-15"),
+                ("RoleArn", role_arn),
+                ("RoleSessionName", principal),
+                ("DurationSeconds", "3600"),
+                ("WebIdentityToken", jwt),
+            ])
+            .finish();
+        let r = c
+            .send(
+                transport::http_client::HttpRequest::post(format!("{origin}/sts"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .unwrap()
+                    .body(body),
+            )
+            .await
+            .unwrap();
+        let txt = r.text().unwrap();
+        assert_eq!(r.status, 200, "AssumeRoleWithWebIdentity failed: {txt}");
+        let tag = |name: &str| -> String {
+            let start = format!("<{name}>");
+            let end = format!("</{name}>");
+            let rest = txt.split_once(&start).unwrap().1;
+            rest.split_once(&end).unwrap().0.to_owned()
+        };
+        let ak = tag("AccessKeyId");
+        let tok = tag("SessionToken");
+        Self {
+            client: c,
+            origin: origin.into(),
+            cookie: String::new(),
+            csrf: String::new(),
+            principal: principal.into(),
+            access_key_id: Some(ak),
+            session_token: Some(tok),
         }
     }
     fn cookies(r: &transport::http_client::HttpResponse) -> Vec<String> {
@@ -1614,45 +1662,6 @@ impl Session {
         let ck = Self::cookies(&r).remove(0);
         Self::from_info(c, origin, ck, r.json().unwrap())
     }
-    pub async fn login_oidc(origin: &str) -> Self {
-        let c = Self::anon();
-        let r1 = c
-            .send(transport::http_client::HttpRequest::get(format!(
-                "{origin}/auth/oidc/start"
-            )))
-            .await
-            .unwrap();
-        let r2 = c
-            .send(transport::http_client::HttpRequest::get(
-                r1.headers["location"].to_str().unwrap(),
-            ))
-            .await
-            .unwrap();
-        let r3 = c
-            .send(
-                transport::http_client::HttpRequest::get(r2.headers["location"].to_str().unwrap())
-                    .header("Cookie", &Self::cookies(&r1).join("; "))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(r1.status == 302 && r2.status == 302 && r3.status == 200);
-        let ck = Self::cookies(&r3)
-            .into_iter()
-            .find(|s| s.starts_with("gamja_session="))
-            .unwrap();
-        let info = c
-            .send(
-                transport::http_client::HttpRequest::get(format!("{origin}/auth/session"))
-                    .header("Cookie", &ck)
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .json()
-            .unwrap();
-        Self::from_info(c, origin, ck, info)
-    }
     pub async fn req(
         &self,
         m: transport::http_client::Method,
@@ -1661,9 +1670,15 @@ impl Session {
         csrf: Option<&str>,
         body: Option<&str>,
     ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin))
-            .header("Cookie", &self.cookie)
-            .unwrap();
+        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        if let Some(ref ak) = self.access_key_id {
+            r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
+            if let Some(ref tok) = self.session_token {
+                r = r.header("X-Amz-Security-Token", tok).unwrap();
+            }
+        } else {
+            r = r.header("Cookie", &self.cookie).unwrap();
+        }
         if let Some(o) = origin {
             r = r.header("Origin", o).unwrap();
         }
@@ -1675,6 +1690,39 @@ impl Session {
                 .header("content-type", "application/json")
                 .unwrap()
                 .body(b.to_owned());
+        }
+        self.client.send(r).await.unwrap()
+    }
+    pub async fn req_with_headers(
+        &self,
+        m: transport::http_client::Method,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> transport::http_client::HttpResponse {
+        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin));
+        if let Some(ref ak) = self.access_key_id {
+            r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
+            if let Some(ref tok) = self.session_token {
+                r = r.header("X-Amz-Security-Token", tok).unwrap();
+            }
+        } else {
+            r = r
+                .header("Cookie", &self.cookie)
+                .unwrap()
+                .header("Origin", &self.origin)
+                .unwrap()
+                .header("X-CSRF-Token", &self.csrf)
+                .unwrap();
+        }
+        for &(k, v) in extra {
+            r = r.header(k, v).unwrap();
+        }
+        if let Some(b) = body {
+            r = r
+                .header("Content-Type", "application/json")
+                .unwrap()
+                .body(b.to_vec());
         }
         self.client.send(r).await.unwrap()
     }
@@ -1764,7 +1812,6 @@ impl Session {
 async fn start_console(
     dir: &std::path::Path,
     pw: &str,
-    rbac: Option<auth::rbac::Settings>,
     metrics_bind: Option<SocketAddr>,
     with_ep: bool,
     ap: Option<(SocketAddr, &str)>,
@@ -1798,7 +1845,6 @@ async fn start_console(
         autopilot_ingest_token: ap.map(|(_, t)| format!("{t}-ingest")),
         auth: AuthSettings {
             bootstrap_admin_password: Some(pw.into()),
-            rbac,
             ..Default::default()
         },
         bootstrap: Some(bootstrap),
@@ -1858,8 +1904,7 @@ impl DirectHarness {
             agent_token: Some(AGENT_TOKEN.into()),
             ..Default::default()
         };
-        let (node, origin) =
-            start_console(dir.path(), pw, None, metrics_bind, false, ap, boot).await;
+        let (node, origin) = start_console(dir.path(), pw, metrics_bind, false, ap, boot).await;
         Ok(Self {
             _dir: dir,
             node,
@@ -1887,18 +1932,12 @@ pub struct TlsClusterHarness {
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
 }
 impl TlsClusterHarness {
-    pub async fn start(
-        pw: &str,
-        rbac: auth::rbac::Settings,
-        webhook_url: Option<String>,
-        with_ep: bool,
-    ) -> Result<Self> {
-        Self::start_with_autopilot(pw, Some(rbac), webhook_url, with_ep, None).await
+    pub async fn start(pw: &str, webhook_url: Option<String>, with_ep: bool) -> Result<Self> {
+        Self::start_with_autopilot(pw, webhook_url, with_ep, None).await
     }
 
     pub async fn start_with_autopilot(
         pw: &str,
-        rbac: Option<auth::rbac::Settings>,
         webhook_url: Option<String>,
         with_ep: bool,
         ap: Option<(SocketAddr, &str)>,
@@ -2103,8 +2142,7 @@ impl TlsClusterHarness {
                             issuer_url: up.oidc.issuer_url.clone(),
                             client_id: up.oidc.client_id.clone(),
                             client_secret_masked: secret_masked,
-                            admin_claim: up.oidc.admin_claim.clone(),
-                            admin_value: up.oidc.admin_value.clone(),
+                            ..Default::default()
                         };
                         let saml = contracts::ops::SamlExternalAuthConfig {
                             enabled: up.saml.enabled,
@@ -2168,7 +2206,7 @@ impl TlsClusterHarness {
             node_id: Some("console-tls".into()),
             ..Default::default()
         };
-        let (node, origin) = start_console(dir.path(), pw, rbac, None, with_ep, ap, boot).await;
+        let (node, origin) = start_console(dir.path(), pw, None, with_ep, ap, boot).await;
         Ok(Self {
             _dir: dir,
             node,

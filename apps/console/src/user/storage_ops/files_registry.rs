@@ -2,8 +2,7 @@
 
 use crate::{
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService},
-    user_tables_ops::eval_effective_rules,
+    user_ops::{ApiResult, UserOpsService},
 };
 use auth::user::storage::{Storage, validate_path};
 use contracts::validation::{MAX_IDENTIFIER_BYTES, oci_repo, validate_identifier};
@@ -43,26 +42,27 @@ impl UserOpsService {
             )
             .into());
         }
-        let rbac_configured = self.is_rbac_configured().await?;
-        if rbac_configured && !auth.is_admin {
-            let rules = auth.effective_rules();
-            let share_ok = eval_effective_rules(rules, "shares", "get", &req.share);
-            let del_ok = eval_effective_rules(
-                rules,
-                "files",
-                "delete",
-                &format!("{}/{}", req.share, req.path),
-            );
-            let put_ok = eval_effective_rules(
-                rules,
-                "files",
-                "put",
-                &format!("{}/{}", req.share, req.target),
-            );
-            if !share_ok || !del_ok || !put_ok {
-                return Err(UserApiError::Forbidden("file rename denied by RBAC"));
-            }
-        }
+        self.require_authz(
+            auth,
+            "webdav:List",
+            &format!("arn:gamja:webdav:::share/{}", req.share),
+            "file rename share read denied by IAM policy",
+        )
+        .await?;
+        self.require_authz(
+            auth,
+            "webdav:Delete",
+            &format!("arn:gamja:webdav:::share/{}/{}", req.share, req.path),
+            "file rename delete denied by IAM policy",
+        )
+        .await?;
+        self.require_authz(
+            auth,
+            "webdav:Write",
+            &format!("arn:gamja:webdav:::share/{}/{}", req.share, req.target),
+            "file rename write denied by IAM policy",
+        )
+        .await?;
         let version = match req
             .version
             .as_deref()
@@ -80,6 +80,22 @@ impl UserOpsService {
                     .version
             }
         };
+        if auth.cookie.is_empty() {
+            let files = Arc::clone(&self.file_share_storage);
+            let share = req.share.clone();
+            let path = req.path.clone();
+            let target = req.target.clone();
+            let moved = tokio::task::spawn_blocking(move || {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                files.move_item(&share, &path, &version, &share, &target, &cancel)
+            })
+            .await
+            .map_err(|_| Error::ResourceExhausted("file move failed".into()))??;
+            return Ok(serde_json::json!({
+                "ok": true,
+                "source_removed": moved.source_removed,
+            }));
+        }
         let payload = serde_json::json!({
             "operation": "move",
             "share": req.share,
@@ -97,23 +113,13 @@ impl UserOpsService {
         req: CreateRepositoryRequest,
     ) -> ApiResult<Value> {
         oci_repo(&req.repository)?;
-        if let Some(range) = &auth.viewer_range {
-            if !range.spaces.registry.configured {
-                return Err(Error::NotFound.into());
-            }
-            if !range.spaces.registry.can_push
-                || (self.is_rbac_configured().await?
-                    && !auth.is_admin
-                    && !eval_effective_rules(
-                        auth.effective_rules(),
-                        "registry",
-                        "push",
-                        &req.repository,
-                    ))
-            {
-                return Err(UserApiError::Forbidden("registry push denied"));
-            }
-        }
+        self.require_authz(
+            auth,
+            "registry:Push",
+            &format!("arn:gamja:registry:::repository/{}", req.repository),
+            "registry push denied",
+        )
+        .await?;
         let payload = serde_json::json!({
             "operation": "create",
             "repository": req.repository,

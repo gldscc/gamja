@@ -1,23 +1,16 @@
 #![forbid(unsafe_code)]
-//! RBAC- and tenant-scoped User Space Table & Vector operations for `gamja-console`.
+//! IAM-scoped User Space Table & Vector operations for `gamja-console`.
 
 mod catalog;
 mod items;
 
 pub use crate::user_table_codec::CreateUserTableRequest;
-pub use catalog::{
-    ScopedTableQuery, create_user_table, delete_user_table, list_scoped_tables, resolve_table,
-};
+pub use catalog::{create_user_table, delete_user_table, list_all_tables, resolve_table};
 pub use items::{
     delete_table_item, put_table_item, query_table_items, resolve_table_branch_context,
     update_table_item,
 };
 
-use crate::shared::{
-    auth_gate,
-    error_mapper::{ApiResult, UserApiError},
-};
-use auth::rbac::range::EffectiveRule;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -83,63 +76,21 @@ pub struct DeleteUserTableItemRequest {
     pub as_of_ms: Option<u64>,
 }
 
-pub fn eval_effective_rules(
-    rules: &[EffectiveRule],
-    resource: &str,
-    action: &str,
-    object: &str,
-) -> bool {
-    auth_gate::eval_effective_rules(rules, resource, action, object)
+/// Canonical IAM resource ARN for a user-space table.
+pub fn table_arn(table_name: &str) -> String {
+    format!("arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}")
 }
 
-pub fn rules_can_attempt(rules: &[EffectiveRule], resource: &str, action: &str) -> bool {
-    auth_gate::rules_can_attempt(rules, resource, action)
-}
-
-pub fn authorize_table_access(
-    principal: &str,
-    is_admin: bool,
-    rbac_configured: bool,
-    rules: &[EffectiveRule],
-    table_name: &str,
-    action: &str,
-    owner: Option<&str>,
-) -> ApiResult<()> {
-    if is_admin {
-        if rbac_configured
-            && !rules.is_empty()
-            && !eval_effective_rules(rules, "tables", action, table_name)
-        {
-            return Err(UserApiError::Forbidden("table access denied by RBAC"));
-        }
-        return Ok(());
+/// Map a table operation keyword to its canonical `ACTION_CATALOG` IAM action.
+pub const fn table_iam_action(action: &str) -> &'static str {
+    let bytes = action.as_bytes();
+    match bytes {
+        b"create" => "tables-console:Create",
+        b"delete" => "tables-console:Delete",
+        b"get" | b"describe" => "tables-console:Describe",
+        b"query" | b"scan" => "tables-console:Query",
+        b"hybrid_search" => "gamjavector:HybridSearch",
+        b"multivec_search" => "gamjavector:MultiVectorSearch",
+        _ => "tables-console:Write",
     }
-    if let Some(table_owner) = owner
-        && table_owner != principal
-    {
-        return Err(UserApiError::Forbidden("cross-tenant table access denied"));
-    }
-    if rbac_configured {
-        if eval_effective_rules(rules, "tables", action, table_name) {
-            return Ok(());
-        }
-        if owner == Some(principal) && eval_effective_rules(rules, "tables", "create", table_name) {
-            return Ok(());
-        }
-        return Err(UserApiError::Forbidden("table access denied by RBAC"));
-    }
-    if owner == Some(principal) || is_principal_prefixed(principal, table_name) {
-        return Ok(());
-    }
-    Err(UserApiError::Forbidden("table access denied"))
-}
-
-fn is_principal_prefixed(principal: &str, resource_name: &str) -> bool {
-    let clean: String = principal
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    !clean.is_empty()
-        && (resource_name.starts_with(&format!("{clean}-"))
-            || resource_name.starts_with(&format!("{clean}_")))
 }
