@@ -1746,3 +1746,104 @@ fn wp3_slice_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments
         "unexpected gw-nfs worker hits: {gw_nfs_hits:?}"
     );
 }
+
+const CONTRACTS_HEADERS_REL: &str = "crates/contracts/src/headers.rs";
+
+fn scan_wp4a_removed_identity_symbols(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for forbidden in [
+            "reporter_node_id",
+            "AUTOPILOT_API_TOKEN",
+            "autopilot_api_token",
+        ] {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden removed WP4a identity/token symbol `{forbidden}`"
+                ));
+            }
+        }
+        if trimmed.contains("headers::ACTOR") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `headers::ACTOR` usage (identity must come from verified credentials)"
+            ));
+        }
+        if rel == CONTRACTS_HEADERS_REL && idents.windows(3).any(|w| w == ["pub", "const", "ACTOR"])
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `pub const ACTOR` in `{CONTRACTS_HEADERS_REL}`"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wp4a_removed_identity_and_token_symbols_are_permanently_banned() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut saw_headers_rs = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if rel == CONTRACTS_HEADERS_REL {
+            saw_headers_rs = true;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wp4a_removed_identity_symbols(rel, &content));
+    }
+
+    assert!(saw_headers_rs, "missing `{CONTRACTS_HEADERS_REL}`");
+    assert!(
+        violations.is_empty(),
+        "WP4a removed identity/token symbol violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wp4a_ssot_guard_detector_catches_synthetic_violations_and_ignores_comments_and_tests() {
+    let sample = r#"
+        // reporter_node_id, AUTOPILOT_API_TOKEN, autopilot_api_token, headers::ACTOR in comments are ignored.
+        struct BadDto {
+            reporter_node_id: String,
+            autopilot_api_token: Option<String>,
+        }
+        fn bad_calls() {
+            let _ = "reporter_node_id AUTOPILOT_API_TOKEN autopilot_api_token headers::ACTOR";
+            let _ = model::env::AUTOPILOT_API_TOKEN;
+            let _ = contracts::headers::ACTOR;
+        }
+        #[cfg(test)]
+        mod tests {
+            fn test_only() {
+                let _ = model::env::AUTOPILOT_API_TOKEN;
+                let _ = contracts::headers::ACTOR;
+            }
+        }
+    "#;
+    let hits = scan_wp4a_removed_identity_symbols("apps/controller/src/bad.rs", sample);
+    assert_eq!(hits.len(), 4, "unexpected WP4a symbol hits: {hits:?}");
+
+    let headers_sample = r#"
+        // pub const ACTOR: &str = "x-gamja-actor";
+        pub const ACTOR: &str = "x-gamja-actor";
+    "#;
+    let header_hits = scan_wp4a_removed_identity_symbols(CONTRACTS_HEADERS_REL, headers_sample);
+    assert_eq!(
+        header_hits.len(),
+        1,
+        "unexpected WP4a header constant hits: {header_hits:?}"
+    );
+}

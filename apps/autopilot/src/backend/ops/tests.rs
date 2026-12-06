@@ -246,7 +246,7 @@ fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
 
     let ops = ctrl.ops();
     assert_eq!(ops.len(), 2);
-    assert_eq!(ops[0].actor, TIER1_DEFAULT_ACTOR);
+    assert_eq!(ops[0].on_behalf_of, TIER1_DEFAULT_ACTOR);
     assert_eq!(
         ops[0].confirmation_digest,
         "tier1:adjust_scrub_iops:node-1:500"

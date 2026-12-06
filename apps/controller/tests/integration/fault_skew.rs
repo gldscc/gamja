@@ -774,7 +774,6 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         .propose(Cmd::RecordPromotionAudit(Box::new(
             gamja_controller::store::RecordPromotionAuditCmd {
                 epoch: 2,
-                reporter_node_id: "writer-new".into(),
                 promotions: vec![GroupPromotionResult {
                     group_id: grp,
                     new_leader: r_new,

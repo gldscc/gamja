@@ -167,7 +167,7 @@ mod tests {
                 r#"{{"cmd":"advance_cluster_epoch","failed_agents":[],"reason":"test","now_ms":1,"audit":{audit}}}"#
             ),
             format!(
-                r#"{{"cmd":"record_promotion_audit","epoch":1,"reporter_node_id":"n1","promotions":[],"reported_at_ms":1,"audit":{audit}}}"#
+                r#"{{"cmd":"record_promotion_audit","epoch":1,"promotions":[],"reported_at_ms":1,"audit":{audit}}}"#
             ),
             format!(
                 r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#
@@ -362,7 +362,7 @@ mod tests {
                 r#"{{"cmd":"advance_cluster_epoch","failed_agents":[],"reason":"timeout","now_ms":10,"audit":{audit_json}}}"#
             ),
             format!(
-                r#"{{"cmd":"record_promotion_audit","epoch":2,"reporter_node_id":"n1","promotions":[],"reported_at_ms":20,"audit":{audit_json}}}"#
+                r#"{{"cmd":"record_promotion_audit","epoch":2,"promotions":[],"reported_at_ms":20,"audit":{audit_json}}}"#
             ),
             format!(
                 r#"{{"cmd":"rotate_scim_token","token_hash":"abcd","token_masked":"****abcd","updated_at_ms":30,"audit":{audit_json}}}"#

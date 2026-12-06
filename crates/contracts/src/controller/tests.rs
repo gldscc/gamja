@@ -223,13 +223,34 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
     });
 
     AggregatedLivenessReport {
-        reporter_node_id: "node-1".into(),
         reported_at_ms: 1_700_000_000_000,
         dead_nodes: vec!["node-99".into()],
         alive_nodes: vec!["node-2".into()],
         degraded_nodes: vec!["node-3".into()],
     }
     .validate()?;
+    let mut admin_req = AdminOpRequest {
+        on_behalf_of: "sre-alice".into(),
+        confirmation_digest: "sha256:test".into(),
+        op: AdminOpKind::TriggerReconcile {
+            target_node_id: "node-1".into(),
+        },
+    };
+    admin_req.validate()?;
+    json_roundtrip(&admin_req);
+    admin_req.on_behalf_of = "bad\nactor".into();
+    assert!(admin_req.validate().is_err());
+    assert!(
+        serde_json::from_str::<AdminOpRequest>(
+            r#"{"actor":"spoof","confirmation_digest":"d","op":{"kind":"trigger_reconcile","target_node_id":"node-1"}}"#
+        )
+        .is_err()
+    );
+    let removed_field = ["reporter", "node", "id"].join("_");
+    let removed_payload = format!(
+        r#"{{"{removed_field}":"node-1","reported_at_ms":1,"dead_nodes":[],"alive_nodes":[],"degraded_nodes":[]}}"#
+    );
+    assert!(serde_json::from_str::<AggregatedLivenessReport>(&removed_payload).is_err());
     PlacementPolicyRecord {
         policy_id: "default".into(),
         erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_4_2),

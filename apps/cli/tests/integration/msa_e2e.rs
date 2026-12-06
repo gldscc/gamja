@@ -1103,7 +1103,7 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
         let oc = ControllerClient::connect_mtls_files(vec![origins[last].clone()], &pki).unwrap();
         oc.with_timeout(Duration::from_secs(2)).unwrap();
         wait_until(4, "outage fail closed", || oc.issue_join_token(&JoinTokenSpec { role: PeerRole::GatewayS3, node_hint: Some("x".into()), ttl_secs: 60, max_uses: 1 }).is_err().then_some(()));
-        assert!(oc.admin_execute(&AdminOpRequest { actor: "t".into(), confirmation_digest: "aa".repeat(32), op: AdminOpKind::TriggerOnlineGc { target_node_id: "agent-ha-1".into(), request: OnlineGcRequest::default() } }).is_err());
+        assert!(oc.admin_execute(&AdminOpRequest { on_behalf_of: "t".into(), confirmation_digest: "aa".repeat(32), op: AdminOpKind::TriggerOnlineGc { target_node_id: "agent-ha-1".into(), request: OnlineGcRequest::default() } }).is_err());
         assert!(ControllerClient::enroll_with_token(std::slice::from_ref(&origins[last]), &JoinToken::parse(&t_un).unwrap(), "gw-s3-outage", vec![], vec!["127.0.0.1".into()]).is_err());
 
         s3p.terminate_and_wait();

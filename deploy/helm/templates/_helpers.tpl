@@ -250,8 +250,9 @@ enabled = {{ $enabled }}
 {{- end -}}
 {{- if eq (int .Values.autopilot.port) (int .Values.autopilot.metricsPort) }}{{ fail "autopilot.port and autopilot.metricsPort must differ" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
-{{- if ne (empty .Values.autopilot.apiTokenSecret.name) (empty .Values.autopilot.apiTokenSecret.key) }}{{ fail "autopilot.apiTokenSecret requires both name and key when set" }}{{ end -}}
-{{- if and .Values.daemon.enabled .Values.autopilot.enabled (empty .Values.autopilot.apiTokenSecret.name) }}{{ fail "autopilot.enabled requires autopilot.apiTokenSecret (name and key) because gamja-autopilot binds non-loopback 0.0.0.0" }}{{ end -}}
+{{- if ne (empty .Values.autopilot.ingestTokenSecret.name) (empty .Values.autopilot.ingestTokenSecret.key) }}{{ fail "autopilot.ingestTokenSecret requires both name and key when set" }}{{ end -}}
+{{- if ne (empty .Values.autopilot.operatorTokenSecret.name) (empty .Values.autopilot.operatorTokenSecret.key) }}{{ fail "autopilot.operatorTokenSecret requires both name and key when set" }}{{ end -}}
+{{- if and .Values.daemon.enabled .Values.autopilot.enabled (or (empty .Values.autopilot.ingestTokenSecret.name) (empty .Values.autopilot.operatorTokenSecret.name)) }}{{ fail "autopilot.enabled requires both autopilot.ingestTokenSecret and autopilot.operatorTokenSecret (name and key) because gamja-autopilot binds non-loopback 0.0.0.0" }}{{ end -}}
 {{- $seen := dict -}}
 {{- range concat .Values.extraEnv .Values.agent.extraEnv -}}
   {{- $name := upper .name -}}

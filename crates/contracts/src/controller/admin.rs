@@ -351,15 +351,20 @@ impl AdminOpKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminOpRequest {
-    pub actor: String,
+    #[serde(default)]
+    pub on_behalf_of: String,
     pub confirmation_digest: String,
     pub op: AdminOpKind,
 }
 
 impl AdminOpRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.actor.is_empty() || self.actor.len() > MAX_AUDIT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("invalid admin op actor".into()));
+        if self.on_behalf_of.len() > MAX_AUDIT_FIELD_BYTES
+            || self.on_behalf_of.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid admin op on_behalf_of".into(),
+            ));
         }
         if self.confirmation_digest.is_empty()
             || self.confirmation_digest.len() > MAX_AUDIT_FIELD_BYTES

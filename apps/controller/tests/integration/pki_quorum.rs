@@ -396,7 +396,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     assert!(
         admin
             .admin_execute(&AdminOpRequest {
-                actor: "ops@example.com".into(),
+                on_behalf_of: "ops@example.com".into(),
                 confirmation_digest: "sha256:pre-01".into(),
                 op: AdminOpKind::IssueJoinToken(tok_spec(PeerRole::Console, Some("c1")))
             })?

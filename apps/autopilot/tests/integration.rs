@@ -18,7 +18,7 @@ use contracts::{
     replication::{ErasurePolicy, ReplicaGroupId, ReplicaId, ReplicaRole, resolve_scheme},
     security_shield::{QuarantinedPrincipal, RansomwareAlertPayload, WormLockRecord},
 };
-use gamja_autopilot::{AutopilotAppConfig, AutopilotNode, ControllerBackend};
+use gamja_autopilot::{AutopilotAppConfig, AutopilotNode, AutopilotTokenConfig, ControllerBackend};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, service::service_fn};
@@ -401,7 +401,7 @@ fn start_mock_controller(
                         AdminOpKind::PromoteTerm { target_node_id, request } => { let rid = g.agents.iter().find(|a| a.node_id == *target_node_id).unwrap().replica_id; for gr in g.groups.iter_mut().filter(|gr| gr.group_id == request.group) { (gr.leader_replica, gr.term, gr.sub_quorum_fail_closed) = (rid, request.new_term, false); } format!("promoted {target_node_id}") }
                         _ => "ok".into(),
                     };
-                    let mut e = AuditEntry { seq: g.audit.len() as u64 + 1, timestamp_ms: now_ms, actor: op.actor.clone(), actor_role: PeerRole::Console, action: op.op.action_name().into(), target: op.op.target_label(), confirmation_digest: Some(op.confirmation_digest.clone()), outcome: "ok".into(), detail: detail.clone(), prev_hash: g.audit.last().map_or([0; 32], |x| x.entry_hash), entry_hash: [0; 32] };
+                    let mut e = AuditEntry { seq: g.audit.len() as u64 + 1, timestamp_ms: now_ms, actor: op.on_behalf_of.clone(), actor_role: PeerRole::Console, action: op.op.action_name().into(), target: op.op.target_label(), confirmation_digest: Some(op.confirmation_digest.clone()), outcome: "ok".into(), detail: detail.clone(), prev_hash: g.audit.last().map_or([0; 32], |x| x.entry_hash), entry_hash: [0; 32] };
                     e.entry_hash = e.compute_hash();
                     g.audit.push(e.clone());
                     raw_ok(format!(r#"{{"ok":true,"audit_seq":{},"audit_hash":"{}","outcome":"ok","detail":{},"payload_json":null}}"#, e.seq, hex32(e.entry_hash), to_j(&detail)))
@@ -460,7 +460,8 @@ async fn start_enrolled(
         tls_dir: Some(pki_dir),
         join_token: Some(SecretString::new(tok)),
         node_id: "autopilot-1".into(),
-        api_token: None,
+        ingest_token: None,
+        operator_token: None,
         event_poll_interval_ms: 40,
         drain_timeout_seconds: 5,
         ai,
@@ -513,7 +514,8 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
         model::env::METRICS_BIND => Some("off".into()),
         model::env::CONTROLLER => Some("https://127.0.0.1:7443".into()),
         model::env::PKI_DIR => Some("/run/gamja/pki".into()),
-        model::env::AUTOPILOT_API_TOKEN => Some("tok-123".into()),
+        model::env::AUTOPILOT_INGEST_TOKEN => Some("ing-123".into()),
+        model::env::AUTOPILOT_OPERATOR_TOKEN => Some("ops-123".into()),
         "GAMJA_AI_PROVIDER" => Some("openai_compat".into()),
         "GAMJA_AI_BASE_URL" => Some("http://127.0.0.1:11434/v1".into()),
         _ => None,
@@ -531,7 +533,8 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
     let node = AutopilotNode::start(AutopilotAppConfig {
         listen_addr: lo0(),
         metrics_addr: Some(lo0()),
-        api_token: Some(SecretString::new("ap-secret-123")),
+        ingest_token: Some(AutopilotTokenConfig::new("ap-ingest-123", "alert-ingest")),
+        operator_token: Some(AutopilotTokenConfig::new("ap-operator-123", "sre-oncall")),
         ..Default::default()
     })
     .await?;
@@ -554,9 +557,40 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
             401
         );
     }
-    run_cases(api, Some("ap-secret-123"), r#"
+    assert_eq!(
+        api_raw(
+            api,
+            Method::GET,
+            "/v1/autopilot/status",
+            Some("ap-ingest-123"),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        api_raw(
+            api,
+            Method::POST,
+            "/v1/autopilot/tickets",
+            Some("ap-operator-123"),
+            Some(r#"{"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.disk.io_slow","severity":"warning","summary":"p99"}"#)
+        )
+        .await
+        .0,
+        403
+    );
+    run_cases(
+        api,
+        Some("ap-operator-123"),
+        r#"
 GET /v1/autopilot/status | 200 | - | {"mode":"native_only","llm_enabled":false}
 POST /v1/autopilot/ask | 200 | {"question":"why slow?"} | {"model_used":"native-decision-fallback"}
+"#,
+    )
+    .await;
+    run_cases(api, Some("ap-ingest-123"), r#"
 POST /v1/autopilot/tickets | 200 | {"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.disk.io_slow","severity":"warning","summary":"p99"} | {"outcome":{"Completed":{"model_used":"native-decision-engine"}}}
 "#).await;
     let (_, m) = api_raw(ops, Method::GET, "/metrics", None, None).await;
@@ -826,7 +860,7 @@ POST /v1/autopilot/tickets | 200 | {{"event_id":"em","cluster":"prod-kr","zone":
     run_cases(api, None, &format!(r#"
 POST /v1/autopilot/ask | 200 | {{"question":"거절 {c2} policy hold"}} | {{"decision_status":"rejected"}}
 POST /v1/autopilot/ask | 200 | {{"question":"confirm rack-02"}} | {{"decision_status":"expired"}}
-POST /v1/autopilot/approvals/{c4}/reject | 200 | {{"actor":"sre-bob","reason":"no"}} | {{"card":{{"status":"rejected"}}}}
+POST /v1/autopilot/approvals/{c4}/reject | 200 | {{"reason":"no"}} | {{"card":{{"status":"rejected"}}}}
 "#)).await;
 
     let a = ask(
@@ -1299,5 +1333,228 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     assert!(svc.status().await?.chain_valid);
 
     llm_h.abort();
+    ctrl_srv.shutdown()
+}
+
+async fn api_raw_with_headers(
+    addr: SocketAddr,
+    m: Method,
+    path: &str,
+    tok: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body.map(|s| Bytes::from(s.to_owned())).unwrap_or_default();
+    let mut b = Request::builder()
+        .method(m)
+        .uri(path)
+        .header("host", addr.to_string());
+    if !payload.is_empty() {
+        b = b.header("content-type", "application/json");
+    }
+    if let Some(t) = tok {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra_headers {
+        b = b.header(*k, *v);
+    }
+    let resp = sender
+        .send_request(b.body(Full::new(payload)).unwrap())
+        .await
+        .unwrap();
+    (
+        resp.status().as_u16(),
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn autopilot_enforces_dual_token_boundaries_and_rejects_actor_spoofing() -> Result<()> {
+    let (_, _, ctrl_cli, ctrl_srv, _) = start_mock_controller(false);
+    let node = AutopilotNode::start_with_controller(
+        AutopilotAppConfig {
+            listen_addr: lo0(),
+            metrics_addr: None,
+            ingest_token: Some(AutopilotTokenConfig::new("ing-tok-1", "alertmanager-prod")),
+            operator_token: Some(AutopilotTokenConfig::new("ops-tok-2", "sre-alice")),
+            event_poll_interval_ms: 60_000,
+            ..Default::default()
+        },
+        Some(ctrl_cli),
+    )
+    .await?;
+    let api = node.http_addr();
+
+    let ticket_body = r#"{"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","summary":"down"}"#;
+
+    // 1. Role boundary: ingest_token cannot call operator routes (403); operator_token cannot call ingest (403).
+    for (m, path, body) in [
+        (Method::GET, "/v1/autopilot/status", None),
+        (Method::GET, "/v1/autopilot/prescriptions", None),
+        (Method::POST, "/v1/autopilot/decide", Some("{}")),
+        (
+            Method::POST,
+            "/v1/autopilot/mode",
+            Some(r#"{"mode":"manual_only"}"#),
+        ),
+        (
+            Method::POST,
+            "/v1/autopilot/ask",
+            Some(r#"{"question":"status?"}"#),
+        ),
+        (
+            Method::POST,
+            "/v1/autopilot/approvals/card-1/approve",
+            Some("{}"),
+        ),
+        (
+            Method::POST,
+            "/v1/autopilot/approvals/card-1/reject",
+            Some(r#"{"reason":"no"}"#),
+        ),
+    ] {
+        assert_eq!(
+            api_raw_with_headers(api, m, path, Some("ing-tok-1"), &[], body)
+                .await
+                .0,
+            403,
+            "ingest_token must be forbidden on operator route {path}"
+        );
+    }
+    assert_eq!(
+        api_raw_with_headers(
+            api,
+            Method::POST,
+            "/v1/autopilot/tickets",
+            Some("ops-tok-2"),
+            &[],
+            Some(ticket_body),
+        )
+        .await
+        .0,
+        403,
+        "operator_token must be forbidden on ingest route"
+    );
+
+    // 2. Ingest a ticket with ingest_token -> queues a pending Tier-2 approval card.
+    let (st, ticket_txt) = api_raw_with_headers(
+        api,
+        Method::POST,
+        "/v1/autopilot/tickets",
+        Some("ing-tok-1"),
+        &[],
+        Some(ticket_body),
+    )
+    .await;
+    assert_eq!(st, 200, "ingest failed: {ticket_txt}");
+    let card_id = j(&ticket_txt)["outcome"]["Completed"]["blocked_cards"][0]["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Forbidden X-Gamja-Actor header and JSON `actor` body field MUST be rejected with 400 Bad Request.
+    let approve_path = format!("/v1/autopilot/approvals/{card_id}/approve");
+    let reject_path = format!("/v1/autopilot/approvals/{card_id}/reject");
+    assert_eq!(
+        api_raw_with_headers(
+            api,
+            Method::POST,
+            &approve_path,
+            Some("ops-tok-2"),
+            &[("X-Gamja-Actor", "spoofed-admin")],
+            Some("{}"),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        api_raw_with_headers(
+            api,
+            Method::POST,
+            "/v1/autopilot/tickets",
+            Some("ing-tok-1"),
+            &[("X-Gamja-Actor", "spoofed-admin")],
+            Some(ticket_body),
+        )
+        .await
+        .0,
+        400
+    );
+    for (path, tok, body) in [
+        (
+            approve_path.as_str(),
+            "ops-tok-2",
+            r#"{"actor":"spoofed-admin"}"#,
+        ),
+        (
+            reject_path.as_str(),
+            "ops-tok-2",
+            r#"{"actor":"spoofed-admin","reason":"nope"}"#,
+        ),
+        (
+            "/v1/autopilot/ask",
+            "ops-tok-2",
+            r#"{"question":"status?","actor":"spoofed-admin"}"#,
+        ),
+        (
+            "/v1/autopilot/decide",
+            "ops-tok-2",
+            r#"{"actor":"spoofed-admin"}"#,
+        ),
+        (
+            "/v1/autopilot/tickets",
+            "ing-tok-1",
+            r#"{"actor":"spoofed-admin","cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","summary":"down"}"#,
+        ),
+    ] {
+        assert_eq!(
+            api_raw_with_headers(api, Method::POST, path, Some(tok), &[], Some(body))
+                .await
+                .0,
+            400,
+            "JSON actor field must return 400 on {path}"
+        );
+    }
+
+    // 4. Verified operator_token principal ("sre-alice") is recorded as the audited operator identity.
+    let (rst, reject_txt) = api_raw_with_headers(
+        api,
+        Method::POST,
+        &reject_path,
+        Some("ops-tok-2"),
+        &[],
+        Some(r#"{"reason":"maintenance window"}"#),
+    )
+    .await;
+    assert_eq!(rst, 200, "reject failed: {reject_txt}");
+    assert_eq!(j(&reject_txt)["card"]["decided_by"], "sre-alice");
+
+    let (sst, status_txt) = api_raw_with_headers(
+        api,
+        Method::GET,
+        "/v1/autopilot/status",
+        Some("ops-tok-2"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(sst, 200);
+    let audit_entries = j(&status_txt)["audit_entries"].as_array().unwrap().clone();
+    assert!(
+        audit_entries
+            .iter()
+            .any(|e| e["status"] == "rejected_by_human" && e["actor"] == "human:sre-alice"),
+        "expected verified operator principal in audit_entries: {audit_entries:?}"
+    );
+
+    node.shutdown().await?;
     ctrl_srv.shutdown()
 }

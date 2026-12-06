@@ -19,7 +19,10 @@ use contracts::{
 };
 use model::Result;
 use pki::{PeerPrincipal, now_ms};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 use transport::{
     ControllerHttpResponse, control::LivenessDeltaReply, control::TreePositionReply,
     control::TreePositionRequest,
@@ -99,8 +102,15 @@ pub(crate) fn handle_tree_position(
 /// Raft state transitions ONLY for genuine Alive <-> Dead/Degraded changes.
 pub(crate) fn handle_liveness_delta(
     consensus: &ConsensusEngine,
+    peer: &PeerPrincipal,
     req: AggregatedLivenessReport,
 ) -> ControllerHttpResponse {
+    if peer.role != PeerRole::Agent {
+        return crate::api::error_json(
+            403,
+            "liveness-delta requires an authenticated Agent mTLS PeerPrincipal",
+        );
+    }
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
     }
@@ -108,6 +118,7 @@ pub(crate) fn handle_liveness_delta(
         return error_response(err);
     }
 
+    let reporter = peer.node_id();
     let store = consensus.store();
     let now_ms = now_ms();
     let agents = store.list_agents_arc();
@@ -115,20 +126,41 @@ pub(crate) fn handle_liveness_delta(
         .iter()
         .map(|rec| (rec.node_id.as_str(), rec.as_ref()))
         .collect();
+    let live_nodes = compute_sorted_live_nodes_arc(&agents);
+    let Some(subtree) = authorized_subtree(&live_nodes, reporter) else {
+        return crate::api::error_json(
+            403,
+            "reporting peer is not an active member of the cluster tree",
+        );
+    };
+    if let Some(outside_node) = req
+        .dead_nodes
+        .iter()
+        .chain(&req.alive_nodes)
+        .chain(&req.degraded_nodes)
+        .find(|node_id| !subtree.contains(node_id.as_str()))
+    {
+        return crate::api::error_json(
+            403,
+            &format!(
+                "liveness report covers node '{outside_node}' outside reporting peer's authorized tree subtree"
+            ),
+        );
+    }
 
     let (accepted_alive, recover_to_active) =
-        record_alive_reports(consensus, &by_node, &req, now_ms);
+        record_alive_reports(consensus, reporter, &by_node, &req, now_ms);
     let mut transitions_committed = 0usize;
 
-    match recover_degraded_nodes(consensus, &req.reporter_node_id, recover_to_active, now_ms) {
+    match recover_degraded_nodes(consensus, reporter, recover_to_active, now_ms) {
         Ok(n) => transitions_committed += n,
         Err(resp) => return resp,
     }
-    match isolate_degraded_reports(consensus, &by_node, &req) {
+    match isolate_degraded_reports(consensus, reporter, &by_node, &req) {
         Ok(n) => transitions_committed += n,
         Err(resp) => return resp,
     }
-    match advance_epoch_for_dead_nodes(consensus, &by_node, &req, now_ms) {
+    match advance_epoch_for_dead_nodes(consensus, reporter, &by_node, &req, now_ms) {
         Ok(n) => transitions_committed += n,
         Err(resp) => return resp,
     }
@@ -142,17 +174,48 @@ pub(crate) fn handle_liveness_delta(
     })
 }
 
+fn compute_sorted_live_nodes_arc(agents: &[Arc<AgentRecord>]) -> Vec<String> {
+    let mut nodes: Vec<String> = agents
+        .iter()
+        .filter(|a| !matches!(a.node_state, NodeState::Fenced))
+        .map(|a| a.node_id.clone())
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
+}
+
+fn authorized_subtree(live_nodes: &[String], reporter: &str) -> Option<BTreeSet<String>> {
+    let root = compute_tree_position(live_nodes, reporter)?;
+    let mut allowed = BTreeSet::new();
+    let mut queue = VecDeque::from(root.children_node_ids);
+    while let Some(child_id) = queue.pop_front() {
+        if !allowed.insert(child_id.clone()) {
+            continue;
+        }
+        if let Some(pos) = compute_tree_position(live_nodes, &child_id) {
+            for grand in pos.children_node_ids {
+                if !allowed.contains(&grand) {
+                    queue.push_back(grand);
+                }
+            }
+        }
+    }
+    Some(allowed)
+}
+
 fn record_alive_reports(
     consensus: &ConsensusEngine,
+    reporter: &str,
     by_node: &BTreeMap<&str, &AgentRecord>,
     req: &AggregatedLivenessReport,
     now_ms: u64,
 ) -> (usize, Vec<(ReplicaId, NodeState)>) {
     // Refresh reporter & alive nodes purely in RAM (0 Raft commits, 0 revision bumps).
-    if let Some(reporter) = by_node.get(req.reporter_node_id.as_str()) {
+    if let Some(reporter_rec) = by_node.get(reporter) {
         consensus
             .ephemeral()
-            .record_alive(reporter.replica_id, &reporter.node_id, now_ms);
+            .record_alive(reporter_rec.replica_id, &reporter_rec.node_id, now_ms);
     }
     let mut accepted_alive = 0usize;
     let mut recover_to_active = Vec::new();
@@ -172,7 +235,7 @@ fn record_alive_reports(
 
 fn recover_degraded_nodes(
     consensus: &ConsensusEngine,
-    reporter_node_id: &str,
+    reporter: &str,
     recover_to_active: Vec<(ReplicaId, NodeState)>,
     now_ms: u64,
 ) -> std::result::Result<usize, ControllerHttpResponse> {
@@ -182,10 +245,10 @@ fn recover_degraded_nodes(
     let count = recover_to_active.len();
     let audit = AuditInput {
         timestamp_ms: now_ms,
-        actor: reporter_node_id.to_owned(),
+        actor: reporter.to_owned(),
         actor_role: PeerRole::Agent,
         action: "liveness_recover_active".into(),
-        target: reporter_node_id.to_owned(),
+        target: reporter.to_owned(),
         confirmation_digest: None,
         outcome: "ok".into(),
         detail: format!("recovered {count} degraded node(s) to active"),
@@ -202,6 +265,7 @@ fn recover_degraded_nodes(
 
 fn isolate_degraded_reports(
     consensus: &ConsensusEngine,
+    reporter: &str,
     by_node: &BTreeMap<&str, &AgentRecord>,
     req: &AggregatedLivenessReport,
 ) -> std::result::Result<usize, ControllerHttpResponse> {
@@ -218,10 +282,7 @@ fn isolate_degraded_reports(
     let decision = autopilot::isolate_gray_failure_candidates(
         consensus,
         &degraded_candidates,
-        &format!(
-            "tree liveness-delta degraded report from {}",
-            req.reporter_node_id
-        ),
+        &format!("tree liveness-delta degraded report from {reporter}"),
     )
     .map_err(error_response)?;
     Ok(decision.allowed.len())
@@ -229,6 +290,7 @@ fn isolate_degraded_reports(
 
 fn advance_epoch_for_dead_nodes(
     consensus: &ConsensusEngine,
+    reporter: &str,
     by_node: &BTreeMap<&str, &AgentRecord>,
     req: &AggregatedLivenessReport,
     now_ms: u64,
@@ -251,22 +313,19 @@ fn advance_epoch_for_dead_nodes(
     let dead_count = dead_replicas.len();
     let audit = AuditInput {
         timestamp_ms: now_ms,
-        actor: req.reporter_node_id.clone(),
+        actor: reporter.to_owned(),
         actor_role: PeerRole::Agent,
         action: "cluster_epoch_advance".into(),
         target: format!("failed_agents={dead_count}"),
         confirmation_digest: None,
         outcome: "ok".into(),
-        detail: format!(
-            "tree liveness-delta dead report from {} ({dead_count} node(s))",
-            req.reporter_node_id
-        ),
+        detail: format!("tree liveness-delta dead report from {reporter} ({dead_count} node(s))"),
     };
     let outcome = consensus
         .propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
             AdvanceClusterEpochCmd {
                 failed_agents: dead_replicas,
-                reason: format!("tree liveness-delta from {}", req.reporter_node_id),
+                reason: format!("tree liveness-delta from {reporter}"),
                 now_ms,
                 audit,
             },

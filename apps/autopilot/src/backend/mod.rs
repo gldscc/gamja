@@ -49,7 +49,7 @@ impl ControllerBackend {
         self.controller.as_ref()
     }
 
-    /// Set the active execution actor propagated into `AdminOpRequest.actor` for Tier-2 RPCs.
+    /// Set the active execution actor propagated into `AdminOpRequest.on_behalf_of` for Tier-2 RPCs.
     pub fn set_active_actor(&self, actor: impl Into<String>) {
         let next = actor.into();
         let trimmed = next.trim();

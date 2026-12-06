@@ -1029,15 +1029,9 @@ fn sample_dashboard_snapshot() -> Result<Snapshot> {
 }
 
 async fn sample_autopilot_unconfigured() -> Result<serde_json::Value> {
-    let proxy = AutopilotProxy::new(None, None)?;
+    let proxy = AutopilotProxy::new(None, None, None)?;
     let reply = proxy
-        .forward_route(
-            true,
-            false,
-            "/console/api/autopilot/status",
-            Bytes::new(),
-            "admin",
-        )
+        .forward_route(true, false, "/console/api/autopilot/status", Bytes::new())
         .await?;
     assert_eq!(reply.status, http::StatusCode::OK);
     serde_json::from_slice(&reply.body).map_err(Error::backend)

@@ -223,22 +223,18 @@ pub struct AskRequest {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ApproveRequest {
-    #[serde(default)]
-    pub actor: Option<String>,
-}
+pub struct ApproveRequest {}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RejectRequest {
-    #[serde(default)]
-    pub actor: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
 }
 
 /// Optional payload accepted by `POST /v1/autopilot/decide` for on-demand Plane 1 evaluation.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecideRequest {
     #[serde(default)]
     pub alert: Option<TicketIngestPayload>,

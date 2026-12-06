@@ -20,6 +20,7 @@ use pki::{PeerPrincipal, now_ms};
 pub(super) struct AdminOpMeta {
     pub(super) now_ms: u64,
     pub(super) actor: String,
+    pub(super) on_behalf_of: String,
     pub(super) actor_role: PeerRole,
     pub(super) action: String,
     pub(super) target: String,
@@ -32,6 +33,14 @@ impl AdminOpMeta {
         outcome: impl Into<String>,
         detail: impl Into<String>,
     ) -> AuditInput {
+        let base_detail = detail.into();
+        let detail = if self.on_behalf_of.is_empty() {
+            base_detail
+        } else if base_detail.is_empty() {
+            format!("on_behalf_of={}", self.on_behalf_of)
+        } else {
+            format!("{base_detail} (on_behalf_of={})", self.on_behalf_of)
+        };
         AuditInput {
             timestamp_ms: self.now_ms,
             actor: self.actor.clone(),
@@ -40,7 +49,7 @@ impl AdminOpMeta {
             target: self.target.clone(),
             confirmation_digest: self.confirmation_digest.clone(),
             outcome: outcome.into(),
-            detail: detail.into(),
+            detail,
         }
     }
 }
@@ -58,7 +67,8 @@ pub fn execute_admin_op(
     let _ = consensus.require_leader()?;
     let meta = AdminOpMeta {
         now_ms: now_ms(),
-        actor: req.actor.clone(),
+        actor: caller.node_id().to_owned(),
+        on_behalf_of: req.on_behalf_of.trim().to_owned(),
         actor_role: caller.role,
         action: req.op.action_name().to_owned(),
         target: req.op.target_label(),

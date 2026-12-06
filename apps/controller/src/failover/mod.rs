@@ -25,7 +25,7 @@ use contracts::{
 };
 use gateway_kit::SupervisedWorker;
 use model::Result;
-use pki::now_ms;
+use pki::{PeerPrincipal, now_ms};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -292,6 +292,7 @@ fn restore_recovered_quorum_groups(
 /// Serve `POST /v1/ctrl/promotion-audit` recording async batch quorum self-promotion results.
 pub(crate) fn handle_promotion_audit(
     consensus: &ConsensusEngine,
+    peer: &PeerPrincipal,
     req: PromotionAuditRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_leader() {
@@ -304,8 +305,8 @@ pub(crate) fn handle_promotion_audit(
     let count = req.promotions.len();
     let audit = AuditInput {
         timestamp_ms: now_ms,
-        actor: req.reporter_node_id.clone(),
-        actor_role: PeerRole::Agent,
+        actor: peer.node_id().to_owned(),
+        actor_role: peer.role,
         action: "promotion_audit".into(),
         target: format!("epoch:{}", req.epoch),
         confirmation_digest: None,
@@ -318,7 +319,6 @@ pub(crate) fn handle_promotion_audit(
     let committed = match consensus.propose(ControllerCommand::RecordPromotionAudit(Box::new(
         RecordPromotionAuditCmd {
             epoch: req.epoch,
-            reporter_node_id: req.reporter_node_id,
             promotions: req.promotions,
             reported_at_ms: if req.reported_at_ms > 0 {
                 req.reported_at_ms

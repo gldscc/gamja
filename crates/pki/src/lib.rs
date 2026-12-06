@@ -71,6 +71,13 @@ pub struct PeerPrincipal {
     pub node_id: String,
 }
 
+impl PeerPrincipal {
+    /// Authenticated peer `node_id` extracted from the verified mTLS SPIFFE SAN.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+
 /// Compute the SHA-256 pin digest of a DER-encoded X.509 certificate.
 pub fn cert_sha256_pin(cert_der: &[u8]) -> [u8; 32] {
     let d = digest(&SHA256, cert_der);

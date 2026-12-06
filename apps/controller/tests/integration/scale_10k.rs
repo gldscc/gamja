@@ -242,7 +242,6 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
         .collect();
     let rep = a3.report_promotion_audit(&PromotionAuditRequest {
         epoch: 2,
-        reporter_node_id: "epoch-agent-3".into(),
         promotions: proms,
         reported_at_ms: now_ms(),
     })?;
@@ -351,11 +350,20 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
         .unwrap(),
     );
     let w_al = node.store().wal_sync_count();
+    // At N=8 <= TREE_FANOUT, node-0001 has no tree children; reporting non-subtree peers fails closed.
+    assert!(matches!(
+        parent.report_liveness_delta(&AggregatedLivenessReport {
+            reported_at_ms: now_ms(),
+            dead_nodes: vec![],
+            alive_nodes: vec!["node-0002".into(), "node-0003".into()],
+            degraded_nodes: vec![],
+        }),
+        Err(Error::Unauthorized)
+    ));
     let lr = parent.report_liveness_delta(&AggregatedLivenessReport {
-        reporter_node_id: "node-0001".into(),
         reported_at_ms: now_ms(),
         dead_nodes: vec![],
-        alive_nodes: vec!["node-0002".into(), "node-0003".into()],
+        alive_nodes: vec![],
         degraded_nodes: vec![],
     })?;
     let w_after_lv = node.store().wal_sync_count();
@@ -372,7 +380,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
             && wo.full_snapshot.unwrap().agents.len() == 8
             && tree.cluster_size == 8
             && tree.position.unwrap() == exp
-            && lr.accepted_alive == 2
+            && lr.accepted_alive == 0
             && lr.transitions_committed == 0
             && w_after_lv == w_al
             && ec8.healthy_nodes == 8
@@ -487,23 +495,37 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
         node.store().raft_meta().applied_order,
         node.store().raft_meta().revision,
     );
-    let alive: Vec<String> = (1..=total).map(|i| format!("node-{i:04}")).collect();
+    let parent_subtree = parent
+        .tree_position(Some("node-0001"))?
+        .position
+        .unwrap()
+        .children_node_ids;
+    assert!(!parent_subtree.is_empty());
+    // Leaf agent cannot report nodes outside its subtree.
+    assert!(matches!(
+        acli.report_liveness_delta(&AggregatedLivenessReport {
+            reported_at_ms: now_ms(),
+            dead_nodes: vec![],
+            alive_nodes: vec!["node-0002".into()],
+            degraded_nodes: vec![],
+        }),
+        Err(Error::Unauthorized)
+    ));
     for r in 1..=3u64 {
         (lhb.status.uptime_secs, lhb.status.disk.committed_bytes) = (200 + r * 10, r * 8192);
         (lhb.status.in_flight_maintenance, lhb.in_flight_maintenance) = (
             vec![MaintenanceKind::AutoSealer],
             vec![MaintenanceKind::AutoSealer],
         );
-        let lr = acli.report_liveness_delta(&AggregatedLivenessReport {
-            reporter_node_id: "storm-live-agent".into(),
+        let lr = parent.report_liveness_delta(&AggregatedLivenessReport {
             reported_at_ms: now_ms(),
             dead_nodes: vec![],
-            alive_nodes: alive.clone(),
+            alive_nodes: parent_subtree.clone(),
             degraded_nodes: vec![],
         })?;
         assert!(
             acli.heartbeat(&lhb)?.revision == rev0
-                && lr.accepted_alive == total as usize
+                && lr.accepted_alive == parent_subtree.len()
                 && lr.transitions_committed == 0
                 && lr.revision == rev0
         );
@@ -524,7 +546,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
             && disc
                 .agents
                 .iter()
-                .find(|a| a.node_id == "node-0200")
+                .find(|a| a.node_id == "node-0193")
                 .unwrap()
                 .last_heartbeat_ms
                 > 1_000

@@ -5,13 +5,14 @@ use super::common::{
 use contracts::{
     agent::{AgentAdmin, NodeState},
     controller::{
-        AdminOpReply, AdminOpRequest, AuditEntry, AuditListRequest, PeerRole, verify_audit_chain,
+        AdminOpKind, AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditEntry,
+        AuditListRequest, PeerRole, verify_audit_chain,
     },
     events::{
         CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, OutboxReplayRequest,
     },
     ops::RollupWindow,
-    replication::ReplicaRole,
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
 use gamja_controller::{
     ControllerNode,
@@ -208,29 +209,29 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
 
     // 3. AdminOps validation + GC, Cordon, ScrubIops, Throttle, DrainRack + paginated BLAKE3 audit chain.
     assert!(
-        exec_j(&admin, r#"{"actor":"ai","confirmation_digest":"s","op":{"kind":"adjust_scrub_iops","target_node_id":"node-a-1","iops_limit":50}}"#).is_err()
-            && exec_j(&admin, r#"{"actor":"ai","confirmation_digest":"t","op":{"kind":"set_rebalance_throttle","target":"rack-drain","mbps":2000}}"#).is_err()
-            && matches!(exec_j(&admin, r#"{"actor":"ai","confirmation_digest":"m","op":{"kind":"drain_rack","rack_id":"rack-missing","reason":"x"}}"#), Err(Error::NotFound))
+        exec_j(&admin, r#"{"on_behalf_of":"ai","confirmation_digest":"s","op":{"kind":"adjust_scrub_iops","target_node_id":"node-a-1","iops_limit":50}}"#).is_err()
+            && exec_j(&admin, r#"{"on_behalf_of":"ai","confirmation_digest":"t","op":{"kind":"set_rebalance_throttle","target":"rack-drain","mbps":2000}}"#).is_err()
+            && matches!(exec_j(&admin, r#"{"on_behalf_of":"ai","confirmation_digest":"m","op":{"kind":"drain_rack","rack_id":"rack-missing","reason":"x"}}"#), Err(Error::NotFound))
     );
     let gc = exec_j(
         &admin,
-        r#"{"actor":"sre-alice","confirmation_digest":"c-gc","op":{"kind":"trigger_online_gc","target_node_id":"agent-audit-1","request":{"mark_timeout_ms":5000,"dry_run":false}}}"#,
+        r#"{"on_behalf_of":"sre-alice","confirmation_digest":"c-gc","op":{"kind":"trigger_online_gc","target_node_id":"agent-audit-1","request":{"mark_timeout_ms":5000,"dry_run":false}}}"#,
     )?;
     let cor = exec_j(
         &admin,
-        r#"{"actor":"sre-alice","confirmation_digest":"c-cor","op":{"kind":"set_node_state","target_node_id":"agent-audit-1","request":{"state":"cordoned","reason":"k"}}}"#,
+        r#"{"on_behalf_of":"sre-alice","confirmation_digest":"c-cor","op":{"kind":"set_node_state","target_node_id":"agent-audit-1","request":{"state":"cordoned","reason":"k"}}}"#,
     )?;
     let scr = exec_j(
         &admin,
-        r#"{"actor":"decision-ai:native","confirmation_digest":"sha256:scrub-2500","op":{"kind":"adjust_scrub_iops","target_node_id":"node-a-1","iops_limit":2500}}"#,
+        r#"{"on_behalf_of":"decision-ai:native","confirmation_digest":"sha256:scrub-2500","op":{"kind":"adjust_scrub_iops","target_node_id":"node-a-1","iops_limit":2500}}"#,
     )?;
     let thr = exec_j(
         &admin,
-        r#"{"actor":"decision-ai:native","confirmation_digest":"sha256:throttle-250","op":{"kind":"set_rebalance_throttle","target":"rack-drain","mbps":250}}"#,
+        r#"{"on_behalf_of":"decision-ai:native","confirmation_digest":"sha256:throttle-250","op":{"kind":"set_rebalance_throttle","target":"rack-drain","mbps":250}}"#,
     )?;
     let drn = exec_j(
         &admin,
-        r#"{"actor":"decision-ai:openrouter:test","confirmation_digest":"sha256:drain-rack","op":{"kind":"drain_rack","rack_id":"rack-drain","reason":"PDU"}}"#,
+        r#"{"on_behalf_of":"decision-ai:openrouter:test","confirmation_digest":"sha256:drain-rack","op":{"kind":"drain_rack","rack_id":"rack-drain","reason":"PDU"}}"#,
     )?;
     let dp: Value = de(drn.payload_json.as_deref().unwrap());
     let hb = rack_agents[0]
@@ -268,9 +269,10 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
             && snap.audit_head_hash == all.last().unwrap().entry_hash
             && all.iter().any(|e| e.action == "scrub_iops_set"
                 && e.confirmation_digest.as_deref() == Some("sha256:scrub-2500"))
-            && all
-                .iter()
-                .any(|e| e.action == "rack_drain" && e.actor == "decision-ai:openrouter:test")
+            && all.iter().any(|e| e.action == "rack_drain"
+                && e.actor == "bootstrap-admin"
+                && e.detail
+                    .contains("on_behalf_of=decision-ai:openrouter:test"))
             && node.store().verify_full_audit_chain()? == all.len()
     );
 
@@ -458,4 +460,194 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
     );
     restarted.shutdown()?;
     Ok(())
+}
+
+fn test_agent_record(
+    id: u16,
+    node_id: &str,
+    role: ReplicaRole,
+) -> contracts::controller::AgentRecord {
+    let mut b = [0u8; 16];
+    b[14..16].copy_from_slice(&id.to_be_bytes());
+    contracts::controller::AgentRecord {
+        replica_id: ReplicaId(b),
+        pool_id: "pool-1".into(),
+        node_id: node_id.into(),
+        rack: "rack-1".into(),
+        rpc_addr: format!("127.0.0.1:{}", 27_000 + id),
+        metrics_addr: None,
+        role,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
+    }
+}
+
+#[test]
+fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "wp4a-identity-cluster")?;
+    cfg.failover_grace_ms = 0;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let api = ApiCaller::new(&node);
+
+    // Seed 34 agents ("node-0001"..="node-0034") so TREE_FANOUT (32) creates 2 levels:
+    // "node-0001" is L1 root with child "node-0033"; "node-0002" is L1 root with child "node-0034".
+    for i in 1..=34u16 {
+        let mut st_rec = test_agent_record(i, &format!("node-{i:04}"), ReplicaRole::Standalone);
+        if i <= 3 {
+            let mut st = sample_agent_status(
+                st_rec.replica_id,
+                &st_rec.node_id,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 27_000 + i)),
+                if i == 1 {
+                    ReplicaRole::Primary
+                } else {
+                    ReplicaRole::Follower
+                },
+                NodeState::Active,
+            );
+            st.group_id = Some(ReplicaGroupId([0x44; 16]));
+            st.last_term = AuthorityTerm(1);
+            st_rec.role = st.role;
+            st_rec.last_status = Some(st);
+        }
+        node.consensus()
+            .propose(gamja_controller::store::ControllerCommand::UpsertAgent {
+                record: Box::new(st_rec),
+            })
+            .unwrap()
+            .into_result()?;
+    }
+
+    // A7: /v1/ctrl/liveness-delta enforces Agent PeerPrincipal & authorized tree subtree.
+    let (_, _, n1_cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "node-0001")?;
+    let (_, _, n2_cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "node-0002")?;
+    let (_, _, console_cli) = enroll_peer(&admin, &seeds, PeerRole::Console, "console-1")?;
+
+    // Non-agent role (Console) and unknown/non-member agent are rejected (403).
+    assert!(matches!(
+        console_cli.report_liveness_delta(&AggregatedLivenessReport {
+            reported_at_ms: 10_000,
+            dead_nodes: vec![],
+            alive_nodes: vec!["node-0033".into()],
+            degraded_nodes: vec![],
+        }),
+        Err(Error::Unauthorized)
+    ));
+    let outside_resp = api.post_json(
+        &peer(PeerRole::Agent, "rogue-agent"),
+        "/v1/ctrl/liveness-delta",
+        &AggregatedLivenessReport {
+            reported_at_ms: 10_000,
+            dead_nodes: vec![],
+            alive_nodes: vec!["node-0033".into()],
+            degraded_nodes: vec![],
+        },
+    );
+    assert_eq!(outside_resp.status, 403);
+
+    // node-0002 cannot report node-0033 (belongs to node-0001's subtree).
+    assert!(matches!(
+        n2_cli.report_liveness_delta(&AggregatedLivenessReport {
+            reported_at_ms: 10_000,
+            dead_nodes: vec!["node-0033".into()],
+            alive_nodes: vec![],
+            degraded_nodes: vec![],
+        }),
+        Err(Error::Unauthorized)
+    ));
+    // node-0001 CAN report its own subtree child node-0033, and audit records PeerPrincipal "node-0001".
+    let ok_delta = n1_cli.report_liveness_delta(&AggregatedLivenessReport {
+        reported_at_ms: 10_000,
+        dead_nodes: vec![],
+        alive_nodes: vec!["node-0033".into()],
+        degraded_nodes: vec![],
+    })?;
+    assert_eq!(ok_delta.accepted_alive, 1);
+
+    // A29: /v1/ctrl/heartbeat binds to PeerPrincipal node_id & rejects self-chosen higher term.
+    let mut forged_st = sample_agent_status(
+        replica_id(2),
+        "node-0002",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 27_002)),
+        ReplicaRole::Follower,
+        NodeState::Active,
+    );
+    forged_st.group_id = Some(ReplicaGroupId([0x44; 16]));
+    forged_st.last_term = AuthorityTerm(1);
+    // node-0001 cannot send heartbeat claiming node_id = "node-0002".
+    assert!(matches!(
+        n1_cli.heartbeat(&sample_heartbeat(forged_st.clone())),
+        Err(Error::Unauthorized)
+    ));
+    // Controller peer cannot bypass node_id ownership on /v1/ctrl/heartbeat.
+    let ctrl_spoof = api.post_json(
+        &peer(PeerRole::Controller, "ctrl-1"),
+        "/v1/ctrl/heartbeat",
+        &sample_heartbeat(forged_st.clone()),
+    );
+    assert_eq!(ctrl_spoof.status, 403);
+
+    // node-0002 cannot self-bump last_term above controller-authorized group term (1 -> 5).
+    forged_st.last_term = AuthorityTerm(5);
+    assert!(matches!(
+        n2_cli.heartbeat(&sample_heartbeat(forged_st)),
+        Err(Error::Unauthorized)
+    ));
+    let grp_after = node
+        .store()
+        .find_replica_group(ReplicaGroupId([0x44; 16]))?
+        .unwrap();
+    assert_eq!(grp_after.term, AuthorityTerm(1));
+    assert_eq!(grp_after.leader_replica, replica_id(1));
+
+    // A84: AdminOpRequest records mTLS PeerPrincipal ("console-1") as audit actor and on_behalf_of as detail.
+    let admin_reply = console_cli.admin_execute(&AdminOpRequest {
+        on_behalf_of: "spoofed-superadmin".into(),
+        confirmation_digest: "sha256:wp4a-a84".into(),
+        op: AdminOpKind::AdjustScrubIops {
+            target_node_id: "node-0001".into(),
+            iops_limit: 5_000,
+        },
+    })?;
+    assert!(admin_reply.ok);
+    assert!(
+        admin_reply
+            .detail
+            .contains("on_behalf_of=spoofed-superadmin")
+    );
+
+    // PromotionAuditRequest derives audit actor strictly from PeerPrincipal ("node-0001").
+    let promo_reply =
+        n1_cli.report_promotion_audit(&transport::control::PromotionAuditRequest {
+            epoch: 1,
+            promotions: vec![],
+            reported_at_ms: 20_000,
+        })?;
+    assert_eq!(promo_reply.recorded_promotions, 0);
+
+    let audit = admin.list_audit(&AuditListRequest {
+        after_seq: 0,
+        limit: 64,
+    })?;
+    verify_audit_chain(&audit.entries, Some([0; 32]))?;
+    assert!(audit.entries.iter().any(|e| {
+        e.action == "scrub_iops_set"
+            && e.actor == "console-1"
+            && e.actor_role == PeerRole::Console
+            && e.detail.contains("on_behalf_of=spoofed-superadmin")
+    }));
+    assert!(audit.entries.iter().any(|e| {
+        e.action == "promotion_audit" && e.actor == "node-0001" && e.actor_role == PeerRole::Agent
+    }));
+
+    node.shutdown()
 }

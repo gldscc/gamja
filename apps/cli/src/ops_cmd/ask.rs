@@ -20,7 +20,7 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let mut bearer_token = conn
         .token
         .clone()
-        .or_else(|| env::var(model::env::AUTOPILOT_API_TOKEN).ok())
+        .or_else(|| env::var(model::env::AUTOPILOT_OPERATOR_TOKEN).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let mut user_arg = username;

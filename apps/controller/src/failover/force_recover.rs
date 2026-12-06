@@ -83,21 +83,22 @@ pub fn execute_force_recover(
         &unreachable_or_fenced,
     );
 
-    let actor = if req.actor.is_empty() {
-        caller.node_id.clone()
-    } else {
-        req.actor.clone()
-    };
+    let actor = caller.node_id().to_owned();
     let req_bytes = serde_json::to_vec(&req).map_err(Error::backend)?;
     let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
     let detail = format!(
-        "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}",
+        "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}{}",
         req.target_replica,
         target_agent.node_id,
         reply.term,
         reply.durable_order,
         surviving_members.len(),
         group.members.len(),
+        if req.actor.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" on_behalf_of={}", req.actor.trim())
+        },
         if req.reason.is_empty() {
             String::new()
         } else {

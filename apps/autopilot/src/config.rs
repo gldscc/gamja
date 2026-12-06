@@ -4,7 +4,7 @@ use autopilot::{
     AutopilotConfig, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
     DEFAULT_OPENROUTER_BASE_URL, LlmProvider, SecretString, is_explicit_local_url,
 };
-use contracts::validation::MAX_CONFIG_BYTES;
+use contracts::validation::{MAX_CONFIG_BYTES, MAX_IDENTIFIER_BYTES, trim_non_empty_max_len};
 use gateway_kit::{
     EnvReader, check_distinct_port, default_metrics_bind, loopback_addr, parse_bool_env,
     resolve_relative_path,
@@ -44,6 +44,26 @@ const fn default_drain_timeout_seconds() -> u64 {
     DEFAULT_DRAIN_TIMEOUT_SECS
 }
 
+const DEFAULT_INGEST_PRINCIPAL: &str = "autopilot-ingest";
+const DEFAULT_OPERATOR_PRINCIPAL: &str = "autopilot-operator";
+
+/// Role-scoped bearer token credential paired with its immutable audited principal identity.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutopilotTokenConfig {
+    pub secret: SecretString,
+    pub principal: String,
+}
+
+impl AutopilotTokenConfig {
+    pub fn new(secret: impl Into<String>, principal: impl Into<String>) -> Self {
+        Self {
+            secret: SecretString::new(secret),
+            principal: principal.into(),
+        }
+    }
+}
+
 /// Top-level configuration for standalone `gamja-autopilot` (`:8082` API + `:9090` probes/metrics).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +81,9 @@ pub struct AutopilotAppConfig {
     #[serde(default = "default_node_id")]
     pub node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_token: Option<SecretString>,
+    pub ingest_token: Option<AutopilotTokenConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_token: Option<AutopilotTokenConfig>,
     #[serde(default = "default_event_poll_interval_ms")]
     pub event_poll_interval_ms: u64,
     #[serde(default = "default_drain_timeout_seconds")]
@@ -79,7 +101,8 @@ impl Default for AutopilotAppConfig {
             tls_dir: None,
             join_token: None,
             node_id: default_node_id(),
-            api_token: None,
+            ingest_token: None,
+            operator_token: None,
             event_poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             drain_timeout_seconds: DEFAULT_DRAIN_TIMEOUT_SECS,
             ai: AutopilotConfig::default(),
@@ -137,9 +160,20 @@ impl AutopilotAppConfig {
             self.join_token = Some(SecretString::new(v));
         }
         env.set_str_any(&[env::NODE_ID, "HOSTNAME"], &mut self.node_id);
-        if let Some(v) = env.get(env::AUTOPILOT_API_TOKEN) {
-            self.api_token = Some(SecretString::new(v));
-        }
+        apply_token_env(
+            &env,
+            env::AUTOPILOT_INGEST_TOKEN,
+            env::AUTOPILOT_INGEST_PRINCIPAL,
+            DEFAULT_INGEST_PRINCIPAL,
+            &mut self.ingest_token,
+        );
+        apply_token_env(
+            &env,
+            env::AUTOPILOT_OPERATOR_TOKEN,
+            env::AUTOPILOT_OPERATOR_PRINCIPAL,
+            DEFAULT_OPERATOR_PRINCIPAL,
+            &mut self.operator_token,
+        );
         env.set_parsed(
             "GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS",
             &mut self.event_poll_interval_ms,
@@ -187,14 +221,23 @@ impl AutopilotAppConfig {
     }
 
     fn validate_pki_and_tokens(&self) -> Result<()> {
-        if self.api_token.as_ref().is_some_and(SecretString::is_empty) {
+        validate_token_config("ingest_token", self.ingest_token.as_ref())?;
+        validate_token_config("operator_token", self.operator_token.as_ref())?;
+        if let (Some(ingest), Some(operator)) = (&self.ingest_token, &self.operator_token)
+            && model::crypto::ct_str_eq(
+                ingest.secret.expose_secret(),
+                operator.secret.expose_secret(),
+            )
+        {
             return Err(Error::InvalidArgument(
-                "autopilot api_token must not be empty when set".into(),
+                "autopilot ingest_token and operator_token secrets must be distinct".into(),
             ));
         }
-        if !self.listen_addr.ip().is_loopback() && self.api_token.is_none() {
+        if !self.listen_addr.ip().is_loopback()
+            && (self.ingest_token.is_none() || self.operator_token.is_none())
+        {
             return Err(Error::InvalidArgument(
-                "autopilot api_token is required when listen_addr is non-loopback".into(),
+                "autopilot ingest_token and operator_token are required when listen_addr is non-loopback".into(),
             ));
         }
         if let Some(dir) = &self.tls_dir
@@ -246,6 +289,54 @@ impl AutopilotAppConfig {
             },
         }))
     }
+}
+
+fn apply_token_env<F: Fn(&str) -> Option<String>>(
+    env: &EnvReader<F>,
+    token_key: &str,
+    principal_key: &str,
+    default_principal: &str,
+    slot: &mut Option<AutopilotTokenConfig>,
+) {
+    let secret = env.get(token_key);
+    let principal = env.get(principal_key);
+    match (secret, principal, slot.as_mut()) {
+        (Some(s), Some(p), _) => {
+            *slot = Some(AutopilotTokenConfig::new(s, p));
+        }
+        (Some(s), None, Some(existing)) => {
+            existing.secret = SecretString::new(s);
+        }
+        (Some(s), None, None) => {
+            *slot = Some(AutopilotTokenConfig::new(s, default_principal));
+        }
+        (None, Some(p), Some(existing)) => {
+            existing.principal = p;
+        }
+        (None, _, _) => {}
+    }
+}
+
+fn validate_token_config(label: &str, cfg: Option<&AutopilotTokenConfig>) -> Result<()> {
+    let Some(cfg) = cfg else {
+        return Ok(());
+    };
+    if cfg.secret.is_empty() {
+        return Err(Error::InvalidArgument(
+            format!("autopilot {label} secret must not be empty").into(),
+        ));
+    }
+    if trim_non_empty_max_len(&cfg.principal, MAX_IDENTIFIER_BYTES).is_none()
+        || cfg.principal.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument(
+            format!(
+                "autopilot {label} principal must be 1..={MAX_IDENTIFIER_BYTES} non-control bytes"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_ai_env<F: Fn(&str) -> Option<String>>(
@@ -356,49 +447,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_loopback_listen_addr_requires_api_token() {
+    fn non_loopback_listen_addr_requires_distinct_ingest_and_operator_tokens() {
+        let ingest = AutopilotTokenConfig::new("ap-ingest-prod-1", "alertmanager");
+        let operator = AutopilotTokenConfig::new("ap-operator-prod-2", "console-ops");
         for addr in ["0.0.0.0:8082", "[::]:8082", "10.0.0.5:8082"] {
-            let cfg = AutopilotAppConfig {
+            let missing_both = AutopilotAppConfig {
                 listen_addr: addr.parse().unwrap(),
-                api_token: None,
+                ingest_token: None,
+                operator_token: None,
                 ..AutopilotAppConfig::default()
             };
             assert!(
-                matches!(cfg.validate(), Err(Error::InvalidArgument(_))),
-                "non-loopback {addr} without api_token must fail closed"
+                matches!(missing_both.validate(), Err(Error::InvalidArgument(_))),
+                "non-loopback {addr} without tokens must fail closed"
+            );
+
+            let missing_operator = AutopilotAppConfig {
+                listen_addr: addr.parse().unwrap(),
+                ingest_token: Some(ingest.clone()),
+                operator_token: None,
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                matches!(missing_operator.validate(), Err(Error::InvalidArgument(_))),
+                "non-loopback {addr} without operator_token must fail closed"
             );
 
             let empty_tok = AutopilotAppConfig {
                 listen_addr: addr.parse().unwrap(),
-                api_token: Some(SecretString::new("")),
+                ingest_token: Some(AutopilotTokenConfig::new("", "alertmanager")),
+                operator_token: Some(operator.clone()),
                 ..AutopilotAppConfig::default()
             };
             assert!(
                 matches!(empty_tok.validate(), Err(Error::InvalidArgument(_))),
-                "non-loopback {addr} with empty api_token must fail closed"
+                "non-loopback {addr} with empty ingest_token must fail closed"
+            );
+
+            let shared_secret = AutopilotAppConfig {
+                listen_addr: addr.parse().unwrap(),
+                ingest_token: Some(AutopilotTokenConfig::new("shared-secret", "ingest")),
+                operator_token: Some(AutopilotTokenConfig::new("shared-secret", "ops")),
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                matches!(shared_secret.validate(), Err(Error::InvalidArgument(_))),
+                "non-loopback {addr} with identical ingest/operator secrets must fail closed"
             );
 
             let authed = AutopilotAppConfig {
                 listen_addr: addr.parse().unwrap(),
-                api_token: Some(SecretString::new("ap-prod-token-999")),
+                ingest_token: Some(ingest.clone()),
+                operator_token: Some(operator.clone()),
                 ..AutopilotAppConfig::default()
             };
             assert!(
                 authed.validate().is_ok(),
-                "non-loopback {addr} with api_token must validate"
+                "non-loopback {addr} with distinct ingest and operator tokens must validate"
             );
         }
 
-        // Loopback binds remain usable without api_token for local dev.
+        // Loopback binds remain usable without tokens for local dev.
         for local in ["127.0.0.1:8082", "[::1]:8082"] {
             let cfg = AutopilotAppConfig {
                 listen_addr: local.parse().unwrap(),
-                api_token: None,
+                ingest_token: None,
+                operator_token: None,
                 ..AutopilotAppConfig::default()
             };
             assert!(
                 cfg.validate().is_ok(),
-                "loopback {local} without api_token should remain valid for local dev"
+                "loopback {local} without tokens should remain valid for local dev"
             );
         }
     }

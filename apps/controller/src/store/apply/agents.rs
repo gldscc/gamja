@@ -178,10 +178,10 @@ fn reconcile_primary_claim(
         }
         Ordering::Equal => reconcile_equal_term_primary(tx, grp, record),
         Ordering::Greater => {
-            // Strictly higher term observed from a live Primary.
-            grp.term = reported_term;
-            grp.leader_replica = record.replica_id;
-            Ok(true)
+            // Self-chosen higher term claims via heartbeat cannot bump authoritative group term
+            // or steal leadership; fence/demote the rogue claim.
+            fence_stale_primary(record);
+            Ok(false)
         }
     }
 }
@@ -513,16 +513,23 @@ mod tests {
                 .any(|e| e.event.event_type == "io.gamja.node.maintenance_changed")
         );
 
-        // Strictly higher-term Primary advances term and takes leadership.
+        // Self-chosen higher-term Primary claim via UpsertAgent MUST be fenced and MUST NOT bump term.
         apply_cmd(
             &store,
             &ControllerCommand::UpsertAgent {
-                record: agent_record(1, "primary", "active", gid, 3, 140),
+                record: agent_record(3, "primary", "active", gid, 99, 140),
             },
         );
+        let agents = store.list_agents().unwrap();
         let groups = store.list_replica_groups().unwrap();
-        assert_eq!(groups[0].term, AuthorityTerm(3));
-        assert_eq!(groups[0].leader_replica, ReplicaId([1; 16]));
+        let rogue = agents
+            .iter()
+            .find(|a| a.replica_id == ReplicaId([3; 16]))
+            .unwrap();
+        assert_eq!(groups[0].term, AuthorityTerm(2));
+        assert_eq!(groups[0].leader_replica, ReplicaId([2; 16]));
+        assert_eq!(rogue.role, ReplicaRole::Follower);
+        assert_eq!(rogue.node_state, NodeState::Fenced);
 
         // CommitFailoverUpdate updates group, agent roles/orders, and emits failover outbox event.
         let mut promoted = groups[0].clone();
