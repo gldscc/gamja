@@ -1,7 +1,11 @@
 //! Server handlers for `/v1/state` (`contracts::StateStore`, commands `50..=55`).
 
 use super::{
-    ResponseBody, ServerState, dispatch::RpcRequest, limits, limits::InboundBody, reply_error, work,
+    ResponseBody, ServerState,
+    dispatch::{RpcRequest, reject_pre_body},
+    limits,
+    limits::InboundBody,
+    reply_error, work,
 };
 use crate::wire::{self, Encoder, state as state_wire};
 use bytes::Bytes;
@@ -38,7 +42,8 @@ pub(super) async fn handle(
             }
             Ok(Some(Ok(data))) => {
                 if prefix.len() + data.len() > state_wire::MAX_APPLY_BODY_BYTES {
-                    return reply_error(BodyReadError::TooLarge.into());
+                    return reject_pre_body(body, reply_error(BodyReadError::TooLarge.into()))
+                        .await;
                 }
                 prefix.extend_from_slice(&data);
             }
@@ -48,11 +53,11 @@ pub(super) async fn handle(
     let header: [u8; state_wire::REQUEST_HEADER_BYTES] =
         match model::binary::read_bytes(&prefix[..state_wire::REQUEST_HEADER_BYTES]) {
             Ok(header) => header,
-            Err(error) => return reply_error(error),
+            Err(error) => return reject_pre_body(body, reply_error(error)).await,
         };
     let cmd = match state_wire::parse_request_header(&header) {
         Ok(cmd) => cmd,
-        Err(error) => return reply_error(error),
+        Err(error) => return reject_pre_body(body, reply_error(error)).await,
     };
 
     if read_only
@@ -61,7 +66,7 @@ pub(super) async fn handle(
             state_wire::CMD_SAVE | state_wire::CMD_REMOVE | state_wire::CMD_APPLY
         )
     {
-        return reply_error(Error::Unauthorized);
+        return reject_pre_body(body, reply_error(Error::Unauthorized)).await;
     }
 
     match cmd {
@@ -71,7 +76,13 @@ pub(super) async fn handle(
         state_wire::CMD_LIST => handle_list(prefix, body, store, state).await,
         state_wire::CMD_APPLY => handle_apply(prefix, body, store, state).await,
         state_wire::CMD_READ_INLINE => handle_read_inline(prefix, body, store, state).await,
-        _ => reply_error(Error::InvalidArgument("unknown state RPC command".into())),
+        _ => {
+            reject_pre_body(
+                body,
+                reply_error(Error::InvalidArgument("unknown state RPC command".into())),
+            )
+            .await
+        }
     }
 }
 
