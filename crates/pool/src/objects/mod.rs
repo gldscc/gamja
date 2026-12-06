@@ -104,7 +104,7 @@ impl SmallObjects {
     ) -> Result<ObjectInfo> {
         for attempt in 0..RETRIES {
             let encoded = encode()?;
-            let encoded = if attempt == 0
+            let mut encoded = if attempt == 0
                 && condition == ObjectCondition::Any
                 && let Some(publications) = &self.publications
             {
@@ -121,7 +121,11 @@ impl SmallObjects {
             } else {
                 encoded
             };
-            self.blob.refresh_slab_capacity();
+            let guard = match self.blob.materialize_encoded(&mut encoded) {
+                Ok(guard) => guard,
+                Err(Error::Conflict(_)) if attempt + 1 < RETRIES => continue,
+                Err(error) => return Err(error),
+            };
             let mut prepared = false;
             let result = self.metadata.commit_native_object(
                 self.blob.store().id(),
@@ -139,9 +143,11 @@ impl SmallObjects {
             );
             match result {
                 Ok(NativeCommit::Published(object)) => {
+                    guard.disarm();
                     return ObjectInfo::from_blob(object, metadata.to_vec());
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
+                    drop(guard);
                     drop(encoded);
                     self.blob.allocate_operation(dataset)?;
                 }

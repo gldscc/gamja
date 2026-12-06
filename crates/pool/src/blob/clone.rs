@@ -2,14 +2,13 @@
 use super::{
     MAX_SMALL_BYTES, NativeBlob,
     atomic::EncodedBlob,
-    compression,
     encoded::Chunk,
     format::{Block, ManifestId, SharedManifest, Stage, StageKind},
     gc, identity, keys,
     stage::transaction_stage,
 };
 use contracts::slab::ExtentPtr;
-use model::{ChunkId, Error, PreparedReceipt, Result};
+use model::{ChunkId, Error, PreparedReceipt, Result, cdc::SuperFeatureSketch};
 use volume::{Transaction, budget::MemoryLease};
 
 enum ClonePlan {
@@ -33,23 +32,18 @@ impl NativeBlob {
         let plan = collect_clone_plan(tx, source, &stage, share)?;
         match plan {
             ClonePlan::Inline(ptrs) => {
-                let mut chunks = Vec::with_capacity(ptrs.len());
-                for ptr in ptrs {
-                    let raw = self.inner.slab.get_extent(&ptr)?;
-                    if raw.len() != ptr.raw_len as usize {
-                        return Err(Error::corruption("native clone extent length differs"));
-                    }
-                    chunks.push(Chunk {
+                let chunks: Vec<Chunk> = ptrs
+                    .into_iter()
+                    .map(|ptr| Chunk {
                         hash: ChunkId(ptr.content_id.0),
+                        sketch: SuperFeatureSketch::ZERO,
                         logical: ptr.raw_len,
-                        payload: Some(super::encoded::Payload::Owned {
-                            codec: compression::RAW,
-                            bytes: raw.to_vec(),
-                        }),
+                        payload: None,
                         journal: None,
-                        verified: None,
-                    });
-                }
+                        verified: Some(ptr),
+                        staged: None,
+                    })
+                    .collect();
                 self.prepare_encoded_in(
                     tx,
                     &EncodedBlob {
@@ -105,7 +99,7 @@ impl NativeBlob {
         self.store().reserve_memory(if share {
             4096
         } else {
-            stage.chunks as usize * std::mem::size_of::<Chunk>() + 4096
+            stage.chunks as usize * std::mem::size_of::<ExtentPtr>() + 4096
         })
     }
 }
@@ -135,37 +129,40 @@ fn collect_clone_plan(
     let (mut position, mut count) = (0u64, 0u64);
 
     loop {
-        let page = tx.scan(Some(&after_buf[..after_len]), 1)?;
-        let Some((key, value)) = page
-            .entries
-            .first()
-            .filter(|row| row.0.starts_with(&prefix))
-        else {
+        let page = tx.scan(Some(&after_buf[..after_len]), 16)?;
+        let mut last_key: Option<&[u8]> = None;
+        for (key, value) in &page.entries {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if keys::offset(key, &prefix)? != position {
+                return Err(Error::corruption("native clone manifest gap"));
+            }
+            let block = Block::decode(value)?;
+            if block.ptrs.is_empty() {
+                return Err(Error::corruption("native clone manifest lacks ExtentPtrs"));
+            }
+            for ptr in &block.ptrs {
+                if count >= stage.chunks {
+                    return Err(Error::corruption("native clone manifest has extra chunks"));
+                }
+                ptr.validate()?;
+                position = position
+                    .checked_add(u64::from(ptr.raw_len))
+                    .filter(|end| *end <= source.logical_bytes)
+                    .ok_or_else(|| Error::corruption("native clone manifest exceeds receipt"))?;
+                count += 1;
+                if let Some(out) = &mut ptrs {
+                    out.push(*ptr);
+                }
+            }
+            last_key = Some(key.as_slice());
+        }
+        let Some(last) = last_key else {
             break;
         };
-        if keys::offset(key, &prefix)? != position {
-            return Err(Error::corruption("native clone manifest gap"));
-        }
-        let block = Block::decode(value)?;
-        if block.ptrs.is_empty() {
-            return Err(Error::corruption("native clone manifest lacks ExtentPtrs"));
-        }
-        for ptr in &block.ptrs {
-            if count >= stage.chunks {
-                return Err(Error::corruption("native clone manifest has extra chunks"));
-            }
-            ptr.validate()?;
-            position = position
-                .checked_add(u64::from(ptr.raw_len))
-                .filter(|end| *end <= source.logical_bytes)
-                .ok_or_else(|| Error::corruption("native clone manifest exceeds receipt"))?;
-            count += 1;
-            if let Some(out) = &mut ptrs {
-                out.push(*ptr);
-            }
-        }
-        after_buf.copy_from_slice(key);
-        after_len = key.len();
+        after_buf[..last.len()].copy_from_slice(last);
+        after_len = last.len();
     }
     if position != source.logical_bytes || count != stage.chunks {
         return Err(Error::corruption("native clone manifest is truncated"));

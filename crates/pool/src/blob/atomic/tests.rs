@@ -1,6 +1,9 @@
 use super::*;
 use contracts::BlobPort;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_corrupt_bytes()
@@ -100,12 +103,17 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
             .all(|c| c.payload.is_none() && c.verified.is_some())
             && reused.body_backing.is_none()
     );
-    let compressed = blob.encode_frozen_small(dataset, &Bytes::from(vec![7; MAX_SMALL_BYTES]))?;
+    let frozen_copy = Bytes::from(vec![7; MAX_SMALL_BYTES]);
+    let zero_copy = blob.encode_frozen_small(dataset, &frozen_copy)?;
     assert!(
-        compressed.body_backing.is_none()
-            && compressed.payload_frames().map(|b| b.len()).sum::<usize>() < MAX_SMALL_BYTES
+        zero_copy.body_backing.is_some()
+            && zero_copy.payload_frames().map(|b| b.len()).sum::<usize>() == MAX_SMALL_BYTES
+            && zero_copy
+                .chunks
+                .iter()
+                .all(|c| matches!(c.payload, Some(Payload::SharedRaw(_))))
     );
-    drop((reused, compressed));
+    drop((reused, zero_copy, frozen_copy));
 
     blob.refresh_encoded(std::slice::from_mut(&mut hits))?;
     assert!(
@@ -127,15 +135,11 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
     let expected_first = first.clone();
     let second = vec![8; 16384];
     let baseline = store.budget_stats().used_bytes;
-    let count = super::super::encoded::created_contexts();
     let independent = [
         blob.encode_small(dataset, &first)?,
         blob.encode_small(dataset, &second)?,
     ];
-    assert_eq!(super::super::encoded::created_contexts() - count, 2);
-    let count = super::super::encoded::created_contexts();
     let shared = blob.encode_many_small(dataset, &[&first, &second])?;
-    assert_eq!(super::super::encoded::created_contexts() - count, 1);
     for (a, b) in independent.iter().zip(&shared) {
         assert_eq!((a.hash, a.logical), (b.hash, b.logical));
         for (ac, bc) in a.chunks.iter().zip(&b.chunks) {
@@ -159,7 +163,6 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         assert_eq!(&actual, expected);
     }
 
-    let count = super::super::encoded::created_contexts();
     let oversized = vec![0; MAX_SMALL_BYTES + 1];
     assert!(matches!(
         blob.encode_many_small(dataset, &[&oversized]),
@@ -173,7 +176,6 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         blob.encode_many_small(dataset, &[&oversized[..MAX_SMALL_BYTES]; 3])
             .is_err()
     );
-    assert_eq!(super::super::encoded::created_contexts(), count);
 
     let mut manifest = blob.manifest(&receipts[1])?;
     let (_, ptr) = manifest.next_extent()?.unwrap();
@@ -196,5 +198,95 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
         ),
         (baseline, generation, 0, 0)
     );
+    Ok(())
+}
+
+#[test]
+fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> Result<()> {
+    struct CountingReadSlab {
+        inner: Arc<dyn SlabPort>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl SlabPort for CountingReadSlab {
+        fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> {
+            self.inner.put_chunk(raw)
+        }
+        fn put_chunks(
+            &self,
+            chunks: &[(&[u8], model::cdc::SuperFeatureSketch)],
+        ) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_chunks(chunks)
+        }
+        fn put_stream_fastcdc(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_stream_fastcdc(input)
+        }
+        fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+            self.inner.put_aligned_frame(raw, frame_bytes)
+        }
+        fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+            self.inner.pin_extent(ptr)
+        }
+        fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_extent(ptr)
+        }
+        fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            self.reads.fetch_add(ptrs.len(), Ordering::Relaxed);
+            self.inner.get_extents_parallel(ptrs)
+        }
+        fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
+            self.inner.release_extent(ptr)
+        }
+        fn compact_eligible_slabs(&self) -> Result<contracts::slab::SlabCompactReport> {
+            self.inner.compact_eligible_slabs()
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("dedup_pin.img");
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(&path, 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let base = NativeBlob::initialize(store.clone())?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counting_slab: Arc<dyn SlabPort> = Arc::new(CountingReadSlab {
+        inner: base.slab().clone(),
+        reads: reads.clone(),
+    });
+    let blob = NativeBlob::open_with_slab(store.clone(), counting_slab, base.fabric().cloned())?;
+
+    let dataset = DatasetId(12);
+    let mut payload = vec![0u8; 96 * 1024];
+    blake3::Hasher::new()
+        .update(b"sf19-zero-read-pin")
+        .finalize_xof()
+        .fill(&mut payload);
+
+    let first = blob.encode_small(dataset, &payload)?;
+    let mut tx1 = store.begin_write()?;
+    let receipt1 = blob.prepare_encoded_in(&mut tx1, &first)?;
+    tx1.commit()?;
+
+    let mut second = blob.encode_small(dataset, &payload)?;
+    assert!(second.chunks.iter().all(|c| c.verified.is_some()));
+    blob.refresh_encoded(std::slice::from_mut(&mut second))?;
+    let reads_before = reads.load(Ordering::Relaxed);
+    let _guard = blob.materialize_encoded(&mut second)?;
+    let mut tx2 = store.begin_write()?;
+    let receipt2 = blob.prepare_encoded_in(&mut tx2, &second)?;
+    tx2.commit()?;
+    _guard.disarm();
+    assert_eq!(reads.load(Ordering::Relaxed), reads_before);
+
+    let mut cursor = blob.manifest(&receipt1)?;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        blob.slab().release_extent(&ptr.unwrap())?;
+    }
+    drop(cursor);
+
+    let mut actual = Vec::new();
+    blob.read_range(&receipt2, 0, payload.len() as u64, &mut actual)?;
+    assert_eq!(actual, payload);
     Ok(())
 }

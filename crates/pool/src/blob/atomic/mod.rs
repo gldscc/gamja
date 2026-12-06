@@ -1,14 +1,17 @@
 use super::{
-    BASE_WORK_BYTES, MAX_ATOMIC_BLOBS, MAX_ATOMIC_BYTES, MAX_SMALL_BYTES, NativeBlob,
+    MAX_ATOMIC_BLOBS, MAX_ATOMIC_BYTES, MAX_SMALL_BYTES, NativeBlob,
     batch::{materialize_and_store_extents, release_extents, write_manifest},
-    encoded::{Chunk, Context, Payload, RawInput},
+    encoded::{Chunk, Payload, RawInput},
     format::{Stage, StageKind},
-    keys, slice_bytes,
+    keys,
 };
 use bytes::Bytes;
-use contracts::slab::{ContentId, ExtentPtr};
-use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
-use std::mem::size_of;
+use contracts::slab::{ContentId, ExtentPtr, SlabPort};
+use model::{
+    ChunkId, DatasetId, Error, PreparedReceipt, Result,
+    cdc::{FastCdcParams, SuperFeatureSketch, slice_with_super_features},
+};
+use std::{mem::size_of, sync::Arc};
 use volume::{Snapshot, Transaction, budget::MemoryLease};
 
 #[cfg(test)]
@@ -61,11 +64,32 @@ impl EncodedBlob {
     /// Reclaim the owned raw block buffer and its memory lease after staging a checkpoint block.
     pub(crate) fn reclaim_checkpoint_block(mut self) -> Option<(Vec<u8>, MemoryLease)> {
         if self.chunks.len() == 1
-            && let Some(Payload::Owned { bytes, .. }) = self.chunks[0].payload.take()
+            && let Some(Payload::Owned(bytes)) = self.chunks[0].payload.take()
         {
             return Some((bytes, self._memory));
         }
         None
+    }
+}
+
+/// RAII rollback guard for bulk `SlabFabric` extents staged before acquiring a Store write lock.
+pub(crate) struct MaterializedGuard {
+    slab: Arc<dyn SlabPort>,
+    ptrs: Vec<ExtentPtr>,
+    armed: bool,
+}
+
+impl MaterializedGuard {
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for MaterializedGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_extents(self.slab.as_ref(), &self.ptrs);
+        }
     }
 }
 
@@ -84,6 +108,7 @@ impl NativeBlob {
         }
         memory.resize(bytes.capacity() + size_of::<EncodedBlob>() + size_of::<Chunk>() + 512)?;
         let hash = ChunkId::from_bytes(&bytes);
+        let sketch = model::cdc::GearTable::DEFAULT.sketch(&bytes);
         Ok(EncodedBlob {
             store_id: self.store().id(),
             dataset,
@@ -91,13 +116,12 @@ impl NativeBlob {
             logical: logical as u64,
             chunks: vec![Chunk {
                 hash,
+                sketch,
                 logical: logical as u32,
-                payload: Some(Payload::Owned {
-                    codec: crate::blob::compression::RAW,
-                    bytes,
-                }),
+                payload: Some(Payload::Owned(bytes)),
                 journal: None,
                 verified: None,
+                staged: None,
             }],
             body_backing: None,
             _verified_view: None,
@@ -108,7 +132,7 @@ impl NativeBlob {
 
     /// Encode trusted small data before acquiring the Store writer. Retained payload remains budget-leased.
     pub fn encode_small(&self, dataset: DatasetId, bytes: &[u8]) -> Result<EncodedBlob> {
-        self.encode_small_with_context(dataset, SmallInput::Borrowed(bytes), &mut None)
+        self.encode_small_inner(dataset, SmallInput::Borrowed(bytes))
     }
 
     pub(crate) fn encode_frozen_small(
@@ -116,10 +140,10 @@ impl NativeBlob {
         dataset: DatasetId,
         bytes: &Bytes,
     ) -> Result<EncodedBlob> {
-        self.encode_small_with_context(dataset, SmallInput::Frozen(bytes), &mut None)
+        self.encode_small_inner(dataset, SmallInput::Frozen(bytes))
     }
 
-    /// Reuse only request-local codec state; each block retains its own snapshot/active checks.
+    /// Encode multiple small blobs under a single request batch.
     pub(crate) fn encode_many_small(
         &self,
         dataset: DatasetId,
@@ -141,25 +165,14 @@ impl NativeBlob {
                 "atomic native input exceeds 1 MiB".into(),
             ));
         }
-        let mut compressor = None;
         let mut encoded = Vec::with_capacity(blocks.len());
         for block in blocks {
-            encoded.push(self.encode_small_with_context(
-                dataset,
-                SmallInput::Borrowed(block),
-                &mut compressor,
-            )?);
+            encoded.push(self.encode_small_inner(dataset, SmallInput::Borrowed(block))?);
         }
-        drop(compressor);
         Ok(encoded)
     }
 
-    fn encode_small_with_context(
-        &self,
-        dataset: DatasetId,
-        input: SmallInput<'_>,
-        compressor: &mut Option<Context>,
-    ) -> Result<EncodedBlob> {
+    fn encode_small_inner(&self, dataset: DatasetId, input: SmallInput<'_>) -> Result<EncodedBlob> {
         let logical = match &input {
             SmallInput::Borrowed(bytes) => bytes.len(),
             SmallInput::Frozen(bytes) => bytes.len(),
@@ -174,19 +187,19 @@ impl NativeBlob {
             SmallInput::Borrowed(bytes) => (
                 bytes,
                 None,
-                self.inner.store.reserve_memory(BASE_WORK_BYTES)?,
+                self.inner.store.reserve_memory(bytes.len() + 4096)?,
             ),
             SmallInput::Frozen(body) => (
                 &[][..],
                 Some(body.clone()),
-                self.inner.store.reserve_memory(BASE_WORK_BYTES)?,
+                self.inner.store.reserve_memory(4096)?,
             ),
         };
         let bytes = body_backing.as_deref().unwrap_or(borrowed);
         let fabric = self.inner.fabric.as_deref();
         let mut chunks = Vec::new();
         let mut position = 0;
-        slice_bytes(bytes, |raw| {
+        slice_with_super_features(bytes, FastCdcParams::DEFAULT, |raw, sketch| {
             let source = match &body_backing {
                 Some(body) => {
                     let start = position;
@@ -195,12 +208,7 @@ impl NativeBlob {
                 }
                 None => RawInput::Borrowed(raw),
             };
-            chunks.push(Chunk::encode_input(
-                fabric,
-                source,
-                compressor,
-                &self.inner.store,
-            )?);
+            chunks.push(Chunk::encode_input(fabric, source, sketch)?);
             Ok(())
         })?;
         let hash = match chunks.as_slice() {
@@ -227,6 +235,55 @@ impl NativeBlob {
         };
         encoded.resize_payload_memory()?;
         Ok(encoded)
+    }
+
+    /// Materialize and pin all chunks of `encoded` on `SlabFabric` outside `volume::Store` write locks.
+    pub(crate) fn materialize_encoded(
+        &self,
+        encoded: &mut EncodedBlob,
+    ) -> Result<MaterializedGuard> {
+        let mut guard = MaterializedGuard {
+            slab: Arc::clone(&self.inner.slab),
+            ptrs: Vec::with_capacity(encoded.chunks.len()),
+            armed: true,
+        };
+        let mut payload_indices = Vec::new();
+        for (idx, chunk) in encoded.chunks.iter_mut().enumerate() {
+            if chunk.staged.is_some() {
+                continue;
+            }
+            if let Some(ptr) = chunk.verified {
+                let pinned = self.inner.slab.pin_extent(&ptr).map_err(|err| match err {
+                    Error::NotFound => Error::from(super::gc::ChunkRetired::EncodeAgain),
+                    other => other,
+                })?;
+                guard.ptrs.push(pinned);
+                chunk.staged = Some(pinned);
+            } else if chunk.payload.is_some() {
+                payload_indices.push(idx);
+            }
+        }
+        if !payload_indices.is_empty() {
+            self.refresh_slab_capacity();
+            let batch: Vec<(&[u8], SuperFeatureSketch)> = payload_indices
+                .iter()
+                .map(|&idx| {
+                    let chunk = &encoded.chunks[idx];
+                    let raw = chunk.payload.as_ref().map(Payload::as_slice).unwrap_or(&[]);
+                    (raw, chunk.sketch)
+                })
+                .collect();
+            let ptrs = self.inner.slab.put_chunks(&batch)?;
+            for (idx, ptr) in payload_indices.into_iter().zip(ptrs) {
+                guard.ptrs.push(ptr);
+                let chunk = &mut encoded.chunks[idx];
+                chunk.staged = Some(ptr);
+                chunk.payload = None;
+            }
+            encoded.body_backing = None;
+            encoded.resize_payload_memory()?;
+        }
+        Ok(guard)
     }
 
     pub(crate) fn refresh_encoded(&self, encoded: &mut [EncodedBlob]) -> Result<()> {
@@ -292,7 +349,7 @@ impl NativeBlob {
                 .fabric
                 .as_ref()
                 .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)));
-            refresh_chunk(self.inner.slab.as_ref(), chunk, live_ptr)?;
+            refresh_chunk(chunk, live_ptr)?;
         }
         Ok(())
     }
@@ -409,8 +466,7 @@ impl NativeBlob {
             }
         }
         let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
-        let stored_ptrs =
-            materialize_and_store_extents(tx, self.store(), self.inner.slab.as_ref(), &sources)?;
+        let stored_ptrs = materialize_and_store_extents(tx, self, &sources)?;
         let write_result = (|| -> Result<Vec<PreparedReceipt>> {
             let mut receipts = Vec::with_capacity(encoded.len());
             for ((blob, operation), ptrs) in encoded.iter().zip(operations).zip(&stored_ptrs) {
@@ -440,11 +496,7 @@ impl NativeBlob {
     }
 }
 
-fn refresh_chunk(
-    slab: &dyn contracts::slab::SlabPort,
-    chunk: &mut Chunk,
-    live_ptr: Option<ExtentPtr>,
-) -> Result<()> {
+fn refresh_chunk(chunk: &mut Chunk, live_ptr: Option<ExtentPtr>) -> Result<()> {
     match live_ptr {
         Some(ptr) => {
             if ptr.raw_len != chunk.logical {
@@ -452,18 +504,12 @@ fn refresh_chunk(
                     "concurrent native deduplication candidate differs",
                 ));
             }
-            if let Some(payload) = &chunk.payload {
-                let raw = Chunk::decode_raw_owned(
-                    payload.codec(),
-                    payload.as_slice(),
-                    chunk.logical as usize,
-                )?;
-                let expected = slab.get_extent(&ptr)?;
-                if raw.as_slice() != expected.as_ref() {
-                    return Err(Error::corruption(
-                        "hash collision on concurrent native insertion",
-                    ));
-                }
+            if let Some(payload) = &chunk.payload
+                && ChunkId::from_bytes(payload.as_slice()) != chunk.hash
+            {
+                return Err(Error::corruption(
+                    "hash collision on concurrent native insertion",
+                ));
             }
             if chunk.verified != Some(ptr) {
                 chunk.mark_verified(ptr);

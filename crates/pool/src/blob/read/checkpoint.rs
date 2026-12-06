@@ -40,12 +40,12 @@ impl NativeBlob {
                     "Files checkpoint Manifest lacks ExtentPtrs",
                 ));
             }
-            for ptr in &block.ptrs {
+            let fetched = self.inner.slab.get_extents_parallel(&block.ptrs)?;
+            for (ptr, bytes) in block.ptrs.iter().zip(fetched) {
                 let end = position + ptr.raw_len as usize;
                 let target = body.get_mut(position..end).ok_or_else(|| {
                     Error::corruption("Files checkpoint Manifest exceeds receipt length")
                 })?;
-                let bytes = self.inner.slab.get_extent(ptr)?;
                 if bytes.len() != ptr.raw_len as usize {
                     return Err(Error::corruption(
                         "Files checkpoint slab extent length differs",

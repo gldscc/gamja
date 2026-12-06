@@ -14,8 +14,7 @@ pub struct NativeBlobStats {
     pub generation: u64,
     pub referenced_logical_bytes: u64,
     pub metadata_record_bytes: u64,
-    /// Allocated Locator records, including deferred garbage in mixed noncandidate GC segments.
-    /// This is not a live reachable-chunk count.
+    /// Unique CAS content hashes observed in Manifest metadata scans.
     pub unique_chunks: u64,
     pub logical_chunk_bytes: u64,
     pub stored_chunk_bytes: u64,

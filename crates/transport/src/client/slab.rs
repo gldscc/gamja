@@ -8,10 +8,10 @@ use model::{
 };
 use pki::ClientTlsConfig;
 
-pub(crate) const PATH_SLAB_ENSURE_HEADER: &str = "/v1/slab/ensure_header";
 pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
+const MAX_HEADER_BYTES: usize = 4096;
 const MAX_INLINE_STRIPE_BYTES: usize = 960 * 1024;
 
 /// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
@@ -41,40 +41,35 @@ impl SlabClient {
         self.connection.shares_transport(&other.connection)
     }
 
-    pub fn ensure_segment_header(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        header: &[u8],
-    ) -> Result<()> {
-        let mut w = BinaryWriter::with_capacity(27 + header.len());
-        w.write_bytes(&replica.0);
-        w.write_u64_be(slab_id.0);
-        w.write_u8(shard_index);
-        w.write_bytes_u16(header, 4096, "slab_segment_header", Endian::Big)?;
-        let _ = self
-            .connection
-            .raw_binary(PATH_SLAB_ENSURE_HEADER, w.into_bytes(), 16)?;
-        Ok(())
-    }
-
+    /// Fused 1-RPC shard stripe append (atomically writing `segment_header` on first stripe).
     pub fn append_shard_stripe(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
         shard_index: u8,
+        segment_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
+        if segment_header.len() > MAX_HEADER_BYTES {
+            return Err(Error::InvalidArgument(
+                "slab segment header exceeds 4 KiB RPC bound".into(),
+            ));
+        }
         if data.len() > MAX_INLINE_STRIPE_BYTES {
             return Err(Error::InvalidArgument(
                 "slab stripe append exceeds single RPC frame limit".into(),
             ));
         }
-        let mut w = BinaryWriter::with_capacity(29 + data.len());
+        let mut w = BinaryWriter::with_capacity(31 + segment_header.len() + data.len());
         w.write_bytes(&replica.0);
         w.write_u64_be(slab_id.0);
         w.write_u8(shard_index);
+        w.write_bytes_u16(
+            segment_header,
+            MAX_HEADER_BYTES,
+            "slab_segment_header",
+            Endian::Big,
+        )?;
         w.write_bytes_u32(
             data,
             MAX_INLINE_STRIPE_BYTES,

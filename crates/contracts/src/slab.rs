@@ -6,7 +6,8 @@
 use bytes::Bytes;
 use model::{
     ChunkId, Error, Result,
-    binary::{BinaryReader, BinaryWriter, Magic},
+    binary::{BinaryReader, Magic},
+    cdc::SuperFeatureSketch,
     io::Blake3Sink,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,16 @@ impl fmt::Display for SlabId {
     }
 }
 
+/// Canonical zero-filled static buffer in `.bss` for zero-copy zero-extent reads & hashing (`SF-48`).
+pub static ZERO_SLAB_BYTES: [u8; MAX_SLAB_CHUNK_BYTES as usize] =
+    [0u8; MAX_SLAB_CHUNK_BYTES as usize];
+
+static ZERO_ID_4K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
+static ZERO_ID_16K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
+static ZERO_ID_64K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
+static ZERO_ID_256K: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
+static ZERO_ID_1M: std::sync::OnceLock<ContentId> = std::sync::OnceLock::new();
+
 /// Content-addressed BLAKE3-256 digest of the raw plaintext chunk prior to compression.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -69,17 +80,31 @@ impl ContentId {
         Self(ChunkId::from_bytes(raw).0)
     }
 
-    /// Compute the BLAKE3-256 digest of `raw_len` zero bytes without heap allocation.
+    /// Compute the BLAKE3-256 digest of `raw_len` zero bytes without heap allocation (`SF-48`).
     pub fn of_zeros(raw_len: u32) -> Self {
-        if raw_len == 0 {
+        let len = raw_len as usize;
+        if len == 0 {
             return Self::ZERO;
         }
-        const ZERO_BUF: [u8; 4096] = [0u8; 4096];
+        let cached = match len {
+            4096 => Some(&ZERO_ID_4K),
+            16384 => Some(&ZERO_ID_16K),
+            65536 => Some(&ZERO_ID_64K),
+            262144 => Some(&ZERO_ID_256K),
+            1_048_576 => Some(&ZERO_ID_1M),
+            _ => None,
+        };
+        if let Some(slot) = cached {
+            return *slot.get_or_init(|| Self::from_bytes(&ZERO_SLAB_BYTES[..len]));
+        }
+        if len <= ZERO_SLAB_BYTES.len() {
+            return Self::from_bytes(&ZERO_SLAB_BYTES[..len]);
+        }
         let mut sink = Blake3Sink::new();
-        let mut remaining = raw_len as usize;
+        let mut remaining = len;
         while remaining > 0 {
-            let take = remaining.min(ZERO_BUF.len());
-            let _ = sink.write(&ZERO_BUF[..take]);
+            let take = remaining.min(ZERO_SLAB_BYTES.len());
+            let _ = sink.write(&ZERO_SLAB_BYTES[..take]);
             remaining -= take;
         }
         Self(sink.finalize_bytes())
@@ -362,36 +387,48 @@ impl ExtentPtr {
         Ok(())
     }
 
+    /// Append this descriptor directly into `out` protected by `Magic::SlabExtentPtr` and a
+    /// 4-byte BLAKE3 integrity tag, returning the number of bytes written (`0` intermediate allocs).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<usize> {
+        self.validate()?;
+        let total_len = if self.delta_base.is_some() {
+            EXTENT_PTR_DELTA_BYTES
+        } else {
+            EXTENT_PTR_INLINE_BYTES
+        };
+        out.reserve(total_len);
+        let start = out.len();
+        out.extend_from_slice(&Magic::SlabExtentPtr.as_4());
+        out.push(self.codec as u8);
+        out.extend_from_slice(&self.slab_id.0.to_be_bytes());
+        out.extend_from_slice(&self.byte_offset.to_be_bytes());
+        out.extend_from_slice(&self.stored_len.to_be_bytes());
+        out.extend_from_slice(&self.raw_len.to_be_bytes());
+        out.extend_from_slice(&self.content_id.0);
+        if let Some(base) = &self.delta_base {
+            out.push(base.codec as u8);
+            out.extend_from_slice(&base.slab_id.0.to_be_bytes());
+            out.extend_from_slice(&base.byte_offset.to_be_bytes());
+            out.extend_from_slice(&base.stored_len.to_be_bytes());
+            out.extend_from_slice(&base.raw_len.to_be_bytes());
+            out.extend_from_slice(&base.content_id.0);
+        }
+        let digest = ChunkId::from_bytes(&out[start..]);
+        out.extend_from_slice(&digest.0[..4]);
+        debug_assert_eq!(out.len() - start, total_len);
+        Ok(total_len)
+    }
+
     /// Encode this descriptor into its deterministic fixed-size binary representation
     /// protected by `Magic::SlabExtentPtr` and a 4-byte BLAKE3 integrity tag.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
         let cap = if self.delta_base.is_some() {
             EXTENT_PTR_DELTA_BYTES
         } else {
             EXTENT_PTR_INLINE_BYTES
         };
-        let mut writer = BinaryWriter::with_capacity(cap);
-        writer.write_bytes(&Magic::SlabExtentPtr.as_4());
-        writer.write_u8(self.codec as u8);
-        writer.write_u64_be(self.slab_id.0);
-        writer.write_u32_be(self.byte_offset);
-        writer.write_u32_be(self.stored_len);
-        writer.write_u32_be(self.raw_len);
-        writer.write_bytes(&self.content_id.0);
-        if let Some(base) = &self.delta_base {
-            writer.write_u8(base.codec as u8);
-            writer.write_u64_be(base.slab_id.0);
-            writer.write_u32_be(base.byte_offset);
-            writer.write_u32_be(base.stored_len);
-            writer.write_u32_be(base.raw_len);
-            writer.write_bytes(&base.content_id.0);
-        }
-        let body = writer.into_bytes();
-        let digest = ChunkId::from_bytes(&body);
-        let mut out = Vec::with_capacity(body.len() + 4);
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&digest.0[..4]);
+        let mut out = Vec::with_capacity(cap);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -501,11 +538,17 @@ pub trait SlabPort: Send + Sync {
     /// Store one raw chunk through `CAS -> Entropy/Delta/Zstd -> StripePacker -> EC`.
     fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr>;
 
+    /// Store a batch of `(raw_chunk, SuperFeatureSketch)` slices into packed `64 KiB` stripes.
+    fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>>;
+
     /// Slice `input` via single-pass `FastCDC` (`16/64/256 KiB`) + `SuperFeatureSketch` and store.
     fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>>;
 
     /// Slice `raw` into aligned `frame_bytes` (`4 KiB` or `64 KiB`) frames and store.
     fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>>;
+
+    /// Pin an existing live CAS extent without reading or decompressing its payload.
+    fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr>;
 
     /// Read and BLAKE3-verify one extent (`S3-FIFO` cache -> `1-hop` systematic -> hedged EC repair).
     fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes>;
@@ -525,6 +568,39 @@ pub trait SlabPort: Send + Sync {
         None
     }
 }
+
+macro_rules! delegate_slab_port {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl<T: SlabPort + ?Sized> SlabPort for $ty {
+                fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> { (**self).put_chunk(raw) }
+                fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
+                    (**self).put_chunks(chunks)
+                }
+                fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+                    (**self).put_stream_fastcdc(input)
+                }
+                fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+                    (**self).put_aligned_frame(raw, frame_bytes)
+                }
+                fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> { (**self).pin_extent(ptr) }
+                fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> { (**self).get_extent(ptr) }
+                fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+                    (**self).get_extents_parallel(ptrs)
+                }
+                fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> { (**self).release_extent(ptr) }
+                fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
+                    (**self).compact_eligible_slabs()
+                }
+                fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
+                    (**self).slab_location(slab_id)
+                }
+            }
+        )+
+    };
+}
+
+delegate_slab_port!(std::sync::Arc<T>, &T);
 
 #[cfg(test)]
 mod tests {

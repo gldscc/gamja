@@ -1,5 +1,5 @@
 use super::{
-    BASE_WORK_BYTES, MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
+    MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
     batch::{release_extents, write_manifest},
     format::{Block, ManifestId, SharedManifest, Stage, StageKind},
     keys, read, slice_stream,
@@ -412,7 +412,7 @@ impl BlobPort for NativeBlob {
     ) -> Result<PreparedReceipt> {
         let _active = self.enter()?;
         let _stripe = self.stripe(dataset, operation)?;
-        let _memory = self.inner.store.reserve_memory(BASE_WORK_BYTES)?;
+        let _work = self.inner.store.reserve_memory(MAX_SMALL_BYTES)?;
         drop(
             self.inner
                 .store

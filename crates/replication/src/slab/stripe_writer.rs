@@ -1,5 +1,5 @@
-//! Stage D (part 2): 1-Pass `RS`/`LRC` stripe encoder and straggler-tolerant `q = k + f`
-//! parallel shard writer using `crates/erasure` and `model::exec::global_fanout_pool()`.
+//! Stage D (part 2): 1-Pass `RS`/`LRC` stripe encoder with cached Galois matrices and
+//! straggler-tolerant `q = k + f` parallel 1-RPC shard writer (`Arc<SlabLocation>` + `Arc<SlabStripeRecord>`).
 #![forbid(unsafe_code)]
 
 use super::{
@@ -15,24 +15,27 @@ use contracts::{
 use erasure::{LocalReconstructionCode, ReedSolomon};
 use model::{Error, Result, exec::global_fanout_pool};
 use parking_lot::RwLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 /// Directory metadata for one committed stripe inside a `64 MiB` slab segment.
 #[derive(Clone, Debug)]
 pub struct SlabStripeRecord {
     pub header: SlabStripeHeader,
-    pub location: SlabLocation,
+    pub location: Arc<SlabLocation>,
     /// Exact on-disk byte offset in each shard file (`None` if shard missed straggler quorum).
     pub shard_disk_offsets: Vec<Option<u64>>,
     /// BLAKE3 digest of each full shard slice (`0..total_shards`) for fail-closed verification/repair.
     pub shard_digests: Vec<[u8; 32]>,
 }
 
-/// Thread-safe stripe directory mapping `(SlabId, logical_offset)` -> [`SlabStripeRecord`].
+/// Thread-safe stripe directory mapping `(SlabId, logical_offset)` -> `Arc<SlabStripeRecord>`.
 #[derive(Default)]
 pub struct SlabDirectory {
-    slabs: RwLock<HashMap<SlabId, Vec<SlabStripeRecord>>>,
-    locations: RwLock<HashMap<SlabId, SlabLocation>>,
+    slabs: RwLock<HashMap<SlabId, Vec<Arc<SlabStripeRecord>>>>,
+    locations: RwLock<HashMap<SlabId, Arc<SlabLocation>>>,
 }
 
 impl SlabDirectory {
@@ -40,16 +43,43 @@ impl SlabDirectory {
         Self::default()
     }
 
-    pub fn record_stripe(&self, record: SlabStripeRecord) {
+    pub fn record_stripe(&self, mut record: SlabStripeRecord) {
         let slab_id = record.header.slab_id;
-        self.locations
-            .write()
-            .entry(slab_id)
-            .or_insert_with(|| record.location.clone());
-        self.slabs.write().entry(slab_id).or_default().push(record);
+        let shared_loc = {
+            let mut locs = self.locations.write();
+            Arc::clone(
+                locs.entry(slab_id)
+                    .or_insert_with(|| Arc::clone(&record.location)),
+            )
+        };
+        record.location = shared_loc;
+        let logical_offset = record.header.logical_offset;
+        let arc_rec = Arc::new(record);
+        let mut slabs = self.slabs.write();
+        let vec = slabs.entry(slab_id).or_default();
+        if vec
+            .last()
+            .is_none_or(|last| last.header.logical_offset < logical_offset)
+        {
+            vec.push(arc_rec);
+        } else {
+            let pos = vec.partition_point(|s| s.header.logical_offset < logical_offset);
+            if vec
+                .get(pos)
+                .is_some_and(|existing| existing.header.logical_offset == logical_offset)
+            {
+                vec[pos] = arc_rec;
+            } else {
+                vec.insert(pos, arc_rec);
+            }
+        }
     }
 
-    pub fn lookup_stripe(&self, slab_id: SlabId, byte_offset: u32) -> Result<SlabStripeRecord> {
+    pub fn lookup_stripe(
+        &self,
+        slab_id: SlabId,
+        byte_offset: u32,
+    ) -> Result<Arc<SlabStripeRecord>> {
         let guard = self.slabs.read();
         let stripes = guard.get(&slab_id).ok_or(Error::NotFound)?;
         let idx = stripes.partition_point(|s| s.header.logical_offset <= byte_offset);
@@ -64,21 +94,42 @@ impl SlabDirectory {
         if byte_offset >= end {
             return Err(Error::NotFound);
         }
-        Ok(rec.clone())
+        Ok(Arc::clone(rec))
     }
 
     pub fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
+        self.locations
+            .read()
+            .get(&slab_id)
+            .map(|loc| (**loc).clone())
+    }
+
+    pub fn slab_location_arc(&self, slab_id: SlabId) -> Option<Arc<SlabLocation>> {
         self.locations.read().get(&slab_id).cloned()
     }
 
-    pub fn remove_slab(&self, slab_id: SlabId) -> Option<SlabLocation> {
+    pub fn remove_slab(&self, slab_id: SlabId) -> Option<Arc<SlabLocation>> {
         self.slabs.write().remove(&slab_id);
         self.locations.write().remove(&slab_id)
     }
+
+    /// Snapshot all active stripe records in deterministic `(SlabId, logical_offset)` order.
+    pub(super) fn snapshot_all_stripes(&self) -> Vec<Arc<SlabStripeRecord>> {
+        let guard = self.slabs.read();
+        let mut slab_ids: Vec<SlabId> = guard.keys().copied().collect();
+        slab_ids.sort_unstable();
+        let mut out = Vec::new();
+        for id in slab_ids {
+            if let Some(stripes) = guard.get(&id) {
+                out.extend(stripes.iter().cloned());
+            }
+        }
+        out
+    }
 }
 
-/// Encode `packed.stripe_bytes` with `crates/erasure` (`1x / RS / LRC`), fan out shard appends
-/// via `global_fanout_pool()`, enforce `q = k + f` quorum, and record the stripe in `directory`.
+/// Encode `packed.stripe_bytes` with `crates/erasure` (`1x / RS / LRC`), fan out fused 1-RPC
+/// shard appends via `global_fanout_pool()`, enforce `q = k + f` quorum, and record the stripe.
 pub fn write_packed_stripe(
     packed: PackedStripe,
     plan: &SlabPlacementPlan,
@@ -104,15 +155,20 @@ pub fn write_packed_stripe(
     let mut parity_bufs: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; shard_len]).collect();
     encode_parity(profile, &data_slices, &mut parity_bufs)?;
 
-    let mut shard_payloads: Vec<Arc<[u8]>> = Vec::with_capacity(total);
     let mut shard_digests = Vec::with_capacity(total);
     for slice in &data_slices {
         shard_digests.push(*blake3::hash(slice).as_bytes());
-        shard_payloads.push(Arc::from(*slice));
+    }
+    for p in &parity_bufs {
+        shard_digests.push(*blake3::hash(p).as_bytes());
+    }
+    let shared_stripe = bytes::Bytes::from(packed.stripe_bytes);
+    let mut shard_payloads: Vec<bytes::Bytes> = Vec::with_capacity(total);
+    for idx in 0..k {
+        shard_payloads.push(shared_stripe.slice(idx * shard_len..(idx + 1) * shard_len));
     }
     for p in parity_bufs {
-        shard_digests.push(*blake3::hash(&p).as_bytes());
-        shard_payloads.push(Arc::from(p));
+        shard_payloads.push(bytes::Bytes::from(p));
     }
 
     let now_ms = model::time::now_ms();
@@ -172,7 +228,7 @@ pub fn write_packed_stripe(
 
     let record = SlabStripeRecord {
         header: packed.header,
-        location: plan.location.clone(),
+        location: Arc::clone(&plan.location),
         shard_disk_offsets: offsets,
         shard_digests,
     };
@@ -186,18 +242,68 @@ struct ShardAppendJob {
     slab_id: SlabId,
     shard_index: u8,
     segment_header: Vec<u8>,
-    payload: Arc<[u8]>,
+    payload: bytes::Bytes,
 }
 
 fn run_shard_append(job: ShardAppendJob) -> Result<u64> {
-    job.transport.ensure_segment_header(
+    job.transport.append_shard_stripe(
         job.replica,
         job.slab_id,
         job.shard_index,
         &job.segment_header,
-    )?;
-    job.transport
-        .append_shard_stripe(job.replica, job.slab_id, job.shard_index, &job.payload)
+        &job.payload,
+    )
+}
+
+static RS_1_1_CODEC: OnceLock<Arc<ReedSolomon>> = OnceLock::new();
+static RS_2_1_CODEC: OnceLock<Arc<ReedSolomon>> = OnceLock::new();
+static RS_4_2_CODEC: OnceLock<Arc<ReedSolomon>> = OnceLock::new();
+static RS_8_2_CODEC: OnceLock<Arc<ReedSolomon>> = OnceLock::new();
+static LRC_12_2_2_CODEC: OnceLock<Arc<LocalReconstructionCode>> = OnceLock::new();
+
+pub(super) fn get_rs_codec(data_shards: u8, parity_shards: u8) -> Result<Arc<ReedSolomon>> {
+    let slot = match (data_shards, parity_shards) {
+        (1, 1) => Some(&RS_1_1_CODEC),
+        (2, 1) => Some(&RS_2_1_CODEC),
+        (4, 2) => Some(&RS_4_2_CODEC),
+        (8, 2) => Some(&RS_8_2_CODEC),
+        _ => None,
+    };
+    if let Some(cell) = slot {
+        if let Some(existing) = cell.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(ReedSolomon::new(
+            usize::from(data_shards),
+            usize::from(parity_shards),
+        )?);
+        let _ = cell.set(Arc::clone(&built));
+        return Ok(built);
+    }
+    Ok(Arc::new(ReedSolomon::new(
+        usize::from(data_shards),
+        usize::from(parity_shards),
+    )?))
+}
+
+pub(super) fn get_lrc_codec(
+    data_shards: u8,
+    local_parities: u8,
+    global_parities: u8,
+) -> Result<Arc<LocalReconstructionCode>> {
+    if (data_shards, local_parities, global_parities) == (12, 2, 2) {
+        if let Some(existing) = LRC_12_2_2_CODEC.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(LocalReconstructionCode::new(12, 2, 2)?);
+        let _ = LRC_12_2_2_CODEC.set(Arc::clone(&built));
+        return Ok(built);
+    }
+    Ok(Arc::new(LocalReconstructionCode::new(
+        usize::from(data_shards),
+        usize::from(local_parities),
+        usize::from(global_parities),
+    )?))
 }
 
 fn encode_parity(
@@ -211,7 +317,7 @@ fn encode_parity(
             data_shards,
             parity_shards,
         } => {
-            let rs = ReedSolomon::new(usize::from(data_shards), usize::from(parity_shards))?;
+            let rs = get_rs_codec(data_shards, parity_shards)?;
             rs.encode(data, parity)
         }
         SlabErasureProfile::Lrc {
@@ -219,11 +325,7 @@ fn encode_parity(
             local_parities,
             global_parities,
         } => {
-            let lrc = LocalReconstructionCode::new(
-                usize::from(data_shards),
-                usize::from(local_parities),
-                usize::from(global_parities),
-            )?;
+            let lrc = get_lrc_codec(data_shards, local_parities, global_parities)?;
             lrc.encode(data, parity)
         }
     }

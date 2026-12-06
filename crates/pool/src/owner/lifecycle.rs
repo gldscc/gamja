@@ -100,7 +100,10 @@ impl Pool {
         let store = Arc::new(Store::new(group, limits)?);
         let blob = match fabric {
             Some(f) => Arc::new(NativeBlob::initialize_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::initialize(Arc::clone(&store))?),
+            None => Arc::new(NativeBlob::initialize_with_approval_dir(
+                Arc::clone(&store),
+                explicit_approval_dir.as_deref(),
+            )?),
         };
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
@@ -168,7 +171,10 @@ impl Pool {
             .transpose()?;
         let blob = match fabric {
             Some(f) => Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::open(Arc::clone(&store))?),
+            None => Arc::new(NativeBlob::open_with_approval_dir(
+                Arc::clone(&store),
+                explicit_approval_dir.as_deref(),
+            )?),
         };
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(

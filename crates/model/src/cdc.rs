@@ -238,11 +238,11 @@ impl GearTable {
     }
 
     /// Slice an in-memory buffer into FastCDC chunks with single-pass super-feature sketches.
-    pub fn slice_with_super_features(
+    pub fn slice_with_super_features<'a>(
         &self,
-        input: &[u8],
+        input: &'a [u8],
         params: FastCdcParams,
-        mut on_chunk: impl FnMut(&[u8], SuperFeatureSketch) -> Result<()>,
+        mut on_chunk: impl FnMut(&'a [u8], SuperFeatureSketch) -> Result<()>,
     ) -> Result<()> {
         let mut offset = 0usize;
         while offset < input.len() {
@@ -288,6 +288,16 @@ pub fn chunk_with_super_features(
     on_chunk: impl FnMut(&[u8], SuperFeatureSketch) -> Result<()>,
 ) -> Result<()> {
     GearTable::DEFAULT.chunk_with_super_features(input, params, on_chunk)
+}
+
+/// Slice `input` using [`GearTable::DEFAULT`] in a single pass with `[u64; 3]` super-feature
+/// extraction (`0` extra byte passes).
+pub fn slice_with_super_features<'a>(
+    input: &'a [u8],
+    params: FastCdcParams,
+    on_chunk: impl FnMut(&'a [u8], SuperFeatureSketch) -> Result<()>,
+) -> Result<()> {
+    GearTable::DEFAULT.slice_with_super_features(input, params, on_chunk)
 }
 
 const FEATURE_COUNT: usize = 12;

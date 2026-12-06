@@ -4,10 +4,10 @@ use super::{
     EncodedBlob, NativeBlob,
     encoded::{Chunk, JournalFrame, Payload},
 };
-use contracts::slab::{ContentId, SlabPort};
+use contracts::slab::{ContentId, EXTENT_PTR_DELTA_BYTES, SlabPort};
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
-use volume::{Snapshot, budget::WriteCost};
+use volume::budget::WriteCost;
 
 const DEDUP: u8 = 255;
 pub(crate) const FRAME_BYTES: usize = 1 + 4 + 4 + 32 + 32;
@@ -44,7 +44,7 @@ pub(crate) fn checkpoint_cost(receipt: &PreparedReceipt, frames: &[Frame]) -> Wr
         cost = cost
             + WriteCost {
                 operations: 1,
-                bytes: keys::MANIFEST_KEY_BYTES + 10 + block.len() * 128,
+                bytes: keys::MANIFEST_KEY_BYTES + 10 + block.len() * (2 + EXTENT_PTR_DELTA_BYTES),
             };
     }
     cost
@@ -146,8 +146,9 @@ impl Frame {
         Ok(bytes)
     }
 
-    fn existing_bytes(self, snapshot: &Snapshot) -> Result<bytes::Bytes> {
-        let fabric = super::lookup_fabric_for_store(snapshot.id())
+    fn existing_bytes(self, blob: &NativeBlob) -> Result<bytes::Bytes> {
+        let fabric = blob
+            .fabric()
             .ok_or_else(|| Error::corruption("approved deduplication frame lacks SlabFabric"))?;
         let ptr = fabric
             .cas_index()
@@ -242,10 +243,12 @@ impl NativeBlob {
         for frame in specs {
             let mut chunk = Chunk {
                 hash: frame.hash,
+                sketch: cdc::SuperFeatureSketch::ZERO,
                 logical: frame.logical,
                 payload: None,
                 journal: None,
                 verified: None,
+                staged: None,
             };
             if frame.codec != DEDUP {
                 if let Some(direct) = direct {
@@ -257,10 +260,7 @@ impl NativeBlob {
                         checksum: frame.checksum,
                     });
                 } else {
-                    chunk.payload = Some(Payload::Owned {
-                        codec: frame.codec,
-                        bytes: frame.fetch(at, &mut fetch)?,
-                    });
+                    chunk.payload = Some(Payload::Owned(frame.fetch(at, &mut fetch)?));
                 }
             }
             at += frame.stored();
@@ -289,8 +289,8 @@ impl NativeBlob {
     }
 
     pub(crate) fn read_journal(
+        &self,
         receipt: &PreparedReceipt,
-        snapshot: &Snapshot,
         specs: &[Frame],
         range: Range<u64>,
         mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -301,7 +301,7 @@ impl NativeBlob {
             let encoded;
             let raw;
             let bytes = if frame.codec == DEDUP {
-                raw = frame.existing_bytes(snapshot)?;
+                raw = frame.existing_bytes(self)?;
                 raw.as_ref()
             } else {
                 encoded = frame.fetch(at, &mut fetch)?;

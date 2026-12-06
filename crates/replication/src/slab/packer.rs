@@ -1,12 +1,29 @@
-//! Stage D (part 1): Byte-exact log-structured `64 KiB` stripe packer (`0` internal padding).
+//! Stage D (part 1): Byte-exact log-structured `64 KiB` stripe packer (`0` internal padding)
+//! with deterministic per-replica `SlabId` namespacing (`SF-26`).
 #![forbid(unsafe_code)]
 
 use super::format::{
     SLAB_SEGMENT_MAX_BYTES, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabErasureProfile,
     SlabStripeHeader,
 };
-use contracts::slab::{ContentId, DeltaBasePtr, ExtentPtr, SlabCodec, SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{ContentId, DeltaBasePtr, ExtentPtr, SlabCodec, SlabId},
+};
 use model::{Error, Result};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+
+/// Derive a deterministic non-zero 32-bit namespace prefix from `replica` so cluster nodes
+/// generate cluster-wide disjoint `SlabId`s (`(prefix << 32) | local_seq`).
+pub(super) fn replica_slab_prefix(replica: ReplicaId) -> u32 {
+    let digest = blake3::hash(&replica.0);
+    let b = digest.as_bytes();
+    let raw = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    if raw == 0 { 1 } else { raw }
+}
 
 /// One encoded chunk buffered inside an open staging stripe prior to EC flush.
 #[derive(Clone, Debug)]
@@ -32,7 +49,8 @@ pub struct PackedStripe {
 /// Byte-exact log-structured packer packing variable-length chunks back-to-back into dense
 /// `64 KiB` (`4 KiB`-shard-aligned) stripes inside append-only `64 MiB` slab segments.
 pub struct StripePacker {
-    next_slab_id: u64,
+    replica_prefix: u32,
+    next_local_seq: Arc<AtomicU32>,
     active_slab_id: SlabId,
     active_stripe_index: u32,
     active_logical_offset: u32,
@@ -42,10 +60,26 @@ pub struct StripePacker {
 
 impl StripePacker {
     pub fn new(initial_slab_id: u64) -> Self {
-        let first = initial_slab_id.max(1);
+        let prefix = (initial_slab_id >> 32) as u32;
+        let first_seq = (initial_slab_id as u32).max(1);
+        let next_local_seq = Arc::new(AtomicU32::new(first_seq.saturating_add(1)));
         Self {
-            next_slab_id: first + 1,
-            active_slab_id: SlabId(first),
+            replica_prefix: prefix,
+            next_local_seq,
+            active_slab_id: SlabId(((prefix as u64) << 32) | u64::from(first_seq)),
+            active_stripe_index: 0,
+            active_logical_offset: 0,
+            staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
+            staged_chunks: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_shared_seq(replica_prefix: u32, next_local_seq: Arc<AtomicU32>) -> Self {
+        let first_seq = next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
+        Self {
+            replica_prefix,
+            next_local_seq,
+            active_slab_id: SlabId(((replica_prefix as u64) << 32) | u64::from(first_seq)),
             active_stripe_index: 0,
             active_logical_offset: 0,
             staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
@@ -72,8 +106,8 @@ impl StripePacker {
 
     /// Force rotation to a new `SlabId` (used on compaction/drain or topology change).
     pub fn rotate_slab(&mut self) -> SlabId {
-        let next = SlabId(self.next_slab_id);
-        self.next_slab_id = self.next_slab_id.saturating_add(1);
+        let seq = self.next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
+        let next = SlabId(((self.replica_prefix as u64) << 32) | u64::from(seq));
         self.active_slab_id = next;
         self.active_stripe_index = 0;
         self.active_logical_offset = 0;
