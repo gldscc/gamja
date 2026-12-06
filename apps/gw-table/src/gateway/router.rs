@@ -171,7 +171,7 @@ impl GatewayApp {
                 auth_meta.iam_action,
                 &auth_meta.table_names,
                 auth_meta.table_scoped,
-                auth_meta.is_write,
+                auth_meta.access_mode.is_write(),
                 &auth_ctx,
             )
             .await
@@ -179,7 +179,7 @@ impl GatewayApp {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
 
-        let is_write = auth_meta.is_write;
+        let is_write = auth_meta.access_mode.is_write();
         let app = Arc::clone(self);
         run_blocking_request(
             self.request_timeout,
@@ -260,7 +260,7 @@ impl GatewayApp {
                 spec.iam_action,
                 &tables,
                 spec.is_table_scoped(),
-                spec.is_write,
+                spec.is_write(),
                 &auth_ctx,
             )
             .await
@@ -268,7 +268,7 @@ impl GatewayApp {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
 
-        let is_write = spec.is_write;
+        let is_write = spec.is_write();
         let app = Arc::clone(self);
         run_blocking_request(
             self.request_timeout,

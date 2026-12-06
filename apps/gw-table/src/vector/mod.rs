@@ -3,6 +3,7 @@
 pub(crate) mod codec;
 pub(crate) mod http;
 pub(crate) mod hybrid;
+pub(crate) mod pipeline;
 pub(crate) mod pushdown;
 
 pub use http::{

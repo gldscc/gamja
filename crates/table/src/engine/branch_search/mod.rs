@@ -1,19 +1,24 @@
-//! Branch-isolated Dense Vector, Sparse/Hybrid, and ColBERT Multi-Vector queries.
+//! Branch-isolated Dense Vector, Sparse/Hybrid, and ColBERT Multi-Vector queries
+//! unified under the [`VectorSearchPipeline<Q: QueryPlan>`] Template Method.
 
 mod dense;
 mod hybrid;
 mod multivec;
 
-use crate::engine::{
-    TableEngine,
-    branch_view::{is_main_latest_context, selector_from_context},
+use self::{dense::DensePlan, hybrid::HybridPlan, multivec::MultiVecPlan};
+use crate::{
+    engine::{
+        TableEngine,
+        branch_view::{is_main_latest_context, selector_from_context},
+    },
+    keys,
 };
-use branch::is_main_latest_selector;
+use branch::{View, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
     table::{
         HybridQueryReq, HybridQueryResp, Item, MultiVectorQueryReq, MultiVectorQueryResp,
-        TableBranchContext, TableKey, VectorQueryReq, VectorQueryResp,
+        TableBranchContext, TableId, TableKey, TableSchema, VectorQueryReq, VectorQueryResp,
     },
 };
 use model::{Error, Result};
@@ -22,10 +27,135 @@ use vector::{
     PayloadPredicate as VPayloadPredicate, PayloadQueryValue as VPayloadQueryValue,
     PayloadValue as VPayloadValue,
 };
+use volume::Snapshot;
 
 /// Maximum number of rows scanned by branch-isolated brute-force dense, hybrid, or
 /// multi-vector queries before failing closed with [`Error::ResourceExhausted`].
 pub const MAX_BRANCH_VECTOR_SCAN_ROWS: usize = 100_000;
+
+pub(super) struct PreparedBranchScan<P, S> {
+    pub scan_start: Vec<u8>,
+    pub scan_end: Option<Vec<u8>>,
+    pub prepared: P,
+    pub state: S,
+}
+
+pub(super) struct RowVisitCtx<'a> {
+    pub snap: &'a Snapshot,
+    pub view: &'a View,
+    pub schema: &'a TableSchema,
+    pub key: TableKey,
+    pub raw_val: &'a [u8],
+}
+
+pub(super) trait QueryPlan: Sized {
+    type Request;
+    type Response;
+    type Prepared<'a>
+    where
+        Self: 'a;
+    type State;
+
+    fn validate_req(req: &Self::Request) -> Result<()>;
+    fn table_id(req: &Self::Request) -> TableId;
+    fn consistent_read(req: &Self::Request) -> bool;
+
+    fn fence_pk_bytes(
+        &self,
+        _schema: &TableSchema,
+        _req: &Self::Request,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn prepare<'a>(
+        &self,
+        snap: &Snapshot,
+        schema: &'a TableSchema,
+        req: &'a Self::Request,
+    ) -> Result<PreparedBranchScan<Self::Prepared<'a>, Self::State>>;
+
+    fn visit_row(
+        &self,
+        row: RowVisitCtx<'_>,
+        prepared: &Self::Prepared<'_>,
+        state: &mut Self::State,
+    ) -> Result<()>;
+
+    fn finish(
+        self,
+        schema: &TableSchema,
+        prepared: Self::Prepared<'_>,
+        state: Self::State,
+    ) -> Result<Self::Response>;
+}
+
+/// Template Method pipeline executing branch-isolated vector, hybrid, and multi-vector queries.
+pub(super) struct VectorSearchPipeline<Q: QueryPlan> {
+    plan: Q,
+}
+
+impl<Q: QueryPlan> VectorSearchPipeline<Q> {
+    pub(super) fn new(plan: Q) -> Self {
+        Self { plan }
+    }
+
+    pub(super) fn execute(
+        self,
+        engine: &TableEngine,
+        req: &Q::Request,
+        sel: &BranchSelector,
+        max_scan_rows: usize,
+    ) -> Result<Q::Response> {
+        Q::validate_req(req)?;
+        let table_id = Q::table_id(req);
+        let (schema, snap) = if Q::consistent_read(req) {
+            let schema = engine.get_table_schema(table_id)?;
+            let pk_bytes = self.plan.fence_pk_bytes(&schema, req)?;
+            engine.bridge.read_fence(table_id, pk_bytes.as_deref())?;
+            let snap = engine.store.snapshot()?;
+            (schema, snap)
+        } else {
+            let snap = engine.store.snapshot()?;
+            let schema = engine.get_table_schema_from_snap(&snap, table_id)?;
+            (schema, snap)
+        };
+        let PreparedBranchScan {
+            scan_start,
+            scan_end,
+            prepared,
+            mut state,
+        } = self.plan.prepare(&snap, &schema, req)?;
+        let view = View::open(&snap, sel)?;
+        let mut scanned_rows = 0usize;
+        view.scan_merged_range(
+            &snap,
+            &scan_start,
+            scan_end.as_deref(),
+            None,
+            true,
+            |k, v| {
+                check_branch_scan_row_cap(&mut scanned_rows, max_scan_rows)?;
+                let key = keys::decode_row_key(table_id, k)?;
+                self.plan.visit_row(
+                    RowVisitCtx {
+                        snap: &snap,
+                        view: &view,
+                        schema: &schema,
+                        key,
+                        raw_val: v,
+                    },
+                    &prepared,
+                    &mut state,
+                )?;
+                Ok(true)
+            },
+        )?;
+        let resp = self.plan.finish(&schema, prepared, state)?;
+        engine.record_vector_query(table_id);
+        Ok(resp)
+    }
+}
 
 pub(super) fn check_branch_scan_row_cap(scanned_rows: &mut usize, max_rows: usize) -> Result<()> {
     *scanned_rows = scanned_rows.saturating_add(1);
@@ -59,7 +189,7 @@ impl TableEngine {
             return self.vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        dense::execute_vector_query_selector(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
+        VectorSearchPipeline::new(DensePlan).execute(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 
     pub fn hybrid_query_branch(
@@ -83,7 +213,7 @@ impl TableEngine {
             return self.hybrid_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        hybrid::execute_hybrid_query_selector(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
+        VectorSearchPipeline::new(HybridPlan).execute(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 
     pub fn multi_vector_query_branch(
@@ -107,7 +237,7 @@ impl TableEngine {
             return self.multi_vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        multivec::exec_multivec_query(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
+        VectorSearchPipeline::new(MultiVecPlan).execute(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 }
 
@@ -441,9 +571,13 @@ mod tests {
         };
 
         let vq = vec_req(tid, "vec-idx", vec![1.0, 0.0, 0.0, 0.0], 2);
-        assert!(dense::execute_vector_query_selector(&engine, &vq, &sel, 4).is_ok());
+        assert!(
+            VectorSearchPipeline::new(DensePlan)
+                .execute(&engine, &vq, &sel, 4)
+                .is_ok()
+        );
         assert!(matches!(
-            dense::execute_vector_query_selector(&engine, &vq, &sel, 3),
+            VectorSearchPipeline::new(DensePlan).execute(&engine, &vq, &sel, 3),
             Err(Error::ResourceExhausted(_))
         ));
 
@@ -463,9 +597,13 @@ mod tests {
             include_item: false,
             explain: false,
         };
-        assert!(hybrid::execute_hybrid_query_selector(&engine, &hq, &sel, 4).is_ok());
+        assert!(
+            VectorSearchPipeline::new(HybridPlan)
+                .execute(&engine, &hq, &sel, 4)
+                .is_ok()
+        );
         assert!(matches!(
-            hybrid::execute_hybrid_query_selector(&engine, &hq, &sel, 3),
+            VectorSearchPipeline::new(HybridPlan).execute(&engine, &hq, &sel, 3),
             Err(Error::ResourceExhausted(_))
         ));
 
@@ -479,9 +617,13 @@ mod tests {
             include_item: false,
             explain: false,
         };
-        assert!(multivec::exec_multivec_query(&engine, &mvq, &sel, 4).is_ok());
+        assert!(
+            VectorSearchPipeline::new(MultiVecPlan)
+                .execute(&engine, &mvq, &sel, 4)
+                .is_ok()
+        );
         assert!(matches!(
-            multivec::exec_multivec_query(&engine, &mvq, &sel, 3),
+            VectorSearchPipeline::new(MultiVecPlan).execute(&engine, &mvq, &sel, 3),
             Err(Error::ResourceExhausted(_))
         ));
     }

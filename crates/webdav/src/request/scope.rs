@@ -1,4 +1,5 @@
 use super::{State, body};
+use crate::FileKind;
 use auth::user::storage::{Binding, Node};
 use contracts::files::FilesError;
 use model::{Error, Result};
@@ -101,7 +102,7 @@ impl WebdavOperation {
         source_node: Option<&Node>,
     ) -> bool {
         matches!(self, Self::Copy { destination, .. } if destination.path == target_path)
-            && source_node.is_some_and(|node| node.kind == "directory")
+            && FileKind::of_opt(source_node).is_some_and(FileKind::is_dir)
     }
 
     pub(crate) fn is_deferred_destination(&self, path: &str) -> bool {
@@ -113,7 +114,7 @@ impl WebdavOperation {
             return false;
         };
         path == target
-            || (node.kind == "directory"
+            || (FileKind::of(node).is_dir()
                 && path
                     .strip_prefix(target.as_str())
                     .is_some_and(|rest| rest.starts_with('/')))

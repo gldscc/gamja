@@ -6,10 +6,7 @@ use model::{
 };
 use std::{io::Write, sync::Arc};
 
-use super::branch::is_main_latest_selector;
-use contracts::branch::{
-    BRANCH_ENVELOPE_PREFIX, BRANCH_RECEIPT_MAGIC, BranchId, BranchSelector, MAIN_BRANCH,
-};
+use contracts::branch::{BRANCH_RECEIPT_MAGIC, BranchSelector};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
@@ -28,69 +25,14 @@ impl<T: BlobPort + Send + Sync + ?Sized> SyncBlobPort for T {}
 pub trait SyncNamespacePort: NamespacePort + Send + Sync {}
 impl<T: NamespacePort + Send + Sync + ?Sized> SyncNamespacePort for T {}
 
-/// Encode `(selector, key)` into an internal `ObjectService` branch envelope string.
+/// Encode `(selector, key)` via [`BranchSelector::encode_envelope`].
 pub fn encode_branch_object_key(selector: &BranchSelector, key: &str) -> Result<String> {
-    selector.validate()?;
-    if is_main_latest_selector(Some(selector)) {
-        return Ok(key.to_owned());
-    }
-    if key.contains('\x1e') {
-        return Err(Error::InvalidArgument(
-            "object key must not contain control separator".into(),
-        ));
-    }
-    let branch = selector.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
-    let as_of = selector
-        .as_of_ms
-        .map(|ts| ts.to_string())
-        .unwrap_or_default();
-    let encoded = format!("{BRANCH_ENVELOPE_PREFIX}{branch}\x1e{as_of}\x1e{key}");
-    if encoded.len() > 4096 {
-        return Err(Error::InvalidArgument(
-            "branch-qualified object key exceeds 4096 bytes".into(),
-        ));
-    }
-    Ok(encoded)
+    selector.encode_envelope(key)
 }
 
-/// Decode a branch-prefixed key envelope if present, returning `Ok(None)` for ordinary `main` keys.
+/// Decode a branch-prefixed key envelope via [`BranchSelector::decode_envelope`].
 pub fn decode_branch_object_key(raw_key: &str) -> Result<Option<(BranchSelector, &str)>> {
-    let Some(rest) = raw_key.strip_prefix(BRANCH_ENVELOPE_PREFIX) else {
-        return Ok(None);
-    };
-    let Some((branch_raw, rest)) = rest.split_once('\x1e') else {
-        return Err(Error::InvalidArgument(
-            "malformed branch key envelope".into(),
-        ));
-    };
-    let Some((as_of_raw, inner_key)) = rest.split_once('\x1e') else {
-        return Err(Error::InvalidArgument(
-            "malformed branch key envelope".into(),
-        ));
-    };
-    let branch_id = BranchId::parse(branch_raw)?;
-    let as_of_ms = if as_of_raw.is_empty() {
-        None
-    } else {
-        if !as_of_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::InvalidArgument(
-                "invalid branch envelope as_of_ms".into(),
-            ));
-        }
-        Some(
-            as_of_raw
-                .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid branch envelope as_of_ms".into()))?,
-        )
-    };
-    let branch_name = (!branch_id.is_main()).then(|| branch_id.as_str().to_owned());
-    Ok(Some((
-        BranchSelector {
-            branch_name,
-            as_of_ms,
-        },
-        inner_key,
-    )))
+    BranchSelector::decode_envelope(raw_key)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

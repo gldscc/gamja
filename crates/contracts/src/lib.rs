@@ -35,6 +35,8 @@ pub mod iam_actions;
 #[cfg(feature = "object")]
 mod local;
 #[cfg(feature = "object")]
+pub mod object_condition;
+#[cfg(feature = "object")]
 pub mod object_meta;
 pub mod ops;
 #[cfg(feature = "files")]

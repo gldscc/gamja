@@ -187,11 +187,12 @@ impl ObjectBranchStore for BranchStore {
 
 type BranchFo = Arc<FileObjects<MetadataStore, TestBlob>>;
 
-fn open_fo(img: &Path, create: bool) -> (Arc<BranchStore>, BranchFo) {
+fn open_fo(img: &Path, create: bool) -> (Arc<BranchStore>, BranchFo, Arc<BranchedObjectService>) {
     let (store, fs) = open_fs(img, create);
     let bs = Arc::new(BranchStore::new(store));
     let fo = Arc::new(FileObjects::new(fs).unwrap().with_branch_store(bs.clone()));
-    (bs, fo)
+    let branched = Arc::new(BranchedObjectService::new(fo.clone(), bs.clone()));
+    (bs, fo, branched)
 }
 
 fn sel(name: &str, as_of_ms: Option<u64>) -> BranchSelector {
@@ -201,15 +202,19 @@ fn sel(name: &str, as_of_ms: Option<u64>) -> BranchSelector {
     }
 }
 
-fn put_br(fo: &BranchFo, k: &str, b: &[u8], m: &[u8], s: Option<&BranchSelector>) {
-    fo.put_object_branch(DATASET, k, &mut Cursor::new(b), ObjectCondition::Any, m, s)
+fn put_br(svc: &BranchedObjectService, k: &str, b: &[u8], m: &[u8], s: Option<&BranchSelector>) {
+    svc.put_object_branch(DATASET, k, &mut Cursor::new(b), ObjectCondition::Any, m, s)
         .unwrap();
 }
 
-fn read_br(fo: &BranchFo, k: &str, s: Option<&BranchSelector>) -> (ObjectInfo, Vec<u8>) {
-    let info = fo.head_object_branch(DATASET, k, s).unwrap();
+fn read_br(
+    svc: &BranchedObjectService,
+    k: &str,
+    s: Option<&BranchSelector>,
+) -> (ObjectInfo, Vec<u8>) {
+    let info = svc.head_object_branch(DATASET, k, s).unwrap();
     let mut buf = Vec::new();
-    fo.get_range_branch(&info, 0, info.size, &mut buf, s)
+    svc.get_range_branch(&info, 0, info.size, &mut buf, s)
         .unwrap();
     (info, buf)
 }
@@ -268,18 +273,19 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     let img = dir.path().join("obj-branch.img");
     let (fa, fb) = (sel("feat/a", None), sel("feat/b", None));
     {
-        let (_, fo) = open_fo(&img, true);
-        put_br(&fo, "shared.txt", b"main-v1", b"meta-main", None);
+        let (_, fo, branched) = open_fo(&img, true);
+        put_br(&branched, "shared.txt", b"main-v1", b"meta-main", None);
         put_br(
-            &fo,
+            &branched,
             "to-delete.txt",
             b"keep-on-main",
             b"",
             Some(&BranchSelector::default()),
         );
-        put_br(&fo, "shared.txt", b"feat-a-v1", b"meta-a", Some(&fa));
-        put_br(&fo, "only-a.txt", b"secret-a", b"", Some(&fa));
-        fo.delete_object_branch(DATASET, "to-delete.txt", ObjectCondition::Any, Some(&fa))
+        put_br(&branched, "shared.txt", b"feat-a-v1", b"meta-a", Some(&fa));
+        put_br(&branched, "only-a.txt", b"secret-a", b"", Some(&fa));
+        branched
+            .delete_object_branch(DATASET, "to-delete.txt", ObjectCondition::Any, Some(&fa))
             .unwrap();
 
         assert_eq!(read_all(fo.as_ref(), "shared.txt").unwrap(), b"main-v1");
@@ -287,22 +293,23 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
             fo.head_object(DATASET, "only-a.txt"),
             Err(Error::NotFound)
         ));
-        assert_eq!(read_br(&fo, "shared.txt", Some(&fb)).1, b"main-v1");
+        assert_eq!(read_br(&branched, "shared.txt", Some(&fb)).1, b"main-v1");
         assert!(matches!(
-            fo.head_object_branch(DATASET, "only-a.txt", Some(&fb)),
+            branched.head_object_branch(DATASET, "only-a.txt", Some(&fb)),
             Err(Error::NotFound)
         ));
-        let (ia, ba) = read_br(&fo, "shared.txt", Some(&fa));
+        let (ia, ba) = read_br(&branched, "shared.txt", Some(&fa));
         assert_eq!(
             (ia.application_metadata.as_slice(), ba.as_slice()),
             (b"meta-a".as_slice(), b"feat-a-v1".as_slice())
         );
         assert!(matches!(
-            fo.head_object_branch(DATASET, "to-delete.txt", Some(&fa)),
+            branched.head_object_branch(DATASET, "to-delete.txt", Some(&fa)),
             Err(Error::NotFound)
         ));
         let list = |s| {
-            fo.list_objects_branch(DATASET, "", None, 16, s)
+            branched
+                .list_objects_branch(DATASET, "", None, 16, s)
                 .unwrap()
                 .objects
                 .into_iter()
@@ -312,16 +319,15 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
         assert_eq!(list(None), vec!["shared.txt", "to-delete.txt"]);
         assert_eq!(list(Some(&fa)), vec!["only-a.txt", "shared.txt"]);
     }
-    let (bs, fo) = open_fo(&img, false);
+    let (bs, fo, branched) = open_fo(&img, false);
     assert_eq!(read_all(fo.as_ref(), "shared.txt").unwrap(), b"main-v1");
-    assert_eq!(read_br(&fo, "shared.txt", Some(&fa)).1, b"feat-a-v1");
+    assert_eq!(read_br(&branched, "shared.txt", Some(&fa)).1, b"feat-a-v1");
     assert!(matches!(
-        fo.head_object_branch(DATASET, "to-delete.txt", Some(&fa)),
+        branched.head_object_branch(DATASET, "to-delete.txt", Some(&fa)),
         Err(Error::NotFound)
     ));
 
     // 3. as_of time-travel and read-only guard.
-    let branched = Arc::new(BranchedObjectService::new(fo.clone(), bs.clone()));
     put_any(fo.as_ref(), "doc.txt", b"v1-main", b"");
     let g1 = bs.store.generation().unwrap();
     bs.ts.lock().unwrap().insert(1_000, g1);
@@ -376,19 +382,20 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
         let k = format!("mix/k-{i:03}");
         if i % 3 != 0 {
             let b = format!("main-{i:03}");
-            put_br(&fo, &k, b.as_bytes(), b"base", None);
+            put_br(&branched, &k, b.as_bytes(), b"base", None);
             want.insert(k.clone(), (b"base".to_vec(), b.len() as u64));
         }
         if i % 3 == 0 {
             let b = format!("new-{i:03}");
-            put_br(&fo, &k, b.as_bytes(), b"new", Some(&feat));
+            put_br(&branched, &k, b.as_bytes(), b"new", Some(&feat));
             want.insert(k, (b"new".to_vec(), b.len() as u64));
         } else if i % 6 == 1 {
             let b = format!("ovr-payload-{i:03}");
-            put_br(&fo, &k, b.as_bytes(), b"ovr", Some(&feat));
+            put_br(&branched, &k, b.as_bytes(), b"ovr", Some(&feat));
             want.insert(k, (b"ovr".to_vec(), b.len() as u64));
         } else if i % 6 == 4 {
-            fo.delete_object_branch(DATASET, &k, ObjectCondition::Any, Some(&feat))
+            branched
+                .delete_object_branch(DATASET, &k, ObjectCondition::Any, Some(&feat))
                 .unwrap();
             want.remove(&k);
         }
@@ -415,13 +422,14 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     let mut edge = BTreeMap::new();
     for i in 0..5usize {
         let k = format!("edge/k-{i:02}");
-        put_br(&fo, &k, b"v", b"e", Some(&feat));
+        put_br(&branched, &k, b"v", b"e", Some(&feat));
         edge.insert(k, (b"e".to_vec(), 1));
     }
     for i in 5..9usize {
         let k = format!("edge/k-{i:02}");
-        put_br(&fo, &k, b"b", b"b", None);
-        fo.delete_object_branch(DATASET, &k, ObjectCondition::Any, Some(&feat))
+        put_br(&branched, &k, b"b", b"b", None);
+        branched
+            .delete_object_branch(DATASET, &k, ObjectCondition::Any, Some(&feat))
             .unwrap();
     }
     let ex = branched

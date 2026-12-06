@@ -40,14 +40,6 @@ fn error(scope: &Scope, e: Error) -> FsError {
     }
 }
 
-fn dir_resource_path(p: &str) -> String {
-    if p.is_empty() {
-        String::new()
-    } else {
-        format!("{p}/")
-    }
-}
-
 struct DirStreamState {
     fs: Files,
     directory: String,
@@ -71,7 +63,10 @@ impl DirStreamState {
 
     fn take_visible_entry(&mut self) -> Option<Box<dyn DavDirEntry>> {
         for node in self.pending.by_ref() {
-            if node.kind == "symlink" || node.name.chars().any(char::is_control) {
+            let kind = FileKind::of(&node);
+            if matches!(kind, FileKind::Symlink | FileKind::Other)
+                || node.name.chars().any(char::is_control)
+            {
                 continue;
             }
             let child = if self.directory.is_empty() {
@@ -79,10 +74,11 @@ impl DirStreamState {
             } else {
                 format!("{}/{}", self.directory, node.name)
             };
-            let is_dir = node.kind == "directory";
-            let resource = if is_dir { format!("{child}/") } else { child };
-            let action = if is_dir { "list" } else { "get" };
-            if self.fs.0.allowed(&resource, action) {
+            if self
+                .fs
+                .0
+                .allowed(&kind.resource_path(&child), kind.read_action())
+            {
                 return Some(Box::new(Entry(node, self.fs.0.binding().id.clone())));
             }
         }
@@ -223,11 +219,7 @@ impl Files {
 
     async fn load_metadata(&self, p: String) -> FsResult<Box<dyn DavMetaData>> {
         let node = self.node(&p).await?;
-        let object = if node.kind == "directory" {
-            dir_resource_path(&p)
-        } else {
-            p.clone()
-        };
+        let object = FileKind::of(&node).resource_path(&p);
         let permitted = ["get", "put", "delete", "mkdir"]
             .iter()
             .any(|action| self.0.allowed(&p, action))
@@ -242,7 +234,7 @@ impl Files {
         if self.deferred_destination(&p) || self.0.is_collection_copy_done(&p) {
             return Ok(Box::pin(stream::empty()));
         }
-        self.require(&dir_resource_path(&p), "list")?;
+        self.require(&FileKind::Directory.resource_path(&p), "list")?;
         let state = DirStreamState::new(self.clone(), p);
         Ok(Box::pin(stream::try_unfold(
             state,
@@ -286,7 +278,7 @@ impl Files {
             return Err(FsError::Forbidden);
         }
         let mut node = self.node(&p).await?;
-        if node.kind == "directory" {
+        if FileKind::of(&node).is_dir() {
             node = self.stat_fresh(p.clone()).await?;
         }
         let scope = self.0.clone();
@@ -308,7 +300,7 @@ impl Files {
         self.require(&to, "put")?;
         let node = self.node(&from).await?;
         let target_version = self.0.operation().target_version_for(&to);
-        let collection_epoch = if moving && node.kind == "directory" {
+        let collection_epoch = if moving && FileKind::of(&node).is_dir() {
             Some(
                 self.0
                     .operation()

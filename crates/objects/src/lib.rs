@@ -15,7 +15,6 @@ pub use branch::{
 
 use contracts::{
     BlobPort, NamespacePort, ObjectPublication, ObjectService,
-    branch::BranchSelector,
     files::{FileAttributes, FileKind},
 };
 use filesystem::FileSystem;
@@ -198,99 +197,6 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         self.filesystem
             .rename(source_parent, source_name, target_parent, target_name)
             .map_err(object_error)
-    }
-}
-
-impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'static>
-    FileObjects<M, B>
-{
-    fn branch_service(self: &Arc<Self>) -> Result<BranchedObjectService> {
-        let store = self.branch_store.as_ref().ok_or_else(|| {
-            Error::InvalidArgument("FileObjects has no ObjectBranchStore attached".into())
-        })?;
-        Ok(BranchedObjectService::new(
-            Arc::clone(self) as Arc<dyn ObjectService>,
-            Arc::clone(store),
-        ))
-    }
-
-    pub fn head_object_branch(
-        self: &Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        selector: Option<&BranchSelector>,
-    ) -> Result<ObjectInfo> {
-        if is_main_latest_selector(selector) {
-            return self.head_object(dataset, key);
-        }
-        self.branch_service()?
-            .head_object_branch(dataset, key, selector)
-    }
-
-    pub fn put_object_branch(
-        self: &Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
-        selector: Option<&BranchSelector>,
-    ) -> Result<ObjectInfo> {
-        if is_main_latest_selector(selector) {
-            return self.put_object(dataset, key, input, condition, application_metadata);
-        }
-        self.branch_service()?.put_object_branch(
-            dataset,
-            key,
-            input,
-            condition,
-            application_metadata,
-            selector,
-        )
-    }
-
-    pub fn get_range_branch(
-        self: &Arc<Self>,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-        selector: Option<&BranchSelector>,
-    ) -> Result<()> {
-        if is_main_latest_selector(selector) {
-            return self.get_range(object, offset, length, output);
-        }
-        self.branch_service()?
-            .get_range_branch(object, offset, length, output, selector)
-    }
-
-    pub fn delete_object_branch(
-        self: &Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-        selector: Option<&BranchSelector>,
-    ) -> Result<()> {
-        if is_main_latest_selector(selector) {
-            return self.delete_object(dataset, key, condition);
-        }
-        self.branch_service()?
-            .delete_object_branch(dataset, key, condition, selector)
-    }
-
-    pub fn list_objects_branch(
-        self: &Arc<Self>,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-        selector: Option<&BranchSelector>,
-    ) -> Result<ObjectPage> {
-        if is_main_latest_selector(selector) {
-            return self.list_objects(dataset, prefix, after, limit);
-        }
-        self.branch_service()?
-            .list_objects_branch(dataset, prefix, after, limit, selector)
     }
 }
 

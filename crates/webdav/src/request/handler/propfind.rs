@@ -1,6 +1,6 @@
 //! WebDAV head validation, source authorization, and `/dav` root `OPTIONS`/`PROPFIND` responses.
 
-use crate::{Context, State, request::path, response};
+use crate::{Context, FileKind, State, request::path, response};
 use auth::user::storage::Node;
 use bytes::Bytes;
 use hyper::{Request, body::Incoming};
@@ -58,35 +58,26 @@ pub(super) fn authorize_source_request(
     node: Option<&Node>,
     headers: &http::HeaderMap,
 ) -> Option<auth::webdav::Reply> {
-    let directory = node.is_some_and(|n| n.kind == "directory");
-    let path_action = if directory && !path.is_empty() {
-        format!("{path}/")
-    } else {
-        path.to_owned()
-    };
+    let source_kind = FileKind::of_opt(node);
+    let directory = source_kind.is_some_and(FileKind::is_dir);
     let action = match method {
         "GET" | "HEAD" => "get",
-        "PROPFIND" => {
-            if directory {
-                "list"
-            } else {
-                "get"
-            }
-        }
+        "PROPFIND" => source_kind.unwrap_or(FileKind::File).read_action(),
         "OPTIONS" => "share",
         "MKCOL" => "mkdir",
         "DELETE" | "MOVE" => "delete",
         "COPY" => "get",
         _ => "put",
     };
-    if !auth.permissions.allows(
-        share,
-        if action == "list" { &path_action } else { path },
-        action,
-    ) {
+    let auth_path = if action == "list" {
+        FileKind::Directory.resource_path(path)
+    } else {
+        path.to_owned()
+    };
+    if !auth.permissions.allows(share, &auth_path, action) {
         return Some(response(403, "resource access denied"));
     }
-    if node.is_some_and(|n| n.kind == "symlink") {
+    if source_kind.is_some_and(FileKind::is_symlink) {
         return Some(response(403, "symlinks are not exposed over DAV"));
     }
     if path.is_empty() && matches!(method, "PUT" | "DELETE" | "MOVE" | "MKCOL" | "COPY") {

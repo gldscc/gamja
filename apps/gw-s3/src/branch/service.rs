@@ -3,7 +3,7 @@
 
 use contracts::{
     ObjectPublication, ObjectService,
-    branch::{BRANCH_ENVELOPE_PREFIX, BranchSelector, MAIN_BRANCH},
+    branch::{BRANCH_ENVELOPE_PREFIX, BranchSelector},
     puts::{PutPreparation, VerifiedBufferedPut},
     shard::ReadReply,
 };
@@ -14,33 +14,6 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-
-pub(super) fn encode_branch_key_envelope(selector: &BranchSelector, key: &str) -> Result<String> {
-    selector.validate()?;
-    if key.contains('\x1e') {
-        return Err(Error::InvalidArgument(
-            "object key must not contain control separator".into(),
-        ));
-    }
-    let branch = selector.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
-    let as_of = selector
-        .as_of_ms
-        .map(|ts| ts.to_string())
-        .unwrap_or_default();
-    Ok(format!(
-        "{BRANCH_ENVELOPE_PREFIX}{branch}\x1e{as_of}\x1e{key}"
-    ))
-}
-
-pub(super) fn strip_branch_prefix<'a>(raw_key: &'a str, selector: &BranchSelector) -> &'a str {
-    let branch = selector.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
-    let as_of = selector
-        .as_of_ms
-        .map(|ts| ts.to_string())
-        .unwrap_or_default();
-    let expected = format!("{BRANCH_ENVELOPE_PREFIX}{branch}\x1e{as_of}\x1e");
-    raw_key.strip_prefix(&expected).unwrap_or(raw_key)
-}
 
 fn active_selector() -> Option<Arc<BranchSelector>> {
     s3::current_request_scope::<BranchSelector>().filter(|sel| !sel.is_main_latest())
@@ -75,7 +48,7 @@ impl BranchingObjectService {
             return run(key);
         };
         reject_if_as_of(&sel)?;
-        let env_key = encode_branch_key_envelope(&sel, key)?;
+        let env_key = sel.encode_envelope(key)?;
         let mut info = run(&env_key)?;
         info.key = key.to_owned();
         Ok(info)
@@ -95,7 +68,7 @@ impl ObjectService for BranchingObjectService {
         let Some(sel) = active_selector() else {
             return self.inner.open_read(dataset, key);
         };
-        let env_key = match encode_branch_key_envelope(&sel, key) {
+        let env_key = match sel.encode_envelope(key) {
             Ok(k) => k,
             Err(err) => return Some(Err(err)),
         };
@@ -111,7 +84,7 @@ impl ObjectService for BranchingObjectService {
         let Some(sel) = active_selector() else {
             return self.inner.head_object(dataset, key);
         };
-        let env_key = encode_branch_key_envelope(&sel, key)?;
+        let env_key = sel.encode_envelope(key)?;
         let mut info = self.inner.head_object(dataset, &env_key)?;
         info.key = key.to_owned();
         Ok(info)
@@ -141,7 +114,7 @@ impl ObjectService for BranchingObjectService {
             return Arc::clone(&self.inner).prepare_put(dataset, key, bytes);
         };
         reject_if_as_of(&sel)?;
-        let _ = encode_branch_key_envelope(&sel, key)?;
+        let _ = sel.encode_envelope(key)?;
         Ok(None)
     }
 
@@ -187,7 +160,7 @@ impl ObjectService for BranchingObjectService {
             return self.inner.get_range(object, offset, length, output);
         }
         let mut encoded = object.clone();
-        encoded.key = encode_branch_key_envelope(&sel, &object.key)?;
+        encoded.key = sel.encode_envelope(&object.key)?;
         self.inner.get_range(&encoded, offset, length, output)
     }
 
@@ -201,7 +174,7 @@ impl ObjectService for BranchingObjectService {
             return self.inner.delete_object(dataset, key, condition);
         };
         reject_if_as_of(&sel)?;
-        let env_key = encode_branch_key_envelope(&sel, key)?;
+        let env_key = sel.encode_envelope(key)?;
         self.inner.delete_object(dataset, &env_key, condition)
     }
 
@@ -215,18 +188,18 @@ impl ObjectService for BranchingObjectService {
         let Some(sel) = active_selector() else {
             return self.inner.list_objects(dataset, prefix, after, limit);
         };
-        let env_prefix = encode_branch_key_envelope(&sel, prefix)?;
+        let env_prefix = sel.encode_envelope(prefix)?;
         let env_after = after
-            .map(|cursor| encode_branch_key_envelope(&sel, cursor))
+            .map(|cursor| sel.encode_envelope(cursor))
             .transpose()?;
         let mut page =
             self.inner
                 .list_objects(dataset, &env_prefix, env_after.as_deref(), limit)?;
         for obj in &mut page.objects {
-            obj.key = strip_branch_prefix(&obj.key, &sel).to_owned();
+            obj.key = sel.strip_envelope_prefix(&obj.key).to_owned();
         }
         if let Some(cursor) = page.next_cursor.as_mut() {
-            *cursor = strip_branch_prefix(cursor, &sel).to_owned();
+            *cursor = sel.strip_envelope_prefix(cursor).to_owned();
         }
         Ok(page)
     }
@@ -236,8 +209,8 @@ impl ObjectService for BranchingObjectService {
             return self.inner.rename_object(dataset, source, destination);
         };
         reject_if_as_of(&sel)?;
-        let env_src = encode_branch_key_envelope(&sel, source)?;
-        let env_dst = encode_branch_key_envelope(&sel, destination)?;
+        let env_src = sel.encode_envelope(source)?;
+        let env_dst = sel.encode_envelope(destination)?;
         self.inner.rename_object(dataset, &env_src, &env_dst)
     }
 }
@@ -251,7 +224,7 @@ impl ObjectPublication for BranchingObjectService {
             return pub_svc.lookup_publication(request);
         };
         let mut encoded = request.clone();
-        encoded.key = encode_branch_key_envelope(&sel, &request.key)?;
+        encoded.key = sel.encode_envelope(&request.key)?;
         let mut found = pub_svc.lookup_publication(&encoded)?;
         if let Some(info) = found.as_mut() {
             info.key = request.key.clone();
@@ -272,7 +245,7 @@ impl ObjectPublication for BranchingObjectService {
         };
         reject_if_as_of(&sel)?;
         let mut encoded = request.clone();
-        encoded.key = encode_branch_key_envelope(&sel, &request.key)?;
+        encoded.key = sel.encode_envelope(&request.key)?;
         let mut info = pub_svc.put_object_once(&encoded, input)?;
         info.key = request.key.clone();
         Ok(info)

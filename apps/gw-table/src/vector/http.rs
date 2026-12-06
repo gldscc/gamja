@@ -1,25 +1,26 @@
 //! Vector search and compaction HTTP adapters (`GamjaVector_20260101.*` and `POST /v1/tables/{table}/vectors/query`).
 
-use super::pushdown::{
-    PushdownStats, canonical_key_bytes, hydrate_missing_items, scatter_gather_partitions,
+use super::{
+    pipeline::{QueryPlan, VectorSearchPipeline, apply_hydrated_hits},
+    pushdown::PushdownStats,
 };
 use crate::{
-    admission::{TableAdmissionController, read_cost_rcu},
+    admission::TableAdmissionController,
+    branch::TableBranchPort,
     coordinator_2pc::PartitionExecutor,
     dynamo::{
         decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector, encode_item,
         encode_key,
     },
-    error::{DynamoError, DynamoErrorMapper},
+    error::DynamoError,
 };
-use contracts::table::is_partition_moved_error;
 use contracts::table::{
-    AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, FilterExpr, KeyScalar,
-    PartitionId, TableId, TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchHit,
-    VectorSearchPort,
+    AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, FilterExpr, Item,
+    KeyScalar, PartitionId, TableBranchContext, TableId, TableKey, TableSchema, VectorQueryReq,
+    VectorQueryResp, VectorSearchHit, VectorSearchPort,
 };
 use serde_json::{Map, Value};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// Port exposing vector search + optional controller-backed compaction.
 pub trait VectorGatewayBackend: Send + Sync {
@@ -46,26 +47,14 @@ pub fn handle_rest_vector_query(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
-    let schema = executor.resolve_schema(table_name)?;
-    let req = decode_vector_query_req(body, &schema)?;
-    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
-    admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = match &branch_ctx {
-        Some(ctx) => crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
-            .vector_query_branch(&req, ctx)?,
-        None => execute_vector_query(&req, &schema, executor, vector_backend)?,
-    };
-
-    let hits: Vec<Value> = resp
-        .hits
-        .iter()
-        .map(|h| encode_vector_hit(h, &schema, false))
-        .collect();
-    Ok(serde_json::json!({
-        "hits": hits,
-        "probed_lists": resp.probed_lists,
-    }))
+    VectorSearchPipeline::<DensePlan>::dispatch_http(
+        Some(table_name),
+        body,
+        executor,
+        vector_backend,
+        admission,
+        false,
+    )
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors`.
@@ -75,27 +64,14 @@ pub fn handle_target_query_vectors(
     vector_backend: &dyn VectorGatewayBackend,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
-    let table_name = crate::mapper::require_table_name(body)?;
-    let schema = executor.resolve_schema(table_name)?;
-    let req = decode_vector_query_req(body, &schema)?;
-    let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
-    admission.admit_read(schema.id, schema.throughput, rcu)?;
-    let resp = match &branch_ctx {
-        Some(ctx) => crate::branch::ensure_branch_port(vector_backend.branch_vector_port())?
-            .vector_query_branch(&req, ctx)?,
-        None => execute_vector_query(&req, &schema, executor, vector_backend)?,
-    };
-
-    let hits: Vec<Value> = resp
-        .hits
-        .iter()
-        .map(|h| encode_vector_hit(h, &schema, true))
-        .collect();
-    Ok(serde_json::json!({
-        "Hits": hits,
-        "ProbedLists": resp.probed_lists,
-    }))
+    VectorSearchPipeline::<DensePlan>::dispatch_http(
+        None,
+        body,
+        executor,
+        vector_backend,
+        admission,
+        true,
+    )
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.CompactVectors`.
@@ -131,125 +107,136 @@ pub fn handle_target_compact_vectors(
     }))
 }
 
-fn execute_vector_query(
-    req: &VectorQueryReq,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<VectorQueryResp, DynamoError> {
-    let (resp, _) = execute_vector_query_with_stats(req, schema, executor, vector_backend)?;
-    Ok(resp)
+struct DensePlan;
+
+impl QueryPlan for DensePlan {
+    type Req = VectorQueryReq;
+    type Resp = VectorQueryResp;
+
+    fn decode(
+        body: &Value,
+        schema: &TableSchema,
+    ) -> Result<(Self::Req, Option<AttributeValue>), DynamoError> {
+        Ok((decode_vector_query_req(body, schema)?, None))
+    }
+
+    fn pk_hint<'a>(
+        req: &'a Self::Req,
+        _decoded_hint: Option<&'a AttributeValue>,
+    ) -> Option<&'a AttributeValue> {
+        req.partition_key.as_ref()
+    }
+
+    fn top_k(req: &Self::Req) -> usize {
+        req.top_k
+    }
+
+    fn consistent_read(req: &Self::Req) -> bool {
+        req.consistent_read
+    }
+
+    fn include_item(req: &Self::Req) -> bool {
+        req.include_item
+    }
+
+    fn strip_attr<'a>(req: &Self::Req, schema: &'a TableSchema) -> Option<&'a str> {
+        if req.include_vector {
+            None
+        } else {
+            schema
+                .vector_indexes
+                .iter()
+                .find(|v| v.name == req.index_name)
+                .map(|v| v.vector_attr.as_str())
+        }
+    }
+
+    fn set_include_item(req: &mut Self::Req, include_item: bool) {
+        req.include_item = include_item;
+    }
+
+    fn execute_branch(
+        port: &dyn TableBranchPort,
+        req: &Self::Req,
+        ctx: &TableBranchContext,
+    ) -> Result<Self::Resp, DynamoError> {
+        port.vector_query_branch(req, ctx)
+    }
+
+    fn execute_partition(
+        port: &dyn VectorSearchPort,
+        req: &Self::Req,
+    ) -> model::Result<Self::Resp> {
+        port.vector_query(req)
+    }
+
+    fn merge(req: &Self::Req, resps: Vec<Self::Resp>) -> (Self::Resp, usize) {
+        let (hits, probed_lists, local_topk_merged) = merge_partition_vector_hits(resps, req.top_k);
+        (VectorQueryResp { hits, probed_lists }, local_topk_merged)
+    }
+
+    fn hit_count(resp: &Self::Resp) -> usize {
+        resp.hits.len()
+    }
+
+    fn hydrated_count(resp: &Self::Resp) -> usize {
+        resp.hits.iter().filter(|h| h.item.is_some()).count()
+    }
+
+    fn missing_keys(resp: &Self::Resp) -> Vec<TableKey> {
+        resp.hits
+            .iter()
+            .filter(|h| h.item.is_none())
+            .map(|h| h.key.clone())
+            .collect()
+    }
+
+    fn apply_hydrated(
+        resp: &mut Self::Resp,
+        hydrated: &mut HashMap<Vec<u8>, Item>,
+    ) -> Result<usize, DynamoError> {
+        apply_hydrated_hits(&mut resp.hits, |h| &h.key, |h| &mut h.item, hydrated)
+    }
+
+    fn encode(
+        resp: &Self::Resp,
+        schema: &TableSchema,
+        pascal_case: bool,
+        _pushdown: &PushdownStats,
+    ) -> Value {
+        let hits: Vec<Value> = resp
+            .hits
+            .iter()
+            .map(|h| encode_vector_hit(h, schema, pascal_case))
+            .collect();
+        if pascal_case {
+            serde_json::json!({
+                "Hits": hits,
+                "ProbedLists": resp.probed_lists,
+            })
+        } else {
+            serde_json::json!({
+                "hits": hits,
+                "probed_lists": resp.probed_lists,
+            })
+        }
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn execute_vector_query_with_stats(
     req: &VectorQueryReq,
     schema: &TableSchema,
     executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
 ) -> Result<(VectorQueryResp, PushdownStats), DynamoError> {
-    if let Some(pk_attr) = &req.partition_key {
-        return execute_partition_routed_vector_query(
-            pk_attr,
-            req,
-            schema,
-            executor,
-            vector_backend,
-        );
-    }
-
-    let dir = executor.directory(schema.id)?;
-    if dir.partitions.len() <= 1 {
-        let first_id = dir.partitions.first().map(|p| p.id);
-        return execute_single_partition_vector_query(req, schema, first_id, vector_backend);
-    }
-
-    // Parallel agent-side pushdown: request non-hydrated O(K) hits, merge globally,
-    // and hydrate at most the final global <= top_k winners when include_item=true.
-    let effective_req = if req.include_item {
-        VectorQueryReq {
-            include_item: false,
-            ..req.clone()
-        }
-    } else {
-        req.clone()
-    };
-    let per_partition =
-        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, move |port| {
-            port.vector_query(&effective_req)
-        })?;
-
-    let (mut all_hits, total_probed, local_topk_merged) =
-        merge_partition_vector_hits(per_partition, req.top_k);
-    let hydrated_items = hydrate_vector_hits_if_needed(req, schema, executor, &mut all_hits)?;
-
-    let stats = PushdownStats {
-        pushdown_partitions: dir.partitions.len(),
-        local_topk_merged,
-        hydrated_items,
-    };
-    Ok((
-        VectorQueryResp {
-            hits: all_hits,
-            probed_lists: total_probed,
-        },
-        stats,
-    ))
-}
-
-fn execute_partition_routed_vector_query(
-    pk_attr: &AttributeValue,
-    req: &VectorQueryReq,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<(VectorQueryResp, PushdownStats), DynamoError> {
-    let scalar = pk_attr
-        .as_key_scalar(schema.key_schema.partition_key.kind)
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let pk_bytes = scalar
-        .encode_order_key()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
-    let range = executor.route_key(schema.id, &pk_bytes)?;
-    let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
-    let resp = match port.vector_query(req) {
-        Ok(resp) => resp,
-        Err(err) if is_partition_moved_error(&err) => {
-            let _ = executor.refresh_directory(schema.id)?;
-            let fresh = executor.route_key(schema.id, &pk_bytes)?;
-            let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;
-            fresh_port
-                .vector_query(req)
-                .map_err(DynamoErrorMapper::from_model_error)?
-        }
-        Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
-    };
-    let stats = PushdownStats {
-        pushdown_partitions: 1,
-        local_topk_merged: resp.hits.len(),
-        hydrated_items: resp.hits.iter().filter(|h| h.item.is_some()).count(),
-    };
-    Ok((resp, stats))
-}
-
-fn execute_single_partition_vector_query(
-    req: &VectorQueryReq,
-    schema: &TableSchema,
-    first_partition: Option<PartitionId>,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<(VectorQueryResp, PushdownStats), DynamoError> {
-    let port = match first_partition {
-        Some(id) => vector_backend.vector_port_for_partition(schema.id, id)?,
-        None => vector_backend.primary_vector_port()?,
-    };
-    let resp = port
-        .vector_query(req)
-        .map_err(DynamoErrorMapper::from_model_error)?;
-    let stats = PushdownStats {
-        pushdown_partitions: 1,
-        local_topk_merged: resp.hits.len(),
-        hydrated_items: resp.hits.iter().filter(|h| h.item.is_some()).count(),
-    };
-    Ok((resp, stats))
+    VectorSearchPipeline::<DensePlan>::execute_with_stats(
+        req,
+        req.partition_key.as_ref(),
+        schema,
+        executor,
+        vector_backend,
+    )
 }
 
 fn merge_partition_vector_hits(
@@ -281,52 +268,6 @@ fn merge_partition_vector_hits(
     });
     all_hits.truncate(top_k);
     (all_hits, total_probed, local_topk_merged)
-}
-
-fn hydrate_vector_hits_if_needed(
-    req: &VectorQueryReq,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    all_hits: &mut [VectorSearchHit],
-) -> Result<usize, DynamoError> {
-    if !req.include_item {
-        return Ok(0);
-    }
-    let missing_keys: Vec<_> = all_hits
-        .iter()
-        .filter(|h| h.item.is_none())
-        .map(|h| h.key.clone())
-        .collect();
-    if missing_keys.is_empty() {
-        return Ok(0);
-    }
-    let strip_attr = if req.include_vector {
-        None
-    } else {
-        schema
-            .vector_indexes
-            .iter()
-            .find(|v| v.name == req.index_name)
-            .map(|v| v.vector_attr.as_str())
-    };
-    let mut hydrated = hydrate_missing_items(
-        schema,
-        &missing_keys,
-        req.consistent_read,
-        strip_attr,
-        executor,
-    )?;
-    let mut hydrated_items = 0usize;
-    for hit in all_hits {
-        if hit.item.is_none()
-            && let Ok(comp) = canonical_key_bytes(&hit.key)
-            && let Some(item) = hydrated.remove(&comp)
-        {
-            hit.item = Some(item);
-            hydrated_items += 1;
-        }
-    }
-    Ok(hydrated_items)
 }
 
 pub fn decode_vector_query_req(

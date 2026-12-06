@@ -3,9 +3,13 @@
 mod batch;
 mod item;
 mod scan;
+mod specs;
 mod transact;
 mod transact_get;
 
+pub use specs::TABLE_OP_SPECS;
+
+use crate::error::DynamoErrorCode;
 use crate::{
     admission::TableAdmissionController,
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
@@ -14,16 +18,12 @@ use crate::{
         encode_table_description,
     },
     error::{DynamoError, DynamoErrorMapper},
-    vector::{
-        VectorGatewayBackend, handle_target_compact_vectors, handle_target_hybrid_search,
-        handle_target_multivec_search, handle_target_query_vectors,
-    },
+    vector::VectorGatewayBackend,
 };
-use contracts::{
-    iam_actions::{dynamodb as ddb_act, gamjavector as vec_act},
-    table::{ConditionExpr, TableId, TablePort, is_partition_moved_error},
-};
+use contracts::table::{ConditionExpr, TableId, TablePort, TableSchema, is_partition_moved_error};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
     ListTablesRequest,
@@ -52,184 +52,90 @@ pub enum TableScope {
     TransactWriteItems,
 }
 
+/// Read vs write access classification for a DynamoDB / Vector operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    Read,
+    Write,
+}
+
+impl AccessMode {
+    pub const fn is_write(self) -> bool {
+        matches!(self, Self::Write)
+    }
+}
+
+/// Shared execution dependencies bundled for [`TableOpSpec::dispatch`].
+pub struct DispatchContext<'a> {
+    pub control: &'a dyn TableControlPlane,
+    pub executor: &'a dyn PartitionExecutor,
+    pub vector_backend: &'a dyn VectorGatewayBackend,
+    pub coordinator: &'a TransactCoordinator,
+    pub admission: &'a TableAdmissionController,
+}
+
 /// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetOp {
-    CreateTable,
-    DescribeTable,
-    ListTables,
-    DeleteTable,
-    PutItem,
-    GetItem,
-    UpdateItem,
-    DeleteItem,
-    Query,
-    Scan,
-    BatchGetItem,
-    BatchWriteItem,
-    TransactGetItems,
-    TransactWriteItems,
-    QueryVectors,
-    CompactVectors,
-    HybridSearch,
-    MultiVectorSearch,
+    CreateTable = 0,
+    DescribeTable = 1,
+    ListTables = 2,
+    DeleteTable = 3,
+    PutItem = 4,
+    GetItem = 5,
+    UpdateItem = 6,
+    DeleteItem = 7,
+    Query = 8,
+    Scan = 9,
+    BatchGetItem = 10,
+    BatchWriteItem = 11,
+    TransactGetItems = 12,
+    TransactWriteItems = 13,
+    QueryVectors = 14,
+    CompactVectors = 15,
+    HybridSearch = 16,
+    MultiVectorSearch = 17,
 }
 
-/// Canonical operation metadata and single table extraction authority for `gw-table`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl TargetOp {
+    pub const COUNT: usize = 18;
+}
+
+/// Canonical operation metadata, validation, key extraction, and dispatch descriptor (`TableOpSpec`).
+#[derive(Clone, Copy)]
 pub struct TargetSpec {
     pub op: TargetOp,
+    pub targets: &'static [&'static str],
     pub iam_action: &'static str,
-    pub is_write: bool,
+    pub access_mode: AccessMode,
     pub table_scope: TableScope,
+    pub max_item_bytes: Option<usize>,
+    pub validate_items: fn(&Value, usize) -> Result<(), DynamoError>,
+    pub leading_keys: fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>),
+    pub dispatch: fn(&DispatchContext<'_>, &Value) -> Result<Value, DynamoError>,
 }
 
+/// Canonical alias for the unified `TableOpSpec` descriptor registry entry.
+pub type TableOpSpec = TargetSpec;
+
 impl TargetSpec {
-    /// Parse an `X-Amz-Target` header into its canonical [`TargetSpec`].
-    pub fn parse(target: &str) -> Result<Self, DynamoError> {
-        match target {
-            "DynamoDB_20120810.CreateTable" => Ok(Self::for_op(TargetOp::CreateTable)),
-            "DynamoDB_20120810.DescribeTable" => Ok(Self::for_op(TargetOp::DescribeTable)),
-            "DynamoDB_20120810.ListTables" => Ok(Self::for_op(TargetOp::ListTables)),
-            "DynamoDB_20120810.DeleteTable" => Ok(Self::for_op(TargetOp::DeleteTable)),
-            "DynamoDB_20120810.PutItem" => Ok(Self::for_op(TargetOp::PutItem)),
-            "DynamoDB_20120810.GetItem" => Ok(Self::for_op(TargetOp::GetItem)),
-            "DynamoDB_20120810.UpdateItem" => Ok(Self::for_op(TargetOp::UpdateItem)),
-            "DynamoDB_20120810.DeleteItem" => Ok(Self::for_op(TargetOp::DeleteItem)),
-            "DynamoDB_20120810.Query" => Ok(Self::for_op(TargetOp::Query)),
-            "DynamoDB_20120810.Scan" => Ok(Self::for_op(TargetOp::Scan)),
-            "DynamoDB_20120810.BatchGetItem" => Ok(Self::for_op(TargetOp::BatchGetItem)),
-            "DynamoDB_20120810.BatchWriteItem" => Ok(Self::for_op(TargetOp::BatchWriteItem)),
-            "DynamoDB_20120810.TransactGetItems" => Ok(Self::for_op(TargetOp::TransactGetItems)),
-            "DynamoDB_20120810.TransactWriteItems" => {
-                Ok(Self::for_op(TargetOp::TransactWriteItems))
-            }
-            "GamjaVector_20260101.QueryVectors" => Ok(Self::for_op(TargetOp::QueryVectors)),
-            "GamjaVector_20260101.CompactVectors" => Ok(Self::for_op(TargetOp::CompactVectors)),
-            "GamjaVector_20260101.HybridSearch" | "GamjaVector_20250101.HybridSearch" => {
-                Ok(Self::for_op(TargetOp::HybridSearch))
-            }
-            "GamjaVector_20260101.MultiVectorSearch" | "GamjaVector_20250101.MultiVectorSearch" => {
-                Ok(Self::for_op(TargetOp::MultiVectorSearch))
-            }
-            other => Err(DynamoError::validation(format!(
-                "unsupported X-Amz-Target '{other}'"
-            ))),
-        }
+    /// Parse a strict PascalCase `X-Amz-Target` header against [`TABLE_OP_SPECS`].
+    pub fn parse(target: &str) -> Result<&'static Self, DynamoError> {
+        TABLE_OP_SPECS
+            .iter()
+            .find(|spec| spec.targets.contains(&target))
+            .ok_or_else(|| DynamoError::validation(format!("unsupported X-Amz-Target '{target}'")))
     }
 
-    /// Return the canonical [`TargetSpec`] for a [`TargetOp`].
-    pub const fn for_op(op: TargetOp) -> Self {
-        match op {
-            TargetOp::CreateTable => Self {
-                op,
-                iam_action: ddb_act::CREATE_TABLE,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::DescribeTable => Self {
-                op,
-                iam_action: ddb_act::DESCRIBE_TABLE,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::ListTables => Self {
-                op,
-                iam_action: ddb_act::LIST_TABLES,
-                is_write: false,
-                table_scope: TableScope::None,
-            },
-            TargetOp::DeleteTable => Self {
-                op,
-                iam_action: ddb_act::DELETE_TABLE,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::PutItem => Self {
-                op,
-                iam_action: ddb_act::PUT_ITEM,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::GetItem => Self {
-                op,
-                iam_action: ddb_act::GET_ITEM,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::UpdateItem => Self {
-                op,
-                iam_action: ddb_act::UPDATE_ITEM,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::DeleteItem => Self {
-                op,
-                iam_action: ddb_act::DELETE_ITEM,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::Query => Self {
-                op,
-                iam_action: ddb_act::QUERY,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::Scan => Self {
-                op,
-                iam_action: ddb_act::SCAN,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::BatchGetItem => Self {
-                op,
-                iam_action: ddb_act::BATCH_GET_ITEM,
-                is_write: false,
-                table_scope: TableScope::RequestItems,
-            },
-            TargetOp::BatchWriteItem => Self {
-                op,
-                iam_action: ddb_act::BATCH_WRITE_ITEM,
-                is_write: true,
-                table_scope: TableScope::RequestItems,
-            },
-            TargetOp::TransactGetItems => Self {
-                op,
-                iam_action: ddb_act::TRANSACT_GET_ITEMS,
-                is_write: false,
-                table_scope: TableScope::TransactGetItems,
-            },
-            TargetOp::TransactWriteItems => Self {
-                op,
-                iam_action: ddb_act::TRANSACT_WRITE_ITEMS,
-                is_write: true,
-                table_scope: TableScope::TransactWriteItems,
-            },
-            TargetOp::QueryVectors => Self {
-                op,
-                iam_action: vec_act::QUERY_VECTORS,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::CompactVectors => Self {
-                op,
-                iam_action: vec_act::COMPACT_VECTORS,
-                is_write: true,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::HybridSearch => Self {
-                op,
-                iam_action: vec_act::HYBRID_SEARCH,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-            TargetOp::MultiVectorSearch => Self {
-                op,
-                iam_action: vec_act::MULTI_VECTOR_SEARCH,
-                is_write: false,
-                table_scope: TableScope::SingleTableName,
-            },
-        }
+    /// Return the canonical [`TableOpSpec`] for a [`TargetOp`] in O(1).
+    pub const fn for_op(op: TargetOp) -> &'static Self {
+        &TABLE_OP_SPECS[op as usize]
+    }
+
+    /// Whether this operation mutates state.
+    pub const fn is_write(&self) -> bool {
+        self.access_mode.is_write()
     }
 
     /// Whether authorization requires at least one concrete target table name.
@@ -247,6 +153,31 @@ impl TargetSpec {
             TableScope::TransactWriteItems => extract_transact_write_tables(body),
         }
     }
+
+    /// Enforce operation-level item-size bounds declared in [`TABLE_OP_SPECS`].
+    pub fn validate_item_sizes(&self, body: &Value) -> Result<(), DynamoError> {
+        if let Some(limit) = self.max_item_bytes {
+            (self.validate_items)(body, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Extract `dynamodb:LeadingKeys` partition-key values via the descriptor's extractor.
+    pub fn extract_leading_keys(
+        &self,
+        obj: &Map<String, Value>,
+        table_name: &str,
+        schema: &TableSchema,
+        out: &mut BTreeSet<String>,
+    ) {
+        (self.leading_keys)(obj, table_name, schema, out);
+    }
+
+    /// Validate item sizes and dispatch the operation through its descriptor handler.
+    pub fn execute(&self, ctx: &DispatchContext<'_>, body: &Value) -> Result<Value, DynamoError> {
+        self.validate_item_sizes(body)?;
+        (self.dispatch)(ctx, body)
+    }
 }
 
 /// Pre-parsed target metadata for SigV4 & IAM authorization prior to execution.
@@ -254,9 +185,9 @@ impl TargetSpec {
 pub struct TargetAuthMeta<'a> {
     pub op: TargetOp,
     pub iam_action: &'static str,
+    pub access_mode: AccessMode,
     pub table_names: Vec<&'a str>,
     pub table_scoped: bool,
-    pub is_write: bool,
 }
 
 /// Extract IAM action, referenced table names, and read/write classification from `X-Amz-Target` + JSON.
@@ -275,13 +206,13 @@ pub fn inspect_target_auth<'a>(
     Ok(TargetAuthMeta {
         op: spec.op,
         iam_action: spec.iam_action,
+        access_mode: spec.access_mode,
         table_names,
         table_scoped: spec.is_table_scoped(),
-        is_write: spec.is_write,
     })
 }
 
-/// Dispatch one parsed DynamoDB JSON 1.0 or GamjaVector operation.
+/// Dispatch one parsed DynamoDB JSON 1.0 or GamjaVector operation through [`TABLE_OP_SPECS`].
 pub fn dispatch_target(
     target: &str,
     body: &Value,
@@ -291,37 +222,18 @@ pub fn dispatch_target(
     coordinator: &TransactCoordinator,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    match TargetSpec::parse(target)?.op {
-        TargetOp::CreateTable => handle_create_table(body, control),
-        TargetOp::DescribeTable => handle_describe_table(body, control),
-        TargetOp::ListTables => handle_list_tables(body, control),
-        TargetOp::DeleteTable => handle_delete_table(body, control, admission),
-        TargetOp::PutItem => item::handle_put_item(body, executor, admission),
-        TargetOp::GetItem => item::handle_get_item(body, executor, admission),
-        TargetOp::UpdateItem => item::handle_update_item(body, executor, admission),
-        TargetOp::DeleteItem => item::handle_delete_item(body, executor, admission),
-        TargetOp::Query => item::handle_query(body, executor, admission),
-        TargetOp::Scan => scan::handle_scan(body, executor, admission),
-        TargetOp::BatchGetItem => batch::handle_batch_get(body, executor, admission),
-        TargetOp::BatchWriteItem => batch::handle_batch_write(body, executor, admission),
-        TargetOp::TransactGetItems => transact_get::handle_transact_get(body, executor, admission),
-        TargetOp::TransactWriteItems => {
-            transact::handle_transact_write(body, executor, coordinator, admission)
-        }
-        TargetOp::QueryVectors => {
-            handle_target_query_vectors(body, executor, vector_backend, admission)
-        }
-        TargetOp::CompactVectors => handle_target_compact_vectors(body, executor, vector_backend),
-        TargetOp::HybridSearch => {
-            handle_target_hybrid_search(body, executor, vector_backend, admission)
-        }
-        TargetOp::MultiVectorSearch => {
-            handle_target_multivec_search(body, executor, vector_backend, admission)
-        }
-    }
+    let spec = TargetSpec::parse(target)?;
+    let ctx = DispatchContext {
+        control,
+        executor,
+        vector_backend,
+        coordinator,
+        admission,
+    };
+    spec.execute(&ctx, body)
 }
 
-fn handle_create_table(
+pub(super) fn handle_create_table(
     body: &Value,
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
@@ -337,7 +249,7 @@ fn handle_create_table(
     }))
 }
 
-fn handle_describe_table(
+pub(super) fn handle_describe_table(
     body: &Value,
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
@@ -348,7 +260,10 @@ fn handle_describe_table(
     }))
 }
 
-fn handle_list_tables(body: &Value, control: &dyn TableControlPlane) -> Result<Value, DynamoError> {
+pub(super) fn handle_list_tables(
+    body: &Value,
+    control: &dyn TableControlPlane,
+) -> Result<Value, DynamoError> {
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("ListTables body must be an object"))?;
@@ -372,7 +287,7 @@ fn handle_list_tables(body: &Value, control: &dyn TableControlPlane) -> Result<V
     Ok(out)
 }
 
-fn handle_delete_table(
+pub(super) fn handle_delete_table(
     body: &Value,
     control: &dyn TableControlPlane,
     admission: &TableAdmissionController,
@@ -389,6 +304,38 @@ fn handle_delete_table(
     }))
 }
 
+pub(crate) fn map_table_error(
+    executor: &dyn PartitionExecutor,
+    table_id: TableId,
+    err: model::Error,
+) -> DynamoError {
+    if transport::PooledTableClient::is_schema_stale_error(&err) {
+        executor.invalidate_table(table_id);
+    }
+    DynamoErrorMapper::from_model_error(err)
+}
+
+pub(crate) fn resolve_schema_and_extract<T>(
+    executor: &dyn PartitionExecutor,
+    table_name: &str,
+    extract: impl Fn(&TableSchema) -> Result<T, DynamoError>,
+) -> Result<(Arc<TableSchema>, T), DynamoError> {
+    let schema = executor.resolve_schema(table_name)?;
+    match extract(&schema) {
+        Ok(val) => Ok((schema, val)),
+        Err(err) if err.code == DynamoErrorCode::ValidationException => {
+            if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
+                && fresh.as_ref() != schema.as_ref()
+            {
+                let val = extract(&fresh)?;
+                return Ok((fresh, val));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn exec_for_key<T>(
     executor: &dyn PartitionExecutor,
     table_id: TableId,
@@ -403,9 +350,9 @@ pub(crate) fn exec_for_key<T>(
             let _ = executor.refresh_directory(table_id)?;
             let fresh = executor.route_key(table_id, pk_bytes)?;
             let fresh_port = executor.port_for_partition(table_id, fresh.id)?;
-            op(fresh_port.as_ref()).map_err(DynamoErrorMapper::from_model_error)
+            op(fresh_port.as_ref()).map_err(|e| map_table_error(executor, table_id, e))
         }
-        Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
+        Err(err) => Err(map_table_error(executor, table_id, err)),
     }
 }
 
@@ -680,5 +627,86 @@ mod tests {
                 "expected ValidationException for {target} body={bad}"
             );
         }
+    }
+
+    #[test]
+    fn table_op_specs_registry_is_exhaustive_consistent_and_rejects_snake_case_targets() {
+        use std::collections::HashSet;
+
+        assert_eq!(TABLE_OP_SPECS.len(), TargetOp::COUNT);
+        let mut seen_targets = HashSet::new();
+        for (idx, spec) in TABLE_OP_SPECS.iter().enumerate() {
+            assert_eq!(spec.op as usize, idx);
+            assert_eq!(TableOpSpec::for_op(spec.op).op, spec.op);
+            assert!(!spec.iam_action.is_empty());
+            for &tgt in spec.targets {
+                assert!(
+                    seen_targets.insert(tgt),
+                    "duplicate target string '{tgt}' in TABLE_OP_SPECS"
+                );
+                let parsed = TableOpSpec::parse(tgt).unwrap();
+                assert_eq!(parsed.op, spec.op);
+                assert_eq!(parsed.iam_action, spec.iam_action);
+                assert_eq!(parsed.access_mode, spec.access_mode);
+            }
+        }
+
+        // Reject invalid, unknown, and snake_case target names.
+        for bad_target in [
+            "",
+            "DynamoDB_20120810.put_item",
+            "DynamoDB_20120810.get_item",
+            "DynamoDB_20120810.create_table",
+            "DynamoDB_20120810.batch_write_item",
+            "GamjaVector_20260101.query_vectors",
+            "GamjaVector_20260101.hybrid_search",
+            "GamjaVector_20260101.multi_vector_search",
+            "put_item",
+            "DynamoDB_20120810.UnknownOp",
+        ] {
+            let err = TableOpSpec::parse(bad_target)
+                .err()
+                .expect("bad target must fail");
+            assert_eq!(
+                err.code,
+                DynamoErrorCode::ValidationException,
+                "expected ValidationException for target '{bad_target}'"
+            );
+        }
+
+        // Item-size validation is enforced directly from TableOpSpec::validate_item_sizes.
+        let put_spec = TableOpSpec::for_op(TargetOp::PutItem);
+        assert_eq!(
+            put_spec.max_item_bytes,
+            Some(contracts::table::MAX_ITEM_BYTES)
+        );
+        let oversized = "x".repeat(contracts::table::MAX_ITEM_BYTES + 1);
+        let err = put_spec
+            .validate_item_sizes(&json!({
+                "TableName": "orders",
+                "Item": { "pk": { "S": "k1" }, "big": { "S": oversized } }
+            }))
+            .unwrap_err();
+        assert_eq!(err.code, DynamoErrorCode::ValidationException);
+
+        let batch_spec = TableOpSpec::for_op(TargetOp::BatchWriteItem);
+        assert!(
+            batch_spec
+                .validate_item_sizes(&json!({
+                    "RequestItems": {
+                        "orders": [{ "PutRequest": { "Item": { "pk": { "S": "k1" }, "big": { "S": oversized } } } }]
+                    }
+                }))
+                .is_err()
+        );
+
+        let tx_spec = TableOpSpec::for_op(TargetOp::TransactWriteItems);
+        assert!(
+            tx_spec
+                .validate_item_sizes(&json!({
+                    "TransactItems": [{ "Put": { "TableName": "orders", "Item": { "pk": { "S": "k1" }, "big": { "S": oversized } } } }]
+                }))
+                .is_err()
+        );
     }
 }

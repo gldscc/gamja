@@ -2,6 +2,7 @@
 
 use super::{
     as_obj, encode_attributes_resp, exec_for_key, opt_str, parse_opt_condition, require_table_name,
+    resolve_schema_and_extract,
 };
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
@@ -26,13 +27,14 @@ pub(super) fn handle_put_item(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "PutItem")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
     let item_val = obj
         .get("Item")
         .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?;
     let item = decode_item(item_val)?;
-    let key = TableKey::from_item(&item, &schema.key_schema)
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
+    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
+        TableKey::from_item(&item, &s.key_schema)
+            .map_err(|e| DynamoError::validation(e.to_string()))
+    })?;
     let wcu = write_cost_wcu(estimate_item_bytes(&item));
     admission.admit_write(schema.id, schema.throughput, wcu)?;
 
@@ -61,12 +63,12 @@ pub(super) fn handle_get_item(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "GetItem")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
-    let key = decode_key(
-        obj.get("Key")
-            .ok_or_else(|| DynamoError::validation("GetItem requires Key"))?,
-        &schema.key_schema,
-    )?;
+    let key_val = obj
+        .get("Key")
+        .ok_or_else(|| DynamoError::validation("GetItem requires Key"))?;
+    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
+        decode_key(key_val, &s.key_schema)
+    })?;
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
@@ -107,12 +109,12 @@ pub(super) fn handle_update_item(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "UpdateItem")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
-    let key = decode_key(
-        obj.get("Key")
-            .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?,
-        &schema.key_schema,
-    )?;
+    let key_val = obj
+        .get("Key")
+        .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?;
+    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
+        decode_key(key_val, &s.key_schema)
+    })?;
     admission.admit_write(schema.id, schema.throughput, write_cost_wcu(1024))?;
 
     let update_expr = obj
@@ -170,12 +172,12 @@ pub(super) fn handle_delete_item(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, true)?;
     let obj = as_obj(body, "DeleteItem")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
-    let key = decode_key(
-        obj.get("Key")
-            .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?,
-        &schema.key_schema,
-    )?;
+    let key_val = obj
+        .get("Key")
+        .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?;
+    let (schema, key) = resolve_schema_and_extract(executor, require_table_name(body)?, |s| {
+        decode_key(key_val, &s.key_schema)
+    })?;
     admission.admit_write(schema.id, schema.throughput, write_cost_wcu(1024))?;
     let pk_bytes = key
         .encode_partition_key()
