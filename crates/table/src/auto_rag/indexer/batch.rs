@@ -113,14 +113,20 @@ fn build_chunk_item(
         AttributeValue::S(req.policy.policy_id.clone()),
     );
     item.insert("chunk_index".to_owned(), AttributeValue::N(idx.to_string()));
-    item.insert("chunk_hash".to_owned(), AttributeValue::S(chunk.chunk_hash));
+    item.insert(
+        "chunk_hash".to_owned(),
+        AttributeValue::S(chunk.chunk_hash.as_ref().to_owned()),
+    );
     item.insert(
         "source_chunk_hash".to_owned(),
-        AttributeValue::S(chunk.source_chunk_hash),
+        AttributeValue::S(chunk.source_chunk_hash.as_ref().to_owned()),
     );
-    item.insert(attrs.body_attr.clone(), AttributeValue::S(chunk.text));
+    item.insert(
+        attrs.body_attr.clone(),
+        AttributeValue::S(chunk.text.as_ref().to_owned()),
+    );
     if let (Some((vec_attr, _)), Some(emb)) = (&attrs.vec_attr_dim, chunk.cached_emb) {
-        item.insert(vec_attr.clone(), AttributeValue::V(emb));
+        item.insert(vec_attr.clone(), AttributeValue::V(emb.to_vec()));
     }
     item
 }

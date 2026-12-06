@@ -2,7 +2,10 @@
 
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fence for group commit.
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::Ordering};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use super::KvOp;
 use crate::{
@@ -10,30 +13,65 @@ use crate::{
     transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
 };
 
-pub(super) struct OwnedKvOp {
-    pub(super) key: Arc<[u8]>,
-    pub(super) value: Option<Arc<[u8]>>,
+/// Contiguous byte-arena batch holding all coalesced `KvOp` payloads in a single
+/// `Vec<u8>` buffer alongside compact `(key_len, val_len, is_put)` slice descriptors (`SF-61`).
+#[derive(Default)]
+pub(super) struct ArenaBatch {
+    pub(super) arena: Vec<u8>,
+    pub(super) slices: Vec<(u32, u32, bool)>,
+    pub(super) pending_batches: usize,
 }
 
-impl OwnedKvOp {
-    pub(super) fn from_op(op: KvOp<'_>) -> Self {
-        match op {
-            KvOp::Put(key, value) => Self {
-                key: Arc::from(key),
-                value: Some(Arc::from(value)),
-            },
-            KvOp::Delete(key) => Self {
-                key: Arc::from(key),
-                value: None,
-            },
-        }
+impl ArenaBatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.slices.is_empty()
     }
 
-    pub(super) fn as_op(&self) -> KvOp<'_> {
-        match &self.value {
-            Some(value) => KvOp::Put(&self.key, value),
-            None => KvOp::Delete(&self.key),
+    pub(super) fn op_count(&self) -> usize {
+        self.slices.len()
+    }
+
+    pub(super) fn push_ops(&mut self, ops: &[KvOp<'_>]) -> Result<()> {
+        self.slices.reserve(ops.len());
+        let additional: usize = ops
+            .iter()
+            .map(|op| op.key().len() + op.value().map_or(0, <[u8]>::len))
+            .sum();
+        self.arena.reserve(additional);
+        for &op in ops {
+            let key = op.key();
+            let key_len = u32::try_from(key.len())
+                .map_err(|_| Error::InvalidArgument("kv key exceeds u32".into()))?;
+            self.arena.extend_from_slice(key);
+            match op.value() {
+                Some(value) => {
+                    let val_len = u32::try_from(value.len())
+                        .map_err(|_| Error::InvalidArgument("kv value exceeds u32".into()))?;
+                    self.arena.extend_from_slice(value);
+                    self.slices.push((key_len, val_len, true));
+                }
+                None => self.slices.push((key_len, 0, false)),
+            }
         }
+        self.pending_batches = self.pending_batches.saturating_add(1);
+        Ok(())
+    }
+
+    pub(super) fn iter_ops(&self) -> impl Iterator<Item = KvOp<'_>> + '_ {
+        let mut pos = 0usize;
+        self.slices.iter().map(move |&(klen, vlen, is_put)| {
+            let k_end = pos + klen as usize;
+            let key = &self.arena[pos..k_end];
+            if is_put {
+                let v_end = k_end + vlen as usize;
+                let val = &self.arena[k_end..v_end];
+                pos = v_end;
+                KvOp::Put(key, val)
+            } else {
+                pos = k_end;
+                KvOp::Delete(key)
+            }
+        })
     }
 }
 
@@ -69,13 +107,9 @@ impl EpochSignal {
     }
 }
 
-struct PendingBatch {
-    ops: Vec<OwnedKvOp>,
-}
-
 struct GroupQueue {
     leader_active: bool,
-    pending: Vec<PendingBatch>,
+    pending: ArenaBatch,
     pending_added_bytes: usize,
     pending_wal_bytes: usize,
     pending_signal: Arc<EpochSignal>,
@@ -90,16 +124,18 @@ pub(super) struct GroupCommitter {
     leader_cv: Condvar,
     space_cv: Condvar,
     max_group_bytes: usize,
+    max_group_ops: AtomicUsize,
 }
 
 impl GroupCommitter {
     pub(super) fn new(limits: &Limits) -> Self {
         let max_group_bytes = (limits.memory_bytes / 16).clamp(16 * 1024, 4 * 1024 * 1024);
+        let max_group_ops = limits.max_write_operations.max(64);
         Self {
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             queue: Mutex::new(GroupQueue {
                 leader_active: false,
-                pending: Vec::new(),
+                pending: ArenaBatch::default(),
                 pending_added_bytes: 0,
                 pending_wal_bytes: 0,
                 pending_signal: Arc::new(EpochSignal::new()),
@@ -107,7 +143,12 @@ impl GroupCommitter {
             leader_cv: Condvar::new(),
             space_cv: Condvar::new(),
             max_group_bytes,
+            max_group_ops: AtomicUsize::new(max_group_ops),
         }
+    }
+
+    pub(super) fn set_max_group_ops(&self, max_ops: usize) {
+        self.max_group_ops.store(max_ops.max(1), Ordering::Relaxed);
     }
 
     fn lock_queue(&self, inner: &Inner) -> Result<MutexGuard<'_, GroupQueue>> {
@@ -142,13 +183,11 @@ impl GroupCommitter {
             guard.finish(&res);
             return res;
         }
-        drop(queue);
-
-        let owned_ops: Vec<OwnedKvOp> = ops.iter().copied().map(OwnedKvOp::from_op).collect();
-        let mut queue = self.lock_queue(&store.inner)?;
+        let max_ops = self.max_group_ops.load(Ordering::Relaxed);
         while !queue.pending.is_empty()
             && (queue.pending_wal_bytes.saturating_add(wal_bytes) > MAX_WAL_FRAME_BODY
-                || queue.pending_added_bytes.saturating_add(added_bytes) > self.max_group_bytes)
+                || queue.pending_added_bytes.saturating_add(added_bytes) > self.max_group_bytes
+                || queue.pending.op_count().saturating_add(ops.len()) > max_ops)
         {
             if store.is_fenced() {
                 return Err(fenced());
@@ -163,7 +202,7 @@ impl GroupCommitter {
         }
 
         let signal = Arc::clone(&queue.pending_signal);
-        queue.pending.push(PendingBatch { ops: owned_ops });
+        queue.pending.push_ops(ops)?;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
         queue.pending_wal_bytes = queue.pending_wal_bytes.saturating_add(wal_bytes);
 
@@ -173,9 +212,9 @@ impl GroupCommitter {
             }
             if !queue.leader_active {
                 queue.leader_active = true;
-                let batches = std::mem::take(&mut queue.pending);
+                let batch = std::mem::take(&mut queue.pending);
                 let total_added_bytes = std::mem::take(&mut queue.pending_added_bytes);
-                queue.pending_wal_bytes = 0;
+                let total_wal_bytes = std::mem::take(&mut queue.pending_wal_bytes);
                 let epoch_signal =
                     std::mem::replace(&mut queue.pending_signal, Arc::new(EpochSignal::new()));
                 self.space_cv.notify_all();
@@ -186,17 +225,8 @@ impl GroupCommitter {
                     inner: &store.inner,
                     signal: Some(epoch_signal),
                 };
-                let coalesced = if batches.len() == 1 {
-                    batches.into_iter().next().map_or_else(Vec::new, |b| b.ops)
-                } else {
-                    let total_ops: usize = batches.iter().map(|b| b.ops.len()).sum();
-                    let mut coalesced = Vec::with_capacity(total_ops);
-                    for mut batch in batches {
-                        coalesced.append(&mut batch.ops);
-                    }
-                    coalesced
-                };
-                let res = store.commit_owned_overlay_epoch(coalesced, total_added_bytes);
+                let res =
+                    store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes);
                 guard.finish(&res);
                 return res;
             }
@@ -214,7 +244,10 @@ impl GroupCommitter {
 
     #[cfg(test)]
     pub(super) fn pending_batches(&self) -> usize {
-        self.queue.lock().map(|q| q.pending.len()).unwrap_or(0)
+        self.queue
+            .lock()
+            .map(|q| q.pending.pending_batches)
+            .unwrap_or(0)
     }
 }
 

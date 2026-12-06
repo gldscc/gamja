@@ -33,6 +33,7 @@ pub(super) fn perform_initial_controller_sync(
     }) {
         Ok(reply) => {
             ctx.tree_state.sync_from_agents(&reply.agents);
+            ctx.slab_plane.sync_from_agents(&reply.agents, None);
             (true, reply.revision)
         }
         Err(_) => (false, 0),
@@ -85,9 +86,17 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
     let epoch_ctrl = ctx.controller.clone();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();
+    let epoch_slab = ctx.slab_plane.clone();
     let epoch_repl = ctx.replication.clone();
     ctx.workers.spawn("gamja-agent-epoch", move |signal| {
-        epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
+        epoch_watch_loop(
+            epoch_ctrl,
+            epoch_admin,
+            epoch_tree,
+            epoch_slab,
+            epoch_repl,
+            signal,
+        );
         Ok(())
     })?;
     if ctx.config.lifecycle.ilm_interval_secs > 0 {
@@ -124,6 +133,7 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
             controller: ctx.controller.clone(),
             admin: ctx.admin.clone(),
             tree_state: ctx.tree_state.clone(),
+            slab_plane: ctx.slab_plane.clone(),
             quota: ctx.quota.clone(),
             shield: ctx.shield.clone(),
             last_discover_revision: initial.discover_revision,

@@ -167,7 +167,8 @@ impl TableEngine {
         } = spec;
         let prefetch_ids =
             select_target_list_ids(&cached.directory, query, params.nprobe, candidate_lists)?;
-        cached.prefetch_hot_entries(snap, table_id, vidx_id, &prefetch_ids)?;
+        let slab = self.slab_port().as_ref();
+        cached.prefetch_hot_entries(snap, slab, table_id, vidx_id, &prefetch_ids)?;
 
         let loaded_meta: RefCell<HashMap<PostingListId, LoadedSearchList>> = RefCell::new(
             HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
@@ -193,7 +194,7 @@ impl TableEngine {
             },
             |targets, out_f32| {
                 let mut meta = loaded_meta.borrow_mut();
-                self.fetch_raw_rerank_vectors(snap, cached, &mut meta, targets, out_f32)
+                self.fetch_raw_rerank_vectors(cached, &mut meta, targets, out_f32)
             },
         )?;
 

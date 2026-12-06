@@ -387,14 +387,12 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     use parking_lot::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
-    use volume::extent::ExtentRef;
 
     struct FencingBranchBridge {
         store: Arc<volume::Store>,
         fenced: AtomicBool,
         fail_commit: AtomicBool,
         before_writes: AtomicU64,
-        staged_calls: AtomicU64,
         after_commits: AtomicU64,
         commits: Mutex<Vec<(TableId, Vec<u8>)>>,
     }
@@ -406,7 +404,6 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
                 fenced: AtomicBool::new(false),
                 fail_commit: AtomicBool::new(false),
                 before_writes: AtomicU64::new(0),
-                staged_calls: AtomicU64::new(0),
                 after_commits: AtomicU64::new(0),
                 commits: Mutex::new(Vec::new()),
             }
@@ -414,7 +411,6 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
 
         fn reset(&self) {
             self.before_writes.store(0, Ordering::Relaxed);
-            self.staged_calls.store(0, Ordering::Relaxed);
             self.after_commits.store(0, Ordering::Relaxed);
             self.commits.lock().clear();
         }
@@ -426,15 +422,6 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
             if self.fenced.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("bridge fenced".into()));
             }
-            Ok(())
-        }
-
-        fn on_tx_staged(
-            &self,
-            _ctx: &WriteContext,
-            _mutations: &[crate::engine::StagedMutation<'_>],
-        ) -> model::Result<()> {
-            self.staged_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -454,36 +441,20 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
                 match tag {
                     1 => {
                         let vl = u32_at(pos) as usize;
-                        ops.push((1u8, key, 0u32, buf[pos + 4..pos + 4 + vl].to_vec()));
+                        ops.push((true, key, buf[pos + 4..pos + 4 + vl].to_vec()));
                         pos += 4 + vl;
                     }
-                    2 => ops.push((2u8, key, 0u32, Vec::new())),
-                    3 => {
-                        let (fl, pl) = (u32_at(pos), u32_at(pos + 4) as usize);
-                        ops.push((3u8, key, fl, buf[pos + 8..pos + 8 + pl].to_vec()));
-                        pos += 8 + pl;
-                    }
+                    2 => ops.push((false, key, Vec::new())),
                     other => panic!("unexpected TKV1 tag {other}"),
                 }
             }
             assert_eq!(pos, buf.len());
             self.store.transaction_wait(Duration::from_secs(5), |tx| {
-                for (tag, k, flags, p) in &ops {
-                    match tag {
-                        1 => tx.put(k, p)?,
-                        2 => tx.delete(k)?,
-                        _ => {
-                            let address = tx.append_bytes(p)?;
-                            tx.put(
-                                k,
-                                &ExtentRef {
-                                    address,
-                                    byte_len: p.len() as u32,
-                                    flags: *flags,
-                                }
-                                .encode(),
-                            )?;
-                        }
+                for (is_put, k, p) in &ops {
+                    if *is_put {
+                        tx.put(k, p)?;
+                    } else {
+                        tx.delete(k)?;
                     }
                 }
                 Ok(())
@@ -521,11 +492,10 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     assert_eq!(
         (
             bridge.before_writes.load(Ordering::Relaxed),
-            bridge.staged_calls.load(Ordering::Relaxed),
             bridge.commits.lock().len(),
             bridge.after_commits.load(Ordering::Relaxed),
         ),
-        (1, 1, 1, 1)
+        (1, 1, 1)
     );
     assert!(
         bridge.commits.lock()[0]
@@ -577,11 +547,10 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     assert_eq!(
         (
             bridge.before_writes.load(Ordering::Relaxed),
-            bridge.staged_calls.load(Ordering::Relaxed),
             bridge.commits.lock().len(),
             bridge.after_commits.load(Ordering::Relaxed),
         ),
-        (3, 3, 3, 3)
+        (3, 3, 3)
     );
     assert!(
         bridge.commits.lock()[0]

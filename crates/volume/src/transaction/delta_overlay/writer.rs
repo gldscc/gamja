@@ -1,7 +1,7 @@
 //! `Store` write-admission, WAL epoch commit, and watermark-triggered flush orchestration.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -59,6 +59,15 @@ impl<'a> OverlayWriteGuard<'a> {
         if ops.is_empty() {
             return Ok(());
         }
+        if self.store.inner.reserve_exhausted.load(Ordering::Acquire) {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        if !self.store.inner.delta_overlay.is_wal_enabled() {
+            for &op in ops {
+                op.validate()?;
+            }
+            return self.upgrade_and_commit_oversized(ops, timeout);
+        }
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         if let Some(wal_bytes) = wal_bytes {
             return self.store.inner.delta_overlay.group_committer.submit(
@@ -105,13 +114,104 @@ impl<'a> OverlayWriteGuard<'a> {
 
 enum EpochBatch<'a> {
     Borrowed(&'a [KvOp<'a>]),
-    Owned(Vec<group_commit::OwnedKvOp>),
+    Arena {
+        batch: group_commit::ArenaBatch,
+        wal_bytes: usize,
+    },
 }
 
 impl Store {
     /// Open an existing `Group` and replay any un-checkpointed `overlay.wal` records (RPO=0).
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
         Self::new(Group::open(paths)?, limits)
+    }
+
+    /// Open an existing `Group` with an explicit sidecar `wal_dir` (required for RPO=0 WAL
+    /// on raw NVMe block devices where `!is_image`) and replay any un-checkpointed WAL records.
+    pub fn open_with_wal_dir(
+        paths: &[PathBuf],
+        limits: Limits,
+        wal_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::new_with_wal_dir(Group::open(paths)?, limits, wal_dir)
+    }
+
+    /// Attach a sidecar WAL directory to an already-open `Store` (e.g. `Pool::open_store` on
+    /// raw block devices), replaying any un-checkpointed frames from `wal_dir`.
+    pub fn attach_overlay_wal_dir(&self, wal_dir: &Path) -> Result<()> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let (control_path, is_image) = {
+            let group = self.inner.lock_group()?;
+            let (p, img, _) = group.control_device_info();
+            (p.to_path_buf(), img)
+        };
+        if is_image {
+            return Ok(());
+        }
+        let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        if state.wal.is_enabled() {
+            self.inner.delta_overlay.set_wal_enabled(true);
+            return Ok(());
+        }
+        let recovered = state.wal.attach_wal_dir(&control_path, false, wal_dir)?;
+        if !recovered.is_empty() {
+            let mut added = 0usize;
+            for (k, v) in &recovered {
+                added = added
+                    .checked_add(entry_charge(k.len(), v.as_deref()))
+                    .ok_or_else(crate::budget::exhausted)?;
+            }
+            let target = state
+                .charged()
+                .checked_add(added)
+                .ok_or_else(crate::budget::exhausted)?;
+            let fits_lease = state.lease.resize(target).is_ok();
+            let threshold = self.overlay_flush_threshold_bytes();
+            if fits_lease && target < threshold {
+                state.apply_in_memory_iter(recovered.iter().map(|(k, v)| match v {
+                    Some(val) => KvOp::Put(k.as_slice(), val.as_slice()),
+                    None => KvOp::Delete(k.as_slice()),
+                }));
+                self.publish_overlay_state(&state);
+            } else {
+                drop(state);
+                self.transaction_wait(DEFAULT_KV_COMMIT_TIMEOUT, |tx| {
+                    for (k, v) in &recovered {
+                        match v {
+                            Some(val) => tx.put(k, val)?,
+                            None => tx.delete(k)?,
+                        }
+                    }
+                    Ok(())
+                })?;
+                let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
+                if let Err(err) = state.wal.checkpoint() {
+                    if must_fence(&err, WritePhase::Published) {
+                        self.inner.fenced.store(true, Ordering::Release);
+                    }
+                    return Err(Error::OutcomeUnknown(
+                        format!("attached WAL checkpoint failed: {err}").into(),
+                    ));
+                }
+            }
+        }
+        self.inner.delta_overlay.set_wal_enabled(true);
+        Ok(())
+    }
+
+    pub fn set_wal_group_commit_max(&self, max_ops: usize) -> Result<()> {
+        if max_ops == 0 {
+            return Err(Error::InvalidArgument(
+                "wal_group_commit_max must be nonzero".into(),
+            ));
+        }
+        self.inner
+            .delta_overlay
+            .group_committer
+            .set_max_group_ops(max_ops);
+        Ok(())
     }
 
     pub fn overlay_flush_threshold_bytes(&self) -> usize {
@@ -249,6 +349,9 @@ impl Store {
         if ops.is_empty() {
             return Ok(());
         }
+        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
+            return Err(Error::segment_reserve_exhausted());
+        }
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         let Some(wal_bytes) = wal_bytes else {
             return Err(Error::InvalidArgument(
@@ -272,6 +375,15 @@ impl Store {
         }
         if ops.is_empty() {
             return Ok(());
+        }
+        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        if !self.inner.delta_overlay.is_wal_enabled() {
+            for &op in ops {
+                op.validate()?;
+            }
+            return self.transaction_wait(timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
         }
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         let Some(wal_bytes) = wal_bytes else {
@@ -305,12 +417,13 @@ impl Store {
         self.commit_overlay_epoch_inner(EpochBatch::Borrowed(ops), added_bytes)
     }
 
-    pub(super) fn commit_owned_overlay_epoch(
+    pub(super) fn commit_arena_overlay_epoch(
         &self,
-        ops: Vec<group_commit::OwnedKvOp>,
+        batch: group_commit::ArenaBatch,
         added_bytes: usize,
+        wal_bytes: usize,
     ) -> Result<()> {
-        self.commit_overlay_epoch_inner(EpochBatch::Owned(ops), added_bytes)
+        self.commit_overlay_epoch_inner(EpochBatch::Arena { batch, wal_bytes }, added_bytes)
     }
 
     fn ensure_epoch_lease<'a>(
@@ -364,10 +477,10 @@ impl Store {
 
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
-            EpochBatch::Owned(ops) => {
-                let wal_ops: Vec<KvOp<'_>> =
-                    ops.iter().map(group_commit::OwnedKvOp::as_op).collect();
-                state.wal.append_batch(&wal_ops)
+            EpochBatch::Arena { batch, wal_bytes } => {
+                state
+                    .wal
+                    .append_batch_iter(batch.iter_ops(), batch.op_count(), *wal_bytes)
             }
         };
         if let Err(error) = wal_res {
@@ -405,7 +518,7 @@ impl Store {
     ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
         match batch {
             EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
-            EpochBatch::Owned(ops) => state.apply_owned_batch(ops),
+            EpochBatch::Arena { batch, .. } => state.apply_in_memory_iter(batch.iter_ops()),
         }
         let charged = state.charged();
         let lease_res = state.resize_post_mutation_lease(charged);
@@ -456,6 +569,6 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn overlay_wal_path(&self) -> Result<PathBuf> {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        Ok(state.wal.path().to_path_buf())
+        Ok(state.wal.path().ok_or(Error::NotFound)?.to_path_buf())
     }
 }

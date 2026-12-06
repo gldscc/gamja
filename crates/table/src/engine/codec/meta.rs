@@ -194,7 +194,6 @@ pub struct SplitFenceState {
     pub epoch: u64,
     pub start_pk: Vec<u8>,
     pub end_pk: Option<Vec<u8>>,
-    pub sealed: bool,
 }
 
 impl Default for SplitFenceState {
@@ -203,7 +202,6 @@ impl Default for SplitFenceState {
             epoch: 1,
             start_pk: Vec::new(),
             end_pk: None,
-            sealed: false,
         }
     }
 }
@@ -220,10 +218,9 @@ impl SplitFenceState {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let start_len = u16::try_from(self.start_pk.len())
             .map_err(|_| Error::InvalidArgument("split start_pk exceeds u16".into()))?;
-        let mut out = Vec::with_capacity(6 + 8 + 1 + 2 + self.start_pk.len() + 3);
+        let mut out = Vec::with_capacity(6 + 8 + 2 + self.start_pk.len() + 3);
         out.extend_from_slice(SPLIT_MAGIC);
         out.extend_from_slice(&self.epoch.to_be_bytes());
-        out.push(u8::from(self.sealed));
         out.extend_from_slice(&start_len.to_be_bytes());
         out.extend_from_slice(&self.start_pk);
         match &self.end_pk {
@@ -240,16 +237,11 @@ impl SplitFenceState {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 18 || &bytes[..6] != SPLIT_MAGIC {
+        if bytes.len() < 17 || &bytes[..6] != SPLIT_MAGIC {
             return Err(Error::corruption("invalid SplitFenceState header"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         let epoch = cur.read_u64_be()?;
-        let sealed = match cur.read_u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::corruption("invalid SplitFenceState sealed flag")),
-        };
         let start_len = cur.read_u16_be()? as usize;
         let start_pk = cur.read_slice(start_len)?.to_vec();
         let end_pk = match cur.read_u8()? {
@@ -265,7 +257,6 @@ impl SplitFenceState {
             epoch,
             start_pk,
             end_pk,
-            sealed,
         })
     }
 }

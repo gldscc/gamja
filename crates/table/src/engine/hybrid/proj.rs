@@ -2,7 +2,10 @@
 
 use crate::{
     engine::{
-        codec::decode_raw_or_slab_tx,
+        codec::{
+            decode_raw_or_slab_tx, encode_raw_or_slab_owned_tx, release_slab_blob_tx,
+            stored_raw_or_slab_bytes,
+        },
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
             encode_mv_doc_tokens, encode_payload_doc, encode_sparse_bucket, extract_payload_attrs,
@@ -22,9 +25,6 @@ use contracts::table::{
 use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use vector::sparse::PostingList;
-
-const EXTENT_FLAG_SPARSE_LIST: u32 = 3;
-const EXTENT_FLAG_MV_DOC: u32 = 4;
 
 /// Atomically updates `doc_map`, `SparseIndex`, `PayloadIndex`, and `MultiVectorIndex`
 /// within the same `TableWriteTx` as the primary row mutation.
@@ -123,7 +123,7 @@ fn extract_sparse_terms(
     }
 }
 
-type SparseBucketMap = BTreeMap<u32, (BTreeMap<u32, PostingList>, u64, bool)>;
+type SparseBucketMap = BTreeMap<u32, (BTreeMap<u32, PostingList>, Option<Vec<u8>>, u64, bool)>;
 
 fn project_sparse_index(
     tx: &mut TableWriteTx,
@@ -228,17 +228,18 @@ fn load_touched_sparse_buckets(
     let mut buckets: SparseBucketMap = BTreeMap::new();
     for bucket_id in touched_buckets {
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-        let old_ext_len = tx.extent_byte_len(&ext_key)?.unwrap_or(0);
-        if let Some(raw_bucket) = tx.get(&ext_key)? {
-            let decoded = decode_sparse_bucket(&raw_bucket)?;
-            buckets.insert(bucket_id, (decoded, old_ext_len, false));
+        if let Some(old_raw) = tx.get(&ext_key)? {
+            let old_len = stored_raw_or_slab_bytes(&old_raw)? as u64;
+            let bytes = decode_raw_or_slab_tx(tx, &old_raw)?;
+            let decoded = decode_sparse_bucket(&bytes)?;
+            buckets.insert(bucket_id, (decoded, Some(old_raw), old_len, false));
         } else if let Some(cm) = &cold_manifest
             && cm.buckets.contains_key(&bucket_id)
         {
             let (decoded, _) = load_cold_sparse_bucket_direct(tx.slab_port(), cm, bucket_id)?;
-            buckets.insert(bucket_id, (decoded, 0, true));
+            buckets.insert(bucket_id, (decoded, None, 0, true));
         } else {
-            buckets.insert(bucket_id, (BTreeMap::new(), 0, false));
+            buckets.insert(bucket_id, (BTreeMap::new(), None, 0, false));
         }
     }
     Ok(buckets)
@@ -268,7 +269,7 @@ fn update_sparse_postings(
             continue;
         }
         let bucket_id = keys::sparse_bucket_id(tid);
-        if let Some((bucket_map, _, _)) = buckets.get_mut(&bucket_id)
+        if let Some((bucket_map, _, _, _)) = buckets.get_mut(&bucket_id)
             && let Some(list) = bucket_map.get_mut(&tid)
         {
             posting_list_remove(
@@ -286,7 +287,7 @@ fn update_sparse_postings(
 
     for (&tid, &weight) in new_terms_map {
         let bucket_id = keys::sparse_bucket_id(tid);
-        if let Some((bucket_map, _, _)) = buckets.get_mut(&bucket_id) {
+        if let Some((bucket_map, _, _, _)) = buckets.get_mut(&bucket_id) {
             let list = bucket_map.entry(tid).or_default();
             posting_list_upsert(
                 list,
@@ -308,17 +309,19 @@ fn flush_sparse_buckets(
     sidx_id: u32,
     buckets: SparseBucketMap,
 ) -> Result<()> {
-    for (bucket_id, (bucket_map, old_ext_len, was_cold)) in buckets {
+    for (bucket_id, (bucket_map, old_raw, old_ext_len, was_cold)) in buckets {
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
         if bucket_map.is_empty() {
-            if old_ext_len > 0 {
-                tx.delete_extent(&ext_key)?;
+            if old_raw.is_some() {
+                release_slab_blob_tx(tx, old_raw.as_deref())?;
+                tx.delete_owned(ext_key)?;
                 tx.record_hybrid_extent_delta(0, old_ext_len);
             }
         } else {
             let encoded = encode_sparse_bucket(&bucket_map)?;
             let new_len = encoded.len() as u64;
-            tx.put_extent(&ext_key, &encoded, EXTENT_FLAG_SPARSE_LIST)?;
+            let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
+            tx.put_owned(ext_key, stored)?;
             tx.record_hybrid_extent_delta(new_len, old_ext_len);
         }
         if was_cold {
@@ -402,14 +405,20 @@ fn project_multivec_index(
 ) -> Result<()> {
     let mv_id = keys::deterministic_index_id(&spec.name);
     let mv_key = keys::mv_extent_key(table_id, mv_id, doc_id)?;
-    let old_len = tx.extent_byte_len(&mv_key)?.unwrap_or(0);
+    let old_raw = tx.get(&mv_key)?;
+    let old_len = old_raw
+        .as_deref()
+        .map(stored_raw_or_slab_bytes)
+        .transpose()?
+        .unwrap_or(0) as u64;
     let mut changed = false;
 
     match new_item.and_then(|item| item.get(&spec.attribute)) {
         Some(AttributeValue::MultiVector(tokens)) => {
             let encoded = encode_mv_doc_tokens(tokens, spec.dimensions as usize)?;
             let new_len = encoded.len() as u64;
-            tx.put_extent(&mv_key, &encoded, EXTENT_FLAG_MV_DOC)?;
+            let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
+            tx.put_owned(mv_key, stored)?;
             tx.record_hybrid_extent_delta(new_len, old_len);
             changed = true;
         }
@@ -419,8 +428,9 @@ fn project_multivec_index(
             ));
         }
         None => {
-            if old_len > 0 {
-                tx.delete_extent(&mv_key)?;
+            if old_raw.is_some() {
+                release_slab_blob_tx(tx, old_raw.as_deref())?;
+                tx.delete_owned(mv_key)?;
                 tx.record_hybrid_extent_delta(0, old_len);
                 changed = true;
             }

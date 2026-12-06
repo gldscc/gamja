@@ -13,6 +13,7 @@ path = "src/main.rs"
 contracts = { path = "../../crates/contracts", features = ["object", "table"] }
 model = { path = "../../crates/model" }
 pool = { path = "../../crates/pool" }
+replication = { path = "../../crates/replication" }
 s3 = { path = "../../crates/s3" }
 table = { path = "../../crates/table" }
 vector = { path = "../../crates/vector" }

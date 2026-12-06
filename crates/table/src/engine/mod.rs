@@ -9,7 +9,6 @@ mod cold_runtime;
 mod ddl;
 pub mod hybrid;
 pub mod hybrid_search;
-pub mod local_slab;
 mod metrics;
 pub mod pipeline;
 pub mod projection;
@@ -18,6 +17,7 @@ pub mod scanner;
 mod schema_cache;
 pub mod sparse;
 pub mod split;
+mod split_codec;
 pub mod store_io;
 pub mod tx_2pc;
 pub mod vector_search;
@@ -47,9 +47,8 @@ use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
 use volume::Store;
 
-pub use bridge::{
-    DurabilityBridge, NoopDurabilityBridge, StagedMutation, WriteContext, WriteOpKind,
-};
+pub(crate) use bridge::BridgeSlot;
+pub use bridge::{DurabilityBridge, WriteContext, WriteOpKind};
 pub(crate) use metrics::AtomicTableOps;
 pub(crate) use registry::CowMap;
 #[cfg(test)]
@@ -64,7 +63,7 @@ use registry::{SpfreshIndexCache, write_lock_shard_index};
 #[derive(Clone)]
 pub struct TableEngine {
     pub(crate) store: Arc<Store>,
-    pub(crate) bridge: Arc<dyn DurabilityBridge>,
+    pub(crate) bridge: BridgeSlot,
     pub(crate) default_partition_id: PartitionId,
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -83,13 +82,17 @@ pub struct TableEngine {
 }
 
 impl TableEngine {
-    /// Opens a `TableEngine` atop `store` using [`NoopDurabilityBridge`].
+    /// Opens a standalone local `TableEngine` atop `store` without a [`DurabilityBridge`].
     pub fn new(store: Arc<Store>) -> Self {
-        Self::with_bridge(store, Arc::new(NoopDurabilityBridge))
+        Self::with_bridge_slot(store, BridgeSlot::none())
     }
 
     /// Opens a `TableEngine` atop `store` with a custom [`DurabilityBridge`].
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn DurabilityBridge>) -> Self {
+        Self::with_bridge_slot(store, BridgeSlot::some(bridge))
+    }
+
+    fn with_bridge_slot(store: Arc<Store>, bridge: BridgeSlot) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
         let cold_runtime = ColdTierRuntime::with_store(&store);
@@ -123,6 +126,7 @@ impl TableEngine {
     }
 
     /// Configures the byte budget for the bounded S3-FIFO Cold Tier 2 posting cache.
+    #[cfg(test)]
     pub fn with_cold_cache_bytes(mut self, max_bytes: usize) -> Self {
         self.cold_runtime.set_cold_cache_bytes(max_bytes);
         self
@@ -147,6 +151,7 @@ impl TableEngine {
     }
 
     /// Overrides the 2PC prepare lock lease TTL in milliseconds (clamped to `[1, MAX_2PC_LOCK_TTL_MS]`).
+    #[cfg(test)]
     pub fn with_2pc_lock_ttl_ms(mut self, ttl_ms: u64) -> Self {
         self.tx_lock_ttl_ms = ttl_ms.clamp(1, tx_2pc::MAX_2PC_LOCK_TTL_MS);
         self
@@ -155,11 +160,6 @@ impl TableEngine {
     /// Returns a handle to the underlying `volume::Store`.
     pub fn store(&self) -> &Arc<Store> {
         &self.store
-    }
-
-    /// Returns a handle to the configured [`DurabilityBridge`].
-    pub fn bridge(&self) -> &Arc<dyn DurabilityBridge> {
-        &self.bridge
     }
 
     pub(crate) fn lock_write_shard(

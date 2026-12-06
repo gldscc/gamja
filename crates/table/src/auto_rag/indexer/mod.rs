@@ -13,6 +13,7 @@ use contracts::{
     table::MAX_PARTITION_KEY_BYTES,
 };
 use model::{Error, Result, cdc::FastCdcParams};
+use std::sync::Arc;
 
 pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};
 
@@ -52,7 +53,7 @@ pub fn object_partition_key(bucket: &str, object_key: &str) -> String {
         hasher.update(bucket.as_bytes());
         hasher.update(b"\0");
         hasher.update(object_key.as_bytes());
-        let digest = hasher.finalize().to_hex();
+        let digest = model::hex::encode(hasher.finalize().as_bytes());
         format!("rag#{bucket}#h#{digest}")
     }
 }
@@ -86,10 +87,10 @@ pub struct IndexedObjectOutcome {
 
 #[derive(Clone)]
 pub(super) struct PlannedChunk {
-    pub(super) text: String,
-    pub(super) chunk_hash: String,
-    pub(super) source_chunk_hash: String,
-    pub(super) cached_emb: Option<Vec<f32>>,
+    pub(super) text: Arc<str>,
+    pub(super) chunk_hash: Arc<str>,
+    pub(super) source_chunk_hash: Arc<str>,
+    pub(super) cached_emb: Option<Arc<[f32]>>,
 }
 
 /// Incremental 2-mode Auto-RAG indexer writing chunk items into `TableEngine`.

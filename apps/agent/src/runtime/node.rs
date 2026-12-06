@@ -6,7 +6,7 @@ use super::{
 use crate::{
     block::BlockHandle,
     catalog::Catalog,
-    config::{ZeroKnobRuntimeTuning, encode_hex},
+    config::encode_hex,
     lifecycle::{
         AgentIlmRuntime, AgentSnapshotRuntime, ApprovalWorkers, IlmTickReport, OrphanGcTickReport,
         ReplicationCluster, SnapshotTickReport,
@@ -61,7 +61,6 @@ pub(super) struct DataPlaneHandles {
 /// Lifecycle, supervision, telemetry, and server handles for an [`AgentNode`].
 pub(super) struct RuntimeSupervision {
     pub(super) drain_timeout: Duration,
-    pub(super) zero_knob: ZeroKnobRuntimeTuning,
     pub(super) scrubber: Arc<BitRotScrubber>,
     pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(super) tree_state: Arc<TreeSyncState>,
@@ -288,10 +287,6 @@ impl AgentNode {
 
     pub fn tree_position(&self) -> Option<TreePosition> {
         self.runtime.tree_state.position()
-    }
-
-    pub fn zero_knob_tuning(&self) -> &ZeroKnobRuntimeTuning {
-        &self.runtime.zero_knob
     }
 
     pub fn telemetry_ring(&self) -> Option<&Arc<pool::TelemetryRingBuffer>> {

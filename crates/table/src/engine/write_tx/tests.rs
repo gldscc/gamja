@@ -31,36 +31,19 @@ impl DurabilityBridge for CapturingBridge {
             match tag {
                 1 => {
                     let vl = u32_at(pos) as usize;
-                    ops.push((1, key, 0, buf[pos + 4..pos + 4 + vl].to_vec()));
+                    ops.push((1u8, key, buf[pos + 4..pos + 4 + vl].to_vec()));
                     pos += 4 + vl;
                 }
-                2 => ops.push((2, key, 0, vec![])),
-                3 => {
-                    let (fl, pl) = (u32_at(pos), u32_at(pos + 4) as usize);
-                    ops.push((3, key, fl, buf[pos + 8..pos + 8 + pl].to_vec()));
-                    pos += 8 + pl;
-                }
+                2 => ops.push((2u8, key, vec![])),
                 other => panic!("tag {other}"),
             }
         }
         assert_eq!(pos, buf.len());
         self.0.transaction_wait(Duration::from_secs(5), |tx| {
-            for (tag, k, flags, p) in &ops {
+            for (tag, k, p) in &ops {
                 match tag {
                     1 => tx.put(k, p)?,
-                    2 => tx.delete(k)?,
-                    _ => {
-                        let address = tx.append_bytes(p)?;
-                        tx.put(
-                            k,
-                            &ExtentRef {
-                                address,
-                                byte_len: p.len() as u32,
-                                flags: *flags,
-                            }
-                            .encode(),
-                        )?;
-                    }
+                    _ => tx.delete(k)?,
                 }
             }
             Ok(())
@@ -172,7 +155,7 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
     store.transaction_wait(Duration::from_secs(5), |tx| tx.put(&k1, b"snap-v1"))?;
 
     let snap = store.snapshot()?;
-    let slab = crate::engine::local_slab::shared_arc_for_store(&store);
+    let slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
     let mut wtx = TableWriteTx::new(snap, Arc::clone(&slab));
     assert!(wtx.contains_key(&k1)?);
     assert!(wtx.value_equals(&k1, b"snap-v1")?);
@@ -190,9 +173,9 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
     assert_eq!(wtx.staged_tx_ops(), 1);
     assert!(wtx.value_equals(&k2, b"second-longer")?);
 
-    // Owned extent put + zero-copy borrow via with_value.
-    wtx.put_extent_owned(ext_k.clone(), vec![0x5a; 2048], 1)?;
-    assert_eq!(wtx.staged_tx_ops(), 3);
+    // Owned put on vector list key + zero-copy borrow via with_value.
+    wtx.put_owned(ext_k.clone(), vec![0x5a; 2048])?;
+    assert_eq!(wtx.staged_tx_ops(), 2);
     assert_eq!(wtx.with_value(&ext_k, |v| Ok(v.len()))?, Some(2048));
 
     // Owned delete hides snapshot key.
@@ -200,12 +183,9 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
     assert!(!wtx.contains_key(&k1)?);
     assert!(!wtx.value_equals(&k1, b"snap-v1")?);
 
-    // Verify estimated_tkv1_bytes matches actual encoded TKV1 frame size (excluding extent ref overhead).
+    // Verify estimated_tkv1_bytes matches actual encoded TKV1 frame size.
     let encoded = wtx.encode_tkv1()?;
-    assert_eq!(
-        wtx.estimated_tkv1_bytes(),
-        encoded.len() + EXTENT_REF_ENCODED_BYTES
-    );
+    assert_eq!(wtx.estimated_tkv1_bytes(), encoded.len());
 
     // Slab-spilled payload round-trip via zero-copy `decode_row_from_write_tx` and `decode_row_from_snapshot`.
     let big_item = BTreeMap::from([
@@ -232,6 +212,41 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
         crate::engine::codec::decode_row_from_snapshot(&post_snap, slab.as_ref(), &raw_post)?,
         big_item
     );
+
+    // SF-32: >256 KiB (350 KiB) item spills via ROW_TAG_SLAB_MULTI and round-trips/deletes cleanly.
+    let multi_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("multi-350k".into())),
+        ("data".into(), AttributeValue::B(vec![0x5c; 350 * 1024])),
+    ]);
+    let multi_k = keys::row_key(tid, &tkey("multi-350k", None))?;
+    let mut multi_wtx = TableWriteTx::new(store.snapshot()?, Arc::clone(&slab));
+    let multi_val =
+        crate::engine::codec::encode_row_for_write_tx(&mut multi_wtx, &multi_item, None)?;
+    assert_eq!(multi_val[0], crate::engine::codec::ROW_TAG_SLAB_MULTI);
+    assert!(crate::engine::codec::stored_row_logical_bytes(&multi_val)? > 350 * 1024);
+    let ptrs = crate::engine::codec::decode_slab_row_ptrs(&multi_val)?;
+    assert_eq!(ptrs.len(), 2);
+    multi_wtx.put_owned(multi_k.clone(), multi_val)?;
+    multi_wtx.drop_snapshot();
+    multi_wtx.apply_to_store(&store, Duration::from_secs(5))?;
+    let multi_snap = store.snapshot()?;
+    let raw_multi = multi_snap.get(&multi_k)?.expect("persisted multi-slab row");
+    assert_eq!(
+        crate::engine::codec::decode_row_from_snapshot(&multi_snap, slab.as_ref(), &raw_multi)?,
+        multi_item
+    );
+    let mut del_wtx = TableWriteTx::new(multi_snap, Arc::clone(&slab));
+    crate::engine::codec::release_slab_blob_tx(&mut del_wtx, Some(&raw_multi))?;
+    del_wtx.delete_owned(multi_k.clone())?;
+    del_wtx.drop_snapshot();
+    del_wtx.apply_to_store(&store, Duration::from_secs(5))?;
+    for ptr in del_wtx.commit_slab_actions() {
+        slab.release_extent(&ptr)?;
+    }
+    assert!(store.snapshot()?.get(&multi_k)?.is_none());
+    for ptr in &ptrs {
+        assert!(matches!(slab.pin_extent(ptr), Err(Error::NotFound)));
+    }
     Ok(())
 }
 
@@ -247,7 +262,7 @@ fn write_tx_savepoint_commits_and_rolls_back_all_accumulators() -> Result<()> {
     let snap = store.snapshot()?;
     let mut wtx = TableWriteTx::new(
         snap,
-        crate::engine::local_slab::shared_arc_for_store(&store),
+        crate::engine::cold_runtime::test_slab_port_for_store(&store),
     );
     wtx.put(&k1, b"base-v1")?;
     wtx.put(&k2, b"base-v2")?;
@@ -259,14 +274,14 @@ fn write_tx_savepoint_commits_and_rolls_back_all_accumulators() -> Result<()> {
     let baseline_len = wtx.staged_len();
     let baseline_tkv1 = wtx.encode_tkv1()?;
 
-    // Failed savepoint mutates existing keys, inserts new keys, stages extent, and bumps deltas.
+    // Failed savepoint mutates existing keys, inserts new keys, stages vector list key, and bumps deltas.
     let err = wtx
         .with_savepoint(|tx| {
             tx.put(&k1, b"mutated-v1-a")?;
             tx.put_owned(k1.clone(), b"mutated-v1-b-much-longer".to_vec())?;
             tx.delete(&k2)?;
             tx.put(&k3, b"ephemeral-k3")?;
-            tx.put_extent_owned(ext_k.clone(), vec![0x3c; 512], 7)?;
+            tx.put_owned(ext_k.clone(), vec![0x3c; 512])?;
             tx.record_hybrid_extent_delta(999, 444);
             tx.record_vec_delta_touch(tid, 99);
             assert!(tx.contains_key(&k3)?);
@@ -975,13 +990,12 @@ fn table_engine_mixed_commit_kv_ops_extent_put_large_item_and_ddl_linearizabilit
         put(&engine, tid_pure, small_item.clone())?;
         put(&engine, tid_pure, big_item.clone())?;
         assert!(store.overlay_pending_ops() > 0);
-        let gen_before_extent = store.generation()?;
+        let gen_before_hybrid = store.generation()?;
 
-        // 2. ExtentPut via hybrid sparse index item -> routes through transaction_wait and
-        //    linearizes by flushing the pending delta overlay first.
+        // 2. Hybrid sparse index item also commits pure KV via commit_kv_ops (no 3-copy extents).
         put(&engine, tid_hybrid, hyb_item.clone())?;
-        assert_eq!(store.overlay_pending_ops(), 0);
-        assert!(store.generation()? > gen_before_extent);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(store.generation()?, gen_before_hybrid);
 
         // 3. Subsequent pure KV write lands back in overlay WAL cleanly.
         put(&engine, tid_pure, post_extent_item.clone())?;

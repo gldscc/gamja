@@ -11,8 +11,10 @@ use pki::ClientTlsConfig;
 pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
+pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_INLINE_STRIPE_BYTES: usize = 960 * 1024;
+const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
 #[derive(Clone)]
@@ -41,18 +43,20 @@ impl SlabClient {
         self.connection.shares_transport(&other.connection)
     }
 
-    /// Fused 1-RPC shard stripe append (atomically writing `segment_header` on first stripe).
+    /// Fused 1-RPC shard stripe append (atomically writing `segment_header` on first stripe
+    /// and self-describing `stripe_header` before `data`).
     pub fn append_shard_stripe(
         &self,
         replica: ReplicaId,
         slab_id: SlabId,
         shard_index: u8,
         segment_header: &[u8],
+        stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        if segment_header.len() > MAX_HEADER_BYTES {
+        if segment_header.len() > MAX_HEADER_BYTES || stripe_header.len() > MAX_HEADER_BYTES {
             return Err(Error::InvalidArgument(
-                "slab segment header exceeds 4 KiB RPC bound".into(),
+                "slab segment/stripe header exceeds 4 KiB RPC bound".into(),
             ));
         }
         if data.len() > MAX_INLINE_STRIPE_BYTES {
@@ -60,7 +64,9 @@ impl SlabClient {
                 "slab stripe append exceeds single RPC frame limit".into(),
             ));
         }
-        let mut w = BinaryWriter::with_capacity(31 + segment_header.len() + data.len());
+        let mut w = BinaryWriter::with_capacity(
+            35 + segment_header.len() + stripe_header.len() + data.len(),
+        );
         w.write_bytes(&replica.0);
         w.write_u64_be(slab_id.0);
         w.write_u8(shard_index);
@@ -68,6 +74,12 @@ impl SlabClient {
             segment_header,
             MAX_HEADER_BYTES,
             "slab_segment_header",
+            Endian::Big,
+        )?;
+        w.write_bytes_u16(
+            stripe_header,
+            MAX_HEADER_BYTES,
+            "slab_stripe_header",
             Endian::Big,
         )?;
         w.write_bytes_u32(
@@ -126,5 +138,17 @@ impl SlabClient {
             .connection
             .raw_binary(PATH_SLAB_DELETE_SHARD, w.into_bytes(), 16)?;
         Ok(())
+    }
+
+    /// Cold `SlabDirectory` discovery: read encoded `SlabDescribePayload` for `(replica, slab_id)`.
+    pub fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+        let mut w = BinaryWriter::with_capacity(24);
+        w.write_bytes(&replica.0);
+        w.write_u64_be(slab_id.0);
+        self.connection.raw_binary(
+            PATH_SLAB_DESCRIBE_SLAB,
+            w.into_bytes(),
+            MAX_DESCRIBE_REPLY_BYTES,
+        )
     }
 }

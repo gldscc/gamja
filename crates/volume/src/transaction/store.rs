@@ -126,7 +126,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn new(mut group: Group, limits: Limits) -> Result<Self> {
+    pub fn new(group: Group, limits: Limits) -> Result<Self> {
+        Self::new_with_wal_dir(group, limits, None)
+    }
+
+    pub fn new_with_wal_dir(
+        mut group: Group,
+        limits: Limits,
+        wal_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
         if group.is_fenced() {
             return Err(fenced());
         }
@@ -142,8 +150,10 @@ impl Store {
             budget.limits(),
             &budget,
             lock_domain,
+            wal_dir,
         )?;
         let published = group.snapshot_reader()?;
+        let reserve_exhausted = group.is_kv_reserve_exhausted()?;
         let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
         let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
         let read_views = Arc::new(ReadViewRegistry::default());
@@ -182,6 +192,7 @@ impl Store {
                 read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
+                reserve_exhausted: AtomicBool::new(reserve_exhausted),
                 id,
                 _metadata_pair_lease: metadata_pair_lease,
             }),

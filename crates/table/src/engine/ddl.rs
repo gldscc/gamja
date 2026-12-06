@@ -118,25 +118,20 @@ impl TableEngine {
 
         let mut data_keys = Vec::new();
         let mut deleted_extent_bytes = 0u64;
-        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
+        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
             if k != local_schema_key.as_slice() {
+                if k.starts_with(&vec_ext_prefix)
+                    || k.starts_with(&raw_ext_prefix)
+                    || k.starts_with(&sparse_ext_prefix)
+                    || k.starts_with(&mv_ext_prefix)
+                {
+                    let len = crate::engine::codec::stored_raw_or_slab_bytes(v)?;
+                    deleted_extent_bytes = deleted_extent_bytes.saturating_add(len as u64);
+                }
                 data_keys.push(k.to_vec());
             }
             Ok(true)
         })?;
-        for ext_pfx in [
-            &vec_ext_prefix,
-            &raw_ext_prefix,
-            &sparse_ext_prefix,
-            &mv_ext_prefix,
-        ] {
-            store_io::scan_snapshot_prefix(&snap, ext_pfx, None, true, |k, v| {
-                let ext = volume::extent::ExtentRef::decode(v)?;
-                deleted_extent_bytes = deleted_extent_bytes.saturating_add(u64::from(ext.byte_len));
-                data_keys.push(k.to_vec());
-                Ok(true)
-            })?;
-        }
 
         Ok(DeleteTablePlan {
             schema_name: schema.name,
@@ -169,7 +164,7 @@ impl TableEngine {
                     break;
                 }
                 if let Some(raw) = wtx.get(k)? {
-                    if let Some(ptr) = crate::engine::codec::decode_slab_row_ptr(&raw)? {
+                    for ptr in crate::engine::codec::decode_slab_row_ptrs(&raw)? {
                         wtx.schedule_slab_release(ptr);
                     }
                     if k.windows(b"/meta/spfresh_cold/".len())
@@ -244,8 +239,10 @@ mod tests {
         engine.create_table(&schema)?;
 
         let ext_key = keys::vec_list_extent_key(tid, 1, 1)?;
+        let mut corrupt = vec![crate::engine::codec::ROW_TAG_SLAB];
+        corrupt.extend_from_slice(b"corrupt-extent-ref");
         store.transaction(|tx| {
-            tx.put(&ext_key, b"corrupt-extent-ref")?;
+            tx.put(&ext_key, &corrupt)?;
             Ok(())
         })?;
 

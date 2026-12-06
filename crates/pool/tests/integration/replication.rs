@@ -141,10 +141,14 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     f2.peer.set_delay_ms(0);
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while f2.rt.last_order() < p.rt.last_order() && Instant::now() < deadline {
+    while (f2.rt.last_order() < p.rt.last_order()
+        || f2.rt.visible_sequences() != p.rt.visible_sequences())
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(f2.rt.last_order(), p.rt.last_order());
+    assert_eq!(f2.rt.visible_sequences(), p.rt.visible_sequences());
     p.rt.read_fence()?;
     assert_eq!(f2.rt.head_object(S3_DS, "alpha")?, obj_p);
     assert_eq!(f2.rt.head_object(S3_DS, "beta")?, obj_p2);

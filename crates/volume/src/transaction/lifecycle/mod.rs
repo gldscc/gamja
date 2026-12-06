@@ -55,6 +55,7 @@ impl Store {
                         .reclaim
                         .last_pending_free_segments
                         .store(stats.free_segments, Ordering::Relaxed);
+                    self.inner.refresh_reserve_exhausted(&group);
                 }
                 result
             }

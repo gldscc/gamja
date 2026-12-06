@@ -22,24 +22,24 @@ use contracts::{
     branch::{BranchId, BranchSelector},
     table::{
         ConditionCheck, DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp,
-        TABLE_KEY_PREFIX, TableBranchContext, TableConflict, TableId, TableKey, UpdateItemReq,
-        UpdateItemResp,
+        TableBranchContext, TableConflict, TableId, TableKey, UpdateItemReq, UpdateItemResp,
     },
 };
-use model::{CachePadded, Error, Result};
+use model::{
+    CachePadded, Error, Result,
+    hash::{FxIntHasher, splitmix64},
+};
 use parking_lot::Mutex;
+use std::hash::Hasher;
 
 const BRANCH_OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_OVERLAY_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; BRANCH_OVERLAY_LOCK_SHARDS];
 
 fn branch_lock_shard(branch_id: &BranchId) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in branch_id.as_str().as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (BRANCH_OVERLAY_LOCK_SHARDS - 1)
+    let mut hasher = FxIntHasher::default();
+    hasher.write(branch_id.as_str().as_bytes());
+    (splitmix64(hasher.finish()) as usize) & (BRANCH_OVERLAY_LOCK_SHARDS - 1)
 }
 
 struct BranchItemWrite<'a> {
@@ -85,14 +85,12 @@ impl TableEngine {
         }
         let snap_gen = snap.generation();
         let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        for m in wtx.staged_mutations() {
-            if m.key.starts_with(TABLE_KEY_PREFIX) {
-                let encoded = match snap.get(m.key)? {
-                    Some(v) => Some(encode_live_value(&v)?),
-                    None => None,
-                };
-                keys_to_capture.push((m.key.to_vec(), encoded));
-            }
+        for key in wtx.staged_table_keys() {
+            let encoded = match snap.get(key)? {
+                Some(v) => Some(encode_live_value(&v)?),
+                None => None,
+            };
+            keys_to_capture.push((key.to_vec(), encoded));
         }
         if keys_to_capture.is_empty() {
             return Ok(());

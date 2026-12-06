@@ -62,6 +62,29 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
                 .export_range_snapshot(table_id, &start_pk, end_pk.as_deref())
                 .map(table_wire::TableSplitResponse::RangeSnapshot),
         ),
+        table_wire::TableSplitRequest::ExportRangeSnapshotPage {
+            table_id,
+            start_pk,
+            end_pk,
+            after_key,
+            max_page_bytes,
+        } => (
+            false,
+            split
+                .export_range_snapshot_page(
+                    table_id,
+                    &start_pk,
+                    end_pk.as_deref(),
+                    after_key.as_deref(),
+                    max_page_bytes as usize,
+                )
+                .map(
+                    |(bytes, next_after_key)| table_wire::TableSplitResponse::RangeSnapshotPage {
+                        bytes,
+                        next_after_key,
+                    },
+                ),
+        ),
         table_wire::TableSplitRequest::ImportRangeSnapshot { bytes } => (
             false,
             split
@@ -77,6 +100,16 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
             split
                 .seal_split_range(table_id, &start_pk, end_pk.as_deref())
                 .map(table_wire::TableSplitResponse::SealedEpoch),
+        ),
+        table_wire::TableSplitRequest::PurgeFencedOutSplitRange {
+            table_id,
+            keep_start_pk,
+            keep_end_pk,
+        } => (
+            false,
+            split
+                .purge_fenced_out_split_range(table_id, &keep_start_pk, keep_end_pk.as_deref())
+                .map(table_wire::TableSplitResponse::PurgedRows),
         ),
         table_wire::TableSplitRequest::SyncTableSchema { schema } => (
             false,

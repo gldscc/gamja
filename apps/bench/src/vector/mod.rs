@@ -559,7 +559,11 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     let mut limits = args.settings.native_limits()?;
     limits.max_read_views = limits.max_read_views.max(64);
     let store = Arc::new(Store::new(group, limits)?);
-    let engine = Arc::new(TableEngine::new(store));
+    let slab = Arc::new(replication::slab::SlabFabric::open_local_dir(
+        args.directory.join("slabs"),
+        Some(Arc::clone(&store)),
+    )?);
+    let engine = Arc::new(TableEngine::new(store).with_slab_port(slab));
 
     let tid_hybrid = TableId(101);
     let tid_mv = TableId(102);

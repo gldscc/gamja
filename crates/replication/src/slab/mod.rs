@@ -20,8 +20,10 @@ pub mod format;
 mod meta_log;
 pub mod packer;
 pub mod reader;
+mod reader_repair;
 pub mod slicer;
 pub mod store;
+mod store_port;
 pub mod stripe_writer;
 pub mod topology;
 pub mod transport;
@@ -36,8 +38,9 @@ pub use codec::{
     encode_chunk, global_codec_pool, is_all_zero, should_try_compress,
 };
 pub use format::{
-    SLAB_SEGMENT_MAX_BYTES, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabErasureProfile,
-    SlabSegmentHeader, SlabStripeHeader,
+    SLAB_SEGMENT_MAX_BYTES, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabDescribePayload,
+    SlabErasureProfile, SlabSegmentHeader, SlabShardStripeFrame, SlabShardStripeLocation,
+    SlabStripeHeader,
 };
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use reader::{SlabReadOptions, SlabReadStats, SlabReader};

@@ -263,6 +263,12 @@ impl Inner {
         Ok(published.reader.clone())
     }
 
+    pub(in crate::transaction) fn refresh_reserve_exhausted(&self, group: &Group) {
+        if let Ok(exhausted) = group.is_kv_reserve_exhausted() {
+            self.reserve_exhausted.store(exhausted, Ordering::Release);
+        }
+    }
+
     // The caller holds the writer mutex. Construct the reader before publishing wait-free via RCU.
     pub(in crate::transaction) fn finish_online_commit<T>(
         &self,
@@ -290,6 +296,7 @@ impl Inner {
                 self.reads
                     .published
                     .store(Some(Arc::new(PublishedView { reader, filter })));
+                self.refresh_reserve_exhausted(group);
                 Ok::<_, Error>(value)
             };
             publish().map_err(|error| {

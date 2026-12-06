@@ -1,7 +1,10 @@
 //! `:7000` `RpcServiceExtension` handlers for direct `1-hop` `SlabFabric` shard transport.
 
 use crate::{
-    client::slab::{PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD, PATH_SLAB_READ_RANGE},
+    client::slab::{
+        PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD, PATH_SLAB_DESCRIBE_SLAB,
+        PATH_SLAB_READ_RANGE,
+    },
     rpc::frame::QosTier,
     server::{
         CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
@@ -29,6 +32,7 @@ pub trait SlabShardRpcHandler: Send + Sync + 'static {
         slab_id: SlabId,
         shard_index: u8,
         segment_header: &[u8],
+        stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64>;
 
@@ -43,6 +47,8 @@ pub trait SlabShardRpcHandler: Send + Sync + 'static {
 
     fn delete_slab_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8)
     -> Result<()>;
+
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>>;
 }
 
 /// `:7000` extension plugin mounting `/v1/slab/*` direct shard read/write routes
@@ -102,6 +108,16 @@ impl RpcServiceExtension for SlabRpcExtension {
             .with_io_class(Class::Background)
             .with_max_body_bytes(256),
         )?;
+        router.register(
+            ExtensionRoute::new(
+                PATH_SLAB_DESCRIBE_SLAB,
+                self.rbac.clone(),
+                Arc::new(DescribeSlabHandler(Arc::clone(&self.handler))),
+            )
+            .with_qos(QosTier::P1)
+            .with_io_class(Class::Other)
+            .with_max_body_bytes(256),
+        )?;
         Ok(())
     }
 }
@@ -132,10 +148,18 @@ impl CustomRouteHandler for AppendStripeHandler {
             let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
             let segment_header =
                 r.read_bytes_u16(MAX_HEADER_BYTES, "slab_segment_header", Endian::Big)?;
+            let stripe_header =
+                r.read_bytes_u16(MAX_HEADER_BYTES, "slab_stripe_header", Endian::Big)?;
             let data = r.read_bytes_u32(MAX_STRIPE_BODY_BYTES, "slab_stripe_data", Endian::Big)?;
             r.finish()?;
-            let offset =
-                handler.append_shard_stripe(replica, slab_id, shard_index, segment_header, data)?;
+            let offset = handler.append_shard_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )?;
             Ok(Bytes::copy_from_slice(&offset.to_be_bytes()))
         }))
     }
@@ -173,6 +197,22 @@ impl CustomRouteHandler for DeleteShardHandler {
     }
 }
 
+struct DescribeSlabHandler(Arc<dyn SlabShardRpcHandler>);
+
+impl CustomRouteHandler for DescribeSlabHandler {
+    fn handle(&self, ctx: ExtensionContext) -> CustomRouteFuture {
+        let handler = Arc::clone(&self.0);
+        Box::pin(run_blocking(move || {
+            let mut r = BinaryReader::new(&ctx.body, "slab_describe_slab");
+            let replica = ReplicaId(r.read_bytes::<16>()?);
+            let slab_id = SlabId(r.read_u64_be()?);
+            r.finish()?;
+            let encoded = handler.describe_slab(replica, slab_id)?;
+            Ok(Bytes::from(encoded))
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +233,7 @@ mod tests {
             _slab_id: SlabId,
             _shard_index: u8,
             _segment_header: &[u8],
+            _stripe_header: &[u8],
             _data: &[u8],
         ) -> Result<u64> {
             Ok(42)
@@ -216,6 +257,10 @@ mod tests {
             _shard_index: u8,
         ) -> Result<()> {
             Ok(())
+        }
+
+        fn describe_slab(&self, _replica: ReplicaId, _slab_id: SlabId) -> Result<Vec<u8>> {
+            Ok(Vec::new())
         }
     }
 
@@ -264,7 +309,7 @@ mod tests {
         let s3_tls = pki::tls::client(&ca_pem, &s3_cert, &s3_key)?;
         let s3_client = SlabClient::with_tls_config(s3_cfg, Some(s3_tls))?;
         let err = s3_client
-            .append_shard_stripe(ReplicaId([1; 16]), SlabId(1), 0, b"hdr", b"data")
+            .append_shard_stripe(ReplicaId([1; 16]), SlabId(1), 0, b"hdr", b"st_hdr", b"data")
             .unwrap_err();
         assert!(
             matches!(err, Error::Unauthorized),
@@ -275,8 +320,14 @@ mod tests {
         agent_cfg.timeout = Duration::from_secs(5);
         let agent_tls = pki::tls::client(&ca_pem, &agent_cert, &agent_key)?;
         let agent_client = SlabClient::with_tls_config(agent_cfg, Some(agent_tls))?;
-        let offset =
-            agent_client.append_shard_stripe(ReplicaId([1; 16]), SlabId(1), 0, b"hdr", b"data")?;
+        let offset = agent_client.append_shard_stripe(
+            ReplicaId([1; 16]),
+            SlabId(1),
+            0,
+            b"hdr",
+            b"st_hdr",
+            b"data",
+        )?;
         assert_eq!(offset, 42);
         Ok(())
     }

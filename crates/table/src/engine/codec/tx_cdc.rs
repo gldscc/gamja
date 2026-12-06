@@ -3,14 +3,14 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_INLINE, ROW_TAG_OVERFLOW, ROW_TAG_SLAB, decode_item_bytes,
-            encode_inline_or_slab_tx, encode_item_bytes, parse_overflow_ptr,
+            ROW_TAG_INLINE, ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_item_bytes,
+            decode_slab_payload, encode_inline_or_slab_tx, encode_item_bytes,
         },
         write_tx::TableWriteTx,
     },
     keys,
 };
-use contracts::slab::{ExtentPtr, SlabPort};
+use contracts::slab::SlabPort;
 use contracts::table::{
     AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, PartitionId, QuantizationKind,
     TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
@@ -183,7 +183,7 @@ pub fn encode_cdc_for_write_tx(tx: &mut TableWriteTx, rec: &TableStreamRecord) -
 
 /// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot` + `SlabPort`.
 pub fn decode_cdc_from_snapshot(
-    snap: &Snapshot,
+    _snap: &Snapshot,
     slab: &dyn SlabPort,
     raw: &[u8],
 ) -> Result<TableStreamRecord> {
@@ -192,15 +192,8 @@ pub fn decode_cdc_from_snapshot(
         .ok_or_else(|| Error::corruption("empty stored CDC record"))?;
     match tag {
         ROW_TAG_INLINE => decode_cdc_record(rest),
-        ROW_TAG_OVERFLOW => {
-            let (addr, len) = parse_overflow_ptr(rest)?;
-            let mut buf = vec![0u8; len];
-            snap.read_bytes(addr, &mut buf)?;
-            decode_cdc_record(&buf)
-        }
-        ROW_TAG_SLAB => {
-            let ptr = ExtentPtr::decode(rest)?;
-            let bytes = slab.get_extent(&ptr)?;
+        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
+            let bytes = decode_slab_payload(slab, tag, rest)?;
             decode_cdc_record(&bytes)
         }
         _ => Err(Error::corruption("unknown stored CDC tag")),

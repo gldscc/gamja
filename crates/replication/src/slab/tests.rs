@@ -89,6 +89,18 @@ fn open_test_fabric(
 
 #[test]
 fn slab_segment_and_stripe_headers_satisfy_codec_contract() {
+    let location = contracts::slab::SlabLocation {
+        slab_id: SlabId(42),
+        primary_shard_0_node: "node-1".into(),
+        primary_shard_0_replica: [1; 16],
+        shards: (0..3)
+            .map(|idx| contracts::slab::SlabShardLocation {
+                shard_index: idx,
+                replica_id: [idx + 1; 16],
+                node_id: format!("node-{}", idx + 1),
+            })
+            .collect(),
+    };
     let seg = SlabSegmentHeader {
         version: SlabSegmentHeader::VERSION,
         slab_id: SlabId(42),
@@ -96,6 +108,7 @@ fn slab_segment_and_stripe_headers_satisfy_codec_contract() {
         profile: SlabErasureProfile::RS_2_1,
         epoch: 7,
         created_at_ms: 1_700_000_000_000,
+        location: location.clone(),
     };
     assert_codec_contract(&seg, SlabSegmentHeader::encode, SlabSegmentHeader::decode);
     assert_rejects_legacy_json(SlabSegmentHeader::decode);
@@ -113,6 +126,29 @@ fn slab_segment_and_stripe_headers_satisfy_codec_contract() {
     };
     assert_codec_contract(&stripe, SlabStripeHeader::encode, SlabStripeHeader::decode);
     assert_rejects_legacy_json(SlabStripeHeader::decode);
+
+    let frame = SlabShardStripeFrame {
+        header: stripe,
+        shard_digests: vec![[7u8; 32]; 3],
+    };
+    assert_codec_contract(
+        &frame,
+        SlabShardStripeFrame::encode,
+        SlabShardStripeFrame::decode,
+    );
+    let describe = SlabDescribePayload {
+        location,
+        stripes: vec![SlabShardStripeLocation {
+            shard_index: 1,
+            disk_offset: 4096,
+            frame,
+        }],
+    };
+    assert_codec_contract(
+        &describe,
+        SlabDescribePayload::encode,
+        SlabDescribePayload::decode,
+    );
 }
 
 #[test]
@@ -163,12 +199,14 @@ fn depth_1_super_feature_zstd_delta_and_no_depth_2_chaining() -> Result<()> {
     let targets = vec![make_target(1, 100, false)];
     let (fabric, _) = open_test_fabric(&dir, targets, 4 << 20, false)?;
 
-    // Create a base chunk with rich dictionary content (>64 KiB pseudo-random mixed with repeating templates)
-    // so standalone Zstd is substantial (~30+ KiB) while delta vs base compresses >4x smaller!
+    // Create a base chunk with rich dictionary content (pseudo-random + >=5% compressible prefix
+    // so standalone Zstd encodes as `SlabCodec::Zstd` ~57 KiB while delta vs base compresses >50x smaller).
     let mut base = pseudo_random(0xDEAD_BEEF_1234, 64 * 1024);
-    // Keep it non-zero and high enough standalone Zstd size so delta achieves >= 4x shrinkage.
+    for (i, b) in base[..8192].iter_mut().enumerate() {
+        *b = (i & 0x0F) as u8;
+    }
     let base_ptr = fabric.put_chunk(&base)?;
-    assert!(matches!(base_ptr.codec, SlabCodec::Raw | SlabCodec::Zstd));
+    assert_eq!(base_ptr.codec, SlabCodec::Zstd);
 
     // Mutate only 256 bytes in the middle -> same Super-Features hit ClockCache!
     let mut child1 = base.clone();
@@ -356,13 +394,20 @@ fn lrc_12_2_2_and_rs_4_2_repair_with_straggler_quorum() -> Result<()> {
             slab_id: SlabId,
             shard_index: u8,
             segment_header: &[u8],
+            stripe_header: &[u8],
             data: &[u8],
         ) -> Result<u64> {
             if replica == self.fail_replica {
                 return Err(Error::OutcomeUnknown("simulated straggler node".into()));
             }
-            self.inner
-                .append_shard_stripe(replica, slab_id, shard_index, segment_header, data)
+            self.inner.append_shard_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
         }
         fn read_shard_range(
             &self,
@@ -670,10 +715,17 @@ fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<(
             slab_id: SlabId,
             shard_index: u8,
             segment_header: &[u8],
+            stripe_header: &[u8],
             data: &[u8],
         ) -> Result<u64> {
-            self.inner
-                .append_shard_stripe(replica, slab_id, shard_index, segment_header, data)
+            self.inner.append_shard_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
         }
         fn read_shard_range(
             &self,
@@ -697,6 +749,16 @@ fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<(
             shard_index: u8,
         ) -> Result<()> {
             self.inner.delete_slab_shard(replica, slab_id, shard_index)
+        }
+        fn describe_slab(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+        ) -> Result<Option<SlabDescribePayload>> {
+            if replica == self.blocked_replica {
+                return Err(Error::OutcomeUnknown("blocked peer".into()));
+            }
+            self.inner.describe_slab(replica, slab_id)
         }
         fn is_replica_healthy(&self, replica: ReplicaId) -> bool {
             replica != self.blocked_replica
@@ -857,5 +919,128 @@ fn sf47_directory_handles_out_of_order_and_duplicate_stripe_offsets() -> Result<
     assert_eq!(s0.header.payload_bytes, 300);
     assert_eq!(s1.header.payload_bytes, 100);
     assert_eq!(dir.snapshot_all_stripes().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn sf27_cold_survivor_discovers_slab_directory_and_recovers_from_rs21_node_loss() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![
+        make_target(1, 100, false),
+        make_target(2, 50, false),
+        make_target(3, 50, false),
+    ];
+    let local = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let dead_replica = targets[0].replica;
+    let survivor_replica = targets[1].replica;
+    let mut cfg1 = SlabFabricConfig::new(targets.clone());
+    cfg1.primary_hint = Some(dead_replica);
+    cfg1.fault_tolerance = 1;
+    let writer = SlabFabric::new(cfg1, Arc::clone(&local) as Arc<dyn SlabShardTransport>)?;
+    assert_eq!(writer.current_profile()?, SlabErasureProfile::RS_2_1);
+
+    let payload = pseudo_random(0x2727_2727, 96 * 1024);
+    let ptr = writer.put_chunk(&payload)?;
+    for s in 0..3u8 {
+        local.delete_slab_shard(dead_replica, ptr.slab_id, s)?;
+    }
+
+    let survivor_targets = vec![
+        make_target(1, 100, true),
+        make_target(2, 50, false),
+        make_target(3, 50, false),
+    ];
+    let mut cfg2 = SlabFabricConfig::new(survivor_targets);
+    cfg2.primary_hint = Some(survivor_replica);
+    cfg2.fault_tolerance = 1;
+    let survivor = SlabFabric::new(cfg2, Arc::clone(&local) as Arc<dyn SlabShardTransport>)?;
+    assert_eq!(survivor.get_extent(&ptr)?.as_ref(), payload.as_slice());
+
+    assert_eq!(survivor.current_profile()?, SlabErasureProfile::RS_1_1);
+    let ptr2 = survivor.put_chunk(b"post-failover-rs11-write")?;
+    assert_eq!(
+        survivor.get_extent(&ptr2)?.as_ref(),
+        b"post-failover-rs11-write"
+    );
+    Ok(())
+}
+
+#[test]
+fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<()> {
+    struct FailPeerWrite {
+        inner: Arc<LocalSlabTransport>,
+        fail_replica: ReplicaId,
+    }
+    impl SlabShardTransport for FailPeerWrite {
+        fn append_shard_stripe(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            segment_header: &[u8],
+            stripe_header: &[u8],
+            data: &[u8],
+        ) -> Result<u64> {
+            if replica == self.fail_replica {
+                return Err(Error::OutcomeUnknown("dead peer".into()));
+            }
+            self.inner.append_shard_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
+        }
+        fn read_shard_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>> {
+            self.inner
+                .read_shard_range(replica, slab_id, shard_index, offset, len)
+        }
+        fn delete_slab_shard(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+        ) -> Result<()> {
+            self.inner.delete_slab_shard(replica, slab_id, shard_index)
+        }
+        fn describe_slab(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+        ) -> Result<Option<SlabDescribePayload>> {
+            self.inner.describe_slab(replica, slab_id)
+        }
+    }
+
+    let dir = TempDir::new()?;
+    let targets = vec![
+        make_target(1, 100, false),
+        make_target(2, 50, false),
+        make_target(3, 50, false),
+    ];
+    let dead_replica = targets[0].replica;
+    let survivor_replica = targets[1].replica;
+    let local = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let failing = Arc::new(FailPeerWrite {
+        inner: Arc::clone(&local),
+        fail_replica: dead_replica,
+    });
+    let mut cfg = SlabFabricConfig::new(targets);
+    cfg.primary_hint = Some(survivor_replica);
+    cfg.fault_tolerance = 1;
+    let fabric = SlabFabric::new(cfg, failing)?;
+    let data = pseudo_random(0x55AA_55AA, 32 * 1024);
+    let ptr = fabric.put_chunk(&data)?;
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+    assert_eq!(fabric.get_extent(&ptr)?.as_ref(), data.as_slice());
     Ok(())
 }

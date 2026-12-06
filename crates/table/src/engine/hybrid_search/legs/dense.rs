@@ -188,7 +188,13 @@ fn score_spfresh_pending(
             unique_lists.push(list_id);
         }
     }
-    cached.prefetch_hot_entries(ctx.snap, ctx.table_id, spec.vidx_id, &unique_lists)?;
+    cached.prefetch_hot_entries(
+        ctx.snap,
+        ctx.engine.slab_port().as_ref(),
+        ctx.table_id,
+        spec.vidx_id,
+        &unique_lists,
+    )?;
 
     let mut loaded_meta: HashMap<PostingListId, LoadedSearchList> =
         HashMap::with_capacity(unique_lists.len());
@@ -225,13 +231,8 @@ fn score_spfresh_pending(
 
     if !targets.is_empty() {
         let mut raw_f32 = vec![0.0f32; targets.len() * spec.dim];
-        ctx.engine.fetch_raw_rerank_vectors(
-            ctx.snap,
-            cached,
-            &mut loaded_meta,
-            &targets,
-            &mut raw_f32,
-        )?;
+        ctx.engine
+            .fetch_raw_rerank_vectors(cached, &mut loaded_meta, &targets, &mut raw_f32)?;
         for (&doc_u64, vec_slice) in target_doc_ids.iter().zip(raw_f32.chunks_exact(spec.dim)) {
             scored.push((doc_u64, spec.metric.distance(spec.query, vec_slice)));
         }

@@ -53,7 +53,6 @@ impl AgentNode {
             },
             runtime: RuntimeSupervision {
                 drain_timeout: Duration::from_secs(config.network.drain_timeout_seconds),
-                zero_knob: storage.zero_knob,
                 scrubber: data.scrubber,
                 maintenance: storage.maintenance,
                 tree_state: storage.tree_state,

@@ -24,7 +24,34 @@ pub(super) fn peer_worker_loop(
         match track.queue.pop_blocking() {
             PeerCommand::Shutdown => break,
             PeerCommand::Replicate { batch, votes } => {
-                handle_peer_replicate(&shared, &track, client.as_ref(), &batch, &votes);
+                let extra = track.queue.drain_contiguous_replicates(&batch);
+                if extra.is_empty() {
+                    handle_peer_replicate(&shared, &track, client.as_ref(), &batch, &[votes]);
+                } else {
+                    let mut all_votes = Vec::with_capacity(1 + extra.len());
+                    all_votes.push(votes);
+                    let total_entries = batch.entries.len()
+                        + extra.iter().map(|(b, _)| b.entries.len()).sum::<usize>();
+                    let mut merged_entries = Vec::with_capacity(total_entries);
+                    merged_entries.extend(batch.entries.iter().cloned());
+                    let mut max_leader_commit = batch.leader_commit;
+                    for (next_batch, next_votes) in extra {
+                        max_leader_commit = max_leader_commit.max(next_batch.leader_commit);
+                        merged_entries.extend(next_batch.entries.iter().cloned());
+                        all_votes.push(next_votes);
+                    }
+                    let merged = ReplicatedBatch {
+                        group: batch.group,
+                        term: batch.term,
+                        leader: batch.leader,
+                        prev_order: batch.prev_order,
+                        prev_term: batch.prev_term,
+                        entry_term: batch.entry_term,
+                        leader_commit: max_leader_commit,
+                        entries: merged_entries,
+                    };
+                    handle_peer_replicate(&shared, &track, client.as_ref(), &merged, &all_votes);
+                }
             }
             PeerCommand::ReadFence { request, votes } => {
                 handle_peer_read_fence(&shared, &track, client.as_ref(), request, &votes);
@@ -41,10 +68,12 @@ fn handle_peer_replicate(
     track: &PeerTrack,
     client: &dyn QuorumReplica,
     batch: &ReplicatedBatch,
-    votes: &VoteState,
+    votes_list: &[Arc<VoteState>],
 ) {
     if shared.is_deposed() {
-        votes.record_failure();
+        for votes in votes_list {
+            votes.record_failure();
+        }
         return;
     }
     let outcome = match client.replicate_batch(batch) {
@@ -80,12 +109,22 @@ fn handle_peer_replicate(
         }
     };
     match outcome {
-        ShipResult::Shipped => votes.record_success(),
+        ShipResult::Shipped => {
+            for votes in votes_list {
+                votes.record_success();
+            }
+        }
         ShipResult::StaleTerm(higher) if higher > shared.identity.term => {
             shared.handle_stale_term(higher);
-            votes.record_stale_term(higher);
+            for votes in votes_list {
+                votes.record_stale_term(higher);
+            }
         }
-        ShipResult::StaleTerm(_) | ShipResult::Failed => votes.record_failure(),
+        ShipResult::StaleTerm(_) | ShipResult::Failed => {
+            for votes in votes_list {
+                votes.record_failure();
+            }
+        }
     }
 }
 

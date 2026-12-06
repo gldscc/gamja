@@ -1087,11 +1087,6 @@ fn a63_tkv1_codec_contract_and_limits() {
     let sample = vec![
         OwnedTableKvOp::Put(b"\x82tbl/1/r/k1".to_vec(), b"value-one".to_vec()),
         OwnedTableKvOp::Delete(b"\x82tbl/1/r/k2".to_vec()),
-        OwnedTableKvOp::ExtentPut {
-            key: b"\x82ext/vec/1".to_vec(),
-            flags: 7,
-            payload: vec![0x5a; 32],
-        },
         OwnedTableKvOp::Put(
             crate::auto_rag::AUTO_RAG_POLICY_PREFIX.to_vec(),
             b"rag".to_vec(),
@@ -1116,21 +1111,11 @@ fn a63_tkv1_codec_contract_and_limits() {
         Err(model::Error::Corruption(_))
     ));
 
-    // Disallowed key namespace and empty extent payload fail closed with Error::InvalidArgument.
+    // Disallowed key namespace fails closed with Error::InvalidArgument.
     let bad_ns =
         encode_tkv1_owned(&[OwnedTableKvOp::Put(b"unscoped/key".to_vec(), b"v".to_vec())]).unwrap();
     assert!(matches!(
         decode_tkv1_owned(&bad_ns, &limits, allow),
-        Err(model::Error::InvalidArgument(_))
-    ));
-    let empty_ext = encode_tkv1_owned(&[OwnedTableKvOp::ExtentPut {
-        key: b"\x82ext/1".to_vec(),
-        flags: 1,
-        payload: Vec::new(),
-    }])
-    .unwrap();
-    assert!(matches!(
-        decode_tkv1_owned(&empty_ext, &limits, allow),
         Err(model::Error::InvalidArgument(_))
     ));
 

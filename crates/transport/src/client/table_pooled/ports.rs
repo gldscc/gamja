@@ -179,6 +179,19 @@ impl TableSplitPort for PooledTableClient {
         })
     }
 
+    fn export_range_snapshot_page(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+        after_key: Option<&[u8]>,
+        max_page_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        self.execute_for_key(table_id, start_pk, |c| {
+            c.export_range_snapshot_page(table_id, start_pk, end_pk, after_key, max_page_bytes)
+        })
+    }
+
     fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
         self.primary_client()?.import_range_snapshot(bytes)
     }
@@ -191,6 +204,17 @@ impl TableSplitPort for PooledTableClient {
     ) -> Result<u64> {
         self.execute_for_key(table_id, start_pk, |c| {
             c.seal_split_range(table_id, start_pk, end_pk)
+        })
+    }
+
+    fn purge_fenced_out_split_range(
+        &self,
+        table_id: TableId,
+        keep_start_pk: &[u8],
+        keep_end_pk: Option<&[u8]>,
+    ) -> Result<u64> {
+        self.execute_for_key(table_id, keep_start_pk, |c| {
+            c.purge_fenced_out_split_range(table_id, keep_start_pk, keep_end_pk)
         })
     }
 

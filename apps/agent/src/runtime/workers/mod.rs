@@ -8,6 +8,7 @@ use self::controller_bootstrap::{
 };
 use super::{
     admin::AgentAdminService,
+    slab::AgentSlabPlane,
     tree::{HeartbeatTarget, TreeSyncState},
 };
 use crate::{
@@ -30,6 +31,7 @@ pub(super) fn epoch_watch_loop(
     controller: ControllerClient,
     admin: Arc<AgentAdminService>,
     tree_state: Arc<TreeSyncState>,
+    slab_plane: Arc<AgentSlabPlane>,
     replication: Option<Arc<ReplicationCluster>>,
     signal: ShutdownSignal,
 ) {
@@ -78,10 +80,12 @@ pub(super) fn epoch_watch_loop(
             continue;
         };
         if epoch_map.epoch <= last_handled_epoch {
+            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
             continue;
         }
         let Some(repl) = &replication else {
             last_handled_epoch = epoch_map.epoch;
+            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
             continue;
         };
 
@@ -124,6 +128,7 @@ pub(super) fn epoch_watch_loop(
                 admin.wake_heartbeat();
             }
         }
+        slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
     }
 }
 
@@ -245,6 +250,7 @@ pub(super) struct ControllerLoopContext<'a> {
     pub(super) controller: ControllerClient,
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
+    pub(super) slab_plane: &'a Arc<AgentSlabPlane>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
     pub(super) quota: &'a Arc<super::quota::AgentQuotaRuntime>,
     pub(super) shield: &'a Arc<super::shield::AgentShieldRuntime>,

@@ -94,7 +94,6 @@ pub struct TextChunk {
     pub text: String,
     pub byte_start: usize,
     pub byte_end: usize,
-    pub approx_tokens: usize,
 }
 
 /// Estimate approximate token count for English, CJK/Korean, code, and emoji text.
@@ -256,15 +255,11 @@ pub fn chunk_text(
     raw_windows
         .into_iter()
         .enumerate()
-        .map(|(index, (byte_start, byte_end, chunk_str))| {
-            let approx_tokens = approx_token_count(&chunk_str);
-            TextChunk {
-                index,
-                text: chunk_str,
-                byte_start,
-                byte_end,
-                approx_tokens,
-            }
+        .map(|(index, (byte_start, byte_end, chunk_str))| TextChunk {
+            index,
+            text: chunk_str,
+            byte_start,
+            byte_end,
         })
         .collect()
 }

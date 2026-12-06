@@ -83,17 +83,6 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         drop(blob);
 
         let ptr = ptrs[0];
-        let header_len = replication::slab::format::SlabSegmentHeader {
-            version: replication::slab::format::SlabSegmentHeader::VERSION,
-            slab_id: ptr.slab_id,
-            shard_index: 0,
-            profile: replication::slab::format::SlabErasureProfile::Single,
-            epoch: 1,
-            created_at_ms: 0,
-        }
-        .encode()
-        .unwrap()
-        .len() as u64;
         let mut slab_root = image.as_os_str().to_os_string();
         slab_root.push(".slab");
         let replica_hex = model::hex::encode(&pool.raw_store().id());
@@ -104,6 +93,13 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             .write(true)
             .open(&shard_path)
             .unwrap();
+        let mut prefix_len_buf = [0u8; 4];
+        file.read_exact(&mut prefix_len_buf).unwrap();
+        let seg_len = u64::from(u32::from_be_bytes(prefix_len_buf));
+        file.seek(SeekFrom::Start(4 + seg_len)).unwrap();
+        file.read_exact(&mut prefix_len_buf).unwrap();
+        let stripe_len = u64::from(u32::from_be_bytes(prefix_len_buf));
+        let header_len = 8 + seg_len + stripe_len;
         let offset = header_len + u64::from(ptr.byte_offset) + u64::from(ptr.stored_len) - 1;
         let mut byte = [0];
         file.seek(SeekFrom::Start(offset)).unwrap();

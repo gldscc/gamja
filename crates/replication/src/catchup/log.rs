@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{IoSlice, Read, Seek, SeekFrom, Write},
+    io::{IoSlice, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use volume::Store;
@@ -206,27 +206,6 @@ pub(super) fn classify_against_inner(
     Ok(FrameCheck::Append)
 }
 
-pub(super) fn write_all_vectored<W: Write>(
-    writer: &mut W,
-    mut bufs: &mut [IoSlice<'_>],
-) -> Result<()> {
-    IoSlice::advance_slices(&mut bufs, 0);
-    while !bufs.is_empty() {
-        match writer.write_vectored(bufs) {
-            Ok(0) => {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "write_vectored returned 0 bytes written",
-                )));
-            }
-            Ok(written) => IoSlice::advance_slices(&mut bufs, written),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(Error::Io(err)),
-        }
-    }
-    Ok(())
-}
-
 fn write_and_sync_frames(
     file: &mut File,
     start_offset: u64,
@@ -238,7 +217,7 @@ fn write_and_sync_frames(
         slices.push(IoSlice::new(frame.header));
         slices.push(IoSlice::new(frame.body));
     }
-    if let Err(err) = write_all_vectored(file, &mut slices) {
+    if let Err(err) = model::fs::write_all_vectored(file, &mut slices) {
         let _ = file.set_len(start_offset);
         return Err(err);
     }
@@ -607,89 +586,4 @@ pub(super) fn read_verified_frame_from_file(
         ));
     }
     decode_batch(&body)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io;
-
-    struct PartialVectoredWriter {
-        max_per_call: usize,
-        interrupt_every: usize,
-        calls: usize,
-        out: Vec<u8>,
-        fail_zero_after: Option<usize>,
-    }
-
-    impl Write for PartialVectoredWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let n = buf.len().min(self.max_per_call);
-            self.out.extend_from_slice(&buf[..n]);
-            Ok(n)
-        }
-
-        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-            self.calls += 1;
-            if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
-            }
-            if self
-                .fail_zero_after
-                .is_some_and(|limit| self.out.len() >= limit)
-            {
-                return Ok(0);
-            }
-            let mut budget = self.max_per_call;
-            let mut written = 0usize;
-            for slice in bufs {
-                if budget == 0 {
-                    break;
-                }
-                let take = slice.len().min(budget);
-                self.out.extend_from_slice(&slice[..take]);
-                written += take;
-                budget -= take;
-                if take < slice.len() {
-                    break;
-                }
-            }
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn write_all_vectored_handles_partial_writes_eintr_and_write_zero() -> Result<()> {
-        let mut writer = PartialVectoredWriter {
-            max_per_call: 3,
-            interrupt_every: 2,
-            calls: 0,
-            out: Vec::new(),
-            fail_zero_after: None,
-        };
-        let mut slices = [
-            IoSlice::new(b""),
-            IoSlice::new(b"HEADER-123"),
-            IoSlice::new(b""),
-            IoSlice::new(b"BODY-PAYLOAD-XYZ"),
-        ];
-        write_all_vectored(&mut writer, &mut slices)?;
-        assert_eq!(writer.out, b"HEADER-123BODY-PAYLOAD-XYZ");
-
-        let mut zero_writer = PartialVectoredWriter {
-            max_per_call: 4,
-            interrupt_every: 0,
-            calls: 0,
-            out: Vec::new(),
-            fail_zero_after: Some(4),
-        };
-        let mut slices = [IoSlice::new(b"ABCDEF"), IoSlice::new(b"GHIJ")];
-        let err = write_all_vectored(&mut zero_writer, &mut slices).unwrap_err();
-        assert!(matches!(err, Error::Io(_)));
-        Ok(())
-    }
 }

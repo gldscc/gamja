@@ -10,7 +10,7 @@ use crate::{
         hybrid::codec::{ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket},
         store_io,
         vector_tiering::{ColdSealReport, SlabCommitGuard, approx_sparse_bucket_mem_bytes},
-        write_tx::{TableWriteTx, load_extent_snap},
+        write_tx::TableWriteTx,
     },
     keys,
 };
@@ -129,8 +129,8 @@ impl TableEngine {
 
         for &bucket_id in &to_seal {
             let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-            let (_ext, bytes) = load_extent_snap(&snap, &key)?;
-            let _ = decode_sparse_bucket(&bytes)?;
+            let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
+            let bytes = decode_raw_or_slab(slab, &raw)?;
             sealed_bytes = sealed_bytes.saturating_add(bytes.len() as u64);
             let ptr = slab_guard.put_chunk(&bytes)?;
             if let Some(old_ptr) = buckets.insert(bucket_id, ptr) {
@@ -138,6 +138,8 @@ impl TableEngine {
             }
         }
         drop(snap);
+
+        let replaced_bytes: u64 = replaced_ptrs.iter().map(|p| u64::from(p.raw_len)).sum();
 
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
@@ -155,9 +157,11 @@ impl TableEngine {
             tx.put_owned(cold_key, stored)?;
             for &bucket_id in &to_seal {
                 let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-                if let Some(len) = tx.extent_byte_len(&key)? {
+                if let Some(old_raw) = tx.get(&key)? {
+                    let len = crate::engine::codec::stored_raw_or_slab_bytes(&old_raw)? as u64;
+                    release_slab_blob_tx(tx, Some(&old_raw))?;
                     deleted_hot_bytes = deleted_hot_bytes.saturating_add(len);
-                    tx.delete_extent(&key)?;
+                    tx.delete_owned(key)?;
                 }
             }
             for ptr in replaced_ptrs {
@@ -177,8 +181,13 @@ impl TableEngine {
         let post_gen = self.store.generation()?;
         self.invalidate_sparse_index(table_id, sidx_id);
         let perf = self.cold_runtime.perf();
-        perf.cold_lrc_segment_bytes
-            .store(sealed_bytes, Ordering::Relaxed);
+        if sealed_bytes >= replaced_bytes {
+            perf.cold_lrc_segment_bytes
+                .fetch_add(sealed_bytes - replaced_bytes, Ordering::Relaxed);
+        } else {
+            perf.cold_lrc_segment_bytes
+                .fetch_sub(replaced_bytes - sealed_bytes, Ordering::Relaxed);
+        }
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }

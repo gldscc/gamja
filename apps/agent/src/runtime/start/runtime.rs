@@ -241,6 +241,7 @@ pub(super) fn spawn_background_workers(
             controller: ctrl,
             admin: &repl_shield.admin,
             tree_state: &storage.tree_state,
+            slab_plane: &storage.slab_plane,
             replication: &repl_shield.replication,
             quota: &data.quota,
             shield: &repl_shield.shield,

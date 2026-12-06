@@ -81,7 +81,7 @@ impl AllocationPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ActiveCursorRequest {
+pub(in crate::device) struct ActiveCursorRequest {
     pub(super) length: usize,
     pub(super) kind: AllocationKind,
     pub(super) class: SegmentClass,
@@ -177,6 +177,31 @@ impl Group {
         let ready = self.count_empty_extents(PAGE_BYTES, 2)? == 2;
         self.mode.metadata_headroom = Some(ready);
         Ok(ready)
+    }
+
+    /// Returns `true` when ordinary writes cannot open a metadata segment without
+    /// breaching the strict 2-segment reserve floor (`ReservePolicy::Standard`).
+    /// Small (`< 4`-segment) volumes use `ReservePolicy::Unrestricted` and return `false`.
+    pub(crate) fn is_kv_reserve_exhausted(&self) -> Result<bool> {
+        if !self.separate_classes() {
+            return Ok(false);
+        }
+        let empty = self.count_empty_extents(PAGE_BYTES, 3)?;
+        if empty < 2 {
+            return Ok(true);
+        }
+        if empty == 2
+            && self
+                .try_allocate_from_active_cursor(ActiveCursorRequest {
+                    length: PAGE_BYTES,
+                    kind: AllocationKind::Metadata,
+                    class: SegmentClass::Metadata,
+                })?
+                .is_none()
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

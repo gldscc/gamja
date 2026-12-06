@@ -31,6 +31,7 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use transport::{SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort};
 
 const SPLIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const SPLIT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Assign an initial replica group for a new table partition:
 /// reuse an active non-erasure Tier 1 quorum group when one exists so initial schema sync
@@ -197,16 +198,17 @@ pub(crate) fn execute_split_partition(
     let target_clients =
         resolve_group_clients(consensus, store, &target_group, source_group.leader_replica)?;
 
-    // 1. Sync schema and export initial upper-half snapshot [split_key, end_key) onto target replicas.
-    let initial_snapshot = source_client.export_range_snapshot(
+    // 1. Sync schema and stream upper-half snapshot [split_key, end_key) in <= 4 MiB pages.
+    for client in &target_clients {
+        client.sync_table_schema(&schema)?;
+    }
+    stream_range_snapshot(
+        &source_client,
+        &target_clients,
         req.table_id,
         &split_key,
         source_range.end_key.as_deref(),
     )?;
-    for client in &target_clients {
-        client.sync_table_schema(&schema)?;
-        client.import_range_snapshot(&initial_snapshot)?;
-    }
 
     // 2. Fence source primary to lower half [start_key, split_key).
     // From this point onward, any failure MUST roll back the source primary range fence!
@@ -268,13 +270,14 @@ fn finish_fenced_split(
         target_group,
     } = ctx;
     // 3. Catch up any upper-half delta written before source fence took effect, then seal targets.
-    let delta_snapshot = source_client.export_range_snapshot(
+    stream_range_snapshot(
+        source_client,
+        target_clients,
         source_range.table_id,
         split_key,
         source_range.end_key.as_deref(),
     )?;
     for client in target_clients {
-        client.import_range_snapshot(&delta_snapshot)?;
         client.seal_split_range(
             source_range.table_id,
             split_key,
@@ -346,6 +349,13 @@ fn finish_fenced_split(
     })?;
     outcome.into_result()?;
 
+    // 5. Reclaim fenced-out [split_key, end_key) rows + index entries + SlabFabric refcounts.
+    let _ = source_client.purge_fenced_out_split_range(
+        source_range.table_id,
+        &source_range.start_key,
+        Some(split_key),
+    );
+
     Ok(SplitPartitionReply {
         table_id: source_range.table_id,
         epoch: new_epoch,
@@ -354,6 +364,32 @@ fn finish_fenced_split(
         upper_partition,
         directory: new_directory,
     })
+}
+
+fn stream_range_snapshot(
+    source_client: &TableClient,
+    target_clients: &[TableClient],
+    table_id: contracts::table::TableId,
+    start_pk: &[u8],
+    end_pk: Option<&[u8]>,
+) -> std::result::Result<(), ProposeError> {
+    let mut after_key: Option<Vec<u8>> = None;
+    loop {
+        let (page, next) = source_client.export_range_snapshot_page(
+            table_id,
+            start_pk,
+            end_pk,
+            after_key.as_deref(),
+            SPLIT_PAGE_BYTES,
+        )?;
+        for client in target_clients {
+            client.import_range_snapshot(&page)?;
+        }
+        match next {
+            Some(cursor) => after_key = Some(cursor),
+            None => return Ok(()),
+        }
+    }
 }
 
 fn resolve_group_clients(

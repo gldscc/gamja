@@ -333,10 +333,10 @@ impl TableEngine {
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
-        const RAW_VECS_PER_SLAB_CHUNK: usize = 2;
-        let raw_chunk_vecs = RAW_VECS_PER_SLAB_CHUNK as u32;
+        const TARGET_COLD_RAW_CHUNK_BYTES: usize = 16 * 1024;
         struct PendingSealList {
             lid: PostingListId,
+            raw_chunk_vecs: u32,
             raw_count: usize,
         }
         let mut pending_payloads: Vec<Vec<u8>> =
@@ -344,12 +344,14 @@ impl TableEngine {
         let mut pending_lists: Vec<PendingSealList> = Vec::with_capacity(to_seal.len());
 
         for &lid in &to_seal {
-            let list = store_io::load_posting_list(&snap, table_id, vidx_id, lid)?;
+            let list = store_io::load_posting_list(&snap, slab, table_id, vidx_id, lid)?;
             let encoded_codes = list.encode()?;
             let mut raw_count = 0usize;
+            let mut raw_chunk_vecs = 1u32;
             if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
                 let raw_stride = list.raw_vecs.len() / list.record_ids.len();
-                let chunk_bytes = (RAW_VECS_PER_SLAB_CHUNK * raw_stride).max(raw_stride);
+                raw_chunk_vecs = (TARGET_COLD_RAW_CHUNK_BYTES / raw_stride.max(1)).max(1) as u32;
+                let chunk_bytes = (raw_chunk_vecs as usize) * raw_stride;
                 for slice in list.raw_vecs.chunks(chunk_bytes) {
                     sealed_bytes = sealed_bytes.saturating_add(slice.len() as u64);
                     pending_payloads.push(slice.to_vec());
@@ -358,7 +360,11 @@ impl TableEngine {
             }
             sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
             pending_payloads.push(encoded_codes);
-            pending_lists.push(PendingSealList { lid, raw_count });
+            pending_lists.push(PendingSealList {
+                lid,
+                raw_chunk_vecs,
+                raw_count,
+            });
         }
 
         let slice_refs: Vec<&[u8]> = pending_payloads.iter().map(Vec::as_slice).collect();
@@ -378,7 +384,7 @@ impl TableEngine {
                 pending.lid,
                 ColdListExtent {
                     posting_ptr,
-                    raw_chunk_vecs,
+                    raw_chunk_vecs: pending.raw_chunk_vecs,
                     raw_ptrs,
                 },
             ) {
@@ -387,6 +393,8 @@ impl TableEngine {
             }
         }
         drop(snap);
+
+        let replaced_bytes: u64 = replaced_ptrs.iter().map(|p| u64::from(p.raw_len)).sum();
 
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdVectorManifest::meta_key(table_id, vidx_id)?;
@@ -416,8 +424,13 @@ impl TableEngine {
         let post_gen = self.store.generation()?;
         self.invalidate_spfresh_index(table_id, vidx_id);
         let perf = self.cold_runtime.perf();
-        perf.cold_lrc_segment_bytes
-            .store(sealed_bytes, Ordering::Relaxed);
+        if sealed_bytes >= replaced_bytes {
+            perf.cold_lrc_segment_bytes
+                .fetch_add(sealed_bytes - replaced_bytes, Ordering::Relaxed);
+        } else {
+            perf.cold_lrc_segment_bytes
+                .fetch_sub(replaced_bytes - sealed_bytes, Ordering::Relaxed);
+        }
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }

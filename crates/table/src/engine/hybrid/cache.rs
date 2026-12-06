@@ -3,13 +3,13 @@
 use crate::{
     engine::{
         CowMap, TableEngine,
+        codec::decode_raw_or_slab,
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_mv_doc_tokens,
             decode_payload_doc, decode_sparse_bucket, to_bm25_params, to_mv_compression,
         },
         sparse::tiering::load_cold_sparse_manifest_snap,
         store_io::scan_snapshot_prefix,
-        write_tx::{load_extent_snap, try_load_extent_snap},
     },
     keys,
 };
@@ -164,7 +164,8 @@ impl CachedSparseIndex {
         }
 
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-        if let Some((_ext, bytes)) = try_load_extent_snap(snap, &ext_key)? {
+        if let Some(raw) = snap.get(&ext_key)? {
+            let bytes = decode_raw_or_slab(engine.slab_port().as_ref(), &raw)?;
             let decoded = decode_sparse_bucket(&bytes)?;
             let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
                 .into_iter()
@@ -343,10 +344,11 @@ impl TableEngine {
         let compression = to_mv_compression(spec.compression);
         let mut index =
             MultiVectorIndex::with_metric(spec.dimensions as usize, compression, metric)?;
+        let slab = self.slab_port().as_ref();
         let prefix = keys::mv_extent_index_prefix(table_id, mv_id)?;
-        scan_snapshot_prefix(snap, &prefix, None, true, |k, _v| {
+        scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
             let doc_id = keys::decode_mv_extent_doc_id(table_id, mv_id, k)?;
-            let (_ext, bytes) = load_extent_snap(snap, k)?;
+            let bytes = decode_raw_or_slab(slab, v)?;
             let tokens = decode_mv_doc_tokens(&bytes)?;
             let tok_refs: Vec<&[f32]> = tokens.tokens().collect();
             index.upsert_doc(u64::from(doc_id), &tok_refs)?;
@@ -406,7 +408,6 @@ mod tests {
         time::Duration,
     };
     use vector::sparse::PostingBlock;
-    use volume::extent::ExtentRef;
 
     fn sample_pl(doc_id: u64, w: f32) -> PostingList {
         PostingList {
@@ -565,16 +566,7 @@ mod tests {
                     .encode()?,
                 )?;
             }
-            let address = tx.append_bytes(&enc)?;
-            tx.put(
-                &pkey,
-                &ExtentRef {
-                    address,
-                    byte_len: enc.len() as u32,
-                    flags: 0,
-                }
-                .encode(),
-            )
+            tx.put(&pkey, &enc)
         })?;
         let engine = TableEngine::new(store.clone());
         let snap = store.snapshot()?;
@@ -596,7 +588,7 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&h1, &h2) && h1.doc_freq == 1);
 
-        let local_slab = crate::engine::local_slab::shared_arc_for_store(&store);
+        let local_slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
         let ptr = local_slab.put_chunk(&enc)?;
         let cm = Arc::new(ColdSparseManifest {
             manifest_epoch: 1,
