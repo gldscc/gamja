@@ -60,7 +60,9 @@ pub(super) fn epoch_watch_loop(
         } else if let Some(delta) = reply.delta {
             let needs_epoch = delta.requires_full_resync
                 || reply.epoch > last_handled_epoch
-                || !delta.unavailable_replicas.is_empty();
+                || !delta.unavailable_replicas.is_empty()
+                || (!delta.upserted_agents.is_empty()
+                    && !slab_plane.fabric.unhealthy_replicas_snapshot().is_empty());
             if needs_epoch {
                 controller
                     .tree_position(Some(admin.node_id()))
@@ -80,12 +82,20 @@ pub(super) fn epoch_watch_loop(
             continue;
         };
         if epoch_map.epoch <= last_handled_epoch {
-            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
+            slab_plane.sync_from_agents(
+                &epoch_map.agents,
+                Some(&epoch_map.unavailable_replicas),
+                epoch_map.revision,
+            );
             continue;
         }
         let Some(repl) = &replication else {
             last_handled_epoch = epoch_map.epoch;
-            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
+            slab_plane.sync_from_agents(
+                &epoch_map.agents,
+                Some(&epoch_map.unavailable_replicas),
+                epoch_map.revision,
+            );
             continue;
         };
 
@@ -128,7 +138,11 @@ pub(super) fn epoch_watch_loop(
                 admin.wake_heartbeat();
             }
         }
-        slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
+        slab_plane.sync_from_agents(
+            &epoch_map.agents,
+            Some(&epoch_map.unavailable_replicas),
+            epoch_map.revision,
+        );
     }
 }
 

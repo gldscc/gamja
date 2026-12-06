@@ -7,13 +7,11 @@ use super::{
     cache::{SlabCacheStats, SlabS3FifoCache},
     cas::CasIndex,
     codec::SuperFeatureIndex,
-    format::{SlabErasureProfile, SlabStripeHeader},
+    format::SlabErasureProfile,
     meta_log::SlabMetaLog,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{SlabReadOptions, SlabReadStats, SlabReader},
-    stripe_writer::{
-        SlabDirectory, SlabStripeRecord, StripeWriteFailure, write_packed_stripe_inner,
-    },
+    stripe_writer::{SlabDirectory, SlabStripeRecord, write_packed_stripe_inner},
     topology::{SlabPlacementPlan, plan_slab_placement},
     transport::SlabShardTransport,
 };
@@ -96,15 +94,15 @@ struct WriteMetrics {
 pub struct SlabFabric {
     pub(super) config: Arc<RwLock<SlabFabricConfig>>,
     cached_volume_capacity: AtomicU64,
-    replica_prefix: u32,
-    next_local_seq: Arc<AtomicU32>,
-    unhealthy_replicas: Arc<RwLock<HashSet<ReplicaId>>>,
+    pub(super) replica_prefix: u32,
+    pub(super) next_local_seq: Arc<AtomicU32>,
+    pub(super) unhealthy_replicas: Arc<RwLock<HashSet<ReplicaId>>>,
     pub(super) transport: Arc<dyn SlabShardTransport>,
     pub(super) cas: Arc<CasIndex>,
     pub(super) sf_index: Arc<SuperFeatureIndex>,
     pub(super) packer: Mutex<StripePacker>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<SlabPlacementPlan>>>,
-    retired_slabs: RwLock<HashSet<SlabId>>,
+    pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
     pub(super) directory: Arc<SlabDirectory>,
     cache: Arc<SlabS3FifoCache>,
     pub(super) reader: SlabReader,
@@ -266,6 +264,11 @@ impl SlabFabric {
         Ok(())
     }
 
+    /// Snapshot the current set of unhealthy/draining replica IDs tracked by this fabric.
+    pub fn unhealthy_replicas_snapshot(&self) -> HashSet<ReplicaId> {
+        self.unhealthy_replicas.read().clone()
+    }
+
     /// Expose the underlying [`CasIndex`] for epoch/state diagnostics.
     pub fn cas_index(&self) -> &CasIndex {
         &self.cas
@@ -409,79 +412,7 @@ impl SlabFabric {
         }
     }
 
-    fn remap_to_fresh_slab_and_commit(
-        &self,
-        packed: PackedStripe,
-        ref_counts: &[(ContentId, u64)],
-        epoch: u64,
-    ) -> Result<Vec<ExtentPtr>> {
-        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
-        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
-        let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
-        let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
-        let remapped_extents = remapped.extents.clone();
-        match write_packed_stripe_inner(
-            remapped,
-            &new_plan,
-            epoch,
-            &self.transport,
-            &self.directory,
-        ) {
-            Ok(record) => {
-                self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
-            }
-            Err(failure) => self.degrade_and_commit(failure, ref_counts, epoch),
-        }
-    }
-
-    fn degrade_and_commit(
-        &self,
-        failure: StripeWriteFailure,
-        ref_counts: &[(ContentId, u64)],
-        epoch: u64,
-    ) -> Result<Vec<ExtentPtr>> {
-        if failure.failed_replicas.is_empty() {
-            return Err(failure.error);
-        }
-        {
-            let mut unhealthy = self.unhealthy_replicas.write();
-            for &rep in &failure.failed_replicas {
-                unhealthy.insert(rep);
-            }
-            let mut cfg = self.config.write();
-            for target in &mut cfg.targets {
-                if failure.failed_replicas.contains(&target.replica) {
-                    target.unhealthy = true;
-                }
-            }
-            cfg.cluster_map = resolve_cluster_map(&cfg.targets, None)?;
-        }
-        self.retired_slabs
-            .write()
-            .insert(failure.packed.header.slab_id);
-        self.slab_plans.lock().clear();
-        {
-            let mut packer = self.packer.lock();
-            if packer.active_slab_id() == failure.packed.header.slab_id {
-                packer.rotate_slab();
-            }
-        }
-
-        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
-        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
-        let new_plan = self
-            .ensure_plan_for_slab(new_slab_id)
-            .map_err(|_| failure.error)?;
-
-        let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-        let remapped_extents = remapped.extents.clone();
-        let record =
-            write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport, &self.directory)
-                .map_err(|f| f.error)?;
-        self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
-    }
-
-    fn finalize_committed_stripe(
+    pub(super) fn finalize_committed_stripe(
         &self,
         record: &SlabStripeRecord,
         extents: Vec<ExtentPtr>,
@@ -550,7 +481,7 @@ fn query_volume_capacity(store: Option<&Arc<Store>>) -> u64 {
         .unwrap_or(0)
 }
 
-fn resolve_cluster_map(
+pub(super) fn resolve_cluster_map(
     targets: &[ReplicaTarget],
     existing: Option<ClusterMap>,
 ) -> Result<Option<ClusterMap>> {
@@ -563,34 +494,4 @@ fn resolve_cluster_map(
         )?)),
         None => Ok(None),
     }
-}
-
-fn remap_packed_stripe(
-    mut packed: PackedStripe,
-    new_slab_id: SlabId,
-    new_profile: SlabErasureProfile,
-) -> Result<PackedStripe> {
-    let old_header = packed.header;
-    let payload_len = old_header.payload_bytes as usize;
-    let (shard_bytes, padded_stripe_bytes) =
-        StripePacker::stripe_geometry(payload_len, new_profile.data_shards())?;
-    packed.stripe_bytes.truncate(payload_len);
-    packed.stripe_bytes.resize(padded_stripe_bytes as usize, 0);
-    let old_logical_offset = old_header.logical_offset;
-    for ext in &mut packed.extents {
-        ext.slab_id = new_slab_id;
-        ext.byte_offset -= old_logical_offset;
-    }
-    packed.header = SlabStripeHeader {
-        version: SlabStripeHeader::VERSION,
-        slab_id: new_slab_id,
-        stripe_index: 0,
-        logical_offset: 0,
-        payload_bytes: old_header.payload_bytes,
-        padded_stripe_bytes,
-        shard_bytes,
-        profile: new_profile,
-        payload_digest: old_header.payload_digest,
-    };
-    Ok(packed)
 }

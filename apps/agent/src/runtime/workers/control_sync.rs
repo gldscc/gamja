@@ -139,7 +139,8 @@ impl ControlSyncBackend for LiveControlSyncBackend {
         };
         self.last_discover_revision = reply.revision;
         self.tree_state.sync_from_agents(&reply.agents);
-        self.slab_plane.sync_from_agents(&reply.agents, None);
+        self.slab_plane
+            .sync_from_agents(&reply.agents, None, reply.revision);
         true
     }
 

@@ -1044,3 +1044,167 @@ fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<(
     assert_eq!(fabric.get_extent(&ptr)?.as_ref(), data.as_slice());
     Ok(())
 }
+
+struct ToggleFailWriteTransport {
+    inner: Arc<LocalSlabTransport>,
+    failing_replicas: parking_lot::Mutex<std::collections::HashSet<ReplicaId>>,
+}
+
+impl ToggleFailWriteTransport {
+    fn new(inner: Arc<LocalSlabTransport>) -> Self {
+        Self {
+            inner,
+            failing_replicas: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    fn set_failing(&self, replicas: &[ReplicaId]) {
+        *self.failing_replicas.lock() = replicas.iter().copied().collect();
+    }
+}
+
+impl SlabShardTransport for ToggleFailWriteTransport {
+    fn append_shard_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        if self.failing_replicas.lock().contains(&replica) {
+            return Err(Error::OutcomeUnknown("transient peer write error".into()));
+        }
+        self.inner.append_shard_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+
+    fn read_shard_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.inner
+            .read_shard_range(replica, slab_id, shard_index, offset, len)
+    }
+
+    fn delete_slab_shard(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<()> {
+        self.inner.delete_slab_shard(replica, slab_id, shard_index)
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        self.inner.describe_slab(replica, slab_id)
+    }
+}
+
+#[test]
+fn rs11_two_node_transient_peer_failure_returns_resource_exhausted_without_poisoning() -> Result<()>
+{
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false), make_target(2, 50, false)];
+    let primary = targets[0].replica;
+    let peer = targets[1].replica;
+    let local = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let transport = Arc::new(ToggleFailWriteTransport::new(local));
+    let mut cfg = SlabFabricConfig::new(targets);
+    cfg.primary_hint = Some(primary);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn SlabShardTransport>)?;
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+
+    // Simulate transient peer RPC failure: must return ResourceExhausted (not OutcomeUnknown)
+    // and leave targets and unhealthy_replicas unpoisoned.
+    transport.set_failing(&[peer]);
+    let data = pseudo_random(0x1122_3344, 32 * 1024);
+    let err = fabric.put_chunk(&data).unwrap_err();
+    assert!(
+        matches!(err, Error::ResourceExhausted(_)),
+        "expected ResourceExhausted, got {err:?}"
+    );
+    assert!(fabric.unhealthy_replicas_snapshot().is_empty());
+    assert!(fabric.config.read().targets.iter().all(|t| !t.unhealthy));
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+
+    // Once the peer recovers, the next write succeeds without needing update_targets.
+    transport.set_failing(&[]);
+    let ptr = fabric.put_chunk(&data)?;
+    assert_eq!(fabric.get_extent(&ptr)?.as_ref(), data.as_slice());
+    Ok(())
+}
+
+#[test]
+fn rs21_three_node_degrades_on_single_failure_and_fails_closed_on_two_failures_without_poisoning()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![
+        make_target(1, 100, false),
+        make_target(2, 50, false),
+        make_target(3, 50, false),
+    ];
+    let primary = targets[0].replica;
+    let peer2 = targets[1].replica;
+    let peer3 = targets[2].replica;
+    let local = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let transport = Arc::new(ToggleFailWriteTransport::new(local));
+    let mut cfg = SlabFabricConfig::new(targets);
+    cfg.primary_hint = Some(primary);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn SlabShardTransport>)?;
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_2_1);
+
+    // Two simultaneous peer failures leave 1 <= fault_tolerance (1) healthy nodes:
+    // must fail closed with ResourceExhausted without poisoning any target.
+    transport.set_failing(&[peer2, peer3]);
+    let data = pseudo_random(0x6677_8899, 32 * 1024);
+    let err = fabric.put_chunk(&data).unwrap_err();
+    assert!(
+        matches!(err, Error::ResourceExhausted(_)),
+        "expected ResourceExhausted, got {err:?}"
+    );
+    assert!(fabric.unhealthy_replicas_snapshot().is_empty());
+    assert!(fabric.config.read().targets.iter().all(|t| !t.unhealthy));
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_2_1);
+
+    // Single peer failure still degrades cleanly from RS(2,1) to RS(1,1).
+    transport.set_failing(&[peer3]);
+    let ptr = fabric.put_chunk(&data)?;
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+    assert!(fabric.unhealthy_replicas_snapshot().contains(&peer3));
+    assert!(!fabric.unhealthy_replicas_snapshot().contains(&peer2));
+    assert_eq!(fabric.get_extent(&ptr)?.as_ref(), data.as_slice());
+
+    // A second failure after degrading to RS(1,1) also fails closed with ResourceExhausted
+    // without poisoning peer2.
+    transport.set_failing(&[peer2, peer3]);
+    let err2 = fabric
+        .put_chunk(b"second-failure-after-degrade")
+        .unwrap_err();
+    assert!(
+        matches!(err2, Error::ResourceExhausted(_)),
+        "expected ResourceExhausted, got {err2:?}"
+    );
+    assert!(!fabric.unhealthy_replicas_snapshot().contains(&peer2));
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+    Ok(())
+}
