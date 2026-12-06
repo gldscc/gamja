@@ -100,7 +100,7 @@ mise run test:fast       # Workspace fast suite (GAMJA_TEST_FAST_SYNC=1)
 mise run test:durability # Crash, SIGKILL, and flush-barrier suite with real OS sync
 ```
 
-Additional guides: [Architecture](docs/architecture.md) · [Codebase Map](docs/codebase.md) · [Validation Plan](docs/validation.md) · [Alert Runbooks](docs/runbooks/alerts.md) · [Console OpenAPI Spec](docs/openapi/gamja-console.yaml) · [Deployment Overview](deploy/README.md) · [RAG SDK Examples](examples/rag/README.md).
+Additional guides: [Console OpenAPI Spec](docs/openapi/gamja-console.yaml) · [Deployment Overview](deploy/README.md) · [Observability & Alerts](deploy/observability/README.md) · [CI & Verification](scripts/ci/README.md) · [RAG SDK Examples](examples/rag/README.md).
 
 ## Security & License
 
