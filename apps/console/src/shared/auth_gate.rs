@@ -105,7 +105,7 @@ pub async fn authorize_http_caller(
             .await?
             .ok_or(Error::Unauthorized)?;
         if let Some(hdr_token) = headers
-            .get("x-amz-security-token")
+            .get(contracts::headers::amz::SECURITY_TOKEN)
             .and_then(|v| v.to_str().ok())
             && !sess
                 .credential

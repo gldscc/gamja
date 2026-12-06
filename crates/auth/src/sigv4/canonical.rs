@@ -307,44 +307,8 @@ pub fn parse_amz_date(raw: &str, expected_date: &str) -> Result<u64, SigV4Error>
             "invalid x-amz-date or credential date scope",
         ));
     }
-    let bad = || SigV4Error::new(SigV4ErrorKind::InvalidDate, "invalid x-amz-date");
-    let year: i64 = raw[0..4].parse().map_err(|_| bad())?;
-    let month: u32 = raw[4..6].parse().map_err(|_| bad())?;
-    let day: u32 = raw[6..8].parse().map_err(|_| bad())?;
-    let hour: u64 = raw[9..11].parse().map_err(|_| bad())?;
-    let min: u64 = raw[11..13].parse().map_err(|_| bad())?;
-    let sec: u64 = raw[13..15].parse().map_err(|_| bad())?;
-    if !(1..=12).contains(&month)
-        || day == 0
-        || day > days_in_month(year, month)
-        || hour > 23
-        || min > 59
-        || sec > 59
-    {
-        return Err(bad());
-    }
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (month as i64 + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    if days < 0 {
-        return Err(bad());
-    }
-    Ok((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap { 29 } else { 28 }
-        }
-        _ => 0,
-    }
+    model::time::parse_amz_date_utc(raw)
+        .map_err(|_| SigV4Error::new(SigV4ErrorKind::InvalidDate, "invalid x-amz-date"))
 }
 
 pub(super) use model::time::now_secs;

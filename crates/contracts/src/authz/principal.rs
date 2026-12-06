@@ -313,26 +313,21 @@ impl Principal {
             return Vec::new();
         }
         let mut keys = Vec::with_capacity(6);
-        let mut push_unique = |val: &str| {
-            if !val.is_empty() && !keys.iter().any(|existing| existing == val) {
-                keys.push(val.to_owned());
-            }
-        };
-        push_unique(&self.arn);
+        model::text::push_unique(&mut keys, &self.arn);
         if let Some(sub) = &self.sub {
-            push_unique(sub);
+            model::text::push_unique(&mut keys, sub);
         }
         if let Some(key_id) = &self.access_key_id {
-            push_unique(key_id);
+            model::text::push_unique(&mut keys, key_id);
         }
         if let Some(sa_id) = &self.service_account_id {
-            push_unique(sa_id);
+            model::text::push_unique(&mut keys, sa_id);
         }
         if let Some(src_id) = &self.source_identity {
-            push_unique(src_id);
+            model::text::push_unique(&mut keys, src_id);
         }
         if let Some(node_id) = &self.peer_node_id {
-            push_unique(node_id);
+            model::text::push_unique(&mut keys, node_id);
         }
         keys
     }

@@ -4,10 +4,9 @@
 pub use auth::sigv4::SigV4Request;
 #[cfg(test)]
 pub use auth::sigv4::{SigV4Credentials, sha256_hex};
-use contracts::{authz::ContextNeeds, secret::SecretString};
+use contracts::authz::ContextNeeds;
 
 use crate::{
-    config::StaticTableCredential,
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
     mapper::TargetOp,
@@ -19,9 +18,9 @@ use auth::{
 use contracts::authz::Principal;
 use gateway_kit::security::SecuritySyncTracker;
 use http::HeaderMap;
-use model::{crypto::ct_eq, pattern::glob_match, time::now_ms};
+use model::{crypto::ct_eq, time::now_ms};
 use serde_json::Value;
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
 
@@ -42,35 +41,11 @@ pub struct TableAuthContext<'a> {
     pub secure_transport: Option<bool>,
 }
 
-#[derive(Clone)]
-struct StaticEntry {
-    access_key: String,
-    secret_key: SecretString,
-    tables: Vec<String>,
-    read: bool,
-    write: bool,
-    #[cfg(test)]
-    test_authorizer: Option<(Arc<Authorizer>, Principal)>,
-}
-
-impl std::fmt::Debug for StaticEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StaticEntry")
-            .field("access_key", &self.access_key)
-            .field("secret_key", &self.secret_key)
-            .field("tables", &self.tables)
-            .field("read", &self.read)
-            .field("write", &self.write)
-            .finish()
-    }
-}
-
-/// SigV4 authenticator and `Authorizer` verifier backed by `auth::Authority` and/or static grants.
+/// SigV4 authenticator and `Authorizer` verifier backed exclusively by `auth::Authority`.
 pub struct SigV4Verifier {
     sigv4: auth::sigv4::SigV4Verifier,
     region: String,
     require_sigv4: bool,
-    static_creds: BTreeMap<String, StaticEntry>,
     authority: Option<Arc<auth::Authority>>,
     sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
@@ -80,32 +55,15 @@ impl SigV4Verifier {
         region: impl Into<String>,
         require_sigv4: bool,
         max_clock_skew_secs: u64,
-        static_credentials: &[StaticTableCredential],
         authority: Option<Arc<auth::Authority>>,
     ) -> model::Result<Self> {
         let region = region.into();
-        let mut static_creds = BTreeMap::new();
-        for c in static_credentials {
-            static_creds.insert(
-                c.access_key.clone(),
-                StaticEntry {
-                    access_key: c.access_key.clone(),
-                    secret_key: c.secret_key.clone(),
-                    tables: c.tables.clone(),
-                    read: c.read,
-                    write: c.write,
-                    #[cfg(test)]
-                    test_authorizer: None,
-                },
-            );
-        }
         let sigv4 =
             auth::sigv4::SigV4Verifier::new(region.clone(), ALLOWED_SERVICES, max_clock_skew_secs);
         Ok(Self {
             sigv4,
             region,
             require_sigv4,
-            static_creds,
             authority,
             sync_tracker: None,
         })
@@ -113,19 +71,6 @@ impl SigV4Verifier {
 
     pub fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {
         self.sync_tracker = Some(tracker);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_authorizer(
-        mut self,
-        access_key: &str,
-        authorizer: Arc<Authorizer>,
-        principal: Principal,
-    ) -> Self {
-        if let Some(entry) = self.static_creds.get_mut(access_key) {
-            entry.test_authorizer = Some((authorizer, principal));
-        }
         self
     }
 
@@ -193,36 +138,6 @@ impl SigV4Verifier {
         let supplied_token = header_str(request.headers, contracts::headers::amz::SECURITY_TOKEN)?;
         let resource = self.resource_arn(table_name);
         let access_key = validated.access_key();
-
-        if let Some(entry) = self.static_creds.get(access_key) {
-            if supplied_token.is_some() {
-                return Err(DynamoError::new(
-                    DynamoErrorCode::UnrecognizedClientException,
-                    "unexpected security token for static credential",
-                ));
-            }
-            validated
-                .verify_signature(entry.secret_key.expose_secret())
-                .map_err(map_sigv4_error)?;
-            self.authorize_static(entry, table_name, is_write)?;
-            #[cfg(test)]
-            if let Some((authorizer, principal)) = &entry.test_authorizer {
-                authorize_via_authorizer(
-                    Arc::clone(authorizer),
-                    principal.clone(),
-                    action,
-                    &resource,
-                    (None, None),
-                    table_name,
-                    ctx,
-                )
-                .await?;
-            }
-            return Ok(AuthIdentity {
-                access_key: entry.access_key.clone(),
-                principal: entry.access_key.clone(),
-            });
-        }
 
         let Some(authority) = &self.authority else {
             return Err(DynamoError::new(
@@ -294,36 +209,6 @@ impl SigV4Verifier {
             access_key: access_key.to_owned(),
             principal: session.credential.principal,
         })
-    }
-
-    fn authorize_static(
-        &self,
-        entry: &StaticEntry,
-        table_name: Option<&str>,
-        is_write: bool,
-    ) -> Result<(), DynamoError> {
-        if is_write && !entry.write {
-            return Err(DynamoError::access_denied(
-                "credential lacks write permission",
-            ));
-        }
-        if !is_write && !entry.read {
-            return Err(DynamoError::access_denied(
-                "credential lacks read permission",
-            ));
-        }
-        if let Some(table) = table_name
-            && !entry.tables.is_empty()
-            && !entry
-                .tables
-                .iter()
-                .any(|pattern| glob_match(pattern, table))
-        {
-            return Err(DynamoError::access_denied(format!(
-                "credential lacks access to table '{table}'"
-            )));
-        }
-        Ok(())
     }
 
     pub fn resource_arn(&self, table_name: Option<&str>) -> String {
@@ -430,7 +315,7 @@ pub fn sign_v4(
         (contracts::headers::amz::DATE, amz_date),
     ];
     if let Some(t) = target {
-        headers.push(("x-amz-target", t));
+        headers.push((contracts::headers::amz::TARGET, t));
     }
     auth::sigv4::sign_v4(
         credentials,
@@ -457,25 +342,4 @@ fn header_str(
     val.to_str()
         .map(Some)
         .map_err(|_| DynamoError::validation("non-ASCII request header"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn static_entry_debug_redacts_secret_key() {
-        let entry = StaticEntry {
-            access_key: "AKIASTATICENTRY".into(),
-            secret_key: SecretString::new("table-static-entry-secret-42"),
-            tables: vec!["*".into()],
-            read: true,
-            write: false,
-            test_authorizer: None,
-        };
-        let dbg = format!("{entry:?}");
-        assert!(dbg.contains("AKIASTATICENTRY"));
-        assert!(dbg.contains("[REDACTED]"));
-        assert!(!dbg.contains("table-static-entry-secret-42"));
-    }
 }

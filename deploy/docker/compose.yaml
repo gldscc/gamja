@@ -299,7 +299,6 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_REGISTRY_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
-      GAMJA_REGISTRY_ROLES_JSON: ${GAMJA_REGISTRY_ROLES_JSON:-[]}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
@@ -375,7 +374,6 @@ services:
       GAMJA_NODE_ID: ${GAMJA_GW_TABLE_NODE_ID:-gamja-gw-table-1}
       GAMJA_TABLE_BIND: 0.0.0.0:8000
       GAMJA_METRICS_BIND: 0.0.0.0:9090
-      GAMJA_TABLE_WORK_DIR: /var/spool/gamja/table
       GAMJA_TABLE_REGION: ${GAMJA_TABLE_REGION:-us-east-1}
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
@@ -387,7 +385,6 @@ services:
       GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
       GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
-      - table-spool:/var/spool/gamja/table
       - gw-table-pki:/run/gamja/pki
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
@@ -431,7 +428,6 @@ volumes:
   gw-nfs-pki:
   gw-registry-pki:
   gw-webdav-pki:
-  table-spool:
   gw-table-pki:
   caddy-data:
 

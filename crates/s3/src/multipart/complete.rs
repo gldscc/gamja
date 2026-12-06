@@ -395,8 +395,9 @@ mod tests {
     use sha2::Sha256;
 
     use crate::{
-        Config, Credential, Gateway, PersistentState, multipart, object::read_meta,
-        test_support::MemStateStore,
+        Config, Gateway, PersistentState, multipart,
+        object::read_meta,
+        test_support::{AllowAllTestProvider, MemStateStore},
     };
 
     type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
@@ -617,18 +618,12 @@ mod tests {
         };
         let mut cfg = Config::new(dir.join("spool"), persistent);
         cfg.security.buckets.insert("bucket".into(), DatasetId(1));
-        cfg.security.credentials.push(Credential {
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-            buckets: vec!["bucket".into()],
-            read: true,
-            write: true,
-        });
+        cfg.security.credential_provider = Some(AllowAllTestProvider::arc("key", "secret"));
         Gateway::build(storage, cfg, false).unwrap()
     }
 
     fn s3_req<T>(input: T, headers: http::HeaderMap) -> S3Request<T> {
-        S3Request {
+        let mut req = S3Request {
             input,
             method: http::Method::POST,
             uri: http::Uri::from_static("/bucket/obj"),
@@ -641,7 +636,9 @@ mod tests {
             region: None,
             service: None,
             trailing_headers: None,
-        }
+        };
+        crate::authentication::insert_test_identity(&mut req, "key", "user:key");
+        req
     }
 
     fn expected_checksum(algorithm: &str, data: &[u8]) -> String {

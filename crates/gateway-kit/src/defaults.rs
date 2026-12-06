@@ -198,23 +198,23 @@ where
         }
     }
 
-    /// Parse `key` via [`FromStr`], mapping parse failure to `Error::InvalidArgument(err_msg)`.
-    pub fn parse<T: FromStr>(&self, key: &str, err_msg: &'static str) -> Result<Option<T>> {
+    /// Parse `key` via [`FromStr`], mapping parse failure to `Error::invalid_input(err_msg, e)`.
+    pub fn parse<T>(&self, key: &str, err_msg: &'static str) -> Result<Option<T>>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
         self.get(key)
-            .map(|v| {
-                v.parse::<T>()
-                    .map_err(|_| Error::InvalidArgument(err_msg.into()))
-            })
+            .map(|v| v.parse::<T>().map_err(|e| Error::invalid_input(err_msg, e)))
             .transpose()
     }
 
     /// Parse and assign `*target` when `key` is non-empty.
-    pub fn set_parsed<T: FromStr>(
-        &self,
-        key: &str,
-        target: &mut T,
-        err_msg: &'static str,
-    ) -> Result<()> {
+    pub fn set_parsed<T>(&self, key: &str, target: &mut T, err_msg: &'static str) -> Result<()>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
         if let Some(val) = self.parse(key, err_msg)? {
             *target = val;
         }
@@ -222,12 +222,16 @@ where
     }
 
     /// Parse and assign `*target = Some(val)` when `key` is non-empty.
-    pub fn set_opt_parsed<T: FromStr>(
+    pub fn set_opt_parsed<T>(
         &self,
         key: &str,
         target: &mut Option<T>,
         err_msg: &'static str,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        T: FromStr,
+        T::Err: std::fmt::Display,
+    {
         if let Some(val) = self.parse(key, err_msg)? {
             *target = Some(val);
         }
@@ -367,6 +371,25 @@ where
         }
         Ok(())
     }
+
+    /// Apply `GAMJA_SECURITY_MAX_STALENESS_SECS` override into `max_staleness_secs`.
+    pub fn apply_security_staleness(&self, max_staleness_secs: &mut u64) -> Result<()> {
+        self.set_parsed(
+            env::SECURITY_MAX_STALENESS_SECS,
+            max_staleness_secs,
+            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
+        )
+    }
+
+    /// Apply `GAMJA_AUTHZ_BOOTSTRAP_FILE` and `GAMJA_SECURITY_MAX_STALENESS_SECS` overrides.
+    pub fn apply_authz_env(
+        &self,
+        bootstrap_file: &mut Option<PathBuf>,
+        max_staleness_secs: &mut u64,
+    ) -> Result<()> {
+        self.set_opt_path(env::AUTHZ_BOOTSTRAP_FILE, bootstrap_file);
+        self.apply_security_staleness(max_staleness_secs)
+    }
 }
 
 #[cfg(test)]
@@ -456,7 +479,7 @@ mod tests {
         );
         assert!(matches!(
             env.parse::<u64>("BAD_NUM", "bad"),
-            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("bad")))
+            Err(Error::InvalidArgument(ref msg)) if msg.starts_with("bad:")
         ));
         assert!(matches!(
             env.get_bool("BAD_BOOL"),

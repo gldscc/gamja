@@ -3,9 +3,8 @@
 use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
-    TransferLimitsWire, default_security_max_staleness_secs, default_timeout_secs, default_true,
-    default_workers, load_env, loopback_addr, read_config, resolve_relative_path,
-    split_csv_entries,
+    TransferLimitsWire, default_security_max_staleness_secs, default_timeout_secs, default_workers,
+    load_env, loopback_addr, read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -15,17 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use transport::BootstrapConfig;
-
-const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-gw-s3",
-    bind_env_key: gamja_env::S3_BIND,
-    invalid_bind_err: "invalid GAMJA_S3_BIND",
-    config_too_large_err: "gamja-gw-s3 config exceeds 128 KiB",
-    config_utf8_err: "gamja-gw-s3 config must be UTF-8",
-    invalid_toml_err: "invalid gamja-gw-s3 TOML config",
-    invalid_limits_err: "invalid gamja-gw-s3 resource limits",
-    port_collision_err: "S3 bind and metrics_bind cannot share a port",
-};
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(9000)
@@ -72,41 +60,18 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 /// stored in `gamja-agent`'s shared `identity` namespace.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-/// Identity authority, static SigV4 credentials, and seeded bucket-dataset mapping for `gamja-gw-s3`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Identity authority and seeded bucket-dataset mapping for `gamja-gw-s3`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct S3AuthAccessConfig {
     #[serde(default)]
     pub buckets: BTreeMap<String, u64>,
     #[serde(default)]
-    pub static_credentials: Vec<s3::Credential>,
-    #[serde(default = "default_true")]
-    pub use_identity_authority: bool,
-    #[serde(default)]
     pub auth: AuthSettings,
-}
-
-impl Default for S3AuthAccessConfig {
-    fn default() -> Self {
-        Self {
-            buckets: BTreeMap::new(),
-            static_credentials: Vec::new(),
-            use_identity_authority: true,
-            auth: AuthSettings::default(),
-        }
-    }
 }
 
 impl S3AuthAccessConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.use_identity_authority {
-            self.auth.to_auth_config()?;
-        }
-        if !self.use_identity_authority && self.static_credentials.is_empty() {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-s3 requires use_identity_authority or at least one static_credential"
-                    .into(),
-            ));
-        }
+        self.auth.to_auth_config()?;
         Ok(())
     }
 }
@@ -245,10 +210,10 @@ impl S3GatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::S3,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::S3.invalid_toml_err.into()))
             },
             |base, cfg| {
                 resolve_relative_path(base, &mut cfg.work_directory);
@@ -271,15 +236,11 @@ impl S3GatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BASE_SPEC)?;
+        self.base.apply_env(&env, &BaseSpec::S3)?;
         env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
-        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
-            self.authz.bootstrap_file = Some(PathBuf::from(path));
-        }
-        env.set_parsed(
-            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+        env.apply_authz_env(
+            &mut self.authz.bootstrap_file,
             &mut self.authz.security_max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
         )?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
@@ -299,31 +260,11 @@ impl S3GatewayConfig {
             "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
             "invalid bucket dataset id",
         )?;
-        env.set_bool(
-            "GAMJA_S3_USE_IDENTITY",
-            &mut self.access.use_identity_authority,
-        )?;
-        if let (Some(ak), Some(sk)) = (
-            env.get("GAMJA_S3_ACCESS_KEY"),
-            env.get("GAMJA_S3_SECRET_KEY"),
-        ) {
-            let buckets = env
-                .get("GAMJA_S3_STATIC_BUCKETS")
-                .map(|b| split_csv_entries(&b))
-                .unwrap_or_default();
-            self.access.static_credentials.push(s3::Credential {
-                access_key: ak,
-                secret_key: contracts::SecretString::new(sk),
-                buckets,
-                read: true,
-                write: true,
-            });
-        }
         Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base.build_bootstrap_config(BASE_SPEC.service_name)
+        self.base.build_bootstrap_config(BaseSpec::S3.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -333,9 +274,9 @@ impl S3GatewayConfig {
             ));
         }
         self.access.validate()?;
-        self.limits.validate(BASE_SPEC.invalid_limits_err)?;
-        self.runtime.validate(64, BASE_SPEC.invalid_limits_err)?;
-        self.base.validate(&BASE_SPEC)
+        self.limits.validate(BaseSpec::S3.invalid_limits_err)?;
+        self.runtime.validate(64, BaseSpec::S3.invalid_limits_err)?;
+        self.base.validate(&BaseSpec::S3)
     }
 }
 
@@ -400,11 +341,5 @@ mod tests {
         let serialized = toml::to_string(&cfg).unwrap();
         let reparsed: S3GatewayConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.limits, custom);
-
-        let no_auth = S3AuthAccessConfig {
-            use_identity_authority: false,
-            ..S3AuthAccessConfig::default()
-        };
-        assert!(no_auth.validate().is_err());
     }
 }

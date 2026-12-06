@@ -32,7 +32,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
 use model::*;
-use s3::{Config, Credential, Gateway, PersistentState};
+use s3::{Config, Gateway, PersistentState};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 
@@ -325,17 +325,44 @@ impl Running {
         cfg.security
             .buckets
             .insert("test-bucket".into(), DatasetId(1));
-        cfg.security.credentials.push(Credential {
-            access_key: ACCESS.into(),
-            secret_key: SECRET.into(),
-            buckets: vec!["test-bucket".into()],
-            read: true,
-            write: true,
-        });
         (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
         cfg.limits.request_timeout = Duration::from_secs(10);
         (cfg.limits.max_active_requests, cfg.limits.max_connections) = (4, 64);
         adj(&mut cfg);
+        if cfg.security.credential_provider.is_none() {
+            struct ConfiguredBucketsProvider(Vec<String>);
+            #[async_trait::async_trait]
+            impl s3::CredentialProvider for ConfiguredBucketsProvider {
+                async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
+                    Ok((access_key == ACCESS).then(|| s3::SigningCredential {
+                        secret_key: SECRET.into(),
+                        session_token: None,
+                        expires_at: None,
+                        principal: format!("user:{access_key}"),
+                    }))
+                }
+                async fn authorize(
+                    &self,
+                    access_key: &str,
+                    _: Option<&str>,
+                    action: &str,
+                    resource: &str,
+                ) -> Result<bool> {
+                    if access_key != ACCESS {
+                        return Ok(false);
+                    }
+                    if action == "s3:ListAllMyBuckets" && resource == "*" {
+                        return Ok(true);
+                    }
+                    Ok(self.0.iter().any(|b| {
+                        resource == format!("arn:aws:s3:::{b}")
+                            || resource.starts_with(&format!("arn:aws:s3:::{b}/"))
+                    }))
+                }
+            }
+            let buckets = cfg.security.buckets.keys().cloned().collect();
+            cfg.security.credential_provider = Some(Arc::new(ConfiguredBucketsProvider(buckets)));
+        }
         Self::serve_config(store, cfg).await
     }
     async fn serve_config(store: Arc<dyn ObjectService>, cfg: Config) -> Self {

@@ -28,7 +28,6 @@ use tokio::{
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-webdav";
-const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Running stateless `gamja-gw-webdav` server handle.
 pub struct WebdavGatewayNode {
@@ -122,7 +121,7 @@ impl WebdavGatewayNode {
         let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
             COMPONENT,
             "security-sync",
-            SECURITY_SYNC_INTERVAL,
+            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
             stopping,
             move || {
                 let (_status, res) = gateway_kit::security::sync_security_state_tracked(

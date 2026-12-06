@@ -10,14 +10,12 @@ mod types;
 pub use domains::{ConsoleEndpointsConfig, ConsoleTelemetryConfig, ConsoleUploadLimits};
 pub use types::{AuthSettings, BootstrapSettings};
 
-use contracts::registry::RegistryRole;
-
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, OriginSecurity, OriginSecurityView,
     OriginSecurityViewMut, load_env, read_config, resolve_relative_path,
 };
-use model::{Error, Result, env as gamja_env};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -28,17 +26,6 @@ use types::{
     default_interval_secs, default_max_pending_upload_bytes, default_max_upload_bytes,
     default_max_upload_sessions, default_metrics_bind, default_nfs_host, default_nfs_port,
     default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
-};
-
-pub(super) const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-console",
-    bind_env_key: gamja_env::CONSOLE_BIND,
-    invalid_bind_err: "invalid GAMJA_CONSOLE_BIND",
-    config_too_large_err: "gamja-console config exceeds 128 KiB",
-    config_utf8_err: "gamja-console config must be UTF-8",
-    invalid_toml_err: "invalid gamja-console TOML config",
-    invalid_limits_err: "invalid gamja-console resource or sampling bounds",
-    port_collision_err: "console bind and metrics_bind cannot share a port",
 };
 
 /// Top-level configuration for stateless `gamja-console`.
@@ -69,8 +56,6 @@ pub struct ConsoleConfig {
     pub nfs_public_port: u16,
     #[serde(default)]
     pub registry_endpoint: Option<String>,
-    #[serde(default)]
-    pub registry_roles: Vec<RegistryRole>,
     #[serde(default = "default_upload_work_dir")]
     pub upload_work_directory: PathBuf,
     #[serde(default = "default_max_upload_bytes")]
@@ -127,7 +112,6 @@ impl Default for ConsoleConfig {
             nfs_public_host: endpoints.nfs_public_host,
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
-            registry_roles: Vec::new(),
             upload_work_directory: uploads.upload_work_directory,
             max_upload_bytes: uploads.max_upload_bytes,
             max_pending_upload_bytes: uploads.max_pending_upload_bytes,
@@ -277,10 +261,10 @@ impl ConsoleConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::CONSOLE,
             |text| {
                 toml::from_str(text)
-                    .map_err(|e| Error::invalid_input(BASE_SPEC.invalid_toml_err, e))
+                    .map_err(|e| Error::invalid_input(BaseSpec::CONSOLE.invalid_toml_err, e))
             },
             |base, cfg| {
                 resolve_relative_path(base, &mut cfg.upload_work_directory);
@@ -311,7 +295,7 @@ impl ConsoleConfig {
             self.max_upload_sessions,
             self.upload_ttl_seconds,
         )?;
-        self.base().validate(&BASE_SPEC)?;
+        self.base().validate(&BaseSpec::CONSOLE)?;
         validate_autopilot_settings(
             self.autopilot_url.as_deref(),
             self.autopilot_operator_token.as_deref(),

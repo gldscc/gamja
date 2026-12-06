@@ -92,7 +92,7 @@ async fn s3_gateway_emits_outbox_cloudevents_and_never_blocks_on_slow_sink() -> 
             "/demo/docs/copy.md",
             "",
             b"",
-            &[("x-amz-copy-source", "/demo/docs/guide.md")]
+            &[(contracts::headers::amz::COPY_SOURCE, "/demo/docs/guide.md")]
         )
         .await
         .status,
@@ -219,11 +219,12 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
     }
     wait_delivered(&h, 52).await;
     no_alerts(&h);
-    assert!(!h.gw.is_quarantined(AK));
+    let p_id = h.principal.as_str();
+    assert!(!h.gw.is_quarantined(p_id));
 
     let q_item = QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
-            principal_id: AK.into(),
+            principal_id: p_id.into(),
             reason: "ransomware".into(),
             worm_lock_id: Some("worm-1".into()),
         },
@@ -231,11 +232,9 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
         quarantined_at_ms: 1_700_000_200,
         quarantined_by: "engine".into(),
     };
-    let q_bytes = serde_json::to_vec(&vec![q_item.clone()]).unwrap();
-
     h.gw.shield()
-        .update_policy(policy(4, 64 << 10, &[AK], &[]))?;
-    h.gw.quarantine_principal(q_item)?;
+        .update_policy(policy(4, 64 << 10, &[p_id], &[]))?;
+    h.gw.quarantine_principal(q_item.clone())?;
     for i in 0..6u64 {
         h.put_ok(
             &format!("/demo/docs/ex-{i:02}.locked"),
@@ -282,7 +281,10 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
         ),
         (6, 6, true)
     );
-    h.shield.save("quarantine_list", &q_bytes)?;
+    let mut q_item_2 = q_item;
+    q_item_2.target.principal_id = h.principal.clone();
+    let q_bytes_2 = serde_json::to_vec(&vec![q_item_2]).unwrap();
+    h.shield.save("quarantine_list", &q_bytes_2)?;
     h.gw.sync_quarantine_now()?;
     assert_eq!(h.put_status("/demo/docs/after.txt", b"blocked").await, 403);
     h.shutdown().await?;
@@ -305,7 +307,10 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
     let evt = wait_alert(&h).await;
     assert_eq!(evt.severity, EventSeverity::Critical);
     let p = RansomwareAlertPayload::from_cloud_event(&evt)?;
-    assert_eq!((p.principal_id.as_str(), p.bucket.as_str()), (AK, "demo"));
+    assert_eq!(
+        (p.principal_id.as_str(), p.bucket.as_str()),
+        (h.principal.as_str(), "demo")
+    );
     assert!(p.burst_ops >= 8 && p.observed_ratio_pct >= 96);
     let mut saw = false;
     while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
@@ -315,11 +320,25 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
         }
     }
     assert!(saw);
+    let q_item = QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: h.principal.clone(),
+            reason: "ransomware".into(),
+            worm_lock_id: Some("worm-1".into()),
+        },
+        incident_id: "inc-2".into(),
+        quarantined_at_ms: 1_700_000_300,
+        quarantined_by: "engine".into(),
+    };
+    let q_bytes = serde_json::to_vec(&vec![q_item]).unwrap();
     h.shield.save("quarantine_list", &q_bytes)?;
     h.gw.sync_quarantine_now()?;
-    assert!(h.gw.is_quarantined(AK) && h.put_status("/demo/docs/blocked.txt", b"no").await == 403);
     assert!(
-        h.gw.unquarantine_principal(AK).is_some()
+        h.gw.is_quarantined(&h.principal)
+            && h.put_status("/demo/docs/blocked.txt", b"no").await == 403
+    );
+    assert!(
+        h.gw.unquarantine_principal(&h.principal).is_some()
             && h.put_status("/demo/docs/restored.txt", b"ok").await == 200
     );
     h.shutdown().await

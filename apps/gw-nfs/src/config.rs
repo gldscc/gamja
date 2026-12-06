@@ -14,17 +14,6 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-gw-nfs",
-    bind_env_key: gamja_env::NFS_BIND,
-    invalid_bind_err: "invalid GAMJA_NFS_BIND",
-    config_too_large_err: "gamja-gw-nfs config exceeds 128 KiB",
-    config_utf8_err: "gamja-gw-nfs config must be UTF-8",
-    invalid_toml_err: "invalid gamja-gw-nfs TOML config",
-    invalid_limits_err: "invalid gamja-gw-nfs limits",
-    port_collision_err: "NFS bind and metrics_bind cannot share a port",
-};
-
 /// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
 pub type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
 
@@ -180,10 +169,10 @@ impl NfsGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::NFS,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::NFS.invalid_toml_err.into()))
             },
             |_, _| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
@@ -201,7 +190,7 @@ impl NfsGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BASE_SPEC)?;
+        self.base_mut().apply_env(&env, &BaseSpec::NFS)?;
         if let Some(ds) = env.parse::<u64>(gamja_env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
             self.state_dataset = ds;
             self.root_dataset = Some(ds);
@@ -222,14 +211,10 @@ impl NfsGatewayConfig {
             &mut self.lease_seconds,
             "invalid GAMJA_NFS_LEASE_SECS",
         )?;
-        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
+        if let Some(path) = env.get(gamja_env::AUTHZ_BOOTSTRAP_FILE) {
             self.authz.bootstrap_file = Some(path);
         }
-        env.set_parsed(
-            "GAMJA_SECURITY_MAX_STALENESS_SECS",
-            &mut self.authz.security_max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
-        )
+        env.apply_security_staleness(&mut self.authz.security_max_staleness_secs)
     }
 
     pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
@@ -255,7 +240,8 @@ impl NfsGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base().build_bootstrap_config(BASE_SPEC.service_name)
+        self.base()
+            .build_bootstrap_config(BaseSpec::NFS.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -285,9 +271,11 @@ impl NfsGatewayConfig {
             || self.authz.security_max_staleness_secs == 0
             || self.authz.security_max_staleness_secs > 86_400
         {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err.into()));
+            return Err(Error::InvalidArgument(
+                BaseSpec::NFS.invalid_limits_err.into(),
+            ));
         }
-        self.base().validate(&BASE_SPEC)
+        self.base().validate(&BaseSpec::NFS)
     }
 }
 

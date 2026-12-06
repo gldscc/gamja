@@ -266,8 +266,6 @@ impl Authority {
             inline_policy_json: None,
             session_policy_json: params.session_policy_json.map(str::to_owned),
             chain_depth: 0,
-            assumed_via_sts: false,
-            caller_principals: Vec::new(),
             revocation_epoch: None,
         })
         .await
@@ -568,8 +566,6 @@ mod tests {
             inline_policy_json: None,
             session_policy_json: None,
             chain_depth: 0,
-            assumed_via_sts: false,
-            caller_principals: Vec::new(),
             revocation_epoch: None,
         };
         store

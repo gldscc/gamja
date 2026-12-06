@@ -142,10 +142,12 @@ impl AuthzStore {
         Ok(load_u64_counter(self.authz.as_ref(), AUTHZ_EPOCH_KEY)?.0)
     }
 
+    #[cfg(test)]
     pub fn namespace_count(&self) -> Result<u64> {
         Ok(load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?.0)
     }
 
+    #[cfg(test)]
     pub fn namespace_counts(&self, ns: &str) -> Result<Option<NamespaceCounts>> {
         validate_namespace(ns)?;
         self.load_json(&ns_counts_key(ns))

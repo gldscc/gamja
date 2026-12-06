@@ -65,6 +65,7 @@ impl AuthNetworkConfig {
         )
     }
 
+    #[cfg(test)]
     pub fn trusts_proxy(&self, peer: IpAddr) -> bool {
         crate::http::front_door::TrustedProxy::trusts_peer_slices(
             &self.trusted_proxy_ips,

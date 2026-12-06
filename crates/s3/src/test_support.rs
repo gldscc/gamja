@@ -226,3 +226,35 @@ pub(crate) fn in_memory_persistent_state() -> PersistentState {
         parts: Arc::new(MemPartStore::default()),
     }
 }
+
+pub(crate) struct AllowAllTestProvider {
+    pub(crate) access_key: String,
+    pub(crate) secret_key: String,
+}
+
+impl AllowAllTestProvider {
+    pub(crate) fn arc(access_key: &str, secret_key: &str) -> Arc<dyn crate::CredentialProvider> {
+        Arc::new(Self {
+            access_key: access_key.to_owned(),
+            secret_key: secret_key.to_owned(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::CredentialProvider for AllowAllTestProvider {
+    async fn lookup(&self, access_key: &str) -> Result<Option<crate::SigningCredential>> {
+        Ok(
+            (access_key == self.access_key).then(|| crate::SigningCredential {
+                secret_key: self.secret_key.as_str().into(),
+                session_token: None,
+                expires_at: None,
+                principal: format!("user:{access_key}"),
+            }),
+        )
+    }
+
+    async fn authorize(&self, access_key: &str, _: Option<&str>, _: &str, _: &str) -> Result<bool> {
+        Ok(access_key == self.access_key)
+    }
+}

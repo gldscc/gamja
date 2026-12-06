@@ -18,7 +18,7 @@ use s3s::dto::StreamingBlob;
 use sha2::Sha256;
 
 use super::{hashes::BodyHashes, *};
-use crate::{Config, Credential, Gateway};
+use crate::{Config, Gateway};
 
 fn blob_from_chunks(chunks: Vec<&'static [u8]>) -> StreamingBlob {
     let stream = futures_util::stream::iter(
@@ -74,13 +74,9 @@ fn test_config(dir: &Path) -> Config {
         crate::test_support::in_memory_persistent_state(),
     );
     cfg.security.buckets.insert("bucket".into(), DatasetId(1));
-    cfg.security.credentials.push(Credential {
-        access_key: "key".into(),
-        secret_key: "secret".into(),
-        buckets: vec!["bucket".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+        "key", "secret",
+    ));
     cfg.limits.max_object_bytes = 2 << 20;
     cfg.limits.max_spool_bytes = 4 << 20;
     cfg

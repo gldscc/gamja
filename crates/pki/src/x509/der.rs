@@ -9,29 +9,7 @@ const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const OID_ORG: &[u8] = &[0x55, 0x04, 0x0a];
 
 pub(crate) fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let len = body.len();
-    let mut out = Vec::with_capacity(1 + 5 + len);
-    out.push(tag);
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
-    } else if len <= 0xffff {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
-    } else if len <= 0xff_ffff {
-        out.push(0x83);
-        out.push((len >> 16) as u8);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
-    } else {
-        out.push(0x84);
-        out.extend_from_slice(&(len as u32).to_be_bytes());
-    }
-    out.extend_from_slice(body);
-    out
+    model::binary::der::encode_der_tlv(tag, body)
 }
 
 pub(crate) fn der_seq(body: &[u8]) -> Vec<u8> {

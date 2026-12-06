@@ -251,7 +251,7 @@ impl Authority {
             .ports
             .user_registry
             .as_ref()
-            .is_some_and(|p| p.grants(&identity, None).any_access)
+            .is_some_and(|p| p.has_native_grants() && p.grants(&identity, None).any_access)
         {
             return self
                 .create_session(Principal::External {

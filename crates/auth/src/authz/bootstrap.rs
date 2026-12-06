@@ -6,10 +6,9 @@ use super::{
         ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput,
         UpsertRoleInput, default_root_ns, default_session_secs,
     },
-    yaml::parse_json_or_yaml,
 };
 use contracts::{
-    authz::{PolicyKind, validate_namespace},
+    authz::{PolicyKind, parse_json_or_yaml, validate_namespace},
     serde_defaults::default_true,
     validation::MAX_CONFIG_BYTES,
 };

@@ -92,23 +92,6 @@ impl Default for DefaultFilesPolicy {
     }
 }
 
-impl DefaultFilesPolicy {
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    pub fn with_max_file_bytes(mut self, max_file_bytes: Option<u64>) -> Self {
-        self.max_file_bytes = max_file_bytes;
-        self
-    }
-
-    pub fn with_conditional_overwrite(mut self, allow: bool) -> Self {
-        self.allow_conditional_overwrite = allow;
-        self
-    }
-}
-
 impl RemoteFilesPolicy for DefaultFilesPolicy {
     fn is_read_only(&self) -> bool {
         self.read_only

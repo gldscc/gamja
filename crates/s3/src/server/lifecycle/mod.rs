@@ -126,13 +126,9 @@ mod tests {
         cfg.security
             .buckets
             .insert("test-bucket".into(), DatasetId(1));
-        cfg.security.credentials.push(crate::Credential {
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-            buckets: vec!["test-bucket".into()],
-            read: true,
-            write: true,
-        });
+        cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+            "key", "secret",
+        ));
         (cfg.limits.storage_workers, cfg.limits.read_workers) = (1, 3);
         let gw = Gateway::new(Arc::new(Empty), cfg).unwrap();
         assert!(

@@ -1,10 +1,13 @@
 use super::{CreateServiceAccountRequest, UpdateServiceAccountRequest};
-use crate::Authority;
+use crate::{
+    Authority,
+    http::wire::{bytes_response, json_status},
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 use model::{Error, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
@@ -29,11 +32,11 @@ impl Authority {
                     }
                     let input: CreateServiceAccountRequest = read_json_body(request).await?;
                     let created = self.create_service_account(cookie, csrf, input).await?;
-                    json_response(StatusCode::CREATED, &created)
+                    json_status(StatusCode::CREATED, &created)
                 }
                 http::Method::GET => {
                     let accounts = self.list_service_accounts(cookie).await?;
-                    json_response(
+                    json_status(
                         StatusCode::OK,
                         &serde_json::json!({ "service_accounts": accounts }),
                     )
@@ -52,7 +55,7 @@ impl Authority {
         match *method {
             http::Method::GET => {
                 let summary = self.get_service_account(cookie, access_key).await?;
-                json_response(StatusCode::OK, &summary)
+                json_status(StatusCode::OK, &summary)
             }
             http::Method::PATCH => {
                 if cookie.is_empty() || csrf.is_empty() {
@@ -62,12 +65,16 @@ impl Authority {
                 let summary = self
                     .update_service_account(cookie, csrf, access_key, input)
                     .await?;
-                json_response(StatusCode::OK, &summary)
+                json_status(StatusCode::OK, &summary)
             }
             http::Method::DELETE => {
                 self.revoke_service_account(cookie, csrf, access_key)
                     .await?;
-                Ok(empty_response(StatusCode::NO_CONTENT))
+                Ok(bytes_response(
+                    StatusCode::NO_CONTENT.as_u16(),
+                    None,
+                    Bytes::new(),
+                ))
             }
             _ => Err(Error::NotFound),
         }
@@ -83,34 +90,4 @@ where
         .await
         .map_err(Error::from)?;
     serde_json::from_slice(&body).map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
-}
-
-fn json_response(status: StatusCode, value: &impl Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
-    let mut response = Response::new(Full::new(Bytes::from(encoded)));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    apply_security_headers(&mut response);
-    Ok(response)
-}
-
-fn empty_response(status: StatusCode) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::new()));
-    *response.status_mut() = status;
-    apply_security_headers(&mut response);
-    response
-}
-
-fn apply_security_headers(response: &mut Response<Full<Bytes>>) {
-    response.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        http::HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        http::header::X_CONTENT_TYPE_OPTIONS,
-        http::HeaderValue::from_static("nosniff"),
-    );
 }

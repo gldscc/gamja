@@ -123,7 +123,7 @@ impl Authorizer {
 
     /// Execute the canonical 4-stage pipeline (`Credential` -> `Quarantine` -> `Staleness` -> `Policy`).
     pub fn authorize(&self, principal: &Principal, req: &AuthzRequest<'_>) -> Result<Decision> {
-        let decision = self.evaluate_inner(principal, req, &mut NoTrace)?.0;
+        let decision = self.evaluate_inner(principal, req, &mut NoTrace)?;
         if let Decision::Deny(reason) = decision {
             self.denials
                 .emit(principal, req.action, req.resource, reason);
@@ -134,11 +134,10 @@ impl Authorizer {
     /// Execute the 4-stage pipeline with bounded [`Recorder`] trace (`<= 4096` entries).
     pub fn explain(&self, principal: &Principal, req: &AuthzRequest<'_>) -> Result<ExplainResult> {
         let mut tracer = Recorder::new();
-        let (decision, effective_doc_ids) = self.evaluate_inner(principal, req, &mut tracer)?;
+        let decision = self.evaluate_inner(principal, req, &mut tracer)?;
         Ok(ExplainResult {
             decision,
             trace: tracer,
-            effective_doc_ids,
         })
     }
 
@@ -155,7 +154,7 @@ impl Authorizer {
         }
         let mut out = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let decision = self.evaluate_inner(principal, req, &mut NoTrace)?.0;
+            let decision = self.evaluate_inner(principal, req, &mut NoTrace)?;
             out.push(CapabilityResult {
                 action: req.action.to_owned(),
                 resource: req.resource.to_owned(),
@@ -170,7 +169,7 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         tracer: &mut T,
-    ) -> Result<(Decision, Vec<String>)> {
+    ) -> Result<Decision> {
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1_000;
 
@@ -181,7 +180,7 @@ impl Authorizer {
                 StageOutcome::Denied,
                 "denied at stage Credential",
             );
-            return Ok((Decision::Deny(reason), Vec::new()));
+            return Ok(Decision::Deny(reason));
         }
 
         // Stage 2: Live ransomware-shield Quarantine.
@@ -191,7 +190,7 @@ impl Authorizer {
                 StageOutcome::Denied,
                 "denied at stage Quarantine",
             );
-            return Ok((Decision::Deny(DenyReason::Quarantine), Vec::new()));
+            return Ok(Decision::Deny(DenyReason::Quarantine));
         }
 
         // Stage 3: Security sync staleness (> 120s default).
@@ -201,11 +200,11 @@ impl Authorizer {
                 StageOutcome::Denied,
                 "denied at stage Staleness",
             );
-            return Ok((Decision::Deny(DenyReason::Staleness), Vec::new()));
+            return Ok(Decision::Deny(DenyReason::Staleness));
         }
 
         // Stage 4: Policy evaluation over cached, indexed EffectiveSet + lazy tag loading.
-        let (effective, doc_ids) = self.load_or_build_effective_set(principal, req)?;
+        let effective = self.load_or_build_effective_set(principal, req)?;
         let ctx_needs = needs(&effective, req.action);
         let lazy = if (ctx_needs.needs_resource_tags
             || ctx_needs.needs_existing_object_tags
@@ -218,8 +217,7 @@ impl Authorizer {
         };
 
         let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
-        let decision = evaluate(&effective, &ctx, tracer);
-        Ok((decision, doc_ids))
+        Ok(evaluate(&effective, &ctx, tracer))
     }
 
     /// True when `principal` is allowed `action` across the entire `wildcard_arn` subtree
@@ -360,7 +358,7 @@ impl Authorizer {
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
-    ) -> Result<(Arc<EffectiveSet>, Vec<String>)> {
+    ) -> Result<Arc<EffectiveSet>> {
         let authz_epoch = self.store.epoch()?;
         let bucket = extract_s3_bucket_from_resource(req.resource).map(str::to_owned);
         let principal_or_role_id = cache_identity_key(principal);
@@ -373,15 +371,15 @@ impl Authorizer {
         };
 
         if let Some(hit) = self.cache.get_effective(&cache_key) {
-            return Ok((hit.set, (*hit.doc_ids).clone()));
+            return Ok(hit.set);
         }
 
         let (input, doc_ids) = self.build_effective_input(principal, req, bucket.as_deref())?;
         let built = Arc::new(EffectiveSet::build(input)?);
-        let doc_ids_arc = Arc::new(doc_ids.clone());
+        let doc_ids_arc = Arc::new(doc_ids);
         self.cache
             .insert_effective(cache_key, Arc::clone(&built), doc_ids_arc);
-        Ok((built, doc_ids))
+        Ok(built)
     }
 
     fn build_effective_input(

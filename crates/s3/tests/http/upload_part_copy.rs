@@ -41,9 +41,6 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
         cfg.security
             .buckets
             .insert("src-bucket".into(), DatasetId(2));
-        cfg.security.credentials[0]
-            .buckets
-            .push("src-bucket".into());
         cfg.limits.max_object_bytes = 16 << 20;
         cfg.limits.max_spool_bytes = 64 << 20;
     })

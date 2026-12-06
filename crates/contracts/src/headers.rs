@@ -13,6 +13,8 @@ pub mod amz {
     pub const DATE: &str = "x-amz-date";
     pub const SECURITY_TOKEN: &str = "x-amz-security-token";
     pub const CONTENT_SHA256: &str = "x-amz-content-sha256";
+    pub const COPY_SOURCE: &str = "x-amz-copy-source";
+    pub const TARGET: &str = "x-amz-target";
     pub const TRAILER: &str = "x-amz-trailer";
     pub const SDK_CHECKSUM_ALGORITHM: &str = "x-amz-sdk-checksum-algorithm";
     pub const CHECKSUM_ALGORITHM: &str = "x-amz-checksum-algorithm";

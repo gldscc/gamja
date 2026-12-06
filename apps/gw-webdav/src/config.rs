@@ -14,17 +14,6 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-gw-webdav",
-    bind_env_key: gamja_env::WEBDAV_BIND,
-    invalid_bind_err: "invalid GAMJA_WEBDAV_BIND",
-    config_too_large_err: "gamja-gw-webdav config exceeds 128 KiB",
-    config_utf8_err: "gamja-gw-webdav config must be UTF-8",
-    invalid_toml_err: "invalid gamja-gw-webdav TOML config",
-    invalid_limits_err: "invalid gamja-gw-webdav resource limits",
-    port_collision_err: "WebDAV bind and metrics_bind cannot share a port",
-};
-
 const fn default_bind() -> SocketAddr {
     loopback_addr(8081)
 }
@@ -162,20 +151,6 @@ impl WebdavGatewayConfig {
         }
     }
 
-    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurity {
-        self.origin_view().to_owned_config()
-    }
-
-    /// Apply a cohesive [`OriginSecurity`] block.
-    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
-        self.public_origin = origin.public_origin;
-        self.allow_insecure_loopback = origin.allow_insecure_loopback;
-        self.trusted_proxy_ips = origin.trusted_proxy_ips;
-        self.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
-        self
-    }
-
     fn base_mut(&mut self) -> BaseViewMut<'_> {
         BaseViewMut {
             bind: &mut self.bind,
@@ -198,10 +173,10 @@ impl WebdavGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::WEBDAV,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::WEBDAV.invalid_toml_err.into()))
             },
             |base, cfg| {
                 if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
@@ -223,17 +198,13 @@ impl WebdavGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BASE_SPEC)?;
+        self.base_mut().apply_env(&env, &BaseSpec::WEBDAV)?;
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
-        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
-            self.authz.bootstrap_file = Some(PathBuf::from(path));
-        }
-        env.set_parsed(
-            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+        env.apply_authz_env(
+            &mut self.authz.bootstrap_file,
             &mut self.authz.security_max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
         )?;
         if let Some(claim) = env.get("GAMJA_WEBDAV_ROLE_CLAIM") {
             self.authz.role_claim = claim;
@@ -257,7 +228,8 @@ impl WebdavGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base().build_bootstrap_config(BASE_SPEC.service_name)
+        self.base()
+            .build_bootstrap_config(BaseSpec::WEBDAV.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -272,11 +244,13 @@ impl WebdavGatewayConfig {
             "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
         )?;
         if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err.into()));
+            return Err(Error::InvalidArgument(
+                BaseSpec::WEBDAV.invalid_limits_err.into(),
+            ));
         }
         self.runtime_limits()
-            .validate(64, BASE_SPEC.invalid_limits_err)?;
-        self.base().validate(&BASE_SPEC)
+            .validate(64, BaseSpec::WEBDAV.invalid_limits_err)?;
+        self.base().validate(&BaseSpec::WEBDAV)
     }
 }
 

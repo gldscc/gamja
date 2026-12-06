@@ -1,6 +1,9 @@
 use super::{Element, c14n::canonicalize_exc_c14n};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use model::{Error, Result};
+use model::{
+    Error, Result,
+    binary::der::{read_any_der_tlv, read_der_tlv},
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -41,21 +44,21 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
     let der = STANDARD
         .decode(b64)
         .map_err(|_| Error::InvalidArgument("invalid base64 certificate".into()))?;
-    let (_, cert_body) = der_tlv(&der, 0x30)?;
-    let (_, tbs_body) = der_tlv(cert_body, 0x30)?;
+    let (_, cert_body) = read_der_tlv(&der, 0x30)?;
+    let (_, tbs_body) = read_der_tlv(cert_body, 0x30)?;
     let mut rest = tbs_body;
     if rest.first() == Some(&0xA0) {
-        let (after, _) = der_any(rest)?;
+        let (after, _) = read_any_der_tlv(rest)?;
         rest = after;
     }
     for _ in 0..5 {
-        let (after, _) = der_any(rest)?;
+        let (after, _) = read_any_der_tlv(rest)?;
         rest = after;
     }
-    let (_, spki_body) = der_tlv(rest, 0x30)?;
-    let (spki_rest, alg_body) = der_tlv(spki_body, 0x30)?;
-    let (_, oid_bytes) = der_tlv(alg_body, 0x06)?;
-    let (_, bit_string) = der_tlv(spki_rest, 0x03)?;
+    let (_, spki_body) = read_der_tlv(rest, 0x30)?;
+    let (spki_rest, alg_body) = read_der_tlv(spki_body, 0x30)?;
+    let (_, oid_bytes) = read_der_tlv(alg_body, 0x06)?;
+    let (_, bit_string) = read_der_tlv(spki_rest, 0x03)?;
     if bit_string.is_empty() || bit_string[0] != 0 {
         return Err(Error::InvalidArgument("invalid SPKI bit string".into()));
     }
@@ -74,38 +77,6 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
         ));
     };
     Ok(CertPublicKey { alg, key_bytes })
-}
-
-fn der_any(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    if input.len() < 2 {
-        return Err(Error::InvalidArgument("truncated DER element".into()));
-    }
-    der_tlv(input, input[0])
-}
-
-fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
-    if input.len() < 2 || input[0] != expected_tag {
-        return Err(Error::InvalidArgument("unexpected DER tag".into()));
-    }
-    let first_len = input[1];
-    let (len, offset) = if first_len & 0x80 == 0 {
-        (first_len as usize, 2usize)
-    } else {
-        let count = (first_len & 0x7F) as usize;
-        if count == 0 || count > 4 || input.len() < 2 + count {
-            return Err(Error::InvalidArgument("invalid DER length".into()));
-        }
-        let mut len = 0usize;
-        for &b in &input[2..2 + count] {
-            len = (len << 8) | b as usize;
-        }
-        (len, 2 + count)
-    };
-    let end = offset
-        .checked_add(len)
-        .filter(|e| *e <= input.len())
-        .ok_or(Error::InvalidArgument("truncated DER payload".into()))?;
-    Ok((&input[end..], &input[offset..end]))
 }
 
 struct SignatureNodes<'a> {

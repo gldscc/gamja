@@ -1819,13 +1819,6 @@ async fn start_console(
 ) -> (ConsoleNode, String) {
     let bind = free_addr();
     let origin = format!("http://{bind}");
-    let reg_roles = if with_ep {
-        de(
-            r#"[{"name":"u","enabled":true,"allow_any_authenticated":true,"catalog":true,"repositories":[{"repository":"*","pull":true,"push":true,"delete":false}]}]"#,
-        )
-    } else {
-        vec![]
-    };
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
     let cfg = ConsoleConfig {
         bind,
@@ -1839,7 +1832,6 @@ async fn start_console(
         table_endpoint: ep("table"),
         registry_endpoint: ep("registry"),
         webdav_endpoint: ep("webdav"),
-        registry_roles: reg_roles,
         autopilot_url: ap.map(|(a, _)| format!("http://{a}")),
         autopilot_operator_token: ap.map(|(_, t)| t.into()),
         autopilot_ingest_token: ap.map(|(_, t)| format!("{t}-ingest")),
@@ -1881,7 +1873,18 @@ impl DirectHarness {
                 Arc::new(MemObjects::default()),
             );
         let sts = StateServices::new()
-            .with_namespace("identity", Arc::new(MemState::default()))
+            .with_namespace(
+                contracts::state::IDENTITY_STATE_NS,
+                Arc::new(MemState::default()),
+            )
+            .with_namespace(
+                contracts::state::AUTHZ_STATE_NS,
+                Arc::new(MemState::default()),
+            )
+            .with_namespace(
+                contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                Arc::new(MemState::default()),
+            )
             .with_namespace("web-multipart", Arc::new(MemState::default()));
         let mut svcs = MultiplexServices::default()
             .with_objects(objs)
@@ -2018,7 +2021,18 @@ impl TlsClusterHarness {
         let sts = StateServices::new()
             .with_namespace("web-multipart", web_state.clone())
             .with_namespace("registry", reg_state)
-            .with_namespace("identity", Arc::new(MemState::default()))
+            .with_namespace(
+                contracts::state::IDENTITY_STATE_NS,
+                Arc::new(MemState::default()),
+            )
+            .with_namespace(
+                contracts::state::AUTHZ_STATE_NS,
+                Arc::new(MemState::default()),
+            )
+            .with_namespace(
+                contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                Arc::new(MemState::default()),
+            )
             .with_namespace(contracts::branch::BRANCH_STATE_NS, branch_state.clone())
             .with_namespace(
                 contracts::table::BRANCH_TABLE_STATE_NS,

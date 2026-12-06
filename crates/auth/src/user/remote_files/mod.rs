@@ -67,7 +67,10 @@ impl RemoteFilesStorage<DefaultFilesPolicy> {
             open_files,
             public_host,
             public_port,
-            DefaultFilesPolicy::default().with_read_only(read_only),
+            DefaultFilesPolicy {
+                read_only,
+                ..Default::default()
+            },
         )
     }
 }

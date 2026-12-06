@@ -228,7 +228,7 @@ fn partition_outcomes(outcomes: Vec<Option<EntryOutcome>>, quiet: bool) -> Delet
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Credential, current_request_scope, with_request_scope_async};
+    use crate::{Config, current_request_scope, with_request_scope_async};
     use contracts::ObjectService;
     use model::{ObjectInfo, ObjectPage, Result as ModelResult};
     use parking_lot::Mutex;
@@ -342,13 +342,8 @@ mod tests {
             crate::test_support::in_memory_persistent_state(),
         );
         cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
-        cfg.security.credentials.push(Credential {
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            buckets: vec!["bucket-a".into()],
-            read: true,
-            write: true,
-        });
+        cfg.security.credential_provider =
+            Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
         if let Some(json) = policy_json {
             let authz_ns: Arc<dyn contracts::StateStore> =
                 crate::test_support::in_memory_persistent_state().records;

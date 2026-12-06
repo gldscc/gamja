@@ -32,28 +32,21 @@ pub(crate) fn share_principals(
     is_root: bool,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(6);
-    push_unique(&mut out, DEFAULT_NFS_PRINCIPAL);
-    push_unique(&mut out, &format!("nfs:dataset:{}", dataset.0));
+    model::text::push_unique_trimmed(&mut out, DEFAULT_NFS_PRINCIPAL);
+    model::text::push_unique_trimmed(&mut out, &format!("nfs:dataset:{}", dataset.0));
     if is_root {
-        push_unique(&mut out, ROOT_NFS_PRINCIPAL);
+        model::text::push_unique_trimmed(&mut out, ROOT_NFS_PRINCIPAL);
     }
     if let Some(name) = share_name {
-        push_unique(&mut out, &format!("nfs:share:{name}"));
+        model::text::push_unique_trimmed(&mut out, &format!("nfs:share:{name}"));
     }
     if let Some(p) = gateway_principal {
-        push_unique(&mut out, p);
+        model::text::push_unique_trimmed(&mut out, p);
     }
     if let Some(p) = projection_principal {
-        push_unique(&mut out, p);
+        model::text::push_unique_trimmed(&mut out, p);
     }
     out
-}
-
-fn push_unique(out: &mut Vec<String>, candidate: &str) {
-    let trimmed = candidate.trim();
-    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-        out.push(trimmed.to_owned());
-    }
 }
 
 /// Decorator wrapping any [`FilesPort`] with wait-free [`QuarantineSet`] write/read containment
@@ -77,7 +70,7 @@ impl<F> QuarantineFilesDecorator<F> {
     ) -> Self {
         let mut deduped = Vec::with_capacity(principals.len());
         for p in principals {
-            push_unique(&mut deduped, &p);
+            model::text::push_unique_trimmed(&mut deduped, &p);
         }
         Self {
             inner,

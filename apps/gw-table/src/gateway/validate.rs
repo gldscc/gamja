@@ -100,7 +100,7 @@ fn is_single_segment(table: &str) -> bool {
 /// Extract the `X-Amz-Target` header as a shared immutable string.
 pub(super) fn extract_amz_target(headers: &HeaderMap) -> Result<Arc<str>, DynamoError> {
     headers
-        .get("x-amz-target")
+        .get(contracts::headers::amz::TARGET)
         .and_then(|v| v.to_str().ok())
         .map(Arc::from)
         .ok_or_else(|| DynamoError::validation("missing X-Amz-Target header"))

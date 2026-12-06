@@ -9,12 +9,13 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use authentication::authenticate_in_process;
 pub use authentication::provider::{
     CredentialProvider, RequestCredential, S3AuthContext, S3LazyTagLoader, SigningCredential,
 };
 pub use server::{
-    Config, Credential, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision,
-    MiddlewareError, PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,
+    Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision, MiddlewareError,
+    PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,
     S3MultipartConfig, S3SecurityConfig, current_request_scope, with_request_scope_async,
     with_request_scope_sync,
 };

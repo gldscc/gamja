@@ -114,15 +114,6 @@ fn build_s3_service(gateway: &Gateway) -> S3Service {
     let mut builder = S3ServiceBuilder::new(gateway.clone());
     if let Some(provider) = &gateway.state.config.security.credential_provider {
         builder.set_auth(crate::authentication::provider::Signer(provider.clone()));
-    } else {
-        let mut auth = s3s::auth::SimpleAuth::new();
-        for grant in &gateway.state.config.security.credentials {
-            auth.register(
-                grant.access_key.clone(),
-                grant.secret_key.expose_secret().to_owned().into(),
-            );
-        }
-        builder.set_auth(auth);
     }
     builder.set_access(crate::authentication::Access(gateway.state.clone()));
     let mut config = s3s::config::S3Config::default();

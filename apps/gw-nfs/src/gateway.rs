@@ -31,7 +31,6 @@ use tokio::{sync::watch, task::JoinHandle};
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-nfs";
-const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Running `gamja-gw-nfs` server preserving NFSv4 client/lease state locally with remote persistence.
 pub struct NfsGatewayNode {
@@ -174,7 +173,7 @@ impl NfsGatewayNode {
             Arc::clone(&quarantine),
             Arc::clone(&security_sync_tracker),
             Arc::clone(&authz_epoch),
-            SECURITY_SYNC_INTERVAL,
+            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
         )?;
 
         Ok(Self {

@@ -2,8 +2,8 @@
 
 use super::msa_e2e::{
     ProcessGuard, boot_replicated_agents, http_get_raw, id_group, id_replica,
-    init_single_controller, issue_token_rpc, read_pki_bundle, reserve_loopback_addrs, run_bin_ok,
-    sigv4_request, spawn_svc, wait_until,
+    init_single_controller, issue_token_rpc, provision_e2e_sa, read_pki_bundle,
+    reserve_loopback_addrs, run_bin_ok, sigv4_request, spawn_svc, wait_until,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
@@ -25,24 +25,44 @@ use std::{
 };
 use transport::{AgentClient, ClientConfig, ControllerClient, http_client::HttpClient};
 
-const AK: &str = "AKIA_GAMJA_TBL_E2E";
-const SK: &str = "secret-gamja-table-vector-e2e-32b";
+const TABLE_SA_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
 
-async fn dyn_raw(c: &HttpClient, a: SocketAddr, op: &str, body: &[u8]) -> (u16, Value) {
-    let (s, b) = sigv4_request(c, a, "dynamodb", AK, SK, "POST", "/", Some(op), body).await;
+async fn dyn_raw(
+    c: &HttpClient,
+    a: SocketAddr,
+    ak: &str,
+    sk: &str,
+    op: &str,
+    body: &[u8],
+) -> (u16, Value) {
+    let (s, b) = sigv4_request(c, a, "dynamodb", ak, sk, "POST", "/", Some(op), body).await;
     let v =
         serde_json::from_slice(&b).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&b)}));
     (s, v)
 }
-async fn dyn_ok(c: &HttpClient, a: SocketAddr, op: &str, body: &Value) -> Value {
-    let (s, v) = dyn_raw(c, a, op, &serde_json::to_vec(body).unwrap()).await;
+async fn dyn_ok(
+    c: &HttpClient,
+    a: SocketAddr,
+    ak: &str,
+    sk: &str,
+    op: &str,
+    body: &Value,
+) -> Value {
+    let (s, v) = dyn_raw(c, a, ak, sk, op, &serde_json::to_vec(body).unwrap()).await;
     assert_eq!(s, 200, "{op} failed: {v}");
     v
 }
-async fn vec_q(c: &HttpClient, a: SocketAddr, tbl: &str, body: &Value) -> Value {
+async fn vec_q(
+    c: &HttpClient,
+    a: SocketAddr,
+    ak: &str,
+    sk: &str,
+    tbl: &str,
+    body: &Value,
+) -> Value {
     let raw = serde_json::to_vec(body).unwrap();
     let p = format!("/v1/tables/{tbl}/vectors/query");
-    let (s, b) = sigv4_request(c, a, "gamjavector", AK, SK, "POST", &p, None, &raw).await;
+    let (s, b) = sigv4_request(c, a, "gamjavector", ak, sk, "POST", &p, None, &raw).await;
     assert_eq!(s, 200, "vec query failed: {}", String::from_utf8_lossy(&b));
     serde_json::from_slice(&b).unwrap()
 }
@@ -92,8 +112,7 @@ fn spawn_gw(
         "gamja-gw-table",
         &["serve"],
         &format!(
-            "GAMJA_NODE_ID=gw-table-1\nGAMJA_TABLE_BIND={bind}\nGAMJA_METRICS_BIND={m}\nGAMJA_TABLE_WORK_DIR={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{bind}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\nGAMJA_TABLE_USE_IDENTITY=false\nGAMJA_TABLE_ACCESS_KEY={AK}\nGAMJA_TABLE_SECRET_KEY={SK}\nGAMJA_CONTROLLER={ctrl}\nGAMJA_JOIN_TOKEN={tok}\nGAMJA_PKI_DIR={}",
-            dir.join("gw-tbl").display(),
+            "GAMJA_NODE_ID=gw-table-1\nGAMJA_TABLE_BIND={bind}\nGAMJA_METRICS_BIND={m}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{bind}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\nGAMJA_CONTROLLER={ctrl}\nGAMJA_JOIN_TOKEN={tok}\nGAMJA_PKI_DIR={}",
             dir.join("pki-gw").display()
         ),
         m,
@@ -172,53 +191,55 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(10);
+        let a = reserve_loopback_addrs(12);
         let (_ctrl, co, pki) = init_single_controller(dir.path(), a[0], a[1], "table-vector-e2e", 81, &logs);
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
-        let (t1, t2, t3, tgw) = (
+        let (t1, t2, t3, tgw, tcon) = (
             issue_token_rpc(&cc, PeerRole::Agent, "agent-1"),
             issue_token_rpc(&cc, PeerRole::Agent, "agent-2"),
             issue_token_rpc(&cc, PeerRole::Agent, "agent-3"),
             issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-table-1"),
+            issue_token_rpc(&cc, PeerRole::Console, "console-tbl"),
         );
 
         let _a1 = spawn_agent(dir.path(), "agent-1", "rack-1", a[2], a[3], &co, &t1, &logs);
         let _a2 = spawn_agent(dir.path(), "agent-2", "rack-2", a[4], a[5], &co, &t2, &logs);
         wait_until(15, "2 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 2).then_some(()));
+        let (ak, sk) = provision_e2e_sa(dir.path(), "tbl", a[10], a[11], &format!("GAMJA_CONTROLLER={co}\nGAMJA_JOIN_TOKEN={tcon}\nGAMJA_PKI_DIR={}", dir.path().join("pki-con").display()), &logs, TABLE_SA_POLICY).await;
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &tgw, &logs);
         let (http, gw) = (HttpClient::new(Default::default()).unwrap(), a[8]);
 
         // 1. DynamoDB CRUD, LSI, ConditionExpression, TransactWrite (abort+commit), TTL, CLI list/describe.
         let ct: Value = serde_json::from_str(r#"{"TableName":"orders_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"},{"AttributeName":"score","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"LocalSecondaryIndexes":[{"IndexName":"by_score","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"score","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}],"TimeToLiveSpecification":{"AttributeName":"ttl","Enabled":true}}"#).unwrap();
-        dyn_ok(&http, gw, "DynamoDB_20120810.CreateTable", &ct).await;
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &ct).await;
         assert!(cli_tbl("list", &co, &pki)["tables"].as_array().unwrap().iter().any(|t| t["name"] == "orders_tbl"));
         assert_eq!(cli_tbl("describe orders_tbl", &co, &pki)["schema"]["name"], "orders_tbl");
 
         let now = model::time::now_secs();
-        for (pk, sk, sc, cnt, ttl) in [("u1", 1, 50, 1, None), ("u1", 2, 90, 2, None), ("u1", 3, 20, 3, None), ("u2", 1, 70, 5, None), ("u1", 999, 99, 1, Some(now - 60))] {
-            let mut it = json!({"pk":{"S":pk},"sk":{"N":sk.to_string()},"score":{"N":sc.to_string()},"cnt":{"N":cnt.to_string()},"status":{"S":"open"}});
+        for (pk, sk_v, sc, cnt, ttl) in [("u1", 1, 50, 1, None), ("u1", 2, 90, 2, None), ("u1", 3, 20, 3, None), ("u2", 1, 70, 5, None), ("u1", 999, 99, 1, Some(now - 60))] {
+            let mut it = json!({"pk":{"S":pk},"sk":{"N":sk_v.to_string()},"score":{"N":sc.to_string()},"cnt":{"N":cnt.to_string()},"status":{"S":"open"}});
             if let Some(t) = ttl { it["ttl"] = json!({"N": t.to_string()}); }
-            dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":"orders_tbl","Item":it})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"orders_tbl","Item":it})).await;
         }
-        let (cs, ce) = dyn_raw(&http, gw, "DynamoDB_20120810.PutItem", br#"{"TableName":"orders_tbl","Item":{"pk":{"S":"u1"},"sk":{"N":"1"},"score":{"N":"1"},"cnt":{"N":"1"}},"ConditionExpression":"attribute_not_exists(pk)"}"#).await;
+        let (cs, ce) = dyn_raw(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", br#"{"TableName":"orders_tbl","Item":{"pk":{"S":"u1"},"sk":{"N":"1"},"score":{"N":"1"},"cnt":{"N":"1"}},"ConditionExpression":"attribute_not_exists(pk)"}"#).await;
         assert!(cs == 400 && ce["__type"].as_str().unwrap().ends_with("ConditionalCheckFailedException"));
-        let upd = dyn_ok(&http, gw, "DynamoDB_20120810.UpdateItem", &serde_json::from_str(r##"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"UpdateExpression":"SET #st = :c, cnt = cnt + :i","ConditionExpression":"cnt = :e","ExpressionAttributeNames":{"#st":"status"},"ExpressionAttributeValues":{":c":{"S":"closed"},":i":{"N":"9"},":e":{"N":"1"}},"ReturnValues":"ALL_NEW"}"##).unwrap()).await;
+        let upd = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.UpdateItem", &serde_json::from_str(r##"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"UpdateExpression":"SET #st = :c, cnt = cnt + :i","ConditionExpression":"cnt = :e","ExpressionAttributeNames":{"#st":"status"},"ExpressionAttributeValues":{":c":{"S":"closed"},":i":{"N":"9"},":e":{"N":"1"}},"ReturnValues":"ALL_NEW"}"##).unwrap()).await;
         assert!(upd["Attributes"]["status"]["S"] == "closed" && upd["Attributes"]["cnt"]["N"] == "10");
-        assert_eq!(dyn_ok(&http, gw, "DynamoDB_20120810.DeleteItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u2"},"sk":{"N":"1"}},"ReturnValues":"ALL_OLD"}"#).unwrap()).await["Attributes"]["pk"]["S"], "u2");
-        assert!(dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u2"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_none());
+        assert_eq!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.DeleteItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u2"},"sk":{"N":"1"}},"ReturnValues":"ALL_OLD"}"#).unwrap()).await["Attributes"]["pk"]["S"], "u2");
+        assert!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u2"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_none());
 
-        let qb = dyn_ok(&http, gw, "DynamoDB_20120810.Query", &serde_json::from_str(r#"{"TableName":"orders_tbl","KeyConditionExpression":"pk = :pk AND sk BETWEEN :lo AND :hi","ExpressionAttributeValues":{":pk":{"S":"u1"},":lo":{"N":"1"},":hi":{"N":"10"}},"ScanIndexForward":false,"ConsistentRead":true}"#).unwrap()).await;
+        let qb = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.Query", &serde_json::from_str(r#"{"TableName":"orders_tbl","KeyConditionExpression":"pk = :pk AND sk BETWEEN :lo AND :hi","ExpressionAttributeValues":{":pk":{"S":"u1"},":lo":{"N":"1"},":hi":{"N":"10"}},"ScanIndexForward":false,"ConsistentRead":true}"#).unwrap()).await;
         assert_eq!(qb["Items"].as_array().unwrap().iter().map(|i| i["sk"]["N"].as_str().unwrap()).collect::<Vec<_>>(), vec!["3", "2", "1"]);
-        let ql = dyn_ok(&http, gw, "DynamoDB_20120810.Query", &serde_json::from_str(r#"{"TableName":"orders_tbl","IndexName":"by_score","KeyConditionExpression":"pk = :pk AND score >= :m","ExpressionAttributeValues":{":pk":{"S":"u1"},":m":{"N":"50"}},"ScanIndexForward":true}"#).unwrap()).await;
+        let ql = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.Query", &serde_json::from_str(r#"{"TableName":"orders_tbl","IndexName":"by_score","KeyConditionExpression":"pk = :pk AND score >= :m","ExpressionAttributeValues":{":pk":{"S":"u1"},":m":{"N":"50"}},"ScanIndexForward":true}"#).unwrap()).await;
         assert!(ql["Items"].as_array().unwrap().iter().map(|i| i["score"]["N"].as_str().unwrap()).collect::<Vec<_>>().starts_with(&["50", "90"]));
 
-        let (as_, ab) = dyn_raw(&http, gw, "DynamoDB_20120810.TransactWriteItems", br#"{"TransactItems":[{"Put":{"TableName":"orders_tbl","Item":{"pk":{"S":"u3"},"sk":{"N":"1"},"score":{"N":"5"},"cnt":{"N":"1"}}}},{"ConditionCheck":{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"ConditionExpression":"cnt = :w","ExpressionAttributeValues":{":w":{"N":"999"}}}}]}"#).await;
+        let (as_, ab) = dyn_raw(&http, gw, &ak, &sk, "DynamoDB_20120810.TransactWriteItems", br#"{"TransactItems":[{"Put":{"TableName":"orders_tbl","Item":{"pk":{"S":"u3"},"sk":{"N":"1"},"score":{"N":"5"},"cnt":{"N":"1"}}}},{"ConditionCheck":{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"ConditionExpression":"cnt = :w","ExpressionAttributeValues":{":w":{"N":"999"}}}}]}"#).await;
         assert!(as_ == 400 && ab["__type"].as_str().unwrap().ends_with("TransactionCanceledException"));
-        assert!(dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u3"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_none());
-        dyn_ok(&http, gw, "DynamoDB_20120810.TransactWriteItems", &serde_json::from_str(r#"{"ClientRequestToken":"tx-1","TransactItems":[{"Put":{"TableName":"orders_tbl","Item":{"pk":{"S":"u3"},"sk":{"N":"1"},"score":{"N":"5"},"cnt":{"N":"1"}}}},{"Update":{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"UpdateExpression":"SET cnt = cnt + :i","ExpressionAttributeValues":{":i":{"N":"5"}}}}]}"#).unwrap()).await;
-        assert_eq!(dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await["Item"]["cnt"]["N"], "15");
+        assert!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u3"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_none());
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.TransactWriteItems", &serde_json::from_str(r#"{"ClientRequestToken":"tx-1","TransactItems":[{"Put":{"TableName":"orders_tbl","Item":{"pk":{"S":"u3"},"sk":{"N":"1"},"score":{"N":"5"},"cnt":{"N":"1"}}}},{"Update":{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"UpdateExpression":"SET cnt = cnt + :i","ExpressionAttributeValues":{":i":{"N":"5"}}}}]}"#).unwrap()).await;
+        assert_eq!(dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}},"ConsistentRead":true}"#).unwrap()).await["Item"]["cnt"]["N"], "15");
         let ttl_dl = Instant::now() + Duration::from_secs(15);
-        while dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"999"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_some() {
+        while dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &serde_json::from_str(r#"{"TableName":"orders_tbl","Key":{"pk":{"S":"u1"},"sk":{"N":"999"}},"ConsistentRead":true}"#).unwrap()).await.get("Item").is_some() {
             assert!(Instant::now() < ttl_dl, "TTL item not reaped");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -227,27 +248,27 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let (vecs_a, queries) = build_vecs(0x5150_9D01, 32, 4, 80, 20);
         let (vecs_b, _) = build_vecs(0x9999_1234, 32, 4, 80, 1);
         for (tbl, q) in [("vec_int8_tbl", "INT8"), ("vec_rabitq_tbl", "RABITQ4")] {
-            dyn_ok(&http, gw, "DynamoDB_20120810.CreateTable", &json!({"TableName":tbl,"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":32,"DistanceMetric":"COSINE","Quantization":q,"Nlist":4}]})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &json!({"TableName":tbl,"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":32,"DistanceMetric":"COSINE","Quantization":q,"Nlist":4}]})).await;
             let mut elig = Vec::new();
             for (i, v) in vecs_a[..76].iter().enumerate() {
                 let cat = if i % 3 == 0 { "skip" } else { elig.push((i, v.clone())); "keep" };
-                dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-a"},"sk":{"N":i.to_string()},"category":{"S":cat},"emb":{"V":v}}})).await;
+                dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-a"},"sk":{"N":i.to_string()},"category":{"S":cat},"emb":{"V":v}}})).await;
             }
             for (i, v) in vecs_b.iter().enumerate() {
-                dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-b"},"sk":{"N":i.to_string()},"category":{"S":"keep"},"emb":{"V":v}}})).await;
+                dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-b"},"sk":{"N":i.to_string()},"category":{"S":"keep"},"emb":{"V":v}}})).await;
             }
             assert!(cli_tbl(&format!("compact-vectors {tbl} emb_idx"), &co, &pki)["compacted_vectors"].as_u64().unwrap() >= 76);
             for (off, v) in vecs_a[76..].iter().enumerate() {
                 let i = 76 + off;
                 elig.push((i, v.clone()));
-                dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-a"},"sk":{"N":i.to_string()},"category":{"S":"keep"},"emb":{"V":v}}})).await;
+                dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":tbl,"Item":{"pk":{"S":"tenant-a"},"sk":{"N":i.to_string()},"category":{"S":"keep"},"emb":{"V":v}}})).await;
             }
             let mut hits_ok = 0usize;
             for qv in &queries {
                 let mut sc: Vec<_> = elig.iter().map(|(sk, v)| (*sk, cos_dist(qv, v))).collect();
                 sc.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(CmpOrdering::Equal));
                 let truth: BTreeSet<_> = sc.iter().take(10).map(|(sk, _)| *sk).collect();
-                let resp = vec_q(&http, gw, tbl, &json!({"IndexName":"emb_idx","PartitionKey":"tenant-a","Vector":qv,"TopK":10,"Nprobe":4,"Oversample":32,"FilterExpression":"category = :c","ExpressionAttributeValues":{":c":{"S":"keep"}}})).await;
+                let resp = vec_q(&http, gw, &ak, &sk, tbl, &json!({"IndexName":"emb_idx","PartitionKey":"tenant-a","Vector":qv,"TopK":10,"Nprobe":4,"Oversample":32,"FilterExpression":"category = :c","ExpressionAttributeValues":{":c":{"S":"keep"}}})).await;
                 let hits = resp["hits"].as_array().unwrap();
                 assert_eq!(hits.len(), 10);
                 for h in hits {
@@ -265,16 +286,16 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         // 3. Online SplitPartition under live concurrent traffic with zero lost writes.
         let _a3 = spawn_agent(dir.path(), "agent-3", "rack-3", a[6], a[7], &co, &t3, &logs);
         wait_until(15, "3 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 3).then_some(()));
-        dyn_ok(&http, gw, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"split_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}]}"#).unwrap()).await;
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"split_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}]}"#).unwrap()).await;
         let mut expected = Vec::new();
         for i in 0..40 {
             let pk = format!("k-{i:03}");
-            dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"0"}}})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"0"}}})).await;
             expected.push(pk);
         }
         let pid = cli_tbl("describe split_tbl", &co, &pki)["directory"]["partitions"][0]["id"].as_u64().unwrap();
         let (stop, live_cnt) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let (sr, lr, hb) = (stop.clone(), live_cnt.clone(), http.clone());
+        let (sr, lr, hb, bg_ak, bg_sk) = (stop.clone(), live_cnt.clone(), http.clone(), ak.clone(), sk.clone());
         let bg = tokio::spawn(async move {
             let (mut committed, mut seq) = (Vec::new(), 0usize);
             while !sr.load(Ordering::Acquire) {
@@ -285,7 +306,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
                 ] {
                     let mut ok = false;
                     for _ in 0..60 {
-                        let (s, _) = dyn_raw(&hb, gw, op, &body).await;
+                        let (s, _) = dyn_raw(&hb, gw, &bg_ak, &bg_sk, op, &body).await;
                         if s == 200 { ok = true; break; }
                         if !matches!(s, 400 | 500 | 503) { break; }
                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -318,12 +339,12 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let live_keys = bg.await.unwrap();
         assert!(live_keys.len() >= 10);
         for pk in ["a-post-split", "z-post-split"] {
-            dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"999"}}})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"split_tbl","Item":{"pk":{"S":pk},"sk":{"N":"1"},"gen":{"N":"999"}}})).await;
             expected.push(pk.into());
         }
         expected.extend(live_keys);
         for pk in &expected {
-            let g = dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &json!({"TableName":"split_tbl","Key":{"pk":{"S":pk},"sk":{"N":"1"}},"ConsistentRead":true})).await;
+            let g = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &json!({"TableName":"split_tbl","Key":{"pk":{"S":pk},"sk":{"N":"1"}},"ConsistentRead":true})).await;
             assert_eq!(g["Item"]["pk"]["S"], pk.as_str());
         }
     });
@@ -335,19 +356,21 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(10);
+        let a = reserve_loopback_addrs(12);
         let (ag_addrs, ag_metrics) = ([a[2], a[3], a[4]], [a[5], a[6], a[7]]);
         let (_ctrl, co, pki) = init_single_controller(dir.path(), a[0], a[1], "table-failover", 91, &logs);
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rep_ids) = (id_group(91), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, _a2, _a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rep_ids, ag_addrs, ag_metrics, &logs);
+        let tcon = issue_token_rpc(&cc, PeerRole::Console, "console-tbl-fo");
+        let (ak, sk) = provision_e2e_sa(dir.path(), "tbl-fo", a[10], a[11], &format!("GAMJA_CONTROLLER={co}\nGAMJA_JOIN_TOKEN={tcon}\nGAMJA_PKI_DIR={}", dir.path().join("pki-con").display()), &logs, TABLE_SA_POLICY).await;
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-table-1"), &logs);
         let (http, gw) = (HttpClient::new(Default::default()).unwrap(), a[8]);
 
-        dyn_ok(&http, gw, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;
         let (vecs, _) = build_vecs(0xFA11_0001, 16, 2, 20, 1);
         for (i, v) in vecs.iter().enumerate() {
-            dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()},"payload":{"S":format!("rpo0-value-{i}")},"emb":{"V":v}}})).await;
+            dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()},"payload":{"S":format!("rpo0-value-{i}")},"emb":{"V":v}}})).await;
         }
         assert_eq!(cli_tbl("compact-vectors failover_tbl emb_idx", &co, &pki)["compacted_vectors"].as_u64(), Some(20));
 
@@ -368,20 +391,20 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
 
         let dl = Instant::now() + Duration::from_secs(12);
         loop {
-            let (s, g) = dyn_raw(&http, gw, "DynamoDB_20120810.GetItem", br#"{"TableName":"failover_tbl","Key":{"pk":{"S":"row-00"},"sk":{"N":"0"}},"ConsistentRead":true}"#).await;
+            let (s, g) = dyn_raw(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", br#"{"TableName":"failover_tbl","Key":{"pk":{"S":"row-00"},"sk":{"N":"0"}},"ConsistentRead":true}"#).await;
             if s == 200 && g["Item"]["payload"]["S"] == "rpo0-value-0" { break; }
             assert!(Instant::now() < dl, "gw-table reroute timeout");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         for i in 0..20 {
-            let g = dyn_ok(&http, gw, "DynamoDB_20120810.GetItem", &json!({"TableName":"failover_tbl","Key":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()}},"ConsistentRead":true})).await;
+            let g = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.GetItem", &json!({"TableName":"failover_tbl","Key":{"pk":{"S":format!("row-{i:02}")},"sk":{"N":i.to_string()}},"ConsistentRead":true})).await;
             assert_eq!(g["Item"]["payload"]["S"], format!("rpo0-value-{i}"));
         }
-        let vr = dyn_ok(&http, gw, "GamjaVector_20260101.QueryVectors", &json!({"TableName":"failover_tbl","IndexName":"emb_idx","Vector":vecs[0],"TopK":3,"Nprobe":2,"Oversample":4,"ConsistentRead":true})).await;
+        let vr = dyn_ok(&http, gw, &ak, &sk, "GamjaVector_20260101.QueryVectors", &json!({"TableName":"failover_tbl","IndexName":"emb_idx","Vector":vecs[0],"TopK":3,"Nprobe":2,"Oversample":4,"ConsistentRead":true})).await;
         assert_eq!(vr["Hits"][0]["Key"]["pk"]["S"], "row-00");
         let prom = http_get_raw(ag_metrics[prom_idx], "/metrics").unwrap().1;
         assert!(!prom.contains("GJVEC001") && !prom.contains("BinaryRaBitQ") && !prom.contains("IVF"));
         assert!(prom_u64(&prom, "gamja_vector_queries_total") >= 1 && prom_u64(&prom, "gamja_vector_rabitq4_fastscan_queries_total") >= 1 && prom_u64(&prom, "gamja_vector_segments") >= 1);
-        dyn_ok(&http, gw, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":"row-post"},"sk":{"N":"100"},"payload":{"S":"post-failover"},"emb":{"V":vecs[1]}}})).await;
+        dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":"row-post"},"sk":{"N":"100"},"payload":{"S":"post-failover"},"emb":{"V":vecs[1]}}})).await;
     });
 }

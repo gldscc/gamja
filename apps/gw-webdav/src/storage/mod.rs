@@ -4,31 +4,15 @@
 
 pub use auth::user::remote_files::FilesPortFactory;
 
-use auth::user::remote_files::{RemoteFilesPolicy, RemoteFilesStorage as SharedRemoteFilesStorage};
+use auth::user::remote_files::{
+    DefaultFilesPolicy, RemoteFilesStorage as SharedRemoteFilesStorage,
+};
 use contracts::containers::Directory as CatalogDirectory;
 use std::sync::Arc;
 
-struct WebdavFilesPolicy {
-    read_only: bool,
-}
-
-impl RemoteFilesPolicy for WebdavFilesPolicy {
-    fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
-    fn cross_share_copy_error(&self) -> &'static str {
-        "cross-share WebDAV copy is unsupported"
-    }
-
-    fn cross_share_move_error(&self) -> &'static str {
-        "cross-share WebDAV move is unsupported"
-    }
-}
-
 /// Remote file-share adapter bridging `CatalogClient` + `FilesClient` into `webdav::Gateway`.
 pub struct RemoteFilesStorage {
-    inner: SharedRemoteFilesStorage<WebdavFilesPolicy>,
+    inner: SharedRemoteFilesStorage<DefaultFilesPolicy>,
 }
 
 impl RemoteFilesStorage {
@@ -45,7 +29,10 @@ impl RemoteFilesStorage {
                 open_files,
                 public_host,
                 public_port,
-                WebdavFilesPolicy { read_only },
+                DefaultFilesPolicy {
+                    read_only,
+                    ..Default::default()
+                },
             ),
         }
     }
@@ -112,14 +99,14 @@ mod tests {
         assert!(matches!(
             copy_err,
             Error::InvalidArgument(std::borrow::Cow::Borrowed(
-                "cross-share WebDAV copy is unsupported"
+                "cross-share copy is unsupported"
             ))
         ));
         let move_err = storage.move_item("docs", "a.txt", "1:1:1", "media", "b.txt", &cancel);
         assert!(matches!(
             move_err,
             Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
-                "cross-share WebDAV move is unsupported"
+                "cross-share move is unsupported"
             )))
         ));
     }

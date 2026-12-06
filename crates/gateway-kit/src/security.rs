@@ -7,8 +7,14 @@
 
 use contracts::security_shield::QuarantinedPrincipal;
 use model::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use transport::AgentPool;
+
+/// Default interval between stateless gateway security sync ticks (`1s`).
+pub const DEFAULT_SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default maximum allowable gap between security state syncs (`120s`).
 pub const DEFAULT_SECURITY_MAX_STALENESS_MS: u64 = 120_000;
@@ -19,7 +25,6 @@ pub struct SecuritySyncStatus {
     pub quarantine_ok: bool,
     pub revocation_ok: bool,
     pub authz_epoch_ok: bool,
-    pub synced_at_ms: u64,
 }
 
 impl SecuritySyncStatus {
@@ -119,7 +124,6 @@ pub fn sync_security_state_tracked(
         quarantine_ok: quarantine_res.is_ok(),
         revocation_ok: revocation_res.is_ok(),
         authz_epoch_ok: authz_res.is_ok(),
-        synced_at_ms: now_ms,
     };
     if status.all_ok() {
         tracker.record_success(now_ms);

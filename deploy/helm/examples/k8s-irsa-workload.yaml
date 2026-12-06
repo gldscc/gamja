@@ -3,10 +3,10 @@
 # Prerequisites:
 # 1. Configure `auth.workloadOidcIssuers` in the Gamja Helm chart (or via Console Admin API)
 #    with your Kubernetes cluster OIDC issuer URL and `audiences: ["gamja-sts"]`.
-# 2. Create an IAM role mapping (`POST /auth/mapping` or `mappingFiles`) trusting:
-#      issuer:    <cluster-oidc-issuer-url>
-#      subjects_any: ["system:serviceaccount:prod-apps:gamja-workload"]
-#      policy_json:  <least-privilege s3:*/dynamodb:*/gamjavector:* policy>
+# 2. Create an IAM role (`POST /auth/v1/authz/roles` or `gamja authz apply` / `auth.authz.bootstrapFile`) trusting:
+#      issuer:  <cluster-oidc-issuer-url>
+#      sub:     "system:serviceaccount:prod-apps:gamja-workload"
+#      policy:  <least-privilege s3:*/dynamodb:*/gamjavector:* policy>
 #
 # Security defaults:
 # - `automountServiceAccountToken: false` prevents mounting the default Kubernetes API token.

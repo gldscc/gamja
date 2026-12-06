@@ -1,17 +1,8 @@
 //! S3 gateway configuration, validation, and multipart workspace initialization.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
-use contracts::{
-    ObjectService, StateStore,
-    serde_defaults::default_true,
-    validation::{MAX_IDENTIFIER_BYTES, validate_non_empty_len},
-};
+use contracts::{ObjectService, StateStore};
 use model::{DatasetId, Error, Result};
 
 use super::staging::Quota;
@@ -19,20 +10,6 @@ use super::staging::Quota;
 /// Shared owner charge retained until the final stream frame is dropped.
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
-
-/// A grant is explicitly scoped to named configured buckets. Empty grants allow nothing.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credential {
-    pub access_key: String,
-    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
-    pub secret_key: contracts::SecretString,
-    pub buckets: Vec<String>,
-    #[serde(default = "default_true")]
-    pub read: bool,
-    #[serde(default = "default_true")]
-    pub write: bool,
-}
 
 #[derive(Clone)]
 pub struct PersistentState {
@@ -44,7 +21,6 @@ pub struct PersistentState {
 pub struct S3SecurityConfig {
     pub buckets: BTreeMap<String, DatasetId>,
     pub bucket_directory: Option<Arc<dyn contracts::containers::Directory>>,
-    pub credentials: Vec<Credential>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub authorizer: Option<Arc<auth::authz::Authorizer>>,
     pub trusted_proxy_ips: Vec<std::net::IpAddr>,
@@ -135,7 +111,7 @@ impl Config {
 
 pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
     validate_limits(config, internal)?;
-    validate_buckets_and_credentials(config)?;
+    validate_buckets(config)?;
     for cidr in &config.security.trusted_proxy_cidrs {
         contracts::authz::CidrBlock::parse(cidr)?;
     }
@@ -148,8 +124,7 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
     let mp = &config.multipart;
     if (!internal && sec.buckets.is_empty() && sec.bucket_directory.is_none())
         || sec.buckets.len() > 128
-        || !internal && sec.credentials.is_empty() && sec.credential_provider.is_none()
-        || sec.credentials.len() > 128
+        || (!internal && sec.credential_provider.is_none())
         || lim.max_connections == 0
         || lim.max_active_requests == 0
         || lim.storage_workers == 0
@@ -172,32 +147,10 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_buckets_and_credentials(config: &Config) -> Result<()> {
+fn validate_buckets(config: &Config) -> Result<()> {
     for bucket in config.security.buckets.keys() {
         if !s3s::path::check_bucket_name(bucket) {
             return Err(Error::InvalidArgument("invalid S3 bucket name".into()));
-        }
-    }
-    let mut access_keys = BTreeSet::new();
-    for credential in &config.security.credentials {
-        validate_non_empty_len(
-            &credential.access_key,
-            MAX_IDENTIFIER_BYTES,
-            "invalid S3 credential grant",
-        )?;
-        validate_non_empty_len(
-            credential.secret_key.expose_secret(),
-            1024,
-            "invalid S3 credential grant",
-        )?;
-        if !access_keys.insert(credential.access_key.clone())
-            || credential.buckets.len() > 128
-            || credential
-                .buckets
-                .iter()
-                .any(|bucket| !config.security.buckets.contains_key(bucket))
-        {
-            return Err(Error::InvalidArgument("invalid S3 credential grant".into()));
         }
     }
     Ok(())

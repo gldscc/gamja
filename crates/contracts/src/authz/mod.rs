@@ -15,6 +15,7 @@ pub mod principal;
 pub mod quota;
 pub mod trace;
 pub mod vars;
+pub mod yaml;
 
 #[cfg(test)]
 mod tests;
@@ -54,3 +55,4 @@ pub use trace::{
 pub use vars::{
     MAX_EXPANSIONS_PER_STMT, MAX_VARS_PER_STRING, TemplateContext, VarRef, VarTemplate,
 };
+pub use yaml::parse_json_or_yaml;

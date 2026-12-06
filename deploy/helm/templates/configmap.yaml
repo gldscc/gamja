@@ -96,9 +96,6 @@ data:
     {{- if .Values.auth.bootstrapAdminPasswordEnv }}
     bootstrap_admin_password_env = {{ .Values.auth.bootstrapAdminPasswordEnv | quote }}
     {{- end }}
-    {{- if .Values.auth.mappingFiles }}
-    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
-    {{- end }}
     session_ttl_seconds = {{ int64 .Values.auth.sessionTTLSeconds }}
     credential_max_ttl_seconds = {{ int64 .Values.auth.credentialMaxTTLSeconds }}
 
@@ -151,7 +148,6 @@ data:
     bind = {{ printf "0.0.0.0:%d" (int .Values.s3.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.s3.metricsPort) | quote }}
     work_directory = "/var/spool/gamja/s3"
-    use_identity_authority = true
     max_connections = {{ int .Values.s3.maxConnections }}
     max_active_requests = {{ int .Values.s3.maxActiveRequests }}
     storage_workers = {{ int .Values.s3.storageWorkers }}
@@ -178,9 +174,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.mappingFiles }}
-    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
-    {{- end }}
     {{- if .Values.auth.workloadOidcIssuers }}
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
@@ -235,34 +228,6 @@ data:
     max_spool_bytes = {{ int64 .Values.registry.maxSpoolBytes }}
     upload_ttl_seconds = {{ int64 .Values.registry.uploadTTLSeconds }}
 
-    {{- range .Values.registry.roles }}
-    [[roles]]
-    name = {{ .name | quote }}
-    enabled = {{ default false .enabled }}
-    {{- if .allow_any_authenticated }}
-    allow_any_authenticated = true
-    {{- end }}
-    {{- if .subjects_any }}
-    subjects_any = {{ .subjects_any | toJson }}
-    {{- end }}
-    {{- if .groups_any }}
-    groups_any = {{ .groups_any | toJson }}
-    {{- end }}
-    {{- if .roles_any }}
-    roles_any = {{ .roles_any | toJson }}
-    {{- end }}
-    {{- if .catalog }}
-    catalog = true
-    {{- end }}
-    {{- range .repositories }}
-    [[roles.repositories]]
-    repository = {{ .repository | quote }}
-    pull = {{ default false .pull }}
-    push = {{ default false .push }}
-    delete = {{ default false .delete }}
-    {{- end }}
-    {{- end }}
-
     {{- if .Values.auth.oidc.enabled }}
     [auth.oidc]
     issuer = {{ .Values.auth.oidc.issuer | quote }}
@@ -307,9 +272,7 @@ data:
   gw-table.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.table.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.table.metricsPort) | quote }}
-    work_directory = "/var/spool/gamja/table"
     region = {{ .Values.table.region | quote }}
-    use_identity_authority = true
     max_connections = {{ int .Values.table.maxConnections }}
     max_active_requests = {{ int .Values.table.maxActiveRequests }}
     max_blocking_workers = {{ int .Values.table.maxBlockingWorkers }}
@@ -324,9 +287,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.mappingFiles }}
-    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
-    {{- end }}
     {{- if .Values.auth.workloadOidcIssuers }}
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}

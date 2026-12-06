@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 use super::*;
+use model::env as gamja_env;
 
 #[test]
 fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
@@ -98,7 +99,7 @@ fn console_domain_sub_configs_validate_and_round_trip() {
 }
 
 #[test]
-fn console_config_preserves_toml_and_env_json_parse_context() {
+fn console_config_preserves_toml_and_env_parse_context() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("console.toml");
     std::fs::write(&cfg_path, "bind = \"127.0.0.1:8080\"\nbogus_key = true\n").unwrap();
@@ -107,16 +108,15 @@ fn console_config_preserves_toml_and_env_json_parse_context() {
     let toml_msg = toml_err.to_string();
     assert!(toml_msg.contains("bogus_key"), "{toml_msg}");
 
-    let json_err = ConsoleConfig::from_env_with(|k| match k {
-        "GAMJA_CONSOLE_REGISTRY_ROLES_JSON" => Some("{bad json".into()),
+    let int_err = ConsoleConfig::from_env_with(|k| match k {
+        "GAMJA_CONSOLE_INTERVAL_SECS" => Some("not-a-number".into()),
         _ => None,
     })
     .unwrap_err();
-    assert!(matches!(json_err, Error::InvalidArgument(_)));
-    let json_msg = json_err.to_string();
+    assert!(matches!(int_err, Error::InvalidArgument(_)));
+    let int_msg = int_err.to_string();
     assert!(
-        json_msg.contains("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON:"),
-        "{json_msg}"
+        int_msg.contains("invalid GAMJA_CONSOLE_INTERVAL_SECS:"),
+        "{int_msg}"
     );
-    assert!(json_msg.contains("line 1"), "{json_msg}");
 }

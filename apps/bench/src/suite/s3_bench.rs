@@ -311,7 +311,13 @@ async fn drain_get(gateway: &s3::Gateway, key: &str, expected_len: usize) -> boo
     let Some(input) = input else {
         return false;
     };
-    let req = make_request(input, http::Method::GET, &format!("/{BUCKET}/{key}"));
+    let mut req = make_request(input, http::Method::GET, &format!("/{BUCKET}/{key}"));
+    if s3::authenticate_in_process(gateway, &mut req, BUCKET, "s3:GetObject")
+        .await
+        .is_err()
+    {
+        return false;
+    }
     let Ok(resp) = gateway.get_object(req).await else {
         return false;
     };
@@ -340,8 +346,65 @@ async fn do_put(gateway: &s3::Gateway, key: &str, payload: Bytes) -> bool {
     let Some(input) = input else {
         return false;
     };
-    let req = make_request(input, http::Method::PUT, &format!("/{BUCKET}/{key}"));
+    let mut req = make_request(input, http::Method::PUT, &format!("/{BUCKET}/{key}"));
+    if s3::authenticate_in_process(gateway, &mut req, BUCKET, "s3:PutObject")
+        .await
+        .is_err()
+    {
+        return false;
+    }
     gateway.put_object(req).await.is_ok()
+}
+
+struct BenchAllowAllProvider;
+
+impl s3::CredentialProvider for BenchAllowAllProvider {
+    fn lookup<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        access_key: &'life1 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = model::Result<Option<s3::SigningCredential>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let matched = access_key == ACCESS_KEY;
+        Box::pin(std::future::ready(Ok(matched.then(|| {
+            s3::SigningCredential {
+                secret_key: SECRET_KEY.into(),
+                session_token: None,
+                expires_at: None,
+                principal: format!("user:{ACCESS_KEY}"),
+            }
+        }))))
+    }
+
+    fn authorize<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
+        access_key: &'life1 str,
+        _: Option<&'life2 str>,
+        _: &'life3 str,
+        _: &'life4 str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = model::Result<bool>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        let matched = access_key == ACCESS_KEY;
+        Box::pin(std::future::ready(Ok(matched)))
+    }
 }
 
 struct BudgetCharge {
@@ -387,13 +450,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
 
     let mut cfg = s3::Config::new(dir.join("spool"), s3::PersistentState { records, parts });
     cfg.security.buckets.insert(BUCKET.into(), DATASET);
-    cfg.security.credentials.push(s3::Credential {
-        access_key: ACCESS_KEY.into(),
-        secret_key: SECRET_KEY.into(),
-        buckets: vec![BUCKET.into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider = Some(Arc::new(BenchAllowAllProvider));
     cfg.limits.storage_workers = 16;
     cfg.limits.read_workers = 16;
     cfg.limits.max_active_requests = 64;
