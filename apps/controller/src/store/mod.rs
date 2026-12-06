@@ -16,6 +16,7 @@ mod typed;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
@@ -414,15 +415,17 @@ pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> 
     RAFT_META_TABLE.put(tx, META_KEY, meta)
 }
 
-pub(super) fn insert_bounded(
-    table: &mut Table<'_, '_, &[u8], &[u8]>,
+/// Verify bounded-insert preconditions without mutating `table`.
+/// Returns `Ok(true)` if the key should be inserted, or `Ok(false)` if an identical value exists.
+pub(super) fn check_insert_bounded(
+    table: &Table<'_, '_, &[u8], &[u8]>,
     key: &[u8],
     value: &[u8],
     max_records: u64,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(saved) = table.get(key)? {
         return if saved.value() == value {
-            Ok(())
+            Ok(false)
         } else {
             Err(Error::Conflict(
                 "control topology binding already exists".into(),
@@ -434,7 +437,18 @@ pub(super) fn insert_bounded(
             "control topology record limit reached".into(),
         ));
     }
-    table.insert(key, value)?;
+    Ok(true)
+}
+
+pub(super) fn insert_bounded(
+    table: &mut Table<'_, '_, &[u8], &[u8]>,
+    key: &[u8],
+    value: &[u8],
+    max_records: u64,
+) -> Result<()> {
+    if check_insert_bounded(table, key, value, max_records)? {
+        table.insert(key, value)?;
+    }
     Ok(())
 }
 

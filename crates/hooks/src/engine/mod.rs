@@ -18,18 +18,26 @@ use crate::{
     secret::HookSecret,
 };
 use config::MAX_CONCURRENT_FANOUT;
-use contracts::events::{
-    CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookEventFilter,
-    HookUpsertRequest,
+use contracts::{
+    REDACTED, SecretString,
+    events::{
+        CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
+        HookEventFilter, HookUpsertRequest,
+    },
 };
 use model::time::now_ms;
 use state::{EngineState, RegisteredHook};
 #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
-use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::Semaphore;
 use transport::http_client::{
     HostResolver, HttpClient, HttpClientConfig, SsrfSafeResolver, TlsMode,
 };
+
+static NEXT_ENGINE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
 #[derive(Clone)]
@@ -39,6 +47,7 @@ pub struct HookEngine {
     #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
     state: Arc<Mutex<EngineState>>,
     pub(super) seq: Arc<AtomicU64>,
+    pub(super) instance_tag: u64,
 }
 
 /// Canonical alias for [`HookEngine`].
@@ -73,13 +82,21 @@ impl HookEngine {
             ..HttpClientConfig::default()
         })
         .map_err(|e| HookError::Http(format!("failed to build HTTP client: {e}")))?;
+        let instance_id = NEXT_ENGINE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let instance_tag = ((now_ms() & 0xffff_ffff) << 16) | (instance_id & 0xffff);
         Ok(Self {
             config,
             http,
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
             state: Arc::new(Mutex::new(EngineState::default())),
             seq: Arc::new(AtomicU64::new(1)),
+            instance_tag,
         })
+    }
+
+    /// Monotonically advance the internal delivery/DLQ sequence floor (e.g., from persisted Raft metadata).
+    pub fn seed_seq(&self, min_next_seq: u64) {
+        self.seq.fetch_max(min_next_seq.max(1), Ordering::AcqRel);
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, EngineState>> {
@@ -88,23 +105,29 @@ impl HookEngine {
             .map_err(|_| HookError::Internal("hook engine lock poisoned".into()))
     }
 
-    /// Register or replace a hook target configuration (preserving circuit breaker if unchanged).
+    /// Register or replace a hook target configuration (preserving circuit breaker and existing HMAC secret when omitted/redacted/empty).
     pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        req.validate_with_loopback(self.config.allow_loopback)
+        let mut state = self.lock_state()?;
+        let existing = state.hooks.get(&req.id);
+        let mut normalized = req.clone();
+        if let Some(prev) = existing
+            && is_preserved_secret_input(req.secret.as_ref(), prev.config.secret_masked.as_deref())
+        {
+            normalized.secret = prev.secret.as_ref().map(|s| SecretString::new(s.as_str()));
+        }
+        normalized
+            .validate_with_loopback(self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        let masked = req.to_masked_config();
-        let secret = req
+        let masked = normalized.to_masked_config();
+        let secret = normalized
             .secret
             .as_ref()
             .map(|s| HookSecret::new(s.expose_secret()));
-        let mut state = self.lock_state()?;
-        let circuit = state
-            .hooks
-            .get(&req.id)
-            .map(|existing| existing.circuit.clone())
+        let circuit = existing
+            .map(|h| h.circuit.clone())
             .unwrap_or_else(|| CircuitBreaker::new(self.config.circuit_breaker));
         state.hooks.insert(
-            req.id.clone(),
+            normalized.id.clone(),
             RegisteredHook {
                 config: masked.clone(),
                 secret,
@@ -259,4 +282,15 @@ impl HookEngine {
         }
         Ok(record)
     }
+}
+
+fn is_preserved_secret_input(
+    incoming: Option<&SecretString>,
+    existing_masked: Option<&str>,
+) -> bool {
+    let Some(secret) = incoming else {
+        return true;
+    };
+    let raw = secret.expose_secret();
+    raw.is_empty() || raw == REDACTED || existing_masked.is_some_and(|masked| masked == raw)
 }

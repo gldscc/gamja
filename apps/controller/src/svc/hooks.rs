@@ -55,7 +55,10 @@ impl ControllerHooks {
     }
 
     pub fn sync_from_store(&self, store: &ControllerStore) -> Result<()> {
-        let current_rev = store.raft_meta().domain_revisions.hooks;
+        let meta = store.raft_meta();
+        self.engine
+            .seed_seq(meta.hook_dlq_head_seq.saturating_add(1));
+        let current_rev = meta.domain_revisions.hooks;
         if current_rev != HOOKS_UNSYNCED_SENTINEL
             && self.last_synced_hooks_rev.load(Ordering::Acquire) == current_rev
         {
@@ -997,5 +1000,109 @@ mod tests {
         assert_eq!(driver2.dispatched_seqs(), vec![11, 12]);
         assert_eq!(store.outbox_dispatch_cursor(), 12);
         assert_eq!(driver2.cursor_commit_count(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn a30_hook_dlq_ids_survive_restart_without_collision_or_overwrite() {
+        use crate::audit::AuditInput;
+        use contracts::{
+            controller::PeerRole,
+            events::{HookEventFilter, HookTargetPreset, HookUpsertRequest},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 500 Err\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr")
+                        .await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([19; 16]);
+        let rid = contracts::replication::ReplicaId([20; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        store.set_allow_loopback_hooks(true);
+
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::UpsertHook {
+                hook: Box::new(HookUpsertRequest {
+                    id: "dlq-persist".into(),
+                    name: "DLQ Persist".into(),
+                    url: format!("http://{addr}/fail"),
+                    preset: HookTargetPreset::Webhook,
+                    secret: None,
+                    dedup_window_secs: 0,
+                    filter: HookEventFilter::default(),
+                    enabled: true,
+                }),
+                audit: Box::new(AuditInput {
+                    timestamp_ms: 100,
+                    actor: "test".into(),
+                    actor_role: PeerRole::CliAdmin,
+                    action: "hook_upsert".into(),
+                    target: "dlq-persist".into(),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: "test".into(),
+                }),
+            },
+        );
+
+        let hooks1 = ControllerHooks::new_with_loopback(true).unwrap();
+        hooks1.sync_from_store(&store).unwrap();
+        let r1 = hooks1
+            .engine
+            .send_test_event("dlq-persist", &make_test_outbox_event(1).event)
+            .await
+            .unwrap();
+        let e1 = r1.dlq_entry.unwrap();
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::UpsertHookDlq {
+                entry: Box::new(e1.clone()),
+            },
+        );
+        assert_eq!(store.raft_meta().hook_dlq_head_seq, 1);
+
+        // Simulate controller restart: reopen store from disk and build fresh ControllerHooks.
+        drop(hooks1);
+        drop(store);
+        let reopened = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        reopened.set_allow_loopback_hooks(true);
+        assert_eq!(reopened.raft_meta().hook_dlq_head_seq, 1);
+
+        let hooks2 = ControllerHooks::new_with_loopback(true).unwrap();
+        hooks2.sync_from_store(&reopened).unwrap();
+        let r2 = hooks2
+            .engine
+            .send_test_event("dlq-persist", &make_test_outbox_event(2).event)
+            .await
+            .unwrap();
+        let e2 = r2.dlq_entry.unwrap();
+        assert_ne!(e1.entry_id, e2.entry_id);
+        commit_store_cmd(
+            &reopened,
+            &ControllerCommand::UpsertHookDlq {
+                entry: Box::new(e2.clone()),
+            },
+        );
+        assert_eq!(reopened.raft_meta().hook_dlq_head_seq, 2);
+        let all_dlq = reopened.list_hook_dlq().unwrap();
+        assert_eq!(all_dlq.len(), 2);
+        assert!(all_dlq.iter().any(|e| e.entry_id == e1.entry_id));
+        assert!(all_dlq.iter().any(|e| e.entry_id == e2.entry_id));
+        srv.abort();
     }
 }

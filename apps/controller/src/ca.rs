@@ -32,6 +32,11 @@ impl CaRootRecord {
     }
 }
 
+/// Compute canonical 32-byte BLAKE3 digest of an uncompressed P-256 SEC1 public key.
+pub fn pubkey_sha256(pubkey_sec1: &[u8]) -> [u8; 32] {
+    *blake3::hash(pubkey_sec1).as_bytes()
+}
+
 /// Quorum-replicated metadata for every issued X.509v3 leaf certificate (`issued_certs[serial]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +53,19 @@ pub struct IssuedCertRecord {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default)]
+    pub pubkey_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_pem: String,
+}
+
+/// Persisted enrollment binding for idempotent `(token_id, pubkey_sec1)` retries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinTokenEnrollment {
+    pub pubkey_sha256: [u8; 32],
+    pub serial: u64,
+    pub node_id: String,
 }
 
 /// Quorum-replicated join-token record (`join_tokens[token_id]`).
@@ -60,6 +78,8 @@ pub struct JoinTokenRecord {
     #[serde(flatten)]
     pub summary: JoinTokenSummary,
     pub secret_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrollments: Vec<JoinTokenEnrollment>,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +87,8 @@ struct JoinTokenRecordWire {
     #[serde(flatten)]
     summary: JoinTokenSummary,
     secret_hash: [u8; 32],
+    #[serde(default)]
+    enrollments: Vec<JoinTokenEnrollment>,
     #[serde(flatten)]
     _deny_unknown: contracts::validation::RejectUnknownFields,
 }
@@ -76,6 +98,7 @@ impl From<JoinTokenRecordWire> for JoinTokenRecord {
         Self {
             summary: w.summary,
             secret_hash: w.secret_hash,
+            enrollments: w.enrollments,
         }
     }
 }
@@ -90,10 +113,17 @@ impl JoinTokenRecord {
             && self.summary.used_count < self.summary.max_uses
             && now_ms < self.summary.expires_at_ms
     }
+
+    pub fn find_enrollment(&self, pubkey_hash: &[u8; 32]) -> Option<&JoinTokenEnrollment> {
+        self.enrollments
+            .iter()
+            .find(|entry| &entry.pubkey_sha256 == pubkey_hash)
+    }
 }
 
-/// Validate a join-token enrollment request against stored token record and PoP signature.
-pub fn verify_enrollment_request(
+/// Validate join-token secret, expiry/revocation, `node_hint`, and PoP signature without
+/// rejecting already-consumed tokens so idempotent `(token_id, pubkey_sec1)` retries can proceed.
+pub fn verify_enrollment_auth(
     token_record: &JoinTokenRecord,
     req: &EnrollRequest,
     now_ms: u64,
@@ -110,11 +140,6 @@ pub fn verify_enrollment_request(
     }
     if now_ms >= token_record.summary.expires_at_ms {
         return Err(Error::Unauthorized);
-    }
-    if token_record.summary.used_count >= token_record.summary.max_uses {
-        return Err(Error::Conflict(
-            "join token has already been consumed (one-time replay rejected)".into(),
-        ));
     }
     if let Some(hint) = &token_record.summary.node_hint
         && hint != &req.node_id
@@ -143,6 +168,7 @@ pub fn sign_workload_leaf(
 ) -> Result<(SignedLeafCert, IssuedCertRecord)> {
     let authority = ca.authority()?;
     let signed = authority.sign_leaf(spec)?;
+    let cert_pem = signed.cert_pem.clone();
     let record = IssuedCertRecord {
         serial: signed.serial,
         fingerprint: signed.fingerprint,
@@ -153,6 +179,8 @@ pub fn sign_workload_leaf(
         issued_at_ms: signed.issued_at_ms,
         expires_at_ms: signed.expires_at_ms,
         revoked: false,
+        pubkey_sha256: pubkey_sha256(spec.pubkey_sec1),
+        cert_pem,
     };
     Ok((signed, record))
 }
@@ -176,6 +204,7 @@ mod tests {
                 revoked: false,
             },
             secret_hash: [0x22; 32],
+            enrollments: Vec::new(),
         };
         let encoded = serde_json::to_value(&rec).unwrap();
         let obj = encoded.as_object().unwrap();

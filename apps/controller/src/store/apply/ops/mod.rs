@@ -2,6 +2,7 @@ mod catalog;
 mod runtime;
 mod topology;
 
+pub(crate) use catalog::preserve_hook_secret;
 pub(in crate::store) use runtime::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX};
 
 use super::{ApplyRejection, ApplyResult};

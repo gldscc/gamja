@@ -123,7 +123,7 @@ impl EngineState {
         config: &HookDispatcherConfig,
         hook_id: &str,
         event: &CloudEvent,
-        seq: u64,
+        id_suffix: &str,
         now_ms: u64,
         outcome: DeliveryOutcome,
     ) -> HookDispatchReport {
@@ -142,7 +142,7 @@ impl EngineState {
         }
 
         let record = HookDeliveryRecord {
-            delivery_id: format!("del-{seq}"),
+            delivery_id: format!("del-{id_suffix}"),
             hook_id: hook_id.to_owned(),
             event_id: event.id.clone(),
             event_type: event.event_type.clone(),
@@ -169,7 +169,7 @@ impl EngineState {
             None
         } else {
             let entry = HookDlqEntry {
-                entry_id: format!("dlq-{seq}"),
+                entry_id: format!("dlq-{id_suffix}"),
                 hook_id: hook_id.to_owned(),
                 event: event.clone(),
                 attempts: attempts_run,

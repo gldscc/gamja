@@ -1,4 +1,4 @@
-use super::{ApplyRejection, ApplyResult};
+use super::{ApplyError, ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE,
@@ -48,17 +48,9 @@ pub(super) fn apply_create_table(
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    validate_partition_groups(&grp_tbl, &directory, &replica_groups)?;
     for group in &replica_groups {
         REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
-    }
-    for part in &directory.partitions {
-        if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
-            return Err(ApplyRejection::not_found(format!(
-                "replica group {} not found for partition",
-                part.group_id
-            ))
-            .into());
-        }
     }
     drop(grp_tbl);
 
@@ -202,17 +194,9 @@ pub(super) fn apply_flip_partition_directory(
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    validate_partition_groups(&grp_tbl, &directory, &replica_groups)?;
     for group in &replica_groups {
         REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
-    }
-    for part in &directory.partitions {
-        if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
-            return Err(ApplyRejection::not_found(format!(
-                "replica group {} not found for partition",
-                part.group_id
-            ))
-            .into());
-        }
     }
     drop(grp_tbl);
 
@@ -253,6 +237,24 @@ pub(super) fn apply_flip_partition_directory(
         },
         delta,
     ))
+}
+
+fn validate_partition_groups(
+    grp_tbl: &kv::Table<'_, '_, &[u8], &[u8]>,
+    directory: &PartitionDirectorySnapshot,
+    replica_groups: &[ReplicaGroupRecord],
+) -> std::result::Result<(), ApplyError> {
+    for part in &directory.partitions {
+        let in_batch = replica_groups.iter().any(|g| g.group_id == part.group_id);
+        if !in_batch && grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
+            return Err(ApplyRejection::not_found(format!(
+                "replica group {} not found for partition",
+                part.group_id
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn advance_table_counters(

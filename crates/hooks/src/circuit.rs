@@ -39,6 +39,7 @@ pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
     state: CircuitState,
     consecutive_failures: u32,
+    probe_started_at_ms: Option<u64>,
 }
 
 impl CircuitBreaker {
@@ -50,6 +51,7 @@ impl CircuitBreaker {
             },
             state: CircuitState::Closed,
             consecutive_failures: 0,
+            probe_started_at_ms: None,
         }
     }
 
@@ -72,12 +74,29 @@ impl CircuitBreaker {
         self.step(CircuitEvent::Failure { now_ms });
     }
 
+    /// Release an in-flight `HalfOpen` probe lease (e.g., on cancelled task or pre-send error)
+    /// so the circuit cannot wedge permanently in `HalfOpen { probe_in_flight: true }`.
+    pub fn release_probe(&mut self) {
+        if matches!(
+            self.state,
+            CircuitState::HalfOpen {
+                probe_in_flight: true
+            }
+        ) {
+            self.state = CircuitState::HalfOpen {
+                probe_in_flight: false,
+            };
+            self.probe_started_at_ms = None;
+        }
+    }
+
     fn step(&mut self, event: CircuitEvent) -> bool {
         match (self.state, event) {
             // Closed: admit all requests; reset failures on success; trip to Open at threshold.
             (CircuitState::Closed, CircuitEvent::Request { .. }) => true,
             (CircuitState::Closed, CircuitEvent::Success) => {
                 self.consecutive_failures = 0;
+                self.probe_started_at_ms = None;
                 true
             }
             (CircuitState::Closed, CircuitEvent::Failure { now_ms }) => {
@@ -94,6 +113,7 @@ impl CircuitBreaker {
                     self.state = CircuitState::HalfOpen {
                         probe_in_flight: true,
                     };
+                    self.probe_started_at_ms = Some(now_ms);
                     true
                 } else {
                     false
@@ -109,24 +129,35 @@ impl CircuitBreaker {
                 false
             }
 
-            // HalfOpen: allow at most one probe; success closes circuit, failure re-opens immediately.
+            // HalfOpen: allow one probe (reclaiming stale leases past cooldown); success closes circuit.
             (
                 CircuitState::HalfOpen {
                     probe_in_flight: false,
                 },
-                CircuitEvent::Request { .. },
+                CircuitEvent::Request { now_ms },
             ) => {
                 self.state = CircuitState::HalfOpen {
                     probe_in_flight: true,
                 };
+                self.probe_started_at_ms = Some(now_ms);
                 true
             }
             (
                 CircuitState::HalfOpen {
                     probe_in_flight: true,
                 },
-                CircuitEvent::Request { .. },
-            ) => false,
+                CircuitEvent::Request { now_ms },
+            ) => {
+                let stale = self.probe_started_at_ms.is_some_and(|started| {
+                    now_ms.saturating_sub(started) >= self.config.cooldown_ms.max(1)
+                });
+                if stale {
+                    self.probe_started_at_ms = Some(now_ms);
+                    true
+                } else {
+                    false
+                }
+            }
             (CircuitState::HalfOpen { .. }, CircuitEvent::Success) => {
                 self.transition_closed();
                 true
@@ -141,10 +172,12 @@ impl CircuitBreaker {
 
     fn transition_closed(&mut self) {
         self.consecutive_failures = 0;
+        self.probe_started_at_ms = None;
         self.state = CircuitState::Closed;
     }
 
     fn transition_open(&mut self, opened_at_ms: u64) {
+        self.probe_started_at_ms = None;
         self.state = CircuitState::Open { opened_at_ms };
     }
 }
@@ -189,6 +222,45 @@ mod tests {
 
         // Cooldown elapses again -> probe succeeds -> Closed.
         assert!(cb.allow_request(2_350));
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn half_open_recovers_from_aborted_or_stale_probe_without_wedging() {
+        let mut cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            cooldown_ms: 1_000,
+        });
+        cb.record_failure(100);
+        assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 100 });
+
+        // Probe enters HalfOpen(probe_in_flight=true), then is released before reporting outcome.
+        assert!(cb.allow_request(1_100));
+        assert_eq!(
+            cb.state(),
+            CircuitState::HalfOpen {
+                probe_in_flight: true
+            }
+        );
+        cb.release_probe();
+        assert_eq!(
+            cb.state(),
+            CircuitState::HalfOpen {
+                probe_in_flight: false
+            }
+        );
+
+        // Subsequent probe is admitted immediately and closes circuit on success.
+        assert!(cb.allow_request(1_105));
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // Stale in-flight probe lease past cooldown is also reclaimed instead of wedging forever.
+        cb.record_failure(2_000);
+        assert!(cb.allow_request(3_000));
+        assert!(!cb.allow_request(3_500));
+        assert!(cb.allow_request(4_000));
         cb.record_success();
         assert_eq!(cb.state(), CircuitState::Closed);
     }

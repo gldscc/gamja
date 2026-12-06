@@ -15,16 +15,39 @@ use contracts::{
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 
+/// Preserve an existing hook's HMAC secret when an upsert request leaves `secret`
+/// omitted, empty, `[REDACTED]`, or equal to the current masked preview.
+pub(crate) fn preserve_hook_secret(incoming: &mut HookUpsertRequest, existing: &HookUpsertRequest) {
+    let masked = existing.to_masked_config().secret_masked;
+    let keep = match incoming.secret.as_ref() {
+        None => true,
+        Some(secret) => {
+            let raw = secret.expose_secret();
+            raw.is_empty()
+                || raw == contracts::REDACTED
+                || masked.as_deref().is_some_and(|m| m == raw)
+        }
+    };
+    if keep {
+        incoming.secret = existing.secret.clone();
+    }
+}
+
 pub(super) fn apply_upsert_hook(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    hook: HookUpsertRequest,
+    mut hook: HookUpsertRequest,
     audit: AuditInput,
     allow_loopback_hooks: bool,
 ) -> ApplyResult {
+    let mut tbl = tx.open_table(HOOK_CONFIGS_TABLE.def())?;
+    if let Some(existing) = HOOK_CONFIGS_TABLE.get_from(&tbl, hook.id.as_bytes())? {
+        preserve_hook_secret(&mut hook, &existing);
+    }
     hook.validate_with_loopback(allow_loopback_hooks)
         .map_err(ApplyRejection::invalid)?;
-    HOOK_CONFIGS_TABLE.put(tx, hook.id.as_bytes(), &hook)?;
+    HOOK_CONFIGS_TABLE.put_into(&mut tbl, hook.id.as_bytes(), &hook)?;
+    drop(tbl);
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -63,7 +86,12 @@ pub(super) fn apply_upsert_hook_dlq(
     meta: &mut RaftMeta,
     entry: HookDlqEntry,
 ) -> ApplyResult {
-    HOOK_DLQ_TABLE.put(tx, entry.entry_id.as_bytes(), &entry)?;
+    let mut tbl = tx.open_table(HOOK_DLQ_TABLE.def())?;
+    if tbl.get(entry.entry_id.as_bytes())?.is_none() {
+        meta.hook_dlq_head_seq = meta.hook_dlq_head_seq.saturating_add(1);
+    }
+    HOOK_DLQ_TABLE.put_into(&mut tbl, entry.entry_id.as_bytes(), &entry)?;
+    drop(tbl);
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {

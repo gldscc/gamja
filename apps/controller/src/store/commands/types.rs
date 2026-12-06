@@ -247,6 +247,8 @@ pub struct RaftMeta {
     #[serde(default)]
     pub outbox_dispatch_cursor: u64,
     #[serde(default)]
+    pub hook_dlq_head_seq: u64,
+    #[serde(default)]
     pub domain_revisions: ControlDomainRevisions,
     #[serde(default)]
     pub dedup_head_seq: u64,
@@ -268,6 +270,7 @@ impl Default for RaftMeta {
             cluster_epoch: default_cluster_epoch(),
             outbox_head_seq: 0,
             outbox_dispatch_cursor: 0,
+            hook_dlq_head_seq: 0,
             domain_revisions: ControlDomainRevisions::default(),
             dedup_head_seq: 0,
         }

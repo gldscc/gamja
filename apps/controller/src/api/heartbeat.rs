@@ -61,6 +61,10 @@ pub(super) fn handle_agent_heartbeat(
         resolve_effective_state(desired_state, &req.status, existing_group.as_deref());
     if desired_state == Some(NodeState::Active) && effective_state == NodeState::Degraded {
         effective_state = apply_gray_failure_brake(state, store, &req.status);
+    } else if req.status.node_state == NodeState::Active {
+        state
+            .ephemeral
+            .clear_gray_failure_brake(req.status.replica_id);
     }
 
     let maintenance = if !req.in_flight_maintenance.is_empty() {
@@ -173,14 +177,7 @@ fn apply_gray_failure_brake(
         "agent heartbeat degraded signal",
     );
     if decision.allowed.is_empty() {
-        for evt in decision.events {
-            let _ = state
-                .consensus
-                .propose(ControllerCommand::RecordOutboxEvent {
-                    created_at_ms: evt.time_ms,
-                    event: Box::new(evt),
-                });
-        }
+        autopilot::record_gray_failure_brake_events(&state.consensus, &decision.events);
         NodeState::Active
     } else {
         NodeState::Degraded

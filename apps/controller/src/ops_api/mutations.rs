@@ -95,9 +95,12 @@ fn format_sse_stream_iter<'a>(
 pub(super) fn handle_upsert_hook(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    req: HookUpsertRequest,
+    mut req: HookUpsertRequest,
 ) -> ControllerHttpResponse {
     let allow_loopback = consensus.config().allow_loopback_hooks;
+    if let Ok(Some(existing)) = consensus.store().get_hook_internal(&req.id) {
+        crate::store::preserve_hook_secret(&mut req, &existing);
+    }
     run_guarded_op(
         consensus,
         &peer,

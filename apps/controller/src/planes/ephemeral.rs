@@ -4,23 +4,74 @@
 
 use super::DurableControlPlane;
 use crate::{
-    config::ControllerPeerConfig,
-    liveness::LivenessLeaseTable,
-    ops_telemetry,
-    store::ControllerStore,
-    svc::{autopilot::EventRing, hooks::ControllerHooks},
-    tree,
+    config::ControllerPeerConfig, liveness::LivenessLeaseTable, ops_telemetry,
+    store::ControllerStore, svc::hooks::ControllerHooks, tree,
 };
 use contracts::{
     agent::{AgentStatus, MaintenanceKind},
     controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus, TopologyDelta},
-    events::CloudEvent,
+    events::{CloudEvent, EventSeverity},
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::ReplicaId,
 };
-use model::Result;
-use parking_lot::RwLock;
-use std::{collections::BTreeMap, sync::Arc};
+use model::{BoundedRing, Result, cache::ClockCache};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const MAX_EVENT_RING: usize = 1024;
+
+/// Thread-safe bounded ring buffer of canonical `CloudEvent`s emitted by controller subsystems.
+pub struct EventRing {
+    seq: AtomicU64,
+    events: Mutex<BoundedRing<CloudEvent>>,
+}
+
+impl Default for EventRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventRing {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(1),
+            events: Mutex::new(BoundedRing::new(MAX_EVENT_RING)),
+        }
+    }
+
+    pub fn next_event_id(&self, prefix: &str) -> String {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{id}")
+    }
+
+    pub fn emit(&self, event: CloudEvent) {
+        if event.validate().is_err() {
+            return;
+        }
+        self.events.lock().push_back(event);
+    }
+
+    pub fn list(&self) -> Vec<CloudEvent> {
+        self.events.lock().snapshot()
+    }
+}
+
+/// Input describing a triggered gray-failure brake condition for latched event emission.
+pub struct GrayFailureBrakeNotice<'a> {
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+    pub source: &'a str,
+    pub now_ms: u64,
+    pub subject: &'a str,
+    pub data: serde_json::Value,
+}
 
 /// Snapshot of the local controller replica's identity and Raft cursor passed into
 /// [`EphemeralControlPlane::controller_statuses`] to combine with volatile peer health.
@@ -234,7 +285,22 @@ pub trait EphemeralControlPlane: Send + Sync {
 
     /// Access the ephemeral runtime webhook dispatcher & circuit-breaker cache.
     fn hooks(&self) -> &Arc<ControllerHooks>;
+
+    /// Latch a gray-failure brake condition (`key -> fingerprint`). Emits and returns the
+    /// `node.gray_failure_brake_triggered` `CloudEvent` only when the brake newly activates
+    /// or its state fingerprint changes, preventing per-tick Raft commit storms.
+    fn emit_gray_failure_brake(&self, notice: GrayFailureBrakeNotice<'_>) -> Option<CloudEvent> {
+        let _ = notice;
+        None
+    }
+
+    /// Clear any latched gray-failure brake state associated with `replica_id`.
+    fn clear_gray_failure_brake(&self, replica_id: ReplicaId) {
+        let _ = replica_id;
+    }
 }
+
+const MAX_GRAY_FAILURE_BRAKE_LATCHES: usize = 4096;
 
 /// Default in-memory implementation of [`EphemeralControlPlane`] hosted by [`crate::ControllerNode`].
 pub struct EphemeralRuntime {
@@ -242,6 +308,7 @@ pub struct EphemeralRuntime {
     peer_health: PeerHealthTable,
     events: Arc<EventRing>,
     hooks: Arc<ControllerHooks>,
+    gray_failure_brakes: Mutex<ClockCache<String, String>>,
 }
 
 impl EphemeralRuntime {
@@ -261,6 +328,7 @@ impl EphemeralRuntime {
             peer_health: PeerHealthTable::from_peers(peers),
             events: Arc::new(EventRing::new()),
             hooks,
+            gray_failure_brakes: Mutex::new(ClockCache::new(MAX_GRAY_FAILURE_BRAKE_LATCHES)),
         })
     }
 
@@ -283,10 +351,12 @@ impl EphemeralRuntime {
 impl EphemeralControlPlane for EphemeralRuntime {
     fn on_become_leader(&self, now_ms: u64) {
         self.liveness.on_become_leader(now_ms);
+        self.gray_failure_brakes.lock().clear();
     }
 
     fn on_step_down(&self) {
         self.liveness.on_step_down();
+        self.gray_failure_brakes.lock().clear();
     }
 
     fn leader_grace_window_ms(&self) -> u64 {
@@ -398,5 +468,34 @@ impl EphemeralControlPlane for EphemeralRuntime {
 
     fn hooks(&self) -> &Arc<ControllerHooks> {
         &self.hooks
+    }
+
+    fn emit_gray_failure_brake(&self, notice: GrayFailureBrakeNotice<'_>) -> Option<CloudEvent> {
+        let mut cache = self.gray_failure_brakes.lock();
+        if cache
+            .peek(notice.key)
+            .is_some_and(|prev| prev == notice.fingerprint)
+        {
+            return None;
+        }
+        cache.insert(notice.key.to_owned(), notice.fingerprint.to_owned());
+        drop(cache);
+        let evt = CloudEvent::new(
+            self.events.next_event_id("brake"),
+            notice.source,
+            "node.gray_failure_brake_triggered",
+            notice.now_ms,
+            notice.subject,
+            EventSeverity::Warning,
+            notice.data,
+        );
+        self.events.emit(evt.clone());
+        Some(evt)
+    }
+
+    fn clear_gray_failure_brake(&self, replica_id: ReplicaId) {
+        let hex = replica_id.to_hex();
+        let mut cache = self.gray_failure_brakes.lock();
+        cache.retain(|key, _| !key.contains(&hex));
     }
 }

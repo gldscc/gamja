@@ -56,10 +56,36 @@ pub fn formatter_for(preset: HookTargetPreset) -> &'static dyn TargetFormatter {
 
 /// Format a [`CloudEvent`] into the target preset's JSON payload.
 pub fn format_hook_payload(preset: HookTargetPreset, event: &CloudEvent) -> Result<Value> {
+    format_hook_payload_with_secret(preset, event, None)
+}
+
+/// Format a [`CloudEvent`] into the target preset's JSON payload, applying configured
+/// preset routing metadata (e.g., PagerDuty `routing_key` from `event.data` or `secret`).
+pub fn format_hook_payload_with_secret(
+    preset: HookTargetPreset,
+    event: &CloudEvent,
+    secret: Option<&str>,
+) -> Result<Value> {
     event
         .validate()
         .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
+    if preset == HookTargetPreset::PagerDuty {
+        return format_pagerduty_payload(event, secret);
+    }
     formatter_for(preset).format(event)
+}
+
+/// Resolve the PagerDuty Events API v2 `routing_key` from `event.data["routing_key"]` or `secret`.
+pub fn resolve_pagerduty_routing_key<'a>(
+    event: &'a CloudEvent,
+    secret: Option<&'a str>,
+) -> Option<&'a str> {
+    event
+        .data
+        .get("routing_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| secret.filter(|s| !s.is_empty()))
 }
 
 /// Shared derived envelope fields avoiding duplicated formatting boilerplate across targets.
@@ -215,32 +241,32 @@ impl TargetFormatter for TeamsFormatter {
     }
 }
 
+fn format_pagerduty_payload(event: &CloudEvent, secret: Option<&str>) -> Result<Value> {
+    let env = EventEnvelope::new(event);
+    let routing_key =
+        resolve_pagerduty_routing_key(event, secret).unwrap_or("gamja-default-routing-key");
+    let action = if env.is_resolve() {
+        "resolve"
+    } else {
+        "trigger"
+    };
+    Ok(json!({
+        "routing_key": routing_key,
+        "event_action": action,
+        "dedup_key": env.dedup_key(),
+        "payload": {
+            "summary": env.summary,
+            "source": event.source,
+            "severity": pagerduty_severity(event.severity),
+            "component": event.subject,
+            "custom_details": event.data
+        }
+    }))
+}
+
 impl TargetFormatter for PagerDutyFormatter {
     fn format(&self, event: &CloudEvent) -> Result<Value> {
-        let env = EventEnvelope::new(event);
-        let routing_key = event
-            .data
-            .get("routing_key")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("gamja-default-routing-key");
-        let action = if env.is_resolve() {
-            "resolve"
-        } else {
-            "trigger"
-        };
-        Ok(json!({
-            "routing_key": routing_key,
-            "event_action": action,
-            "dedup_key": env.dedup_key(),
-            "payload": {
-                "summary": env.summary,
-                "source": event.source,
-                "severity": pagerduty_severity(event.severity),
-                "component": event.subject,
-                "custom_details": event.data
-            }
-        }))
+        format_pagerduty_payload(event, None)
     }
 }
 

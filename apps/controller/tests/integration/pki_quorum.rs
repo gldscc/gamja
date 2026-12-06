@@ -465,3 +465,107 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     }
     Ok(())
 }
+
+#[test]
+fn b8_enroll_retry_with_same_pubkey_is_idempotent_while_different_pubkey_fails_409() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "b8-enroll-idemp-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg.clone())?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+
+    let raw_tok = admin
+        .issue_join_token(&JoinTokenSpec {
+            role: PeerRole::Agent,
+            node_hint: None,
+            ttl_secs: 3600,
+            max_uses: 1,
+        })?
+        .token;
+    let tok = JoinToken::parse(&raw_tok)?;
+
+    // Generate keypair A and enroll via HTTP /v1/ctrl/enroll using the raw transport helper.
+    let secret_hash = tok.secret_hash();
+    let kp_a = pki::generate_keypair_and_pop(|pk| {
+        pki::enroll_pop_message(&tok.token_id, &secret_hash, pk)
+    })?;
+    let kp_b = pki::generate_keypair_and_pop(|pk| {
+        pki::enroll_pop_message(&tok.token_id, &secret_hash, pk)
+    })?;
+    let make_enroll_req =
+        |kp: &pki::GeneratedKeypair, node_id: &str| -> contracts::controller::EnrollRequest {
+            contracts::controller::EnrollRequest {
+                token_id: tok.token_id,
+                secret: tok.secret,
+                node_id: node_id.into(),
+                dns_names: vec![format!("{node_id}.gamja.local")],
+                ip_addrs: vec!["127.0.0.1".into()],
+                pubkey_sec1: kp.pubkey_sec1.clone(),
+                pop_signature: kp.pop_signature.clone(),
+            }
+        };
+
+    let post_enroll = |req: &contracts::controller::EnrollRequest| -> (u16, Vec<u8>) {
+        let client =
+            transport::http_client::HttpClient::new(transport::http_client::HttpClientConfig {
+                tls: transport::http_client::TlsMode::Custom(
+                    pki::tls::client_tls_ca(init.ca_cert_pem.as_bytes()).unwrap(),
+                ),
+                https_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let url = format!("{}/v1/ctrl/enroll", seeds[0]);
+        let body = serde_json::to_vec(req).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt
+            .block_on(
+                client.send(
+                    transport::http_client::HttpRequest::post(url)
+                        .header("Content-Type", "application/json")
+                        .unwrap()
+                        .body(bytes::Bytes::from(body)),
+                ),
+            )
+            .unwrap();
+        (resp.status.as_u16(), resp.body.to_vec())
+    };
+
+    // 1. First enrollment with (token_id, pubkey_A) returns HTTP 200 and consumes the token.
+    let req_a = make_enroll_req(&kp_a, "agent-b8-1");
+    let (s1, b1) = post_enroll(&req_a);
+    assert_eq!(s1, 200);
+    let reply1: contracts::controller::EnrollReply = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(admin.list_join_tokens()?[0].used_count, 1);
+
+    // 2. Retry with exact same (token_id, pubkey_A) returns HTTP 200 with identical certificate!
+    let (s2, b2) = post_enroll(&req_a);
+    assert_eq!(s2, 200);
+    let reply2: contracts::controller::EnrollReply = serde_json::from_slice(&b2).unwrap();
+    assert_eq!(reply2, reply1);
+
+    // 3. Retry with different pubkey_B fails closed with HTTP 409 Conflict!
+    let req_b = make_enroll_req(&kp_b, "agent-b8-1");
+    let (s3, _) = post_enroll(&req_b);
+    assert_eq!(s3, 409);
+
+    // 4. Retry with same (token_id, pubkey_A) but mismatched node_id also fails with HTTP 409 Conflict!
+    let req_a_other_node = make_enroll_req(&kp_a, "agent-impostor");
+    let (s4, _) = post_enroll(&req_a_other_node);
+    assert_eq!(s4, 409);
+
+    // 5. Restart controller from disk -> idempotent retry with (token_id, pubkey_A) STILL returns identical cert!
+    node.shutdown()?;
+    let restarted = ControllerNode::start(cfg)?;
+    let (s5, b5) = post_enroll(&req_a);
+    assert_eq!(s5, 200);
+    let reply5: contracts::controller::EnrollReply = serde_json::from_slice(&b5).unwrap();
+    assert_eq!(reply5, reply1);
+    let (s6, _) = post_enroll(&req_b);
+    assert_eq!(s6, 409);
+
+    restarted.shutdown()
+}

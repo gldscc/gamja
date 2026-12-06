@@ -3,10 +3,10 @@
 use super::{HookDispatchReport, HookEngine, filter::matches_event_filter, state::DeliveryOutcome};
 use crate::{
     error::{HookError, Result},
-    format::format_hook_payload,
+    format::{format_hook_payload_with_secret, resolve_pagerduty_routing_key},
     secret::{GAMJA_SIGNATURE_HEADER, HookSecret, sign_hmac_sha256},
 };
-use contracts::events::{CloudEvent, HookConfig};
+use contracts::events::{CloudEvent, HookConfig, HookTargetPreset};
 use model::ExponentialBackoff;
 use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
@@ -16,6 +16,32 @@ enum HookGateOutcome {
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen,
+}
+
+struct ProbeLeaseGuard<'a> {
+    engine: &'a HookEngine,
+    hook_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for ProbeLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.engine.lock_state()
+            && let Some(hook) = state.hooks.get_mut(self.hook_id)
+        {
+            hook.circuit.release_probe();
+        }
+    }
+}
+
+struct DeliverySendParams<'a> {
+    preset: HookTargetPreset,
+    url: &'a str,
+    event: &'a CloudEvent,
+    payload_bytes: &'a [u8],
+    secret: Option<&'a HookSecret>,
+    signature: Option<&'a str>,
 }
 
 impl HookEngine {
@@ -40,17 +66,40 @@ impl HookEngine {
                 }
             };
 
-        let payload_bytes = serialize_payload(&config, event)?;
+        let mut probe_guard = ProbeLeaseGuard {
+            engine: self,
+            hook_id,
+            armed: true,
+        };
+        let payload_bytes = serialize_payload(&config, event, secret.as_ref())?;
         let signature = sign_payload(secret.as_ref(), &payload_bytes);
         contracts::events::validate_hook_url_with_loopback(&config.url, self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let outcome = self
-            .send_with_retries(&config.url, event, &payload_bytes, signature.as_deref())
+            .send_with_retries(&DeliverySendParams {
+                preset: config.preset,
+                url: &config.url,
+                event,
+                payload_bytes: &payload_bytes,
+                secret: secret.as_ref(),
+                signature: signature.as_deref(),
+            })
             .await;
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let id_suffix = format!("{:x}-{seq}", self.instance_tag);
         let mut state = self.lock_state()?;
-        Ok(state.record_delivery_outcome(&self.config, hook_id, event, seq, now_ms, outcome))
+        probe_guard.armed = false;
+        Ok(
+            state.record_delivery_outcome(
+                &self.config,
+                hook_id,
+                event,
+                &id_suffix,
+                now_ms,
+                outcome,
+            ),
+        )
     }
 
     fn gate_hook_delivery(
@@ -96,13 +145,7 @@ impl HookEngine {
         ))
     }
 
-    async fn send_with_retries(
-        &self,
-        url: &str,
-        event: &CloudEvent,
-        payload_bytes: &[u8],
-        signature: Option<&str>,
-    ) -> DeliveryOutcome {
+    async fn send_with_retries(&self, params: &DeliverySendParams<'_>) -> DeliveryOutcome {
         let total_attempts = self.config.max_retries.saturating_add(1);
         let mut backoff = ExponentialBackoff::from_millis(
             self.config.base_backoff_ms,
@@ -115,15 +158,7 @@ impl HookEngine {
 
         for attempt in 1..=total_attempts {
             attempts_run = attempt;
-            let req = HttpRequest::post(url)
-                .header("Content-Type", "application/json")
-                .and_then(|r| r.header("X-Gamja-Event-Id", &event.id))
-                .and_then(|r| r.header("X-Gamja-Event-Type", &event.event_type))
-                .and_then(|r| match signature {
-                    Some(sig) => r.header(GAMJA_SIGNATURE_HEADER, sig),
-                    None => Ok(r),
-                })
-                .map(|r| r.body(Bytes::copy_from_slice(payload_bytes)));
+            let req = build_delivery_request(params);
 
             match req {
                 Ok(req) => match self.http.send(req).await {
@@ -164,8 +199,54 @@ impl HookEngine {
     }
 }
 
-fn serialize_payload(config: &HookConfig, event: &CloudEvent) -> Result<Vec<u8>> {
-    let payload_value = format_hook_payload(config.preset, event)?;
+fn build_delivery_request(
+    params: &DeliverySendParams<'_>,
+) -> std::result::Result<HttpRequest, model::Error> {
+    let mut req = HttpRequest::post(params.url)
+        .header("Content-Type", "application/json")?
+        .header("X-Gamja-Event-Id", &params.event.id)?
+        .header("X-Gamja-Event-Type", &params.event.event_type)?;
+    if let Some(sig) = params.signature {
+        req = req.header(GAMJA_SIGNATURE_HEADER, sig)?;
+    }
+    let secret_str = params
+        .secret
+        .filter(|s| !s.is_empty())
+        .map(HookSecret::as_str);
+    match params.preset {
+        HookTargetPreset::Opsgenie => {
+            if let Some(api_key) = secret_str {
+                let auth_val = if api_key.starts_with("GenieKey ") {
+                    api_key.to_owned()
+                } else {
+                    format!("GenieKey {api_key}")
+                };
+                req = req.header("Authorization", &auth_val)?;
+            }
+        }
+        HookTargetPreset::PagerDuty => {
+            if let Some(routing_key) = resolve_pagerduty_routing_key(params.event, secret_str) {
+                req = req.header("X-Routing-Key", routing_key)?;
+            }
+        }
+        HookTargetPreset::Webhook
+        | HookTargetPreset::Slack
+        | HookTargetPreset::Discord
+        | HookTargetPreset::Teams => {}
+    }
+    Ok(req.body(Bytes::copy_from_slice(params.payload_bytes)))
+}
+
+fn serialize_payload(
+    config: &HookConfig,
+    event: &CloudEvent,
+    secret: Option<&HookSecret>,
+) -> Result<Vec<u8>> {
+    let payload_value = format_hook_payload_with_secret(
+        config.preset,
+        event,
+        secret.filter(|s| !s.is_empty()).map(HookSecret::as_str),
+    )?;
     serde_json::to_vec(&payload_value)
         .map_err(|e| HookError::InvalidArgument(format!("failed to serialize hook payload: {e}")))
 }
