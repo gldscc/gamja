@@ -3,12 +3,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Condvar, OnceLock,
+        Arc, Condvar, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use model::{OrderedMutex, OrderedMutexGuard};
 
 use crate::{
@@ -67,6 +67,7 @@ pub(crate) struct Inner {
     pub metrics: crate::telemetry::Metrics,
     pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
     pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
+    pub(crate) cached_stats: ArcSwap<crate::device::Stats>,
     pub(crate) reads: ReadState,
     pub budget: Budget,
     pub cache: Arc<cache::Cache>,
@@ -90,6 +91,19 @@ impl Inner {
             self.fenced.store(true, Ordering::Release);
             lock_error()
         })
+    }
+
+    pub(crate) fn try_lock_group(
+        &self,
+    ) -> Result<Option<OrderedMutexGuard<'_, LOCK_LEVEL_GROUP, Group>>> {
+        match self.group.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                self.fenced.store(true, Ordering::Release);
+                Err(lock_error())
+            }
+        }
     }
 
     pub(crate) fn lock_admission(

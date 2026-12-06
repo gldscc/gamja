@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use model::{LockDomain, OrderedMutex};
 
 use crate::{
@@ -154,6 +154,7 @@ impl Store {
         )?;
         let published = group.snapshot_reader()?;
         let reserve_exhausted = group.is_kv_reserve_exhausted()?;
+        let cached_stats = ArcSwap::from_pointee(group.stats());
         let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
         let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
         let read_views = Arc::new(ReadViewRegistry::default());
@@ -171,6 +172,7 @@ impl Store {
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 delta_overlay,
                 group: OrderedMutex::new_in(lock_domain, group),
+                cached_stats,
                 reads: ReadState {
                     published: ArcSwapOption::from_pointee(PublishedView {
                         reader: published,
@@ -266,11 +268,27 @@ impl Store {
     }
 
     pub fn stats(&self) -> Result<crate::device::Stats> {
-        Ok(self.inner.lock_group()?.stats())
+        let stats = self.inner.lock_group()?.stats();
+        self.inner.cached_stats.store(Arc::new(stats.clone()));
+        Ok(stats)
     }
 
     pub fn probe_stats(&self) -> Result<crate::device::Stats> {
-        Ok(self.inner.lock_group()?.probe_stats())
+        let stats = self.inner.lock_group()?.probe_stats();
+        self.inner.cached_stats.store(Arc::new(stats.clone()));
+        Ok(stats)
+    }
+
+    /// Probes device stats without blocking on an in-flight writer `Transaction` holding `lock_group()`.
+    pub fn nonblocking_probe_stats(&self) -> Result<crate::device::Stats> {
+        if let Some(group) = self.inner.try_lock_group()? {
+            let stats = group.probe_stats();
+            self.inner.cached_stats.store(Arc::new(stats.clone()));
+            return Ok(stats);
+        }
+        let mut stats = (**self.inner.cached_stats.load()).clone();
+        stats.fenced |= self.is_fenced();
+        Ok(stats)
     }
 
     pub fn budget_stats(&self) -> Stats {

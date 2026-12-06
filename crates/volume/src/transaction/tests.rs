@@ -904,3 +904,64 @@ fn snapshot_get_with_parity_zero_copy_and_sampled_timing() -> Result<()> {
     assert_eq!(after_lat_sum - before_lat_sum, 512 / 64);
     Ok(())
 }
+
+#[test]
+fn nonblocking_probe_stats_returns_immediately_while_writer_holds_group_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(
+        dir.path(),
+        "nonblocking-probe-stats.img",
+        32 << 20,
+        Limits::default(),
+    );
+
+    store.transaction(|tx| tx.put(b"seed-key", b"seed-val"))?;
+    let expected_stats = store.probe_stats()?;
+
+    let (held_tx_ready, held_rx_ready) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_store = store.clone();
+    let writer = thread::spawn(move || -> Result<()> {
+        let mut tx = writer_store.begin_write()?;
+        tx.put(b"inflight-key", b"inflight-val")?;
+        held_tx_ready
+            .send(())
+            .expect("notify main thread that writer holds lock_group");
+        release_rx
+            .recv()
+            .expect("wait for main thread to finish nonblocking probes");
+        let _ = tx.commit()?;
+        Ok(())
+    });
+
+    held_rx_ready
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer acquires lock_group promptly");
+
+    let start = Instant::now();
+    let cached = store.nonblocking_probe_stats()?;
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "nonblocking_probe_stats must not block on held group lock"
+    );
+    assert_eq!(cached.generation, expected_stats.generation);
+    assert_eq!(cached.devices.len(), expected_stats.devices.len());
+    assert!(!cached.fenced);
+
+    // If the store becomes fenced while a writer holds lock_group, nonblocking_probe_stats still
+    // surfaces fenced=true immediately from the atomic fence flag.
+    store.inner.fenced.store(true, Ordering::Release);
+    let fenced_cached = store.nonblocking_probe_stats()?;
+    assert!(fenced_cached.fenced);
+    store.inner.fenced.store(false, Ordering::Release);
+
+    release_tx
+        .send(())
+        .expect("signal writer thread to commit and release lock_group");
+    writer.join().expect("writer thread joined cleanly")?;
+
+    let fresh = store.nonblocking_probe_stats()?;
+    assert!(fresh.generation > expected_stats.generation);
+    assert!(!fresh.fenced);
+    Ok(())
+}
