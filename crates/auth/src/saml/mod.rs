@@ -255,11 +255,17 @@ AssertionConsumerServiceURL=\"{}\">\
         let (assertion, issuer) = verify::verify_saml_signature_and_issuer(config, &response_el)?;
         let subject =
             self.validate_saml_conditions_and_subject(config, assertion, &in_response_to)?;
-        let (identity, role_arn) =
-            self.build_saml_identity(config, &ext, assertion, issuer, subject)?;
+        let identity = self.build_saml_identity(config, assertion, issuer, subject)?;
+        let role = self
+            .resolve_role_for_external_identity(
+                &identity,
+                contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            )
+            .await?
+            .ok_or(Error::Unauthorized)?;
         self.create_session(Principal::External {
             identity: Box::new(identity),
-            role_arn,
+            role_arn: role.arn(),
         })
         .await
     }

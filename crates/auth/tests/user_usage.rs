@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::too_many_arguments)]
 mod common;
-use auth::{Authority, Mapping, OidcConfig, oidc::JwtAlgorithm};
+use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
 use common::{
     Http, Memory, MockIdp, NullConsole, StubFiles, TestSaml, free_addr, loopback_cfg, node,
-    oidc_session, rbac_policy, secret, share,
+    oidc_session, secret, seed_role, share,
 };
 use contracts::{
     registry::{Descriptor, Image, Manifest, Page as RegPage, Registry as RegMetadata},
@@ -223,10 +223,6 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let mut cfg = loopback_cfg(&origin, Some(pw));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "p, role:team-a, buckets, get, team-a, allow\np, role:team-a, objects, get, team-a/*, allow\np, role:team-a, objects, put, team-a/*, allow\np, role:team-a, buckets, get, shared, allow\np, role:team-a, objects, get, shared/public/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, list, share-a/*, allow\np, role:team-a, files, get, share-a/*, allow\np, role:team-a, registry, catalog, *, allow\np, role:team-a, registry, pull, team-a/*, allow\ng, groups:team-a, role:team-a\n",
-    ));
     cfg.ports.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([
         ("team-a".into(), vec![("a.bin".into(), 1000)]),
         (
@@ -312,6 +308,50 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "team-a",
+        &serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["team-a"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::team-a"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::team-a/*"},{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shared"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/public/*"},{"Effect":"Allow","Action":"webdav:List","Resource":["arn:gamja:webdav:::share/share-a","arn:gamja:webdav:::share/share-a/*"]},{"Effect":"Allow","Action":"webdav:Read","Resource":"arn:gamja:webdav:::share/share-a/*"},{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:::catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/team-a/*"}]}"#,
+        false,
+    );
+    seed_role(
+        &auth,
+        "root",
+        "none-viewer",
+        &serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["none"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#,
+        false,
+    );
     let srv = auth.clone().serve(addr).await.unwrap();
     let h = Http::new(addr, &origin);
     assert_eq!(h.get_st("/console/api/user/usage", None).await, 401);
@@ -382,10 +422,6 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let mut cfg = loopback_cfg(&origin, Some(pw));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "p, role:tail, buckets, get, z-tail, allow\np, role:tail, objects, get, z-tail/*, allow\ng, groups:tail, role:tail\n",
-    ));
     let mut bmap: BTreeMap<String, Vec<(String, u64)>> = (0..135)
         .map(|i| (format!("a-hid-{i:03}"), vec![("x".into(), 10)]))
         .collect();
@@ -412,6 +448,28 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "tail",
+        &serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["tail"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::z-tail"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::z-tail/*"}]}"#,
+        false,
+    );
     let srv = auth.clone().serve(addr).await.unwrap();
     let h = Http::new(addr, &origin);
     let dck = saml
@@ -450,13 +508,6 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let mut oidc = OidcConfig::new(&idp.issuer, "console");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     cfg.providers.oidc = Some(oidc);
-    cfg.providers.initial_mappings = vec![Mapping {
-        role_arn: "arn:aws:iam::123456789012:role/one-char".into(), issuer: idp.issuer.clone(),
-        subjects_any: vec![], groups_any: vec!["one-char".into()], roles_any: vec![],
-        allow_any_authenticated: false, console_admin: false, enabled: true,
-        policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shared"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/?"}]}"#.into(),
-        trusted_principals: vec![], external_id: None,
-    }];
     cfg.ports.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([(
         "shared".into(),
         vec![("a".into(), 111), ("secret.bin".into(), 9_999_999)],
@@ -472,6 +523,28 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "123456789012",
+        "one-char",
+        &serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": idp.issuer,
+                        "gamja:claim/groups": ["one-char"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shared"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/?"}]}"#,
+        false,
+    );
     let srv = auth.clone().serve(addr).await.unwrap();
     let sess = oidc_session(&idp, &auth).await;
     let body = Http::new(addr, &origin)

@@ -214,7 +214,6 @@ impl ConsoleAuthService {
             saml: saml_cfg,
             scim: scim_cfg,
             workload_oidc,
-            ..Default::default()
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
@@ -310,7 +309,6 @@ impl ConsoleAuthService {
                 .iter()
                 .map(WorkloadOidcConfig::try_from)
                 .collect::<Result<Vec<_>>>()?,
-            ..Default::default()
         };
         state.validate(self.allow_insecure_loopback)?;
         Ok((state, oidc_secret, scim_token))

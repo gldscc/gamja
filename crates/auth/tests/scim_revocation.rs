@@ -7,9 +7,7 @@ use auth::{
     sts::{IssueUserStsRequest, UserStsScope},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use common::{
-    Http, Memory, NullConsole, TestSaml, form_body, free_addr, loopback_cfg, rbac_policy,
-};
+use common::{Http, Memory, NullConsole, TestSaml, form_body, free_addr, loopback_cfg, seed_role};
 use contracts::iam_actions::s3 as s3_actions;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -148,17 +146,31 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         max_groups: 32,
         max_tokens: 8,
     };
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "g, groups:team-devs, role:dev\n\
-         p, role:dev, buckets, get, team-a, allow\n\
-         p, role:dev, objects, *, team-a/*, allow\n\
-         p, role:dev, credentials, *, *, allow\n",
-    ));
-
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "team-dev",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["team-devs"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject","s3:PutObject","s3:DeleteObject","iam:CreateServiceAccount"],"Resource":["arn:aws:s3:::team-a","arn:aws:s3:::team-a/*","*"]}]}"#,
+        false,
+    );
     let server = auth.clone().serve(addr).await.unwrap();
     let cli = HttpClient::new(Default::default()).unwrap();
     let h = Http {

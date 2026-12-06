@@ -17,7 +17,6 @@ struct Counters {
     #[serde(default)]
     dav_credentials: u64,
     flows: u64,
-    mappings: u64,
     #[serde(default)]
     scim_users: u64,
     #[serde(default)]
@@ -31,7 +30,6 @@ pub(crate) enum Kind {
     Credential,
     DavCredential,
     Flow,
-    Mapping,
     ScimUser,
     ScimGroup,
     ScimToken,
@@ -43,7 +41,6 @@ impl Counters {
             Kind::Credential => &mut self.credentials,
             Kind::DavCredential => &mut self.dav_credentials,
             Kind::Flow => &mut self.flows,
-            Kind::Mapping => &mut self.mappings,
             Kind::ScimUser => &mut self.scim_users,
             Kind::ScimGroup => &mut self.scim_groups,
             Kind::ScimToken => &mut self.scim_tokens,

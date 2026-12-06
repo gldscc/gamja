@@ -75,7 +75,6 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     });
     let base_cfg = || {
         let mut c = idp.config();
-        c.providers.initial_mappings.clear();
         c.ports.console = Some(Arc::new(NullConsole));
         c.ports.user_registry = Some(cat.clone());
         c
@@ -128,16 +127,33 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     srv.shutdown().await.unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
 
-    // Claim RBAC intersects native permissions: denies create/delete even when native allows.
+    // Role policy intersects native permissions: denies create/delete even when native allows.
     cat.enabled.store(true, Ordering::SeqCst);
-    let mut rcfg = base_cfg();
-    rcfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "g, groups:operators, role:reader\np, role:reader, registry, catalog, *, allow\np, role:reader, registry, pull, team/*, allow\np, role:reader, registry, delete, *, deny",
-    ));
-    let auth = Authority::new(Arc::new(Memory::default()), rcfg)
+    let auth = Authority::new(Arc::new(Memory::default()), base_cfg())
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "reg-reader",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": idp.issuer,
+                        "gamja:claim/groups": ["operators"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:::catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/team/*"},{"Effect":"Deny","Action":"registry:Delete","Resource":"*"}]}"#,
+        false,
+    );
     let sess = oidc_session(&idp, &auth).await;
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
     let srv = auth

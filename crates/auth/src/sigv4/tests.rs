@@ -689,9 +689,10 @@ fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify
 #[test]
 fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic() {
     use contracts::{
-        iam_policy::{CompiledIamPolicy, GlobMatcher, PolicyLimits, PolicyScope},
+        authz::{PolicyKind, compile_policy},
         test_support::{assert_no_panic, run_prop},
     };
+    use model::pattern::glob_match;
 
     let verifier = SigV4Verifier::new("us-east-1", &["s3", "dynamodb"], 300);
 
@@ -799,7 +800,7 @@ fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic
                 });
             });
 
-            // IAM GlobMatcher exact equivalence against DP reference oracle (case-sensitive & ASCII-insensitive).
+            // Glob matching equivalence against DP reference oracle (case-sensitive & ASCII-insensitive).
             let pat_len = rng.gen_range(10);
             let txt_len = rng.gen_range(12);
             let pattern: String = (0..pat_len)
@@ -812,16 +813,15 @@ fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic
                     GLOB_CHARS[idx]
                 })
                 .collect();
-            let compiled = GlobMatcher::compile(&pattern);
             assert_eq!(
-                compiled.matches::<false>(&text),
+                glob_match(&pattern, &text),
                 dp_glob_oracle(&pattern, &text, false),
                 "case-sensitive glob mismatch for pattern={pattern:?} text={text:?}"
             );
             assert_eq!(
-                compiled.matches::<true>(&text),
+                glob_match(&pattern.to_ascii_lowercase(), &text.to_ascii_lowercase()),
                 dp_glob_oracle(&pattern, &text, true),
-                "case-insensitive glob mismatch for pattern={pattern:?} text={text:?}"
+                "ascii-insensitive glob mismatch for pattern={pattern:?} text={text:?}"
             );
 
             // IAM JSON policy parser never panics on adversarial JSON input.
@@ -832,13 +832,8 @@ fn fuzz_sigv4_and_iam_adversarial_headers_dates_presign_and_policies_never_panic
                 fuzz_path.replace(['"', '\\'], "")
             );
             assert_no_panic("iam policy parse fuzz", || {
-                let _ =
-                    CompiledIamPolicy::from_json(&raw_policy, PolicyLimits::S3, PolicyScope::S3);
-                let _ = CompiledIamPolicy::from_json(
-                    &fuzz_str,
-                    PolicyLimits::GENERAL,
-                    PolicyScope::MultiService,
-                );
+                let _ = compile_policy(&raw_policy, PolicyKind::Resource);
+                let _ = compile_policy(&fuzz_str, PolicyKind::Inline);
             });
         },
     );

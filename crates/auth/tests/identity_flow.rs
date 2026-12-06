@@ -10,11 +10,15 @@ mod files_http;
 #[path = "identity_flow/registry.rs"]
 mod registry_http;
 
-use auth::{Authority, Config, oidc::JwtAlgorithm};
+use auth::{
+    Authority, Config,
+    authz::{ActorAuthority, UpsertRoleInput},
+    oidc::JwtAlgorithm,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{
-    Http, Memory, MockIdp, NullConsole, form_body, loopback_cfg, mapping, now_secs, oidc_session,
-    rbac_policy, secret, sign_eddsa, start_oidc,
+    Http, Memory, MockIdp, NullConsole, form_body, loopback_cfg, now_secs, oidc_session, secret,
+    seed_role, sign_eddsa, start_oidc,
 };
 use contracts::StateStore;
 use ed25519_dalek::SigningKey;
@@ -61,7 +65,8 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     let idp = MockIdp::start().await;
     let state = Arc::new(Memory::default());
     let auth = Authority::new(state.clone(), idp.config()).await.unwrap();
-    let role = mapping(&idp.issuer).role_arn;
+    idp.seed_role(&auth);
+    let role = "arn:aws:iam::123456789012:role/storage";
 
     let (login, f) = start_oidc(&auth).await;
     *idp.st.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
@@ -81,7 +86,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     );
 
     let cred = auth
-        .assume_role_with_web_identity(&idp.token(), &role, "client", 900)
+        .assume_role_with_web_identity(&idp.token(), role, "client", 900)
         .await
         .unwrap();
     let tok = Some(cred.session_token.as_str());
@@ -121,7 +126,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     );
 
     let (srv, h) = serve(&restored).await;
-    let sts = sts_web(&h, &role, &idp.token()).await;
+    let sts = sts_web(&h, role, &idp.token()).await;
     assert_eq!(sts.status, 200);
     let xml = sts.text().unwrap();
     assert!(xml.contains("<SessionToken>") && xml.contains("<Expiration>20"));
@@ -170,7 +175,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     let ut = sign_eddsa(&idp.key, "test-key", &unauth);
     assert!(
         auth2
-            .assume_role_with_web_identity(&ut, &role, "s", 900)
+            .assume_role_with_web_identity(&ut, role, "s", 900)
             .await
             .is_err()
     );
@@ -302,6 +307,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     let idp = MockIdp::start().await;
     let st = Arc::new(Memory::default());
     let auth = Authority::new(st.clone(), idp.config()).await.unwrap();
+    idp.seed_role(&auth);
     let (s0, f0) = start_oidc(&auth).await;
     *idp.st.flow.lock() = Some(("wrong".into(), f0["code_challenge"].clone()));
     assert!(
@@ -325,9 +331,9 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     assert_ne!(a.is_ok(), b.is_ok());
     let session = a.or(b).unwrap();
 
-    let role = mapping(&idp.issuer).role_arn;
+    let role = "arn:aws:iam::123456789012:role/storage";
     let exp = auth
-        .assume_role_with_web_identity(&idp.token(), &role, "exp", 900)
+        .assume_role_with_web_identity(&idp.token(), role, "exp", 900)
         .await
         .unwrap();
     let k = format!("auth/v1/credential/{}", exp.access_key_id);
@@ -339,14 +345,32 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     assert!(st.load(&k).unwrap().is_none());
 
     let cred = auth
-        .assume_role_with_web_identity(&idp.token(), &role, "client", 900)
+        .assume_role_with_web_identity(&idp.token(), role, "client", 900)
         .await
         .unwrap();
-    let mut dis = mapping(&idp.issuer);
-    dis.enabled = false;
-    auth.upsert_mapping(&session.cookie, &session.csrf_token, dis)
-        .await
+    let cur_role = auth
+        .authz_store()
+        .get_role("123456789012", "storage")
+        .unwrap()
         .unwrap();
+    auth.authz_store()
+        .upsert_role(
+            &ActorAuthority::root(),
+            UpsertRoleInput {
+                namespace: cur_role.namespace,
+                name: cur_role.name,
+                description: cur_role.description,
+                trust_policy_json: cur_role.trust_policy_json,
+                attached_policies: cur_role.attached_policies,
+                inline_policy_json: cur_role.inline_policy_json,
+                permission_boundary: cur_role.permission_boundary,
+                max_session_secs: cur_role.max_session_secs,
+                allow_console_admin: cur_role.allow_console_admin,
+                enabled: false,
+            },
+        )
+        .unwrap();
+    auth.bump_revocation_epoch().unwrap();
     assert!(
         auth.lookup(&cred.access_key_id).await.unwrap().is_none()
             && auth.console_session(&session.cookie).await.is_err()
@@ -402,22 +426,23 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    idp.seed_role(&auth);
     let (srv, h) = serve(&auth).await;
-    let role = mapping(&idp.issuer).role_arn;
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 503);
+    let role = "arn:aws:iam::123456789012:role/storage";
+    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 503);
     assert!(matches!(
         auth.verify_identity(&idp.token()).await,
         Err(Error::Backend(_))
     ));
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 503);
+    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 503);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 200);
+    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 200);
     let mut inv = idp.claims();
     inv["aud"] = "wrong".into();
     let bad = sign_eddsa(&idp.key, "test-key", &inv);
     assert!(
         matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
-            && sts_web(&h, &role, &bad).await.status == 403
+            && sts_web(&h, role, &bad).await.status == 403
     );
     srv.shutdown().await.unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
@@ -540,13 +565,31 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
     cfg.providers.bootstrap_admin_password = Some(secret("local-admin-only-test-password"));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.ports.user_catalog = Some(Arc::new(TestCatalog(Arc::new(AtomicUsize::new(0)), false)));
-    let mut ord = mapping(&idp.issuer);
-    ord.console_admin = false;
-    ord.policy_json = json!({"Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string();
-    cfg.providers.initial_mappings = vec![ord.clone()];
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "123456789012",
+        "storage",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": idp.issuer,
+                        "gamja:claim/groups": ["operators"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}"#,
+        false,
+    );
     let sess = oidc_session(&idp, &auth).await;
     assert!(
         !sess.is_admin
@@ -589,18 +632,32 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
         .await,
         401
     );
-    let adm = auth
-        .local_login(
-            "127.0.0.1".parse().unwrap(),
-            "admin",
-            secret("local-admin-only-test-password"),
-        )
-        .await
-        .unwrap();
     for (ca, en, st) in [(true, true, 200), (false, true, 401), (false, false, 401)] {
-        (ord.console_admin, ord.enabled) = (ca, en);
-        auth.upsert_mapping(&adm.cookie, &adm.csrf_token, ord.clone())
-            .await
+        let cur = auth
+            .authz_store()
+            .get_role("123456789012", "storage")
+            .unwrap()
+            .unwrap();
+        auth.authz_store()
+            .upsert_role(
+                &ActorAuthority::root(),
+                UpsertRoleInput {
+                    namespace: cur.namespace,
+                    name: cur.name,
+                    description: cur.description,
+                    trust_policy_json: cur.trust_policy_json,
+                    attached_policies: cur.attached_policies,
+                    inline_policy_json: if ca {
+                        Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#.into())
+                    } else {
+                        cur.inline_policy_json
+                    },
+                    permission_boundary: cur.permission_boundary,
+                    max_session_secs: cur.max_session_secs,
+                    allow_console_admin: ca,
+                    enabled: en,
+                },
+            )
             .unwrap();
         if en {
             assert_eq!(h.get_st("/console/api/snapshot", sc).await, st);
@@ -610,23 +667,42 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
     }
     srv.shutdown().await.unwrap();
 
-    // 2. RBAC resource filtering, sealed cursors, folder mode binding, and restart policy re-eval.
+    // 2. Policy resource filtering, sealed cursors, folder mode binding, and restart policy re-eval.
     let (state, calls, cmds) = (
         Arc::new(Memory::default()),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
     );
-    let csv = "g, groups:operators, role:v\np, role:v, admin, access, *, allow\np, role:v, system, get, status, allow\np, role:v, devices, get, test-group/0, allow\np, role:v, buckets, get, data, allow\np, role:v, objects, get, data/*, allow\np, role:v, objects, get, data/team/private/*, deny\np, role:v, objects, get, data/hidden/*, deny\np, role:v, objects, get, data/other/*, deny";
-    let mk_cfg = |csv: &str| {
+    let mk_cfg = || {
         let mut c = idp.config();
-        c.providers.initial_mappings.clear();
-        c.providers.console_group = Some("test-group".into());
         c.ports.console = Some(Arc::new(ScopedConsole(cmds.clone())));
         c.ports.user_catalog = Some(Arc::new(TestCatalog(calls.clone(), true)));
-        c.providers.rbac = Some(rbac_policy(&["groups", "realm_access.roles"], csv));
         c
     };
-    let auth = Authority::new(state.clone(), mk_cfg(csv)).await.unwrap();
+    let auth = Authority::new(state.clone(), mk_cfg()).await.unwrap();
+    let v_trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {
+                "StringEquals": {
+                    "gamja:issuer": idp.issuer,
+                    "gamja:claim/groups": ["operators"]
+                }
+            }
+        }]
+    })
+    .to_string();
+    seed_role(
+        &auth,
+        "root",
+        "v",
+        &v_trust,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"cluster:Snapshot","Resource":"*"},{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":["arn:aws:s3:::data/team/private/*","arn:aws:s3:::data/hidden/*","arn:aws:s3:::data/other/*"]}]}"#,
+        true,
+    );
     let (sess, other) = (
         oidc_session(&idp, &auth).await,
         oidc_session(&idp, &auth).await,
@@ -708,31 +784,30 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
     let snap = h
         .get_json("/console/api/snapshot", Some(&sess.cookie))
         .await;
-    assert!(
-        snap["devices"] == json!([{"id":0,"path":"/v"}])
-            && snap["management"] == json!([])
-            && snap["jobs"] == json!([])
-    );
+    assert!(snap["volume"]["id"] == "test-group" && snap["devices"].as_array().unwrap().len() == 2);
     assert_eq!(
         h.post_st(
             "/console/api/operations",
             sp,
-            json!({"command":{"operation":"restart","device":0},"confirmation":"test-group"})
+            json!({"command":{"operation":"replace","device":0},"confirmation":"test-group"})
         )
         .await,
         401
     );
     assert!(
-        cmds.load(Ordering::SeqCst) == 0 && h.get_st("/auth/rbac", Some(&sess.cookie)).await == 401
+        cmds.load(Ordering::SeqCst) == 0 && h.get_st("/auth/rbac", Some(&sess.cookie)).await == 404
     );
     srv.shutdown().await.unwrap();
 
-    let auth2 = Authority::new(
-        state,
-        mk_cfg(&format!("{csv}\np, role:v, admin, access, *, deny")),
-    )
-    .await
-    .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "v",
+        &v_trust,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"}]}"#,
+        false,
+    );
+    let auth2 = Authority::new(state, mk_cfg()).await.unwrap();
     assert!(!auth2.user_session(&sess.cookie).await.unwrap().is_admin);
     let (srv2, h2) = serve(&auth2).await;
     assert_eq!(

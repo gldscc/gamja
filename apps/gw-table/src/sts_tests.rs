@@ -847,9 +847,16 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         quarantined_by: "admin".into(),
     }])?;
     assert_eq!(
+        ddb(tbl, "PutItem", sa_p, &put_b).await.1["__type"].as_str(),
+        deny.as_deref()
+    );
+    assert_eq!(ddb(tbl, "GetItem", sa_p, &get_b).await.0, 200);
+    auth.set_quarantine_block_reads(true);
+    assert_eq!(
         ddb(tbl, "GetItem", sa_p, &get_b).await.1["__type"].as_str(),
         deny.as_deref()
     );
+    auth.set_quarantine_block_reads(false);
     auth.replace_quarantine_list(vec![])?;
 
     let pp = format!("/auth/service-accounts/{}", sa_p.0);

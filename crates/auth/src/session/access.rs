@@ -1,102 +1,117 @@
 use super::{ConsoleSession, Principal};
 use crate::{
     Authority,
+    authz::RoleRecord,
     identity::{Identity, IdentityProvider},
-    rbac::range::ViewerRange,
+    sts::trust::{TrustEvalParams, evaluate_role_trust},
 };
 use model::{Error, Result};
-use std::sync::{Arc, OnceLock};
-
-fn registry_deny_policy() -> Result<&'static Arc<crate::policy::Policy>> {
-    static REGISTRY_DENY_POLICY: OnceLock<Arc<crate::policy::Policy>> = OnceLock::new();
-    if let Some(policy) = REGISTRY_DENY_POLICY.get() {
-        return Ok(policy);
-    }
-    let json = format!(
-        r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
-        contracts::iam_actions::s3::ALL
-    );
-    let parsed = Arc::new(crate::policy::Policy::parse(&json)?);
-    let _ = REGISTRY_DENY_POLICY.set(parsed);
-    REGISTRY_DENY_POLICY
-        .get()
-        .ok_or_else(|| Error::backend_message("registry deny policy cache uninitialized"))
-}
+use std::{collections::BTreeMap, sync::Arc};
 
 impl Authority {
-    pub(crate) async fn require_admin(&self, cookie: &str, csrf: Option<&str>) -> Result<()> {
-        if self.has_rbac() {
-            if !self.session_access(cookie, csrf).await?.is_admin {
-                return Err(Error::Unauthorized);
-            }
-            return Ok(());
+    pub(crate) async fn resolve_role_for_external_identity(
+        &self,
+        identity: &Identity,
+        action: &str,
+    ) -> Result<Option<RoleRecord>> {
+        identity.validate()?;
+        if self
+            .scim_enrichment(identity)
+            .await?
+            .is_some_and(|s| !s.active)
+        {
+            return Err(Error::Unauthorized);
         }
-        let (_, session, _) = self.session(cookie).await?;
-        if let Some(csrf) = csrf {
-            let actual = self.signature("csrf", csrf.as_bytes());
-            if !self.verify_signature("csrf", session.csrf.as_bytes(), &actual) {
-                return Err(Error::Unauthorized);
-            }
-        }
-        match session.principal {
-            Principal::LocalAdmin => {
-                if self
-                    .admin_record()
-                    .await?
-                    .is_none_or(|admin| admin.disabled)
-                {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            Principal::External { identity, role_arn } => {
-                if self
-                    .scim_enrichment(&identity)
-                    .await?
-                    .is_some_and(|s| !s.active)
-                {
-                    return Err(Error::Unauthorized);
-                }
-                if self.with_external_auth(|ext| {
-                    ext.admin_claim.as_ref().is_some_and(|_| {
-                        matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
-                            && crate::external::matches_admin_claim(
-                                &identity,
-                                ext.admin_claim.as_ref(),
+        let now_secs = crate::now()?;
+        let store = self.authz_store.clone();
+        let authorizer = self.authorizer.clone();
+        let max_ns = self.config.authz.quotas.max_namespaces as usize;
+        let max_roles = self.config.authz.quotas.max_roles_per_namespace as usize;
+        let id = identity.clone();
+        let action_owned = action.to_owned();
+        let empty_tags = BTreeMap::new();
+
+        tokio::task::spawn_blocking(move || {
+            let mut ns_cursor = None;
+            let mut ns_seen = 0usize;
+            let mut selected: Option<RoleRecord> = None;
+            loop {
+                let ns_page = store.list_namespaces(ns_cursor.as_deref(), 128)?;
+                for ns in &ns_page.items {
+                    if ns_seen >= max_ns {
+                        break;
+                    }
+                    ns_seen += 1;
+                    let mut role_cursor = None;
+                    let mut roles_seen = 0usize;
+                    loop {
+                        let role_page =
+                            store.list_roles(&ns.namespace, role_cursor.as_deref(), 128)?;
+                        for role in role_page.items {
+                            if roles_seen >= max_roles {
+                                break;
+                            }
+                            roles_seen += 1;
+                            if !role.enabled {
+                                continue;
+                            }
+                            let trust_principal = crate::authz::build_session_principal(
+                                &id,
+                                &role.arn(),
+                                &role.namespace,
+                                &role.name,
+                            )?;
+                            if evaluate_role_trust(
+                                &authorizer,
+                                &role,
+                                &trust_principal,
+                                &TrustEvalParams {
+                                    action: &action_owned,
+                                    role_arn: &role.arn(),
+                                    now_secs,
+                                    request_tags: &empty_tags,
+                                    external_id: None,
+                                    require_tag_session: false,
+                                },
                             )
-                    })
-                }) {
-                    return Ok(());
+                            .is_ok()
+                                && selected.as_ref().is_none_or(|old| {
+                                    role.allow_console_admin && !old.allow_console_admin
+                                })
+                            {
+                                selected = Some(role);
+                            }
+                        }
+                        if role_page.next_cursor.is_none() || roles_seen >= max_roles {
+                            break;
+                        }
+                        role_cursor = role_page.next_cursor;
+                    }
                 }
-                if self
-                    .mapping(&role_arn)
-                    .await?
-                    .is_none_or(|mapping| !mapping.console_admin || !mapping.matches(&identity))
-                {
-                    return Err(Error::Unauthorized);
+                if ns_page.next_cursor.is_none() || ns_seen >= max_ns {
+                    break;
                 }
+                ns_cursor = ns_page.next_cursor;
             }
-        }
-        Ok(())
+            Ok(selected)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("role lookup worker failed".into()))?
     }
+
     pub(crate) async fn principal_access(
         &self,
         principal: &Principal,
     ) -> Result<crate::user::Access> {
-        self.principal_access_with_range(principal)
+        self.principal_access_with_identity(principal)
             .await
             .map(|(access, _)| access)
     }
-    pub(crate) async fn principal_access_with_range(
+
+    pub(crate) async fn principal_access_with_identity(
         &self,
         principal: &Principal,
-    ) -> Result<(crate::user::Access, ViewerRange)> {
-        let (access, _, range) = self.principal_access_context(principal).await?;
-        Ok((access, range))
-    }
-    pub(crate) async fn principal_access_context(
-        &self,
-        principal: &Principal,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
         match principal {
             Principal::LocalAdmin => self.local_admin_access_context().await,
             Principal::External { identity, role_arn } => {
@@ -105,30 +120,29 @@ impl Authority {
         }
     }
 
-    async fn local_admin_access_context(
-        &self,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+    async fn local_admin_access_context(&self) -> Result<(crate::user::Access, Option<Identity>)> {
         if self.admin_record().await?.is_none_or(|a| a.disabled) {
             return Err(Error::Unauthorized);
         }
+        let revision = Some(self.authz_store.epoch()?.to_string());
         let access = crate::user::Access {
             is_admin: true,
             principal: "admin".into(),
             upload_owner: "local:admin".into(),
-            role: None,
-            policy: None,
-            rbac: None,
-            revision: self.with_rbac(|rbac| rbac.map(|p| p.revision().to_owned())),
+            role: Some("arn:gamja:iam::root:role/Administrator".into()),
+            authz_principal: None,
+            authorizer: Arc::clone(&self.authorizer),
+            registry_only: false,
+            revision,
         };
-        let range = self.compute_viewer_range(&access, None, None);
-        Ok((access, None, range))
+        Ok((access, None))
     }
 
     async fn external_access_context(
         &self,
         identity: &Identity,
         role_arn: &str,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
         identity.validate()?;
         if !self.external_issuer_matches(identity) {
             return Err(Error::Unauthorized);
@@ -138,32 +152,10 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let effective = enrich_identity_with_scim(identity, scim.as_ref());
-        let admin_claim_match = self.with_external_auth(|ext| {
-            crate::external::matches_admin_claim(&effective, ext.admin_claim.as_ref())
-        });
-        if let Some((access, range)) =
-            self.rbac_access_context(&effective, admin_claim_match, scim.as_ref())
-        {
-            return Ok((access, Some(effective), range));
-        }
-        if admin_claim_match && matches!(role_arn, "oidc:admin_claim" | "saml:admin_claim") {
-            let access = crate::user::Access {
-                is_admin: true,
-                principal: effective.subject.clone(),
-                upload_owner: effective.principal("web-upload"),
-                role: Some("external:admin".into()),
-                policy: None,
-                rbac: None,
-                revision: None,
-            };
-            let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
-            return Ok((access, Some(effective), range));
-        }
         if role_arn == "oidc:registry" {
-            return self.registry_access_context(effective, scim.as_ref());
+            return self.registry_access_context(effective);
         }
-        self.mapped_role_access_context(role_arn, effective, scim.as_ref())
-            .await
+        self.role_access_context(role_arn, effective).await
     }
 
     fn external_issuer_matches(&self, identity: &Identity) -> bool {
@@ -180,36 +172,10 @@ impl Authority {
         })
     }
 
-    fn rbac_access_context(
-        &self,
-        effective: &Identity,
-        admin_claim_match: bool,
-        scim: Option<&crate::scim::ScimEnrichment>,
-    ) -> Option<(crate::user::Access, ViewerRange)> {
-        self.with_rbac(|rbac| {
-            rbac.map(|policy| {
-                let bound = policy.bind(effective);
-                let roles = bound.roles().collect::<Vec<_>>().join(", ");
-                let access = crate::user::Access {
-                    is_admin: bound.allows("admin", "access", "*") || admin_claim_match,
-                    principal: effective.subject.clone(),
-                    upload_owner: effective.principal("web-upload"),
-                    role: Some(roles),
-                    policy: None,
-                    revision: Some(policy.revision().to_owned()),
-                    rbac: Some(bound),
-                };
-                let range = self.compute_viewer_range(&access, Some(effective), scim);
-                (access, range)
-            })
-        })
-    }
-
     fn registry_access_context(
         &self,
         effective: Identity,
-        scim: Option<&crate::scim::ScimEnrichment>,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
         let port = self
             .config
             .ports
@@ -225,42 +191,49 @@ impl Authority {
             principal: effective.subject.clone(),
             upload_owner: effective.principal("web-upload"),
             role: Some("Registry".into()),
-            policy: Some((**registry_deny_policy()?).clone()),
-            rbac: None,
+            authz_principal: None,
+            authorizer: Arc::clone(&self.authorizer),
+            registry_only: true,
             revision: Some(port.policy_revision().into()),
         };
-        let range = self.compute_viewer_range(&access, Some(&effective), scim);
-        Ok((access, Some(effective), range))
+        Ok((access, Some(effective)))
     }
 
-    async fn mapped_role_access_context(
+    async fn role_access_context(
         &self,
         role_arn: &str,
         effective: Identity,
-        scim: Option<&crate::scim::ScimEnrichment>,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
-        let mapping = self
-            .mapping(role_arn)
-            .await?
-            .filter(|m| m.matches(&effective))
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(role_arn)?
+            .filter(|r| r.enabled)
             .ok_or(Error::Unauthorized)?;
+        let authz_principal = crate::authz::build_session_principal(
+            &effective,
+            &role.arn(),
+            &role.namespace,
+            &role.name,
+        )?;
+        let revision = Some(self.authz_store.epoch()?.to_string());
         let access = crate::user::Access {
-            is_admin: mapping.console_admin,
+            is_admin: role.allow_console_admin,
             principal: effective.subject.clone(),
             upload_owner: effective.principal("web-upload"),
-            role: Some(role_arn.to_owned()),
-            policy: Some((*self.compiled_policy(&mapping.policy_json)?).clone()),
-            rbac: None,
-            revision: None,
+            role: Some(role.arn()),
+            authz_principal: Some(authz_principal),
+            authorizer: Arc::clone(&self.authorizer),
+            registry_only: false,
+            revision,
         };
-        let range = self.compute_viewer_range(&access, Some(&effective), scim);
-        Ok((access, Some(effective), range))
+        Ok((access, Some(effective)))
     }
+
     pub(crate) async fn session_access_with_context(
         &self,
         cookie: &str,
         csrf: Option<&str>,
-    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+    ) -> Result<(crate::user::Access, Option<Identity>)> {
         let (_, session, _) = self.session(cookie).await?;
         if let Some(csrf) = csrf
             && !self.verify_signature(
@@ -271,8 +244,10 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        self.principal_access_context(&session.principal).await
+        self.principal_access_with_identity(&session.principal)
+            .await
     }
+
     pub(crate) async fn session_identity(&self, cookie: &str) -> Result<Option<Identity>> {
         let (_, session, _) = self.session(cookie).await?;
         Ok(match session.principal {
@@ -280,6 +255,7 @@ impl Authority {
             Principal::External { identity, .. } => Some(*identity),
         })
     }
+
     pub(crate) async fn dav_session_principal(
         &self,
         cookie: &str,
@@ -289,6 +265,7 @@ impl Authority {
         let (_, session, _) = self.session(cookie).await?;
         Ok((session.principal, session.expires))
     }
+
     pub(crate) async fn session_access(
         &self,
         cookie: &str,
@@ -306,9 +283,15 @@ impl Authority {
         }
         self.principal_access(&session.principal).await
     }
+
     async fn describe_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let (_, session, _) = self.session(cookie).await?;
-        let (access, range) = self.principal_access_with_range(&session.principal).await?;
+        let (access, identity_opt) = self
+            .principal_access_with_identity(&session.principal)
+            .await?;
+        let provider = identity_opt
+            .as_ref()
+            .map_or_else(|| "local".to_owned(), |id| id.provider.as_str().to_owned());
         Ok(ConsoleSession {
             permissions_revision: access.revision.clone(),
             cookie: String::new(),
@@ -316,26 +299,24 @@ impl Authority {
             expires_at: session.expires,
             is_admin: access.is_admin,
             principal: access.principal,
-            provider: range.provider.clone(),
+            provider,
             role: access.role,
-            viewer_range: Some(range),
+            viewer_range: None,
         })
     }
-    pub async fn viewer_range(&self, cookie: &str) -> Result<ViewerRange> {
-        let _permit = self.enter()?;
-        let (_, session, _) = self.session(cookie).await?;
-        let (_, range) = self.principal_access_with_range(&session.principal).await?;
-        Ok(range)
-    }
+
     pub async fn user_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
         self.describe_session(cookie).await
     }
+
     pub async fn console_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
-        self.require_admin(cookie, None).await?;
+        self.authorize_privileged_action(cookie, None, "cluster:Snapshot", "*")
+            .await?;
         self.describe_session(cookie).await
     }
+
     pub async fn authorize_session(
         &self,
         cookie: &str,
@@ -351,40 +332,29 @@ impl Authority {
             .await?
             .allows(action, resource))
     }
-    pub(crate) async fn admin_context(
+
+    pub(crate) async fn authorize_privileged_action(
         &self,
         cookie: &str,
         csrf: Option<&str>,
-    ) -> Result<(String, crate::user::Access)> {
-        self.require_admin(cookie, csrf).await?;
-        let (session_key, session, _) = self.session(cookie).await?;
-        let access = self.principal_access(&session.principal).await?;
-        Ok((session_key, access))
-    }
-    pub(crate) async fn require_resource(
-        &self,
-        cookie: &str,
-        csrf: Option<&str>,
-        resource: &str,
         action: &str,
-        object: &str,
-    ) -> Result<()> {
-        let access = self.session_access(cookie, csrf).await?;
-        if !access.is_admin || !access.resource(resource, action, object) {
+        resource: &str,
+    ) -> Result<(String, crate::user::Access)> {
+        let (session_key, session, _) = self.session(cookie).await?;
+        if let Some(csrf) = csrf
+            && !self.verify_signature(
+                "csrf",
+                session.csrf.as_bytes(),
+                &self.signature("csrf", csrf.as_bytes()),
+            )
+        {
             return Err(Error::Unauthorized);
         }
-        Ok(())
-    }
-    pub fn rbac_allows_identity(
-        &self,
-        identity: &Identity,
-        resource: &str,
-        action: &str,
-        object: &str,
-    ) -> bool {
-        self.with_rbac(|rbac| {
-            rbac.is_none_or(|p| p.bind(identity).allows(resource, action, object))
-        })
+        let access = self.principal_access(&session.principal).await?;
+        if !access.is_admin || !access.allows(action, resource) {
+            return Err(Error::Unauthorized);
+        }
+        Ok((session_key, access))
     }
 }
 
@@ -408,14 +378,11 @@ fn enrich_identity_with_scim(
 mod tests {
     use super::*;
     use crate::{
-        test_support::{MemState, loopback_cfg, make_mapping},
+        authz::{ActorAuthority, UpsertRoleInput},
+        test_support::{MemState, loopback_cfg},
         user::registry::{Grants, Registry as UserRegistry},
     };
-    use contracts::{
-        StateStore,
-        registry::{Image, Manifest, Page, Registry},
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use contracts::registry::{Image, Manifest, Page, Registry};
 
     struct StubRegistry {
         any_access: bool,
@@ -461,54 +428,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compiled_policy_hits_cache_and_rejects_invalid_without_poisoning() {
-        let store = Arc::new(MemState::default());
-        let auth = Authority::new(store, loopback_cfg()).await.unwrap();
-        let policy_json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket-a/*"}]}"#;
-        let parse_count = AtomicUsize::new(0);
-
-        let first = auth
-            .compiled_policy_with(policy_json, |raw| {
-                parse_count.fetch_add(1, Ordering::Relaxed);
-                crate::policy::Policy::parse(raw)
-            })
-            .unwrap();
-        for _ in 0..49 {
-            let hit = auth
-                .compiled_policy_with(policy_json, |raw| {
-                    parse_count.fetch_add(1, Ordering::Relaxed);
-                    crate::policy::Policy::parse(raw)
-                })
-                .unwrap();
-            assert!(Arc::ptr_eq(&first, &hit));
-            assert!(first.shares_compiled(&hit));
-        }
-        assert_eq!(parse_count.load(Ordering::Relaxed), 1);
-        assert_eq!(auth.policy_cache.len(), 1);
-
-        let direct_hit = auth.compiled_policy(policy_json).unwrap();
-        assert!(Arc::ptr_eq(&first, &direct_hit));
-
-        let invalid = "{not-valid-policy-json";
-        assert!(auth.compiled_policy(invalid).is_err());
-        assert!(auth.compiled_policy(invalid).is_err());
-        assert_eq!(auth.policy_cache.len(), 1);
-
-        // Distinct policies beyond capacity (256) remain bounded without poisoning existing hits.
-        assert_eq!(auth.policy_cache.capacity(), 256);
-        for i in 0..300 {
-            let distinct = format!(
-                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b-{i}/*"}}]}}"#
-            );
-            let compiled = auth.compiled_policy(&distinct).unwrap();
-            assert!(compiled.allows("s3:GetObject", &format!("arn:aws:s3:::b-{i}/k")));
-            assert!(!compiled.allows("s3:GetObject", &format!("arn:aws:s3:::b-{}/k", i + 1)));
-        }
-        assert!(auth.policy_cache.len() <= 256);
-    }
-
-    #[tokio::test]
-    async fn registry_access_context_reuses_constant_deny_policy_with_exact_parity() {
+    async fn registry_access_context_denies_storage_actions() {
         let store = Arc::new(MemState::default());
         let mut cfg = loopback_cfg();
         cfg.ports.user_registry = Some(Arc::new(StubRegistry { any_access: true }));
@@ -520,44 +440,56 @@ mod tests {
             subject: "alice".into(),
             ..Default::default()
         };
-        let (first_access, _, _) = auth.registry_access_context(id.clone(), None).unwrap();
-        let (second_access, _, _) = auth.registry_access_context(id, None).unwrap();
+        let (access, _) = auth.registry_access_context(id).unwrap();
+        assert!(!access.is_admin);
+        assert_eq!(access.role.as_deref(), Some("Registry"));
+        assert_eq!(access.revision.as_deref(), Some("rev-1"));
 
-        let first_policy = first_access.policy.as_ref().unwrap();
-        let second_policy = second_access.policy.as_ref().unwrap();
-        assert!(first_policy.shares_compiled(second_policy));
-        assert!(!first_access.is_admin);
-        assert_eq!(first_access.role.as_deref(), Some("Registry"));
-        assert_eq!(first_access.revision.as_deref(), Some("rev-1"));
-
-        let expected = crate::policy::Policy::parse(&format!(
-            r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
-            contracts::iam_actions::s3::ALL
-        ))
-        .unwrap();
         for (action, resource) in [
             ("s3:GetObject", "arn:aws:s3:::bucket/key"),
             ("s3:PutObject", "arn:aws:s3:::bucket/key"),
             ("s3:ListBucket", "arn:aws:s3:::bucket"),
             ("dynamodb:GetItem", "arn:aws:dynamodb:us-east-1:0:table/t"),
         ] {
-            assert_eq!(
-                first_access.allows(action, resource),
-                expected.allows(action, resource)
-            );
-            assert!(!first_access.allows(action, resource));
+            assert!(!access.allows(action, resource));
         }
     }
 
     #[tokio::test]
-    async fn mapped_role_access_context_reuses_cached_policy_with_exact_parity() {
+    async fn role_access_context_enforces_authz_role_policies() {
         let store = Arc::new(MemState::default());
-        let role_arn = "arn:aws:iam::123456789012:role/reader";
-        let policy_json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/secret/*"}]}"#;
         let mut cfg = loopback_cfg();
         cfg.providers.oidc = Some(crate::OidcConfig::new("https://idp.example", "console"));
-        cfg.providers.initial_mappings = vec![make_mapping(role_arn, policy_json)];
-        let auth = Authority::new(store.clone(), cfg).await.unwrap();
+        let auth = Authority::new(store, cfg).await.unwrap();
+        let actor = ActorAuthority::root();
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                crate::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "reader".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/secret/*"}]}"#.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
 
         let id = Identity {
             provider: IdentityProvider::Oidc,
@@ -565,46 +497,19 @@ mod tests {
             subject: "bob".into(),
             ..Default::default()
         };
-        let (first_access, _, _) = auth
-            .mapped_role_access_context(role_arn, id.clone(), None)
+        let (access, _) = auth
+            .role_access_context("arn:gamja:iam::root:role/reader", id.clone())
             .await
             .unwrap();
-        let (second_access, _, _) = auth
-            .mapped_role_access_context(role_arn, id.clone(), None)
-            .await
-            .unwrap();
-
-        let first_policy = first_access.policy.as_ref().unwrap();
-        let second_policy = second_access.policy.as_ref().unwrap();
-        assert!(first_policy.shares_compiled(second_policy));
-        assert_eq!(auth.policy_cache.len(), 1);
-
-        let expected = crate::policy::Policy::parse(policy_json).unwrap();
-        for (action, resource) in [
-            ("s3:GetObject", "arn:aws:s3:::shared/public.txt"),
-            ("s3:GetObject", "arn:aws:s3:::shared/secret/key.txt"),
-            ("s3:PutObject", "arn:aws:s3:::shared/public.txt"),
-            ("s3:GetObject", "arn:aws:s3:::other/public.txt"),
-        ] {
-            assert_eq!(
-                first_access.allows(action, resource),
-                expected.allows(action, resource)
-            );
-        }
-
-        // Corrupted stored mapping JSON must fail closed without poisoning the cache.
-        let bad_role = "arn:aws:iam::123456789012:role/broken";
-        let mut bad = make_mapping(bad_role, "{bad");
-        let raw_bad = serde_json::to_vec(&bad).unwrap();
-        bad.policy_json.clear();
-        store
-            .save(&super::super::mapping_key(bad_role), &raw_bad)
-            .unwrap();
+        assert!(!access.is_admin);
+        assert!(access.allows("s3:GetObject", "arn:aws:s3:::shared/public.txt"));
+        assert!(!access.allows("s3:GetObject", "arn:aws:s3:::shared/secret/key.txt"));
+        assert!(!access.allows("s3:PutObject", "arn:aws:s3:::shared/public.txt"));
+        assert!(!access.allows("s3:GetObject", "arn:aws:s3:::other/public.txt"));
         assert!(
-            auth.mapped_role_access_context(bad_role, id, None)
+            auth.role_access_context("arn:gamja:iam::root:role/missing", id)
                 .await
                 .is_err()
         );
-        assert_eq!(auth.policy_cache.len(), 1);
     }
 }

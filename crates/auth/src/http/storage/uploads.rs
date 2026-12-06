@@ -98,7 +98,7 @@ impl Authority {
                     &format!("arn:aws:s3:::{}", q.share),
                 )
             } else {
-                a.resource("shares", "get", &q.share)
+                a.allows_share("share", &q.share, "")
             };
             if !allowed {
                 return Err(Error::Unauthorized);
@@ -155,7 +155,7 @@ impl Authority {
                                 &format!("arn:aws:s3:::{share}/{path}"),
                             )
                         } else {
-                            a.resource("files", "put", &format!("{share}/{path}"))
+                            a.allows_share("put", &share, path)
                         }
                     })
                 });

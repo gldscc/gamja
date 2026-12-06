@@ -216,6 +216,12 @@ pub struct RoleRecord {
     pub updated_at: u64,
 }
 
+impl RoleRecord {
+    pub(crate) fn arn(&self) -> String {
+        format!("arn:gamja:iam::{}:role/{}", self.namespace, self.name)
+    }
+}
+
 /// Stored S3 bucket resource policy (`authz-resource/v1/s3/<bucket>`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,7 +311,7 @@ fn default_root_ns() -> String {
 
 /// Lazy resource-tag loader invoked only when phase-1 `needs(...)` reports tag predicates.
 pub type LazyTagLoader<'a> =
-    &'a dyn Fn(&contracts::authz::ContextNeeds) -> Result<LazyResourceContext>;
+    &'a (dyn Fn(&contracts::authz::ContextNeeds) -> Result<LazyResourceContext> + Send + Sync);
 
 /// Lazy-loaded resource attributes returned by [`LazyTagLoader`].
 #[derive(Clone, Debug, Default)]
@@ -329,6 +335,7 @@ pub struct AuthzRequest<'a> {
     pub s3_delimiter: Option<&'a str>,
     pub s3_max_keys: Option<u64>,
     pub leading_keys: &'a [String],
+    pub inline_policy_json: Option<&'a str>,
     pub session_policy_json: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
     pub tag_loader: Option<LazyTagLoader<'a>>,
@@ -350,10 +357,16 @@ impl<'a> AuthzRequest<'a> {
             s3_delimiter: None,
             s3_max_keys: None,
             leading_keys: &[],
+            inline_policy_json: None,
             session_policy_json: None,
             allow_console_admin: None,
             tag_loader: None,
         }
+    }
+
+    pub fn with_inline_policy(mut self, inline_policy_json: &'a str) -> Self {
+        self.inline_policy_json = Some(inline_policy_json);
+        self
     }
 
     pub fn with_session_policy(mut self, session_policy_json: &'a str) -> Self {

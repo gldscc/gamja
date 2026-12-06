@@ -1,27 +1,21 @@
-//! OIDC RBAC for native DAV clients and CSRF-protected console sessions.
+//! Role-authorized HTTP/WebDAV access for native DAV clients and CSRF-protected console sessions.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 struct Permissions(crate::user::Access);
 impl crate::webdav::Permissions for Permissions {
     fn allows(&self, share: &str, path: &str, action: &str) -> bool {
-        self.0.resource("shares", "get", share)
-            && (action == "share" || self.0.resource("files", action, &format!("{share}/{path}")))
+        self.0.allows_share("share", share, "")
+            && (action == "share" || self.0.allows_share(action, share, path))
     }
     fn subtree(&self, share: &str, path: &str, actions: &[&str]) -> bool {
-        self.0.resource("shares", "get", share)
+        self.0.allows_share("share", share, "")
             && actions.iter().all(|action| {
-                self.0.subtree(
-                    "files",
-                    action,
-                    &format!(
-                        "{share}/{}",
-                        if path.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{}/", path.trim_end_matches('/'))
-                        }
-                    ),
-                )
+                let target = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", path.trim_end_matches('/'))
+                };
+                self.0.allows_share(action, share, &target)
             })
     }
 }
@@ -115,19 +109,18 @@ impl Authority {
                 {
                     return Err(Error::Unauthorized);
                 }
-                self.with_rbac(|rbac| {
-                    let policy = rbac.ok_or(Error::Unauthorized)?;
-                    let bound = policy.bind(&identity);
-                    Ok::<_, Error>(crate::user::Access {
-                        is_admin: false,
-                        principal: identity.subject.clone(),
-                        upload_owner: identity.principal("web-upload"),
-                        role: None,
-                        policy: None,
-                        rbac: Some(bound),
-                        revision: Some(policy.revision().into()),
-                    })
-                })?
+                let role = self
+                    .resolve_role_for_external_identity(
+                        &identity,
+                        contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+                    )
+                    .await?
+                    .ok_or(Error::Unauthorized)?;
+                self.principal_access(&crate::session::Principal::External {
+                    identity: Box::new(identity),
+                    role_arn: role.arn(),
+                })
+                .await?
             }
         } else {
             let cookie = request_cookie(&request, "gamja_session").ok_or(Error::Unauthorized)?;
@@ -188,14 +181,21 @@ impl Authority {
             }
             let header = header.to_str().map_err(|_| Error::Unauthorized)?;
             let (scheme, token) = header.split_once(' ').ok_or(Error::Unauthorized)?;
-            if !scheme.eq_ignore_ascii_case("bearer") || !self.has_rbac() {
+            if !scheme.eq_ignore_ascii_case("bearer") {
                 return Err(Error::Unauthorized);
             }
             let (identity, expires) = self.verify_external(token, None).await?;
+            let role = self
+                .resolve_role_for_external_identity(
+                    &identity,
+                    contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+                )
+                .await?
+                .ok_or(Error::Unauthorized)?;
             (
                 crate::session::Principal::External {
                     identity: Box::new(identity),
-                    role_arn: "oidc:webdav".into(),
+                    role_arn: role.arn(),
                 },
                 expires,
             )

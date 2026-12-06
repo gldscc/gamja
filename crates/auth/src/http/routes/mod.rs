@@ -1,4 +1,4 @@
-//! Route-domain dispatcher for OIDC/SAML, STS, and session/RBAC/SCIM endpoints.
+//! Route-domain dispatcher for OIDC/SAML, STS, SCIM, authz, and session endpoints.
 
 mod oidc;
 mod session;
@@ -34,11 +34,6 @@ impl Authority {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         match (ctx.method.as_str(), ctx.path) {
-            ("GET", "/auth/rbac")
-            | ("POST", "/auth/rbac")
-            | ("POST", "/auth/rbac/simulate")
-            | ("GET", "/auth/range")
-            | ("GET", "/auth/directory") => self.handle_rbac_route(request, &ctx).await,
             ("POST", "/auth/scim/tokens")
             | ("POST", "/auth/scim/tokens/revoke")
             | ("POST", "/auth/scim/users/status") => self.handle_scim_route(request, &ctx).await,
@@ -53,7 +48,6 @@ impl Authority {
             | ("POST", "/auth/local/login")
             | ("POST", "/auth/logout")
             | ("POST", "/auth/admin/disable")
-            | ("POST", "/auth/mapping")
             | ("POST", "/auth/revoke") => self.handle_session_route(request, &ctx).await,
             ("POST", "/") | ("POST", "/sts") => self.handle_sts_route(request).await,
             (_, p) if p.starts_with("/auth/v1/authz/") => {

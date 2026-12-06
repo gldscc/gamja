@@ -7,11 +7,11 @@ use super::{
 use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
-    policy::Policy,
     session::Principal,
 };
-use contracts::iam_actions::{
-    dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions,
+use contracts::{
+    authz::{PolicyKind, compile_policy},
+    iam_actions::{dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions},
 };
 use model::{Error, Result};
 use std::sync::LazyLock;
@@ -132,7 +132,7 @@ impl Authority {
         }
 
         let (principal, session_expires) = self.dav_session_principal(req.cookie, req.csrf).await?;
-        let (access, identity_opt, _) = self.principal_access_context(&principal).await?;
+        let (access, identity_opt) = self.principal_access_with_identity(&principal).await?;
         self.check_write_allowed(
             &access.principal,
             identity_opt.as_ref().map(|id| id.subject.as_str()),
@@ -140,7 +140,7 @@ impl Authority {
 
         let session_name = resolve_user_session_name(req.role_session_name, &access.principal)?;
         let scope_policy_json = req.scope.policy_json();
-        Policy::parse_session_policy(scope_policy_json)?;
+        compile_policy(scope_policy_json, PolicyKind::Session)?;
 
         let identity = identity_opt.unwrap_or_else(|| Identity {
             provider: IdentityProvider::Local,
@@ -152,14 +152,14 @@ impl Authority {
 
         let (role_arn, inline_policy_json, session_policy_json) = match &principal {
             Principal::External { role_arn, .. }
-                if !self.has_rbac() && crate::policy::valid_role(role_arn) =>
+                if contracts::authz::canonical_role_key(role_arn).is_ok() =>
             {
-                let mapping = self
-                    .mapping(role_arn)
-                    .await?
-                    .filter(|m| m.matches(&identity))
+                let role = self
+                    .authz_store
+                    .resolve_role_by_arn(role_arn)?
+                    .filter(|r| r.enabled)
                     .ok_or(Error::Unauthorized)?;
-                (mapping.role_arn, None, Some(scope_policy_json.to_owned()))
+                (role.arn(), None, Some(scope_policy_json.to_owned()))
             }
             Principal::External { role_arn, .. } if role_arn == "oidc:registry" => (
                 req.scope.role_arn(),
@@ -235,31 +235,49 @@ mod tests {
     use super::*;
     use crate::{
         Config,
-        rbac::{Policy as RbacPolicy, Settings as RbacSettings},
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         session::Principal,
         sigv4::SigV4Request,
-        test_support::{MemState, MockOidcIdp, loopback_cfg, make_mapping, signed_sts_headers},
+        test_support::{MemState, MockOidcIdp, loopback_cfg, signed_sts_headers},
     };
     use contracts::security_shield::QuarantinedPrincipal;
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn user_sts_validates_enforces_scopes_rbac_quarantine_and_revoke() -> Result<()> {
+    async fn user_sts_validates_enforces_scopes_role_quarantine_and_revoke() -> Result<()> {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
         cfg.providers.oidc = Some(idp.oidc_config());
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
-            scopes: vec!["groups".into()],
-            default_role: None,
-            policy_csv: "g, groups:devs, role:dev\n\
-                p, role:dev, buckets, get, team-a, allow\n\
-                p, role:dev, objects, *, team-a/*, allow\n\
-                p, role:dev, tables, *, team_a_*, allow\n"
-                .into(),
-        })?));
         let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+
+        let actor = ActorAuthority::root();
+        auth.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        let role_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::team-a/*"},{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:aws:dynamodb:*:*:table/team_a_*"}]}"#;
+        auth.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: "dev".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(role_pol.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
 
         let admin = auth.create_session(Principal::LocalAdmin).await?;
         let user_id = Identity {
@@ -272,7 +290,7 @@ mod tests {
         let user_sess = auth
             .create_session(Principal::External {
                 identity: Box::new(user_id),
-                role_arn: "oidc:rbac".into(),
+                role_arn: "arn:gamja:iam::root:role/dev".into(),
             })
             .await?;
 
@@ -288,10 +306,7 @@ mod tests {
             })
             .await?;
         assert!(s3_creds.credentials.access_key_id.starts_with("GJAS"));
-        assert_eq!(
-            s3_creds.arn,
-            "arn:aws:sts::000000000000:assumed-role/gamja-user-s3/ci-s3"
-        );
+        assert_eq!(s3_creds.arn, "arn:gamja:sts::root:assumed-role/dev/ci-s3");
         let s3_signing = auth
             .signing_session(&s3_creds.credentials.access_key_id)
             .await?
@@ -456,22 +471,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_sts_intersects_mapping_policy_when_rbac_unconfigured() -> Result<()> {
+    async fn user_sts_intersects_role_policy_when_scoped() -> Result<()> {
         let mut cfg = Config::new("https://auth.example.test")?;
         cfg.providers.oidc = Some(crate::OidcConfig::new(
             "https://idp.example.test",
             "console",
         ));
-        let role = "arn:aws:iam::123456789012:role/s3-reader";
-        let mut mapping = make_mapping(
-            role,
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::docs/*"}]}"#,
-        );
-        mapping.issuer = "https://idp.example.test".into();
-        mapping.subjects_any = vec!["bob".into()];
-        mapping.allow_any_authenticated = false;
-        cfg.providers.initial_mappings = vec![mapping];
         let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+        let actor = ActorAuthority::root();
+        auth.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        let role = "arn:gamja:iam::root:role/s3-reader";
+        auth.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: "s3-reader".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::docs/*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
 
         let bob = auth
             .create_session(Principal::External {

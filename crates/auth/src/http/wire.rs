@@ -165,43 +165,15 @@ pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Ful
 }
 
 impl Authority {
-    pub(super) async fn require_console_rbac(
+    pub(super) async fn require_console_action(
         &self,
         cookie: &str,
-        resource: &str,
+        csrf: Option<&str>,
         action: &str,
-        target: &str,
-    ) -> Result<()> {
-        self.console_session(cookie).await?;
-        if self.has_rbac()
-            && !self
-                .session_access(cookie, None)
-                .await?
-                .resource(resource, action, target)
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
-    }
-
-    pub(super) async fn require_admin_rbac(
-        &self,
-        cookie: &str,
-        csrf: &str,
         resource: &str,
-        action: &str,
-        target: &str,
-    ) -> Result<()> {
-        self.require_admin(cookie, Some(csrf)).await?;
-        if self.has_rbac()
-            && !self
-                .session_access(cookie, Some(csrf))
-                .await?
-                .resource(resource, action, target)
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
+    ) -> Result<(String, crate::user::Access)> {
+        self.authorize_privileged_action(cookie, csrf, action, resource)
+            .await
     }
 }
 pub(super) fn set_cookie(

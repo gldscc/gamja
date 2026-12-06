@@ -84,19 +84,16 @@ impl Authority {
         }
         let allowed = match space {
             Space::Files => {
-                access.resource("shares", "get", share)
-                    && access.resource(
-                        "files",
-                        action,
-                        &format!(
-                            "{share}/{path}{}",
-                            if action == "list" && !path.is_empty() {
-                                "/"
-                            } else {
-                                ""
-                            }
-                        ),
-                    )
+                let target = format!(
+                    "{path}{}",
+                    if action == "list" && !path.is_empty() {
+                        "/"
+                    } else {
+                        ""
+                    }
+                );
+                access.allows_share("share", share, "")
+                    && access.allows_share(action, share, &target)
             }
             Space::Objects => {
                 let action = match action {

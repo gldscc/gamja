@@ -5,7 +5,7 @@
 //! - running quarantine sync alongside an injected revocation-epoch sync hook so transient
 //!   quarantine load failures never short-circuit revocation-epoch invalidation.
 
-use contracts::{QuarantineSet, security_shield::QuarantinedPrincipal};
+use contracts::security_shield::QuarantinedPrincipal;
 use model::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use transport::AgentPool;
@@ -77,19 +77,7 @@ impl Default for SecuritySyncTracker {
     }
 }
 
-/// Fetch the current quarantine list from `pool` and atomically replace `target` if present.
-///
-/// Returns `Ok(())` when `quarantine_list` is absent (`Ok(None)`) or after `target` is updated.
-pub fn sync_quarantine(pool: &AgentPool, target: &QuarantineSet) -> Result<()> {
-    sync_quarantine_with(pool, |records| target.replace_list(records))
-}
-
-/// Fetch the current quarantine list from `pool` and pass it to `apply_quarantine` when present.
-///
-/// Gateways whose quarantine state lives behind an injected target (such as `auth::Authority` or
-/// dual `QuarantineSet` + `auth::Authority` state) use this hook so `gateway-kit` remains
-/// decoupled from `auth`.
-pub fn sync_quarantine_with(
+fn sync_quarantine_records(
     pool: &AgentPool,
     apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
 ) -> Result<()> {
@@ -97,21 +85,6 @@ pub fn sync_quarantine_with(
         apply_quarantine(records)?;
     }
     Ok(())
-}
-
-/// Resiliently synchronize both quarantine state and revocation epoch in a single pass.
-///
-/// Both [`sync_quarantine_with`] and `sync_revocation` execute unconditionally so a transient
-/// shield-store failure never short-circuits auth revocation invalidation (and vice versa).
-/// Returns the first failure encountered, if any.
-pub fn sync_quarantine_and_revocation(
-    pool: &AgentPool,
-    apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
-    sync_revocation: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let quarantine_res = sync_quarantine_with(pool, apply_quarantine);
-    let revocation_res = sync_revocation();
-    quarantine_res.and(revocation_res)
 }
 
 /// Resiliently synchronize quarantine state, revocation epoch, and authz policy epoch in one pass.
@@ -124,7 +97,7 @@ pub fn sync_security_state(
     sync_revocation: impl FnOnce() -> Result<()>,
     sync_authz_epoch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let quarantine_res = sync_quarantine_with(pool, apply_quarantine);
+    let quarantine_res = sync_quarantine_records(pool, apply_quarantine);
     let revocation_res = sync_revocation();
     let authz_res = sync_authz_epoch();
     quarantine_res.and(revocation_res).and(authz_res)
@@ -138,7 +111,7 @@ pub fn sync_security_state_tracked(
     sync_revocation: impl FnOnce() -> Result<()>,
     sync_authz_epoch: impl FnOnce() -> Result<()>,
 ) -> (SecuritySyncStatus, Result<()>) {
-    let quarantine_res = sync_quarantine_with(pool, apply_quarantine);
+    let quarantine_res = sync_quarantine_records(pool, apply_quarantine);
     let revocation_res = sync_revocation();
     let authz_res = sync_authz_epoch();
     let now_ms = model::time::now_ms();
@@ -158,7 +131,7 @@ pub fn sync_security_state_tracked(
 mod tests {
     use super::*;
     use contracts::{
-        StateCondition, StateMutation, StatePage, StateStore, StateValue,
+        QuarantineSet, StateCondition, StateMutation, StatePage, StateStore, StateValue,
         security_shield::{QUARANTINE_LIST_KEY, SHIELD_STATE_NS},
         state::RecordVisit,
     };
@@ -235,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_quarantine_and_revocation_updates_and_preserves_state_resiliently() -> Result<()> {
+    fn sync_security_state_updates_and_preserves_state_resiliently() -> Result<()> {
         let shield_state = Arc::new(ToggleShieldState::default());
         let agent = start_multiplex(
             ServerConfig::loopback(0, TEST_TOKEN),
@@ -250,34 +223,41 @@ mod tests {
         let quarantine = QuarantineSet::new();
 
         // 1. Absent quarantine_list key is a clean no-op.
-        sync_quarantine(&pool, &quarantine)?;
+        sync_security_state(
+            &pool,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        )?;
         assert!(!quarantine.is_quarantined("alice"));
 
-        // 2. Populated quarantine_list updates target via sync_quarantine and revocation hook runs.
+        // 2. Populated quarantine_list updates target via sync_security_state and revocation hook runs.
         let payload = br#"[{"principal_id":"alice","reason":"ransomware","worm_lock_id":null,"incident_id":"inc-gk-1","quarantined_at_ms":10,"quarantined_by":"controller"}]"#;
         shield_state.save(QUARANTINE_LIST_KEY, payload)?;
 
         let revocations = AtomicUsize::new(0);
-        sync_quarantine_and_revocation(
+        sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             },
+            || Ok(()),
         )?;
         assert!(quarantine.is_quarantined("alice"));
         assert_eq!(revocations.load(Ordering::Acquire), 1);
 
         // 3. Transient quarantine failure preserves last-known quarantine AND still runs revocation.
         shield_state.fail_loads.store(true, Ordering::Release);
-        let err = sync_quarantine_and_revocation(
+        let err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
             || {
                 revocations.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             },
+            || Ok(()),
         );
         assert!(err.is_err());
         assert!(quarantine.is_quarantined("alice"));
@@ -286,10 +266,11 @@ mod tests {
         // 4. Revocation failure still lets quarantine update succeed and returns Err.
         shield_state.save(QUARANTINE_LIST_KEY, b"[]")?;
         shield_state.fail_loads.store(false, Ordering::Release);
-        let rev_err = sync_quarantine_and_revocation(
+        let rev_err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
             || Err(Error::backend_message("transient identity state failure")),
+            || Ok(()),
         );
         assert!(rev_err.is_err());
         assert!(!quarantine.is_quarantined("alice"));

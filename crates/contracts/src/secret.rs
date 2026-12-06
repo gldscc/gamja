@@ -1,8 +1,7 @@
-//! Pure safe-Rust secret wrapper and constant-time comparison primitives.
+//! Pure safe-Rust secret wrapper without external dependencies or `unsafe` code.
 //!
 //! Provides a workspace-wide single source of truth for redacted secret strings
-//! (`SecretString`) and constant-time byte comparison (`ct_eq`) without introducing
-//! external dependencies or `unsafe` code.
+//! (`SecretString`) backed by `model::crypto::ct_eq` constant-time equality.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
@@ -32,20 +31,6 @@ pub fn mask_secret(raw: &str) -> String {
         .rev()
         .collect();
     format!("****{suffix}")
-}
-
-/// Constant-time byte slice equality check.
-///
-/// Never short-circuits on differing byte values: folds XOR differences across the
-/// shared prefix together with length inequality, shielded by [`std::hint::black_box`]
-/// to inhibit compiler early-exit optimizations.
-#[inline(never)]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = u8::from(a.len() != b.len());
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    black_box(diff) == 0
 }
 
 /// Heap-backed secret string with best-effort pure safe-Rust buffer zeroization on `Drop`,
@@ -91,7 +76,7 @@ impl Drop for SecretString {
 
 impl PartialEq for SecretString {
     fn eq(&self, other: &Self) -> bool {
-        ct_eq(self.0.as_bytes(), other.0.as_bytes())
+        model::crypto::ct_eq(self.0.as_bytes(), other.0.as_bytes())
     }
 }
 
@@ -165,28 +150,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ct_eq_handles_equal_empty_length_and_single_bit_differences() {
-        assert!(ct_eq(b"", b""));
-        assert!(ct_eq(b"gamja-secret-token", b"gamja-secret-token"));
-        assert!(!ct_eq(b"", b"a"));
-        assert!(!ct_eq(b"a", b""));
-        assert!(!ct_eq(b"abc", b"abcd"));
-        assert!(!ct_eq(b"abcd", b"abc"));
-        assert!(!ct_eq(b"gamja-secret-token", b"Gamja-secret-token"));
-        assert!(!ct_eq(b"gamja-secret-token", b"gamja-secret-tokeo"));
-
-        let base = [0xA5u8; 64];
-        assert!(ct_eq(&base, &[0xA5u8; 64]));
-        for idx in 0..base.len() {
-            for bit in 0..8 {
-                let mut mutated = base;
-                mutated[idx] ^= 1u8 << bit;
-                assert!(!ct_eq(&base, &mutated));
-            }
-        }
-    }
 
     #[test]
     fn secret_string_redacts_debug_display_and_serialize_and_supports_deserialize() {

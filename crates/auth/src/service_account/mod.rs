@@ -5,10 +5,8 @@ mod scim_link;
 mod store;
 mod verify;
 
-use crate::{
-    identity::{Identity, IdentityProvider},
-    policy::Policy,
-};
+use crate::identity::{Identity, IdentityProvider};
+use contracts::authz::{CompiledPolicy, PolicyKind, compile_policy};
 use model::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -231,8 +229,8 @@ pub(crate) fn validate_description(description: &str) -> Result<String> {
     Ok(description.trim().to_owned())
 }
 
-pub(crate) fn compile_policy_json(json: &str) -> Result<Policy> {
-    Policy::parse(json)
+pub(crate) fn compile_policy_json(json: &str) -> Result<CompiledPolicy> {
+    compile_policy(json, PolicyKind::Inline)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::{
-    Config, Mapping, OidcConfig,
+    Config, OidcConfig,
     oidc::JwtAlgorithm,
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
 };
@@ -99,22 +99,6 @@ pub(crate) fn loopback_cfg() -> Config {
     let mut cfg = Config::new("http://127.0.0.1:39001").unwrap();
     cfg.network.allow_insecure_loopback = true;
     cfg
-}
-
-pub(crate) fn make_mapping(role_arn: &str, policy_json: &str) -> Mapping {
-    Mapping {
-        role_arn: role_arn.into(),
-        issuer: "https://idp.example".into(),
-        subjects_any: Vec::new(),
-        groups_any: Vec::new(),
-        roles_any: Vec::new(),
-        allow_any_authenticated: true,
-        console_admin: false,
-        enabled: true,
-        policy_json: policy_json.into(),
-        trusted_principals: Vec::new(),
-        external_id: None,
-    }
 }
 
 pub(crate) fn amz_date_now() -> String {

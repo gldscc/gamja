@@ -334,33 +334,10 @@ impl Authority {
 
     fn build_oidc_identity(
         &self,
-        ext: &crate::external::ExternalAuthState,
+        _ext: &crate::external::ExternalAuthState,
         claims: Claims,
     ) -> Result<(Identity, u64)> {
-        let mut captured = self
-            .with_rbac(|rbac| rbac.map(|p| p.capture(&claims.extra)).transpose())?
-            .unwrap_or_default();
-        if let Some((claim, _)) = &ext.admin_claim
-            && !matches!(
-                claim.as_str(),
-                "groups" | "roles" | "sub" | "email" | "iss" | "aud" | "exp" | "iat" | "nbf"
-            )
-            && !captured.contains_key(claim)
-            && let Some(val) = claims.extra.get(claim)
-        {
-            let vals = match val {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(arr) => arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .take(64)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if !vals.is_empty() {
-                captured.insert(claim.clone(), vals);
-            }
-        }
+        let mut captured = BTreeMap::new();
         for (key, val) in extract_k8s_claims(&claims.extra)? {
             if !captured.contains_key(key) && captured.len() < 8 {
                 captured.insert(key.to_owned(), vec![val]);

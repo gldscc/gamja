@@ -117,8 +117,7 @@ impl Authority {
         req: CreateServiceAccountRequest,
     ) -> Result<ServiceAccountCreated> {
         let _permit = self.enter()?;
-        let (access, identity_opt, _) =
-            self.session_access_with_context(cookie, Some(csrf)).await?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
 
         let name = validate_name(&req.name)?;
@@ -135,24 +134,28 @@ impl Authority {
             compile_policy_json(policy)?;
         }
 
-        let rbac_target = req.role_arn.as_deref().unwrap_or(&name);
-        if !access.resource("credentials", "create", rbac_target) {
+        let target_arn = req
+            .role_arn
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("arn:gamja:iam::root:service-account/{name}"));
+        if !access.allows("iam:CreateServiceAccount", &target_arn) {
             return Err(Error::Unauthorized);
         }
 
         let owner_identity = Self::service_account_owner_identity(&access, identity_opt);
         if let Some(role_arn) = &req.role_arn {
-            if !crate::policy::valid_role(role_arn) {
+            if contracts::authz::canonical_role_key(role_arn).is_err() {
                 return Err(Error::InvalidArgument(
                     "invalid service account role_arn".into(),
                 ));
             }
-            let mapping = self
-                .mapping(role_arn)
-                .await?
-                .filter(|m| m.enabled)
+            let role = self
+                .authz_store
+                .resolve_role_by_arn(role_arn)?
+                .filter(|r| r.enabled)
                 .ok_or(Error::Unauthorized)?;
-            if !access.is_admin && !mapping.matches(&owner_identity) {
+            if !access.is_admin && !access.allows("iam:PassRole", &role.arn()) {
                 return Err(Error::Unauthorized);
             }
         }
@@ -196,7 +199,7 @@ impl Authority {
     /// List managed service accounts visible to the caller (owner-only or all for admins).
     pub async fn list_service_accounts(&self, cookie: &str) -> Result<Vec<ServiceAccountSummary>> {
         let _permit = self.enter()?;
-        let (access, identity_opt, _) = self.session_access_with_context(cookie, None).await?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, None).await?;
         self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::service_account_owner_identity(&access, identity_opt);
 
@@ -237,7 +240,7 @@ impl Authority {
         access_key: &str,
     ) -> Result<ServiceAccountSummary> {
         let _permit = self.enter()?;
-        let (access, identity_opt, _) = self.session_access_with_context(cookie, None).await?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, None).await?;
         self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::service_account_owner_identity(&access, identity_opt);
 
@@ -261,8 +264,7 @@ impl Authority {
         req: UpdateServiceAccountRequest,
     ) -> Result<ServiceAccountSummary> {
         let _permit = self.enter()?;
-        let (access, identity_opt, _) =
-            self.session_access_with_context(cookie, Some(csrf)).await?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::service_account_owner_identity(&access, identity_opt);
 
@@ -334,8 +336,7 @@ impl Authority {
         access_key: &str,
     ) -> Result<()> {
         let _permit = self.enter()?;
-        let (access, identity_opt, _) =
-            self.session_access_with_context(cookie, Some(csrf)).await?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::service_account_owner_identity(&access, identity_opt);
 

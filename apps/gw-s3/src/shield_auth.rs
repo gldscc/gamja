@@ -152,16 +152,13 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                         }
                     }
                     let allowed = if let Some(authz_principal) = session.authz_principal() {
-                        if let Some(sp) = session.session_policy()
-                            && !sp.allows(ctx.action, ctx.resource)
-                        {
-                            false
-                        } else {
-                            ctx.with_authz_request(None, |req| {
-                                authority.authorizer().authorize(authz_principal, &req)
-                            })?
-                            .is_allow()
-                        }
+                        eval_authorizer_with_policies(
+                            authority.authorizer(),
+                            authz_principal,
+                            ctx,
+                            session.inline_policy_json(),
+                            session.session_policy_json(),
+                        )?
                     } else {
                         session.allows(ctx.action, ctx.resource)?
                     };
@@ -272,13 +269,13 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                 return Ok(false);
             }
             let allowed = if let Some(authz_principal) = session.authz_principal() {
-                if let Some(sp) = session.session_policy()
-                    && !sp.allows(ctx.action, ctx.resource)
-                {
-                    false
-                } else {
-                    eval_authorizer_blocking(auth.authorizer(), authz_principal, ctx)?
-                }
+                eval_authorizer_blocking(
+                    auth.authorizer(),
+                    authz_principal,
+                    ctx,
+                    session.inline_policy_json(),
+                    session.session_policy_json(),
+                )?
             } else {
                 session.allows(ctx.action, ctx.resource)?
             };
@@ -328,14 +325,38 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
     }
 }
 
+fn eval_authorizer_with_policies(
+    authorizer: &auth::authz::Authorizer,
+    principal: &contracts::authz::Principal,
+    ctx: &s3::S3AuthContext<'_>,
+    inline_policy_json: Option<&str>,
+    session_policy_json: Option<&str>,
+) -> Result<bool> {
+    ctx.with_authz_request(session_policy_json, |req| {
+        let req = match inline_policy_json {
+            Some(inline) => req.with_inline_policy(inline),
+            None => req,
+        };
+        authorizer.authorize(principal, &req)
+    })
+    .map(|decision| decision.is_allow())
+}
+
 fn eval_authorizer_blocking(
     authorizer: &auth::authz::Authorizer,
     principal: &contracts::authz::Principal,
     ctx: &s3::S3AuthContext<'_>,
+    inline_policy_json: Option<&str>,
+    session_policy_json: Option<&str>,
 ) -> Result<bool> {
     let run = || {
-        ctx.with_authz_request(None, |req| authorizer.authorize(principal, &req))
-            .map(|decision| decision.is_allow())
+        eval_authorizer_with_policies(
+            authorizer,
+            principal,
+            ctx,
+            inline_policy_json,
+            session_policy_json,
+        )
     };
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {

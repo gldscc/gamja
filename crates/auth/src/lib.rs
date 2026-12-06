@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! External OIDC identities, explicit resource mappings and one recovery-only local admin.
+//! External OIDC/SAML identities, pure role-only IAM authorization, and one recovery-only local admin.
 mod authority;
 pub mod authz;
 pub mod cache;
@@ -10,8 +10,6 @@ pub mod http;
 pub mod identity;
 pub mod local;
 pub mod oidc;
-pub mod policy;
-pub mod rbac;
 mod records;
 pub mod revocation;
 pub mod saml;
@@ -37,7 +35,6 @@ pub use file_settings::{
     RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings, WebdavAuthFileSettings,
 };
 pub use oidc::{OidcConfig, WorkloadOidcConfig};
-pub use policy::Mapping;
 pub use revocation::AUTH_REVOCATION_EPOCH_KEY;
 pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;

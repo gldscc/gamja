@@ -4,25 +4,26 @@
 use super::{ServiceAccountRecord, compile_policy_json, is_service_account_key, sa_storage_key};
 use crate::{
     Authority,
+    authz::AuthzStore,
     identity::IdentityProvider,
-    policy::Policy,
-    rbac::Policy as RbacPolicy,
     records,
     sts::{CachedServiceAccountInput, CachedSigningSession, SigningSession},
 };
-use contracts::state::{RecordLookup, StateStore};
+use contracts::{
+    authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
+    state::{RecordLookup, StateStore},
+};
 use model::{Error, Result};
 use std::sync::Arc;
 
+const DENY_ALL_POLICY_JSON: &str =
+    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
+
 struct ResolvedServiceAccount {
     record: ServiceAccountRecord,
-    mapping_policy: Option<Arc<Policy>>,
-    inline_policy: Option<Arc<Policy>>,
-}
-
-enum MappingPolicyResolution {
-    Resolved(Option<Arc<Policy>>),
-    Inactive,
+    inline_policy_json: Option<String>,
+    session_policy_json: Option<String>,
+    authz_principal: Principal,
 }
 
 impl Authority {
@@ -45,20 +46,12 @@ impl Authority {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
         let store = self.records.clone();
+        let authz_store = self.authz_store.clone();
         let access_owned = access.to_owned();
-        let active_rbac = self.active_rbac();
-        let admin_claim = self.with_external_auth(|ext| ext.admin_claim.clone());
-        let has_rbac = active_rbac.is_some();
 
         let Some(resolved) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            load_service_account_bundle(
-                store.as_ref(),
-                &storage_key,
-                &access_owned,
-                active_rbac.as_ref(),
-                admin_claim.as_ref(),
-            )
+            load_service_account_bundle(store.as_ref(), &authz_store, &storage_key, &access_owned)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))??
@@ -77,17 +70,9 @@ impl Authority {
             return Ok(None);
         }
 
-        let (policy, session_policy) = resolve_effective_policies(
-            resolved.mapping_policy,
-            resolved.inline_policy,
-            is_local,
-            has_rbac,
-        )?;
         Ok(Some(self.cache_service_account_session(
             access,
-            &resolved.record,
-            policy,
-            session_policy,
+            resolved,
             cache_epoch,
         )))
     }
@@ -95,11 +80,10 @@ impl Authority {
     fn cache_service_account_session(
         &self,
         access: &str,
-        record: &ServiceAccountRecord,
-        policy: Arc<Policy>,
-        session_policy: Option<Arc<Policy>>,
+        resolved: ResolvedServiceAccount,
         cache_epoch: u64,
     ) -> SigningSession {
+        let record = &resolved.record;
         let secret = self.derive_service_account_secret(&record.access_key, &record.secret_salt);
         let cached = Arc::new(CachedSigningSession::from_service_account(
             CachedServiceAccountInput {
@@ -109,8 +93,9 @@ impl Authority {
                 principal: format!("sa:{}", record.access_key),
                 role_arn: record.role_arn.clone().unwrap_or_default(),
                 identity: record.owner_identity.clone(),
-                policy,
-                session_policy,
+                inline_policy_json: resolved.inline_policy_json,
+                session_policy_json: resolved.session_policy_json,
+                authz_principal: Some(resolved.authz_principal),
             },
         ));
         self.sts_cache
@@ -121,39 +106,113 @@ impl Authority {
 
 fn load_service_account_bundle(
     store: &dyn StateStore,
+    authz_store: &AuthzStore,
     storage_key: &str,
     access_owned: &str,
-    active_rbac: Option<&Arc<RbacPolicy>>,
-    admin_claim: Option<&(String, String)>,
 ) -> Result<Option<ResolvedServiceAccount>> {
-    let mut resolved = None;
+    let mut record_opt = None;
     store.read_inline(&mut |lookup| {
-        let Some((record, is_local)) =
-            load_active_service_account(lookup, storage_key, access_owned)?
-        else {
-            return Ok(());
-        };
-        let MappingPolicyResolution::Resolved(mapping_policy) =
-            resolve_role_mapping_policy(lookup, &record, is_local, active_rbac, admin_claim)?
-        else {
-            return Ok(());
-        };
-        let inline_policy = compile_inline_policy(&record)?;
-        resolved = Some(ResolvedServiceAccount {
-            record,
-            mapping_policy,
-            inline_policy,
-        });
+        record_opt = load_active_service_account(lookup, storage_key, access_owned)?;
         Ok(())
     })?;
-    Ok(resolved)
+    let Some(record) = record_opt else {
+        return Ok(None);
+    };
+
+    if let Some(policy_json) = &record.policy_json {
+        compile_policy_json(policy_json)
+            .map_err(|_| Error::Corruption("invalid stored service account policy".into()))?;
+    }
+
+    if let Some(role_arn) = &record.role_arn {
+        if contracts::authz::canonical_role_key(role_arn).is_err() {
+            return Err(Error::Unauthorized);
+        }
+        let Some(role) = authz_store
+            .resolve_role_by_arn(role_arn)?
+            .filter(|r| r.enabled)
+        else {
+            return Ok(None);
+        };
+        let authz_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::RoleSession,
+            arn: format!(
+                "arn:gamja:sts::{}:assumed-role/{}/{}",
+                role.namespace, role.name, record.access_key
+            ),
+            namespace: role.namespace.clone(),
+            userid: format!("{}:{}", role.name, record.access_key),
+            role_name: Some(role.name.clone()),
+            role_session_name: Some(record.access_key.clone()),
+            source_identity: record.owner_identity.source_identity.clone(),
+            issuer: (!record.owner_identity.issuer.is_empty())
+                .then(|| record.owner_identity.issuer.clone()),
+            sub: (!record.owner_identity.subject.is_empty())
+                .then(|| record.owner_identity.subject.clone()),
+            aud: record.owner_identity.aud.clone(),
+            tags: record.owner_identity.tags.clone(),
+            transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
+            claims: crate::authz::principal_claims(&record.owner_identity),
+            auth_method: AuthMethod::SigV4,
+            expires_at: record.expires_at,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: Some(record.access_key.clone()),
+            service_account_id: Some(record.access_key.clone()),
+            peer_node_id: None,
+        })?;
+        let session_policy_json = record.policy_json.clone();
+        return Ok(Some(ResolvedServiceAccount {
+            record,
+            inline_policy_json: None,
+            session_policy_json,
+            authz_principal,
+        }));
+    }
+
+    let authz_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::StaticKey,
+        arn: format!("arn:gamja:iam::root:static/{}", record.access_key),
+        namespace: "root".to_owned(),
+        userid: record.access_key.clone(),
+        role_name: None,
+        role_session_name: Some(record.access_key.clone()),
+        source_identity: record.owner_identity.source_identity.clone(),
+        issuer: (!record.owner_identity.issuer.is_empty())
+            .then(|| record.owner_identity.issuer.clone()),
+        sub: (!record.owner_identity.subject.is_empty())
+            .then(|| record.owner_identity.subject.clone()),
+        aud: record.owner_identity.aud.clone(),
+        tags: record.owner_identity.tags.clone(),
+        transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
+        claims: crate::authz::principal_claims(&record.owner_identity),
+        auth_method: AuthMethod::SigV4,
+        expires_at: record.expires_at,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: Some(record.access_key.clone()),
+        service_account_id: Some(record.access_key.clone()),
+        peer_node_id: None,
+    })?;
+    let inline_policy_json = Some(
+        record
+            .policy_json
+            .clone()
+            .unwrap_or_else(|| DENY_ALL_POLICY_JSON.to_owned()),
+    );
+    Ok(Some(ResolvedServiceAccount {
+        record,
+        inline_policy_json,
+        session_policy_json: None,
+        authz_principal,
+    }))
 }
 
 fn load_active_service_account(
     lookup: &RecordLookup<'_>,
     storage_key: &str,
     access_owned: &str,
-) -> Result<Option<(ServiceAccountRecord, bool)>> {
+) -> Result<Option<ServiceAccountRecord>> {
     let Some(raw) = lookup(storage_key)? else {
         return Ok(None);
     };
@@ -171,8 +230,7 @@ fn load_active_service_account(
         return Ok(None);
     }
 
-    let is_local = record.owner_identity.provider == IdentityProvider::Local;
-    if is_local {
+    if record.owner_identity.provider == IdentityProvider::Local {
         let Some(admin_raw) = lookup("auth/v1/admin")? else {
             return Ok(None);
         };
@@ -181,75 +239,5 @@ fn load_active_service_account(
             return Ok(None);
         }
     }
-    Ok(Some((record, is_local)))
-}
-
-fn resolve_role_mapping_policy(
-    lookup: &RecordLookup<'_>,
-    record: &ServiceAccountRecord,
-    is_local: bool,
-    active_rbac: Option<&Arc<RbacPolicy>>,
-    admin_claim: Option<&(String, String)>,
-) -> Result<MappingPolicyResolution> {
-    let Some(role_arn) = &record.role_arn else {
-        return Ok(MappingPolicyResolution::Resolved(None));
-    };
-    if !crate::policy::valid_role(role_arn) {
-        return Err(Error::Unauthorized);
-    }
-    let Some(raw) = lookup(&crate::session::mapping_key(role_arn))? else {
-        return Ok(MappingPolicyResolution::Inactive);
-    };
-    let mapping: crate::policy::Mapping = records::decode(&raw)?;
-    let policy = mapping
-        .validated_policy()
-        .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
-    if mapping.role_arn != *role_arn {
-        return Err(Error::Corruption("permission mapping key mismatch".into()));
-    }
-    if !mapping.enabled {
-        return Ok(MappingPolicyResolution::Inactive);
-    }
-    let is_admin_owner = is_local
-        || active_rbac.is_some_and(|p| {
-            p.bind(&record.owner_identity)
-                .allows("admin", "access", "*")
-        })
-        || crate::external::matches_admin_claim(&record.owner_identity, admin_claim);
-    if !is_admin_owner && !mapping.matches(&record.owner_identity) {
-        return Ok(MappingPolicyResolution::Inactive);
-    }
-    Ok(MappingPolicyResolution::Resolved(Some(Arc::new(policy))))
-}
-
-fn compile_inline_policy(record: &ServiceAccountRecord) -> Result<Option<Arc<Policy>>> {
-    let Some(policy_json) = &record.policy_json else {
-        return Ok(None);
-    };
-    let compiled = compile_policy_json(policy_json)
-        .map_err(|_| Error::Corruption("invalid stored service account policy".into()))?;
-    Ok(Some(Arc::new(compiled)))
-}
-
-fn resolve_effective_policies(
-    mapping_policy: Option<Arc<Policy>>,
-    inline_policy: Option<Arc<Policy>>,
-    is_local: bool,
-    has_rbac: bool,
-) -> Result<(Arc<Policy>, Option<Arc<Policy>>)> {
-    match (mapping_policy, inline_policy) {
-        (Some(mp), Some(ip)) => Ok((mp, Some(ip))),
-        (Some(mp), None) => Ok((mp, None)),
-        (None, Some(ip)) => Ok((ip, None)),
-        (None, None) => {
-            let fallback = if !is_local && has_rbac {
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#
-            } else {
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#
-            };
-            let compiled = Policy::parse(fallback)
-                .map_err(|_| Error::Corruption("invalid fallback service account policy".into()))?;
-            Ok((Arc::new(compiled), None))
-        }
-    }
+    Ok(Some(record))
 }

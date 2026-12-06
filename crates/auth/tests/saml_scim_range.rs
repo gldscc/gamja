@@ -4,7 +4,7 @@ use auth::{Authority, ScimConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
     Http, Memory, NullConsole, StubFiles, TestSaml, form_body, free_addr, iso_offset, loopback_cfg,
-    rbac_policy, share,
+    seed_role, share,
 };
 use model::{Error, Result};
 use serde_json::{Value, json};
@@ -46,14 +46,32 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         max_groups: 32,
         max_tokens: 8,
     };
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups", "scim_groups"],
-        "g, groups:finance-readers, role:finance-ro\ng, scim_groups:team-share-editors, role:share-rw\np, role:finance-ro, buckets, get, finance-ledger, allow\np, role:finance-ro, objects, get, finance-ledger/2026/*, allow\np, role:finance-ro, objects, get, finance-ledger/2026/payroll/*, deny\np, role:share-rw, shares, get, dataset-team, allow\np, role:share-rw, files, *, dataset-team/*, allow",
-    ));
 
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "finance-ro",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["finance-readers"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::finance-ledger"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance-ledger/2026/payroll/*"}]}"#,
+        false,
+    );
     let server = auth.clone().serve(addr).await.unwrap();
     use transport::http_client::{HttpClient, HttpRequest};
     let cli = HttpClient::new(Default::default()).unwrap();
@@ -203,20 +221,28 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         .unwrap()
         .json()
         .unwrap();
-    let vr = &alice["viewer_range"];
-    assert!(
-        alice["provider"] == "saml"
-            && vr["scim_managed"] == true
-            && vr["spaces"]["buckets"]["targets"][0]["name"] == "finance-ledger"
-            && vr["spaces"]["files"]["targets"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
+    let alice_ck = alice["cookie"].as_str().unwrap();
+    assert!(alice["provider"] == "saml" && alice["viewer_range"].is_null());
+    assert_eq!(
+        h.get_json("/console/api/user/catalog", Some(alice_ck))
+            .await["buckets"],
+        json!(["finance-ledger"])
+    );
+    assert_eq!(
+        h.get_st("/console/api/user/catalog?bucket=secrets", Some(alice_ck))
+            .await,
+        401
+    );
+    assert_eq!(
+        h.get_json("/console/api/user/files/shares", Some(alice_ck))
+            .await["shares"],
+        json!([])
     );
 
-    let sim = h.post_json("/auth/rbac/simulate", asess, json!({"subject":"p","provider":"oidc","groups":["d"],"draft_settings":{"scopes":["groups"],"default_role":null,"policy_csv":"g, groups:d, role:d\np, role:d, buckets, get, documents, allow\np, role:d, objects, get, documents/*, allow"}})).await;
-    assert!(
-        sim["spaces"]["buckets"]["targets"][0]["name"] == "documents"
-            && sim["access_level"] == "read_only"
+    // Purged legacy RBAC/range routes fail closed (404).
+    assert_eq!(
+        h.post_st("/auth/rbac/simulate", asess, json!({})).await,
+        404
     );
 
     assert_eq!(
@@ -233,10 +259,10 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         200
     );
     assert_eq!(
-        h.get_st("/auth/range", Some(alice["cookie"].as_str().unwrap()))
-            .await,
+        h.get_st("/console/api/user/catalog", Some(alice_ck)).await,
         401
     );
+    assert_eq!(h.get_st("/auth/range", Some(alice_ck)).await, 404);
     assert_eq!(
         h.post_st("/auth/scim/tokens/revoke", asess, json!({"id":tid}))
             .await,
@@ -270,13 +296,31 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
     let mut cfg = loopback_cfg(origin, Some("super-secret-admin-pass"));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(iss, None));
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "g, groups:finance-readers, role:r\np, role:r, buckets, get, finance-ledger, allow",
-    ));
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "finance-r",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": iss,
+                        "gamja:claim/groups": ["finance-readers"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::finance-ledger"}]}"#,
+        false,
+    );
 
     let mk_a = |id: &str, sub: &str, sc: &str| {
         TestSaml::c14n_assertion(id, iss, sub, sc, &sp, &["finance-readers"])

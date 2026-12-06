@@ -7,7 +7,11 @@
     clippy::too_many_arguments,
     clippy::type_complexity
 )]
-use auth::{Authority, Config, Mapping, OidcConfig, SamlConfig, oidc::JwtAlgorithm};
+use auth::{
+    Authority, Config, OidcConfig, SamlConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    oidc::JwtAlgorithm,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -309,24 +313,84 @@ pub fn loopback_cfg(origin: &str, pw: Option<&str>) -> Config {
     cfg.providers.bootstrap_admin_password = pw.map(secret);
     cfg
 }
-pub fn rbac_policy(scopes: &[&str], csv: &str) -> Arc<auth::rbac::Policy> {
-    Arc::new(
-        auth::rbac::Policy::new(auth::rbac::Settings {
-            scopes: scopes.iter().map(|s| (*s).into()).collect(),
-            default_role: None,
-            policy_csv: csv.into(),
-        })
-        .unwrap(),
-    )
-}
-pub fn mapping(issuer: &str) -> Mapping {
-    Mapping {
-        role_arn: "arn:aws:iam::123456789012:role/storage".into(),
-        issuer: issuer.into(), subjects_any: vec![], groups_any: vec!["operators".into()], roles_any: vec![],
-        allow_any_authenticated: false, console_admin: true, enabled: true,
-        policy_json: json!({"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string(),
-        trusted_principals: vec![], external_id: None,
+pub fn seed_role(
+    auth: &Authority,
+    ns: &str,
+    name: &str,
+    trust_json: &str,
+    policy_json: &str,
+    allow_console_admin: bool,
+) {
+    let actor = ActorAuthority::root();
+    if auth.authz_store().get_namespace(ns).unwrap().is_none() {
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: ns.into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
     }
+    auth.authz_store()
+        .upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: ns.into(),
+                name: name.into(),
+                description: None,
+                trust_policy_json: trust_json.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(policy_json.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin,
+                enabled: true,
+            },
+        )
+        .unwrap();
+}
+
+pub fn seed_default_storage_role(auth: &Authority, issuer: &str, allow_console_admin: bool) {
+    let trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": {
+                "StringEquals": {
+                    "gamja:issuer": issuer,
+                    "gamja:claim/groups": ["operators"]
+                }
+            }
+        }]
+    })
+    .to_string();
+    let mut statements = vec![
+        json!({"Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::data/*"}),
+        json!({"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "*"}),
+    ];
+    if allow_console_admin {
+        statements
+            .push(json!({"Effect": "Allow", "Action": "iam:DeleteAccessKey", "Resource": "*"}));
+    }
+    let policy = json!({
+        "Version": "2012-10-17",
+        "Statement": statements
+    })
+    .to_string();
+    seed_role(
+        auth,
+        "123456789012",
+        "storage",
+        &trust,
+        &policy,
+        allow_console_admin,
+    );
 }
 pub fn share(id: &str, name: &str, ro: bool, exp: &str) -> auth::user::storage::Share {
     auth::user::storage::Share {
@@ -555,8 +619,10 @@ impl MockIdp {
         let mut oidc = OidcConfig::new(&self.issuer, "console");
         oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
         cfg.providers.oidc = Some(oidc);
-        cfg.providers.initial_mappings = vec![mapping(&self.issuer)];
         cfg
+    }
+    pub fn seed_role(&self, auth: &Authority) {
+        seed_default_storage_role(auth, &self.issuer, true);
     }
 }
 

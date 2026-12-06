@@ -212,6 +212,7 @@ impl SigV4Verifier {
                     principal.clone(),
                     action,
                     &resource,
+                    (None, None),
                     table_name,
                     ctx,
                 )
@@ -268,18 +269,12 @@ impl SigV4Verifier {
         }
 
         if let Some(principal) = session.authz_principal().cloned() {
-            if let Some(sp) = session.session_policy()
-                && !sp.allows(action, &resource)
-            {
-                return Err(DynamoError::access_denied(
-                    "caller session policy denies requested table operation",
-                ));
-            }
             authorize_via_authorizer(
                 Arc::clone(authority.authorizer()),
                 principal,
                 action,
                 &resource,
+                (session.inline_policy_json(), session.session_policy_json()),
                 table_name,
                 ctx,
             )
@@ -344,11 +339,14 @@ async fn authorize_via_authorizer(
     principal: Principal,
     action: &str,
     resource: &str,
+    policies: (Option<&str>, Option<&str>),
     table_name: Option<&str>,
     ctx: &TableAuthContext<'_>,
 ) -> Result<(), DynamoError> {
     let action_owned = action.to_owned();
     let resource_owned = resource.to_owned();
+    let inline_policy_owned = policies.0.map(str::to_owned);
+    let session_policy_owned = policies.1.map(str::to_owned);
     let source_ip = ctx.source_ip;
     let secure_transport = ctx.secure_transport;
     let leading_ctx = match (ctx.op, table_name, ctx.body, ctx.executor) {
@@ -375,6 +373,8 @@ async fn authorize_via_authorizer(
         let mut req = auth::authz::AuthzRequest::new(&action_owned, &resource_owned);
         req.source_ip = source_ip;
         req.secure_transport = secure_transport;
+        req.inline_policy_json = inline_policy_owned.as_deref();
+        req.session_policy_json = session_policy_owned.as_deref();
         req.tag_loader = Some(&loader as LazyTagLoader<'_>);
         authorizer.authorize(&principal, &req)
     })

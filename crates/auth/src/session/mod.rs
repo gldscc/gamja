@@ -1,13 +1,7 @@
 //! Durable, signed console sessions and browser-bound one-use OIDC flows.
 mod access;
 
-use crate::{
-    Authority,
-    identity::Identity,
-    policy::Mapping,
-    rbac::range::ViewerRange,
-    records::{self, Kind},
-};
+use crate::{Authority, identity::Identity, records::Kind};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -35,7 +29,7 @@ pub struct ConsoleSession {
     pub principal: String,
     pub provider: String,
     pub role: Option<String>,
-    pub viewer_range: Option<ViewerRange>,
+    pub viewer_range: Option<serde_json::Value>,
     pub cookie: String,
     pub csrf_token: String,
     pub expires_at: u64,
@@ -54,99 +48,12 @@ pub(crate) struct Flow {
 }
 const SESSIONS: &str = "auth/v1/session/";
 pub(crate) const FLOWS: &str = "auth/v1/flow/";
-pub(crate) fn mapping_key(role: &str) -> String {
-    format!(
-        "auth/v1/mapping/{}",
-        URL_SAFE_NO_PAD.encode(crate::digest(role.as_bytes()))
-    )
-}
 impl Authority {
-    pub(crate) async fn mapping(&self, role: &str) -> Result<Option<Mapping>> {
-        if !crate::policy::valid_role(role) {
-            return Err(Error::Unauthorized);
-        }
-        let value = self
-            .json::<Mapping>(mapping_key(role))
-            .await?
-            .map(|(value, _)| value);
-        if let Some(value) = &value {
-            value
-                .validate()
-                .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
-            if value.role_arn != role {
-                return Err(Error::Corruption("permission mapping key mismatch".into()));
-            }
-        }
-        Ok(value)
-    }
-    pub(crate) async fn save_mapping_inner(&self, mapping: Mapping, initial: bool) -> Result<()> {
-        mapping.validate()?;
-        if !self.with_external_auth(|ext| ext.has_configured_oidc_issuer(&mapping.issuer)) {
-            return Err(Error::InvalidArgument(
-                "mapping issuer must match configured OIDC issuer".into(),
-            ));
-        }
-        let role_arn = mapping.role_arn.clone();
-        let key = mapping_key(&role_arn);
-        if let Some((_, raw)) = self.json::<Mapping>(key.clone()).await? {
-            if initial {
-                return Ok(());
-            }
-            self.apply(vec![contracts::StateMutation {
-                key,
-                condition: contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw)),
-                value: Some(records::encode(&mapping)?),
-            }])
-            .await?;
-            self.bump_revocation_epoch_for_role(&role_arn).await?;
-            return Ok(());
-        }
-        self.create_counted(Kind::Mapping, key, &mapping, 64)
-            .await?;
-        if initial {
-            self.sts_cache.invalidate_role(&role_arn);
-        } else {
-            self.bump_revocation_epoch_for_role(&role_arn).await?;
-        }
-        Ok(())
-    }
-    pub async fn upsert_mapping(&self, cookie: &str, csrf: &str, mapping: Mapping) -> Result<()> {
-        let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", &mapping.role_arn)
-            .await?;
-        self.save_mapping_inner(mapping, false).await
-    }
-    pub async fn update_rbac(
-        &self,
-        cookie: &str,
-        csrf: &str,
-        settings: crate::rbac::Settings,
-    ) -> Result<String> {
-        let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", "policy")
-            .await?;
-        let policy = std::sync::Arc::new(crate::rbac::Policy::new(settings.clone())?);
-        let revision = policy.revision().to_owned();
-        let key = "auth/v1/rbac/policy".to_owned();
-        let encoded = records::encode(&settings)?;
-        let condition =
-            if let Some((_, raw)) = self.json::<crate::rbac::Settings>(key.clone()).await? {
-                contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw))
-            } else {
-                contracts::StateCondition::Missing
-            };
-        self.apply(vec![contracts::StateMutation {
-            key,
-            condition,
-            value: Some(encoded),
-        }])
-        .await?;
-        self.rbac_runtime.store(Some(policy));
-        self.bump_revocation_epoch_async().await?;
-        Ok(revision)
-    }
     pub(crate) async fn create_session(&self, principal: Principal) -> Result<ConsoleSession> {
-        let (access, range) = self.principal_access_with_range(&principal).await?;
+        let (access, identity_opt) = self.principal_access_with_identity(&principal).await?;
+        let provider = identity_opt
+            .as_ref()
+            .map_or_else(|| "local".to_owned(), |id| id.provider.as_str().to_owned());
         let id = crate::random(32)?;
         let expires = crate::now()?
             .checked_add(self.config.limits.session_ttl.as_secs())
@@ -170,9 +77,9 @@ impl Authority {
             is_admin: access.is_admin,
             permissions_revision: access.revision.clone(),
             principal: access.principal,
-            provider: range.provider.clone(),
+            provider,
             role: access.role,
-            viewer_range: Some(range),
+            viewer_range: None,
             cookie: format!("{payload}.{signature}"),
             csrf_token: csrf,
             expires_at: expires,
@@ -313,42 +220,17 @@ impl Authority {
             )
             .await?;
         let (identity, _) = self.verify_external(&token, Some(&flow.nonce)).await?;
-        if self.has_rbac() {
+        if let Some(role) = self
+            .resolve_role_for_external_identity(
+                &identity,
+                contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            )
+            .await?
+        {
             return self
                 .create_session(Principal::External {
                     identity: Box::new(identity),
-                    role_arn: "oidc:rbac".into(),
-                })
-                .await;
-        }
-        if crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref()) {
-            return self
-                .create_session(Principal::External {
-                    identity: Box::new(identity),
-                    role_arn: "oidc:admin_claim".into(),
-                })
-                .await;
-        }
-        let page = self.list("auth/v1/mapping/", None, 64).await?;
-        let mut selected: Option<Mapping> = None;
-        for key in page.keys {
-            let (mapping, _) = self
-                .json::<Mapping>(key)
-                .await?
-                .ok_or(Error::Unauthorized)?;
-            if mapping.matches(&identity)
-                && selected
-                    .as_ref()
-                    .is_none_or(|old| mapping.console_admin && !old.console_admin)
-            {
-                selected = Some(mapping);
-            }
-        }
-        if let Some(mapping) = selected {
-            return self
-                .create_session(Principal::External {
-                    identity: Box::new(identity),
-                    role_arn: mapping.role_arn,
+                    role_arn: role.arn(),
                 })
                 .await;
         }

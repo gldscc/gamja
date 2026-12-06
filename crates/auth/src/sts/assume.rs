@@ -7,12 +7,13 @@ use crate::{
     Authority,
     authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
     identity::{Identity, IdentityProvider},
-    policy::{Policy, ct_eq, valid_role},
     sigv4::{SigV4Request, SigV4Verifier},
 };
-use contracts::authz::format_assumed_role_user_arn;
+use contracts::authz::{
+    PolicyKind, canonical_role_key, compile_policy, format_assumed_role_user_arn,
+};
 use http::HeaderMap;
-use model::{Error, Result};
+use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
 
 const STS_SIGV4_REGION: &str = "us-east-1";
@@ -71,13 +72,13 @@ impl Authority {
             .authenticate_sts_caller_at(request, contracts::iam_actions::sts::ASSUME_ROLE, now_secs)
             .await?;
 
-        if !valid_role(params.role_arn) {
+        if canonical_role_key(params.role_arn).is_err() {
             return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
         }
         validate_session_name(params.role_session_name)?;
 
         if let Some(policy_json) = params.policy_json {
-            Policy::parse_session_policy(policy_json)?;
+            compile_policy(policy_json, PolicyKind::Session)?;
         }
         if let Some(ext) = params.external_id
             && (ext.is_empty() || ext.len() > 1224 || ext.chars().any(char::is_control))
@@ -88,96 +89,17 @@ impl Authority {
         if caller.chain_depth >= MAX_ROLE_CHAIN_DEPTH {
             return Err(Error::Unauthorized);
         }
-        let next_depth = caller.chain_depth + 1;
 
         if !caller.allows(contracts::iam_actions::sts::ASSUME_ROLE, params.role_arn)? {
             return Err(Error::Unauthorized);
         }
 
-        if let Some(role) = self.authz_store.resolve_role_by_arn(params.role_arn)? {
-            return self
-                .assume_role_sigv4_authz(&caller_access_key, &caller, params, now_secs, role)
-                .await;
-        }
-        if !params.tags.is_empty()
-            || !params.transitive_tag_keys.is_empty()
-            || params.source_identity.is_some()
-        {
-            return Err(Error::Unauthorized);
-        }
-
-        let max_ttl = self.config.limits.credential_max_ttl.as_secs().min(3600);
-        let duration_seconds = params.duration_seconds.unwrap_or(max_ttl);
-        if !(900..=3600).contains(&duration_seconds) || duration_seconds > max_ttl {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
-
-        let mapping = self
-            .mapping(params.role_arn)
-            .await?
-            .filter(|m| m.enabled)
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(params.role_arn)?
             .ok_or(Error::Unauthorized)?;
-
-        let caller_arn = caller.caller_arn();
-        let caller_account_root = (!caller.account_id.is_empty())
-            .then(|| format!("arn:aws:iam::{}:root", caller.account_id));
-        let mut caller_principals = vec![
-            caller.credential.principal.clone(),
-            caller_arn,
-            caller_access_key,
-        ];
-        if !caller.role_arn.is_empty() {
-            caller_principals.push(caller.role_arn.clone());
-        }
-        if let Some(root) = caller_account_root {
-            caller_principals.push(root);
-        }
-        let principal_refs: Vec<&str> = caller_principals.iter().map(String::as_str).collect();
-        if !mapping.trusts_principal(&principal_refs)
-            || !mapping.verify_external_id(params.external_id)
-        {
-            return Err(Error::Unauthorized);
-        }
-
-        let identity = caller
-            .identity
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| Identity {
-                provider: IdentityProvider::Local,
-                issuer: mapping.issuer.clone(),
-                subject: caller.user_id.chars().take(256).collect::<String>(),
-                ..Identity::default()
-            });
-
-        let expires = now_secs
-            .checked_add(duration_seconds)
-            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
-        let credentials = self
-            .persist_issued_credentials(Issued {
-                identity,
-                role_arn: mapping.role_arn.clone(),
-                session_name: params.role_session_name.to_owned(),
-                expires,
-                revoked: false,
-                inline_policy_json: None,
-                session_policy_json: params.policy_json.map(str::to_owned),
-                chain_depth: next_depth,
-                assumed_via_sts: true,
-                caller_principals,
-                revocation_epoch: None,
-            })
-            .await?;
-
-        let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
-        let assumed_role_arn = build_assumed_role_arn(&mapping.role_arn, params.role_session_name);
-        Ok(AssumedRoleCredentials {
-            credentials,
-            assumed_role_id,
-            assumed_role_arn,
-        })
+        self.assume_role_sigv4_authz(&caller_access_key, &caller, params, now_secs, role)
+            .await
     }
 
     async fn assume_role_sigv4_authz(
@@ -342,7 +264,7 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         match (session.credential.session_token.as_deref(), supplied_token) {
-            (Some(expected), Some(actual)) if ct_eq(expected, actual) => {}
+            (Some(expected), Some(actual)) if ct_eq(expected.as_bytes(), actual.as_bytes()) => {}
             (None, None) => {}
             _ => return Err(Error::Unauthorized),
         }
@@ -415,40 +337,54 @@ fn single_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Opti
 mod tests {
     use super::*;
     use crate::{
-        Mapping,
-        rbac::{Policy as RbacPolicy, Settings as RbacSettings},
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         records,
-        session::Principal,
         sigv4::{SigV4Credentials, sha256_hex, sign_v4},
         sts::{CachedSigningSession, key as sts_key},
-        test_support::{
-            MemState, MockOidcIdp, loopback_cfg, make_mapping, signed_sts_headers, xml_tag,
-        },
+        test_support::{MemState, MockOidcIdp, loopback_cfg, signed_sts_headers, xml_tag},
     };
     use contracts::{StateStore, security_shield::QuarantinedPrincipal};
     use serde_json::json;
     use std::{net::SocketAddr, sync::Arc, time::Instant};
 
-    const ENTRY: &str = "arn:aws:iam::123456789012:role/entry-app";
-    const HOP1: &str = "arn:aws:iam::123456789012:role/hop-one";
-    const HOP2: &str = "arn:aws:iam::123456789012:role/hop-two";
-    const HOP3: &str = "arn:aws:iam::123456789012:role/hop-three";
-    const DATA: &str = "arn:aws:iam::123456789012:role/multi-service";
+    const ENTRY: &str = "arn:gamja:iam::root:role/entry-app";
+    const HOP1: &str = "arn:gamja:iam::root:role/hop-one";
+    const HOP2: &str = "arn:gamja:iam::root:role/hop-two";
+    const HOP3: &str = "arn:gamja:iam::root:role/hop-three";
+    const DATA: &str = "arn:gamja:iam::root:role/multi-service";
 
-    fn rmap(
-        iss: &str,
-        role: &str,
-        subs: &[&str],
-        tr: &[&str],
-        ext: Option<&str>,
-        pol: &str,
-    ) -> Mapping {
-        let mut m = make_mapping(role, pol);
-        (m.issuer, m.allow_any_authenticated, m.external_id) =
-            (iss.into(), false, ext.map(Into::into));
-        m.subjects_any = subs.iter().map(|s| (*s).into()).collect();
-        m.trusted_principals = tr.iter().map(|s| (*s).into()).collect();
-        m
+    fn seed_role(auth: &Authority, name: &str, trust_policy_json: &str, inline_policy_json: &str) {
+        let actor = ActorAuthority::root();
+        if auth.authz_store().get_namespace("root").unwrap().is_none() {
+            auth.authz_store()
+                .upsert_namespace(
+                    &actor,
+                    UpsertNamespaceInput {
+                        namespace: "root".into(),
+                        display_name: None,
+                        description: None,
+                        boundary_policy_json: None,
+                    },
+                )
+                .unwrap();
+        }
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: name.into(),
+                    description: None,
+                    trust_policy_json: trust_policy_json.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(inline_policy_json.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
     }
 
     struct Sts(transport::http_client::HttpClient, SocketAddr);
@@ -540,47 +476,33 @@ mod tests {
     #[tokio::test]
     async fn http_sts_assumerole_chaining_session_policy_external_id_quarantine_and_caller_id() {
         let idp = MockOidcIdp::start().await;
-        let hop1 = rmap(
-            &idp.issuer,
-            HOP1,
-            &[],
-            &[ENTRY],
-            Some("ext-123"),
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"*"}]}"#,
-        );
         let mut cfg = loopback_cfg();
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         cfg.providers.oidc = Some(idp.oidc_config());
-        cfg.providers.initial_mappings = vec![
-            rmap(
-                &idp.issuer,
-                ENTRY,
-                &["alice"],
-                &[],
-                None,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
-            ),
-            hop1.clone(),
-            rmap(
-                &idp.issuer,
-                HOP2,
-                &[],
-                &["arn:aws:sts::123456789012:assumed-role/hop-one/*"],
-                None,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}"#,
-            ),
-            rmap(
-                &idp.issuer,
-                HOP3,
-                &[],
-                &[],
-                None,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
-            ),
-        ];
         let store = Arc::new(MemState::default());
         let auth = Authority::new(store.clone(), cfg).await.unwrap();
+        seed_role(
+            &auth,
+            "entry-app",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"alice"}}}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
+        );
+        let hop1_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/entry-app/*"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"ext-123"}}}]}"#;
+        let hop1_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"*"}]}"#;
+        seed_role(&auth, "hop-one", hop1_trust, hop1_pol);
+        seed_role(
+            &auth,
+            "hop-two",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/hop-one/*"},"Action":"sts:AssumeRole"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}"#,
+        );
+        seed_role(
+            &auth,
+            "hop-three",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
+        );
         let srv = auth
             .clone()
             .serve("127.0.0.1:0".parse().unwrap())
@@ -660,8 +582,8 @@ mod tests {
                 xml_tag(gxml, "UserId").as_deref()
             ),
             (
-                Some("123456789012"),
-                Some("arn:aws:sts::123456789012:assumed-role/entry-app/web-entry"),
+                Some("root"),
+                Some("arn:gamja:sts::root:assumed-role/entry-app/web-entry"),
                 Some(format!("{ak0}:web-entry").as_str())
             )
         );
@@ -672,7 +594,7 @@ mod tests {
             (HOP1, &[("ExternalId", "wrong")][..], 403),
             (
                 HOP1,
-                &[("ExternalId", "ext-123"), ("DurationSeconds", "3601")][..],
+                &[("ExternalId", "ext-123"), ("DurationSeconds", "43201")][..],
                 400,
             ),
             (HOP2, &[][..], 403),
@@ -698,7 +620,7 @@ mod tests {
         let h1x = h1.text().unwrap();
         assert_eq!(
             xml_tag(h1x, "Arn").as_deref(),
-            Some("arn:aws:sts::123456789012:assumed-role/hop-one/hop1-sess")
+            Some("arn:gamja:sts::root:assumed-role/hop-one/hop1-sess")
         );
         let (ak1, sk1, tok1) = parse_creds(h1x);
         let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
@@ -755,7 +677,7 @@ mod tests {
                 && sts.gci("/sts", c1).await.status == 200
         );
 
-        // 6. Expiry rejects GetCallerIdentity; removing trusted_principals revokes hop1.
+        // 6. Expiry rejects GetCallerIdentity; disabling role revokes hop1.
         let k2 = sts_key(&ak2).unwrap();
         let mut issued2: Issued = records::decode(&store.load(&k2).unwrap().unwrap()).unwrap();
         issued2.expires = crate::now().unwrap().saturating_sub(1);
@@ -765,46 +687,48 @@ mod tests {
         auth.sts_cache.invalidate_access(&ak2);
         assert_eq!(sts.gci("/sts", c2).await.status, 403);
 
-        let admin = auth.create_session(Principal::LocalAdmin).await.unwrap();
-        let mut upd = hop1;
-        upd.trusted_principals = vec!["arn:aws:iam::123456789012:role/other".into()];
-        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, upd)
-            .await
+        auth.authz_store()
+            .upsert_role(
+                &ActorAuthority::root(),
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "hop-one".into(),
+                    description: None,
+                    trust_policy_json: hop1_trust.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(hop1_pol.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: false,
+                },
+            )
             .unwrap();
+        auth.sts_cache.invalidate_role(HOP1);
         assert!(auth.signing_session(&ak1).await.unwrap().is_none());
         srv.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn dynamodb_vector_rbac_intersection_and_static_session_caller_id() {
+    async fn dynamodb_vector_role_intersection_and_static_session_caller_id() {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
         cfg.providers.oidc = Some(idp.oidc_config());
-        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
-            scopes: vec!["groups".into()], default_role: None,
-            policy_csv: "g, groups:devs, role:data\np, role:data, tables, get, orders_*, allow\np, role:data, tables, put, orders_pub, allow\np, role:data, tables, get, orders_secret, deny\np, role:data, vectors, get, docs_*, allow\np, role:data, credentials, create, arn:aws:iam::123456789012:role/multi-service, allow".into(),
-        }).unwrap()));
-        cfg.providers.initial_mappings = vec![
-            rmap(
-                &idp.issuer,
-                ENTRY,
-                &["alice"],
-                &[],
-                None,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
-            ),
-            rmap(
-                &idp.issuer,
-                DATA,
-                &["alice"],
-                &[ENTRY],
-                None,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","s3:GetObject"],"Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"arn:aws:dynamodb:*:*:table/locked"}]}"#,
-            ),
-        ];
         let auth = Authority::new(Arc::new(MemState::default()), cfg)
             .await
             .unwrap();
+        seed_role(
+            &auth,
+            "entry-app",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"alice"}}}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
+        );
+        seed_role(
+            &auth,
+            "multi-service",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/entry-app/*"},"Action":"sts:AssumeRole"}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","s3:GetObject"],"Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"arn:aws:dynamodb:*:*:table/locked"}]}"#,
+        );
         let entry = auth
             .assume_role_with_web_identity(&idp.sign_jwt("alice", &["devs"]), ENTRY, "e1", 900)
             .await
@@ -869,12 +793,12 @@ mod tests {
             (
                 ddb_actions::GET_ITEM,
                 "arn:aws:dynamodb:us-east-1:0:table/orders_secret",
-                false,
+                true,
             ),
             (
                 vec_actions::COMPACT_VECTORS,
                 "arn:aws:gamjavector:us-east-1:0:index/docs_main",
-                false,
+                true,
             ),
             (s3_actions::GET_OBJECT, "arn:aws:s3:::bucket/obj", false),
         ] {
@@ -887,8 +811,8 @@ mod tests {
         );
         auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
             secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("sa:{sak}"),
-            policy: Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#).unwrap()),
-            session_policy: None, session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
+            inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
+            session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
             account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
         let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";

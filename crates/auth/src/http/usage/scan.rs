@@ -58,7 +58,7 @@ pub(super) fn scan_share_filtered(
     share_id: &str,
 ) -> (Option<u64>, Option<u64>, bool, Option<u64>) {
     let mut queue = VecDeque::new();
-    if !access.resource("files", "list", &format!("{share_id}/")) {
+    if !access.allows_share("list", share_id, "") {
         return (Some(0), Some(0), false, None);
     }
     queue.push_back(String::new());
@@ -92,14 +92,14 @@ pub(super) fn scan_share_filtered(
                     format!("{dir_path}/{}", node.name)
                 };
                 if node.kind == "directory" {
-                    if access.resource("files", "list", &format!("{share_id}/{rel}/")) {
+                    if access.allows_share("list", share_id, &format!("{rel}/")) {
                         if dirs_visited + queue.len() < MAX_SHARE_SCAN_DIRS {
                             queue.push_back(rel);
                         } else {
                             truncated = true;
                         }
                     }
-                } else if access.resource("files", "get", &format!("{share_id}/{rel}")) {
+                } else if access.allows_share("get", share_id, &rel) {
                     logical_bytes = logical_bytes.saturating_add(node.size);
                     item_count = item_count.saturating_add(1);
                     if node.modified_unix_seconds > 0 {

@@ -328,7 +328,7 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        self.require_admin_rbac(cookie, csrf, "system", "get", "placement")
+        self.require_console_action(cookie, Some(csrf), "cluster:Topology", "*")
             .await?;
         let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let value = console
@@ -347,7 +347,9 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        self.require_admin(cookie, Some(csrf)).await?;
+        let (_, access) = self
+            .require_console_action(cookie, Some(csrf), "cluster:Snapshot", "*")
+            .await?;
         let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 4096 {
@@ -355,30 +357,24 @@ impl Authority {
                 "management request exceeds4KiB".into(),
             ));
         }
-        if self.has_rbac() {
-            let access = self.session_access(cookie, Some(csrf)).await?;
-            let request: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid operation request".into()))?;
-            let group =
-                self.config
-                    .providers
-                    .console_group
-                    .as_deref()
-                    .ok_or(Error::InvalidArgument(
-                        "console group binding required for RBAC".into(),
-                    ))?;
-            let command = &request["command"];
-            let (resource, action, object) = crate::rbac::operation(
-                command["operation"].as_str().unwrap_or(""),
-                group,
-                command["device"].as_u64(),
-            )
-            .ok_or(Error::InvalidArgument(
-                "unknown operation permission".into(),
-            ))?;
-            if !access.resource(resource, action, &object) {
-                return Err(Error::Unauthorized);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::InvalidArgument("invalid operation request".into()))?;
+        let op_name = parsed["command"]["operation"].as_str().unwrap_or("");
+        let (action, resource) = match op_name {
+            "drain" => ("nodes:Drain", "arn:gamja:nodes:::node/*"),
+            "approve" | "join" => ("nodes:Enroll", "arn:gamja:nodes:::node/*"),
+            "grow" | "add" => ("devices:Add", "arn:gamja:devices:::device/*"),
+            "replace" => ("devices:Replace", "arn:gamja:devices:::device/*"),
+            "remove" => ("devices:Remove", "arn:gamja:devices:::device/*"),
+            "format" => ("devices:Format", "arn:gamja:devices:::device/*"),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unknown operation permission".into(),
+                ));
             }
+        };
+        if !access.allows(action, resource) {
+            return Err(Error::Unauthorized);
         }
         let value = console.command(bytes.to_vec()).await?;
         let mut response = json_no_store_response(value, 4096, "management reply exceeds4KiB")?;
@@ -397,7 +393,9 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        let (session_id, access) = self.admin_context(cookie, Some(csrf)).await?;
+        let (session_id, access) = self
+            .require_console_action(cookie, Some(csrf), "cluster:Snapshot", "*")
+            .await?;
         let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 16 * 1024 {
@@ -405,21 +403,14 @@ impl Authority {
                 "admin op request exceeds 16 KiB".into(),
             ));
         }
-        if self.has_rbac() {
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid admin op request JSON".into()))?;
-            let op = &parsed["op"];
-            let action_name = op["action"].as_str().unwrap_or("");
-            let target = op["target_node_id"]
-                .as_str()
-                .or_else(|| op["token_id"].as_str())
-                .or(self.config.providers.console_group.as_deref())
-                .unwrap_or("*");
-            let (resource, action, object) = crate::rbac::operation(action_name, target, None)
-                .ok_or(Error::InvalidArgument("unknown admin operation".into()))?;
-            if !access.resource(resource, action, &object) {
-                return Err(Error::Unauthorized);
-            }
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::InvalidArgument("invalid admin op request JSON".into()))?;
+        let op: contracts::ops::ConsoleAdminOp = serde_json::from_value(parsed["op"].clone())
+            .map_err(|_| Error::InvalidArgument("unknown admin operation".into()))?;
+        let (action, _) = op.requirement();
+        let resource = op.resource_arn();
+        if !access.allows(action, &resource) {
+            return Err(Error::Unauthorized);
         }
         let reply = if path == "/console/api/admin/ops/preview" {
             console

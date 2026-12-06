@@ -298,7 +298,7 @@ impl S3GatewayNode {
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
         let sync_pool = pool.clone();
-        let sync_quarantine = Arc::clone(&pipeline.quarantine);
+        let quarantine_state = Arc::clone(&pipeline.quarantine);
         let sync_authority = authority.clone();
         let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
             COMPONENT,
@@ -311,7 +311,7 @@ impl S3GatewayNode {
                     &sync_pool,
                     |records| {
                         apply_quarantine_targets(
-                            &sync_quarantine,
+                            &quarantine_state,
                             sync_authority.as_deref(),
                             records,
                         )
@@ -418,9 +418,12 @@ impl S3GatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
-            self.replace_quarantine_list(records)
-        })
+        gateway_kit::security::sync_security_state(
+            boot.agent_pool(),
+            |records| self.replace_quarantine_list(records),
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
     pub(crate) fn exit_future(

@@ -112,7 +112,7 @@ impl Authority {
         console: &dyn ConsoleUi,
         cookie: &str,
     ) -> Result<Response<Full<Bytes>>> {
-        self.require_console_rbac(cookie, "system", "get", "status")
+        self.require_console_action(cookie, None, "cluster:Snapshot", "*")
             .await?;
         let bytes = console.cluster_snapshot().await?;
         json_no_store_response(bytes, 256 * 1024, "cluster snapshot exceeds 256 KiB")
@@ -124,9 +124,7 @@ impl Authority {
         query: &str,
         cookie: &str,
     ) -> Result<Response<Full<Bytes>>> {
-        let (resource, action, object) =
-            crate::rbac::operation("audit_list", "*", None).ok_or(Error::Unauthorized)?;
-        self.require_console_rbac(cookie, resource, action, &object)
+        self.require_console_action(cookie, None, "audit:List", "*")
             .await?;
         let params = super::form(query.as_bytes())?;
         let after_seq = params
@@ -153,66 +151,11 @@ impl Authority {
         console: &dyn ConsoleUi,
         cookie: &str,
     ) -> Result<Response<Full<Bytes>>> {
-        self.require_console_rbac(cookie, "system", "get", "status")
+        self.require_console_action(cookie, None, "cluster:Snapshot", "*")
             .await?;
-        let mut bytes = console.snapshot().await?;
-        if self.has_rbac() {
-            let access = self.session_access(cookie, None).await?;
-            bytes = filter_snapshot_rbac(&access, bytes)?;
-        }
+        let bytes = console.snapshot().await?;
         json_no_store_response(bytes, 64 * 1024, "console snapshot exceeds64KiB")
     }
-}
-
-fn filter_snapshot_rbac(access: &crate::user::Access, bytes: Vec<u8>) -> Result<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::Corruption("invalid console snapshot".into()))?;
-    let group = value["volume"]["id"].as_str().unwrap_or("").to_owned();
-    if let Some(devices) = value["devices"].as_array_mut() {
-        devices.retain(|d| {
-            d["id"]
-                .as_u64()
-                .is_some_and(|id| access.resource("devices", "get", &format!("{group}/{id}")))
-        });
-    }
-    let ids: Vec<_> = value["devices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|d| d["id"].as_u64())
-        .collect();
-    if let Some(capabilities) = value["management"].as_array_mut() {
-        capabilities.retain(|name| {
-            let Some(name) = name.as_str() else {
-                return false;
-            };
-            if matches!(name, "grow" | "replace" | "remove") {
-                ids.iter().any(|id| {
-                    crate::rbac::operation(name, &group, Some(*id))
-                        .is_some_and(|(r, a, o)| access.resource(r, a, &o))
-                })
-            } else {
-                crate::rbac::operation(name, &group, None)
-                    .is_some_and(|(r, a, o)| access.resource(r, a, &o))
-            }
-        });
-    }
-    if !access.resource("system", "get", "operations") {
-        value["jobs"] = serde_json::json!([]);
-    }
-    if !value["management"]
-        .as_array()
-        .is_some_and(|names| names.iter().any(|n| n == "join" || n == "replace"))
-    {
-        value["candidates"] = serde_json::json!([]);
-        value["candidate_states"] = serde_json::json!([]);
-        if !crate::rbac::operation("join", &group, None)
-            .is_some_and(|(r, a, o)| access.resource(r, a, &o))
-        {
-            value["unapproved_devices"] = serde_json::json!([]);
-        }
-    }
-    serde_json::to_vec(&value).map_err(Error::backend)
 }
 
 fn console_asset_response(

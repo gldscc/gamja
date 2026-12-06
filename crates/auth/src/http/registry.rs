@@ -44,11 +44,8 @@ impl Access {
     fn allows(&self, action: &str, repo: &str, enabled: bool) -> bool {
         enabled
             && (self.identity.is_none()
-                || self
-                    .policy
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.allows("registry", action, repo)))
+                || self.policy.registry_only
+                || self.policy.allows_registry(action, repo))
     }
 }
 impl Authority {
@@ -375,18 +372,11 @@ struct RegistryCaps {
 
 impl RegistryCaps {
     fn from_access(access: &Access, grants: &Grants, repo: &str, endpoint: Option<String>) -> Self {
+        let target = if repo.is_empty() { "*" } else { repo };
         let can_catalog = access.allows("catalog", "*", grants.catalog);
-        let can_connect = access.policy.rbac.as_ref().is_none_or(|rbac| {
-            (grants.any_pull && rbac.can_attempt("registry", "pull"))
-                || (grants.any_push && rbac.can_attempt("registry", "push"))
-        }) && (grants.any_pull || grants.any_push);
-        let can_create = grants.any_push
-            && (access.identity.is_none()
-                || access
-                    .policy
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.could_allow("registry", "push")));
+        let can_connect = access.allows("pull", target, grants.any_pull)
+            || access.allows("push", target, grants.any_push);
+        let can_create = access.allows("push", target, grants.any_push);
         Self {
             repo: repo.to_owned(),
             endpoint,

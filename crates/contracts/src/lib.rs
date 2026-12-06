@@ -32,8 +32,6 @@ pub mod files;
 pub mod frames;
 pub mod headers;
 pub mod iam_actions;
-#[cfg(feature = "control")]
-pub mod iam_policy;
 #[cfg(feature = "object")]
 mod local;
 #[cfg(feature = "object")]
@@ -92,7 +90,7 @@ pub use branch::{
 pub use projection::PROJECTION_STATE_NS;
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;
-pub use secret::{REDACTED, SecretString, ct_eq};
+pub use secret::{REDACTED, SecretString};
 #[cfg(feature = "control")]
 pub use security_shield::{
     QUARANTINED_MSG, QuarantineTarget, QuarantinedPrincipal, RANSOMWARE_EVENT,
