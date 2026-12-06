@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use auth::{
-    Authority, Config, ExternalAuthState, Mapping, OidcConfig, OriginAuthFileSettings,
-    WorkloadOidcConfig, oidc::JwtAlgorithm,
+    Authority, Config, ExternalAuthState, OidcConfig, OriginAuthFileSettings, WorkloadOidcConfig,
+    oidc::JwtAlgorithm,
 };
 use common::{
-    Memory, MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, now_secs, rbac_policy, sign_ec,
+    Memory, MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, now_secs, seed_role, sign_ec,
     sign_eddsa,
 };
 use ed25519_dalek::SigningKey;
@@ -97,19 +97,30 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         WorkloadOidcConfig::new("k8s-prod", &k8s2.issuer, vec!["sts.gamja.internal".into()]),
         sh_wl,
     ];
-    let rbac = rbac_policy(
-        &["groups", "k8s_namespace", "k8s_service_account"],
-        "g, k8s_namespace:prod-apps, role:wl\np, role:wl, objects, get, *, allow",
-    );
-    cfg.providers.rbac = Some(rbac.clone());
-    cfg.providers.initial_mappings = vec![Mapping {
-        role_arn: "arn:aws:iam::123456789012:role/k8s-pay".into(), issuer: k8s2.issuer.clone(),
-        subjects_any: vec!["system:serviceaccount:prod-apps:pay".into()], groups_any: vec![], roles_any: vec![],
-        allow_any_authenticated: false, console_admin: false, enabled: true,
-        policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::pay/*"}]}"#.into(),
-        trusted_principals: vec![], external_id: None,
-    }];
     let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    seed_role(
+        &auth,
+        "123456789012",
+        "k8s-pay",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": k8s2.issuer,
+                        "gamja:sub": "system:serviceaccount:prod-apps:pay",
+                        "gamja:claim/k8s_namespace": "prod-apps"
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::pay/*"}]}"#,
+        false,
+    );
 
     let sso_id = auth.verify_identity(&sign_eddsa(&sso_key, "sso-kid", &json!({"iss":sso_idp.issuer,"sub":"alice","aud":"gamja-console","iat":now-5,"exp":now+600,"email":"a@e.io","email_verified":true}))).await?;
     assert!(sso_id.subject == "alice" && !sso_id.claims.contains_key("k8s_namespace"));
@@ -132,17 +143,24 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
             &vec!["p0".into()]
         )
     );
-    assert!(rbac.bind(&kid).allows("objects", "get", "x"));
-    assert!(
-        auth.assume_role_with_web_identity(
+    let k8s_creds = auth
+        .assume_role_with_web_identity(
             &k8s_tok,
             "arn:aws:iam::123456789012:role/k8s-pay",
             "pod-s",
-            900
+            900,
         )
-        .await?
-        .access_key_id
-        .starts_with("GJAS")
+        .await?;
+    assert!(
+        k8s_creds.access_key_id.starts_with("GJAS")
+            && auth
+                .authorize(
+                    &k8s_creds.access_key_id,
+                    Some(&k8s_creds.session_token),
+                    "s3:GetObject",
+                    "arn:aws:s3:::pay/x",
+                )
+                .await?
     );
     let e384 = auth.verify_identity(&sign_ec(true, &es384_der, "es384-kid", &json!({"iss":sso_idp.issuer,"sub":"system:serviceaccount:sh:r","aud":"sts.gamja.internal","iat":now-5,"exp":now+600,"kubernetes.io":{"namespace":"sh","serviceaccount":{"name":"r"}}}))).await?;
     assert_eq!(e384.claims["k8s_namespace"], vec!["sh"]);
@@ -338,7 +356,6 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         oidc: None,
         saml: None,
         scim: auth::ScimConfig::new(),
-        admin_claim: None,
         workload_oidc: settings.to_auth_config()?.providers.workload_oidc,
     })
     .await?;

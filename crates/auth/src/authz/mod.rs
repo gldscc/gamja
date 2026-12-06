@@ -19,6 +19,7 @@ pub use bootstrap::{
 };
 pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
 pub use denial::{DenialEmitter, DenialEventSink};
+pub(crate) use http::ops::{build_session_principal, principal_claims};
 pub use store::{
     AUTHZ_EPOCH_KEY, AUTHZ_NS_COUNT_KEY, AuthzStore, decode_authz_epoch, verify_no_legacy_rbac_keys,
 };

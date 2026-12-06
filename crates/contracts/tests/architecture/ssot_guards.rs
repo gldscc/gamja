@@ -2246,3 +2246,190 @@ fn a13_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_t
         "unexpected agent branch hits: {agent_hits:?}"
     );
 }
+
+const WP3C_ADMIN_CLAIM_WIRE_DTO_ALLOWLIST: &[&str] = &[
+    "crates/contracts/src/ops/auth.rs",
+    "apps/controller/src/store/commands/types.rs",
+];
+const MODEL_CRYPTO_REL: &str = "crates/model/src/crypto.rs";
+const MODEL_PATTERN_REL: &str = "crates/model/src/pattern.rs";
+const GATEWAY_SECURITY_RS_REL: &str = "crates/gateway-kit/src/security.rs";
+const WP3C_FORBIDDEN_AUTHZ_IDENTS: &[&str] = &[
+    "policy_csv",
+    "CompiledIamPolicy",
+    "whole_bucket",
+    "covers_s3_bucket_objects",
+    "eval_effective_rules",
+    "rules_can_attempt",
+    "require_admin",
+    "console_admin",
+    "sync_quarantine",
+    "sync_quarantine_with",
+    "sync_quarantine_and_revocation",
+];
+
+fn scan_wp3c_zero_trace_legacy_authz(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for &forbidden in WP3C_FORBIDDEN_AUTHZ_IDENTS {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged Authz/Gateway symbol `{forbidden}`"
+                ));
+            }
+        }
+        if idents.contains(&"admin_claim") && !WP3C_ADMIN_CLAIM_WIRE_DTO_ALLOWLIST.contains(&rel) {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `admin_claim` outside wire-inert DTO allowlist"
+            ));
+        }
+        if trimmed.contains("iam_policy::") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged `iam_policy::` path"
+            ));
+        }
+        if trimmed.contains("rbac::") && !rel.starts_with("crates/transport/src/") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged `rbac::` path outside transport peer-policy module"
+            ));
+        }
+        if rel != MODEL_CRYPTO_REL && line_declares_fn(trimmed, "ct_eq") {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `fn ct_eq` (use `model::crypto::ct_eq` SSOT)"
+            ));
+        }
+        if rel != MODEL_PATTERN_REL && line_declares_fn(trimmed, "glob_match") {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `fn glob_match` (use `model::pattern::glob_match` SSOT)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wp3c_zero_trace_authz_purge_and_ssot_locks() {
+    let root = workspace_root();
+    for purged_dir in [
+        "crates/auth/src/rbac",
+        "crates/auth/src/policy",
+        "crates/contracts/src/iam_policy",
+    ] {
+        assert!(
+            !root.join(purged_dir).exists(),
+            "purged legacy auth directory `{purged_dir}` must not exist"
+        );
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut saw_security_rs = false;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel == GATEWAY_SECURITY_RS_REL {
+            saw_security_rs = true;
+            assert!(
+                content.contains("pub fn sync_security_state(")
+                    && content.contains("pub fn sync_security_state_tracked("),
+                "{GATEWAY_SECURITY_RS_REL}: expected canonical `sync_security_state` and `sync_security_state_tracked`"
+            );
+        }
+        violations.extend(scan_wp3c_zero_trace_legacy_authz(rel, &content));
+    }
+
+    assert!(saw_security_rs, "missing `{GATEWAY_SECURITY_RS_REL}`");
+    assert!(
+        violations.is_empty(),
+        "WP3c zero-trace Authz purge & SSOT lock violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wp3c_ssot_guard_detector_catches_synthetic_violations_and_ignores_comments_and_tests() {
+    let sample = r#"
+        // rbac:: policy_csv iam_policy:: CompiledIamPolicy whole_bucket covers_s3_bucket_objects eval_effective_rules rules_can_attempt require_admin console_admin admin_claim sync_quarantine fn ct_eq fn glob_match
+        struct CleanRole {
+            allow_console_admin: bool,
+        }
+        fn ignored_strings() {
+            let _ = "rbac:: policy_csv iam_policy:: CompiledIamPolicy require_admin console_admin admin_claim sync_quarantine";
+        }
+        fn ct_eq(a: &[u8], b: &[u8]) -> bool { a == b }
+        fn glob_match(p: &str, v: &str) -> bool { p == v }
+        fn bad_authz(policy_csv: &str, whole_bucket: bool, require_admin: bool, console_admin: bool, admin_claim: &str) {
+            let _ = crate::rbac::Policy::new();
+            let _ = contracts::iam_policy::CompiledIamPolicy::empty();
+            covers_s3_bucket_objects();
+            eval_effective_rules();
+            rules_can_attempt();
+            sync_quarantine();
+            sync_quarantine_with();
+            sync_quarantine_and_revocation();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_tests() {
+                let _ = crate::rbac::Policy::new();
+                let _ = "admin_claim";
+                fn ct_eq(_: &[u8]) -> bool { true }
+                fn glob_match(_: &str) -> bool { true }
+                sync_quarantine();
+            }
+        }
+    "#;
+    let hits = scan_wp3c_zero_trace_legacy_authz("crates/auth/src/bad.rs", sample);
+    assert_eq!(hits.len(), 16, "unexpected WP3c guard hits: {hits:?}");
+
+    let admin_claim_sample = r#"
+        struct OidcExternalAuthConfig {
+            pub admin_claim: String,
+        }
+    "#;
+    assert!(
+        scan_wp3c_zero_trace_legacy_authz("crates/contracts/src/ops/auth.rs", admin_claim_sample)
+            .is_empty()
+    );
+    assert!(
+        scan_wp3c_zero_trace_legacy_authz(
+            "apps/controller/src/store/commands/types.rs",
+            admin_claim_sample
+        )
+        .is_empty()
+    );
+
+    let helper_sample = r#"
+        pub fn ct_eq(a: &[u8], b: &[u8]) -> bool { a == b }
+        pub fn glob_match(p: &str, v: &str) -> bool { p == v }
+    "#;
+    assert_eq!(
+        scan_wp3c_zero_trace_legacy_authz(MODEL_CRYPTO_REL, helper_sample).len(),
+        1
+    );
+    assert_eq!(
+        scan_wp3c_zero_trace_legacy_authz(MODEL_PATTERN_REL, helper_sample).len(),
+        1
+    );
+
+    let transport_sample = r#"
+        use super::rbac::{self, AuthMode};
+    "#;
+    assert!(
+        scan_wp3c_zero_trace_legacy_authz(
+            "crates/transport/src/server/routes.rs",
+            transport_sample
+        )
+        .is_empty()
+    );
+}

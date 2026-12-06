@@ -1,12 +1,7 @@
 //! STS credential types, signing sessions, token derivation, and issued-record persistence.
 
 use super::{CachedSigningSession, assume};
-use crate::{
-    Authority,
-    identity::Identity,
-    policy::{Mapping, Policy},
-    records::Kind,
-};
+use crate::{Authority, identity::Identity, records::Kind};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -36,13 +31,11 @@ pub struct SigningCredential {
 /// A signing identity and policy evaluated against one published authority view.
 pub struct SigningSession {
     pub credential: SigningCredential,
-    pub(super) policy: Arc<Policy>,
-    pub(super) session_policy: Option<Arc<Policy>>,
+    pub(super) inline_policy_json: Option<String>,
     pub(super) session_policy_json: Option<String>,
     pub(super) identity: Option<Arc<Identity>>,
     pub(super) authz_principal: Option<contracts::authz::Principal>,
     pub(super) authorizer: Option<Arc<crate::authz::Authorizer>>,
-    pub(super) rbac: Option<Arc<crate::rbac::Policy>>,
     pub(super) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) chain_depth: u8,
     pub(crate) role_arn: String,
@@ -68,8 +61,12 @@ impl SigningSession {
         self.chain_depth
     }
 
-    pub fn session_policy(&self) -> Option<&Policy> {
-        self.session_policy.as_deref()
+    pub fn inline_policy_json(&self) -> Option<&str> {
+        self.inline_policy_json.as_deref()
+    }
+
+    pub fn session_policy_json(&self) -> Option<&str> {
+        self.session_policy_json.as_deref()
     }
 
     /// Return the resolved role-only [`contracts::authz::Principal`] if issued against `AuthzStore`.
@@ -108,17 +105,6 @@ impl SigningSession {
     }
 
     pub fn allows(&self, action: &str, resource: &str) -> Result<bool> {
-        if let (Some(authorizer), Some(principal)) = (&self.authorizer, &self.authz_principal) {
-            if self.check_quarantine(action).is_err() {
-                return Ok(false);
-            }
-            let mut req = crate::authz::AuthzRequest::new(action, resource);
-            if let Some(sp_json) = &self.session_policy_json {
-                req = req.with_session_policy(sp_json);
-            }
-            let decision = authorizer.authorize(principal, &req)?;
-            return Ok(decision.is_allow());
-        }
         if self.check_quarantine(action).is_err() {
             return Ok(false);
         }
@@ -126,23 +112,21 @@ impl SigningSession {
         if action.len() > 128
             || resource.len() > 4096
             || self.credential.expires_at.is_some_and(|exp| exp <= now)
-            || !self.policy.allows(action, resource)
-            || !self
-                .session_policy
-                .as_ref()
-                .is_none_or(|sp| sp.allows(action, resource))
         {
             return Ok(false);
         }
-        if let Some(rbac) = &self.rbac {
-            let Some(identity) = &self.identity else {
-                return Ok(false);
-            };
-            if identity.provider != crate::identity::IdentityProvider::Local {
-                return Ok(rbac.bind(identity).service_action(action, resource, true));
-            }
+        let (Some(authorizer), Some(principal)) = (&self.authorizer, &self.authz_principal) else {
+            return Ok(false);
+        };
+        let mut req = crate::authz::AuthzRequest::new(action, resource);
+        if let Some(inline) = &self.inline_policy_json {
+            req = req.with_inline_policy(inline);
         }
-        Ok(true)
+        if let Some(sp_json) = &self.session_policy_json {
+            req = req.with_session_policy(sp_json);
+        }
+        let decision = authorizer.authorize(principal, &req)?;
+        Ok(decision.is_allow())
     }
 }
 
@@ -166,20 +150,6 @@ pub(crate) struct Issued {
     pub(super) caller_principals: Vec<String>,
     #[serde(default)]
     pub(super) revocation_epoch: Option<u64>,
-}
-
-impl Issued {
-    pub(super) fn authorized_by_mapping(&self, mapping: &Mapping) -> bool {
-        if !mapping.enabled {
-            return false;
-        }
-        if self.assumed_via_sts {
-            let refs: Vec<&str> = self.caller_principals.iter().map(String::as_str).collect();
-            mapping.trusts_principal(&refs)
-        } else {
-            mapping.matches(&self.identity)
-        }
-    }
 }
 
 pub(crate) const CREDENTIAL_PREFIX: &str = "auth/v1/credential/";
@@ -287,24 +257,16 @@ impl Authority {
             {
                 return Ok(None);
             }
-            Policy::parse(inline_json)
+            contracts::authz::compile_policy(inline_json, contracts::authz::PolicyKind::Inline)
                 .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?;
             return Ok(Some(issued));
         }
-        if let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)? {
-            if !role.enabled {
-                return Ok(None);
-            }
+        if let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)?
+            && role.enabled
+        {
             return Ok(Some(issued));
         }
-        if self
-            .mapping(&issued.role_arn)
-            .await?
-            .is_none_or(|mapping| !issued.authorized_by_mapping(&mapping))
-        {
-            return Ok(None);
-        }
-        Ok(Some(issued))
+        Ok(None)
     }
 
     pub(crate) async fn revoke_sts_for_scim_user(
@@ -367,8 +329,7 @@ impl Authority {
                 expires_at: cached.expires_at,
                 principal: cached.principal.clone(),
             },
-            policy: Arc::clone(&cached.policy),
-            session_policy: cached.session_policy.as_ref().map(Arc::clone),
+            inline_policy_json: cached.inline_policy_json.clone(),
             session_policy_json: cached.session_policy_json.clone(),
             identity: cached.identity.as_ref().map(Arc::clone),
             authz_principal: cached.authz_principal.clone(),
@@ -376,7 +337,6 @@ impl Authority {
                 .authz_principal
                 .as_ref()
                 .map(|_| Arc::clone(&self.authorizer)),
-            rbac: self.active_rbac(),
             quarantine: Arc::clone(&self.quarantine),
             chain_depth: cached.chain_depth,
             role_arn: cached.role_arn.clone(),

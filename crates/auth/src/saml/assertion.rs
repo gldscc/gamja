@@ -81,11 +81,10 @@ impl Authority {
     pub(super) fn build_saml_identity(
         &self,
         config: &SamlConfig,
-        ext: &crate::external::ExternalAuthState,
         assertion: &xml::Element,
         issuer: String,
         subject: String,
-    ) -> Result<(Identity, String)> {
+    ) -> Result<Identity> {
         let attrs = extract_saml_attributes(assertion);
         let groups = attrs
             .get(&config.core.groups_attribute)
@@ -103,30 +102,17 @@ impl Authority {
             .and_then(|v| v.first().cloned());
 
         let mut claims = BTreeMap::new();
-        let has_rbac = self.with_rbac(|rbac| {
-            let Some(policy) = rbac else {
-                return false;
-            };
-            for scope in policy.scopes() {
-                if matches!(scope.as_str(), "groups" | "roles" | "sub") {
-                    continue;
-                }
-                if let Some(values) = attrs.get(scope) {
-                    claims.insert(scope.clone(), values.clone());
-                } else if scope == "email"
-                    && let Some(em) = &email
-                {
-                    claims.insert(scope.clone(), vec![em.clone()]);
-                }
+        for key in &self.config.providers.claim_capture {
+            if matches!(key.as_str(), "groups" | "roles" | "sub") {
+                continue;
             }
-            true
-        });
-        if let Some((claim, _)) = &ext.admin_claim
-            && !matches!(claim.as_str(), "groups" | "roles" | "sub")
-            && !claims.contains_key(claim)
-            && let Some(values) = attrs.get(claim)
-        {
-            claims.insert(claim.clone(), values.clone());
+            if let Some(values) = attrs.get(key) {
+                claims.insert(key.clone(), values.clone());
+            } else if key == "email"
+                && let Some(em) = &email
+            {
+                claims.insert(key.clone(), vec![em.clone()]);
+            }
         }
 
         let identity = Identity {
@@ -141,16 +127,7 @@ impl Authority {
             ..Identity::default()
         };
         identity.validate()?;
-        let admin_match = crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref());
-        if !has_rbac && !admin_match {
-            return Err(Error::Unauthorized);
-        }
-        let role_arn = if has_rbac {
-            "saml:rbac".into()
-        } else {
-            "saml:admin_claim".into()
-        };
-        Ok((identity, role_arn))
+        Ok(identity)
     }
 }
 

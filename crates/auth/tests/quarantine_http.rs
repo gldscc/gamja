@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
-use auth::{Authority, Mapping, OidcConfig, oidc::JwtAlgorithm};
+use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
 use common::{
     Http, Memory, MockIdp, NullConsole, StubFiles, form_body, free_addr, loopback_cfg,
-    oidc_session, rbac_policy, share,
+    oidc_session, seed_role, share,
 };
 use contracts::{
     QUARANTINED_MSG,
@@ -53,25 +53,30 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
         "share-a", "share-a", false, "/",
     )])));
     cfg.ports.containers = Some(Arc::new(MockContainers));
-    cfg.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "g, groups:devs, role:dev\np, role:dev, shares, get, *, allow\np, role:dev, files, *, *, allow\np, role:dev, buckets, *, *, allow\np, role:dev, objects, *, *, allow",
-    ));
-    cfg.providers.initial_mappings = vec![Mapping {
-        role_arn: role_arn.into(),
-        issuer: idp.issuer.clone(),
-        subjects_any: vec!["mallory".into()],
-        groups_any: vec![],
-        roles_any: vec![],
-        allow_any_authenticated: false,
-        console_admin: false,
-        enabled: true,
-        policy_json: r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#.into(),
-        trusted_principals: vec![],
-        external_id: None,
-    }];
 
     let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    seed_role(
+        &auth,
+        "gamja",
+        "dev-rw",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": idp.issuer,
+                        "gamja:sub": "mallory"
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","webdav:*"],"Resource":"*"}]}"#,
+        false,
+    );
     let server = auth.clone().serve(addr).await?;
     let h = Http::new(addr, &origin);
     let sess = oidc_session(&idp, &auth).await;

@@ -149,7 +149,7 @@ fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<
 }
 
 fn filter_share_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<'_>) -> bool {
-    if !ctx.access.resource("shares", "get", &space.id) {
+    if !ctx.access.allows_share("share", &space.id, "") {
         return false;
     }
     space.read_only = space.read_only
@@ -158,9 +158,8 @@ fn filter_share_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<'
             .get(&space.id)
             .copied()
             .unwrap_or_else(|| {
-                let root = format!("{}/", space.id);
-                !ctx.access.resource("files", "put", &root)
-                    && !ctx.access.resource("files", "delete", &root)
+                !ctx.access.allows_share("put", &space.id, "")
+                    && !ctx.access.allows_share("delete", &space.id, "")
             });
     if !has_full_share_read(ctx.access, &space.id) {
         if let Some(files) = ctx.user_files {
@@ -217,21 +216,11 @@ fn all_registry_grants() -> Grants {
 }
 
 fn has_full_bucket_read(access: &Access, bucket: &str) -> bool {
-    if let Some(rbac) = &access.rbac {
-        return rbac.subtree("objects", "get", &format!("{bucket}/"));
-    }
-    if let Some(policy) = &access.policy {
-        return policy.covers_bucket_objects(bucket);
-    }
-    true
+    access.covers_bucket_read(bucket)
 }
 
 fn has_full_share_read(access: &Access, share_id: &str) -> bool {
-    if let Some(rbac) = &access.rbac {
-        let prefix = format!("{share_id}/");
-        return rbac.subtree("files", "get", &prefix) && rbac.subtree("files", "list", &prefix);
-    }
-    access.is_admin
+    access.covers_share_read(share_id)
 }
 
 fn registry_repo_access(
@@ -242,24 +231,18 @@ fn registry_repo_access(
 ) -> (bool, bool) {
     if let Some(port) = registry {
         let grants = identity.map_or_else(all_registry_grants, |id| port.grants(id, Some(repo)));
-        let rbac_allows = |action: &str| {
-            identity.is_none()
-                || access
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.allows("registry", action, repo))
+        let role_allows = |action: &str| {
+            identity.is_none() || access.registry_only || access.allows_registry(action, repo)
         };
-        let can_pull = grants.pull && rbac_allows("pull");
-        let can_push = grants.push && rbac_allows("push");
-        let can_delete = grants.delete && rbac_allows("delete");
+        let can_pull = grants.pull && role_allows("pull");
+        let can_push = grants.push && role_allows("push");
+        let can_delete = grants.delete && role_allows("delete");
         (can_pull, can_push || can_delete)
-    } else if let Some(rbac) = &access.rbac {
-        let can_pull = rbac.allows("registry", "pull", repo);
-        let can_write =
-            rbac.allows("registry", "push", repo) || rbac.allows("registry", "delete", repo);
-        (can_pull, can_write)
     } else {
-        (access.is_admin, access.is_admin)
+        let can_pull = access.allows_registry("pull", repo);
+        let can_write =
+            access.allows_registry("push", repo) || access.allows_registry("delete", repo);
+        (can_pull, can_write)
     }
 }
 
@@ -310,13 +293,28 @@ mod tests {
     }
 
     fn admin_access() -> Access {
+        let store = std::sync::Arc::new(crate::test_support::MemState::default());
+        let authz_store = std::sync::Arc::new(
+            crate::authz::AuthzStore::new(store.clone(), store, Default::default()).unwrap(),
+        );
+        let authorizer = std::sync::Arc::new(crate::authz::Authorizer::new(
+            authz_store,
+            std::sync::Arc::new(contracts::QuarantineSet::new()),
+            std::sync::Arc::new(crate::authz::DenialEmitter::new(
+                std::time::Duration::from_secs(60),
+                None,
+            )),
+            0,
+            64 * 1024,
+        ));
         Access {
             is_admin: true,
             principal: "local:admin".into(),
             upload_owner: "local:admin".into(),
             role: None,
-            policy: None,
-            rbac: None,
+            authz_principal: None,
+            authorizer,
+            registry_only: false,
             revision: None,
         }
     }

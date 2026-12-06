@@ -54,7 +54,6 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
                 static_bearer_token: Some(secret("scim_live_token_abc")),
                 ..ScimConfig::new()
             },
-            admin_claim: Some(("gamja_role".into(), "cluster-admin".into())),
             workload_oidc: vec![wl],
         })
         .await?;
@@ -66,10 +65,6 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
             && active.scim.enabled
             && active.workload_oidc.len() == 1
             && active.workload_oidc[0].name == "k8s-dev"
-    );
-    assert_eq!(
-        active.admin_claim,
-        Some(("gamja_role".into(), "cluster-admin".into()))
     );
 
     // Invalid reloads fail closed without clobbering active state.
@@ -84,20 +79,7 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
             .await
             .is_err()
     );
-    assert!(
-        authority
-            .reload_external_auth(ExternalAuthState {
-                admin_claim: Some(("groups".into(), String::new())),
-                ..(*active).clone()
-            })
-            .await
-            .is_err()
-    );
     assert_eq!(authority.active_external_auth().workload_oidc.len(), 1);
-    assert_eq!(
-        authority.active_external_auth().admin_claim,
-        Some(("gamja_role".into(), "cluster-admin".into()))
-    );
 
     let disc = authority.test_oidc_discovery("not a url").await;
     assert!(!disc.ok && disc.error.is_some());

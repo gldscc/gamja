@@ -37,7 +37,9 @@ pub use runtime::{
     GatewayRuntime, default_io_worker_threads, run_async, run_async_gateway, run_sync_gateway,
     spawn_periodic_blocking_task, wait_shutdown_signal,
 };
-pub use security::{sync_quarantine, sync_quarantine_and_revocation, sync_quarantine_with};
+pub use security::{
+    SecuritySyncStatus, SecuritySyncTracker, sync_security_state, sync_security_state_tracked,
+};
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };

@@ -195,9 +195,12 @@ impl TableGatewayNode {
         let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
             return Ok(());
         };
-        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
-            auth.replace_quarantine_list(records)
-        })
+        gateway_kit::security::sync_security_state(
+            boot.agent_pool(),
+            |records| auth.replace_quarantine_list(records),
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
     pub(crate) fn exit_future(

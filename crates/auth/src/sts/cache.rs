@@ -2,7 +2,7 @@
 //! backed by [`model::cache::ShardedCache`].
 
 use super::{DEFAULT_ACCOUNT_ID, assume};
-use crate::{identity::Identity, policy::Policy};
+use crate::identity::Identity;
 use arc_swap::ArcSwap;
 use model::cache::ShardedCache;
 #[cfg(test)]
@@ -31,8 +31,9 @@ pub(crate) struct CachedServiceAccountInput {
     pub(crate) principal: String,
     pub(crate) role_arn: String,
     pub(crate) identity: Identity,
-    pub(crate) policy: Arc<Policy>,
-    pub(crate) session_policy: Option<Arc<Policy>>,
+    pub(crate) inline_policy_json: Option<String>,
+    pub(crate) session_policy_json: Option<String>,
+    pub(crate) authz_principal: Option<contracts::authz::Principal>,
 }
 
 pub(crate) struct CachedSigningSession {
@@ -40,8 +41,7 @@ pub(crate) struct CachedSigningSession {
     pub(crate) session_token: Option<String>,
     pub(crate) expires_at: Option<u64>,
     pub(crate) principal: String,
-    pub(crate) policy: Arc<Policy>,
-    pub(crate) session_policy: Option<Arc<Policy>>,
+    pub(crate) inline_policy_json: Option<String>,
     pub(crate) session_policy_json: Option<String>,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) authz_principal: Option<contracts::authz::Principal>,
@@ -66,11 +66,10 @@ impl CachedSigningSession {
             session_token: None,
             expires_at: input.expires_at,
             principal: input.principal,
-            policy: input.policy,
-            session_policy: input.session_policy,
-            session_policy_json: None,
+            inline_policy_json: input.inline_policy_json,
+            session_policy_json: input.session_policy_json,
             identity: Some(Arc::new(input.identity)),
-            authz_principal: None,
+            authz_principal: input.authz_principal,
             chain_depth: 0,
             role_arn: input.role_arn,
             account_id,
@@ -259,15 +258,13 @@ mod tests {
         assert_eq!(min.capacity(), MIN_STS_SESSION_CACHE_CAPACITY);
         assert_eq!(min.cache.shard_count(), DEFAULT_SHARDS);
 
-        let pol = Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#).unwrap());
         let mk = |ak: &str, role: &str| {
             Arc::new(CachedSigningSession {
                 secret_key: format!("s-{ak}"),
                 session_token: Some(format!("t-{ak}")),
                 expires_at: None,
                 principal: format!("p:{ak}"),
-                policy: Arc::clone(&pol),
-                session_policy: None,
+                inline_policy_json: None,
                 session_policy_json: None,
                 identity: None,
                 authz_principal: None,

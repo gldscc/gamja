@@ -3,7 +3,7 @@
 pub mod assume;
 mod cache;
 mod token;
-mod trust;
+pub(crate) mod trust;
 pub mod user;
 
 pub(crate) use cache::{CachedServiceAccountInput, CachedSigningSession, StsSessionCache};
@@ -15,12 +15,12 @@ pub use user::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
 use crate::{
     Authority,
     authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
-    policy::{Mapping, Policy},
     records,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::authz::{
-    AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind, format_assumed_role_user_arn,
+    AuthMethod, AuthenticatedPrincipalSpec, PolicyKind, Principal, PrincipalKind, compile_policy,
+    format_assumed_role_user_arn,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
-const PLACEHOLDER_EMPTY_POLICY_JSON: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::__authz_managed__/none"}]}"#;
 
 /// Input parameters for [`Authority::assume_web_identity_params`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,11 +42,9 @@ pub struct AssumeWebIdentityParams<'a> {
     pub source_identity: Option<&'a str>,
 }
 
-type LoadedSigningSession = (Issued, Policy, Option<Policy>);
-
 enum StoredStsResolution {
-    Legacy(LoadedSigningSession),
-    NeedsAuthz(Issued),
+    Inline(Issued),
+    Role(Issued),
 }
 
 fn resolve_stored_sts_session<B: AsRef<[u8]>>(
@@ -66,10 +63,7 @@ fn resolve_stored_sts_session<B: AsRef<[u8]>>(
     if issued.revoked || issued.expires <= crate::now()? {
         return Ok(None);
     }
-    if !crate::policy::valid_role(&issued.role_arn) {
-        return Err(Error::Unauthorized);
-    }
-    let policy = if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+    if issued.inline_policy_json.is_some() {
         if issued.identity.provider == crate::identity::IdentityProvider::Local {
             let Some(admin_raw) = lookup("auth/v1/admin")? else {
                 return Ok(None);
@@ -79,35 +73,49 @@ fn resolve_stored_sts_session<B: AsRef<[u8]>>(
                 return Ok(None);
             }
         }
-        Policy::parse(inline_json)
-            .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?
-    } else {
-        let Some(raw) = lookup(&crate::session::mapping_key(&issued.role_arn))? else {
-            return Ok(Some(StoredStsResolution::NeedsAuthz(issued)));
-        };
-        let mapping: Mapping = records::decode(raw.as_ref())?;
-        let policy = mapping
-            .validated_policy()
-            .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
-        if mapping.role_arn != issued.role_arn {
-            return Err(Error::Corruption("permission mapping key mismatch".into()));
+        if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+            compile_policy(inline_json, PolicyKind::Inline)
+                .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?;
         }
-        if !issued.authorized_by_mapping(&mapping) {
-            return Ok(None);
+        if let Some(sp_json) = issued.session_policy_json.as_deref() {
+            compile_policy(sp_json, PolicyKind::Session)
+                .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
         }
-        policy
-    };
-    let session_policy = issued
-        .session_policy_json
-        .as_deref()
-        .map(Policy::parse_session_policy)
-        .transpose()
-        .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
-    Ok(Some(StoredStsResolution::Legacy((
-        issued,
-        policy,
-        session_policy,
-    ))))
+        return Ok(Some(StoredStsResolution::Inline(issued)));
+    }
+    if contracts::authz::canonical_role_key(&issued.role_arn).is_err() {
+        return Err(Error::Unauthorized);
+    }
+    if let Some(sp_json) = issued.session_policy_json.as_deref() {
+        compile_policy(sp_json, PolicyKind::Session)
+            .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
+    }
+    Ok(Some(StoredStsResolution::Role(issued)))
+}
+
+fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal> {
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::StaticKey,
+        arn: format!("arn:gamja:iam::root:static/{access}"),
+        namespace: "root".to_owned(),
+        userid: format!("{access}:{}", issued.session_name),
+        role_name: None,
+        role_session_name: Some(issued.session_name.clone()),
+        source_identity: issued.identity.source_identity.clone(),
+        issuer: (!issued.identity.issuer.is_empty()).then(|| issued.identity.issuer.clone()),
+        sub: (!issued.identity.subject.is_empty()).then(|| issued.identity.subject.clone()),
+        aud: issued.identity.aud.clone(),
+        tags: issued.identity.tags.clone(),
+        transitive_tag_keys: issued.identity.transitive_tag_keys.clone(),
+        claims: crate::authz::principal_claims(&issued.identity),
+        auth_method: AuthMethod::SigV4,
+        expires_at: Some(issued.expires),
+        revocation_epoch: issued.revocation_epoch,
+        scim_active: true,
+        access_key_id: Some(access.to_owned()),
+        service_account_id: None,
+        peer_node_id: None,
+    })
 }
 
 impl Authority {
@@ -150,60 +158,13 @@ impl Authority {
         let _permit = self.enter()?;
         validate_session_name(params.session_name)?;
         if let Some(policy_json) = params.session_policy_json {
-            Policy::parse_session_policy(policy_json)?;
+            compile_policy(policy_json, PolicyKind::Session)?;
         }
-        if let Some(role) = self.authz_store.resolve_role_by_arn(params.role_arn)? {
-            return self.assume_web_identity_authz(params, role).await;
-        }
-        if !params.tags.is_empty()
-            || !params.transitive_tag_keys.is_empty()
-            || params.source_identity.is_some()
-        {
-            return Err(Error::Unauthorized);
-        }
-        let duration_seconds = params
-            .duration_seconds
-            .unwrap_or_else(|| self.config.limits.credential_max_ttl.as_secs().min(3600));
-        if duration_seconds > self.config.limits.credential_max_ttl.as_secs()
-            || !(900..=3600).contains(&duration_seconds)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
-        let (identity, token_exp) = self.verify_external(params.token, None).await?;
-        if self
-            .scim_enrichment(&identity)
-            .await?
-            .is_some_and(|s| !s.active)
-        {
-            return Err(Error::Unauthorized);
-        }
-        let mapping = self
-            .mapping(params.role_arn)
-            .await?
-            .filter(|mapping| mapping.matches(&identity))
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(params.role_arn)?
             .ok_or(Error::Unauthorized)?;
-        let expires = (crate::now()?
-            + duration_seconds.min(self.config.limits.credential_max_ttl.as_secs()))
-        .min(token_exp);
-        if expires <= crate::now()? {
-            return Err(Error::Unauthorized);
-        }
-        self.persist_issued_credentials(Issued {
-            identity,
-            role_arn: mapping.role_arn,
-            session_name: params.session_name.into(),
-            expires,
-            revoked: false,
-            inline_policy_json: None,
-            session_policy_json: params.session_policy_json.map(str::to_owned),
-            chain_depth: 0,
-            assumed_via_sts: false,
-            caller_principals: Vec::new(),
-            revocation_epoch: None,
-        })
-        .await
+        self.assume_web_identity_authz(params, role).await
     }
 
     async fn assume_web_identity_authz(
@@ -270,7 +231,7 @@ impl Authority {
             aud: identity.aud.clone(),
             tags: identity.tags.clone(),
             transitive_tag_keys: identity.transitive_tag_keys.clone(),
-            claims: identity.claims.clone(),
+            claims: crate::authz::principal_claims(&identity),
             auth_method: match identity.provider {
                 crate::identity::IdentityProvider::Saml => AuthMethod::SamlCookie,
                 _ => AuthMethod::OidcBearer,
@@ -343,9 +304,7 @@ impl Authority {
             Err(error) => return Err(error),
         };
         let cache_epoch = self.sts_cache.epoch();
-        let Some((issued, policy, session_policy, authz_role)) =
-            self.load_signing_session_record(key).await?
-        else {
+        let Some((issued, authz_role)) = self.load_signing_session_record(key).await? else {
             return Ok(None);
         };
         if issued.identity.provider != crate::identity::IdentityProvider::Local
@@ -357,20 +316,20 @@ impl Authority {
             self.sts_cache.invalidate_access(access);
             return Ok(None);
         }
-        let authz_principal = authz_role
-            .as_ref()
-            .map(|role| trust::build_sts_authz_principal(access, &issued, role, true))
-            .transpose()?;
+        let authz_principal = match &authz_role {
+            Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
+            None => build_inline_sts_principal(access, &issued)?,
+        };
         let (account_id, _) = assume::parse_role_account_and_name(&issued.role_arn);
         let user_id = format!("{access}:{}", issued.session_name);
+        let inline_policy_json = issued.inline_policy_json.clone();
         let session_policy_json = issued.session_policy_json.clone();
         let cached = Arc::new(CachedSigningSession {
             secret_key: self.secret(access),
             session_token: Some(self.token(access)),
             expires_at: Some(issued.expires),
             principal: issued.identity.principal(&issued.role_arn),
-            policy: Arc::new(policy),
-            session_policy: session_policy.map(Arc::new),
+            inline_policy_json,
             session_policy_json,
             chain_depth: issued.chain_depth,
             role_arn: issued.role_arn.clone(),
@@ -378,7 +337,7 @@ impl Authority {
             user_id,
             session_name: Some(issued.session_name.clone()),
             identity: Some(Arc::new(issued.identity)),
-            authz_principal,
+            authz_principal: Some(authz_principal),
             #[cfg(test)]
             cached_at: Instant::now(),
         });
@@ -390,7 +349,7 @@ impl Authority {
     async fn load_signing_session_record(
         &self,
         key: String,
-    ) -> Result<Option<(Issued, Policy, Option<Policy>, Option<RoleRecord>)>> {
+    ) -> Result<Option<(Issued, Option<RoleRecord>)>> {
         let permit = self
             .state_slots
             .clone()
@@ -413,25 +372,15 @@ impl Authority {
             return Ok(None);
         };
         match res {
-            StoredStsResolution::Legacy((issued, policy, session_policy)) => {
-                // Even if legacy store had no mapping, check if an AuthzStore role now owns it.
-                Ok(Some((issued, policy, session_policy, None)))
-            }
-            StoredStsResolution::NeedsAuthz(issued) => {
+            StoredStsResolution::Inline(issued) => Ok(Some((issued, None))),
+            StoredStsResolution::Role(issued) => {
                 let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)? else {
                     return Ok(None);
                 };
                 if !role.enabled {
                     return Ok(None);
                 }
-                let policy = Policy::parse(PLACEHOLDER_EMPTY_POLICY_JSON)?;
-                let session_policy = issued
-                    .session_policy_json
-                    .as_deref()
-                    .map(Policy::parse_session_policy)
-                    .transpose()
-                    .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
-                Ok(Some((issued, policy, session_policy, Some(role))))
+                Ok(Some((issued, Some(role))))
             }
         }
     }
@@ -489,57 +438,39 @@ impl Authority {
         {
             return Ok(false);
         }
-        let base_policy = if let Some(inline_json) = issued.inline_policy_json.as_deref() {
-            Policy::parse(inline_json)?
-        } else if let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)? {
-            if !role.enabled {
-                return Ok(false);
-            }
-            let scim_active =
-                if issued.identity.provider != crate::identity::IdentityProvider::Local {
-                    self.scim_enrichment(&issued.identity)
-                        .await?
-                        .is_none_or(|s| s.active)
-                } else {
-                    true
-                };
-            let authz_p = trust::build_sts_authz_principal(access, &issued, &role, scim_active)?;
-            let mut req = crate::authz::AuthzRequest::new(action, resource);
+        if let Some(inline_json) = issued.inline_policy_json.as_deref() {
+            let authz_p = build_inline_sts_principal(access, &issued)?;
+            let mut req =
+                crate::authz::AuthzRequest::new(action, resource).with_inline_policy(inline_json);
             if let Some(sp_json) = issued.session_policy_json.as_deref() {
                 req = req.with_session_policy(sp_json);
             }
             return Ok(self.authorizer.authorize(&authz_p, &req)?.is_allow());
-        } else {
-            let mapping = self
-                .mapping(&issued.role_arn)
-                .await?
-                .ok_or(Error::Unauthorized)?;
-            if !issued.authorized_by_mapping(&mapping) {
-                return Ok(false);
-            }
-            Policy::parse(&mapping.policy_json)?
+        }
+        let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)? else {
+            return Ok(false);
         };
-        let session_policy = issued
-            .session_policy_json
-            .as_deref()
-            .map(Policy::parse_session_policy)
-            .transpose()?;
-        Ok(base_policy.allows(action, resource)
-            && session_policy
-                .as_ref()
-                .is_none_or(|sp| sp.allows(action, resource))
-            && self.with_rbac(|rbac| {
-                rbac.is_none_or(|p| {
-                    issued.identity.provider == crate::identity::IdentityProvider::Local
-                        || p.bind(&issued.identity)
-                            .service_action(action, resource, true)
-                })
-            }))
+        if !role.enabled {
+            return Ok(false);
+        }
+        let scim_active = if issued.identity.provider != crate::identity::IdentityProvider::Local {
+            self.scim_enrichment(&issued.identity)
+                .await?
+                .is_none_or(|s| s.active)
+        } else {
+            true
+        };
+        let authz_p = trust::build_sts_authz_principal(access, &issued, &role, scim_active)?;
+        let mut req = crate::authz::AuthzRequest::new(action, resource);
+        if let Some(sp_json) = issued.session_policy_json.as_deref() {
+            req = req.with_session_policy(sp_json);
+        }
+        Ok(self.authorizer.authorize(&authz_p, &req)?.is_allow())
     }
 
     pub async fn revoke(&self, cookie: &str, csrf: &str, access: &str) -> Result<()> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "credentials", "delete", access)
+        self.authorize_privileged_action(cookie, Some(csrf), "iam:DeleteAccessKey", access)
             .await?;
         let key = key(access)?;
         let (mut issued, raw) = self
@@ -562,33 +493,54 @@ impl Authority {
 mod tests {
     use super::*;
     use crate::{
-        Config, Mapping, OidcConfig,
+        Config, OidcConfig,
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         identity::Identity,
         session::Principal,
-        test_support::{MemState, make_mapping},
+        test_support::MemState,
     };
     use contracts::{StateStore, security_shield::QuarantinedPrincipal};
     use std::time::Duration;
 
     const ISS: &str = "https://idp.example.test";
-    const ROLE: &str = "arn:aws:iam::123456789012:role/data-writer";
+    const ROLE: &str = "arn:gamja:iam::root:role/data-writer";
 
-    fn role_mapping(allow_write: bool) -> Mapping {
+    fn seed_writer_role(auth: &Authority, allow_write: bool) {
         let act = if allow_write {
             r#"["s3:GetObject","s3:PutObject"]"#
         } else {
             r#""s3:GetObject""#
         };
-        let mut m = make_mapping(
-            ROLE,
-            &format!(
-                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{act},"Resource":"arn:aws:s3:::finance/*"}}]}}"#
-            ),
-        );
-        m.issuer = ISS.into();
-        m.subjects_any = vec!["alice".into()];
-        m.allow_any_authenticated = false;
-        m
+        auth.authz_store()
+            .upsert_namespace(
+                &ActorAuthority::root(),
+                UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        auth.authz_store()
+            .upsert_role(
+                &ActorAuthority::root(),
+                UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "data-writer".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(format!(
+                        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{act},"Resource":"arn:aws:s3:::finance/*"}}]}}"#
+                    )),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
     }
 
     async fn test_auth(store: Arc<MemState>) -> Arc<Authority> {
@@ -596,8 +548,9 @@ mod tests {
         cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.providers.initial_mappings = vec![role_mapping(true)];
-        Authority::new(store, cfg).await.unwrap()
+        let auth = Authority::new(store, cfg).await.unwrap();
+        seed_writer_role(&auth, true);
+        auth
     }
 
     fn seed_issued(store: &MemState, idx: u8, sub: &str, expires: u64) -> String {
@@ -674,9 +627,9 @@ mod tests {
                 .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?
         );
 
-        // Mapping update & revoke immediately invalidate cache; TTL expiry triggers refresh.
-        auth.upsert_mapping(&admin.cookie, &admin.csrf_token, role_mapping(false))
-            .await?;
+        // Role update & revoke immediately invalidate cache; TTL expiry triggers refresh.
+        seed_writer_role(&auth, false);
+        auth.sts_cache.invalidate_role(ROLE);
         let s3 = auth.signing_session(&ak).await?.unwrap();
         assert!(
             store.inline_calls() == 2

@@ -98,11 +98,11 @@ impl Authority {
                 "file share metadata exceeds bounds".into(),
             ));
         }
-        shares.retain(|s| access.resource("shares", "get", &s.id));
+        shares.retain(|s| access.allows_share("share", &s.id, ""));
         let webdav_shares: Vec<_> = if self.config.ports.webdav.is_some() {
             shares
                 .iter()
-                .filter(|s| access.resource("files", "list", &format!("{}/", s.id)))
+                .filter(|s| access.allows_share("list", &s.id, ""))
                 .map(|s| &s.id)
                 .collect()
         } else {
@@ -182,18 +182,17 @@ impl Authority {
             .next_cursor
             .map(|after| self.seal_cursor(cookie, &scope, &q.path, &revision, &after))
             .transpose()?;
-        let directory_object = format!(
-            "{}/{}{}",
-            q.share,
-            q.path,
-            if q.path.is_empty() { "" } else { "/" }
-        );
+        let directory_object = if q.path.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", q.path)
+        };
         catalog_json(&serde_json::json!({
             "entries": entries,
             "next_cursor": next_cursor,
             "read_only": read_only,
-            "can_upload": !read_only && access.resource("files", "put", &directory_object),
-            "can_mkdir": !read_only && access.resource("files", "mkdir", &directory_object),
+            "can_upload": !read_only && access.allows_share("put", &q.share, &directory_object),
+            "can_mkdir": !read_only && access.allows_share("mkdir", &q.share, &directory_object),
             "directory_version": directory.version,
         }))
     }
@@ -232,14 +231,10 @@ fn encode_file_entries(
 ) -> Result<Vec<serde_json::Value>> {
     entries.retain(|e| {
         let path = entry_rel_path(&q.path, &e.name);
-        access.resource(
-            "files",
+        access.allows_share(
             if e.kind == "directory" { "list" } else { "get" },
-            &format!(
-                "{}/{path}{}",
-                q.share,
-                if e.kind == "directory" { "/" } else { "" }
-            ),
+            &q.share,
+            &format!("{path}{}", if e.kind == "directory" { "/" } else { "" }),
         )
     });
     entries
@@ -247,12 +242,10 @@ fn encode_file_entries(
         .map(|entry| {
             let path = entry_rel_path(&q.path, &entry.name);
             let mut value = serde_json::to_value(entry).map_err(Error::backend)?;
-            let delete =
-                !read_only && access.resource("files", "delete", &format!("{}/{path}", q.share));
-            value["can_replace"] = (!read_only
-                && entry.kind == "file"
-                && access.resource("files", "put", &format!("{}/{path}", q.share)))
-            .into();
+            let delete = !read_only && access.allows_share("delete", &q.share, &path);
+            value["can_replace"] =
+                (!read_only && entry.kind == "file" && access.allows_share("put", &q.share, &path))
+                    .into();
             value["can_delete"] = delete.into();
             value["can_move"] = delete.into();
             value["can_copy"] = (!read_only && entry.kind == "file").into();

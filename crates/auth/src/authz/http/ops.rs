@@ -82,12 +82,7 @@ impl Authority {
                         });
                     }
                 }
-                // Stage 2 compatibility fallback for legacy console admin sessions.
-                self.require_admin(cookie, csrf).await?;
-                Ok(CallerAuth {
-                    actor: ActorAuthority::root(),
-                    principal: None,
-                })
+                Err(Error::Unauthorized)
             }
         }
     }
@@ -272,6 +267,14 @@ impl Authority {
                 )
             })
             .await?;
+        let aws_ns = if item.namespace == "root" {
+            contracts::authz::AWS_ROOT_ACCOUNT_ALIAS
+        } else {
+            item.namespace.as_str()
+        };
+        self.sts_cache.invalidate_role(&item.arn());
+        self.sts_cache
+            .invalidate_role(&format!("arn:aws:iam::{aws_ns}:role/{}", item.name));
         wire::json(&MutateReply { item, epoch, lint })
     }
 
@@ -412,13 +415,35 @@ impl Authority {
     }
 }
 
-fn build_session_principal(
+pub(crate) fn principal_claims(
+    identity: &crate::identity::Identity,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut claims = identity.claims.clone();
+    if !identity.groups.is_empty() {
+        claims
+            .entry("groups".to_owned())
+            .or_insert_with(|| identity.groups.clone());
+    }
+    if !identity.roles.is_empty() {
+        claims
+            .entry("roles".to_owned())
+            .or_insert_with(|| identity.roles.clone());
+    }
+    claims
+}
+
+pub(crate) fn build_session_principal(
     identity: &crate::identity::Identity,
     role_arn: &str,
     ns: &str,
     role_name: &str,
 ) -> Result<Principal> {
     let arn = format_assumed_role_user_arn(role_arn, &identity.subject)?;
+    let auth_method = match identity.provider {
+        crate::identity::IdentityProvider::Saml => AuthMethod::SamlCookie,
+        crate::identity::IdentityProvider::Oidc => AuthMethod::OidcCookie,
+        _ => AuthMethod::SigV4,
+    };
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
         arn,
@@ -427,13 +452,13 @@ fn build_session_principal(
         role_name: Some(role_name.to_owned()),
         role_session_name: Some(identity.subject.clone()),
         source_identity: identity.source_identity.clone(),
-        issuer: Some(identity.issuer.clone()),
-        sub: Some(identity.subject.clone()),
+        issuer: (!identity.issuer.is_empty()).then(|| identity.issuer.clone()),
+        sub: (!identity.subject.is_empty()).then(|| identity.subject.clone()),
         aud: identity.aud.clone(),
         tags: identity.tags.clone(),
         transitive_tag_keys: identity.transitive_tag_keys.clone(),
-        claims: identity.claims.clone(),
-        auth_method: AuthMethod::OidcCookie,
+        claims: principal_claims(identity),
+        auth_method,
         expires_at: None,
         revocation_epoch: None,
         scim_active: true,

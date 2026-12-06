@@ -9,7 +9,7 @@ use contracts::authz::{
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
-pub(super) struct TrustEvalParams<'a> {
+pub(crate) struct TrustEvalParams<'a> {
     pub action: &'a str,
     pub role_arn: &'a str,
     pub now_secs: u64,
@@ -18,7 +18,7 @@ pub(super) struct TrustEvalParams<'a> {
     pub require_tag_session: bool,
 }
 
-pub(super) fn evaluate_role_trust(
+pub(crate) fn evaluate_role_trust(
     authorizer: &Authorizer,
     role: &RoleRecord,
     trust_principal: &Principal,

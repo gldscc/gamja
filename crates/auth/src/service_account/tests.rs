@@ -1,11 +1,11 @@
 use super::*;
 use crate::{
-    Authority, Mapping, OidcConfig,
+    Authority, OidcConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
     identity::{Identity, IdentityProvider},
-    rbac::{Policy as RbacPolicy, Settings as RbacSettings},
     session::Principal,
     sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, sha256_hex, sign_v4},
-    test_support::{MemState, loopback_cfg, make_mapping, xml_tag},
+    test_support::{MemState, loopback_cfg, xml_tag},
 };
 use contracts::security_shield::QuarantinedPrincipal;
 use model::{Error, Result};
@@ -26,28 +26,47 @@ fn ext_id(sub: &str, grp: &str) -> Identity {
         ..Default::default()
     }
 }
-async fn test_auth(
-    store: Arc<MemState>,
-    max_sa: u64,
-    rbac: Option<&str>,
-    map: Option<Mapping>,
-) -> Result<Arc<Authority>> {
+fn seed_role(auth: &Authority, ns: &str, name: &str, trust_json: &str, policy_json: &str) {
+    let actor = ActorAuthority::root();
+    if auth.authz_store().get_namespace(ns).unwrap().is_none() {
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: ns.into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+    }
+    auth.authz_store()
+        .upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: ns.into(),
+                name: name.into(),
+                description: None,
+                trust_policy_json: trust_json.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(policy_json.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+}
+
+async fn test_auth(store: Arc<MemState>, max_sa: u64) -> Result<Arc<Authority>> {
     let mut cfg = loopback_cfg();
     cfg.network.public_origin = url::Url::parse(ORIGIN).unwrap();
     cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
     cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
     cfg.limits.max_service_accounts = max_sa;
-    if let Some(csv) = rbac {
-        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
-            scopes: vec!["groups".into()],
-            default_role: None,
-            policy_csv: csv.into(),
-        })?));
-    }
-    if let Some(m) = map {
-        cfg.providers.initial_mappings = vec![m];
-    }
     Authority::new(store, cfg).await
 }
 fn req_sa(
@@ -197,8 +216,22 @@ fn key_format_secret_redaction_and_config_bounds() -> Result<()> {
 
 #[tokio::test]
 async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Result<()> {
-    let rbac = "g, groups:devs, role:dev\ng, groups:viewers, role:v\np, role:dev, credentials, create, *, allow\np, role:v, buckets, get, *, allow";
-    let auth = test_auth(Arc::new(MemState::default()), 2, Some(rbac), None).await?;
+    let auth = test_auth(Arc::new(MemState::default()), 2).await?;
+    let allow_all_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
+    seed_role(
+        &auth,
+        "root",
+        "dev",
+        allow_all_trust,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:CreateServiceAccount","Resource":"*"}]}"#,
+    );
+    seed_role(
+        &auth,
+        "root",
+        "viewer",
+        allow_all_trust,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListAllMyBuckets","Resource":"*"}]}"#,
+    );
     let srv = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await?;
     let api = Api(
         HttpClient::new(Default::default()).unwrap(),
@@ -223,21 +256,24 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         .as_str()
         .unwrap()
         .to_owned();
-    let mk_s = |sub, grp| {
+    let mk_s = |sub: &str, grp: &str, role_arn: &str| {
         let a = auth.clone();
+        let sub = sub.to_owned();
+        let grp = grp.to_owned();
+        let role_arn = role_arn.to_owned();
         async move {
             a.create_session(Principal::External {
-                identity: Box::new(ext_id(sub, grp)),
-                role_arn: "oidc:rbac".into(),
+                identity: Box::new(ext_id(&sub, &grp)),
+                role_arn,
             })
             .await
             .unwrap()
         }
     };
     let (alice, carol, bob) = (
-        mk_s("alice", "devs").await,
-        mk_s("carol", "devs").await,
-        mk_s("bob", "viewers").await,
+        mk_s("alice", "devs", "arn:gamja:iam::root:role/dev").await,
+        mk_s("carol", "devs", "arn:gamja:iam::root:role/dev").await,
+        mk_s("bob", "viewers", "arn:gamja:iam::root:role/viewer").await,
     );
     let (al_ck, ca_ck, bo_ck) = (
         format!("gamja_session={}", alice.cookie),
@@ -402,23 +438,26 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
 #[tokio::test]
 async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Result<()> {
     let store = Arc::new(MemState::default());
-    let mut map = make_mapping(
-        ROLE,
+    let auth = test_auth(store.clone(), 64).await?;
+    seed_role(
+        &auth,
+        "root",
+        "dev",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateServiceAccount","iam:PassRole","s3:*","dynamodb:*"],"Resource":"*"}]}"#,
+    );
+    seed_role(
+        &auth,
+        "123456789012",
+        "sa-worker",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:iam::root:static/*"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"ext-sa-42"}}}]}"#,
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","dynamodb:GetItem","dynamodb:PutItem"],"Resource":["arn:aws:s3:::finance/*","arn:aws:dynamodb:*:*:table/orders"]}]}"#,
     );
-    (map.issuer, map.subjects_any, map.allow_any_authenticated) =
-        (ISS.into(), vec!["alice".into()], false);
-    (map.trusted_principals, map.external_id) = (
-        vec!["arn:aws:iam::000000000000:user/GJSA*".into()],
-        Some("ext-sa-42".into()),
-    );
-    let rbac = "g, groups:devs, role:dev\np, role:dev, credentials, create, *, allow\np, role:dev, objects, *, finance/*, allow\np, role:dev, tables, get, orders, allow\np, role:dev, tables, put, orders, allow";
-    let auth = test_auth(store.clone(), 64, Some(rbac), Some(map)).await?;
     let admin = auth.create_session(Principal::LocalAdmin).await?;
     let alice = auth
         .create_session(Principal::External {
             identity: Box::new(ext_id("alice", "devs")),
-            role_arn: "oidc:rbac".into(),
+            role_arn: "arn:gamja:iam::root:role/dev".into(),
         })
         .await?;
 

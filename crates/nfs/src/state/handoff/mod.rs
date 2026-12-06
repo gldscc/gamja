@@ -5,9 +5,10 @@ mod encode;
 
 use super::{Control, ServingLifecycle, State, persistence::Persistence};
 use crate::{filesystem::FileSystem, replay_log::ReplayLog, server::Config, wire::*};
-use contracts::secret::{REDACTED, ct_eq};
+use contracts::secret::REDACTED;
 use decode::decode;
 use encode::{Writer, serialize};
+use model::crypto::ct_eq;
 use std::{fmt, time::Instant};
 
 #[derive(Clone, PartialEq, Eq)]

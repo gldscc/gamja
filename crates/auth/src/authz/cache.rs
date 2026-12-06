@@ -93,10 +93,23 @@ pub(crate) fn policy_cache_digest(kind: PolicyKind, json: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-pub(crate) fn session_digest(session_policy_json: Option<&str>) -> [u8; 32] {
-    match session_policy_json {
-        None => [0u8; 32],
-        Some(json) => Sha256::digest(json.as_bytes()).into(),
+pub(crate) fn session_digest(
+    inline_policy_json: Option<&str>,
+    session_policy_json: Option<&str>,
+) -> [u8; 32] {
+    match (inline_policy_json, session_policy_json) {
+        (None, None) => [0u8; 32],
+        (None, Some(json)) => Sha256::digest(json.as_bytes()).into(),
+        (Some(inline), sess) => {
+            let mut h = Sha256::new();
+            h.update([PolicyKind::Inline as u8]);
+            h.update(inline.as_bytes());
+            if let Some(s) = sess {
+                h.update([0xff, PolicyKind::Session as u8]);
+                h.update(s.as_bytes());
+            }
+            h.finalize().into()
+        }
     }
 }
 

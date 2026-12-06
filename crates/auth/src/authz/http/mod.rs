@@ -1,6 +1,6 @@
 //! HTTP admin and introspection route dispatcher for `/auth/v1/authz/*`.
 
-mod ops;
+pub mod ops;
 mod types;
 
 use crate::{

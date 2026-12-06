@@ -1,8 +1,8 @@
 //! Cohesive domain sub-configurations and validation helpers for [`super::Config`].
 
 use crate::{
-    ExternalAuthState, Mapping, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz,
-    http, oidc, rbac, user, webdav,
+    ExternalAuthState, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz, http, oidc,
+    user, webdav,
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
@@ -125,16 +125,13 @@ impl AuthSessionLimits {
     }
 }
 
-/// External identity providers (OIDC, workload OIDC, SAML, SCIM), RBAC, and bootstrap admin settings.
+/// External identity providers (OIDC, workload OIDC, SAML, SCIM) and bootstrap admin settings.
 pub struct AuthIdentityProviders {
-    pub rbac: Option<Arc<rbac::Policy>>,
-    pub console_group: Option<String>,
     pub oidc: Option<OidcConfig>,
     pub workload_oidc: Vec<WorkloadOidcConfig>,
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
-    pub initial_mappings: Vec<Mapping>,
     pub claim_to_tag: BTreeMap<String, String>,
     pub claim_capture: Vec<String>,
 }
@@ -142,14 +139,11 @@ pub struct AuthIdentityProviders {
 impl Default for AuthIdentityProviders {
     fn default() -> Self {
         Self {
-            rbac: None,
-            console_group: None,
             oidc: None,
             workload_oidc: Vec::new(),
             saml: None,
             scim: ScimConfig::new(),
             bootstrap_admin_password: None,
-            initial_mappings: Vec::new(),
             claim_to_tag: BTreeMap::new(),
             claim_capture: Vec::new(),
         }
@@ -163,7 +157,6 @@ impl AuthIdentityProviders {
             &self.workload_oidc,
             self.saml.as_ref(),
             &self.scim,
-            self.initial_mappings.len(),
             allow_insecure_loopback,
         )?;
         ExternalAuthState::validate_claim_mappings(&self.claim_to_tag, &self.claim_capture)?;
@@ -176,7 +169,6 @@ impl AuthIdentityProviders {
             oidc: self.oidc.clone(),
             saml: self.saml.clone(),
             scim: self.scim.clone(),
-            admin_claim: None,
             workload_oidc: self.workload_oidc.clone(),
         }
     }
@@ -228,14 +220,8 @@ pub(super) fn validate_auth_identity_providers(
     workload_oidc: &[WorkloadOidcConfig],
     saml: Option<&SamlConfig>,
     scim: &ScimConfig,
-    initial_mappings_len: usize,
     allow_insecure_loopback: bool,
 ) -> Result<()> {
-    if initial_mappings_len > 64 {
-        return Err(Error::InvalidArgument(
-            "invalid authority configuration or TLS origin".into(),
-        ));
-    }
     if let Some(oidc) = oidc {
         oidc.validate(allow_insecure_loopback)?;
     }

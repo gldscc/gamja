@@ -1,18 +1,16 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
 use crate::{
-    AuthNetworkConfig, Config, Mapping, OidcConfig, SamlConfig, SamlCore, WorkloadOidcConfig, oidc,
-    rbac,
+    AuthNetworkConfig, Config, OidcConfig, SamlConfig, SamlCore, WorkloadOidcConfig, oidc,
 };
 use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, time::Duration};
 use zeroize::Zeroizing;
 
 const MAX_SAML_CERT_BYTES: usize = 32 * 1024;
 const MAX_BOOTSTRAP_PASSWORD_BYTES: usize = 4096;
-const MAX_MAPPING_BYTES: usize = 60 * 1024;
 
 const fn default_session_ttl_secs() -> u64 {
     3600
@@ -115,10 +113,6 @@ pub struct OriginAuthFileSettings {
     #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
-    pub rbac: Option<rbac::Settings>,
-    #[serde(default)]
-    pub mapping_files: Vec<PathBuf>,
-    #[serde(default)]
     pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
 }
 
@@ -129,8 +123,6 @@ impl Default for OriginAuthFileSettings {
             allow_insecure_loopback: false,
             trusted_proxy_ips: Vec::new(),
             trusted_proxy_cidrs: Vec::new(),
-            rbac: None,
-            mapping_files: Vec::new(),
             workload_oidc_issuers: Vec::new(),
         }
     }
@@ -149,8 +141,6 @@ impl OriginAuthFileSettings {
         build_auth_config_inner(
             network,
             AuthConfigParts {
-                rbac: self.rbac.as_ref(),
-                mapping_files: &self.mapping_files,
                 workload_oidc_issuers: &self.workload_oidc_issuers,
                 ..Default::default()
             },
@@ -158,12 +148,10 @@ impl OriginAuthFileSettings {
     }
 }
 
-/// `[auth]` settings block for `gw-registry` (RBAC + verifier OIDC).
+/// `[auth]` settings block for `gw-registry` (verifier OIDC).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryAuthFileSettings {
-    #[serde(default)]
-    pub rbac: Option<rbac::Settings>,
     #[serde(default)]
     pub oidc: Option<OidcVerifierSettings>,
 }
@@ -174,7 +162,6 @@ impl RegistryAuthFileSettings {
         build_auth_config_inner(
             network,
             AuthConfigParts {
-                rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
                 ..Default::default()
             },
@@ -182,12 +169,10 @@ impl RegistryAuthFileSettings {
     }
 }
 
-/// `[auth]` settings block for `gw-webdav` (RBAC + verifier OIDC + bootstrap admin env).
+/// `[auth]` settings block for `gw-webdav` (verifier OIDC + bootstrap admin env).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebdavAuthFileSettings {
-    #[serde(default)]
-    pub rbac: Option<rbac::Settings>,
     #[serde(default)]
     pub oidc: Option<OidcVerifierSettings>,
     #[serde(default)]
@@ -200,7 +185,6 @@ impl WebdavAuthFileSettings {
         build_auth_config_inner(
             network,
             AuthConfigParts {
-                rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
                 bootstrap_admin_password_env: self.bootstrap_admin_password_env.as_deref(),
                 ..Default::default()
@@ -209,13 +193,11 @@ impl WebdavAuthFileSettings {
     }
 }
 
-/// Canonical full `[auth]` file settings (OIDC client, SAML, SCIM, RBAC, bootstrap admin,
-/// identity mappings, and session/credential TTL bounds).
+/// Canonical full `[auth]` file settings (OIDC client, SAML, SCIM, bootstrap admin,
+/// and session/credential TTL bounds).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthFileSettings {
-    #[serde(default)]
-    pub rbac: Option<rbac::Settings>,
     #[serde(default)]
     pub oidc: Option<OidcFileSettings>,
     #[serde(default)]
@@ -229,8 +211,6 @@ pub struct AuthFileSettings {
     #[serde(default, skip_serializing)]
     pub bootstrap_admin_password: Option<contracts::SecretString>,
     #[serde(default)]
-    pub mapping_files: Vec<PathBuf>,
-    #[serde(default)]
     pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
     #[serde(default = "default_session_ttl_secs")]
     pub session_ttl_seconds: u64,
@@ -241,14 +221,12 @@ pub struct AuthFileSettings {
 impl Default for AuthFileSettings {
     fn default() -> Self {
         Self {
-            rbac: None,
             oidc: None,
             saml: None,
             scim: None,
             bootstrap_admin_password_env: None,
             bootstrap_admin_password_file: None,
             bootstrap_admin_password: None,
-            mapping_files: Vec::new(),
             workload_oidc_issuers: Vec::new(),
             session_ttl_seconds: default_session_ttl_secs(),
             credential_max_ttl_seconds: default_credential_ttl_secs(),
@@ -262,7 +240,6 @@ impl AuthFileSettings {
         build_auth_config_inner(
             network,
             AuthConfigParts {
-                rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_client),
                 saml: self.saml.as_ref(),
                 scim: self.scim.as_ref(),
@@ -272,7 +249,6 @@ impl AuthFileSettings {
                     .map(contracts::SecretString::expose_secret),
                 bootstrap_admin_password_file: self.bootstrap_admin_password_file.as_ref(),
                 bootstrap_admin_password_env: self.bootstrap_admin_password_env.as_deref(),
-                mapping_files: &self.mapping_files,
                 workload_oidc_issuers: &self.workload_oidc_issuers,
                 session_ttl_seconds: Some(self.session_ttl_seconds),
                 credential_max_ttl_seconds: Some(self.credential_max_ttl_seconds),
@@ -283,14 +259,12 @@ impl AuthFileSettings {
 
 #[derive(Default)]
 struct AuthConfigParts<'a> {
-    rbac: Option<&'a rbac::Settings>,
     oidc: Option<OidcBuildInput<'a>>,
     saml: Option<&'a SamlFileSettings>,
     scim: Option<&'a ScimFileSettings>,
     bootstrap_admin_password: Option<&'a str>,
     bootstrap_admin_password_file: Option<&'a PathBuf>,
     bootstrap_admin_password_env: Option<&'a str>,
-    mapping_files: &'a [PathBuf],
     workload_oidc_issuers: &'a [WorkloadOidcIssuerConfig],
     session_ttl_seconds: Option<u64>,
     credential_max_ttl_seconds: Option<u64>,
@@ -343,11 +317,6 @@ fn build_auth_config_inner(
     if let Some(secs) = parts.credential_max_ttl_seconds {
         cfg.limits.credential_max_ttl = Duration::from_secs(secs);
     }
-    cfg.providers.rbac = parts
-        .rbac
-        .map(|s| rbac::Policy::new(s.clone()))
-        .transpose()?
-        .map(Arc::new);
     if let Some(oidc) = parts.oidc {
         cfg.providers.oidc = Some(build_oidc_config(oidc)?);
     }
@@ -373,20 +342,6 @@ fn build_auth_config_inner(
         parts.bootstrap_admin_password_file,
         parts.bootstrap_admin_password_env,
     )?;
-    for path in parts.mapping_files {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take((MAX_MAPPING_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_MAPPING_BYTES {
-            return Err(Error::InvalidArgument(
-                "identity mapping exceeds 60 KiB".into(),
-            ));
-        }
-        let mapping: Mapping = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::invalid_input("invalid identity mapping JSON", e))?;
-        cfg.providers.initial_mappings.push(mapping);
-    }
     cfg.validate()?;
     Ok(cfg)
 }
@@ -517,7 +472,6 @@ mod tests {
         );
 
         let reg = RegistryAuthFileSettings {
-            rbac: None,
             oidc: Some(OidcVerifierSettings {
                 issuer: "https://idp.example.com".into(),
                 client_id: "gamja-reg".into(),
@@ -617,32 +571,6 @@ mod tests {
 
     #[test]
     fn config_parse_errors_preserve_underlying_causes() -> Result<()> {
-        let bad_mapping = std::env::temp_dir().join(format!(
-            "gamja-auth-bad-mapping-{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&bad_mapping, b"{not json")?;
-
-        let settings = AuthFileSettings {
-            mapping_files: vec![bad_mapping.clone()],
-            ..Default::default()
-        };
-        let err = settings
-            .to_auth_config(AuthNetworkConfig::from_parts(
-                "http://127.0.0.1:8080",
-                true,
-                &[],
-                &[],
-                None,
-            )?)
-            .err()
-            .expect("invalid mapping JSON must fail");
-        let _ = std::fs::remove_file(&bad_mapping);
-        assert!(matches!(err, Error::InvalidArgument(_)));
-        let msg = err.to_string();
-        assert!(msg.contains("invalid identity mapping JSON"), "{msg}");
-        assert!(msg.contains("line 1"), "{msg}");
-
         let cidr_err = AuthNetworkConfig::from_parts(
             "http://127.0.0.1:8080",
             true,

@@ -174,9 +174,12 @@ impl WebdavGatewayNode {
         let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
             return Ok(());
         };
-        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
-            auth.replace_quarantine_list(records)
-        })
+        gateway_kit::security::sync_security_state(
+            boot.agent_pool(),
+            |records| auth.replace_quarantine_list(records),
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
@@ -383,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_quarantine_and_revocation_updates_resiliently() -> Result<()> {
+    async fn sync_security_state_updates_resiliently() -> Result<()> {
         let identity_state = Arc::new(ToggleState::default());
         let authz_state = Arc::new(ToggleState::default());
         let authz_res_state = Arc::new(ToggleState::default());
@@ -437,10 +440,11 @@ mod tests {
         let sync_pool = pool.clone();
         let sync_auth = Arc::clone(&authority);
         tokio::task::spawn_blocking(move || {
-            gateway_kit::security::sync_quarantine_and_revocation(
+            gateway_kit::security::sync_security_state(
                 &sync_pool,
                 |records| sync_auth.replace_quarantine_list(records),
                 || sync_auth.sync_revocation_epoch().map(|_| ()),
+                || Ok(()),
             )
         })
         .await
@@ -456,10 +460,11 @@ mod tests {
         let sync_pool2 = pool.clone();
         let sync_auth2 = Arc::clone(&authority);
         let err = tokio::task::spawn_blocking(move || {
-            gateway_kit::security::sync_quarantine_and_revocation(
+            gateway_kit::security::sync_security_state(
                 &sync_pool2,
                 |records| sync_auth2.replace_quarantine_list(records),
                 || sync_auth2.sync_revocation_epoch().map(|_| ()),
+                || Ok(()),
             )
         })
         .await
@@ -482,10 +487,11 @@ mod tests {
             Duration::from_millis(20),
             stop_rx,
             move || {
-                gateway_kit::security::sync_quarantine_and_revocation(
+                gateway_kit::security::sync_security_state(
                     &bg_pool,
                     |records| bg_auth.replace_quarantine_list(records),
                     || bg_auth.sync_revocation_epoch().map(|_| ()),
+                    || Ok(()),
                 )
             },
         );

@@ -2,7 +2,6 @@
 
 use crate::{
     Authority,
-    identity::Identity,
     oidc::{OidcConfig, WorkloadOidcConfig},
     saml::{SamlConfig, xml},
     scim::ScimConfig,
@@ -20,7 +19,6 @@ pub struct ExternalAuthState {
     pub oidc: Option<OidcConfig>,
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
-    pub admin_claim: Option<(String, String)>,
     pub workload_oidc: Vec<WorkloadOidcConfig>,
 }
 
@@ -34,16 +32,6 @@ impl ExternalAuthState {
             saml.validate(allow_insecure_loopback)?;
         }
         self.scim.validate()?;
-        if let Some((claim, value)) = &self.admin_claim
-            && (claim.trim().is_empty()
-                || claim.len() > 128
-                || claim.chars().any(char::is_control)
-                || value.trim().is_empty()
-                || value.len() > 256
-                || value.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument("invalid admin claim mapping".into()));
-        }
         Ok(())
     }
 
@@ -75,11 +63,6 @@ impl ExternalAuthState {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn has_configured_oidc_issuer(&self, issuer: &str) -> bool {
-        self.oidc.as_ref().is_some_and(|o| o.issuer == issuer)
-            || self.workload_oidc.iter().any(|w| w.issuer == issuer)
     }
 }
 
@@ -239,41 +222,15 @@ fn find_descendant_local<'a>(root: &'a xml::Element, local: &str) -> Option<&'a 
     None
 }
 
-pub(crate) fn matches_admin_claim(
-    identity: &Identity,
-    admin_claim: Option<&(String, String)>,
-) -> bool {
-    let Some((claim, expected)) = admin_claim else {
-        return false;
-    };
-    if claim.is_empty() || expected.is_empty() {
-        return false;
-    }
-    match claim.as_str() {
-        "groups" => identity.groups.iter().any(|g| g == expected),
-        "roles" => identity.roles.iter().any(|r| r == expected),
-        "sub" => identity.subject == expected.as_str(),
-        "email" => identity.email.as_deref() == Some(expected.as_str()),
-        other => identity
-            .claims
-            .get(other)
-            .is_some_and(|vals| vals.iter().any(|v| v == expected)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        rbac,
-        test_support::{MemState, loopback_cfg},
-    };
+    use crate::test_support::{MemState, loopback_cfg};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
-    async fn waitfree_external_auth_and_rbac_concurrent_swap_consistency() -> Result<()> {
+    async fn waitfree_external_auth_concurrent_swap_consistency() -> Result<()> {
         let authority = Authority::new(Arc::new(MemState::default()), loopback_cfg()).await?;
-        assert!(!authority.has_rbac());
 
         let stop = Arc::new(AtomicBool::new(false));
         let (auth_ref, stop_ref) = (authority.clone(), stop.clone());
@@ -284,14 +241,8 @@ mod tests {
                         let mut seen = 0usize;
                         while !stop_ref.load(Ordering::Acquire) {
                             auth_ref.with_external_auth(|ext| {
-                                if let Some((c, v)) = &ext.admin_claim {
-                                    assert!(c == "role" && v.starts_with("gen-"));
-                                    seen += 1;
-                                }
-                            });
-                            auth_ref.with_rbac(|r| {
-                                if let Some(p) = r {
-                                    assert!(!p.revision().is_empty());
+                                if let Some(oidc) = &ext.oidc {
+                                    assert!(oidc.issuer.starts_with("https://"));
                                     seen += 1;
                                 }
                             });
@@ -303,27 +254,24 @@ mod tests {
         });
 
         for rev in 0..16 {
-            let policy = Arc::new(rbac::Policy::new(rbac::Settings {
-                scopes: vec!["groups".into()],
-                default_role: Some(format!("role:reader-{rev}")),
-                policy_csv: format!("p, role:reader-{rev}, objects, get, data/team/*, allow"),
-            })?);
-            authority.rbac_runtime.store(Some(policy));
             authority
                 .reload_external_auth(ExternalAuthState {
-                    scim: crate::scim::ScimConfig::new(),
-                    admin_claim: Some(("role".into(), format!("gen-{rev}"))),
+                    oidc: Some(OidcConfig::new(
+                        &format!("https://idp-{rev}.example.test"),
+                        "console",
+                    )),
+                    scim: crate::ScimConfig::new(),
                     ..ExternalAuthState::default()
                 })
                 .await?;
+            std::thread::yield_now();
         }
         stop.store(true, Ordering::Release);
         let _ = readers.join();
         assert_eq!(
-            authority.with_external_auth(|e| e.admin_claim.clone()),
-            Some(("role".into(), "gen-15".into()))
+            authority.with_external_auth(|e| e.oidc.as_ref().map(|o| o.issuer.clone())),
+            Some("https://idp-15.example.test".into())
         );
-        assert!(authority.has_rbac());
         Ok(())
     }
 }

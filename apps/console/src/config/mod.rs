@@ -284,9 +284,6 @@ impl ConsoleConfig {
             },
             |base, cfg| {
                 resolve_relative_path(base, &mut cfg.upload_work_directory);
-                for mapping in &mut cfg.auth.mapping_files {
-                    resolve_relative_path(base, mapping);
-                }
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,

@@ -1,4 +1,4 @@
-//! Cookie + current RBAC authorize each lifecycle operation; data adapters never decide policy.
+//! Cookie + current role policy authorize each lifecycle operation; data adapters never decide policy.
 use super::*;
 use contracts::containers::{Create, Kind};
 #[derive(Deserialize)]
@@ -31,11 +31,7 @@ impl Authority {
         let _request = self.enter()?;
         let a = self.session_access(cookie, Some(csrf)).await?;
         let command: Command = body_json(request).await?;
-        let resource = if command.kind == Kind::Bucket {
-            "buckets"
-        } else {
-            "shares"
-        };
+        let is_bucket = command.kind == Kind::Bucket;
         let port = self
             .config
             .ports
@@ -55,7 +51,9 @@ impl Authority {
         } else {
             self.check_read_allowed(&a.principal, Some(&a.upload_owner))?;
         }
-        if command.operation != "list" && !a.resource(resource, &command.operation, &command.name) {
+        if command.operation != "list"
+            && !a.allows_container(is_bucket, &command.operation, &command.name)
+        {
             return Err(Error::Unauthorized);
         }
         let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
@@ -65,18 +63,19 @@ impl Authority {
                     let records = port.containers(command.kind)?;
                     let visible = records
                         .into_iter()
-                        .filter(|container| a.resource(resource, "get", &container.id))
+                        .filter(|container| a.allows_container(is_bucket, "get", &container.id))
                         .map(|container| {
                             let mut value =
                                 serde_json::to_value(&container).map_err(Error::backend)?;
-                            value["can_delete"] =
-                                a.resource(resource, "delete", &container.name).into();
+                            value["can_delete"] = a
+                                .allows_container(is_bucket, "delete", &container.name)
+                                .into();
                             Ok(value)
                         })
                         .collect::<Result<Vec<_>>>()?;
                     Ok(serde_json::json!({
                         "containers": visible,
-                        "can_create": a.can_attempt(resource, "create"),
+                        "can_create": a.allows_container(is_bucket, "create", "*"),
                     }))
                 }
                 "create" => {

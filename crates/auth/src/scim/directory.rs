@@ -119,17 +119,9 @@ impl Authority {
         Ok(dir.enrichment(identity))
     }
 
-    pub(crate) async fn scim_enrichment_by_id(
-        &self,
-        user_id: &str,
-    ) -> Result<Option<(ScimUserRecord, ScimEnrichment)>> {
-        let dir = self.scim_directory().await?;
-        Ok(dir.enrichment_by_id(user_id))
-    }
-
     pub async fn list_directory(&self, cookie: &str) -> Result<DirectorySnapshot> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, None, "rbac", "get", "policy")
+        self.authorize_privileged_action(cookie, None, "cluster:ExternalAuthGet", "*")
             .await?;
         let users_raw = self.load_all_scim_users().await?;
         let groups = self.load_all_scim_groups().await?;
@@ -178,7 +170,7 @@ impl Authority {
         name: &str,
     ) -> Result<ScimTokenIssued> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", "policy")
+        self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         let name = name.trim();
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
@@ -218,7 +210,7 @@ impl Authority {
 
     pub async fn revoke_scim_token(&self, cookie: &str, csrf: &str, id: &str) -> Result<()> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", "policy")
+        self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         validate_scim_id(id)?;
         let key = format!("{SCIM_TOKENS}{id}");
@@ -246,7 +238,7 @@ impl Authority {
         active: bool,
     ) -> Result<()> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", "policy")
+        self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         validate_scim_id(id)?;
         let key = format!("{SCIM_USERS}{id}");

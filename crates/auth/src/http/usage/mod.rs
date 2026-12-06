@@ -1,5 +1,5 @@
 //! Permission-scoped per-storage logical usage endpoint (`GET /console/api/user/usage`).
-//! Strictly enforces the authenticated user's RBAC / `viewer_range` permissions before returning
+//! Strictly enforces the authenticated user's role policies before returning
 //! any space entry or summary total. Storage adapters never receive identity claims.
 
 mod collect;
@@ -19,57 +19,80 @@ impl Authority {
             return Err(Error::NotFound);
         }
         let _permit = self.enter()?;
-        let (access, identity, range) = self.session_access_with_context(cookie, None).await?;
+        let (access, identity) = self.session_access_with_context(cookie, None).await?;
 
         let Some(usage_provider) = self.config.ports.user_usage.clone() else {
             return catalog_json(&unavailable_usage_report(now_ms()));
         };
 
-        let bucket_read_only: BTreeMap<String, bool> = range
-            .spaces
-            .buckets
-            .targets
-            .iter()
-            .map(|t| (t.name.clone(), t.read_only))
-            .collect();
-        let share_read_only: BTreeMap<String, bool> = range
-            .spaces
-            .files
-            .targets
-            .iter()
-            .map(|t| (t.id.clone(), t.read_only))
-            .collect();
+        let bucket_read_only: BTreeMap<String, bool> = self
+            .config
+            .ports
+            .user_catalog
+            .as_ref()
+            .map(|cat| {
+                cat.buckets()
+                    .into_iter()
+                    .filter(|b| {
+                        access.allows(
+                            contracts::iam_actions::s3::LIST_BUCKET,
+                            &format!("arn:aws:s3:::{b}"),
+                        )
+                    })
+                    .map(|b| {
+                        let arn = format!("arn:aws:s3:::{b}/*");
+                        let ro = !access.allows(contracts::iam_actions::s3::PUT_OBJECT, &arn)
+                            && !access.allows(contracts::iam_actions::s3::DELETE_OBJECT, &arn);
+                        (b, ro)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let share_read_only: BTreeMap<String, bool> = self
+            .config
+            .ports
+            .user_files
+            .as_ref()
+            .map(|files| {
+                files
+                    .shares()
+                    .into_iter()
+                    .filter(|s| access.allows_share("share", &s.id, ""))
+                    .map(|s| {
+                        let ro = s.read_only
+                            || (!access.allows_share("put", &s.id, "")
+                                && !access.allows_share("delete", &s.id, ""));
+                        (s.id, ro)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        let can_catalog_registry = if self.config.ports.user_registry.is_some() {
-            range.spaces.registry.can_catalog
-        } else {
-            access
-                .rbac
+        let can_catalog_registry = if let Some(reg) = &self.config.ports.user_registry {
+            let role_allows = access.registry_only || access.allows_registry("catalog", "*");
+            let grants_allow = identity
                 .as_ref()
-                .map_or(access.is_admin, |p| p.allows("registry", "catalog", "*"))
+                .is_none_or(|id| reg.grants(id, None).catalog);
+            role_allows && grants_allow
+        } else {
+            access.allows_registry("catalog", "*")
         };
 
         // Pass only target names (never identity claims) so providers avoid scanning
         // unauthorized buckets/shares when catalog/files ports are wired.
         let scope = UsageScope {
-            buckets: self.config.ports.user_catalog.as_ref().map(|_| {
-                range
-                    .spaces
-                    .buckets
-                    .targets
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect()
-            }),
-            shares: self.config.ports.user_files.as_ref().map(|_| {
-                range
-                    .spaces
-                    .files
-                    .targets
-                    .iter()
-                    .map(|t| t.id.clone())
-                    .collect()
-            }),
+            buckets: self
+                .config
+                .ports
+                .user_catalog
+                .as_ref()
+                .map(|_| bucket_read_only.keys().cloned().collect()),
+            shares: self
+                .config
+                .ports
+                .user_files
+                .as_ref()
+                .map(|_| share_read_only.keys().cloned().collect()),
             registries: if !can_catalog_registry {
                 Some(Vec::new())
             } else {

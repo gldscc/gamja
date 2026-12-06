@@ -117,7 +117,6 @@ fn prefix_upper_bound(prefix: &str) -> String {
 mod tests {
     use super::*;
     use parking_lot::Mutex;
-    use std::sync::Arc;
     struct Rows {
         rows: Vec<String>,
         calls: Mutex<Vec<Option<String>>>,
@@ -157,20 +156,69 @@ mod tests {
         }
     }
     fn access() -> Access {
-        let policy=Arc::new(crate::rbac::Policy::new(crate::rbac::Settings{scopes:vec!["groups".into()],default_role:Some("role:reader".into()),policy_csv:"p, role:reader, objects, get, data/*, allow\np, role:reader, objects, get, data/hidden/*, deny".into()}).unwrap());
-        let rbac = policy.bind(&crate::identity::Identity {
-            issuer: "https://idp".into(),
-            subject: "reader".into(),
-            ..Default::default()
-        });
+        let store = std::sync::Arc::new(crate::test_support::MemState::default());
+        let authz_store = std::sync::Arc::new(
+            crate::authz::AuthzStore::new(store.clone(), store, Default::default()).unwrap(),
+        );
+        let actor = crate::authz::ActorAuthority::root();
+        authz_store
+            .upsert_namespace(
+                &actor,
+                crate::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        authz_store
+            .upsert_role(
+                &actor,
+                crate::authz::UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "reader".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/hidden/*"}]}"#.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let authorizer = std::sync::Arc::new(crate::authz::Authorizer::new(
+            authz_store,
+            std::sync::Arc::new(contracts::QuarantineSet::new()),
+            std::sync::Arc::new(crate::authz::DenialEmitter::new(
+                std::time::Duration::from_secs(60),
+                None,
+            )),
+            0,
+            64 * 1024,
+        ));
+        let principal = crate::authz::build_session_principal(
+            &crate::identity::Identity {
+                issuer: "https://idp".into(),
+                subject: "reader".into(),
+                ..Default::default()
+            },
+            "arn:gamja:iam::root:role/reader",
+            "root",
+            "reader",
+        )
+        .unwrap();
         Access {
             is_admin: false,
             principal: "reader".into(),
             upload_owner: "reader".into(),
-            role: None,
-            policy: None,
+            role: Some("arn:gamja:iam::root:role/reader".into()),
+            authz_principal: Some(principal),
+            authorizer,
+            registry_only: false,
             revision: None,
-            rbac: Some(rbac),
         }
     }
     #[test]

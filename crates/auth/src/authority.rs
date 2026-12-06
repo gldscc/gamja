@@ -1,7 +1,7 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
-use crate::{Config, ExternalAuthState, authz, cache, oidc, rbac, records, revocation, scim, sts};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::{Config, ExternalAuthState, authz, cache, oidc, records, revocation, scim, sts};
+use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
 use model::{CachePadded, Error, Result};
@@ -21,7 +21,6 @@ use zeroize::Zeroizing;
 
 const ATTEMPT_SHARDS: usize = 16;
 const TOTAL_ATTEMPTS_CAPACITY: usize = 1024;
-const POLICY_CACHE_CAPACITY: usize = 256;
 
 pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -49,7 +48,6 @@ pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
 pub struct Authority {
     pub(crate) records: Arc<dyn StateStore>,
     pub(crate) config: Config,
-    pub(crate) rbac_runtime: ArcSwapOption<rbac::Policy>,
     pub(crate) external_auth: Arc<ArcSwap<ExternalAuthState>>,
     pub(crate) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) authz_store: Arc<authz::AuthzStore>,
@@ -67,7 +65,6 @@ pub struct Authority {
     pub(crate) jwt_slots: Arc<Semaphore>,
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
-    pub(crate) policy_cache: model::cache::ShardedCache<[u8; 32], Arc<crate::policy::Policy>>,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
     pub(crate) local_authz_epoch: AtomicU64,
     closing: AtomicBool,
@@ -78,10 +75,8 @@ impl Authority {
         config.validate()?;
         let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
-        let initial = std::mem::take(&mut config.providers.initial_mappings);
         let bootstrap_file = config.authz.bootstrap_file.take();
         let oidc_client = oidc::Client::new(config.network.allow_insecure_loopback)?;
-        let initial_rbac = config.providers.rbac.clone();
         let max_credentials = config.limits.max_credentials;
         let initial_external_auth = Arc::new(ArcSwap::from_pointee(
             config.providers.to_external_auth_state(),
@@ -151,7 +146,6 @@ impl Authority {
         let this = Arc::new(Self {
             records,
             config,
-            rbac_runtime: ArcSwapOption::new(initial_rbac.clone()),
             external_auth: initial_external_auth,
             quarantine,
             authz_store,
@@ -173,7 +167,6 @@ impl Authority {
             jwt_slots: Arc::new(Semaphore::new(8)),
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
-            policy_cache: model::cache::ShardedCache::new(POLICY_CACHE_CAPACITY),
             local_revocation_epoch,
             local_authz_epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
@@ -181,9 +174,7 @@ impl Authority {
         let cur_authz_epoch = this.authz_store.epoch()?;
         this.local_authz_epoch
             .store(cur_authz_epoch, Ordering::Release);
-        if initial_rbac.is_none() && initial.is_empty() {
-            authz::verify_no_legacy_rbac_keys(this.records.as_ref())?;
-        }
+        authz::verify_no_legacy_rbac_keys(this.records.as_ref())?;
         if let Some(raw) = this
             .load(revocation::AUTH_REVOCATION_EPOCH_KEY.into(), 8)
             .await?
@@ -191,18 +182,8 @@ impl Authority {
             let epoch = revocation::decode_epoch(&raw)?;
             this.local_revocation_epoch.store(epoch, Ordering::Release);
         }
-        if let Some((settings, _)) = this
-            .json::<rbac::Settings>("auth/v1/rbac/policy".into())
-            .await?
-        {
-            let policy = Arc::new(rbac::Policy::new(settings)?);
-            this.rbac_runtime.store(Some(policy));
-        }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
-        }
-        for mapping in initial {
-            this.save_mapping_inner(mapping, true).await?;
         }
         if let Some(path) = bootstrap_file {
             authz::bootstrap_from_file(&this.authz_store, &path)?;
@@ -288,34 +269,6 @@ impl Authority {
 
     pub(crate) fn check_login_attempt(&self, ip: IpAddr) -> Result<()> {
         self.attempts[attempt_shard_index(ip)].lock().check(ip)
-    }
-
-    pub(crate) fn has_rbac(&self) -> bool {
-        self.rbac_runtime.load().is_some()
-    }
-
-    pub(crate) fn with_rbac<R>(&self, f: impl FnOnce(Option<&Arc<rbac::Policy>>) -> R) -> R {
-        let guard = self.rbac_runtime.load();
-        f(guard.as_ref())
-    }
-
-    pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
-        self.rbac_runtime.load_full()
-    }
-
-    /// Returns a cached compiled IAM [`crate::policy::Policy`] keyed by the SHA-256 digest of `policy_json`.
-    pub(crate) fn compiled_policy(&self, policy_json: &str) -> Result<Arc<crate::policy::Policy>> {
-        self.compiled_policy_with(policy_json, crate::policy::Policy::parse)
-    }
-
-    pub(crate) fn compiled_policy_with(
-        &self,
-        policy_json: &str,
-        parse: impl FnOnce(&str) -> Result<crate::policy::Policy>,
-    ) -> Result<Arc<crate::policy::Policy>> {
-        let key = digest(policy_json.as_bytes());
-        self.policy_cache
-            .get_or_try_insert_with(&key, || parse(policy_json).map(Arc::new))
     }
 
     /// Quarantine a principal in the wait-free `ArcSwap` quarantine set.
@@ -423,7 +376,6 @@ impl Authority {
     pub async fn status(&self) -> Result<Status> {
         let _permit = self.enter()?;
         let admin = self.admin_record().await?;
-        let rbac = self.rbac_runtime.load();
         let ext = self.external_auth.load();
         Ok(Status {
             oidc_configured: ext.oidc.is_some(),
@@ -432,11 +384,9 @@ impl Authority {
             saml_label: ext.saml.as_ref().and_then(|s| s.core.label.clone()),
             saml_entity_id: ext.saml.as_ref().map(|s| s.core.entity_id.clone()),
             scim_configured: ext.scim.enabled,
-            rbac_configured: rbac.is_some(),
-            rbac_scopes: rbac
-                .as_deref()
-                .map_or_else(Vec::new, |p| p.scopes().to_vec()),
-            rbac_revision: rbac.as_deref().map(|p| p.revision().to_owned()),
+            rbac_configured: false,
+            rbac_scopes: Vec::new(),
+            rbac_revision: None,
             local_admin_initialized: admin.is_some(),
             local_admin_disabled: admin.is_some_and(|a| a.disabled),
         })

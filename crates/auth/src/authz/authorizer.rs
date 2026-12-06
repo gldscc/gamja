@@ -235,6 +235,75 @@ impl Authorizer {
         Ok((decision, doc_ids))
     }
 
+    /// True when `principal` is allowed `action` across the entire `wildcard_arn` subtree
+    /// with no partial/conditional `Deny` rules that could restrict individual child objects.
+    pub fn covers_prefix_unconditionally(
+        &self,
+        principal: &Principal,
+        action: &str,
+        wildcard_arn: &str,
+    ) -> Result<bool> {
+        let prefix = wildcard_arn.trim_end_matches('*');
+        let probe_arn = format!("{prefix}__gamja_prefix_probe_0123456789abcdef__");
+        let req = AuthzRequest::new(action, wildcard_arn);
+        let probe_req = AuthzRequest::new(action, &probe_arn);
+        if !self.authorize(principal, &req)?.is_allow()
+            || !self.authorize(principal, &probe_req)?.is_allow()
+        {
+            return Ok(false);
+        }
+        let bucket = extract_s3_bucket_from_resource(wildcard_arn);
+        let (input, _) = self.build_effective_input(principal, &req, bucket)?;
+        let action_lower = action.to_ascii_lowercase();
+        let mut docs: Vec<&contracts::authz::CompiledPolicy> = input
+            .identity_docs
+            .iter()
+            .map(|d| d.policy.as_ref())
+            .collect();
+        docs.extend(
+            input
+                .namespace_boundaries
+                .values()
+                .map(|d| d.policy.as_ref()),
+        );
+        if let Some(d) = &input.permission_boundary {
+            docs.push(d.policy.as_ref());
+        }
+        if let Some(d) = &input.session_policy {
+            docs.push(d.policy.as_ref());
+        }
+        if let Some(d) = &input.resource_policy {
+            docs.push(d.policy.as_ref());
+        }
+        for doc in docs {
+            for stmt in &doc.statements {
+                let matches_act = if stmt.negated_actions {
+                    !stmt.actions.iter().any(|a| a.matches(&action_lower))
+                } else {
+                    stmt.actions.iter().any(|a| a.matches(&action_lower))
+                };
+                if !matches_act {
+                    continue;
+                }
+                if stmt.effect == contracts::authz::Effect::Deny {
+                    let touches_prefix = stmt.negated_resources
+                        || stmt.resources.iter().any(|tpl| {
+                            let raw = &tpl.raw;
+                            raw == "*"
+                                || raw.starts_with(prefix)
+                                || prefix.starts_with(raw.trim_end_matches('*'))
+                        });
+                    if touches_prefix {
+                        return Ok(false);
+                    }
+                } else if !stmt.conditions.is_empty() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn check_credential_stage(&self, principal: &Principal, now_secs: u64) -> Option<DenyReason> {
         if principal.kind() == PrincipalKind::Anonymous {
             return None;
@@ -308,7 +377,7 @@ impl Authorizer {
         let authz_epoch = self.store.epoch()?;
         let bucket = extract_s3_bucket_from_resource(req.resource).map(str::to_owned);
         let principal_or_role_id = cache_identity_key(principal);
-        let sess_digest = session_digest(req.session_policy_json);
+        let sess_digest = session_digest(req.inline_policy_json, req.session_policy_json);
         let cache_key = EffectiveCacheKey {
             principal_or_role_id,
             authz_epoch,
@@ -398,7 +467,21 @@ impl Authorizer {
                     });
                 }
             }
-            PrincipalKind::StaticKey | PrincipalKind::Anonymous => {}
+            PrincipalKind::StaticKey => {
+                if let Some(inline_json) = req.inline_policy_json {
+                    self.store
+                        .load_ns_boundary_cached(principal.namespace(), &mut ns_boundaries)?;
+                    let doc_id = format!("static-inline:{}", principal.arn());
+                    doc_ids.push(doc_id.clone());
+                    input.identity_docs.push(AuthzDoc {
+                        doc_id,
+                        authoring_namespace: principal.namespace().to_owned(),
+                        kind: PolicyKind::Inline,
+                        policy: self.cache.compile_cached(inline_json, PolicyKind::Inline)?,
+                    });
+                }
+            }
+            PrincipalKind::Anonymous => {}
         }
 
         if let Some(session_json) = req.session_policy_json {

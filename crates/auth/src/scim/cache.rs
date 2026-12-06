@@ -32,7 +32,6 @@ pub(crate) struct CachedScimDirectory {
     epoch: u64,
     loaded_at: Instant,
     users: Vec<Arc<ScimUserRecord>>,
-    by_id: HashMap<String, usize>,
     by_external_id: HashMap<String, usize>,
     by_user_name: HashMap<String, usize>,
     by_email: HashMap<String, usize>,
@@ -59,13 +58,11 @@ impl CachedScimDirectory {
     ) -> Self {
         let len = users.len();
         let mut arc_users = Vec::with_capacity(len);
-        let mut by_id = HashMap::with_capacity(len);
         let mut by_external_id = HashMap::with_capacity(len);
         let mut by_user_name = HashMap::with_capacity(len);
         let mut by_email = HashMap::with_capacity(len);
 
         for (idx, user) in users.into_iter().enumerate() {
-            by_id.entry(user.id.clone()).or_insert(idx);
             if let Some(ext) = &user.external_id {
                 by_external_id.entry(ext.clone()).or_insert(idx);
             }
@@ -80,7 +77,6 @@ impl CachedScimDirectory {
             epoch,
             loaded_at: Instant::now(),
             users: arc_users,
-            by_id,
             by_external_id,
             by_user_name,
             by_email,
@@ -111,14 +107,6 @@ impl CachedScimDirectory {
             })
             .copied()?;
         Some(self.enrichment_at(idx))
-    }
-
-    pub(crate) fn enrichment_by_id(
-        &self,
-        user_id: &str,
-    ) -> Option<(ScimUserRecord, ScimEnrichment)> {
-        let idx = *self.by_id.get(user_id)?;
-        Some(((*self.users[idx]).clone(), self.enrichment_at(idx)))
     }
 
     fn enrichment_at(&self, idx: usize) -> ScimEnrichment {

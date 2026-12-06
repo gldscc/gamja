@@ -199,15 +199,35 @@ impl Storage for Tree {
 
 fn files_cfg(idp: &MockIdp, tree: Arc<Tree>) -> Config {
     let mut c = idp.config();
-    c.providers.initial_mappings.clear();
     c.ports.console = Some(Arc::new(NullConsole));
     c.ports.user_files = Some(tree.clone());
     c.ports.user_objects = Some(tree);
-    c.providers.rbac = Some(rbac_policy(
-        &["groups"],
-        "g, groups:operators, role:user\np, role:user, shares, get, dataset-7, allow\np, role:user, files, list, dataset-7/, allow\np, role:user, files, *, dataset-7/docs/*, allow\np, role:user, objects, *, data/docs/*, allow",
-    ));
     c
+}
+
+fn seed_files_role(auth: &Authority, issuer: &str) {
+    seed_role(
+        auth,
+        "root",
+        "files-user",
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {
+                        "gamja:issuer": issuer,
+                        "gamja:claim/groups": ["operators"]
+                    }
+                }
+            }]
+        })
+        .to_string(),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"webdav:List","Resource":["arn:gamja:webdav:::share/dataset-7","arn:gamja:webdav:::share/dataset-7/","arn:gamja:webdav:::share/dataset-7/*"]},{"Effect":"Allow","Action":"webdav:*","Resource":"arn:gamja:webdav:::share/dataset-7/docs/*"},{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/docs/*"}]}"#,
+        false,
+    );
 }
 
 #[test]
@@ -217,6 +237,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         // Phase 1: file & object streaming CRUD + RBAC isolation + read-only guard.
         let tree = Arc::new(Tree::new(&["dataset-7", "data", "private"]));
         let auth = Authority::new(Arc::new(Memory::default()), files_cfg(&idp, tree.clone())).await.unwrap();
+        seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
         assert!(!sess.is_admin);
@@ -263,6 +284,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         gt.gate = Some(gate.clone());
         let gated = Arc::new(gt);
         let auth = Authority::new(Arc::new(Memory::default()), files_cfg(&idp, gated.clone())).await.unwrap();
+        seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
         let srv = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
@@ -290,6 +312,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let obs = charged.clone();
         cfg.ports.memory_reserve = Some(Arc::new(move |n| { obs.fetch_add(n, Ordering::SeqCst); Ok(Box::new(Lease(obs.clone(), n))) }));
         let auth = Authority::new(Arc::new(Memory::default()), cfg).await.unwrap();
+        seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let srv = auth.clone().serve_with_shutdown_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100)).await.unwrap();
         let addr = srv.local_addr();

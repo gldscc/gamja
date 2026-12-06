@@ -62,7 +62,6 @@ fn bump_revocation_epoch_in_store(store: &dyn StateStore, local_epoch: u64) -> R
 enum LocalInvalidation<'a> {
     All,
     Access(&'a str),
-    Role(&'a str),
 }
 
 impl Authority {
@@ -73,7 +72,6 @@ impl Authority {
                 self.invalidate_scim_cache();
             }
             LocalInvalidation::Access(access) => self.sts_cache.invalidate_access(access),
-            LocalInvalidation::Role(role_arn) => self.sts_cache.invalidate_role(role_arn),
         }
     }
 
@@ -151,13 +149,6 @@ impl Authority {
             .await
     }
 
-    /// Bump the shared revocation epoch for remote gateways while surgically evicting one role
-    /// mapping from the originating instance's local cache.
-    pub(crate) async fn bump_revocation_epoch_for_role(&self, role_arn: &str) -> Result<u64> {
-        self.bump_revocation_epoch_with_invalidation(LocalInvalidation::Role(role_arn))
-            .await
-    }
-
     /// Poll [`AUTH_REVOCATION_EPOCH_KEY`] and invalidate the local STS session cache if another
     /// instance has bumped the cluster revocation epoch.
     ///
@@ -191,12 +182,12 @@ impl Authority {
 mod tests {
     use super::*;
     use crate::{
-        Config, Mapping, ScimConfig,
+        Config, ScimConfig,
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         identity::{Identity, IdentityProvider},
-        rbac::{Policy as RbacPolicy, Settings as RbacSettings},
         service_account::{CreateServiceAccountRequest, UpdateServiceAccountRequest},
         session::Principal,
-        test_support::{MemState, MockOidcIdp, make_mapping},
+        test_support::{MemState, MockOidcIdp},
     };
     use contracts::StatePage;
     use http::Method;
@@ -209,15 +200,43 @@ mod tests {
     const ROLE: &str = "arn:aws:iam::123456789012:role/revocation-tester";
     const SCIM_BEARER: &str = "scim-test-static-bearer-token-0123456789";
 
-    fn role_mapping(issuer: &str) -> Mapping {
-        let mut m = make_mapping(
-            ROLE,
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::finance/*"}]}"#,
-        );
-        m.issuer = issuer.into();
-        m.subjects_any = vec!["alice".into(), "bob".into()];
-        m.allow_any_authenticated = false;
-        m
+    fn seed_revocation_role(auth: &Authority) {
+        let actor = ActorAuthority::root();
+        if auth
+            .authz_store()
+            .get_namespace("123456789012")
+            .unwrap()
+            .is_none()
+        {
+            auth.authz_store()
+                .upsert_namespace(
+                    &actor,
+                    UpsertNamespaceInput {
+                        namespace: "123456789012".into(),
+                        display_name: None,
+                        description: None,
+                        boundary_policy_json: None,
+                    },
+                )
+                .unwrap();
+        }
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "123456789012".into(),
+                    name: "revocation-tester".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateServiceAccount","iam:PassRole"],"Resource":"*"}]}"#.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
     }
 
     async fn build_authority(store: Arc<dyn StateStore>, idp: &MockOidcIdp) -> Arc<Authority> {
@@ -226,15 +245,6 @@ mod tests {
         cfg.providers.oidc = Some(idp.oidc_config());
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.providers.initial_mappings = vec![role_mapping(&idp.issuer)];
-        cfg.providers.rbac = Some(Arc::new(
-            RbacPolicy::new(RbacSettings {
-                scopes: vec!["groups".into()],
-                default_role: None,
-                policy_csv: "g, groups:devs, role:dev\np, role:dev, credentials, create, *, allow\np, role:dev, objects, *, finance/*, allow".into(),
-            })
-            .unwrap(),
-        ));
         cfg.providers.scim = ScimConfig {
             enabled: true,
             static_bearer_token: Some(zeroize::Zeroizing::new(SCIM_BEARER.into())),
@@ -272,6 +282,7 @@ mod tests {
         let idp = MockOidcIdp::start().await;
         let store = Arc::new(MemState::default());
         let console = build_authority(Arc::clone(&store) as Arc<dyn StateStore>, &idp).await;
+        seed_revocation_role(&console);
         let gateway = build_authority(Arc::clone(&store) as Arc<dyn StateStore>, &idp).await;
 
         assert_eq!(console.local_revocation_epoch(), 0);
@@ -311,7 +322,7 @@ mod tests {
                     groups: vec!["devs".into()],
                     ..Default::default()
                 }),
-                role_arn: "oidc:rbac".into(),
+                role_arn: ROLE.into(),
             })
             .await?;
         let sa = console

@@ -114,7 +114,7 @@ impl Authority {
     }
     pub async fn set_admin_disabled(&self, cookie: &str, csrf: &str, disabled: bool) -> Result<()> {
         let _permit = self.enter()?;
-        self.require_resource(cookie, Some(csrf), "rbac", "update", "local-admin")
+        self.authorize_privileged_action(cookie, Some(csrf), "iam:UpdateRole", "*")
             .await?;
         let (mut admin, raw) = self
             .json::<Admin>(KEY.into())
