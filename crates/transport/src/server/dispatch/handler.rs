@@ -9,7 +9,7 @@ use super::super::{
 };
 use super::framing::{
     RpcRequest, dispatch_controller_json, extract_peer_identity, is_controller_json_path,
-    reply_error, response, validate_rpc_envelope,
+    reject_pre_body, reply_error, response, validate_rpc_envelope,
 };
 use crate::metrics::RpcRoute as MetricsRpcRoute;
 use hyper::Response;
@@ -29,7 +29,7 @@ pub(crate) async fn handle_rpc(
 
 async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Response<ResponseBody> {
     if let Err(error) = validate_rpc_envelope(&request, state) {
-        return reply_error(error);
+        return reject_pre_body(request.into_body(), reply_error(error)).await;
     }
     if is_controller_json_path(request.path())
         && let Some(controller_api) = &state.services.control.controller_api
@@ -39,7 +39,11 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
     if let Some(ct) = request.headers().get(hyper::header::CONTENT_TYPE)
         && ct.as_bytes() != b"application/x-gamja-rpc"
     {
-        return reply_error(Error::InvalidArgument("invalid RPC content type".into()));
+        return reject_pre_body(
+            request.into_body(),
+            reply_error(Error::InvalidArgument("invalid RPC content type".into())),
+        )
+        .await;
     }
 
     let principal = request.peer().map(|p| &p.principal);
@@ -52,7 +56,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
             state.config.allow_console_admin,
         ) {
             Ok(scope) => scope,
-            Err(error) => return reply_error(error),
+            Err(error) => return reject_pre_body(request.into_body(), reply_error(error)).await,
         };
         return dispatch_authorized_route(route.id, request, authorized, state).await;
     }
@@ -63,12 +67,16 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
             state.config.enforces_role_rbac(),
             principal,
         ) {
-            return reply_error(error);
+            return reject_pre_body(request.into_body(), reply_error(error)).await;
         }
         return dispatch_extension_route(extension_route, request, state).await;
     }
 
-    reply_error(Error::InvalidArgument("unknown RPC service path".into()))
+    reject_pre_body(
+        request.into_body(),
+        reply_error(Error::InvalidArgument("unknown RPC service path".into())),
+    )
+    .await
 }
 
 async fn dispatch_extension_route(

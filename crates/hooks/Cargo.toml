@@ -9,7 +9,6 @@ publish.workspace = true
 contracts = { path = "../contracts", features = ["control"] }
 model = { path = "../model" }
 transport = { path = "../transport" }
-hex.workspace = true
 hmac.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

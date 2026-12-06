@@ -5,7 +5,7 @@
 //! scoped to a caller `(principal, roles)` identity, streaming byte ranges directly without
 //! full-object buffering, rejecting mutations on `ReadOnly` mounts, isolating
 //! `CowBranchOverlay` mutations to the branch overlay, and supporting both
-//! O(N + K log K) `select_nth_unstable_by` paging and bounded `CookieCursorCache` paging.
+//! O(N + K log K) `select_nth_unstable_by` paging and bounded `ShardedCache` cursor paging.
 
 mod dir;
 mod ext_ports;
@@ -20,9 +20,9 @@ use crate::{
     files::{EntryCondition, FilesError, FilesResult},
     unified_view::{ProjectedInode, ProjectionId, ProjectionPort, ProjectionRef},
 };
-use dir::CookieCursorCache;
+use dir::MAX_COOKIE_CACHE_ENTRIES;
 use helpers::{derive_export_id, to_file_attributes};
-use parking_lot::Mutex;
+use model::cache::ShardedCache;
 use std::sync::Arc;
 
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -36,7 +36,7 @@ pub struct ProjectedFilesAdapter {
     roles: Vec<String>,
     export_id: [u8; 16],
     dataset: u64,
-    cursor_cache: Option<Arc<Mutex<CookieCursorCache>>>,
+    cursor_cache: Option<Arc<ShardedCache<(u64, u64), String>>>,
 }
 
 impl ProjectedFilesAdapter {
@@ -69,9 +69,9 @@ impl ProjectedFilesAdapter {
         }
     }
 
-    /// Enable or disable bounded `CookieCursorCache` + `ProjectionPort::readdir_page` cursor paging for `readdir`.
+    /// Enable or disable bounded `ShardedCache` + `ProjectionPort::readdir_page` cursor paging for `readdir`.
     pub fn with_cursor_paging(mut self, enabled: bool) -> Self {
-        self.cursor_cache = enabled.then(|| Arc::new(Mutex::new(CookieCursorCache::default())));
+        self.cursor_cache = enabled.then(|| Arc::new(ShardedCache::new(MAX_COOKIE_CACHE_ENTRIES)));
         self
     }
 

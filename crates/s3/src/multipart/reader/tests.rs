@@ -175,7 +175,7 @@ fn register_part(
     data_id: &str,
     bytes: Vec<u8>,
 ) -> CompletedPart {
-    let etag = hex::encode(Md5::digest(&bytes));
+    let etag = model::hex::encode(&Md5::digest(&bytes));
     let len = bytes.len() as u64;
     parts.insert_part(DatasetId(dataset), &data_key(upload, data_id), bytes);
     let record = PartRecord {
@@ -207,7 +207,7 @@ fn five_mib_part_uses_at_most_three_get_range_rpcs_with_exact_bytes_and_md5() {
     let state = setup_parts_state(dir.path(), records.clone(), parts.clone());
 
     let expected = deterministic_bytes(5 * 1024 * 1024, 0x5eed_1234_5678_9abc);
-    let expected_md5 = hex::encode(Md5::digest(&expected));
+    let expected_md5 = model::hex::encode(&Md5::digest(&expected));
     let completed = register_part(
         &records,
         &parts,
@@ -231,7 +231,7 @@ fn five_mib_part_uses_at_most_three_get_range_rpcs_with_exact_bytes_and_md5() {
 
     assert_eq!(output.len(), expected.len());
     assert_eq!(output, expected);
-    assert_eq!(hex::encode(Md5::digest(&output)), expected_md5);
+    assert_eq!(model::hex::encode(&Md5::digest(&output)), expected_md5);
     assert!(
         parts.get_range_calls.load(Ordering::SeqCst) <= 3,
         "expected <= 3 get_range RPCs for 5 MiB part, got {}",

@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 contracts = { path = "../contracts", features = ["control"] }
-hex.workspace = true
 model = { path = "../model" }
 transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }

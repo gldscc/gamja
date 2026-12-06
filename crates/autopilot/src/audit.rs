@@ -344,7 +344,7 @@ fn compute_entry_hash(entry: &AuditEntry) -> String {
         hash_len_prefixed(&mut hasher, detail_text.as_bytes());
     }
     hash_len_prefixed(&mut hasher, entry.prev_hash.as_bytes());
-    hex::encode(hasher.finalize().as_bytes())
+    model::hex::encode(hasher.finalize().as_bytes())
 }
 
 fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {

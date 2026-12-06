@@ -1,28 +1,25 @@
 //! Cache a decoded block fence against the exact immutable Store root that supplied it.
 use super::{Access, NativeBlockShard, Scope, State, VolumeId};
-use arc_swap::ArcSwapOption;
-use model::{CachePadded, Error, Result};
-use std::sync::Arc;
+use model::{CachePadded, Error, Result, cache::ShardedCache};
 
-#[derive(Default)]
-pub(super) struct ScopeCache {
-    entry: CachePadded<ArcSwapOption<Entry>>,
-}
+const SCOPE_CACHE_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy)]
-struct Entry {
+pub(super) struct ScopeEntry {
     generation: u64,
-    volume: VolumeId,
     state: State,
+}
+
+pub(super) fn new_scope_cache() -> CachePadded<ShardedCache<VolumeId, ScopeEntry>> {
+    CachePadded::new(ShardedCache::new(SCOPE_CACHE_CAPACITY))
 }
 
 impl NativeBlockShard {
     /// Both journal adapters hold their request gate across this check and the I/O.
     pub(super) fn checked_journal_scope(&self, access: Access) -> Result<(Scope, u64)> {
         let scope = self.access_scope(access)?;
-        let cached = self.scope_cache.entry.load();
-        let cached_entry = cached.as_deref().copied();
-        let read = match cached_entry.filter(|entry| entry.volume == access.volume) {
+        let cached_entry = self.scope_cache.get(&access.volume);
+        let read = match cached_entry {
             Some(entry) => self
                 .store
                 .get_if_gen_changed(scope.key(), entry.generation)?,
@@ -39,22 +36,8 @@ impl NativeBlockShard {
             }
             Some((generation, value)) => {
                 let state = self.load_state(value)?;
-                let next = Arc::new(Entry {
-                    generation,
-                    volume: access.volume,
-                    state,
-                });
-                // A concurrent reader can still finish on an older immutable root.
-                self.scope_cache.entry.rcu(|current| {
-                    if current
-                        .as_ref()
-                        .is_none_or(|entry| entry.generation <= generation)
-                    {
-                        Some(Arc::clone(&next))
-                    } else {
-                        current.clone()
-                    }
-                });
+                self.scope_cache
+                    .insert(access.volume, ScopeEntry { generation, state });
                 state
             }
         };
@@ -72,16 +55,22 @@ mod tests {
         routing::{OwnerEpoch, ShardId},
     };
     use std::sync::{
-        Barrier,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use volume::Limits;
 
     #[test]
-    fn scope_cache_is_cache_line_padded_and_wait_free_under_concurrent_access_and_fencing()
-    -> Result<()> {
-        assert_eq!(std::mem::align_of::<ScopeCache>(), model::CACHE_LINE_ALIGN);
-        assert!(std::mem::size_of::<ScopeCache>() >= model::CACHE_LINE_ALIGN);
+    fn scope_cache_is_cache_line_padded_and_safe_under_concurrent_access_and_fencing() -> Result<()>
+    {
+        assert_eq!(
+            std::mem::align_of::<CachePadded<ShardedCache<VolumeId, ScopeEntry>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(
+            std::mem::size_of::<CachePadded<ShardedCache<VolumeId, ScopeEntry>>>()
+                >= model::CACHE_LINE_ALIGN
+        );
 
         let dir = tempfile::tempdir()?;
         let pool = Pool::create_image(

@@ -161,7 +161,7 @@ pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
 pub struct NativeBlockShard {
     store: Arc<Store>,
     shard: ShardId,
-    scope_cache: scope::ScopeCache,
+    scope_cache: model::CachePadded<model::cache::ShardedCache<VolumeId, scope::ScopeEntry>>,
     pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
     volume_locks: Arc<VolumeLocks>,
     pairing: Option<CoalescePairing>,
@@ -176,7 +176,7 @@ impl NativeBlockShard {
         Self {
             store,
             shard,
-            scope_cache: scope::ScopeCache::default(),
+            scope_cache: scope::new_scope_cache(),
             pin_cache,
             volume_locks,
             pairing: None,

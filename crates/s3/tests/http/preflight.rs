@@ -129,7 +129,7 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
     use base64::Engine;
-    let gz = hex::decode("1f8b08000000000002ffcb2f482c2c4d5548afca2c5048aa2c492d56282e49ac5448cd4bce4f494de10200ab3787c41f000000").unwrap();
+    let gz = model::hex::decode_vec("1f8b08000000000002ffcb2f482c2c4d5548afca2c5048aa2c492d56282e49ac5448cd4bce4f494de10200ab3787c41f000000").unwrap();
     async fn assert_enc(srv: &Running, key: &str, enc: Option<&str>, gz: &[u8]) {
         for m in ["GET", "HEAD"] {
             let r = srv.req(m, &format!("/test-bucket/{key}")).await;

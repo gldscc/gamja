@@ -125,7 +125,7 @@ impl PartsReader {
                 .map_or(0, |part| part.record.part.bytes - part.offset);
             if remaining == 0 {
                 if let Some(part) = self.current.take()
-                    && hex::encode(part.hash.finalize()) != part.record.part.etag
+                    && model::hex::encode(&part.hash.finalize()) != part.record.part.etag
                 {
                     return Err(io_error("checksum mismatch"));
                 }
@@ -175,7 +175,7 @@ impl PartsReader {
             };
             if finished
                 && let Some(part) = self.current.take()
-                && hex::encode(part.hash.finalize()) != part.record.part.etag
+                && model::hex::encode(&part.hash.finalize()) != part.record.part.etag
             {
                 self.buffer.clear();
                 self.buf_pos = 0;

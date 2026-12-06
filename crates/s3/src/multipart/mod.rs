@@ -184,7 +184,7 @@ fn index_prefix(bucket: &str, owner: &str) -> String {
     use sha2::Digest;
     format!(
         "i/{bucket}/{}/",
-        hex::encode(sha2::Sha256::digest(owner.as_bytes()))
+        model::hex::encode(&sha2::Sha256::digest(owner.as_bytes()))
     )
 }
 
@@ -198,7 +198,7 @@ fn web_index_prefix(bucket: &str, owner: &str) -> String {
     hash.update((bucket.len() as u64).to_be_bytes());
     hash.update(bucket.as_bytes());
     hash.update(owner.as_bytes());
-    format!("wi/{}/", hex::encode(hash.finalize()))
+    format!("wi/{}/", model::hex::encode(&hash.finalize()))
 }
 
 fn index_key(upload: &Upload) -> String {

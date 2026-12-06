@@ -1718,8 +1718,8 @@ async fn a69_concurrent_executions_with_explicit_execution_context_never_bleed_a
             let res = b_bob.execute_tier1(&act, &bob_ctx).await.unwrap();
             assert_eq!(res["applied"], true);
         }
-        let t2 = Tier2Action::DrainRack {
-            rack_id: "rack-b".to_owned(),
+        let t2 = Tier2Action::DecommissionNode {
+            node_id: "node-02".to_owned(),
             reason: "bob-drain".to_owned(),
         };
         let res2 = b_bob.execute_tier2_approved(&t2, &bob_ctx).await.unwrap();
@@ -1734,17 +1734,17 @@ async fn a69_concurrent_executions_with_explicit_execution_context_never_bleed_a
     assert_eq!(ops.len(), 22);
     for op in &ops {
         match &op.op {
-            AdminOpKind::AdjustScrubIops { target_node_id, .. }
-            | AdminOpKind::SetNodeState { target_node_id, .. } => {
+            AdminOpKind::AdjustScrubIops { target_node_id, .. } => {
                 assert_eq!(target_node_id, "node-01");
                 assert_eq!(op.on_behalf_of, "human:alice");
             }
+            AdminOpKind::SetNodeState { target_node_id, .. } => match target_node_id.as_str() {
+                "node-01" => assert_eq!(op.on_behalf_of, "human:alice"),
+                "node-02" => assert_eq!(op.on_behalf_of, "human:bob"),
+                other => panic!("unexpected SetNodeState target: {other}"),
+            },
             AdminOpKind::SetRebalanceThrottle { target, .. } => {
                 assert_eq!(target, "node-02");
-                assert_eq!(op.on_behalf_of, "human:bob");
-            }
-            AdminOpKind::DrainRack { rack_id, .. } => {
-                assert_eq!(rack_id, "rack-b");
                 assert_eq!(op.on_behalf_of, "human:bob");
             }
             other => panic!("unexpected op: {other:?}"),

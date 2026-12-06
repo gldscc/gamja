@@ -2,7 +2,6 @@
 //! Non-blocking P2 S3 object outbox emitter (`0 ms` overhead on `PutObject` / `DeleteObject`).
 
 use crate::shield::ShieldOutboxHook;
-use arc_swap::ArcSwap;
 use contracts::{
     StateStore,
     branch::BRANCH_ENVELOPE_PREFIX,
@@ -10,7 +9,9 @@ use contracts::{
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
     object_meta,
 };
-use model::{DatasetId, ObjectInfo, Result, text::truncate_utf8_owned, time::now_ms};
+use model::{
+    DatasetId, ObjectInfo, Result, cache::ShardedCache, text::truncate_utf8_owned, time::now_ms,
+};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
@@ -111,61 +112,39 @@ enum QueuedOutboxItem {
     Direct(CloudEvent),
 }
 
-struct BucketNameCache {
-    buckets: ArcSwap<BTreeMap<DatasetId, Arc<str>>>,
-    write_lock: Mutex<()>,
-    catalog: Option<Arc<dyn Directory + Send + Sync>>,
-}
+/// Default bounded capacity for the cached `DatasetId -> bucket_name` lookup table.
+const DEFAULT_BUCKET_CACHE_CAPACITY: usize = 4096;
 
-impl BucketNameCache {
-    fn new(
-        initial: &BTreeMap<String, DatasetId>,
-        catalog: Option<Arc<dyn Directory + Send + Sync>>,
-    ) -> Self {
-        let mut map = BTreeMap::new();
-        for (name, &ds) in initial {
-            map.insert(ds, Arc::<str>::from(name.as_str()));
-        }
-        Self {
-            buckets: ArcSwap::from_pointee(map),
-            write_lock: Mutex::new(()),
-            catalog,
-        }
+async fn resolve_bucket_name(
+    buckets: &ShardedCache<DatasetId, Arc<str>>,
+    catalog: Option<&Arc<dyn Directory + Send + Sync>>,
+    dataset: DatasetId,
+) -> Option<Arc<str>> {
+    if let Some(name) = buckets.get(&dataset) {
+        return Some(name);
     }
-
-    fn try_get(&self, dataset: DatasetId) -> Option<Arc<str>> {
-        self.buckets.load().get(&dataset).cloned()
+    let catalog = catalog?.clone();
+    let listed = tokio::task::spawn_blocking(move || catalog.containers(ContainerKind::Bucket))
+        .await
+        .ok()?
+        .ok()?;
+    let mut resolved = None;
+    for entry in listed {
+        let id = DatasetId(entry.dataset);
+        let name = Arc::<str>::from(entry.name);
+        if id == dataset {
+            resolved = Some(Arc::clone(&name));
+        }
+        buckets.insert(id, name);
     }
-
-    async fn resolve_async(&self, dataset: DatasetId) -> Option<Arc<str>> {
-        if let Some(name) = self.buckets.load().get(&dataset) {
-            return Some(Arc::clone(name));
-        }
-        let catalog = self.catalog.as_ref()?.clone();
-        let listed = tokio::task::spawn_blocking(move || catalog.containers(ContainerKind::Bucket))
-            .await
-            .ok()?
-            .ok()?;
-        let _guard = self.write_lock.lock();
-        let current = self.buckets.load();
-        if let Some(name) = current.get(&dataset) {
-            return Some(Arc::clone(name));
-        }
-        let mut next = (**current).clone();
-        for entry in listed {
-            next.insert(DatasetId(entry.dataset), Arc::<str>::from(entry.name));
-        }
-        let resolved = next.get(&dataset).cloned();
-        self.buckets.store(Arc::new(next));
-        resolved
-    }
+    resolved.or_else(|| buckets.get(&dataset))
 }
 
 /// Bounded, non-blocking (`try_send`) S3 outbox emitter with background P2 drain task.
 pub struct S3OutboxEmitter {
     tx: mpsc::Sender<QueuedOutboxItem>,
     broadcast_tx: broadcast::Sender<CloudEvent>,
-    buckets: Arc<BucketNameCache>,
+    buckets: Arc<ShardedCache<DatasetId, Arc<str>>>,
     seq: AtomicU64,
     enqueued_total: Arc<AtomicU64>,
     delivered_total: Arc<AtomicU64>,
@@ -187,7 +166,12 @@ impl S3OutboxEmitter {
         let cap = capacity.max(1);
         let (tx, rx) = mpsc::channel(cap);
         let (broadcast_tx, _) = broadcast::channel(256);
-        let buckets = Arc::new(BucketNameCache::new(initial_buckets, catalog));
+        let buckets = Arc::new(ShardedCache::new(
+            initial_buckets.len().max(DEFAULT_BUCKET_CACHE_CAPACITY),
+        ));
+        for (name, &ds) in initial_buckets {
+            buckets.insert(ds, Arc::<str>::from(name.as_str()));
+        }
         let (enqueued_total, delivered_total, dropped_full_total, delivery_errors_total, queue_len) = (
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
@@ -200,6 +184,7 @@ impl S3OutboxEmitter {
             rx,
             stop_rx,
             buckets: Arc::clone(&buckets),
+            catalog,
             sink,
             broadcast_tx: broadcast_tx.clone(),
             delivered_total: Arc::clone(&delivered_total),
@@ -224,15 +209,9 @@ impl S3OutboxEmitter {
 
     /// Seed additional `bucket -> DatasetId` mappings into the fast in-memory cache.
     pub fn seed_buckets(&self, buckets: &BTreeMap<String, DatasetId>) {
-        if buckets.is_empty() {
-            return;
-        }
-        let _guard = self.buckets.write_lock.lock();
-        let mut next = (**self.buckets.buckets.load()).clone();
         for (name, &ds) in buckets {
-            next.insert(ds, Arc::<str>::from(name.as_str()));
+            self.buckets.insert(ds, Arc::<str>::from(name.as_str()));
         }
-        self.buckets.buckets.store(Arc::new(next));
     }
 
     /// Non-blocking `try_send` for `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
@@ -243,7 +222,7 @@ impl S3OutboxEmitter {
         }
         let item = QueuedOutboxItem::Object {
             dataset,
-            bucket: self.buckets.try_get(dataset),
+            bucket: self.buckets.get(&dataset),
             key: key.to_owned(),
             timestamp_ms: now_ms(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
@@ -263,7 +242,7 @@ impl S3OutboxEmitter {
         }
         let item = QueuedOutboxItem::Object {
             dataset,
-            bucket: self.buckets.try_get(dataset),
+            bucket: self.buckets.get(&dataset),
             key: key.to_owned(),
             timestamp_ms: now_ms(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
@@ -284,7 +263,7 @@ impl S3OutboxEmitter {
 
     pub(crate) fn bucket_name(&self, dataset: DatasetId) -> Arc<str> {
         self.buckets
-            .try_get(dataset)
+            .get(&dataset)
             .unwrap_or_else(|| Arc::<str>::from(format!("dataset-{}", dataset.0)))
     }
 
@@ -332,7 +311,8 @@ impl S3OutboxEmitter {
 struct DrainCtx {
     rx: mpsc::Receiver<QueuedOutboxItem>,
     stop_rx: watch::Receiver<bool>,
-    buckets: Arc<BucketNameCache>,
+    buckets: Arc<ShardedCache<DatasetId, Arc<str>>>,
+    catalog: Option<Arc<dyn Directory + Send + Sync>>,
     sink: Arc<dyn OutboxSink>,
     broadcast_tx: broadcast::Sender<CloudEvent>,
     delivered_total: Arc<AtomicU64>,
@@ -379,13 +359,15 @@ async fn dispatch_one(ctx: &DrainCtx, item: QueuedOutboxItem) {
         } => {
             let bucket = match bucket {
                 Some(b) => b,
-                None => match ctx.buckets.resolve_async(dataset).await {
-                    Some(b) => b,
-                    None => {
-                        ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
-                        return;
+                None => {
+                    match resolve_bucket_name(&ctx.buckets, ctx.catalog.as_ref(), dataset).await {
+                        Some(b) => b,
+                        None => {
+                            ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                     }
-                },
+                }
             };
             match build_cloud_event(&bucket, &key, dataset, timestamp_ms, seq, op) {
                 Ok(evt) => evt,

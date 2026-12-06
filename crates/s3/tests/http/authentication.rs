@@ -104,7 +104,7 @@ fn presigned(addr: SocketAddr, token: Option<&str>) -> String {
         .collect::<Vec<_>>()
         .join("&");
     let canon = format!("GET\n/test-bucket/public\n{q}\nhost:{addr}\n\nhost\nUNSIGNED-PAYLOAD");
-    let ch = hex::encode(Sha256::digest(canon.as_bytes()));
+    let ch = model::hex::encode(&Sha256::digest(canon.as_bytes()));
     let sts = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{ch}");
     let sig = sigv4_signature(SECRET, &date[..8], &sts);
     format!("/test-bucket/public?{q}&X-Amz-Signature={sig}")

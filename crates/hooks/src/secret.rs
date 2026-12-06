@@ -70,7 +70,7 @@ pub fn sign_hmac_sha256(secret: &[u8], payload: &[u8]) -> String {
     };
     mac.update(payload);
     let digest = mac.finalize().into_bytes();
-    format!("sha256={}", hex::encode(digest))
+    format!("sha256={}", model::hex::encode(&digest))
 }
 
 /// Constant-time verification of a `sha256=<64-char hex>` header value.
@@ -81,7 +81,8 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_header: &str)
     if hex_part.len() != 64 {
         return false;
     }
-    let Ok(expected) = hex::decode(hex_part) else {
+    let Ok(expected) = model::hex::decode_array_exact::<32>(hex_part, "invalid signature hex")
+    else {
         return false;
     };
     let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {

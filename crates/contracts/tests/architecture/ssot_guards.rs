@@ -2433,3 +2433,305 @@ fn wp3c_ssot_guard_detector_catches_synthetic_violations_and_ignores_comments_an
         .is_empty()
     );
 }
+
+const WAVE5_DELETED_PATHS: &[&str] = &[
+    "apps/gw-table/src/coordinator_2pc/token_cache.rs",
+    "crates/replication/src/healer/orphan.rs",
+    "crates/nfs/src/server/metadata_fast.rs",
+    "crates/registry/src/cdc",
+];
+
+fn has_external_hex_usage(masked: &str) -> bool {
+    let trimmed = masked.trim_start();
+    if trimmed.starts_with("use hex;")
+        || trimmed.starts_with("use hex::")
+        || trimmed.starts_with("use ::hex")
+    {
+        return true;
+    }
+    for pattern in ["hex::encode(", "hex::decode(", "hex::decode_to_slice("] {
+        let mut start = 0usize;
+        while let Some(offset) = masked[start..].find(pattern) {
+            let idx = start + offset;
+            let before = &masked[..idx];
+            if !(before.ends_with("model::")
+                || before.ends_with("crate::")
+                || before.ends_with("super::"))
+            {
+                return true;
+            }
+            start = idx + pattern.len();
+        }
+    }
+    false
+}
+
+fn scan_wave5_external_hex(rel: &str, content: &str) -> Vec<String> {
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    let cleaned = strip_rust_comments(&all_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        if has_external_hex_usage(&masked) {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden external `hex` usage (use `model::hex` SSOT): {}",
+                masked.trim()
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_wave5_prod_ssot_locks(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+
+        if rel != "crates/model/src/text.rs" && line_declares_fn(trimmed, "truncate_utf8") {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `fn truncate_utf8` (use `model::text::truncate_utf8` SSOT)"
+            ));
+        }
+        if rel != "crates/model/src/sys_mem.rs"
+            && (line_declares_fn(trimmed, "parse_proc_meminfo")
+                || line_declares_fn(trimmed, "parse_cgroup_v2_memory_max"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate memory parser (use `model::sys_mem` SSOT)"
+            ));
+        }
+        if rel != "crates/auth/src/cas.rs"
+            && !rel.starts_with("crates/webdav/src/locking/")
+            && (idents.contains(&"MAX_CAS_RETRIES") || idents.contains(&"MAX_EPOCH_CAS_RETRIES"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden local CAS retry constant (use `auth::cas::DEFAULT_CAS_RETRIES`)"
+            ));
+        }
+        for purged in [
+            "IdempotencyTokenCache",
+            "EventRing",
+            "BucketNameCache",
+            "ColdCache",
+            "ScopeCache",
+            "CookieCursorCache",
+        ] {
+            if idents.contains(&purged) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged Wave 5 custom cache/ring `{purged}`"
+                ));
+            }
+        }
+        if rel == "apps/gw-registry/src/config.rs" && idents.contains(&"work_directory") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `work_directory` in gw-registry config"
+            ));
+        }
+        if (rel.starts_with("crates/registry/") || rel.starts_with("apps/gw-registry/"))
+            && idents.contains(&"cdc_dedup_min_bytes")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged `cdc_dedup_min_bytes`"
+            ));
+        }
+        if rel.starts_with("apps/gw-s3/") && idents.contains(&"encode_branch_key_envelope") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `encode_branch_key_envelope` (use `contracts::branch::BranchSelector::encode_envelope`)"
+            ));
+        }
+        if (rel.starts_with("crates/objects/src/")
+            && !rel.starts_with("crates/objects/src/branch/")
+            && (idents.contains(&"head_object_branch") || idents.contains(&"put_object_branch")))
+            || trimmed.contains("FileObjects::head_object_branch")
+            || trimmed.contains("FileObjects::put_object_branch")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `FileObjects` branch helper (use `BranchedObjectService`)"
+            ));
+        }
+        if rel.starts_with("apps/console/") && idents.contains(&"delegate_authority_post") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged `delegate_authority_post`"
+            ));
+        }
+        if rel.starts_with("apps/agent/src/runtime/")
+            && (idents.contains(&"online_gc_loop")
+                || idents.contains(&"scrubber_loop")
+                || idents.contains(&"telemetry_loop"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged agent runtime loop"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave5_ssot_locks_and_purged_files_cannot_regress() {
+    let root = workspace_root();
+    for deleted in WAVE5_DELETED_PATHS {
+        assert!(
+            !root.join(deleted).exists(),
+            "purged Wave 5 path `{deleted}` must not exist"
+        );
+    }
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let rel_path = path.strip_prefix(&root).unwrap_or(path);
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave5_external_hex(&rel, &content));
+    }
+
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave5_prod_ssot_locks(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 5a-5g SSOT lock violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wave5_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let hex_sample = r#"
+        // hex::encode(x), hex::decode(y), use hex; in comments are ignored.
+        use model::hex::{decode_array_lower, encode};
+        use ::hex;
+        fn ok_and_bad(b: &[u8]) {
+            let _ = "hex::encode(b) hex::decode(b)";
+            let _ = model::hex::encode(b);
+            let _ = crate::hex::encode(b);
+            let _ = super::hex::decode_vec("aa");
+            let _ = hex::encode(b);
+            let _ = ::hex::encode(b);
+            let _ = hex::decode("aa");
+            let _ = hex::decode_to_slice("aa", &mut []);
+        }
+    "#;
+    let hex_hits = scan_wave5_external_hex("crates/demo/src/lib.rs", hex_sample);
+    assert_eq!(hex_hits.len(), 5, "unexpected hex hits: {hex_hits:?}");
+
+    let prod_sample = r#"
+        // fn truncate_utf8, IdempotencyTokenCache, EventRing, BucketNameCache, ColdCache, ScopeCache, CookieCursorCache in comments ignored.
+        const MAX_CAS_RETRIES: usize = 3;
+        const MAX_EPOCH_CAS_RETRIES: usize = 3;
+        fn truncate_utf8(s: &str, max: usize) -> &str { &s[..max] }
+        fn parse_proc_meminfo(_: &str) -> (Option<u64>, Option<u64>) { (None, None) }
+        fn parse_cgroup_v2_memory_max(_: &str) -> Option<u64> { None }
+        struct IdempotencyTokenCache;
+        struct EventRing;
+        struct BucketNameCache;
+        struct ColdCache;
+        struct ScopeCache;
+        struct CookieCursorCache;
+        fn calls() {
+            let _ = FileObjects::head_object_branch;
+            let _ = FileObjects::put_object_branch;
+        }
+        #[cfg(test)]
+        mod tests {
+            fn truncate_utf8() {}
+            struct IdempotencyTokenCache;
+        }
+    "#;
+    let prod_hits = scan_wave5_prod_ssot_locks("crates/demo/src/lib.rs", prod_sample);
+    assert_eq!(prod_hits.len(), 13, "unexpected prod hits: {prod_hits:?}");
+
+    assert!(
+        scan_wave5_prod_ssot_locks("crates/model/src/text.rs", "pub fn truncate_utf8() {}")
+            .is_empty()
+    );
+    assert!(
+        scan_wave5_prod_ssot_locks(
+            "crates/model/src/sys_mem.rs",
+            "pub fn parse_proc_meminfo() {}"
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_wave5_prod_ssot_locks(
+            "crates/webdav/src/locking/store.rs",
+            "const MAX_CAS_RETRIES: usize = 16;"
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_wave5_prod_ssot_locks(
+            "crates/objects/src/branch/read.rs",
+            "pub fn head_object_branch() {}"
+        )
+        .is_empty()
+    );
+
+    assert_eq!(
+        scan_wave5_prod_ssot_locks(
+            "apps/gw-registry/src/config.rs",
+            "pub work_directory: PathBuf,"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave5_prod_ssot_locks("crates/registry/src/lib.rs", "let _ = cdc_dedup_min_bytes;")
+            .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave5_prod_ssot_locks(
+            "apps/gw-s3/src/branch.rs",
+            "fn encode_branch_key_envelope() {}"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave5_prod_ssot_locks("crates/objects/src/lib.rs", "fn head_object_branch() {}").len(),
+        1
+    );
+    assert_eq!(
+        scan_wave5_prod_ssot_locks("apps/console/src/lib.rs", "fn delegate_authority_post() {}")
+            .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave5_prod_ssot_locks(
+            "apps/agent/src/runtime/mod.rs",
+            "fn online_gc_loop() {}\nfn scrubber_loop() {}\nfn telemetry_loop() {}"
+        )
+        .len(),
+        3
+    );
+}

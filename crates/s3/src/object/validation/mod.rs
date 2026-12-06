@@ -187,7 +187,7 @@ pub(crate) fn validate_body(
             .get(amz::CONTENT_SHA256)
             .and_then(|value| value.to_str().ok())
             && hash.len() == 64
-            && !hash.eq_ignore_ascii_case(&hex::encode(staged.sha256))
+            && !hash.eq_ignore_ascii_case(&model::hex::encode(&staged.sha256))
         {
             return Err(s3s::s3_error!(BadDigest));
         }

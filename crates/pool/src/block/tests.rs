@@ -270,7 +270,7 @@ fn scope_cache_reuses_fence_only_at_the_same_root_and_fences_a_reattached_writer
     let reads = store.telemetry().reads;
     owner.checked_journal_scope(old)?;
     owner.checked_journal_scope(old)?;
-    assert_eq!(store.telemetry().reads, reads + 1);
+    assert_eq!(store.telemetry().reads, reads);
 
     store.transaction(|tx| tx.put(b"unrelated", b"new root"))?;
     let reads = store.telemetry().reads;

@@ -84,14 +84,14 @@ pub(crate) fn counters(state: &State) -> Result<(Counters, contracts::StateValue
 }
 pub(crate) fn mark_repo(repo: &str) -> StateMutation {
     any(
-        format!("repo/{}", hex::encode(repo)),
+        format!("repo/{}", model::hex::encode(repo.as_bytes())),
         Some(repo.as_bytes().to_vec()),
     )
 }
 pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
     Ok(state
         .records
-        .load(&format!("repo/{}", hex::encode(repo)))?
+        .load(&format!("repo/{}", model::hex::encode(repo.as_bytes())))?
         .is_some())
 }
 

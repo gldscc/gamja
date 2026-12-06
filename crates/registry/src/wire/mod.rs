@@ -224,14 +224,17 @@ pub(crate) fn digest(value: &str) -> Result<String> {
 }
 pub(crate) fn sha(bytes: &[u8]) -> String {
     use sha2::Digest;
-    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+    format!(
+        "sha256:{}",
+        model::hex::encode(&sha2::Sha256::digest(bytes))
+    )
 }
 pub(crate) fn id() -> model::Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(model::Error::backend)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
-    let h = hex::encode(bytes);
+    let h = model::hex::encode(&bytes);
     Ok(format!(
         "{}-{}-{}-{}-{}",
         &h[..8],
@@ -256,7 +259,7 @@ pub(crate) fn digest_hex(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 pub(crate) fn repo_key(repo: &str) -> String {
-    format!("r/{}", hex::encode(repo))
+    format!("r/{}", model::hex::encode(repo.as_bytes()))
 }
 pub(crate) fn blob_key(repo: &str, digest: &str) -> String {
     format!("{}/blobs/{}", repo_key(repo), digest_hex(digest))

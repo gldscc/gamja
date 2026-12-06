@@ -125,8 +125,12 @@ pub fn collect_host_info() -> (HostInfo, ZeroKnobLimits) {
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let total_ram_bytes = detect_total_ram_bytes();
-    let cgroup_ram_limit_bytes = detect_cgroup_ram_limit(total_ram_bytes);
+    let mem = model::sys_mem::detect();
+    let total_ram_bytes = mem
+        .host_total_bytes
+        .filter(|&bytes| bytes > 0)
+        .unwrap_or(8 * 1024 * 1024 * 1024);
+    let cgroup_ram_limit_bytes = mem.cgroup_limit_bytes;
     let nvme_disks = detect_nvme_disks();
     let (nofile_soft, nofile_hard) = detect_nofile_limits();
     let limits = compute_zero_knob_limits(
@@ -337,54 +341,8 @@ fn local_checks(
     checks
 }
 
+#[cfg(target_os = "linux")]
 const MAX_PROC_SYS_BYTES: usize = 64 * 1024;
-
-fn detect_total_ram_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Ok(meminfo) = model::fs::read_text(Path::new("/proc/meminfo"), MAX_PROC_SYS_BYTES) {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let kb: u64 = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                if kb > 0 {
-                    return kb.saturating_mul(1024);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
-        && out.status.success()
-        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
-    {
-        return bytes;
-    }
-    8 * 1024 * 1024 * 1024
-}
-
-fn detect_cgroup_ram_limit(total_ram: u64) -> Option<u64> {
-    for path in [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ] {
-        if let Ok(raw) = model::fs::read_text(Path::new(path), MAX_PROC_SYS_BYTES) {
-            let t = raw.trim();
-            if t == "max" {
-                continue;
-            }
-            if let Ok(v) = t.parse::<u64>()
-                && v > 0
-                && v < total_ram.saturating_mul(2)
-            {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
 
 fn detect_nvme_disks() -> usize {
     #[cfg(target_os = "linux")]
