@@ -10,7 +10,7 @@ use contracts::{
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
     object_meta,
 };
-use model::{DatasetId, ObjectInfo, Result, time::now_ms};
+use model::{DatasetId, ObjectInfo, Result, text::truncate_utf8_owned, time::now_ms};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
@@ -416,7 +416,7 @@ fn build_cloud_event(
     op: OutboxOp,
 ) -> Result<CloudEvent> {
     let event_id = format!("s3-evt-{timestamp_ms:013}-{seq:06}");
-    let subject = truncate_utf8(&format!("{bucket}/{key}"), MAX_EVENT_FIELD_BYTES);
+    let subject = truncate_utf8_owned(&format!("{bucket}/{key}"), MAX_EVENT_FIELD_BYTES);
     let (event_type, data) = match op {
         OutboxOp::Put { size, metadata } => {
             let meta = object_meta::decode(&metadata).ok().flatten();
@@ -464,17 +464,6 @@ fn should_emit_key(key: &str) -> bool {
         return key.as_bytes().iter().all(|&b| b >= 0x20 && b != 0x7f);
     }
     !key.chars().any(char::is_control)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
 }
 
 #[cfg(test)]

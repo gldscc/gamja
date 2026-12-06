@@ -1,22 +1,14 @@
 //! Byte-budgeted CLOCK (Second-Chance) cache with O(1) amortized eviction.
 
-use super::{DEFAULT_SHARDS, shard_index};
+use super::{ClockCache, DEFAULT_SHARDS, shard_index};
 use crate::CachePadded;
 use parking_lot::RwLock;
-use std::{
-    borrow::Borrow,
-    collections::HashMap,
-    fmt,
-    hash::Hash,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{borrow::Borrow, fmt, hash::Hash};
 
 #[derive(Debug)]
-struct WeightedSlot<K, V> {
-    key: K,
+struct WeightedEntry<V> {
     value: V,
     weight_bytes: usize,
-    referenced: AtomicBool,
 }
 
 /// Byte-budgeted CLOCK (Second-Chance) cache with `&self` read-hit tracking.
@@ -27,10 +19,7 @@ struct WeightedSlot<K, V> {
 pub struct WeightedCache<K, V> {
     max_bytes: usize,
     total_bytes: usize,
-    index: HashMap<K, usize>,
-    slots: Vec<Option<WeightedSlot<K, V>>>,
-    free: Vec<usize>,
-    hand: usize,
+    inner: ClockCache<K, WeightedEntry<V>>,
 }
 
 impl<K: Eq + Hash, V> WeightedCache<K, V> {
@@ -39,10 +28,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         Self {
             max_bytes,
             total_bytes: 0,
-            index: HashMap::new(),
-            slots: Vec::new(),
-            free: Vec::new(),
-            hand: 0,
+            inner: ClockCache::with_capacity_hint(usize::MAX, 0),
         }
     }
 
@@ -61,13 +47,13 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
     /// Number of currently cached entries.
     #[inline]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.inner.len()
     }
 
     /// Returns `true` when no entries are cached.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.inner.is_empty()
     }
 
     /// Returns `true` if `key` is currently present without altering its reference bit.
@@ -77,7 +63,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.index.contains_key(key)
+        self.inner.contains_key(key)
     }
 
     /// Looks up `key` under a shared reference, setting its CLOCK reference bit.
@@ -86,10 +72,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let idx = *self.index.get(key)?;
-        let slot = self.slots.get(idx)?.as_ref()?;
-        slot.referenced.store(true, Ordering::Relaxed);
-        Some(&slot.value)
+        self.inner.get(key).map(|entry| &entry.value)
     }
 
     /// Inserts or updates `(key, value)` with weight `weight_bytes`.
@@ -148,7 +131,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         K: Clone,
         F: FnOnce() -> (V, usize),
     {
-        if self.index.contains_key(&key) {
+        if self.inner.contains_key(&key) {
             return self.get(&key);
         }
         let (value, weight_bytes) = init();
@@ -156,7 +139,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
             return None;
         }
         let idx = self.insert_fresh(key, value, weight_bytes, false);
-        self.slots[idx].as_ref().map(|slot| &slot.value)
+        self.inner.peek_at(idx).map(|entry| &entry.value)
     }
 
     /// Removes `key` from the cache, returning its value and reclaiming its byte weight.
@@ -165,11 +148,9 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        let idx = self.index.remove(key)?;
-        let slot = self.slots.get_mut(idx).and_then(Option::take)?;
-        self.total_bytes = self.total_bytes.saturating_sub(slot.weight_bytes);
-        self.free.push(idx);
-        Some(slot.value)
+        let entry = self.inner.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.weight_bytes);
+        Some(entry.value)
     }
 
     /// Retains only entries satisfying `keep(&key, &value)`, reclaiming evicted byte weights.
@@ -177,35 +158,23 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
     where
         F: FnMut(&K, &V) -> bool,
     {
-        let mut removed = 0usize;
-        for idx in 0..self.slots.len() {
-            let evict = match self.slots[idx].as_ref() {
-                Some(slot) => !keep(&slot.key, &slot.value),
-                None => false,
-            };
-            if evict && let Some(slot) = self.slots[idx].take() {
-                self.index.remove(&slot.key);
-                self.total_bytes = self.total_bytes.saturating_sub(slot.weight_bytes);
-                self.free.push(idx);
-                removed += 1;
-            }
-        }
-        if self.index.is_empty() {
-            self.slots.clear();
-            self.free.clear();
+        let mut reclaimed = 0usize;
+        let removed = self.inner.retain_with(
+            |k, entry| keep(k, &entry.value),
+            |_, entry| reclaimed = reclaimed.saturating_add(entry.weight_bytes),
+        );
+        if self.inner.is_empty() {
             self.total_bytes = 0;
-            self.hand = 0;
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(reclaimed);
         }
         removed
     }
 
     /// Drops all cached entries and resets `used_bytes()` to `0`.
     pub fn clear(&mut self) {
-        self.index.clear();
-        self.slots.clear();
-        self.free.clear();
+        self.inner.clear();
         self.total_bytes = 0;
-        self.hand = 0;
     }
 
     #[inline]
@@ -218,60 +187,20 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
         K: Clone,
     {
         while self.total_bytes.saturating_add(weight_bytes) > self.max_bytes {
-            if !self.evict_one() {
+            let Some((_, evicted)) = self.inner.evict_one_entry() else {
                 break;
-            }
-        }
-        let idx = if let Some(slot_idx) = self.free.pop() {
-            slot_idx
-        } else {
-            self.slots.push(None);
-            self.slots.len() - 1
-        };
-        self.slots[idx] = Some(WeightedSlot {
-            key: key.clone(),
-            value,
-            weight_bytes,
-            referenced: AtomicBool::new(referenced),
-        });
-        self.index.insert(key, idx);
-        self.total_bytes = self.total_bytes.saturating_add(weight_bytes);
-        idx
-    }
-
-    fn evict_one(&mut self) -> bool {
-        let len = self.slots.len();
-        if len == 0 || self.index.is_empty() {
-            return false;
-        }
-        if self.hand >= len {
-            self.hand = 0;
-        }
-        for _ in 0..(len.saturating_mul(2).saturating_add(1)) {
-            let idx = self.hand;
-            self.hand = (idx + 1) % len;
-            let evict = match self.slots[idx].as_mut() {
-                None => false,
-                Some(slot) => {
-                    let referenced = slot.referenced.get_mut();
-                    if *referenced {
-                        *referenced = false;
-                        false
-                    } else {
-                        true
-                    }
-                }
             };
-            if evict {
-                if let Some(entry) = self.slots[idx].take() {
-                    self.index.remove(&entry.key);
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.weight_bytes);
-                }
-                self.free.push(idx);
-                return true;
-            }
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.weight_bytes);
         }
-        false
+        self.total_bytes = self.total_bytes.saturating_add(weight_bytes);
+        self.inner.insert_slot(
+            key,
+            WeightedEntry {
+                value,
+                weight_bytes,
+            },
+            referenced,
+        )
     }
 }
 
@@ -308,20 +237,12 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         shard_count: usize,
         min_bytes_per_shard: usize,
     ) -> Self {
-        let desired = shard_count.max(1).next_power_of_two();
-        let min_total = desired.saturating_mul(min_bytes_per_shard.max(1));
-        let actual_shards = if max_bytes >= min_total { desired } else { 1 };
-        let shard_mask = actual_shards - 1;
-        let base = max_bytes / actual_shards;
-        let rem = max_bytes % actual_shards;
-        let shards = (0..actual_shards)
-            .map(|idx| {
-                CachePadded::new(RwLock::new(WeightedCache::new(
-                    base + usize::from(idx < rem),
-                )))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let (shard_mask, shards) = super::build_shards(
+            max_bytes,
+            shard_count,
+            min_bytes_per_shard,
+            WeightedCache::new,
+        );
         Self { shard_mask, shards }
     }
 

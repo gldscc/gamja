@@ -100,20 +100,13 @@ impl AtomicTokenBucket {
     /// Creates a lock-free token bucket driven by an injected [`Clock`], clamping
     /// `rate_per_sec` and `burst` to at least `1`.
     pub fn with_clock_clamped(rate_per_sec: u64, burst: u64, clock: Arc<dyn Clock>) -> Self {
-        let rate = rate_per_sec.max(1);
-        let burst = burst.max(1);
         let initial_now_ms = clock.now_ms();
-        let max_milli_tokens =
-            i64::try_from(u128::from(burst).saturating_mul(u128::from(MILLI_PER_TOKEN)))
-                .unwrap_or(i64::MAX);
-        Self {
-            rate_per_sec: rate,
-            burst,
-            max_milli_tokens,
-            milli_tokens: AtomicI64::new(max_milli_tokens),
-            last_refill_ms: AtomicU64::new(initial_now_ms),
-            clock: Some(clock),
-        }
+        Self::build_unchecked(
+            rate_per_sec.max(1),
+            burst.max(1),
+            initial_now_ms,
+            Some(clock),
+        )
     }
 
     fn build(
@@ -132,17 +125,40 @@ impl AtomicTokenBucket {
                 "token bucket burst must be >= 1".into(),
             ));
         }
+        Ok(Self::build_unchecked(
+            rate_per_sec,
+            burst,
+            initial_now_ms,
+            clock,
+        ))
+    }
+
+    fn build_unchecked(
+        rate_per_sec: u64,
+        burst: u64,
+        initial_now_ms: u64,
+        clock: Option<Arc<dyn Clock>>,
+    ) -> Self {
         let max_milli_tokens =
             i64::try_from(u128::from(burst).saturating_mul(u128::from(MILLI_PER_TOKEN)))
                 .unwrap_or(i64::MAX);
-        Ok(Self {
+        Self {
             rate_per_sec,
             burst,
             max_milli_tokens,
             milli_tokens: AtomicI64::new(max_milli_tokens),
             last_refill_ms: AtomicU64::new(initial_now_ms),
             clock,
-        })
+        }
+    }
+
+    #[inline]
+    const fn milli_to_whole_tokens(cur: i64) -> u64 {
+        if cur <= 0 {
+            0
+        } else {
+            (cur as u64) / MILLI_PER_TOKEN
+        }
     }
 
     /// Configured refill rate in whole tokens per second.
@@ -160,12 +176,7 @@ impl AtomicTokenBucket {
     /// Whole tokens currently available without triggering a refill.
     #[inline]
     pub fn available_tokens(&self) -> u64 {
-        let cur = self.milli_tokens.load(Ordering::Acquire);
-        if cur <= 0 {
-            0
-        } else {
-            (cur as u64) / MILLI_PER_TOKEN
-        }
+        Self::milli_to_whole_tokens(self.milli_tokens.load(Ordering::Acquire))
     }
 
     /// Whole tokens currently owed as overshoot debt (zero unless [`Self::spend`] or
@@ -309,11 +320,7 @@ impl AtomicTokenBucket {
         let max_i128 = i128::from(self.max_milli_tokens);
         let mut cur = self.milli_tokens.load(Ordering::Acquire);
         loop {
-            let available = if cur <= 0 {
-                0
-            } else {
-                (cur as u64) / MILLI_PER_TOKEN
-            };
+            let available = Self::milli_to_whole_tokens(cur);
             let allowed = available >= units || (units > self.burst && available >= self.burst);
             if !allowed {
                 return false;

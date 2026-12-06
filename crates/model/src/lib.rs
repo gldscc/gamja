@@ -22,6 +22,8 @@ pub mod object;
 pub mod pattern;
 pub mod publication;
 pub mod ring;
+pub mod sys_mem;
+pub mod text;
 pub mod time;
 pub mod token_bucket;
 pub use atomic::{AtomicPeak, ShardedCounter};

@@ -1,9 +1,6 @@
-//! System memory detection (Linux cgroup v2/v1 + `/proc/meminfo`, non-Linux Unix physical RAM)
-//! and automatic `Limits` budget calculation.
-//!
-//! On Linux this entire module is `forbid(unsafe_code)` via `pub mod budget` in `lib.rs`.
-//! On non-Linux Unix hosts, `unsafe` is strictly isolated inside the single leaf syscall helper
-//! while all parsing and policy functions remain `forbid(unsafe_code)`.
+//! System memory budget policy backed by [`model::sys_mem`].
+
+#![forbid(unsafe_code)]
 
 use super::Limits;
 
@@ -12,10 +9,6 @@ pub const MIN_AUTO_MEMORY_BYTES: usize = 20 * 1024 * 1024;
 
 /// Default automatic soft ceiling (2 GiB) for uncapped bare-metal / VM hosts.
 pub const MAX_AUTO_HOST_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-/// Linux cgroup v1 reports sentinel values near `i64::MAX` when no limit is configured.
-#[cfg(any(target_os = "linux", test))]
-const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
 
 /// Detected system and container memory bounds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,7 +20,6 @@ pub struct SystemMemory {
     pub host_memory_bytes: Option<u64>,
 }
 
-#[forbid(unsafe_code)]
 impl SystemMemory {
     /// Compute the automatic `Limits::memory_bytes` budget from detected system memory:
     /// - Cgroup-constrained container: 65% of effective limit (`O_DIRECT` avoids hidden OS page cache).
@@ -66,203 +58,16 @@ impl SystemMemory {
     }
 }
 
-/// Parse Linux cgroup v2 `memory.max` content, ignoring `"max"` and invalid/zero entries.
-#[forbid(unsafe_code)]
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_cgroup_v2_memory_max(content: &str) -> Option<u64> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed == "max" {
-        return None;
-    }
-    trimmed.parse::<u64>().ok().filter(|&bytes| bytes > 0)
-}
-
-/// Parse Linux cgroup v1 `memory.limit_in_bytes` content, ignoring unlimited sentinels (`>= 1 << 60`).
-#[forbid(unsafe_code)]
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_cgroup_v1_memory_limit(content: &str) -> Option<u64> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    trimmed
-        .parse::<u64>()
-        .ok()
-        .filter(|&bytes| bytes > 0 && bytes < CGROUP_V1_UNLIMITED_THRESHOLD)
-}
-
-/// Parse Linux `/proc/meminfo`, preferring `MemAvailable` and falling back to `MemTotal`.
-#[forbid(unsafe_code)]
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_proc_meminfo(content: &str) -> Option<u64> {
-    let mut available: Option<u64> = None;
-    let mut total: Option<u64> = None;
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            available = parse_meminfo_bytes(rest);
-        } else if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = parse_meminfo_bytes(rest);
-        }
-    }
-    available.or(total)
-}
-
-#[forbid(unsafe_code)]
-#[cfg(any(target_os = "linux", test))]
-fn parse_meminfo_bytes(rest: &str) -> Option<u64> {
-    let mut parts = rest.split_whitespace();
-    let value = parts.next()?.parse::<u64>().ok()?;
-    if value == 0 {
-        return None;
-    }
-    let multiplier = match parts.next() {
-        None | Some("kB" | "KB" | "KiB") => 1024u64,
-        Some("B") => 1u64,
-        Some("mB" | "MB" | "MiB") => 1024u64 * 1024,
-        Some("gB" | "GB" | "GiB") => 1024u64 * 1024 * 1024,
-        Some(_) => return None,
-    };
-    value.checked_mul(multiplier)
-}
-
-/// Extract the unified cgroup v2 relative path (`0::<path>`) from `/proc/self/cgroup`.
-#[forbid(unsafe_code)]
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_cgroup_v2_relative_path(proc_self_cgroup: &str) -> Option<&str> {
-    for line in proc_self_cgroup.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
-}
-
-/// Detect the current system's effective memory bounds.
-#[forbid(unsafe_code)]
+/// Detect the current system's effective memory bounds via [`model::sys_mem::detect`].
 pub(crate) fn detect_system_memory() -> SystemMemory {
-    #[cfg(target_os = "linux")]
-    {
-        detect_linux_system_memory()
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        SystemMemory {
-            cgroup_limit_bytes: None,
-            host_memory_bytes: detect_non_linux_physical_memory_bytes(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        SystemMemory::default()
-    }
-}
-
-#[cfg(target_os = "linux")]
-const MAX_PROC_SYS_BYTES: usize = 64 * 1024;
-
-#[cfg(target_os = "linux")]
-#[forbid(unsafe_code)]
-fn detect_linux_system_memory() -> SystemMemory {
-    use std::path::{Path, PathBuf};
-
-    let root = Path::new("/sys/fs/cgroup");
-    let mut cgroup_limit = model::fs::read_text(&root.join("memory.max"), MAX_PROC_SYS_BYTES)
-        .ok()
-        .as_deref()
-        .and_then(parse_cgroup_v2_memory_max);
-
-    if let Ok(proc_cg) = model::fs::read_text(Path::new("/proc/self/cgroup"), MAX_PROC_SYS_BYTES)
-        && let Some(rel) = parse_cgroup_v2_relative_path(&proc_cg)
-    {
-        let rel = rel.trim_start_matches('/');
-        if !rel.is_empty() {
-            let mut dir = PathBuf::from(root);
-            for component in Path::new(rel).components() {
-                if let std::path::Component::Normal(part) = component {
-                    dir.push(part);
-                    if let Some(limit) =
-                        model::fs::read_text(&dir.join("memory.max"), MAX_PROC_SYS_BYTES)
-                            .ok()
-                            .as_deref()
-                            .and_then(parse_cgroup_v2_memory_max)
-                    {
-                        cgroup_limit = Some(cgroup_limit.map_or(limit, |prev| prev.min(limit)));
-                    }
-                }
-            }
-        }
-    }
-
-    if cgroup_limit.is_none() {
-        cgroup_limit = model::fs::read_text(
-            Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-            MAX_PROC_SYS_BYTES,
-        )
-        .ok()
-        .as_deref()
-        .and_then(parse_cgroup_v1_memory_limit);
-    }
-
-    let host_memory_bytes = model::fs::read_text(Path::new("/proc/meminfo"), MAX_PROC_SYS_BYTES)
-        .ok()
-        .as_deref()
-        .and_then(parse_proc_meminfo);
-
+    let mem = model::sys_mem::detect();
     SystemMemory {
-        cgroup_limit_bytes: cgroup_limit,
-        host_memory_bytes,
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn detect_non_linux_physical_memory_bytes() -> Option<u64> {
-    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-    let mut memsize: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    // SAFETY: `mib` has length 2 (`CTL_HW`, `HW_MEMSIZE`), `memsize` is a valid writable `u64`
-    // buffer whose byte length is passed in `len`, and `newp` is null (`newlen == 0`) for a
-    // read-only sysctl query.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&raw mut memsize).cast::<libc::c_void>(),
-            &raw mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
-        Some(memsize)
-    } else {
-        None
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
-#[allow(unsafe_code)]
-fn detect_non_linux_physical_memory_bytes() -> Option<u64> {
-    // SAFETY: `sysconf` with `_SC_PHYS_PAGES` and `_SC_PAGESIZE` is a thread-safe,
-    // read-only POSIX/Unix query taking no pointers.
-    let (pages, page_size) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
-        )
-    };
-    if pages > 0 && page_size > 0 {
-        (pages as u64).checked_mul(page_size as u64)
-    } else {
-        None
+        cgroup_limit_bytes: mem.cgroup_limit_bytes,
+        host_memory_bytes: mem.host_available_bytes,
     }
 }
 
 #[cfg(test)]
-#[forbid(unsafe_code)]
 mod tests {
     use super::*;
 
@@ -271,26 +76,6 @@ mod tests {
 
     #[test]
     fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
-        assert_eq!(parse_cgroup_v2_memory_max("max\n"), None);
-        assert_eq!(parse_cgroup_v2_memory_max("0\n"), None);
-        assert_eq!(parse_cgroup_v2_memory_max("536870912\n"), Some(512 * MIB));
-        assert_eq!(parse_cgroup_v1_memory_limit("9223372036854771712\n"), None);
-        assert_eq!(parse_cgroup_v1_memory_limit("268435456\n"), Some(256 * MIB));
-        assert_eq!(
-            parse_cgroup_v2_relative_path("0::/kubepods.slice/pod123\n"),
-            Some("/kubepods.slice/pod123")
-        );
-        assert_eq!(
-            parse_cgroup_v2_relative_path("1:memory:/docker/abc\n"),
-            None
-        );
-        assert_eq!(
-            parse_proc_meminfo("MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n"),
-            Some(8_192_000 * 1024)
-        );
-        assert_eq!(parse_proc_meminfo("MemTotal: 4194304 kB\n"), Some(4 * GIB));
-        assert_eq!(parse_proc_meminfo("Buffers: 100 kB\n"), None);
-
         let sys = |cg: Option<u64>, host: Option<u64>| SystemMemory {
             cgroup_limit_bytes: cg,
             host_memory_bytes: host,
@@ -323,8 +108,9 @@ mod tests {
         assert!(b16 < MIN_AUTO_MEMORY_BYTES && b16 >= Limits::min_memory_bytes());
 
         let detected = Limits::detect_system_memory();
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(detected.host_memory_bytes.is_some());
+        let _ = detected;
         let limits = Limits::from_system();
         limits.validate().unwrap();
         assert!(limits.memory_bytes >= Limits::min_memory_bytes());
