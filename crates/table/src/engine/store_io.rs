@@ -3,19 +3,17 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_SLAB, decode_raw_or_slab, encode_raw_or_slab_owned_tx, stored_row_logical_bytes,
+            ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, encode_raw_or_slab_owned_tx,
+            release_slab_blob_tx, stored_raw_or_slab_bytes,
         },
-        write_tx::{TableWriteTx, load_extent_snap},
+        write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
 use vector::spfresh::{CentroidDirectory, DIRECTORY_MAGIC, PostingList, PostingListId};
-use volume::{Address, Snapshot, Transaction, extent::ExtentRef, tree::MAX_SCAN};
-
-const EXTENT_FLAG_VEC_LIST: u32 = 1;
-const EXTENT_FLAG_VEC_RAW: u32 = 2;
+use volume::{Snapshot, Transaction, tree::MAX_SCAN};
 
 /// Scans keys in `[start_inclusive, end_exclusive)` (forward or reverse) across `volume::Snapshot`
 /// pages bounded by `volume::tree::MAX_SCAN` (`128`), invoking `visit(key, value) -> Ok(true_to_continue)`.
@@ -207,23 +205,14 @@ pub fn scan_tx_prefix(
     Ok(())
 }
 
-fn stored_spfresh_payload_bytes(raw: &[u8]) -> Result<u64> {
-    if raw.first().copied() == Some(ROW_TAG_SLAB) {
-        Ok(stored_row_logical_bytes(raw)? as u64)
-    } else {
-        Ok(raw.len() as u64)
-    }
-}
-
-/// Codes-only `PostingList` loaded into RAM alongside its on-disk companion raw extent pointer.
+/// Codes-only `PostingList` loaded into RAM alongside its companion serialized raw descriptor.
 pub struct LoadedPostingListCodes {
     pub list: PostingList,
-    pub raw_base_addr: Option<Address>,
-    pub raw_byte_len: u32,
+    pub raw_stored: Option<Vec<u8>>,
 }
 
-/// Persists an encoded `PostingList` (`GJSPFR01`) as a 1-hop `\x82ext/vec/...` extent AND its
-/// contiguous raw rerank vectors as a companion `\x82ext/vraw/...` extent (if non-empty),
+/// Persists an encoded `PostingList` (`GJSPFR01`) under `\x82tbl/<tid>/vec_list/...` and its
+/// contiguous raw rerank vectors under `\x82tbl/<tid>/vec_raw/...` via `SlabPort`,
 /// returning `(old_logical_bytes, new_logical_bytes)` for incremental manifest byte accounting.
 pub fn write_posting_list(
     tx: &mut TableWriteTx,
@@ -235,61 +224,68 @@ pub fn write_posting_list(
     let list_key = keys::vec_list_extent_key(table_id, vidx_id, list.list_id)?;
     let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list.list_id)?;
 
-    let old_list_bytes = tx.extent_byte_len(&list_key)?.unwrap_or(0);
-    let old_raw_bytes = tx.extent_byte_len(&raw_key)?.unwrap_or(0);
+    let old_list_raw = tx.get(&list_key)?;
+    let old_raw_raw = tx.get(&raw_key)?;
+    let old_list_bytes = old_list_raw
+        .as_deref()
+        .map(stored_raw_or_slab_bytes)
+        .transpose()?
+        .unwrap_or(0) as u64;
+    let old_raw_bytes = old_raw_raw
+        .as_deref()
+        .map(stored_raw_or_slab_bytes)
+        .transpose()?
+        .unwrap_or(0) as u64;
     let old_bytes = old_list_bytes.saturating_add(old_raw_bytes);
 
     let new_bytes = (encoded.len() as u64).saturating_add(list.raw_vecs.len() as u64);
-    tx.put_extent_owned(list_key, encoded, EXTENT_FLAG_VEC_LIST)?;
+    let stored_list = encode_raw_or_slab_owned_tx(tx, encoded, old_list_raw.as_deref())?;
+    tx.put_owned(list_key, stored_list)?;
     if !list.raw_vecs.is_empty() {
-        tx.put_extent(&raw_key, &list.raw_vecs, EXTENT_FLAG_VEC_RAW)?;
-    } else if old_raw_bytes > 0 {
-        tx.delete_extent(&raw_key)?;
+        let stored_raw =
+            encode_raw_or_slab_owned_tx(tx, list.raw_vecs.clone(), old_raw_raw.as_deref())?;
+        tx.put_owned(raw_key, stored_raw)?;
+    } else if old_raw_raw.is_some() {
+        release_slab_blob_tx(tx, old_raw_raw.as_deref())?;
+        tx.delete_owned(raw_key)?;
     }
 
     Ok((old_bytes, new_bytes))
 }
 
-/// Loads and verifies (`GJSPFR01` + BLAKE3) one full `PostingList` from its 1-hop `\x82ext/vec/` extent.
+/// Loads and verifies (`GJSPFR01` + BLAKE3) one full `PostingList` via [`SlabPort`].
 pub fn load_posting_list(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
     list_id: PostingListId,
 ) -> Result<PostingList> {
     let key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
-    let (_ext, bytes) = load_extent_snap(snap, &key)?;
+    let raw = snap.get(&key)?.ok_or(model::Error::NotFound)?;
+    let bytes = decode_raw_or_slab(slab, &raw)?;
     PostingList::decode(&bytes)
 }
 
 /// Loads a `PostingList` for search, stripping `raw_vecs` from RAM and returning the companion
-/// `\x82ext/vraw/` physical `Address` for batched direct-I/O reranking.
+/// serialized `/vec_raw/` payload/pointer for lazy reranking via [`SlabPort`].
 pub fn load_posting_list_codes_only(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
     list_id: PostingListId,
 ) -> Result<LoadedPostingListCodes> {
-    let mut list = load_posting_list(snap, table_id, vidx_id, list_id)?;
+    let mut list = load_posting_list(snap, slab, table_id, vidx_id, list_id)?;
     list.raw_vecs.clear();
     list.raw_vecs.shrink_to_fit();
     let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-    let (raw_base_addr, raw_byte_len) = match snap.get(&raw_key)? {
-        Some(raw_ref) => {
-            let ext = ExtentRef::decode(&raw_ref)?;
-            (Some(ext.address), ext.byte_len)
-        }
-        None => (None, 0),
-    };
-    Ok(LoadedPostingListCodes {
-        list,
-        raw_base_addr,
-        raw_byte_len,
-    })
+    let raw_stored = snap.get(&raw_key)?.map(|v| v.as_slice().to_vec());
+    Ok(LoadedPostingListCodes { list, raw_stored })
 }
 
-/// Deletes both `\x82ext/vec/...` and `\x82ext/vraw/...` 1-hop extent keys inside `tx`,
-/// returning `old_logical_bytes`.
+/// Deletes both `\x82tbl/<tid>/vec_list/...` and `\x82tbl/<tid>/vec_raw/...` keys inside `tx`,
+/// scheduling post-commit [`SlabPort::release_extent`] calls and returning `old_logical_bytes`.
 pub fn delete_posting_list(
     tx: &mut TableWriteTx,
     table_id: TableId,
@@ -298,15 +294,15 @@ pub fn delete_posting_list(
 ) -> Result<u64> {
     let list_key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
     let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-    let old_list_bytes = tx.extent_byte_len(&list_key)?.unwrap_or(0);
-    let old_raw_bytes = tx.extent_byte_len(&raw_key)?.unwrap_or(0);
-    if old_list_bytes > 0 {
-        tx.delete_extent(&list_key)?;
+    let mut old_bytes = 0u64;
+    for key in [list_key, raw_key] {
+        if let Some(old_raw) = tx.get(&key)? {
+            old_bytes = old_bytes.saturating_add(stored_raw_or_slab_bytes(&old_raw)? as u64);
+            release_slab_blob_tx(tx, Some(&old_raw))?;
+            tx.delete_owned(key)?;
+        }
     }
-    if old_raw_bytes > 0 {
-        tx.delete_extent(&raw_key)?;
-    }
-    Ok(old_list_bytes.saturating_add(old_raw_bytes))
+    Ok(old_bytes)
 }
 
 /// Persists `CentroidDirectory` (`GJSPCD01`) under `\x82tbl/<tid>/meta/spfresh_dir/<vidx>`,
@@ -323,9 +319,9 @@ pub fn write_centroid_directory_tx(
     let old_raw = tx.get(&key)?;
     let old_bytes = old_raw
         .as_deref()
-        .map(stored_spfresh_payload_bytes)
+        .map(stored_raw_or_slab_bytes)
         .transpose()?
-        .unwrap_or(0);
+        .unwrap_or(0) as u64;
     let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
     tx.put_owned(key, stored)?;
     Ok((old_bytes, new_bytes))
@@ -357,7 +353,11 @@ pub fn peek_centroid_directory_version(
     let Some(raw) = snap.get(&key)? else {
         return Ok(None);
     };
-    if raw.first().copied() != Some(ROW_TAG_SLAB) && raw.len() >= 56 && raw[..8] == DIRECTORY_MAGIC
+    if !matches!(
+        raw.first().copied(),
+        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+    ) && raw.len() >= 56
+        && raw[..8] == DIRECTORY_MAGIC
     {
         return Ok(Some(model::binary::read_u64_le(&raw[44..52])?));
     }

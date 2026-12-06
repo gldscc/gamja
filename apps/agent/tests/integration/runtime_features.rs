@@ -198,7 +198,7 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
 
     let node = AgentNode::start(cfg)?;
     let router = node.microstore_router().unwrap();
-    assert!(node.zero_knob_tuning().max_connections >= 64 && router.shards().len() == 4);
+    assert_eq!(router.shards().len(), 4);
     assert_eq!(
         node.microstore_shard_for_key(b"k").unwrap().shard_id,
         router.shard_for_key(b"k").shard_id

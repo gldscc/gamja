@@ -1,0 +1,198 @@
+//! Binary codec for cursor-paginated partition split snapshot frames.
+
+use crate::{engine::codec::decode_item_bytes, keys};
+use contracts::table::{
+    Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, decode_table_schema,
+    encode_item_into, encode_table_schema,
+};
+use model::{Error, Result};
+
+pub(super) const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitSnapshot.as_6();
+pub(super) const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
+pub(super) const ROW_MODE_PINNED_SLAB_FLAG: u8 = 0x80;
+
+pub(super) fn row_pk_bounds(
+    table_id: TableId,
+    start_pk: &[u8],
+    end_pk: Option<&[u8]>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let prefix = keys::row_prefix(table_id)?;
+    let mut start = prefix.clone();
+    start.extend_from_slice(start_pk);
+    let end = match end_pk {
+        Some(epk) => {
+            let mut bound = prefix;
+            bound.extend_from_slice(epk);
+            Some(bound)
+        }
+        None => keys::prefix_end(&prefix),
+    };
+    Ok((start, end))
+}
+
+pub(super) enum SplitSnapshotRow {
+    InlineItem { key: TableKey, item: Item },
+    PinnedSlabRaw { key: TableKey, raw: Vec<u8> },
+}
+
+pub(super) struct DecodedSplitSnapshot {
+    pub(super) schema: TableSchema,
+    pub(super) epoch: u64,
+    pub(super) start_pk: Vec<u8>,
+    pub(super) end_pk: Option<Vec<u8>>,
+    pub(super) rows: Vec<SplitSnapshotRow>,
+}
+
+pub(super) fn begin_split_snapshot(
+    schema: &TableSchema,
+    epoch: u64,
+    start_pk: &[u8],
+    end_pk: Option<&[u8]>,
+) -> Result<(Vec<u8>, usize)> {
+    let schema_bytes = encode_table_schema(schema)?;
+    let schema_len = u32::try_from(schema_bytes.len())
+        .map_err(|_| Error::InvalidArgument("schema exceeds u32".into()))?;
+    let start_len = u16::try_from(start_pk.len())
+        .map_err(|_| Error::InvalidArgument("start_pk exceeds u16".into()))?;
+
+    let mut out = Vec::with_capacity(64 + schema_bytes.len());
+    out.extend_from_slice(SPLIT_SNAP_MAGIC);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&schema_len.to_be_bytes());
+    out.extend_from_slice(&schema_bytes);
+    out.extend_from_slice(&start_len.to_be_bytes());
+    out.extend_from_slice(start_pk);
+    match end_pk {
+        None => out.push(0),
+        Some(end) => {
+            out.push(1);
+            let end_len = u16::try_from(end.len())
+                .map_err(|_| Error::InvalidArgument("end_pk exceeds u16".into()))?;
+            out.extend_from_slice(&end_len.to_be_bytes());
+            out.extend_from_slice(end);
+        }
+    }
+    let row_count_pos = out.len();
+    out.extend_from_slice(&0u32.to_be_bytes());
+    if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+        return Err(Error::ResourceExhausted(
+            "split range snapshot header exceeds 8 MiB bound".into(),
+        ));
+    }
+    Ok((out, row_count_pos))
+}
+
+fn append_split_snapshot_key(out: &mut Vec<u8>, key: &TableKey, mode_flag: u8) -> Result<()> {
+    let pk_ord = key.pk.encode_order_key()?;
+    let pk_len =
+        u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk exceeds u16".into()))?;
+    out.extend_from_slice(&pk_len.to_be_bytes());
+    out.extend_from_slice(&pk_ord);
+    match &key.sk {
+        None => out.push(mode_flag),
+        Some(sk) => {
+            out.push(1 | mode_flag);
+            let sk_ord = sk.encode_order_key()?;
+            let sk_len = u16::try_from(sk_ord.len())
+                .map_err(|_| Error::InvalidArgument("sk exceeds u16".into()))?;
+            out.extend_from_slice(&sk_len.to_be_bytes());
+            out.extend_from_slice(&sk_ord);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn append_split_snapshot_row(
+    out: &mut Vec<u8>,
+    key: &TableKey,
+    item: &Item,
+) -> Result<()> {
+    append_split_snapshot_key(out, key, 0)?;
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    let item_start = out.len();
+    encode_item_into(item, out)?;
+    let item_len = u32::try_from(out.len() - item_start)
+        .map_err(|_| Error::InvalidArgument("item exceeds u32".into()))?;
+    out[len_pos..len_pos + 4].copy_from_slice(&item_len.to_be_bytes());
+    Ok(())
+}
+
+pub(super) fn append_split_snapshot_raw_row(
+    out: &mut Vec<u8>,
+    key: &TableKey,
+    raw: &[u8],
+) -> Result<()> {
+    append_split_snapshot_key(out, key, ROW_MODE_PINNED_SLAB_FLAG)?;
+    let raw_len = u32::try_from(raw.len())
+        .map_err(|_| Error::InvalidArgument("slab row descriptor exceeds u32".into()))?;
+    out.extend_from_slice(&raw_len.to_be_bytes());
+    out.extend_from_slice(raw);
+    Ok(())
+}
+
+pub(super) fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
+    if bytes.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+        return Err(Error::corruption("split snapshot exceeds 8 MiB limit"));
+    }
+    if bytes.len() < 18 || &bytes[..6] != SPLIT_SNAP_MAGIC {
+        return Err(Error::corruption("invalid split snapshot magic"));
+    }
+    let mut cur = model::binary::ByteCursor::new(&bytes[6..]);
+    let epoch = cur.read_u64_be()?;
+    let schema_len = cur.read_u32_be()? as usize;
+    let schema = decode_table_schema(cur.read_slice(schema_len)?)?;
+    let start_len = cur.read_u16_be()? as usize;
+    let start_pk = cur.read_slice(start_len)?.to_vec();
+    let end_pk = match cur.read_u8()? {
+        0 => None,
+        1 => {
+            let end_len = cur.read_u16_be()? as usize;
+            Some(cur.read_slice(end_len)?.to_vec())
+        }
+        _ => return Err(Error::corruption("invalid split snapshot end flag")),
+    };
+    let row_count = cur.read_u32_be()? as usize;
+    let mut rows = Vec::with_capacity(row_count.min(4096));
+    for _ in 0..row_count {
+        let pk_len = cur.read_u16_be()? as usize;
+        let (pk, rem) = keys::decode_order_key(cur.read_slice(pk_len)?)?;
+        if !rem.is_empty() {
+            return Err(Error::corruption("trailing bytes in split row pk"));
+        }
+        let flag = cur.read_u8()?;
+        let is_pinned_raw = (flag & ROW_MODE_PINNED_SLAB_FLAG) != 0;
+        let sk = match flag & !ROW_MODE_PINNED_SLAB_FLAG {
+            0 => None,
+            1 => {
+                let sk_len = cur.read_u16_be()? as usize;
+                let (sk_val, rem) = keys::decode_order_key(cur.read_slice(sk_len)?)?;
+                if !rem.is_empty() {
+                    return Err(Error::corruption("trailing bytes in split row sk"));
+                }
+                Some(sk_val)
+            }
+            _ => return Err(Error::corruption("invalid split row sk flag")),
+        };
+        let payload_len = cur.read_u32_be()? as usize;
+        let payload = cur.read_slice(payload_len)?;
+        let key = TableKey { pk, sk };
+        if is_pinned_raw {
+            rows.push(SplitSnapshotRow::PinnedSlabRaw {
+                key,
+                raw: payload.to_vec(),
+            });
+        } else {
+            let item = decode_item_bytes(payload)?;
+            rows.push(SplitSnapshotRow::InlineItem { key, item });
+        }
+    }
+    cur.finish()?;
+    Ok(DecodedSplitSnapshot {
+        schema,
+        epoch,
+        start_pk,
+        end_pk,
+        rows,
+    })
+}

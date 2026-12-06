@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{BufReader, IoSlice, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -152,11 +152,9 @@ impl SlabMetaLog {
         let mut st = self.state.lock();
         let include_loc = st.logged_slabs.insert(record.header.slab_id);
         let payload = encode_stripe_record(record, include_loc)?;
-        let mut buf = Vec::with_capacity(8 + payload.len());
-        append_framed_into(&mut buf, &payload)?;
-        st.stripes_file.write_all(&buf)?;
+        let written = write_framed_vectored(&mut st.stripes_file, &payload)?;
         st.stripes_file.sync_data()?;
-        st.stripes_bytes = st.stripes_bytes.saturating_add(buf.len() as u64);
+        st.stripes_bytes = st.stripes_bytes.saturating_add(written as u64);
         Ok(())
     }
 
@@ -169,11 +167,9 @@ impl SlabMetaLog {
         let mut st = self.state.lock();
         let include_loc = st.logged_slabs.insert(record.header.slab_id);
         let stripe_payload = encode_stripe_record(record, include_loc)?;
-        let mut stripe_buf = Vec::with_capacity(8 + stripe_payload.len());
-        append_framed_into(&mut stripe_buf, &stripe_payload)?;
-        st.stripes_file.write_all(&stripe_buf)?;
+        let written = write_framed_vectored(&mut st.stripes_file, &stripe_payload)?;
         st.stripes_file.sync_data()?;
-        st.stripes_bytes = st.stripes_bytes.saturating_add(stripe_buf.len() as u64);
+        st.stripes_bytes = st.stripes_bytes.saturating_add(written as u64);
 
         if !committed.is_empty() {
             let mut cas_buf = Vec::with_capacity(committed.len() * 88);
@@ -352,6 +348,20 @@ fn open_wal_append(path: &Path) -> Result<(File, u64)> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;
     let len = file.metadata()?.len();
     Ok((file, len))
+}
+
+fn write_framed_vectored(file: &mut File, payload: &[u8]) -> Result<usize> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Error::InvalidArgument("slab meta record exceeds u32".into()))?;
+    let len_bytes = len.to_be_bytes();
+    let tag = ChunkId::from_bytes(payload);
+    let mut slices = [
+        IoSlice::new(&len_bytes),
+        IoSlice::new(payload),
+        IoSlice::new(&tag.0[..4]),
+    ];
+    model::fs::write_all_vectored(file, &mut slices)?;
+    Ok(8 + payload.len())
 }
 
 fn append_framed_into(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {

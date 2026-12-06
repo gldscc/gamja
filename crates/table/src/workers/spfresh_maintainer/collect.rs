@@ -31,7 +31,13 @@ struct SnapshotPostingStorage<'a> {
 
 impl PostingStorage for SnapshotPostingStorage<'_> {
     fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList> {
-        match store_io::load_posting_list(self.snap, self.table_id, self.vidx_id, list_id) {
+        match store_io::load_posting_list(
+            self.snap,
+            self.slab,
+            self.table_id,
+            self.vidx_id,
+            list_id,
+        ) {
             Ok(list) => Ok(list),
             Err(Error::NotFound) => {
                 if let Some(manifest) = self.cold_manifest

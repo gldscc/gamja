@@ -3,29 +3,8 @@
 use std::sync::Arc;
 
 use super::snapshot::{OverlayRawIter, OverlaySnapshot};
-use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge, group_commit};
+use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
 use crate::{Result, budget::Lease, transaction::overlay_wal::OverlayWal};
-
-enum KeyInput<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Arc<[u8]>),
-}
-
-impl KeyInput<'_> {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(key) => key,
-            Self::Owned(key) => key.as_ref(),
-        }
-    }
-
-    fn into_arc(self) -> Arc<[u8]> {
-        match self {
-            Self::Borrowed(key) => Arc::from(key),
-            Self::Owned(key) => key,
-        }
-    }
-}
 
 pub(super) struct FlushingEpoch {
     pub(super) runs: Vec<Arc<OverlayMap>>,
@@ -97,11 +76,10 @@ impl DeltaOverlayState {
         OverlaySnapshot::from_parts(runs, self.hot.clone())
     }
 
-    fn apply_entry(&mut self, key: KeyInput<'_>, value: Option<Arc<[u8]>>) {
-        let key_slice = key.as_slice();
-        let key_len = key_slice.len();
+    fn apply_entry(&mut self, key: &[u8], value: Option<Arc<[u8]>>) {
+        let key_len = key.len();
         let new_charge = entry_charge(key_len, value.as_deref());
-        if let Some(slot) = self.hot.get_mut(key_slice) {
+        if let Some(slot) = self.hot.get_mut(key) {
             let old_charge = entry_charge(key_len, slot.as_deref());
             *slot = value;
             debug_assert!(self.active_charged >= old_charge);
@@ -109,7 +87,7 @@ impl DeltaOverlayState {
             return;
         }
         for run in self.runs.iter().rev() {
-            if let Some((existing_key, prev_value)) = run.get_key_value(key_slice) {
+            if let Some((existing_key, prev_value)) = run.get_key_value(key) {
                 let old_charge = entry_charge(key_len, prev_value.as_deref());
                 self.hot.insert(Arc::clone(existing_key), value);
                 debug_assert!(self.active_charged >= old_charge);
@@ -117,7 +95,7 @@ impl DeltaOverlayState {
                 return;
             }
         }
-        self.hot.insert(key.into_arc(), value);
+        self.hot.insert(Arc::from(key), value);
         self.active_charged += new_charge;
         self.active_unique_entries += 1;
     }
@@ -164,17 +142,17 @@ impl DeltaOverlayState {
     }
 
     pub(super) fn apply_in_memory(&mut self, ops: &[KvOp<'_>]) {
-        for &op in ops {
-            self.apply_entry(KeyInput::Borrowed(op.key()), op.value().map(Arc::from));
-        }
-        self.maybe_compact_hot();
+        self.apply_in_memory_iter(ops.iter().copied());
     }
 
-    /// Move pre-allocated `Arc<[u8]>` keys and values from group commit directly into `hot`/`runs`
-    /// without a second heap allocation or payload byte copy.
-    pub(super) fn apply_owned_batch(&mut self, ops: Vec<group_commit::OwnedKvOp>) {
+    /// Apply borrowed `KvOp` slices (e.g. from a `GroupCommitter` contiguous byte arena)
+    /// into `hot`/`runs` and compact active runs if needed.
+    pub(super) fn apply_in_memory_iter<'a, I>(&mut self, ops: I)
+    where
+        I: IntoIterator<Item = KvOp<'a>>,
+    {
         for op in ops {
-            self.apply_entry(KeyInput::Owned(op.key), op.value);
+            self.apply_entry(op.key(), op.value().map(Arc::from));
         }
         self.maybe_compact_hot();
     }

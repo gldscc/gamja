@@ -7,33 +7,26 @@ use super::{
     cache::{SlabCacheStats, SlabS3FifoCache},
     cas::CasIndex,
     codec::SuperFeatureIndex,
-    format::SlabErasureProfile,
+    format::{SlabErasureProfile, SlabStripeHeader},
     meta_log::SlabMetaLog,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{SlabReadOptions, SlabReadStats, SlabReader},
-    slicer::slice_aligned_frames,
-    stripe_writer::{SlabDirectory, write_packed_stripe},
+    stripe_writer::{
+        SlabDirectory, SlabStripeRecord, StripeWriteFailure, write_packed_stripe_inner,
+    },
     topology::{SlabPlacementPlan, plan_slab_placement},
     transport::SlabShardTransport,
 };
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{
-        ContentId, ExtentPtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabCompactReport, SlabId,
-        SlabLocation, SlabPort,
-    },
+    slab::{ContentId, ExtentPtr, SlabCodec, SlabId},
 };
-use model::{
-    Error, Result,
-    cache::ClockCache,
-    cdc::{FastCdcParams, GearTable, SuperFeatureSketch, chunk_with_super_features},
-};
+use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock};
 use placement::{ClusterMap, replication::ReplicaTarget};
 use std::{
     collections::HashSet,
-    io::Read,
     path::PathBuf,
     sync::{
         Arc,
@@ -43,8 +36,8 @@ use std::{
 use volume::Store;
 
 const SLAB_PLAN_CACHE_CAPACITY: usize = 64;
-const STREAM_WINDOW_CHUNKS: usize = 16;
-const STREAM_WINDOW_BYTES: usize = 1024 * 1024;
+pub(super) const SLAB_STREAM_WINDOW_CHUNKS: usize = 16;
+pub(super) const SLAB_STREAM_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Configuration for [`SlabFabric`].
 #[derive(Clone)]
@@ -101,7 +94,7 @@ struct WriteMetrics {
 
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
-    config: RwLock<SlabFabricConfig>,
+    pub(super) config: Arc<RwLock<SlabFabricConfig>>,
     cached_volume_capacity: AtomicU64,
     replica_prefix: u32,
     next_local_seq: Arc<AtomicU32>,
@@ -111,9 +104,10 @@ pub struct SlabFabric {
     pub(super) sf_index: Arc<SuperFeatureIndex>,
     pub(super) packer: Mutex<StripePacker>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<SlabPlacementPlan>>>,
+    retired_slabs: RwLock<HashSet<SlabId>>,
     pub(super) directory: Arc<SlabDirectory>,
     cache: Arc<SlabS3FifoCache>,
-    reader: SlabReader,
+    pub(super) reader: SlabReader,
     pub(super) meta_log: Option<SlabMetaLog>,
     metrics: WriteMetrics,
 }
@@ -154,21 +148,23 @@ impl SlabFabric {
             config.cache_budget_bytes,
             config.volume_store.clone(),
         ));
+        let mut config = config;
+        config.cluster_map = resolve_cluster_map(&config.targets, config.cluster_map.take())?;
+        let sf_cap = config.super_feature_cache_entries;
+        let cached_volume_capacity =
+            AtomicU64::new(query_volume_capacity(config.volume_store.as_ref()));
+        let shared_config = Arc::new(RwLock::new(config));
         let reader = SlabReader::new(
             Arc::clone(&directory),
             Arc::clone(&transport),
             Arc::clone(&cache),
             Arc::clone(&cas),
             Arc::clone(&unhealthy_replicas),
+            Arc::clone(&shared_config),
         );
-        let mut config = config;
-        config.cluster_map = resolve_cluster_map(&config.targets, config.cluster_map.take())?;
-        let sf_cap = config.super_feature_cache_entries;
-        let cached_volume_capacity =
-            AtomicU64::new(query_volume_capacity(config.volume_store.as_ref()));
         let packer = StripePacker::with_shared_seq(replica_prefix, Arc::clone(&next_local_seq));
         Ok(Self {
-            config: RwLock::new(config),
+            config: shared_config,
             cached_volume_capacity,
             replica_prefix,
             next_local_seq,
@@ -178,12 +174,46 @@ impl SlabFabric {
             sf_index: Arc::new(SuperFeatureIndex::new(sf_cap)),
             packer: Mutex::new(packer),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
+            retired_slabs: RwLock::new(HashSet::new()),
             directory,
             cache,
             reader,
             meta_log,
             metrics: WriteMetrics::default(),
         })
+    }
+
+    /// Open a standalone single-node local-directory [`SlabFabric`] backed by
+    /// [`super::transport::LocalSlabTransport`] and a durable [`SlabMetaLog`] inside `dir`.
+    pub fn open_local_dir(
+        dir: impl AsRef<std::path::Path>,
+        volume_store: Option<Arc<Store>>,
+    ) -> Result<Self> {
+        let dir = dir.as_ref();
+        model::fs::private_dir(dir)?;
+        let transport = Arc::new(super::transport::LocalSlabTransport::open(dir)?);
+        let target = ReplicaTarget {
+            replica: ReplicaId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            pool: "local-slab".into(),
+            node: "local-node".into(),
+            zone: None,
+            rack: None,
+            backing_devices: vec!["local-slab".into()],
+            capacity_bytes: 100 * 1024 * 1024 * 1024,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: placement::MediaClass::Nvme,
+            tier_role: placement::TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: 1,
+            draining: false,
+            unhealthy: false,
+        };
+        let mut cfg = SlabFabricConfig::new(vec![target]);
+        cfg.fault_tolerance = 0;
+        cfg.meta_root = Some(dir.to_path_buf());
+        cfg.volume_store = volume_store;
+        Self::new(cfg, transport)
     }
 
     pub(super) fn new_compaction_packer(&self) -> StripePacker {
@@ -204,7 +234,9 @@ impl SlabFabric {
         // Flush any pending chunks packed under the previous topology before rotating (`SF-36`).
         let maybe_packed = {
             let mut packer = self.packer.lock();
+            let active = packer.active_slab_id();
             let packed = self.take_packer_flush(&mut packer)?;
+            self.retired_slabs.write().insert(active);
             packer.rotate_slab();
             packed
         };
@@ -280,10 +312,8 @@ impl SlabFabric {
             .get_extent(ptr, SlabReadOptions { bypass_cache: true })
     }
 
-    /// Read multiple extents in parallel bypassing the `S3-FIFO` cache.
-    pub(super) fn get_extents_bypass_cache(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.reader
-            .get_extents_parallel(ptrs, SlabReadOptions { bypass_cache: true })
+    pub(super) fn read_verified_stripe_payload(&self, record: &SlabStripeRecord) -> Result<Bytes> {
+        self.reader.read_verified_stripe_payload(record)
     }
 
     /// Refresh cached backing-store capacity (must run outside active `volume::Transaction` locks).
@@ -366,9 +396,99 @@ impl SlabFabric {
         let payload_bytes = u64::from(packed.header.payload_bytes);
         self.enforce_slab_capacity(max_slab_bytes, payload_bytes)?;
         let plan = self.ensure_plan_for_slab(slab_id)?;
+        if self.retired_slabs.read().contains(&slab_id) || plan.profile != packed.header.profile {
+            return self.remap_to_fresh_slab_and_commit(packed, ref_counts, epoch);
+        }
         let extents = packed.extents.clone();
-        let record = write_packed_stripe(packed, &plan, epoch, &self.transport, &self.directory)?;
-        self.cas.register_slab_bytes(slab_id, payload_bytes);
+        match write_packed_stripe_inner(packed, &plan, epoch, &self.transport, &self.directory) {
+            Ok(record) => self.finalize_committed_stripe(&record, extents, ref_counts, epoch),
+            Err(failure) => self.degrade_and_commit(failure, ref_counts, epoch),
+        }
+    }
+
+    fn remap_to_fresh_slab_and_commit(
+        &self,
+        packed: PackedStripe,
+        ref_counts: &[(ContentId, u64)],
+        epoch: u64,
+    ) -> Result<Vec<ExtentPtr>> {
+        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
+        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
+        let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
+        let remapped_extents = remapped.extents.clone();
+        match write_packed_stripe_inner(
+            remapped,
+            &new_plan,
+            epoch,
+            &self.transport,
+            &self.directory,
+        ) {
+            Ok(record) => {
+                self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
+            }
+            Err(failure) => self.degrade_and_commit(failure, ref_counts, epoch),
+        }
+    }
+
+    fn degrade_and_commit(
+        &self,
+        failure: StripeWriteFailure,
+        ref_counts: &[(ContentId, u64)],
+        epoch: u64,
+    ) -> Result<Vec<ExtentPtr>> {
+        if failure.failed_replicas.is_empty() {
+            return Err(failure.error);
+        }
+        {
+            let mut unhealthy = self.unhealthy_replicas.write();
+            for &rep in &failure.failed_replicas {
+                unhealthy.insert(rep);
+            }
+            let mut cfg = self.config.write();
+            for target in &mut cfg.targets {
+                if failure.failed_replicas.contains(&target.replica) {
+                    target.unhealthy = true;
+                }
+            }
+            cfg.cluster_map = resolve_cluster_map(&cfg.targets, None)?;
+        }
+        self.retired_slabs
+            .write()
+            .insert(failure.packed.header.slab_id);
+        self.slab_plans.lock().clear();
+        {
+            let mut packer = self.packer.lock();
+            if packer.active_slab_id() == failure.packed.header.slab_id {
+                packer.rotate_slab();
+            }
+        }
+
+        let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
+        let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+        let new_plan = self
+            .ensure_plan_for_slab(new_slab_id)
+            .map_err(|_| failure.error)?;
+
+        let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
+        let remapped_extents = remapped.extents.clone();
+        let record =
+            write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport, &self.directory)
+                .map_err(|f| f.error)?;
+        self.finalize_committed_stripe(&record, remapped_extents, ref_counts, epoch)
+    }
+
+    fn finalize_committed_stripe(
+        &self,
+        record: &SlabStripeRecord,
+        extents: Vec<ExtentPtr>,
+        ref_counts: &[(ContentId, u64)],
+        epoch: u64,
+    ) -> Result<Vec<ExtentPtr>> {
+        self.cas.register_slab_bytes(
+            record.header.slab_id,
+            u64::from(record.header.payload_bytes),
+        );
 
         let mut committed = Vec::with_capacity(extents.len());
         let mut committed_with_refs = Vec::with_capacity(extents.len());
@@ -396,7 +516,7 @@ impl SlabFabric {
             committed_with_refs.push((saved, refs));
         }
         if let Some(log) = &self.meta_log {
-            log.record_stripe_and_commits(&record, &committed_with_refs)?;
+            log.record_stripe_and_commits(record, &committed_with_refs)?;
         }
         Ok(committed)
     }
@@ -412,142 +532,6 @@ impl SlabFabric {
             cfg.fault_tolerance,
         )?;
         Ok(plan.profile)
-    }
-}
-
-impl SlabPort for SlabFabric {
-    fn put_chunk(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        if raw.is_empty() || raw.len() > MAX_SLAB_CHUNK_BYTES as usize {
-            return Err(Error::InvalidArgument(
-                "chunk length must be 1..=MAX_SLAB_CHUNK_BYTES".into(),
-            ));
-        }
-        let sketch = GearTable::DEFAULT.sketch(raw);
-        let mut ptrs = self.put_chunks_batch(&[(raw, sketch)])?;
-        ptrs.pop()
-            .ok_or_else(|| Error::backend_message("put_chunk returned empty result"))
-    }
-
-    fn put_chunks(&self, chunks: &[(&[u8], SuperFeatureSketch)]) -> Result<Vec<ExtentPtr>> {
-        self.put_chunks_batch(chunks)
-    }
-
-    fn put_stream_fastcdc(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let params = self.config.read().fastcdc_params;
-        let mut all_ptrs = Vec::new();
-        let mut window: Vec<(Vec<u8>, SuperFeatureSketch)> =
-            Vec::with_capacity(STREAM_WINDOW_CHUNKS);
-        let mut window_bytes = 0usize;
-
-        let flush_res: Result<()> = (|| {
-            chunk_with_super_features(input, params, |slice, sketch| {
-                if !window.is_empty()
-                    && (window.len() >= STREAM_WINDOW_CHUNKS
-                        || window_bytes.saturating_add(slice.len()) > STREAM_WINDOW_BYTES)
-                {
-                    let refs: Vec<(&[u8], SuperFeatureSketch)> = window
-                        .iter()
-                        .map(|(buf, sk)| (buf.as_slice(), *sk))
-                        .collect();
-                    all_ptrs.extend(self.put_chunks_batch(&refs)?);
-                    window.clear();
-                    window_bytes = 0;
-                }
-                window.push((slice.to_vec(), sketch));
-                window_bytes = window_bytes.saturating_add(slice.len());
-                Ok(())
-            })?;
-            if !window.is_empty() {
-                let refs: Vec<(&[u8], SuperFeatureSketch)> = window
-                    .iter()
-                    .map(|(buf, sk)| (buf.as_slice(), *sk))
-                    .collect();
-                all_ptrs.extend(self.put_chunks_batch(&refs)?);
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = flush_res {
-            for ptr in all_ptrs {
-                let _ = self.release_extent(&ptr);
-            }
-            return Err(err);
-        }
-        if all_ptrs.is_empty() {
-            return Ok(vec![ExtentPtr::ZERO_EXTENT]);
-        }
-        Ok(all_ptrs)
-    }
-
-    fn put_aligned_frame(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        if raw.is_empty() {
-            return Ok(vec![ExtentPtr::ZERO_EXTENT]);
-        }
-        let mut frames: Vec<(&[u8], SuperFeatureSketch)> = Vec::new();
-        slice_aligned_frames(raw, frame_bytes, |frame, sketch| {
-            frames.push((frame, sketch));
-            Ok(())
-        })?;
-        self.put_chunks_batch(&frames)
-    }
-
-    fn pin_extent(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        ptr.validate()?;
-        if ptr.codec == SlabCodec::Zero {
-            return Ok(*ptr);
-        }
-        let Some(pinned) = self.cas.lookup_live_and_pin(ptr.content_id) else {
-            return Err(Error::NotFound);
-        };
-        if pinned.raw_len != ptr.raw_len {
-            let _ = self.cas.release_extent(&pinned);
-            return Err(Error::Corruption(
-                "CAS pinned extent raw_len disagrees with request".into(),
-            ));
-        }
-        if let Some(log) = &self.meta_log
-            && let Err(err) = log.record_pins(&[(ptr.content_id, 1)])
-        {
-            let _ = self.cas.release_extent(&pinned);
-            return Err(err);
-        }
-        Ok(pinned)
-    }
-
-    fn get_extent(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.reader.get_extent(
-            ptr,
-            SlabReadOptions {
-                bypass_cache: false,
-            },
-        )
-    }
-
-    fn get_extents_parallel(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        self.reader.get_extents_parallel(
-            ptrs,
-            SlabReadOptions {
-                bypass_cache: false,
-            },
-        )
-    }
-
-    fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.cas.release_extent(ptr)?;
-        if ptr.codec != SlabCodec::Zero
-            && let Some(log) = &self.meta_log
-        {
-            log.record_release(ptr)?;
-        }
-        Ok(())
-    }
-
-    fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
-        self.compact_slabs_inner()
-    }
-
-    fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
-        self.directory.slab_location(slab_id)
     }
 }
 
@@ -576,4 +560,34 @@ fn resolve_cluster_map(
         )?)),
         None => Ok(None),
     }
+}
+
+fn remap_packed_stripe(
+    mut packed: PackedStripe,
+    new_slab_id: SlabId,
+    new_profile: SlabErasureProfile,
+) -> Result<PackedStripe> {
+    let old_header = packed.header;
+    let payload_len = old_header.payload_bytes as usize;
+    let (shard_bytes, padded_stripe_bytes) =
+        StripePacker::stripe_geometry(payload_len, new_profile.data_shards())?;
+    packed.stripe_bytes.truncate(payload_len);
+    packed.stripe_bytes.resize(padded_stripe_bytes as usize, 0);
+    let old_logical_offset = old_header.logical_offset;
+    for ext in &mut packed.extents {
+        ext.slab_id = new_slab_id;
+        ext.byte_offset -= old_logical_offset;
+    }
+    packed.header = SlabStripeHeader {
+        version: SlabStripeHeader::VERSION,
+        slab_id: new_slab_id,
+        stripe_index: 0,
+        logical_offset: 0,
+        payload_bytes: old_header.payload_bytes,
+        padded_stripe_bytes,
+        shard_bytes,
+        profile: new_profile,
+        payload_digest: old_header.payload_digest,
+    };
+    Ok(packed)
 }

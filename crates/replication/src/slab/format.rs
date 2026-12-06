@@ -1,10 +1,11 @@
 //! Binary on-disk headers, stripe geometry, and adaptive erasure profile definitions for `SlabFabric`.
 #![forbid(unsafe_code)]
 
-use contracts::slab::SlabId;
+use contracts::slab::{SlabId, SlabLocation, SlabShardLocation};
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Magic, seal_blake3_frame, verify_blake3_frame},
+    binary::{BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame, verify_blake3_frame},
+    crypto::ct_eq,
 };
 
 /// Maximum logical capacity of one `64 MiB` slab segment.
@@ -190,8 +191,55 @@ impl SlabErasureProfile {
     }
 }
 
+pub fn encode_slab_location_into(w: &mut BinaryWriter, loc: &SlabLocation) -> Result<()> {
+    if loc.slab_id.is_zero() || loc.primary_shard_0_node.is_empty() {
+        return Err(Error::InvalidArgument(
+            "SlabLocation requires nonzero slab_id and shard_0 node".into(),
+        ));
+    }
+    w.write_u64_be(loc.slab_id.0);
+    w.write_str_u16(&loc.primary_shard_0_node, 256, "shard_0_node", Endian::Big)?;
+    w.write_bytes(&loc.primary_shard_0_replica);
+    let count = u8::try_from(loc.shards.len())
+        .map_err(|_| Error::InvalidArgument("SlabLocation shard count exceeds u8".into()))?;
+    w.write_u8(count);
+    for shard in &loc.shards {
+        w.write_u8(shard.shard_index);
+        w.write_bytes(&shard.replica_id);
+        w.write_str_u16(&shard.node_id, 256, "shard_node", Endian::Big)?;
+    }
+    Ok(())
+}
+
+pub fn decode_slab_location(r: &mut BinaryReader<'_>, label: &'static str) -> Result<SlabLocation> {
+    let slab_id = SlabId(r.read_u64_be()?);
+    let primary_shard_0_node = r.read_str_u16(256, label, Endian::Big)?.to_owned();
+    let primary_shard_0_replica = r.read_bytes::<16>()?;
+    let count = usize::from(r.read_u8()?);
+    let mut shards = Vec::with_capacity(count);
+    for _ in 0..count {
+        let shard_index = r.read_u8()?;
+        let replica_id = r.read_bytes::<16>()?;
+        let node_id = r.read_str_u16(256, "shard_node", Endian::Big)?.to_owned();
+        shards.push(SlabShardLocation {
+            shard_index,
+            replica_id,
+            node_id,
+        });
+    }
+    if slab_id.is_zero() || primary_shard_0_node.is_empty() || shards.is_empty() {
+        return Err(Error::Corruption("invalid decoded SlabLocation".into()));
+    }
+    Ok(SlabLocation {
+        slab_id,
+        primary_shard_0_node,
+        primary_shard_0_replica,
+        shards,
+    })
+}
+
 /// BLAKE3-sealed header stored at the head of each `64 MiB` slab shard file (`Magic::SlabSegmentHeader`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabSegmentHeader {
     pub version: u16,
     pub slab_id: SlabId,
@@ -199,6 +247,7 @@ pub struct SlabSegmentHeader {
     pub profile: SlabErasureProfile,
     pub epoch: u64,
     pub created_at_ms: u64,
+    pub location: SlabLocation,
 }
 
 impl SlabSegmentHeader {
@@ -228,18 +277,33 @@ impl SlabSegmentHeader {
                 "SlabSegmentHeader epoch must be nonzero".into(),
             ));
         }
+        if self.location.slab_id != self.slab_id
+            || self.location.primary_shard_0_node.is_empty()
+            || self.location.shards.len() != self.profile.total_shards()
+            || self
+                .location
+                .shards
+                .iter()
+                .enumerate()
+                .any(|(i, s)| usize::from(s.shard_index) != i || s.node_id.is_empty())
+        {
+            return Err(Error::Corruption(
+                "SlabSegmentHeader embedded SlabLocation failed validation".into(),
+            ));
+        }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut writer = BinaryWriter::with_capacity(32);
+        let mut writer = BinaryWriter::with_capacity(128);
         writer.write_u16_be(self.version);
         writer.write_u64_be(self.slab_id.0);
         writer.write_u8(self.shard_index);
         self.profile.encode_fields(&mut writer);
         writer.write_u64_be(self.epoch);
         writer.write_u64_be(self.created_at_ms);
+        encode_slab_location_into(&mut writer, &self.location)?;
         Ok(seal_blake3_frame(
             &Magic::SlabSegmentHeader.as_8(),
             writer.as_bytes(),
@@ -247,7 +311,7 @@ impl SlabSegmentHeader {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = verify_blake3_frame(bytes, &Magic::SlabSegmentHeader.as_8(), 31)?;
+        let body = verify_blake3_frame(bytes, &Magic::SlabSegmentHeader.as_8(), 60)?;
         let mut reader = BinaryReader::new(body, "SlabSegmentHeader");
         let version = reader.read_u16_be()?;
         let slab_id = SlabId(reader.read_u64_be()?);
@@ -255,6 +319,7 @@ impl SlabSegmentHeader {
         let profile = SlabErasureProfile::decode_fields(&mut reader)?;
         let epoch = reader.read_u64_be()?;
         let created_at_ms = reader.read_u64_be()?;
+        let location = decode_slab_location(&mut reader, "seg_shard_0_node")?;
         reader.finish()?;
         let hdr = Self {
             version,
@@ -263,6 +328,7 @@ impl SlabSegmentHeader {
             profile,
             epoch,
             created_at_ms,
+            location,
         };
         hdr.validate()?;
         Ok(hdr)
@@ -380,5 +446,160 @@ impl SlabStripeHeader {
         };
         hdr.validate()?;
         Ok(hdr)
+    }
+}
+
+/// Self-describing per-stripe frame stored immediately before each shard payload slice on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabShardStripeFrame {
+    pub header: SlabStripeHeader,
+    pub shard_digests: Vec<[u8; 32]>,
+}
+
+impl SlabShardStripeFrame {
+    pub fn validate(&self) -> Result<()> {
+        self.header.validate()?;
+        if self.shard_digests.len() != self.header.profile.total_shards() {
+            return Err(Error::Corruption(
+                "SlabShardStripeFrame shard_digests count disagrees with profile".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let hdr_bytes = self.header.encode()?;
+        let mut w =
+            BinaryWriter::with_capacity(4 + hdr_bytes.len() + self.shard_digests.len() * 32 + 32);
+        w.write_bytes_u16(&hdr_bytes, 1024, "slab_stripe_hdr", Endian::Big)?;
+        w.write_u8(self.shard_digests.len() as u8);
+        for d in &self.shard_digests {
+            w.write_bytes(d);
+        }
+        let mut out = w.into_bytes();
+        let digest = blake3::hash(&out);
+        out.extend_from_slice(digest.as_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 35 {
+            return Err(Error::Corruption("truncated SlabShardStripeFrame".into()));
+        }
+        let (body, expected) = bytes.split_at(bytes.len() - 32);
+        let actual = blake3::hash(body);
+        if !ct_eq(actual.as_bytes(), expected) {
+            return Err(Error::Corruption(
+                "SlabShardStripeFrame BLAKE3 check failed".into(),
+            ));
+        }
+        let mut r = BinaryReader::new(body, "SlabShardStripeFrame");
+        let hdr_bytes = r.read_bytes_u16(1024, "slab_stripe_hdr", Endian::Big)?;
+        let header = SlabStripeHeader::decode(hdr_bytes)?;
+        let count = usize::from(r.read_u8()?);
+        let mut shard_digests = Vec::with_capacity(count);
+        for _ in 0..count {
+            shard_digests.push(r.read_bytes::<32>()?);
+        }
+        r.finish()?;
+        let frame = Self {
+            header,
+            shard_digests,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+}
+
+/// Discovered location of a single stripe slice stored on a peer `.slab` shard file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabShardStripeLocation {
+    pub shard_index: u8,
+    pub disk_offset: u64,
+    pub frame: SlabShardStripeFrame,
+}
+
+/// Cold `SlabDirectory` metadata reconstructed directly from on-disk `.slab` shard headers (`SF-27`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabDescribePayload {
+    pub location: SlabLocation,
+    pub stripes: Vec<SlabShardStripeLocation>,
+}
+
+impl SlabDescribePayload {
+    pub fn validate(&self) -> Result<()> {
+        if self.location.slab_id.is_zero() || self.location.shards.is_empty() {
+            return Err(Error::Corruption(
+                "SlabDescribePayload invalid SlabLocation".into(),
+            ));
+        }
+        for s in &self.stripes {
+            s.frame.validate()?;
+            if s.frame.header.slab_id != self.location.slab_id
+                || usize::from(s.shard_index) >= self.location.shards.len()
+            {
+                return Err(Error::Corruption(
+                    "SlabDescribePayload stripe disagrees with SlabLocation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut w = BinaryWriter::with_capacity(128 + self.stripes.len() * 192 + 32);
+        encode_slab_location_into(&mut w, &self.location)?;
+        let count = u32::try_from(self.stripes.len())
+            .map_err(|_| Error::InvalidArgument("describe stripe count exceeds u32".into()))?;
+        w.write_u32_be(count);
+        for s in &self.stripes {
+            w.write_u8(s.shard_index);
+            w.write_u64_be(s.disk_offset);
+            let encoded_frame = s.frame.encode()?;
+            w.write_bytes_u16(&encoded_frame, 4096, "slab_stripe_frame", Endian::Big)?;
+        }
+        let mut out = w.into_bytes();
+        let digest = blake3::hash(&out);
+        out.extend_from_slice(digest.as_bytes());
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 32 {
+            return Err(Error::Corruption("truncated SlabDescribePayload".into()));
+        }
+        let (body, expected) = bytes.split_at(bytes.len() - 32);
+        let actual = blake3::hash(body);
+        if !ct_eq(actual.as_bytes(), expected) {
+            return Err(Error::Corruption(
+                "SlabDescribePayload BLAKE3 check failed".into(),
+            ));
+        }
+        let mut r = BinaryReader::new(body, "SlabDescribePayload");
+        let location = decode_slab_location(&mut r, "describe_shard_0_node")?;
+        let count = r.read_u32_be()? as usize;
+        if count > 65_536 {
+            return Err(Error::Corruption(
+                "SlabDescribePayload stripe count exceeds limit".into(),
+            ));
+        }
+        let mut stripes = Vec::with_capacity(count.min(256));
+        for _ in 0..count {
+            let shard_index = r.read_u8()?;
+            let disk_offset = r.read_u64_be()?;
+            let frame_bytes = r.read_bytes_u16(4096, "slab_stripe_frame", Endian::Big)?;
+            let frame = SlabShardStripeFrame::decode(frame_bytes)?;
+            stripes.push(SlabShardStripeLocation {
+                shard_index,
+                disk_offset,
+                frame,
+            });
+        }
+        r.finish()?;
+        let payload = Self { location, stripes };
+        payload.validate()?;
+        Ok(payload)
     }
 }

@@ -9,7 +9,7 @@ use super::{
     store::SlabFabric,
 };
 use bytes::Bytes;
-use contracts::slab::{ContentId, ExtentPtr, MAX_SLAB_CHUNK_BYTES, SlabPort};
+use contracts::slab::{ContentId, ExtentPtr, MAX_SLAB_CHUNK_BYTES, SlabCodec, SlabPort};
 use model::{Error, Result, cdc::SuperFeatureSketch, exec::global_fanout_pool};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
@@ -289,8 +289,10 @@ fn encode_with_base_pin(
     };
     let raw_for_base = match &encoded {
         EncodedChunk::Payload {
-            delta_base: None, ..
-        } if sketch != SuperFeatureSketch::ZERO => Some(raw),
+            codec: SlabCodec::Zstd,
+            delta_base: None,
+            ..
+        } if raw.len() >= 4096 && sketch != SuperFeatureSketch::ZERO => Some(raw),
         _ => None,
     };
     Ok(PreEncodedChunk {

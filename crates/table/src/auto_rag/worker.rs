@@ -9,28 +9,34 @@ use crate::{
             NoopEmbedder,
         },
         store::{
-            ExtentTaggedUpdate, INLINE_THRESHOLD_BYTES, dlq_key, dlq_policy_prefix,
-            encode_policy_inline, encode_stats_inline, encode_tagged_inline, ext_dlq_key,
-            ext_dlq_policy_prefix, ext_idx_key, ext_idx_policy_prefix, idx_key, idx_policy_prefix,
-            load_idx_snap, load_policy_snap, load_stats_snap, policy_key, read_tagged_dlq_snap,
-            stage_extent_tagged_update, stats_key,
+            dlq_key, dlq_policy_prefix, encode_policy_inline, encode_stats_inline,
+            encode_tagged_record_tx, idx_key, idx_policy_prefix, load_idx_snap, load_policy_snap,
+            load_stats_snap, policy_key, read_tagged_dlq_snap, stats_key,
         },
     },
-    engine::{TableEngine, store_io::scan_snapshot_prefix},
+    engine::{TableEngine, codec::release_slab_blob_tx, store_io::scan_snapshot_prefix},
 };
-use contracts::{
-    auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
-        AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
-        codec::{AutoRagDlqRecord, decode_policy, encode_chunk_index, encode_dlq_record},
+use contracts::auto_rag::{
+    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
+    AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+    codec::{AutoRagDlqRecord, decode_policy, encode_chunk_index, encode_dlq_record},
+};
+#[cfg(test)]
+use contracts::events::CloudEvent;
+use model::{
+    CachePadded, Error, Result,
+    cdc::FastCdcParams,
+    hash::{FxIntHasher, splitmix64},
+    io,
+    time::now_ms,
+};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    hash::Hasher,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
-    events::CloudEvent,
-};
-use model::{CachePadded, Error, Result, cdc::FastCdcParams, io, time::now_ms};
-use parking_lot::Mutex;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
 };
 
 static DLQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -39,12 +45,9 @@ static WORKER_RMW_LOCKS: [CachePadded<Mutex<()>>; WORKER_RMW_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; WORKER_RMW_LOCK_SHARDS];
 
 fn policy_rmw_shard(policy_id: &str) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in policy_id.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (WORKER_RMW_LOCK_SHARDS - 1)
+    let mut hasher = FxIntHasher::default();
+    hasher.write(policy_id.as_bytes());
+    (splitmix64(hasher.finish()) as usize) & (WORKER_RMW_LOCK_SHARDS - 1)
 }
 
 /// Outcome of processing a single object event against one matching [`AutoRagPolicy`].
@@ -67,6 +70,8 @@ pub struct ReplayDlqReport {
     pub still_failing: usize,
 }
 
+type CachedPolicies = Option<(u64, Arc<[AutoRagPolicy]>)>;
+
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
 pub struct AutoRagWorker {
@@ -74,7 +79,8 @@ pub struct AutoRagWorker {
     embedder: Arc<dyn ChunkEmbedder>,
     fastcdc: FastCdcParams,
     embed_batch_size: usize,
-    worker_lock: Arc<parking_lot::Mutex<()>>,
+    worker_lock: Arc<Mutex<()>>,
+    policy_cache: Arc<RwLock<CachedPolicies>>,
 }
 
 impl AutoRagWorker {
@@ -85,7 +91,8 @@ impl AutoRagWorker {
             embedder,
             fastcdc: FastCdcParams::default(),
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
-            worker_lock: Arc::new(parking_lot::Mutex::new(())),
+            worker_lock: Arc::new(Mutex::new(())),
+            policy_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -124,13 +131,33 @@ impl AutoRagWorker {
                 tx.put_auto_rag_kv(&skey, &encoded_stats)?;
             }
             Ok(())
-        })
+        })?;
+        *self.policy_cache.write() = None;
+        Ok(())
     }
 
     /// Load a single policy by `policy_id`.
     pub fn get_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
         load_policy_snap(&snap, policy_id)
+    }
+
+    fn list_policies_cached(&self) -> Result<Arc<[AutoRagPolicy]>> {
+        let cur_gen = self.engine.store().generation()?;
+        if let Some((cached_gen, cached)) = self.policy_cache.read().as_ref()
+            && *cached_gen == cur_gen
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let snap = self.engine.store().snapshot()?;
+        let mut out = Vec::new();
+        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
+            out.push(decode_policy(v)?);
+            Ok(true)
+        })?;
+        let arc: Arc<[AutoRagPolicy]> = Arc::from(out);
+        *self.policy_cache.write() = Some((snap.generation(), Arc::clone(&arc)));
+        Ok(arc)
     }
 
     /// List all persisted Auto-RAG policies.
@@ -152,23 +179,22 @@ impl AutoRagWorker {
             let snap = tx
                 .snapshot_ref()
                 .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
-            let mut keys_to_del = vec![policy_key(policy_id), stats_key(policy_id)];
-            for prefix in [
-                idx_policy_prefix(policy_id),
-                dlq_policy_prefix(policy_id),
-                ext_idx_policy_prefix(policy_id),
-                ext_dlq_policy_prefix(policy_id),
-            ] {
-                scan_snapshot_prefix(snap, &prefix, None, true, |k, _v| {
-                    keys_to_del.push(k.to_vec());
+            let mut entries_to_del: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+                vec![(policy_key(policy_id), None), (stats_key(policy_id), None)];
+            for prefix in [idx_policy_prefix(policy_id), dlq_policy_prefix(policy_id)] {
+                scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
+                    entries_to_del.push((k.to_vec(), Some(v.to_vec())));
                     Ok(true)
                 })?;
             }
-            for k in &keys_to_del {
+            for (k, raw_opt) in &entries_to_del {
+                release_slab_blob_tx(tx, raw_opt.as_deref())?;
                 tx.delete_auto_rag_kv(k)?;
             }
             Ok(())
-        })
+        })?;
+        *self.policy_cache.write() = None;
+        Ok(())
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.
@@ -180,13 +206,14 @@ impl AutoRagWorker {
     /// List pending [`AutoRagDlqEntry`] items under `\x82rag_dlq/`.
     pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
         let snap = self.engine.store().snapshot()?;
+        let slab = self.engine.slab_port().as_ref();
         let prefix = match policy_id {
             Some(pid) => dlq_policy_prefix(pid),
             None => AUTO_RAG_DLQ_PREFIX.to_vec(),
         };
         let mut entries = Vec::new();
         scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            let rec = read_tagged_dlq_snap(&snap, v)?;
+            let rec = read_tagged_dlq_snap(slab, v)?;
             entries.push(rec.entry);
             Ok(true)
         })?;
@@ -213,10 +240,17 @@ impl AutoRagWorker {
         object_key: &str,
     ) -> Result<Option<DocChunkIndexRecord>> {
         let snap = self.engine.store().snapshot()?;
-        load_idx_snap(&snap, policy_id, bucket, object_key)
+        load_idx_snap(
+            &snap,
+            self.engine.slab_port().as_ref(),
+            policy_id,
+            bucket,
+            object_key,
+        )
     }
 
     /// Process a canonical [`CloudEvent`] asynchronously under `io::Class::Background` (`P2`).
+    #[cfg(test)]
     pub fn process_cloud_event(
         &self,
         event: &CloudEvent,
@@ -231,11 +265,11 @@ impl AutoRagWorker {
         event.validate()?;
         io::with_class(io::Class::Background, || {
             let _guard = self.worker_lock.lock();
-            let policies = self.list_policies()?;
+            let policies = self.list_policies_cached()?;
             let mut outcomes = Vec::new();
-            for policy in policies {
+            for policy in policies.iter() {
                 if policy.matches_object(&event.bucket, &event.object_key) {
-                    outcomes.push(self.apply_event_to_policy(&policy, event)?);
+                    outcomes.push(self.apply_event_to_policy(policy, event)?);
                 }
             }
             Ok(outcomes)
@@ -267,11 +301,12 @@ impl AutoRagWorker {
                 None => AUTO_RAG_DLQ_PREFIX.to_vec(),
             };
             let mut pending: Vec<(Vec<u8>, AutoRagDlqRecord)> = Vec::new();
+            let slab = self.engine.slab_port().as_ref();
             scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
                 if pending.len() >= limit {
                     return Ok(false);
                 }
-                let rec = read_tagged_dlq_snap(&snap, v)?;
+                let rec = read_tagged_dlq_snap(slab, v)?;
                 if entry_id.is_none_or(|wanted| rec.entry.entry_id == wanted) {
                     pending.push((k.to_vec(), rec));
                 }
@@ -297,7 +332,7 @@ impl AutoRagWorker {
                             &policy,
                             &rec.event,
                             &success,
-                            Some((&dlq_key, &rec.entry.entry_id)),
+                            Some(&dlq_key),
                         )?;
                     }
                     Err(err) => {
@@ -305,13 +340,11 @@ impl AutoRagWorker {
                         rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                         rec.entry.error = err.to_string();
                         rec.entry.failed_at_ms = now_ms();
-                        let ext_key = ext_dlq_key(&rec.entry.policy_id, &rec.entry.entry_id);
                         let raw_rec = encode_dlq_record(&rec)?;
                         self.commit_dlq_failure(
                             &rec.entry.policy_id,
                             &dlq_key,
-                            &ext_key,
-                            &raw_rec,
+                            raw_rec,
                             &rec.entry.error,
                             false,
                         )?;
@@ -357,16 +390,8 @@ impl AutoRagWorker {
                     event: event.clone(),
                 };
                 let d_key = dlq_key(&policy.policy_id, &entry_id);
-                let ext_key = ext_dlq_key(&policy.policy_id, &entry_id);
                 let encoded = encode_dlq_record(&dlq_rec)?;
-                self.commit_dlq_failure(
-                    &policy.policy_id,
-                    &d_key,
-                    &ext_key,
-                    &encoded,
-                    &err_str,
-                    true,
-                )?;
+                self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
                 Ok(AutoRagProcessOutcome {
                     policy_id: policy.policy_id.clone(),
                     succeeded: false,
@@ -434,8 +459,7 @@ impl AutoRagWorker {
         &self,
         policy_id: &str,
         key: &[u8],
-        ext_key: &[u8],
-        payload: &[u8],
+        payload: Vec<u8>,
         err_msg: &str,
         increment_counts: bool,
     ) -> Result<()> {
@@ -452,22 +476,9 @@ impl AutoRagWorker {
             }
             stats.last_error = Some(err_msg.to_owned());
             let encoded_stats = encode_stats_inline(&stats)?;
-            if payload.len() >= INLINE_THRESHOLD_BYTES {
-                return stage_extent_tagged_update(
-                    tx,
-                    ExtentTaggedUpdate {
-                        key,
-                        ext_key,
-                        payload,
-                        extra_deletes: &[],
-                        stats_key: &skey,
-                        encoded_stats: &encoded_stats,
-                    },
-                );
-            }
-            let tagged = encode_tagged_inline(payload);
-            tx.put_auto_rag_kv(key, &tagged)?;
-            tx.delete_auto_rag_kv(ext_key)?;
+            let old_raw = tx.get(key)?;
+            let stored = encode_tagged_record_tx(tx, payload.clone(), old_raw.as_deref())?;
+            tx.put_auto_rag_kv(key, &stored)?;
             tx.put_auto_rag_kv(&skey, &encoded_stats)
         })
     }
@@ -477,10 +488,9 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
         outcome: &ExecutedOutcome,
-        clear_dlq: Option<(&[u8], &str)>,
+        clear_dlq: Option<&[u8]>,
     ) -> Result<()> {
         let idx_k = idx_key(&policy.policy_id, &event.bucket, &event.object_key);
-        let ext_idx_k = ext_idx_key(&policy.policy_id, &event.bucket, &event.object_key);
         let encoded_rec = outcome
             .new_record
             .as_ref()
@@ -488,7 +498,6 @@ impl AutoRagWorker {
             .transpose()?;
         let sync_ms = event.timestamp_ms.max(now_ms());
         let skey = stats_key(&policy.policy_id);
-        let ext_dlq_k = clear_dlq.map(|(_, entry_id)| ext_dlq_key(&policy.policy_id, entry_id));
 
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
@@ -517,37 +526,23 @@ impl AutoRagWorker {
                 }
             }
             let encoded_stats = encode_stats_inline(&stats)?;
-
-            if let Some(bytes) = encoded_rec.as_deref()
-                && bytes.len() >= INLINE_THRESHOLD_BYTES
-            {
-                let mut extra_deletes = Vec::new();
-                if let (Some((dlq_k, _)), Some(ext_dlq)) = (clear_dlq, ext_dlq_k.as_deref()) {
-                    extra_deletes.push(dlq_k);
-                    extra_deletes.push(ext_dlq);
+            let old_idx = tx.get(&idx_k)?;
+            match encoded_rec.as_ref() {
+                Some(bytes) => {
+                    let stored = encode_tagged_record_tx(tx, bytes.clone(), old_idx.as_deref())?;
+                    tx.put_auto_rag_kv(&idx_k, &stored)?;
                 }
-                return stage_extent_tagged_update(
-                    tx,
-                    ExtentTaggedUpdate {
-                        key: &idx_k,
-                        ext_key: &ext_idx_k,
-                        payload: bytes,
-                        extra_deletes: &extra_deletes,
-                        stats_key: &skey,
-                        encoded_stats: &encoded_stats,
-                    },
-                );
+                None => {
+                    release_slab_blob_tx(tx, old_idx.as_deref())?;
+                    if old_idx.is_some() {
+                        tx.delete_auto_rag_kv(&idx_k)?;
+                    }
+                }
             }
-
-            let tagged_rec = encoded_rec.as_deref().map(encode_tagged_inline);
-            match tagged_rec.as_deref() {
-                Some(tagged) => tx.put_auto_rag_kv(&idx_k, tagged)?,
-                None => tx.delete_auto_rag_kv(&idx_k)?,
-            }
-            tx.delete_auto_rag_kv(&ext_idx_k)?;
-            if let (Some((dlq_k, _)), Some(ext_dlq)) = (clear_dlq, ext_dlq_k.as_deref()) {
+            if let Some(dlq_k) = clear_dlq {
+                let old_dlq = tx.get(dlq_k)?;
+                release_slab_blob_tx(tx, old_dlq.as_deref())?;
                 tx.delete_auto_rag_kv(dlq_k)?;
-                tx.delete_auto_rag_kv(ext_dlq)?;
             }
             tx.put_auto_rag_kv(&skey, &encoded_stats)
         })

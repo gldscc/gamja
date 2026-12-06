@@ -1,39 +1,54 @@
 #![forbid(unsafe_code)]
-//! `volume::Store` keyspace encoding and 1-hop `\x82ext/` overflow persistence for Auto-RAG.
+//! `volume::Store` keyspace encoding and `SlabPort`-backed overflow persistence for Auto-RAG.
 
-use crate::engine::write_tx::TableWriteTx;
-use contracts::auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-    AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
+use crate::engine::{
     codec::{
-        AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
-        encode_policy, encode_stats,
+        ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SLAB_SPILL_THRESHOLD_BYTES, decode_raw_or_slab,
+        encode_raw_or_slab_owned_tx, release_slab_blob_tx,
     },
+    write_tx::TableWriteTx,
 };
-use model::{Error, Result};
-use volume::{
-    Snapshot,
-    extent::{EXTENT_REF_PREFIX, ExtentRef},
-    tree::MAX_VALUE_BYTES,
+use contracts::{
+    auto_rag::{
+        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
+        AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
+        codec::{
+            AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
+            encode_policy, encode_stats,
+        },
+    },
+    slab::SlabPort,
 };
+use model::{Error, Result, hex::encode as hex_encode};
+use volume::{Snapshot, tree::MAX_VALUE_BYTES};
 
-const EXT_IDX_TAG: &[u8] = b"rag_idx/";
-const EXT_DLQ_TAG: &[u8] = b"rag_dlq/";
-const INLINE_TAG: u8 = 0;
-const EXTENT_TAG: u8 = 1;
-pub(crate) const INLINE_THRESHOLD_BYTES: usize = 48 * 1024;
-const EXTENT_FLAG_AUTO_RAG: u32 = 0x5241;
+const INLINE_TAG: u8 = 0x00;
+
+fn build_prefixed_key(prefix: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + a.len() + 1 + b.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(a);
+    if !b.is_empty() {
+        out.push(b'/');
+        out.extend_from_slice(b);
+    }
+    out
+}
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
-    [AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes()].concat()
+    build_prefixed_key(AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes(), b"")
 }
 
 pub(crate) fn stats_key(policy_id: &str) -> Vec<u8> {
-    [AUTO_RAG_STATS_PREFIX, policy_id.as_bytes()].concat()
+    build_prefixed_key(AUTO_RAG_STATS_PREFIX, policy_id.as_bytes(), b"")
 }
 
 pub(crate) fn idx_policy_prefix(policy_id: &str) -> Vec<u8> {
-    [AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), b"/"].concat()
+    let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 1);
+    out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
+    out.extend_from_slice(policy_id.as_bytes());
+    out.push(b'/');
+    out
 }
 
 pub(crate) fn object_digest_hex(bucket: &str, object_key: &str) -> String {
@@ -41,47 +56,28 @@ pub(crate) fn object_digest_hex(bucket: &str, object_key: &str) -> String {
     hasher.update(bucket.as_bytes());
     hasher.update(b"\0");
     hasher.update(object_key.as_bytes());
-    hasher.finalize().to_hex().to_string()
+    hex_encode(hasher.finalize().as_bytes())
 }
 
 pub(crate) fn idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8> {
-    [
-        idx_policy_prefix(policy_id).as_slice(),
-        object_digest_hex(bucket, object_key).as_bytes(),
-    ]
-    .concat()
-}
-
-pub(crate) fn ext_idx_policy_prefix(policy_id: &str) -> Vec<u8> {
-    [EXTENT_REF_PREFIX, EXT_IDX_TAG, policy_id.as_bytes(), b"/"].concat()
-}
-
-pub(crate) fn ext_idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8> {
-    [
-        ext_idx_policy_prefix(policy_id).as_slice(),
-        object_digest_hex(bucket, object_key).as_bytes(),
-    ]
-    .concat()
+    let digest = object_digest_hex(bucket, object_key);
+    build_prefixed_key(AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), digest.as_bytes())
 }
 
 pub(crate) fn dlq_policy_prefix(policy_id: &str) -> Vec<u8> {
-    [AUTO_RAG_DLQ_PREFIX, policy_id.as_bytes(), b"/"].concat()
+    let mut out = Vec::with_capacity(AUTO_RAG_DLQ_PREFIX.len() + policy_id.len() + 1);
+    out.extend_from_slice(AUTO_RAG_DLQ_PREFIX);
+    out.extend_from_slice(policy_id.as_bytes());
+    out.push(b'/');
+    out
 }
 
 pub(crate) fn dlq_key(policy_id: &str, entry_id: &str) -> Vec<u8> {
-    [dlq_policy_prefix(policy_id).as_slice(), entry_id.as_bytes()].concat()
-}
-
-pub(crate) fn ext_dlq_policy_prefix(policy_id: &str) -> Vec<u8> {
-    [EXTENT_REF_PREFIX, EXT_DLQ_TAG, policy_id.as_bytes(), b"/"].concat()
-}
-
-pub(crate) fn ext_dlq_key(policy_id: &str, entry_id: &str) -> Vec<u8> {
-    [
-        ext_dlq_policy_prefix(policy_id).as_slice(),
+    build_prefixed_key(
+        AUTO_RAG_DLQ_PREFIX,
+        policy_id.as_bytes(),
         entry_id.as_bytes(),
-    ]
-    .concat()
+    )
 }
 
 fn check_inline_bound(bytes: Vec<u8>) -> Result<Vec<u8>> {
@@ -101,39 +97,23 @@ pub(crate) fn encode_stats_inline(stats: &AutoRagStats) -> Result<Vec<u8>> {
     check_inline_bound(encode_stats(stats)?)
 }
 
-pub(crate) fn encode_tagged_inline(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 1);
-    out.push(INLINE_TAG);
-    out.extend_from_slice(payload);
-    out
-}
-
-pub(crate) struct ExtentTaggedUpdate<'a> {
-    pub(crate) key: &'a [u8],
-    pub(crate) ext_key: &'a [u8],
-    pub(crate) payload: &'a [u8],
-    pub(crate) extra_deletes: &'a [&'a [u8]],
-    pub(crate) stats_key: &'a [u8],
-    pub(crate) encoded_stats: &'a [u8],
-}
-
-pub(crate) fn stage_extent_tagged_update(
+pub(crate) fn encode_tagged_record_tx(
     tx: &mut TableWriteTx,
-    update: ExtentTaggedUpdate<'_>,
-) -> Result<()> {
-    tx.put_extent(update.ext_key, update.payload, EXTENT_FLAG_AUTO_RAG)?;
-    let mut ptr = Vec::with_capacity(1 + update.ext_key.len());
-    ptr.push(EXTENT_TAG);
-    ptr.extend_from_slice(update.ext_key);
-    tx.put_auto_rag_kv(update.key, &ptr)?;
-    for del_key in update.extra_deletes {
-        tx.delete_auto_rag_kv(del_key)?;
+    payload: Vec<u8>,
+    old_raw: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if payload.len() < SLAB_SPILL_THRESHOLD_BYTES {
+        release_slab_blob_tx(tx, old_raw)?;
+        let mut out = Vec::with_capacity(1 + payload.len());
+        out.push(INLINE_TAG);
+        out.extend_from_slice(&payload);
+        return Ok(out);
     }
-    tx.put_auto_rag_kv(update.stats_key, update.encoded_stats)
+    encode_raw_or_slab_owned_tx(tx, payload, old_raw)
 }
 
 fn read_tagged_bytes_snap<T>(
-    snap: &Snapshot,
+    slab: &dyn SlabPort,
     raw: &[u8],
     decode: fn(&[u8]) -> Result<T>,
 ) -> Result<T> {
@@ -142,31 +122,28 @@ fn read_tagged_bytes_snap<T>(
     };
     match tag {
         INLINE_TAG => decode(rest),
-        EXTENT_TAG => {
-            let ext = snap
-                .get_with(rest, ExtentRef::decode)?
-                .ok_or(Error::NotFound)?;
-            let mut buf = vec![0u8; ext.byte_len as usize];
-            snap.read_bytes(ext.address, &mut buf)?;
-            decode(&buf)
+        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
+            let bytes = decode_raw_or_slab(slab, raw)?;
+            decode(&bytes)
         }
         _ => Err(Error::Corruption("unknown Auto-RAG record tag".into())),
     }
 }
 
-pub(crate) fn read_tagged_dlq_snap(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqRecord> {
-    read_tagged_bytes_snap(snap, raw, decode_dlq_record)
+pub(crate) fn read_tagged_dlq_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<AutoRagDlqRecord> {
+    read_tagged_bytes_snap(slab, raw, decode_dlq_record)
 }
 
 pub(crate) fn load_idx_snap(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     policy_id: &str,
     bucket: &str,
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
     snap.get_with(&key, |raw| {
-        read_tagged_bytes_snap(snap, raw, decode_chunk_index)
+        read_tagged_bytes_snap(slab, raw, decode_chunk_index)
     })
 }
 

@@ -77,6 +77,7 @@ impl Store {
                 .last_pending_free_segments
                 .store(pending, Ordering::Relaxed);
         }
+        self.inner.refresh_reserve_exhausted(&group);
         match result {
             Ok(result) => result,
             Err(payload) => {

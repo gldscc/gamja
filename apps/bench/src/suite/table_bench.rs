@@ -53,7 +53,11 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let mut limits = args.settings.native_limits()?;
     limits.max_read_views = limits.max_read_views.max(64);
     let store = Arc::new(Store::new(group, limits)?);
-    let engine = Arc::new(TableEngine::new(store));
+    let slab = Arc::new(replication::slab::SlabFabric::open_local_dir(
+        dir.join("slabs"),
+        Some(Arc::clone(&store)),
+    )?);
+    let engine = Arc::new(TableEngine::new(store).with_slab_port(slab));
 
     let tid_kv = TableId(301);
     let tid_vec = TableId(302);

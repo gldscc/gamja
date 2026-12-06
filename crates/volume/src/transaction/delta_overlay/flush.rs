@@ -164,6 +164,7 @@ impl Store {
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.lock_group()?;
         flush_overlay_into_group(&mut group, self.limits(), &state)?;
+        self.inner.refresh_reserve_exhausted(&group);
         self.settle_cleared_overlay(&mut state)
     }
 
@@ -194,11 +195,19 @@ impl Store {
                 "injected overlay flush refusal".into(),
             ));
         }
-        let generation = self.commit_overlay_iter(
+        let generation = match self.commit_overlay_iter(
             OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
             flushed_ops,
             acquire_flush_permit,
-        )?;
+        ) {
+            Ok(gen_num) => gen_num,
+            Err(err) => {
+                if err.is_reserve_exhausted() {
+                    self.inner.reserve_exhausted.store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
         self.settle_cleared_overlay(state)?;
         Ok(OverlayFlushStats {
             flushed_ops,

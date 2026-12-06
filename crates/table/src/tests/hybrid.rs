@@ -6,6 +6,7 @@ use crate::{
     },
     workers::SpfreshMaintainer,
 };
+use contracts::table::TABLE_KEY_PREFIX;
 use contracts::table::{
     AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr, DistanceMetric,
     ExecutionPath, FusionStrategy, HybridQueryReq, KeyScalar, MultiVectorQueryReq,
@@ -14,7 +15,6 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-use volume::extent::EXTENT_REF_PREFIX;
 
 fn seed_haystack(e: &TableEngine, tid: TableId, total: usize, pk: &str, step: f32) -> Result<()> {
     for st in (0..total).step_by(20) {
@@ -157,7 +157,7 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
             None,
             true,
             |k, _| {
-                assert!(k.starts_with(EXTENT_REF_PREFIX));
+                assert!(k.starts_with(TABLE_KEY_PREFIX));
                 sc += 1;
                 Ok(true)
             },

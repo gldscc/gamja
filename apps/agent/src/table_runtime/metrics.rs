@@ -24,18 +24,6 @@ pub struct TableRuntimeMetricsSnapshot {
     pub latency_ns_total: u64,
     pub ttl_reaped_total: u64,
     pub gsi_applied_total: u64,
-    pub vector_oversample_sum: u64,
-    pub vector_nprobe_sum: u64,
-    pub vector_compactions_total: u64,
-    pub bg_vector_compacted_total: u64,
-    pub vector_cascade_stage1_screened_total: u64,
-    pub vector_cascade_stage1_kept_total: u64,
-    pub vector_cascade_stage2_scored_total: u64,
-    pub vector_cascade_rerank_evaluated_total: u64,
-    pub vector_cascade_rerank_early_stopped_total: u64,
-    pub vector_microbatch_fused_batches_total: u64,
-    pub vector_microbatch_fused_queries_total: u64,
-    pub vector_microbatch_bypassed_total: u64,
 }
 
 impl Deref for TableRuntimeMetricsSnapshot {
@@ -391,30 +379,6 @@ impl TableRuntimeMetrics {
             latency_ns_total: ops.latency_ns_total.load(Ordering::Relaxed),
             ttl_reaped_total: ops.ttl_reaped_total.load(Ordering::Relaxed),
             gsi_applied_total: ops.gsi_applied_total.load(Ordering::Relaxed),
-            vector_oversample_sum: vq.oversample_sum.load(Ordering::Relaxed),
-            vector_nprobe_sum: vq.nprobe_sum.load(Ordering::Relaxed),
-            vector_compactions_total: vs.compactions_total.load(Ordering::Relaxed),
-            bg_vector_compacted_total: vs.bg_compacted_total.load(Ordering::Relaxed),
-            vector_cascade_stage1_screened_total: vq
-                .cascade_stage1_screened_total
-                .load(Ordering::Relaxed),
-            vector_cascade_stage1_kept_total: vq.cascade_stage1_kept_total.load(Ordering::Relaxed),
-            vector_cascade_stage2_scored_total: vq
-                .cascade_stage2_scored_total
-                .load(Ordering::Relaxed),
-            vector_cascade_rerank_evaluated_total: vq
-                .cascade_rerank_evaluated_total
-                .load(Ordering::Relaxed),
-            vector_cascade_rerank_early_stopped_total: vq
-                .cascade_rerank_early_stopped_total
-                .load(Ordering::Relaxed),
-            vector_microbatch_fused_batches_total: vq
-                .microbatch_fused_batches_total
-                .load(Ordering::Relaxed),
-            vector_microbatch_fused_queries_total: vq
-                .microbatch_fused_queries_total
-                .load(Ordering::Relaxed),
-            vector_microbatch_bypassed_total: vq.microbatch_bypassed_total.load(Ordering::Relaxed),
         }
     }
 }

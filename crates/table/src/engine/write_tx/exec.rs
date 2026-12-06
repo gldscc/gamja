@@ -70,9 +70,6 @@ impl TableEngine {
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let touched_deltas = wtx.take_touched_vec_deltas();
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
-        let mutations = wtx.staged_mutations();
-        self.bridge.on_tx_staged(ctx, &mutations)?;
-        drop(mutations);
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {

@@ -19,6 +19,8 @@ volume = { path = "../volume" }
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+placement = { path = "../placement" }
+replication = { path = "../replication" }
 serde_json.workspace = true
 tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }

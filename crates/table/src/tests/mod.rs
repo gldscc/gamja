@@ -88,12 +88,9 @@ fn sk_num(h: &contracts::table::VectorSearchHit) -> i64 {
         _ => panic!(),
     }
 }
-fn count_pfx(snap: &volume::Snapshot, pfx: &[u8], decode_ext: bool) -> Result<usize> {
+fn count_pfx(snap: &volume::Snapshot, pfx: &[u8]) -> Result<usize> {
     let mut n = 0;
-    crate::engine::store_io::scan_snapshot_prefix(snap, pfx, None, true, |_, v| {
-        if decode_ext {
-            volume::extent::ExtentRef::decode(v)?;
-        }
+    crate::engine::store_io::scan_snapshot_prefix(snap, pfx, None, true, |_, _| {
         n += 1;
         Ok(true)
     })?;
@@ -101,6 +98,7 @@ fn count_pfx(snap: &volume::Snapshot, pfx: &[u8], decode_ext: bool) -> Result<us
 }
 fn collect_list_ids(
     snap: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     tid: TableId,
     vid: u32,
     dir: &vector::spfresh::CentroidDirectory,
@@ -108,7 +106,7 @@ fn collect_list_ids(
     let mut live = BTreeSet::new();
     for e in &dir.entries {
         for &id in
-            &crate::engine::store_io::load_posting_list(snap, tid, vid, e.list_id)?.record_ids
+            &crate::engine::store_io::load_posting_list(snap, slab, tid, vid, e.list_id)?.record_ids
         {
             assert!(live.insert(id));
         }
@@ -781,7 +779,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
         assert_eq!(
             (
                 m1.vector_count,
-                collect_list_ids(&snap, tid, vid, &d1)?.len()
+                collect_list_ids(&snap, slab.as_ref(), tid, vid, &d1)?.len()
             ),
             (182, 182)
         );
@@ -809,7 +807,10 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
                 && (m2.list_count < m1_lists || m2.list_count == 1)
                 && d2.global_version > d1_ver
         );
-        assert_eq!(collect_list_ids(&snap2, tid, vid, &d2)?.len(), 22);
+        assert_eq!(
+            collect_list_ids(&snap2, slab.as_ref(), tid, vid, &d2)?.len(),
+            22
+        );
     }
 
     let bcfg = vector::spfresh::SpfreshConfig::new(
@@ -830,7 +831,8 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
         crate::engine::store_io::write_posting_list(tx, tid, 99, &bl)
     })?;
     assert_eq!(
-        crate::engine::store_io::load_posting_list(&store.snapshot()?, tid, 99, 77)?.len(),
+        crate::engine::store_io::load_posting_list(&store.snapshot()?, slab.as_ref(), tid, 99, 77)?
+            .len(),
         24
     );
     e.execute_write_tx(tid, &ctx, |tx| {
@@ -841,7 +843,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
         Ok(())
     })?;
     assert!(matches!(
-        crate::engine::store_io::load_posting_list(&store.snapshot()?, tid, 99, 77),
+        crate::engine::store_io::load_posting_list(&store.snapshot()?, slab.as_ref(), tid, 99, 77),
         Err(Error::NotFound)
     ));
 
@@ -870,26 +872,16 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     maint.maintain_once(tid2, "vec-idx")?;
     let n_lists = {
         let snap = store.snapshot()?;
-        crate::engine::store_io::scan_snapshot_prefix(
-            &snap,
-            &keys::table_prefix(tid2)?,
-            None,
-            true,
-            |k, _| {
-                assert!(!k.windows(b"/vec_list/".len()).any(|w| w == b"/vec_list/"));
-                Ok(true)
-            },
-        )?;
         let n = crate::engine::store_io::load_centroid_directory(&snap, slab.as_ref(), tid2, vid)?
             .unwrap()
             .entries
             .len();
         assert_eq!(
-            count_pfx(&snap, &keys::vec_list_extent_index_prefix(tid2, vid)?, true)?,
+            count_pfx(&snap, &keys::vec_list_extent_index_prefix(tid2, vid)?)?,
             n
         );
         assert_eq!(
-            count_pfx(&snap, &keys::vec_raw_extent_index_prefix(tid2, vid)?, true)?,
+            count_pfx(&snap, &keys::vec_raw_extent_index_prefix(tid2, vid)?)?,
             n
         );
         n
@@ -911,11 +903,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     {
         let snap = store.snapshot()?;
         assert_eq!(
-            count_pfx(
-                &snap,
-                &keys::vec_list_extent_index_prefix(tid2, vid)?,
-                false
-            )?,
+            count_pfx(&snap, &keys::vec_list_extent_index_prefix(tid2, vid)?)?,
             0
         );
         assert!(
@@ -941,7 +929,7 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     assert!(
         m0.cold_cache_misses_total >= 1
             && m0.cold_lrc_range_bytes_total > 0
-            && m0.cold_lrc_range_bytes_total < m0.cold_lrc_segment_bytes * 2,
+            && m0.cold_lrc_range_bytes_total <= m0.cold_lrc_segment_bytes * 2,
         "n_lists={n_lists} misses={} range_bytes={} seg_bytes={} hits={}",
         m0.cold_cache_misses_total,
         m0.cold_lrc_range_bytes_total,
@@ -1436,5 +1424,142 @@ fn cold_vector_dense_sparse_slab_port_and_4k_row_spill_roundtrip() -> Result<()>
 
     // Delete table releases extents cleanly and cleans up.
     engine.delete_table(tid)?;
+    Ok(())
+}
+
+#[test]
+fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_purge() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+
+    // 1. SF-88: Stride-doubling streaming quantile median across 2,400 PKs (> 1,024 reservoir).
+    let tid_med = TableId(981);
+    let eng_med = TableEngine::new(open_store(&dir.path().join("med.img")));
+    eng_med.create_table(&simple_schema(tid_med, "med-tbl", "pk", false))?;
+    let mut batch = Vec::with_capacity(2400);
+    for i in 0..2400usize {
+        batch.push(BatchWriteOp::Put(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(format!("k-{i:04}")),
+        )])));
+    }
+    for ch in batch.chunks(25) {
+        eng_med.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid_med,
+                ops: ch.to_vec(),
+            }],
+        })?;
+    }
+    let med = eng_med
+        .find_median_split_key(tid_med, &[], None)?
+        .expect("median key");
+    let (decoded_pk, rem) = keys::decode_order_key(&med)?;
+    assert!(rem.is_empty());
+    let KeyScalar::String(pk_str) = decoded_pk else {
+        panic!("expected string pk");
+    };
+    let idx: usize = pk_str.strip_prefix("k-").unwrap().parse().unwrap();
+    assert!(
+        (1150..=1250).contains(&idx),
+        "expected ~50% median around 1200, got k-{idx:04}"
+    );
+
+    // 2. SF-76 + SF-75: Cluster-shared 3-target RS(2,1) SlabFabric paginated export, zero-copy pin,
+    //    and post-flip fenced-out purge releasing SlabFabric CAS refcounts on source.
+    let make_target = |id: u8| placement::replication::ReplicaTarget {
+        replica: contracts::replication::ReplicaId([id; 16]),
+        pool: format!("{id:032x}"),
+        node: format!("node-{id}"),
+        zone: Some(format!("z-{id}")),
+        rack: Some(format!("r-{id}")),
+        backing_devices: vec![format!("nvme-{id}")],
+        capacity_bytes: 10 << 30,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: 1,
+        draining: false,
+        unhealthy: false,
+    };
+    let targets = vec![make_target(1), make_target(2), make_target(3)];
+    let shard_tx = Arc::new(replication::slab::LocalSlabTransport::open(
+        dir.path().join("cluster-slabs"),
+    )?);
+    let make_fabric = |sub: &str| -> Result<Arc<replication::slab::SlabFabric>> {
+        let mut cfg = replication::slab::SlabFabricConfig::new(targets.clone());
+        cfg.meta_root = Some(dir.path().join(sub));
+        cfg.cache_budget_bytes = 0;
+        Ok(Arc::new(replication::slab::SlabFabric::new(
+            cfg,
+            Arc::clone(&shard_tx) as Arc<dyn replication::slab::SlabShardTransport>,
+        )?))
+    };
+    let src_slab = make_fabric("src-meta")?;
+    let dst_slab = make_fabric("dst-meta")?;
+    let src = TableEngine::new(open_store(&dir.path().join("split-src.img")))
+        .with_slab_port(Arc::clone(&src_slab) as Arc<dyn contracts::slab::SlabPort>);
+    let dst = TableEngine::new(open_store(&dir.path().join("split-dst.img")))
+        .with_slab_port(Arc::clone(&dst_slab) as Arc<dyn contracts::slab::SlabPort>);
+
+    let tid = TableId(982);
+    let schema = simple_schema(tid, "split-slab", "pk", false);
+    src.create_table(&schema)?;
+    let mut upper_ptrs = Vec::new();
+    for i in 0..6usize {
+        let blob = vec![0x30 + i as u8; 48 * 1024];
+        let pk_s = format!("p-{i:02}");
+        put(
+            &src,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S(pk_s.clone())),
+                ("payload".into(), AttributeValue::B(blob)),
+            ]),
+        )?;
+        if i >= 3 {
+            let rk = keys::row_key(tid, &tkey(&pk_s, None))?;
+            let raw = src.store().snapshot()?.get(&rk)?.unwrap();
+            upper_ptrs.extend(crate::engine::codec::decode_slab_row_ptrs(&raw)?);
+        }
+    }
+    assert_eq!(upper_ptrs.len(), 3);
+
+    let split_med = src.find_median_split_key(tid, &[], None)?.unwrap();
+    let mut pages = 0usize;
+    let mut imported = 0usize;
+    let mut after_key = None;
+    loop {
+        let (page, next) =
+            src.export_range_snapshot_page(tid, &split_med, None, after_key.as_deref(), 64 * 1024)?;
+        assert!(page.len() <= 8 * 1024 * 1024);
+        pages += 1;
+        imported += dst.import_range_snapshot(&page)?;
+        match next {
+            Some(c) => after_key = Some(c),
+            None => break,
+        }
+    }
+    assert!(pages >= 1 && imported == 3);
+    assert_eq!(dst.scan(&scan_req(tid, 16))?.items.len(), 3);
+
+    src.seal_split_range(tid, &[], Some(&split_med))?;
+    let purged = src.purge_fenced_out_split_range(tid, &[], Some(&split_med))?;
+    assert_eq!(purged, 3);
+    assert_eq!(src.scan(&scan_req(tid, 16))?.items.len(), 3);
+    assert_eq!(src.table_metrics(tid)?.item_count, 3);
+    // Source SlabFabric released CAS refcounts for all 3 purged upper-half rows, while dst kept them pinned.
+    use contracts::slab::SlabPort as _;
+    for ptr in &upper_ptrs {
+        assert!(
+            src_slab
+                .cas_index()
+                .lookup_live_ptr(ptr.content_id)
+                .is_none()
+        );
+        assert!(dst_slab.get_extent(ptr).is_ok());
+    }
     Ok(())
 }

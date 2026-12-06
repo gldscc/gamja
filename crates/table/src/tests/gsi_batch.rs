@@ -1,5 +1,5 @@
 use crate::{
-    engine::{DurabilityBridge, StagedMutation, TableEngine, WriteContext, store_io},
+    engine::{DurabilityBridge, TableEngine, WriteContext, store_io},
     keys,
     test_support::{del, open_store, put, simple_schema, tkey},
     workers::GsiApplier,
@@ -21,21 +21,21 @@ use std::{
 #[derive(Default)]
 struct TxCountBridge {
     before_writes: AtomicU64,
-    staged_txs: AtomicU64,
+    commits: AtomicU64,
     after_commits: AtomicU64,
 }
 
 impl TxCountBridge {
     fn reset(&self) {
         self.before_writes.store(0, Ordering::Relaxed);
-        self.staged_txs.store(0, Ordering::Relaxed);
+        self.commits.store(0, Ordering::Relaxed);
         self.after_commits.store(0, Ordering::Relaxed);
     }
 
     fn counts(&self) -> (u64, u64, u64) {
         (
             self.before_writes.load(Ordering::Relaxed),
-            self.staged_txs.load(Ordering::Relaxed),
+            self.commits.load(Ordering::Relaxed),
             self.after_commits.load(Ordering::Relaxed),
         )
     }
@@ -47,9 +47,9 @@ impl DurabilityBridge for TxCountBridge {
         Ok(())
     }
 
-    fn on_tx_staged(&self, _ctx: &WriteContext, _mutations: &[StagedMutation<'_>]) -> Result<()> {
-        self.staged_txs.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(false)
     }
 
     fn after_commit(&self, _ctx: &WriteContext, _generation: u64) -> Result<()> {

@@ -87,7 +87,6 @@ pub use schema::{
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{
-    EXTENT_KEY_PREFIX, OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_EXTENT_PUT, TKV1_OP_PUT, TableKvOp,
-    Tkv1Limits, decode_tkv1_ops, decode_tkv1_owned, encode_tkv1_ops, encode_tkv1_owned,
-    is_auto_rag_kv_key,
+    OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_PUT, TableKvOp, Tkv1Limits, decode_tkv1_ops,
+    decode_tkv1_owned, decode_tkv1_with, encode_tkv1_ops, encode_tkv1_owned, is_auto_rag_kv_key,
 };

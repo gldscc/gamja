@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    format::{SlabErasureProfile, SlabSegmentHeader, SlabStripeHeader},
+    format::{SlabErasureProfile, SlabSegmentHeader, SlabShardStripeFrame, SlabStripeHeader},
     packer::PackedStripe,
     topology::SlabPlacementPlan,
     transport::SlabShardTransport,
@@ -128,6 +128,12 @@ impl SlabDirectory {
     }
 }
 
+pub(super) struct StripeWriteFailure {
+    pub(super) error: Error,
+    pub(super) failed_replicas: Vec<ReplicaId>,
+    pub(super) packed: Box<PackedStripe>,
+}
+
 /// Encode `packed.stripe_bytes` with `crates/erasure` (`1x / RS / LRC`), fan out fused 1-RPC
 /// shard appends via `global_fanout_pool()`, enforce `q = k + f` quorum, and record the stripe.
 pub fn write_packed_stripe(
@@ -137,6 +143,16 @@ pub fn write_packed_stripe(
     transport: &Arc<dyn SlabShardTransport>,
     directory: &SlabDirectory,
 ) -> Result<SlabStripeRecord> {
+    write_packed_stripe_inner(packed, plan, epoch, transport, directory).map_err(|f| f.error)
+}
+
+pub(super) fn write_packed_stripe_inner(
+    packed: PackedStripe,
+    plan: &SlabPlacementPlan,
+    epoch: u64,
+    transport: &Arc<dyn SlabShardTransport>,
+    directory: &SlabDirectory,
+) -> std::result::Result<SlabStripeRecord, StripeWriteFailure> {
     let profile = packed.header.profile;
     let k = profile.data_shards();
     let m = profile.parity_shards();
@@ -144,16 +160,26 @@ pub fn write_packed_stripe(
     let shard_len = packed.header.shard_bytes as usize;
 
     if plan.targets.len() != total {
-        return Err(Error::InvalidArgument(
-            "SlabPlacementPlan target count disagrees with erasure profile".into(),
-        ));
+        return Err(StripeWriteFailure {
+            error: Error::InvalidArgument(
+                "SlabPlacementPlan target count disagrees with erasure profile".into(),
+            ),
+            failed_replicas: Vec::new(),
+            packed: Box::new(packed),
+        });
     }
 
     let data_slices: Vec<&[u8]> = (0..k)
         .map(|idx| &packed.stripe_bytes[idx * shard_len..(idx + 1) * shard_len])
         .collect();
     let mut parity_bufs: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; shard_len]).collect();
-    encode_parity(profile, &data_slices, &mut parity_bufs)?;
+    if let Err(error) = encode_parity(profile, &data_slices, &mut parity_bufs) {
+        return Err(StripeWriteFailure {
+            error,
+            failed_replicas: Vec::new(),
+            packed: Box::new(packed),
+        });
+    }
 
     let mut shard_digests = Vec::with_capacity(total);
     for slice in &data_slices {
@@ -162,6 +188,25 @@ pub fn write_packed_stripe(
     for p in &parity_bufs {
         shard_digests.push(*blake3::hash(p).as_bytes());
     }
+
+    let stripe_frame = match (SlabShardStripeFrame {
+        header: packed.header,
+        shard_digests: shard_digests.clone(),
+    }
+    .encode())
+    {
+        Ok(encoded) => Arc::new(encoded),
+        Err(error) => {
+            return Err(StripeWriteFailure {
+                error,
+                failed_replicas: Vec::new(),
+                packed: Box::new(packed),
+            });
+        }
+    };
+
+    let header_copy = packed.header;
+    let extents_copy = packed.extents;
     let shared_stripe = bytes::Bytes::from(packed.stripe_bytes);
     let mut shard_payloads: Vec<bytes::Bytes> = Vec::with_capacity(total);
     for idx in 0..k {
@@ -178,36 +223,67 @@ pub fn write_packed_stripe(
         .zip(plan.targets.iter())
         .enumerate()
     {
-        let seg_hdr = SlabSegmentHeader {
+        let seg_hdr = match (SlabSegmentHeader {
             version: SlabSegmentHeader::VERSION,
-            slab_id: packed.header.slab_id,
+            slab_id: header_copy.slab_id,
             shard_index: idx as u8,
             profile,
             epoch,
             created_at_ms: now_ms,
+            location: (*plan.location).clone(),
         }
-        .encode()?;
+        .encode())
+        {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                return Err(StripeWriteFailure {
+                    error,
+                    failed_replicas: Vec::new(),
+                    packed: Box::new(PackedStripe {
+                        header: header_copy,
+                        stripe_bytes: shared_stripe.to_vec(),
+                        extents: extents_copy,
+                    }),
+                });
+            }
+        };
         jobs.push(ShardAppendJob {
             transport: Arc::clone(transport),
             replica: target.replica,
-            slab_id: packed.header.slab_id,
+            slab_id: header_copy.slab_id,
             shard_index: idx as u8,
             segment_header: seg_hdr,
+            stripe_header: Arc::clone(&stripe_frame),
             payload,
         });
     }
 
-    let outcomes = global_fanout_pool().map(jobs, run_shard_append)?;
+    let outcomes = match global_fanout_pool().map(jobs, run_shard_append) {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            return Err(StripeWriteFailure {
+                error,
+                failed_replicas: Vec::new(),
+                packed: Box::new(PackedStripe {
+                    header: header_copy,
+                    stripe_bytes: shared_stripe.to_vec(),
+                    extents: extents_copy,
+                }),
+            });
+        }
+    };
     let mut acks = 0usize;
     let mut offsets = Vec::with_capacity(total);
     let mut last_err = None;
-    for res in outcomes {
+    let mut failed_replicas = Vec::new();
+    for (idx, res) in outcomes.into_iter().enumerate() {
         match res {
             Ok(off) => {
                 acks += 1;
                 offsets.push(Some(off));
             }
             Err(err) => {
+                failed_replicas.push(plan.targets[idx].replica);
                 last_err = Some(err);
                 offsets.push(None);
             }
@@ -215,19 +291,27 @@ pub fn write_packed_stripe(
     }
 
     if acks < plan.write_quorum {
-        return Err(last_err.unwrap_or_else(|| {
-            Error::OutcomeUnknown(
-                format!(
-                    "slab stripe write quorum unmet ({acks}/{} required)",
-                    plan.write_quorum
+        return Err(StripeWriteFailure {
+            error: last_err.unwrap_or_else(|| {
+                Error::OutcomeUnknown(
+                    format!(
+                        "slab stripe write quorum unmet ({acks}/{} required)",
+                        plan.write_quorum
+                    )
+                    .into(),
                 )
-                .into(),
-            )
-        }));
+            }),
+            failed_replicas,
+            packed: Box::new(PackedStripe {
+                header: header_copy,
+                stripe_bytes: shared_stripe.to_vec(),
+                extents: extents_copy,
+            }),
+        });
     }
 
     let record = SlabStripeRecord {
-        header: packed.header,
+        header: header_copy,
         location: Arc::clone(&plan.location),
         shard_disk_offsets: offsets,
         shard_digests,
@@ -242,6 +326,7 @@ struct ShardAppendJob {
     slab_id: SlabId,
     shard_index: u8,
     segment_header: Vec<u8>,
+    stripe_header: Arc<Vec<u8>>,
     payload: bytes::Bytes,
 }
 
@@ -251,6 +336,7 @@ fn run_shard_append(job: ShardAppendJob) -> Result<u64> {
         job.slab_id,
         job.shard_index,
         &job.segment_header,
+        &job.stripe_header,
         &job.payload,
     )
 }

@@ -4,11 +4,13 @@
 
 use crate::config::{AgentConfig, derive_replica_id, encode_hex};
 use arc_swap::ArcSwap;
-use contracts::replication::ReplicaId;
-use contracts::slab::SlabId;
-use model::{Error, Result, cache::ShardedCache};
-use placement::{TierRole, default_primary_affinity, replication::ReplicaTarget};
-use replication::slab::{LocalSlabTransport, SlabFabric, SlabFabricConfig, SlabShardTransport};
+use contracts::{agent::NodeState, controller::AgentRecord, replication::ReplicaId, slab::SlabId};
+use model::{Error, ErrorKind, Result, cache::ShardedCache};
+use parking_lot::Mutex;
+use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
+use replication::slab::{
+    LocalSlabTransport, SlabDescribePayload, SlabFabric, SlabFabricConfig, SlabShardTransport,
+};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -40,10 +42,17 @@ impl SlabShardRpcHandler for LocalSlabRpcHandler {
         slab_id: SlabId,
         shard_index: u8,
         segment_header: &[u8],
+        stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        self.local
-            .append_shard_stripe(replica, slab_id, shard_index, segment_header, data)
+        self.local.append_shard_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
     }
 
     fn read_shard_range(
@@ -65,6 +74,13 @@ impl SlabShardRpcHandler for LocalSlabRpcHandler {
         shard_index: u8,
     ) -> Result<()> {
         self.local.delete_slab_shard(replica, slab_id, shard_index)
+    }
+
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+        match self.local.describe_slab(replica, slab_id)? {
+            Some(payload) => payload.encode(),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -99,6 +115,9 @@ impl DirectPeerSlabTransport {
     }
 
     pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {
+        if **self.peers.load() == peers {
+            return;
+        }
         self.peers.store(Arc::new(peers));
         self.degraded_until_ms.clear();
     }
@@ -121,7 +140,10 @@ impl DirectPeerSlabTransport {
 
     fn note_peer_result<T>(&self, replica: ReplicaId, res: Result<T>) -> Result<T> {
         if let Err(ref err) = res
-            && matches!(err, Error::OutcomeUnknown(_) | Error::Io(_))
+            && matches!(
+                err.kind(),
+                ErrorKind::Io | ErrorKind::OutcomeUnknown | ErrorKind::ResourceExhausted
+            )
         {
             self.degraded_until_ms.insert(
                 replica,
@@ -139,6 +161,7 @@ impl SlabShardTransport for DirectPeerSlabTransport {
         slab_id: SlabId,
         shard_index: u8,
         segment_header: &[u8],
+        stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
         if replica == self.local_replica {
@@ -147,6 +170,7 @@ impl SlabShardTransport for DirectPeerSlabTransport {
                 slab_id,
                 shard_index,
                 segment_header,
+                stripe_header,
                 data,
             );
         }
@@ -154,7 +178,14 @@ impl SlabShardTransport for DirectPeerSlabTransport {
         let res = self
             .pool
             .slab_client(addr, self.rpc_timeout)?
-            .append_shard_stripe(replica, slab_id, shard_index, segment_header, data);
+            .append_shard_stripe(
+                replica,
+                slab_id,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            );
         self.note_peer_result(replica, res)
     }
 
@@ -194,6 +225,27 @@ impl SlabShardTransport for DirectPeerSlabTransport {
             .delete_slab_shard(replica, slab_id, shard_index)
     }
 
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        if replica == self.local_replica {
+            return self.local.describe_slab(replica, slab_id);
+        }
+        let addr = self.peer_addr(replica)?;
+        let res = self
+            .pool
+            .slab_client(addr, self.rpc_timeout)?
+            .describe_slab(replica, slab_id);
+        let raw = self.note_peer_result(replica, res)?;
+        if raw.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(SlabDescribePayload::decode(&raw)?))
+        }
+    }
+
     fn is_replica_healthy(&self, replica: ReplicaId) -> bool {
         if replica == self.local_replica {
             return true;
@@ -209,11 +261,15 @@ impl SlabShardTransport for DirectPeerSlabTransport {
     }
 }
 
+type SyncedTopology = (HashMap<ReplicaId, SocketAddr>, Vec<ReplicaTarget>);
+
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
 pub(crate) struct AgentSlabPlane {
     pub(crate) fabric: Arc<SlabFabric>,
     pub(crate) transport: Arc<DirectPeerSlabTransport>,
     pub(crate) rpc_handler: Arc<LocalSlabRpcHandler>,
+    local_target: ReplicaTarget,
+    last_synced: Mutex<Option<SyncedTopology>>,
 }
 
 impl AgentSlabPlane {
@@ -269,27 +325,45 @@ impl AgentSlabPlane {
         };
 
         let mut peer_addrs = HashMap::new();
+        let mut targets = vec![local_target.clone()];
         let mut rpc_timeout = DEFAULT_SLAB_RPC_TIMEOUT;
         if let Some(repl) = &config.replication {
             rpc_timeout = repl.rpc_timeout();
             for peer in &repl.peers {
                 peer_addrs.insert(peer.replica_id, peer.address);
+                if peer.replica_id != local_replica {
+                    targets.push(ReplicaTarget {
+                        replica: peer.replica_id,
+                        pool: peer.pool_id_hex(),
+                        node: peer.node.clone(),
+                        zone: local_target.zone.clone(),
+                        rack: peer.rack.clone(),
+                        backing_devices: peer.backing_devices.clone(),
+                        capacity_bytes: peer.capacity_bytes,
+                        unavailable_bytes: peer.unavailable_bytes,
+                        weight: peer.weight,
+                        media_class: local_target.media_class,
+                        tier_role: TierRole::Hot,
+                        labels: Default::default(),
+                        primary_affinity: default_primary_affinity(),
+                        draining: peer.draining,
+                        unhealthy: peer.unhealthy,
+                    });
+                }
             }
         }
+        targets.sort_by_key(|t| t.replica);
 
         let transport = Arc::new(DirectPeerSlabTransport::new(
             local_replica,
             Arc::clone(&local),
-            peer_addrs,
+            peer_addrs.clone(),
             peer_pool,
             rpc_timeout,
         ));
-        // Raft replicas apply/checkpoint independent local Pools, so the agent's local SlabFabric
-        // keeps `Single` local-node durability while `DirectPeerSlabTransport` + `SlabRpcExtension`
-        // stay wired for 1-hop peer shard reads/RPCs.
-        let mut fabric_cfg = SlabFabricConfig::new(vec![local_target]);
+        let mut fabric_cfg = SlabFabricConfig::new(targets.clone());
         fabric_cfg.primary_hint = Some(local_replica);
-        fabric_cfg.fault_tolerance = 0;
+        fabric_cfg.fault_tolerance = usize::from(targets.len() >= 2);
         fabric_cfg.cache_budget_bytes = store.limits().cache_bytes;
         fabric_cfg.volume_store = Some(Arc::clone(store));
         fabric_cfg.meta_root = Some(slab_root);
@@ -302,11 +376,107 @@ impl AgentSlabPlane {
             fabric,
             transport,
             rpc_handler,
+            local_target,
+            last_synced: Mutex::new(Some((peer_addrs, targets))),
         })
+    }
+
+    pub(crate) fn sync_from_agents(&self, agents: &[AgentRecord], unavailable: &[ReplicaId]) {
+        if agents.is_empty() {
+            return;
+        }
+        let mut peers = HashMap::new();
+        let mut targets = Vec::with_capacity(agents.len());
+        let mut saw_local = false;
+        for agent in agents {
+            let is_local = agent.replica_id == self.local_target.replica;
+            let draining = agent.node_state == NodeState::Draining;
+            let unhealthy =
+                agent.node_state == NodeState::Fenced || unavailable.contains(&agent.replica_id);
+            if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
+                peers.insert(agent.replica_id, addr);
+            }
+            if is_local {
+                saw_local = true;
+                let mut local = self.local_target.clone();
+                local.draining = draining;
+                local.unhealthy = unhealthy;
+                targets.push(local);
+            } else {
+                targets.push(agent_record_to_target(agent, draining, unhealthy));
+            }
+        }
+        if !saw_local {
+            targets.push(self.local_target.clone());
+        }
+        targets.sort_by_key(|t| t.replica);
+
+        let mut last = self.last_synced.lock();
+        if last
+            .as_ref()
+            .is_some_and(|(p, t)| *p == peers && *t == targets)
+        {
+            return;
+        }
+        self.transport.update_peers(peers.clone());
+        if self.fabric.update_targets(targets.clone(), None).is_ok() {
+            *last = Some((peers, targets));
+        }
     }
 
     pub(crate) fn rpc_extension(&self) -> SlabRpcExtension {
         SlabRpcExtension::new(Arc::clone(&self.rpc_handler) as Arc<dyn SlabShardRpcHandler>)
+    }
+}
+
+fn agent_record_to_target(agent: &AgentRecord, draining: bool, unhealthy: bool) -> ReplicaTarget {
+    let media_class = agent
+        .media_class
+        .as_deref()
+        .map(|s| {
+            if s.eq_ignore_ascii_case("hdd") {
+                MediaClass::Hdd
+            } else if s.eq_ignore_ascii_case("ssd") {
+                MediaClass::Ssd
+            } else {
+                MediaClass::Nvme
+            }
+        })
+        .unwrap_or(MediaClass::Nvme);
+    let tier_role = agent
+        .tier_role
+        .as_deref()
+        .map(|s| {
+            if s.eq_ignore_ascii_case("cold") {
+                TierRole::Cold
+            } else if s.eq_ignore_ascii_case("hybrid") {
+                TierRole::Hybrid
+            } else {
+                TierRole::Hot
+            }
+        })
+        .unwrap_or(TierRole::Hot);
+    let (capacity_bytes, unavailable_bytes) = agent.last_status.as_ref().map_or((0, 0), |st| {
+        (st.disk.capacity_bytes, st.disk.committed_bytes)
+    });
+    ReplicaTarget {
+        replica: agent.replica_id,
+        pool: agent.pool_id.clone(),
+        node: agent.node_id.clone(),
+        zone: agent.zone.clone(),
+        rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
+        backing_devices: Vec::new(),
+        capacity_bytes,
+        unavailable_bytes,
+        weight: 1,
+        media_class,
+        tier_role,
+        labels: agent.labels.clone(),
+        primary_affinity: agent
+            .primary_affinity
+            .unwrap_or_else(default_primary_affinity),
+        draining,
+        unhealthy,
     }
 }
 

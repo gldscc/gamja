@@ -340,7 +340,11 @@ pub fn bench_multi_partition_pushdown(
     for p in 0..partitions {
         let group = Group::create_image(shard_dir.join(format!("shard_{p}.img")), 32 << 20)?;
         let store = Arc::new(Store::new(group, args.settings.native_limits()?)?);
-        let eng = Arc::new(TableEngine::new(store));
+        let slab = Arc::new(replication::slab::SlabFabric::open_local_dir(
+            shard_dir.join(format!("slab_{p}")),
+            Some(Arc::clone(&store)),
+        )?);
+        let eng = Arc::new(TableEngine::new(store).with_slab_port(slab));
         eng.create_table(&schema)?;
         shards.push(eng);
     }

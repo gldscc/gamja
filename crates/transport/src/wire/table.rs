@@ -24,6 +24,8 @@ const CMD_IMPORT_SNAPSHOT: u8 = 3;
 const CMD_SEAL_RANGE: u8 = 4;
 const CMD_SYNC_SCHEMA: u8 = 5;
 const CMD_DROP_SCHEMA: u8 = 6;
+const CMD_EXPORT_SNAPSHOT_PAGE: u8 = 7;
+const CMD_PURGE_SPLIT_RANGE: u8 = 8;
 const CMD_ACK: u8 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +40,13 @@ pub(crate) enum TableSplitRequest {
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
     },
+    ExportRangeSnapshotPage {
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        after_key: Option<Vec<u8>>,
+        max_page_bytes: u32,
+    },
     ImportRangeSnapshot {
         bytes: Vec<u8>,
     },
@@ -45,6 +54,11 @@ pub(crate) enum TableSplitRequest {
         table_id: TableId,
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
+    },
+    PurgeFencedOutSplitRange {
+        table_id: TableId,
+        keep_start_pk: Vec<u8>,
+        keep_end_pk: Option<Vec<u8>>,
     },
     SyncTableSchema {
         schema: Box<TableSchema>,
@@ -58,8 +72,13 @@ pub(crate) enum TableSplitRequest {
 pub(crate) enum TableSplitResponse {
     MedianSplitKey(Option<Vec<u8>>),
     RangeSnapshot(Vec<u8>),
+    RangeSnapshotPage {
+        bytes: Vec<u8>,
+        next_after_key: Option<Vec<u8>>,
+    },
     ImportedRows(u64),
     SealedEpoch(u64),
+    PurgedRows(u64),
     Ack,
 }
 
@@ -84,6 +103,24 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             out.push(CMD_EXPORT_SNAPSHOT);
             write_range(&mut out, *table_id, start_pk, end_pk.as_deref())?;
         }
+        TableSplitRequest::ExportRangeSnapshotPage {
+            table_id,
+            start_pk,
+            end_pk,
+            after_key,
+            max_page_bytes,
+        } => {
+            out.push(CMD_EXPORT_SNAPSHOT_PAGE);
+            write_range(&mut out, *table_id, start_pk, end_pk.as_deref())?;
+            match after_key {
+                None => out.push(0),
+                Some(k) => {
+                    out.push(1);
+                    write_bytes_u32(&mut out, k)?;
+                }
+            }
+            out.extend_from_slice(&max_page_bytes.to_be_bytes());
+        }
         TableSplitRequest::ImportRangeSnapshot { bytes } => {
             if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
                 return Err(Error::InvalidArgument(
@@ -100,6 +137,14 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
         } => {
             out.push(CMD_SEAL_RANGE);
             write_range(&mut out, *table_id, start_pk, end_pk.as_deref())?;
+        }
+        TableSplitRequest::PurgeFencedOutSplitRange {
+            table_id,
+            keep_start_pk,
+            keep_end_pk,
+        } => {
+            out.push(CMD_PURGE_SPLIT_RANGE);
+            write_range(&mut out, *table_id, keep_start_pk, keep_end_pk.as_deref())?;
         }
         TableSplitRequest::SyncTableSchema { schema } => {
             let encoded = encode_table_schema(schema)?;
@@ -135,6 +180,22 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
                 end_pk,
             }
         }
+        CMD_EXPORT_SNAPSHOT_PAGE => {
+            let (table_id, start_pk, end_pk) = read_range(&mut cur)?;
+            let after_key = match take_u8(&mut cur)? {
+                0 => None,
+                1 => Some(read_bytes_u32(&mut cur, MAX_BOUNDARY_BYTES * 2)?),
+                _ => return Err(Error::Corruption("invalid split after_key flag".into())),
+            };
+            let max_page_bytes = take_u32(&mut cur)?;
+            TableSplitRequest::ExportRangeSnapshotPage {
+                table_id,
+                start_pk,
+                end_pk,
+                after_key,
+                max_page_bytes,
+            }
+        }
         CMD_IMPORT_SNAPSHOT => {
             let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
             if snap.is_empty() {
@@ -150,6 +211,14 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
                 table_id,
                 start_pk,
                 end_pk,
+            }
+        }
+        CMD_PURGE_SPLIT_RANGE => {
+            let (table_id, keep_start_pk, keep_end_pk) = read_range(&mut cur)?;
+            TableSplitRequest::PurgeFencedOutSplitRange {
+                table_id,
+                keep_start_pk,
+                keep_end_pk,
             }
         }
         CMD_SYNC_SCHEMA => {
@@ -199,6 +268,25 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             out.push(CMD_EXPORT_SNAPSHOT);
             write_bytes_u32(&mut out, bytes)?;
         }
+        TableSplitResponse::RangeSnapshotPage {
+            bytes,
+            next_after_key,
+        } => {
+            if bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
+                return Err(Error::InvalidArgument(
+                    "exported split snapshot page exceeds frame limit".into(),
+                ));
+            }
+            out.push(CMD_EXPORT_SNAPSHOT_PAGE);
+            write_bytes_u32(&mut out, bytes)?;
+            match next_after_key {
+                None => out.push(0),
+                Some(k) => {
+                    out.push(1);
+                    write_bytes_u32(&mut out, k)?;
+                }
+            }
+        }
         TableSplitResponse::ImportedRows(rows) => {
             out.push(CMD_IMPORT_SNAPSHOT);
             out.extend_from_slice(&rows.to_be_bytes());
@@ -206,6 +294,10 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
         TableSplitResponse::SealedEpoch(epoch) => {
             out.push(CMD_SEAL_RANGE);
             out.extend_from_slice(&epoch.to_be_bytes());
+        }
+        TableSplitResponse::PurgedRows(rows) => {
+            out.push(CMD_PURGE_SPLIT_RANGE);
+            out.extend_from_slice(&rows.to_be_bytes());
         }
         TableSplitResponse::Ack => {
             out.push(CMD_ACK);
@@ -234,8 +326,21 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
             let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
             TableSplitResponse::RangeSnapshot(snap)
         }
+        CMD_EXPORT_SNAPSHOT_PAGE => {
+            let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
+            let next_after_key = match take_u8(&mut cur)? {
+                0 => None,
+                1 => Some(read_bytes_u32(&mut cur, MAX_BOUNDARY_BYTES * 2)?),
+                _ => return Err(Error::Corruption("invalid split next_after_key tag".into())),
+            };
+            TableSplitResponse::RangeSnapshotPage {
+                bytes: snap,
+                next_after_key,
+            }
+        }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(take_u64(&mut cur)?),
         CMD_SEAL_RANGE => TableSplitResponse::SealedEpoch(take_u64(&mut cur)?),
+        CMD_PURGE_SPLIT_RANGE => TableSplitResponse::PurgedRows(take_u64(&mut cur)?),
         CMD_ACK => TableSplitResponse::Ack,
         _ => return Err(Error::Corruption("unknown table split RPC response".into())),
     };

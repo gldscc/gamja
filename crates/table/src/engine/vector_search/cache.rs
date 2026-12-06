@@ -6,12 +6,16 @@ use super::{
 };
 use crate::{
     engine::{
+        codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab},
         store_io,
         vector_tiering::{AtomicVectorPerfMetrics, ColdVectorManifest, load_cold_manifest_snap},
     },
     keys,
 };
-use contracts::table::TableId;
+use contracts::{
+    slab::{ExtentPtr, SlabPort},
+    table::TableId,
+};
 use model::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -24,7 +28,7 @@ use vector::{
     Error as VecError,
     spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId},
 };
-use volume::{Address, Snapshot, extent::ExtentRef};
+use volume::Snapshot;
 
 /// Lock-free per-`(table_id, vidx_id)` generation counter for `CachedSpfreshIndex` validation.
 #[derive(Debug)]
@@ -140,10 +144,11 @@ impl CachedSpfreshIndex {
         missing
     }
 
-    /// Prefetches all uncached hot `PostingList` extents in a single `read_physical_ranges_batch` call.
+    /// Prefetches all uncached hot `PostingList` payloads, batching `ROW_TAG_SLAB` reads via [`SlabPort::get_extents_parallel`].
     pub(crate) fn prefetch_hot_entries(
         &self,
         snap: &Snapshot,
+        slab: &dyn SlabPort,
         table_id: TableId,
         vidx_id: u32,
         list_ids: &[PostingListId],
@@ -156,50 +161,68 @@ impl CachedSpfreshIndex {
             return Ok(());
         }
 
+        enum PendingListPayload {
+            Inline(Vec<u8>),
+            Slab(usize),
+            Multi(Vec<u8>),
+        }
         struct PendingListMeta {
             list_id: PostingListId,
-            raw_base_addr: Option<Address>,
-            raw_byte_len: u32,
+            payload: PendingListPayload,
+            raw_stored: Option<Vec<u8>>,
         }
         let mut meta = Vec::with_capacity(missing.len());
-        let mut ranges: Vec<(Address, u32)> = Vec::with_capacity(missing.len());
+        let mut slab_ptrs = Vec::new();
         for list_id in missing {
             let list_key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
-            let Some(raw_list_ref) = snap.get(&list_key)? else {
+            let Some(raw_list_val) = snap.get(&list_key)? else {
                 continue;
             };
-            let list_ext = ExtentRef::decode(&raw_list_ref)?;
             let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-            let (raw_base_addr, raw_byte_len) = match snap.get(&raw_key)? {
-                Some(raw_ref) => {
-                    let ext = ExtentRef::decode(&raw_ref)?;
-                    (Some(ext.address), ext.byte_len)
+            let raw_stored = snap.get(&raw_key)?.map(|v| v.as_slice().to_vec());
+            let payload = match raw_list_val.first().copied() {
+                Some(ROW_TAG_SLAB) => {
+                    let idx = slab_ptrs.len();
+                    slab_ptrs.push(ExtentPtr::decode(&raw_list_val[1..])?);
+                    PendingListPayload::Slab(idx)
                 }
-                None => (None, 0),
+                Some(ROW_TAG_SLAB_MULTI) => {
+                    PendingListPayload::Multi(raw_list_val.as_slice().to_vec())
+                }
+                _ => PendingListPayload::Inline(raw_list_val.as_slice().to_vec()),
             };
-            ranges.push((list_ext.address, list_ext.byte_len));
             meta.push(PendingListMeta {
                 list_id,
-                raw_base_addr,
-                raw_byte_len,
+                payload,
+                raw_stored,
             });
         }
-        if ranges.is_empty() {
+        if meta.is_empty() {
             return Ok(());
         }
 
-        let payloads = snap.read_physical_ranges_batch(&ranges)?;
+        let fetched_slab = if slab_ptrs.is_empty() {
+            Vec::new()
+        } else {
+            slab.get_extents_parallel(&slab_ptrs)?
+        };
         let mut entries = Vec::with_capacity(meta.len());
-        for (info, bytes) in meta.into_iter().zip(payloads) {
-            let mut list = PostingList::decode(&bytes)?;
+        for info in meta {
+            let mut list = match info.payload {
+                PendingListPayload::Inline(raw) => PostingList::decode(&raw)?,
+                PendingListPayload::Slab(idx) => PostingList::decode(&fetched_slab[idx])?,
+                PendingListPayload::Multi(raw) => {
+                    let bytes = decode_raw_or_slab(slab, &raw)?;
+                    PostingList::decode(&bytes)?
+                }
+            };
             list.raw_vecs.clear();
             list.raw_vecs.shrink_to_fit();
             entries.push((
                 info.list_id,
                 CachedPostingEntry {
                     list: Arc::new(list),
-                    raw_base_addr: info.raw_base_addr,
-                    raw_byte_len: info.raw_byte_len,
+                    raw_stored: info.raw_stored,
                 },
             ));
         }
@@ -211,6 +234,7 @@ impl CachedSpfreshIndex {
     pub(super) fn get_or_load_hot_entry(
         &self,
         snap: &Snapshot,
+        slab: &dyn SlabPort,
         table_id: TableId,
         vidx_id: u32,
         list_id: PostingListId,
@@ -218,11 +242,11 @@ impl CachedSpfreshIndex {
         if let Some(cached) = self.lists.get(list_id) {
             return Ok(cached);
         }
-        let loaded = store_io::load_posting_list_codes_only(snap, table_id, vidx_id, list_id)?;
+        let loaded =
+            store_io::load_posting_list_codes_only(snap, slab, table_id, vidx_id, list_id)?;
         let entry = CachedPostingEntry {
             list: Arc::new(loaded.list),
-            raw_base_addr: loaded.raw_base_addr,
-            raw_byte_len: loaded.raw_byte_len,
+            raw_stored: loaded.raw_stored,
         };
         Ok(self.lists.get_or_insert(list_id, entry))
     }
@@ -287,8 +311,8 @@ fn nlist_hint(pk_index: &HashMap<Vec<u8>, PkPostingIndex>) -> usize {
 
 pub(crate) struct LoadedSearchList {
     pub(crate) list: Arc<PostingList>,
-    pub(crate) raw_base_addr: Option<Address>,
-    pub(crate) raw_byte_len: u32,
+    pub(crate) raw_stored: Option<Vec<u8>>,
+    pub(crate) hot_raw_vecs: Option<bytes::Bytes>,
     pub(crate) is_cold: bool,
     pub(crate) cold_raw_chunks: HashMap<usize, bytes::Bytes>,
 }
@@ -319,8 +343,7 @@ mod tests {
     fn mk_entry(cfg: &SpfreshConfig, lid: PostingListId) -> CachedPostingEntry {
         CachedPostingEntry {
             list: Arc::new(PostingList::new(cfg, lid, 1, vec![0.0; cfg.dim])),
-            raw_base_addr: None,
-            raw_byte_len: 0,
+            raw_stored: None,
         }
     }
     fn mk_idx(max: usize, cold: &[PostingListId]) -> Result<CachedSpfreshIndex> {
@@ -389,22 +412,14 @@ mod tests {
         store.transaction_wait(Duration::from_secs(5), |tx| {
             for lid in 0..4u32 {
                 let bytes = PostingList::new(&cfg, lid, 1, vec![1.0, 0.0, 0.0, 0.0]).encode()?;
-                let address = tx.append_bytes(&bytes)?;
-                tx.put(
-                    &keys::vec_list_extent_key(tid, vidx, lid)?,
-                    &ExtentRef {
-                        address,
-                        byte_len: bytes.len() as u32,
-                        flags: 0,
-                    }
-                    .encode(),
-                )?;
+                tx.put(&keys::vec_list_extent_key(tid, vidx, lid)?, &bytes)?;
             }
             tx.put(&keys::spfresh_dir_key(tid, vidx)?, &dir_bytes)?;
             tx.put(&keys::doc_seq_key(tid)?, &1000u32.to_be_bytes())
         })?;
         let snap = store.snapshot()?;
-        cached.prefetch_hot_entries(&snap, tid, vidx, &[1, 1, 3, 1, 2, 4])?;
+        let slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
+        cached.prefetch_hot_entries(&snap, slab.as_ref(), tid, vidx, &[1, 1, 3, 1, 2, 4])?;
         assert!(
             cached.cached_list_count() == 3
                 && cached.lists.get(1).is_some()
@@ -473,7 +488,6 @@ mod tests {
             })?;
         }
         let snap2 = store.snapshot()?;
-        let slab = crate::engine::local_slab::shared_arc_for_store(&store);
         let opened = CachedSpfreshIndex::open(
             &snap2,
             slab.as_ref(),

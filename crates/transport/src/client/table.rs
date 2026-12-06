@@ -282,6 +282,30 @@ impl TableSplitPort for TableClient {
         }
     }
 
+    fn export_range_snapshot_page(
+        &self,
+        table_id: TableId,
+        start_pk: &[u8],
+        end_pk: Option<&[u8]>,
+        after_key: Option<&[u8]>,
+        max_page_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let max_page_bytes = u32::try_from(max_page_bytes.max(1)).unwrap_or(u32::MAX);
+        match self.call_split(&table_wire::TableSplitRequest::ExportRangeSnapshotPage {
+            table_id,
+            start_pk: start_pk.to_vec(),
+            end_pk: end_pk.map(<[u8]>::to_vec),
+            after_key: after_key.map(<[u8]>::to_vec),
+            max_page_bytes,
+        })? {
+            table_wire::TableSplitResponse::RangeSnapshotPage {
+                bytes,
+                next_after_key,
+            } => Ok((bytes, next_after_key)),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
     fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
         match self.call_split(&table_wire::TableSplitRequest::ImportRangeSnapshot {
             bytes: bytes.to_vec(),
@@ -303,6 +327,22 @@ impl TableSplitPort for TableClient {
             end_pk: end_pk.map(<[u8]>::to_vec),
         })? {
             table_wire::TableSplitResponse::SealedEpoch(epoch) => Ok(epoch),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn purge_fenced_out_split_range(
+        &self,
+        table_id: TableId,
+        keep_start_pk: &[u8],
+        keep_end_pk: Option<&[u8]>,
+    ) -> Result<u64> {
+        match self.call_split(&table_wire::TableSplitRequest::PurgeFencedOutSplitRange {
+            table_id,
+            keep_start_pk: keep_start_pk.to_vec(),
+            keep_end_pk: keep_end_pk.map(<[u8]>::to_vec),
+        })? {
+            table_wire::TableSplitResponse::PurgedRows(rows) => Ok(rows),
             _ => Err(unexpected_resp()),
         }
     }

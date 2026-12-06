@@ -366,12 +366,29 @@ impl TableSplitPort for MockTable {
     fn export_range_snapshot(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<Vec<u8>> {
         Ok(b"GJSPL1-snap".to_vec())
     }
+    fn export_range_snapshot_page(
+        &self,
+        _: TableId,
+        _: &[u8],
+        _: Option<&[u8]>,
+        after: Option<&[u8]>,
+        _: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        if after.is_none() {
+            Ok((b"GJSPL1-snap".to_vec(), Some(b"cursor-1".to_vec())))
+        } else {
+            Ok((b"GJSPL1-snap".to_vec(), None))
+        }
+    }
     fn import_range_snapshot(&self, b: &[u8]) -> Result<usize> {
         assert_eq!(b, b"GJSPL1-snap");
         Ok(7)
     }
     fn seal_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
         Ok(2)
+    }
+    fn purge_fenced_out_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
+        Ok(3)
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
         assert_eq!(s.id, self.schema.id);
@@ -676,12 +693,17 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     ctrl.sync_table_schema(&sch)?;
     let med = ctrl.find_median_split_key(tid, &[], None)?.unwrap();
     let snap = ctrl.export_range_snapshot(tid, &med, None)?;
+    let (p1, c1) = ctrl.export_range_snapshot_page(tid, &med, None, None, 4 * 1024 * 1024)?;
+    let (p2, c2) =
+        ctrl.export_range_snapshot_page(tid, &med, None, c1.as_deref(), 4 * 1024 * 1024)?;
+    assert!(c1.is_some() && c2.is_none() && p1 == snap && p2 == snap);
     assert_eq!(
         (
             ctrl.import_range_snapshot(&snap)?,
-            ctrl.seal_split_range(tid, &[], Some(&med))?
+            ctrl.seal_split_range(tid, &[], Some(&med))?,
+            ctrl.purge_fenced_out_split_range(tid, &[], Some(&med))?
         ),
-        (7, 2)
+        (7, 2, 3)
     );
     ctrl.drop_table_schema(tid)?;
 

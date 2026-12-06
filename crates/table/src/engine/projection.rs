@@ -46,10 +46,10 @@ pub fn load_split_state_snapshot(
         .unwrap_or_default())
 }
 
-/// Verifies that `pk` falls inside `fence`'s active non-sealed split range for `table_id`.
+/// Verifies that `pk` falls inside `fence`'s active split range for `table_id`.
 pub fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
     let pk_ord = pk.encode_order_key()?;
-    if fence.sealed || !fence.contains(&pk_ord) {
+    if !fence.contains(&pk_ord) {
         return Err(contracts::table::partition_out_of_split_range(
             table_id,
             fence.epoch,

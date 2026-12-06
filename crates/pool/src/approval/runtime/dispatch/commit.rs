@@ -128,6 +128,12 @@ impl Runtime {
             return;
         }
 
+        let fast_wire = if matches!(active_quorum, BatchQuorum::Primary { .. }) {
+            clone_wire_payloads(&prepared.stages[..prepared.survivor_count])
+        } else {
+            Vec::new()
+        };
+
         let mut frame_storage: [[&[u8]; crate::blob::journal::MAX_FRAMES]; MAX_BATCH] =
             [[&[]; crate::blob::journal::MAX_FRAMES]; MAX_BATCH];
         let mut records = build_batch_records(
@@ -141,6 +147,7 @@ impl Runtime {
                 publication,
                 active_quorum,
                 &mut records,
+                &fast_wire,
                 &mut prepared.contexts,
             )
         });
@@ -157,6 +164,7 @@ impl Runtime {
         publication: BatchPublication<'_>,
         active_quorum: BatchQuorum<G>,
         records: &mut [BatchRecord<'_>],
+        fast_wire: &[Option<Bytes>],
         contexts: &mut [Option<PreparedContext>; MAX_BATCH],
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let project_fn = |s_idx: usize, payload: Payload<'_>, record: &Record| {
@@ -167,7 +175,14 @@ impl Runtime {
                 coord,
                 term,
                 _guard: _quorum_guard,
-            } => self.commit_replicated_batch(publication, &coord, term, records, project_fn),
+            } => self.commit_replicated_batch(
+                publication,
+                &coord,
+                term,
+                records,
+                fast_wire,
+                project_fn,
+            ),
             BatchQuorum::Standalone => publication.commit_batch(records, project_fn),
         }
     }
@@ -199,13 +214,14 @@ impl Runtime {
         coord: &QuorumCoordinator,
         term: AuthorityTerm,
         records: &mut [BatchRecord<'_>],
+        fast_wire: &[Option<Bytes>],
         project_fn: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         // Snapshot contiguous payloads for quorum wire fan-out ONLY
         // when Tier 1 replication is active (zero overhead when None).
         let payload_bytes = replicated_payload_bytes(records);
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
-        let wire_payloads = build_wire_payloads(records);
+        let wire_payloads = build_wire_payloads(records, fast_wire);
         let shared = &self.bound.shared;
         publication.commit_batch_replicated(
             term.get(),
@@ -266,9 +282,31 @@ fn replicated_payload_bytes(records: &[BatchRecord<'_>]) -> usize {
     payload_bytes
 }
 
-fn build_wire_payloads(records: &[BatchRecord<'_>]) -> Vec<Bytes> {
+fn clone_wire_payloads(stages: &[Option<PreparedStage>]) -> Vec<Option<Bytes>> {
+    stages
+        .iter()
+        .filter_map(|slot| slot.as_ref())
+        .map(|stage| match stage {
+            PreparedStage::TableKv(tkv) => Some(tkv.clone_payload()),
+            PreparedStage::Block(_)
+            | PreparedStage::Files(_)
+            | PreparedStage::Put(_)
+            | PreparedStage::Manifest(_) => None,
+        })
+        .collect()
+}
+
+fn build_wire_payloads(records: &[BatchRecord<'_>], fast_wire: &[Option<Bytes>]) -> Vec<Bytes> {
     let mut wire_payloads = Vec::with_capacity(records.len());
-    for rec in records {
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.descriptor.is_empty()
+            && rec.frames.len() == 1
+            && let Some(Some(shared)) = fast_wire.get(idx)
+            && shared.len() == rec.frames[0].len()
+        {
+            wire_payloads.push(Bytes::clone(shared));
+            continue;
+        }
         let mut buf = Vec::with_capacity(
             rec.descriptor.len() + rec.frames.iter().map(|f| f.len()).sum::<usize>(),
         );

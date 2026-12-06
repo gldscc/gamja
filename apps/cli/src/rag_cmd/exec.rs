@@ -12,10 +12,11 @@ use model::{Error, Result, time::now_ms};
 use pool::PoolStorageAccess;
 use serde_json::json;
 use std::time::Duration;
-use volume::{Snapshot, extent::ExtentRef, tree::MAX_SCAN};
+use volume::{Snapshot, tree::MAX_SCAN};
 
-const INLINE_TAG: u8 = 0;
-const EXTENT_TAG: u8 = 1;
+const INLINE_TAG: u8 = 0x00;
+const ROW_TAG_SLAB: u8 = 0x03;
+const ROW_TAG_SLAB_MULTI: u8 = 0x04;
 
 pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
@@ -95,18 +96,16 @@ fn scan_prefix(snap: &Snapshot, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>
     Ok(rows)
 }
 
-fn read_tagged_dlq(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqEntry> {
+fn read_tagged_dlq(_snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqEntry> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Err(Error::Corruption("empty Auto-RAG DLQ record".into()));
     };
     let rec = match tag {
         INLINE_TAG => decode_dlq_record(rest)?,
-        EXTENT_TAG => {
-            let ext_raw = snap.get(rest)?.ok_or(Error::NotFound)?;
-            let ext = ExtentRef::decode(&ext_raw)?;
-            let mut buf = vec![0u8; ext.byte_len as usize];
-            snap.read_bytes(ext.address, &mut buf)?;
-            decode_dlq_record(&buf)?
+        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
+            return Err(Error::InvalidArgument(
+                "slab-backed Auto-RAG DLQ record requires Console HTTP backend".into(),
+            ));
         }
         _ => return Err(Error::Corruption("unknown Auto-RAG DLQ record tag".into())),
     };

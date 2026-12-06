@@ -36,6 +36,7 @@ struct TblState {
     dropped: Vec<TableId>,
     imported: usize,
     sealed: Vec<SealedRange>,
+    purged: Vec<SealedRange>,
     compactions: Vec<CompactVectorsReq>,
     fail_on_seal: bool,
     epoch: u64,
@@ -97,6 +98,20 @@ impl TableSplitPort for MockTableAgent {
     fn export_range_snapshot(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<Vec<u8>> {
         Ok(b"MOCKSNAP".to_vec())
     }
+    fn export_range_snapshot_page(
+        &self,
+        _: TableId,
+        _: &[u8],
+        _: Option<&[u8]>,
+        after: Option<&[u8]>,
+        _: usize,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        if after.is_none() {
+            Ok((b"MOCKSNAP-1".to_vec(), Some(b"cursor-1".to_vec())))
+        } else {
+            Ok((b"MOCKSNAP-2".to_vec(), None))
+        }
+    }
     fn import_range_snapshot(&self, _: &[u8]) -> Result<usize> {
         self.0.lock().imported += 1;
         Ok(2)
@@ -110,6 +125,18 @@ impl TableSplitPort for MockTableAgent {
             .push((tid, start.to_vec(), end.map(<[u8]>::to_vec)));
         g.epoch += 1;
         Ok(g.epoch + 1)
+    }
+    fn purge_fenced_out_split_range(
+        &self,
+        tid: TableId,
+        keep_start_pk: &[u8],
+        keep_end_pk: Option<&[u8]>,
+    ) -> Result<u64> {
+        self.0
+            .lock()
+            .purged
+            .push((tid, keep_start_pk.to_vec(), keep_end_pk.map(<[u8]>::to_vec)));
+        Ok(1)
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
         self.0.lock().synced.push(s.id);
@@ -247,6 +274,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             .table_directory(&TableDirectoryRequest::by_id(TableId(10)))?
             .epoch
             == 1
+            && src_m.0.lock().purged.is_empty()
             && src_m.0.lock().sealed
                 == [
                     (TableId(10), vec![], Some(b"m".to_vec())),
@@ -272,8 +300,9 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && split.upper_partition.start_key == b"m"
             && split.lower_partition.group_id != split.upper_partition.group_id
             && watcher.join().unwrap()?.revision > rev0
-            && dst_m.0.lock().imported == 4
+            && dst_m.0.lock().imported == 8
             && dst_m.0.lock().sealed == [(TableId(10), b"m".to_vec(), None)]
+            && src_m.0.lock().purged == [(TableId(10), vec![], Some(b"m".to_vec()))]
             && sdir.epoch == 2
             && sdir.locate(b"a")?.id == split.lower_partition.id
             && sdir.locate(b"m")?.id == split.upper_partition.id

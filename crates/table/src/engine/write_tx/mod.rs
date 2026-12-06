@@ -9,33 +9,26 @@ mod exec;
 mod tests;
 
 use self::codec::{
-    entry_wire_len, entry_wire_len_parts, validate_auto_rag_delete_key, validate_auto_rag_key,
-    validate_branch_key, validate_extent_key, validate_extent_payload, validate_table_key,
-    validate_table_or_extent_key,
+    entry_wire_len, entry_wire_len_parts, validate_auto_rag_key, validate_branch_key,
+    validate_table_key,
 };
-use crate::engine::StagedMutation;
 #[cfg(test)]
 use crate::engine::TableEngine;
 use contracts::{
     slab::{ExtentPtr, SlabPort},
-    table::{TableConflict, TableId},
+    table::{TABLE_KEY_PREFIX, TableConflict, TableId},
 };
 use model::{Error, Result};
 #[cfg(test)]
 use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
-use volume::{
-    Address, Snapshot,
-    extent::{EXTENT_REF_PREFIX, ExtentRef},
-    tree::MAX_VALUE_BYTES,
-};
 #[cfg(test)]
-use volume::{Store, extent::EXTENT_REF_ENCODED_BYTES};
+use volume::Store;
+use volume::{Address, Snapshot, tree::MAX_VALUE_BYTES};
 
 #[derive(Clone, Debug)]
 pub(super) enum StagedValue {
     Put(Vec<u8>),
-    ExtentPut { payload: Vec<u8>, flags: u32 },
     Delete,
 }
 
@@ -43,7 +36,6 @@ impl StagedValue {
     fn as_slice(&self) -> Option<&[u8]> {
         match self {
             Self::Put(v) => Some(v.as_slice()),
-            Self::ExtentPut { payload, .. } => Some(payload.as_slice()),
             Self::Delete => None,
         }
     }
@@ -51,30 +43,13 @@ impl StagedValue {
     fn tx_ops(&self) -> usize {
         match self {
             Self::Put(_) | Self::Delete => 1,
-            Self::ExtentPut { .. } => 2,
         }
     }
 }
 
-/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key` if present,
-/// returning `Ok(None)` when the key does not exist.
-pub fn try_load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<Option<(ExtentRef, Vec<u8>)>> {
-    snap.get_with(key, |raw| {
-        let ext = ExtentRef::decode(raw)?;
-        let mut buf = vec![0u8; ext.byte_len as usize];
-        snap.read_bytes(ext.address, &mut buf)?;
-        Ok((ext, buf))
-    })
-}
-
-/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key`, returning `(ExtentRef, payload)`.
-pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u8>)> {
-    try_load_extent_snap(snap, key)?.ok_or(Error::NotFound)
-}
-
 /// In-transaction KV overlay reading from an immutable `volume::Snapshot` and staging
-/// `\x82tbl/` puts, `\x82ext/` 1-hop extent puts, and deletes for atomic commit via
-/// `DurabilityBridge::commit_kv_ops` or `Store::transaction_wait`.
+/// `\x82tbl/` puts and deletes for atomic commit via `DurabilityBridge::commit_kv_ops`
+/// or `Store::commit_kv_ops`.
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
     slab_port: Arc<dyn SlabPort>,
@@ -187,15 +162,7 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        snap.get_with(key, |raw| {
-            if key.starts_with(EXTENT_REF_PREFIX) {
-                let ext = ExtentRef::decode(raw)?;
-                let mut buf = vec![0u8; ext.byte_len as usize];
-                snap.read_bytes(ext.address, &mut buf)?;
-                return Ok(buf);
-            }
-            Ok(raw.to_vec())
-        })
+        snap.get_with(key, |raw| Ok(raw.to_vec()))
     }
 
     /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
@@ -214,15 +181,7 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        snap.get_with(key, |raw| {
-            if key.starts_with(EXTENT_REF_PREFIX) {
-                let ext = ExtentRef::decode(raw)?;
-                let mut buf = vec![0u8; ext.byte_len as usize];
-                snap.read_bytes(ext.address, &mut buf)?;
-                return f(&buf);
-            }
-            f(raw)
-        })
+        snap.get_with(key, f)
     }
 
     /// Checks whether `key` currently has a live value (staged or snapshot) without copying it.
@@ -242,23 +201,6 @@ impl TableWriteTx {
         Ok(self
             .with_value(key, |v| Ok(v == expected))?
             .unwrap_or(false))
-    }
-
-    /// Returns the logical payload byte length of an existing `\x82ext/` key without reading
-    /// the physical extent payload from disk.
-    pub fn extent_byte_len(&self, key: &[u8]) -> Result<Option<u64>> {
-        if let Some(entry) = self.staged.get(key) {
-            return Ok(match entry {
-                StagedValue::Put(v) => Some(v.len() as u64),
-                StagedValue::ExtentPut { payload, .. } => Some(payload.len() as u64),
-                StagedValue::Delete => None,
-            });
-        }
-        let snap = self
-            .snapshot
-            .as_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        snap.get_with(key, |raw| Ok(u64::from(ExtentRef::decode(raw)?.byte_len)))
     }
 
     fn stage_validated_put(
@@ -290,7 +232,7 @@ impl TableWriteTx {
     }
 
     pub(crate) fn delete_auto_rag_kv(&mut self, key: &[u8]) -> Result<()> {
-        validate_auto_rag_delete_key(key)?;
+        validate_auto_rag_key(key)?;
         self.stage_entry(key, StagedValue::Delete);
         Ok(())
     }
@@ -319,48 +261,16 @@ impl TableWriteTx {
         Ok(())
     }
 
-    pub fn put_extent(&mut self, key: &[u8], payload: &[u8], flags: u32) -> Result<()> {
-        validate_extent_key(key)?;
-        validate_extent_payload(payload)?;
-        self.stage_entry(
-            key,
-            StagedValue::ExtentPut {
-                payload: payload.to_vec(),
-                flags,
-            },
-        );
-        Ok(())
-    }
-
-    /// Stages an owned `(key, payload)` 1-hop extent put without copying either buffer.
-    pub(crate) fn put_extent_owned(
-        &mut self,
-        key: Vec<u8>,
-        payload: Vec<u8>,
-        flags: u32,
-    ) -> Result<()> {
-        validate_extent_key(&key)?;
-        validate_extent_payload(&payload)?;
-        self.stage_entry_owned(key, StagedValue::ExtentPut { payload, flags });
-        Ok(())
-    }
-
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        validate_table_or_extent_key(key)?;
+        validate_table_key(key)?;
         self.stage_entry(key, StagedValue::Delete);
         Ok(())
     }
 
     /// Stages an owned key deletion without cloning the key buffer.
     pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
-        validate_table_or_extent_key(&key)?;
+        validate_table_key(&key)?;
         self.stage_entry_owned(key, StagedValue::Delete);
-        Ok(())
-    }
-
-    pub fn delete_extent(&mut self, key: &[u8]) -> Result<()> {
-        validate_extent_key(key)?;
-        self.stage_entry(key, StagedValue::Delete);
         Ok(())
     }
 
@@ -432,21 +342,19 @@ impl TableWriteTx {
         self.snapshot.take();
     }
 
-    pub fn staged_mutations(&self) -> Vec<StagedMutation<'_>> {
+    /// Iterates staged `\x82tbl/` keys without allocating an intermediate mutation `Vec`.
+    pub(crate) fn staged_table_keys(&self) -> impl Iterator<Item = &[u8]> {
         self.staged
-            .iter()
-            .map(|(key, val)| StagedMutation {
-                key: key.as_slice(),
-                value: val.as_slice(),
-            })
-            .collect()
+            .keys()
+            .map(Vec::as_slice)
+            .filter(|k| k.starts_with(TABLE_KEY_PREFIX))
     }
 }
 
 #[cfg(test)]
 mod slab_batch_tests {
     use super::*;
-    use crate::engine::local_slab::shared_arc_for_store;
+    use crate::engine::cold_runtime::test_slab_port_for_store;
     use tempfile::TempDir;
     use volume::{Limits, Store, device::Group};
 
@@ -457,14 +365,14 @@ mod slab_batch_tests {
             Group::create_image(dir.path().join("wtx.img"), 64 << 20)?,
             Limits::default(),
         )?);
-        let slab = shared_arc_for_store(&store);
+        let slab = test_slab_port_for_store(&store);
         let snap = store.snapshot()?;
         let mut tx = TableWriteTx::new(snap, slab.clone());
         let ptrs = tx.slab_put_chunks(&[b"row-slice-a", b"row-slice-b"])?;
         assert_eq!(ptrs.len(), 2);
         assert_eq!(tx.pending_slab_commits.len(), 2);
         drop(tx);
-        assert!(matches!(slab.get_extent(&ptrs[0]), Err(Error::NotFound)));
+        assert!(matches!(slab.pin_extent(&ptrs[0]), Err(Error::NotFound)));
         Ok(())
     }
 }

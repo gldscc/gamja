@@ -12,7 +12,7 @@ fn gear_table() -> &'static GearTable {
 
 /// Compute BLAKE3 lowercase hex digest for a byte slice.
 pub fn blake3_hex(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    model::hex::encode(blake3::hash(bytes).as_bytes())
 }
 
 /// Find the next FastCDC cut length in `input` (`0..=input.len().min(params.max_bytes)`).

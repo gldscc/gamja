@@ -18,9 +18,6 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
-/// Reserved `volume::Store` 1-hop physical extent prefix (`b"\x82ext/"`).
-pub const EXTENT_REF_PREFIX: &[u8] = volume::extent::EXTENT_REF_PREFIX;
-
 const META_TAG: &[u8] = b"/meta/";
 
 /// Derives a deterministic 32-bit index identifier from an index name.
@@ -42,24 +39,11 @@ pub(super) fn check_key_len(key: Vec<u8>) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-pub(super) fn append_table_header(buf: &mut Vec<u8>, table_id: TableId, tag: &[u8]) -> Result<()> {
+pub(crate) fn append_table_header(buf: &mut Vec<u8>, table_id: TableId, tag: &[u8]) -> Result<()> {
     table_id.validate()?;
     buf.extend_from_slice(TABLE_KEY_PREFIX);
     buf.extend_from_slice(&table_id.get().to_be_bytes());
     buf.extend_from_slice(tag);
-    Ok(())
-}
-
-pub(crate) fn append_extent_table_header(
-    buf: &mut Vec<u8>,
-    tag: &[u8],
-    table_id: TableId,
-) -> Result<()> {
-    table_id.validate()?;
-    buf.extend_from_slice(EXTENT_REF_PREFIX);
-    buf.extend_from_slice(tag);
-    buf.extend_from_slice(&table_id.get().to_be_bytes());
-    buf.push(b'/');
     Ok(())
 }
 

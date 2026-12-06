@@ -149,7 +149,7 @@ fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
 }
 
 #[test]
-fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge() -> Result<()> {
+fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::for_memory_budget(16 << 20)?;
     let store = create_store(
@@ -159,16 +159,12 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
         limits.clone(),
     );
     let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-    let owned_k1 =
-        group_commit::OwnedKvOp::from_op(KvOp::Put(b"zc/alpha", b"payload-alpha-zero-copy"));
-    let owned_k2 =
-        group_commit::OwnedKvOp::from_op(KvOp::Put(b"zc/beta", b"payload-beta-zero-copy"));
-    let (k1_ptr, v1_ptr, k2_ptr, v2_ptr) = (
-        Arc::as_ptr(&owned_k1.key),
-        ptr_of(&owned_k1.value)?,
-        Arc::as_ptr(&owned_k2.key),
-        ptr_of(&owned_k2.value)?,
-    );
+    let mut batch1 = group_commit::ArenaBatch::default();
+    batch1.push_ops(&[
+        KvOp::Put(b"zc/alpha", b"payload-alpha-zero-copy"),
+        KvOp::Put(b"zc/beta", b"payload-beta-zero-copy"),
+    ])?;
+    assert_eq!(batch1.slices.len(), 2);
     model.insert(
         b"zc/alpha".to_vec(),
         Some(b"payload-alpha-zero-copy".to_vec()),
@@ -179,17 +175,19 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
     );
     let added = entry_charge(b"zc/alpha".len(), Some(b"payload-alpha-zero-copy"))
         + entry_charge(b"zc/beta".len(), Some(b"payload-beta-zero-copy"));
-    store.commit_owned_overlay_epoch(vec![owned_k1, owned_k2], added)?;
+    let wal_bytes = crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(
+        b"zc/alpha",
+        b"payload-alpha-zero-copy",
+    ))
+    .unwrap()
+        + crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(
+            b"zc/beta",
+            b"payload-beta-zero-copy",
+        ))
+        .unwrap();
+    store.commit_arena_overlay_epoch(batch1, added, wal_bytes)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        let (sk1, sv1) = s.hot.get_key_value(b"zc/alpha".as_slice()).unwrap();
-        let (sk2, sv2) = s.hot.get_key_value(b"zc/beta".as_slice()).unwrap();
-        assert!(
-            std::ptr::eq(Arc::as_ptr(sk1), k1_ptr)
-                && std::ptr::eq(ptr_of(sv1)?, v1_ptr)
-                && std::ptr::eq(Arc::as_ptr(sk2), k2_ptr)
-                && std::ptr::eq(ptr_of(sv2)?, v2_ptr)
-        );
         assert_eq!(
             (s.charged(), s.lease.bytes(), store.overlay_pending_bytes()),
             (
@@ -200,20 +198,25 @@ fn apply_owned_batch_moves_arc_ownership_without_copy_and_preserves_exact_charge
         );
     }
 
-    let owned_update = group_commit::OwnedKvOp::from_op(KvOp::Put(b"zc/alpha", b"updated-alpha"));
-    let v1_new_ptr = ptr_of(&owned_update.value)?;
-    let owned_delete = group_commit::OwnedKvOp::from_op(KvOp::Delete(b"zc/beta"));
+    let mut batch2 = group_commit::ArenaBatch::default();
+    batch2.push_ops(&[
+        KvOp::Put(b"zc/alpha", b"updated-alpha"),
+        KvOp::Delete(b"zc/beta"),
+    ])?;
     model.insert(b"zc/alpha".to_vec(), Some(b"updated-alpha".to_vec()));
     model.insert(b"zc/beta".to_vec(), None);
-    store.commit_owned_overlay_epoch(
-        vec![owned_update, owned_delete],
+    let wal_bytes2 =
+        crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(b"zc/alpha", b"updated-alpha"))
+            .unwrap()
+            + crate::transaction::overlay_wal::wal_op_bytes(KvOp::Delete(b"zc/beta")).unwrap();
+    store.commit_arena_overlay_epoch(
+        batch2,
         entry_charge(b"zc/alpha".len(), Some(b"updated-alpha"))
             + entry_charge(b"zc/beta".len(), None),
+        wal_bytes2,
     )?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        let (sk1, sv1) = s.hot.get_key_value(b"zc/alpha".as_slice()).unwrap();
-        assert!(std::ptr::eq(Arc::as_ptr(sk1), k1_ptr) && std::ptr::eq(ptr_of(sv1)?, v1_new_ptr));
         assert_eq!(
             (s.pending_ops(), s.charged(), s.lease.bytes()),
             (2, expected_charge(&model), expected_charge(&model))
@@ -359,10 +362,12 @@ fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<(
     assert_eq!(store.overlay_pending_bytes(), 0);
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
+        let wal_file_len = std::fs::metadata(&wal_path)?.len();
         assert!(
             s.is_empty()
                 && s.lease.bytes() == 0
-                && std::fs::metadata(&wal_path)?.len() == crate::PAGE_BYTES as u64
+                && wal_file_len >= (2 * crate::PAGE_BYTES) as u64
+                && wal_file_len <= crate::transaction::overlay_wal::RETAINED_WAL_FILE_BYTES
         );
     }
     for (k, v) in &expected {
@@ -465,7 +470,12 @@ fn commit_kv_ops_rpo0_wal_recovery_and_oversized_frame_fallback() -> Result<()> 
         let store = create_store(dir.path(), big_name, 192 << 20, big_limits.clone());
         store.put_kv(b"pre/wal", b"linearized")?;
         let gen_before = store.generation()?;
-        let wal_syncs_before = crate::transaction::overlay_wal::wal_sync_count();
+        let wal_syncs_before = store
+            .inner
+            .delta_overlay
+            .lock_state(&store.inner)?
+            .wal
+            .syncs();
 
         let ops: Vec<KvOp<'_>> = big_keys
             .iter()
@@ -474,7 +484,12 @@ fn commit_kv_ops_rpo0_wal_recovery_and_oversized_frame_fallback() -> Result<()> 
         store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
 
         assert_eq!(
-            crate::transaction::overlay_wal::wal_sync_count(),
+            store
+                .inner
+                .delta_overlay
+                .lock_state(&store.inner)?
+                .wal
+                .syncs(),
             wal_syncs_before,
             "oversized batch must bypass OverlayWal and fall back to transaction_wait"
         );
@@ -582,19 +597,27 @@ fn b9_post_wal_durability_never_returns_resource_exhausted_and_fences_lease_faul
         // Coalesced group-commit batch: once WAL append_batch succeeds, an injected
         // post-WAL lease.resize failure must publish the committed overlay, fence
         // the Store, and return OutcomeUnknown (never retryable ResourceExhausted).
-        let ops = vec![
-            group_commit::OwnedKvOp::from_op(KvOp::Put(b"b9/owned/1", b"val-1")),
-            group_commit::OwnedKvOp::from_op(KvOp::Put(b"b9/owned/2", b"val-2")),
-        ];
+        let mut ops = group_commit::ArenaBatch::default();
+        ops.push_ops(&[
+            KvOp::Put(b"b9/owned/1", b"val-1"),
+            KvOp::Put(b"b9/owned/2", b"val-2"),
+        ])?;
         let added = entry_charge(b"b9/owned/1".len(), Some(b"val-1"))
             + entry_charge(b"b9/owned/2".len(), Some(b"val-2"));
+        let wal_bytes =
+            crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(b"b9/owned/1", b"val-1"))
+                .unwrap()
+                + crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(b"b9/owned/2", b"val-2"))
+                    .unwrap();
 
         store
             .inner
             .delta_overlay
             .lock_state(&store.inner)?
             .fail_lease_resize_after = 1;
-        let err = store.commit_owned_overlay_epoch(ops, added).unwrap_err();
+        let err = store
+            .commit_arena_overlay_epoch(ops, added, wal_bytes)
+            .unwrap_err();
         assert_eq!(
             store
                 .inner
@@ -867,5 +890,132 @@ fn b13_bg_flush_and_drain_checkpoint_failures_publish_cleared_state_and_fence() 
         b"v-lease"
     );
     assert!(reopened_lease.get(b"b13/lease/after")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn sf59_sf60_sidecar_wal_dir_retains_preallocated_wal_and_sentinel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wal_dir = dir.path().join("wal_sidecar");
+    let store = create_store(dir.path(), "sf60-prealloc.img", 32 << 20, Limits::default());
+    store.attach_overlay_wal_dir(&wal_dir)?;
+    let wal_path = store.overlay_wal_path()?;
+    store.commit_kv_ops(
+        &[KvOp::Put(b"sf60/a", &vec![0x5A; 8192])],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let pre_ckpt_len = std::fs::metadata(&wal_path)?.len();
+    assert!(pre_ckpt_len > (2 * crate::PAGE_BYTES) as u64);
+
+    store.flush_delta_overlay()?;
+    let post_ckpt_len = std::fs::metadata(&wal_path)?.len();
+    assert_eq!(
+        post_ckpt_len, pre_ckpt_len,
+        "checkpoint must retain preallocated WAL up to 16 MiB without shrinking"
+    );
+    let mut sentinel = [0xFFu8; 60];
+    {
+        use std::os::unix::fs::FileExt;
+        std::fs::File::open(&wal_path)?.read_exact_at(&mut sentinel, crate::PAGE_BYTES as u64)?;
+    }
+    assert_eq!(sentinel, [0u8; 60]);
+    drop(store);
+
+    let reopened = open_store(dir.path(), "sf60-prealloc.img", Limits::default());
+    assert_eq!(
+        reopened.get(b"sf60/a")?.unwrap().as_slice(),
+        vec![0x5A; 8192].as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn kv_reserve_exhaustion_fails_closed_at_floor_and_recovers_after_reclaim() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("kv-reserve-floor.img");
+    let limits = Limits::default();
+    let capacity = crate::format::DATA_START + 4 * crate::SEGMENT_BYTES;
+
+    // Seed two live KV entries, then exhaust remaining free segments down to the strict
+    // 2-segment reserve floor (`ReservePolicy::Standard` on 4-segment `SeparateClasses` volume).
+    let live_key_a = b"live/a";
+    let live_val_a = vec![0xA1u8; 32 * 1024];
+    {
+        let group = Group::create_image(&path, capacity)?;
+        let store = crate::Store::new(group, limits.clone())?;
+        store.commit_kv_ops(
+            &[KvOp::Put(live_key_a, &live_val_a)],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.drain(Duration::from_secs(2))?;
+    }
+    {
+        let mut group = Group::open(std::slice::from_ref(&path))?;
+        let root = group.root();
+        let filler = vec![0u8; (crate::SEGMENT_BYTES as usize - crate::PAGE_BYTES) / 2];
+        loop {
+            match group.append_bytes(&filler) {
+                Ok(_) => {}
+                Err(err) if err.is_reserve_exhausted() => {
+                    // Drain any remaining partial cursor bytes to hit the strict 2-segment floor.
+                    while group.append_page(&[0u8; crate::PAGE_BYTES]).is_ok() {}
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        assert_eq!(group.empty_segment_capacity(crate::PAGE_BYTES)?, 2);
+        group.commit(root)?;
+    }
+
+    // Reopen at the strict 2-segment reserve floor: both `Store::commit_kv_ops` and
+    // `OverlayWriteGuard::commit_kv_ops` MUST fail closed with `is_reserve_exhausted()`.
+    let store = open_store(dir.path(), "kv-reserve-floor.img", limits.clone());
+    let err = store
+        .commit_kv_ops(
+            &[KvOp::Put(b"blocked/k", b"blocked/v")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap_err();
+    assert!(
+        err.is_reserve_exhausted(),
+        "expected segment_reserve_exhausted from Store::commit_kv_ops, got {err:?}"
+    );
+    let guard = store.begin_overlay_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)?;
+    let guard_err = guard
+        .commit_kv_ops(
+            &[KvOp::Put(b"blocked/guard", b"blocked/v")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap_err();
+    assert!(
+        guard_err.is_reserve_exhausted(),
+        "expected segment_reserve_exhausted from OverlayWriteGuard::commit_kv_ops, got {guard_err:?}"
+    );
+    assert!(store.get(b"blocked/k")?.is_none());
+    assert_eq!(
+        store.get(live_key_a)?.as_deref(),
+        Some(live_val_a.as_slice())
+    );
+
+    // Drain and reclaim the unreferenced filler segments -> `reserve_exhausted` resets to false.
+    store.drain(Duration::from_secs(2))?;
+    let reclaimed = store.collect_segments(|_snap, _mark| Ok(()))?;
+    assert!(reclaimed.free_segments >= 1);
+    drop(store);
+
+    let recovered = open_store(dir.path(), "kv-reserve-floor.img", limits);
+    recovered.commit_kv_ops(
+        &[KvOp::Put(b"recovered/k", b"recovered/v")],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    assert_eq!(
+        recovered.get(b"recovered/k")?.as_deref(),
+        Some(b"recovered/v".as_slice())
+    );
+    assert_eq!(
+        recovered.get(live_key_a)?.as_deref(),
+        Some(live_val_a.as_slice())
+    );
     Ok(())
 }

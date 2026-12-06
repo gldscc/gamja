@@ -4,8 +4,12 @@ mod meta;
 pub mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
+use bytes::Bytes;
 use contracts::{
-    slab::{EXTENT_PTR_INLINE_BYTES, ExtentPtr, SlabPort},
+    slab::{
+        EXTENT_PTR_DELTA_BYTES, EXTENT_PTR_INLINE_BYTES, ExtentPtr, MAX_SLAB_CHUNK_BYTES,
+        SlabCodec, SlabPort,
+    },
     table::{AttributeValue, Item, decode_attribute_value, encode_item_into},
 };
 pub use meta::{
@@ -15,25 +19,52 @@ pub use meta::{
 };
 use model::Error;
 use model::Result;
-use std::borrow::Cow;
+use std::ops::Deref;
 pub use tx_cdc::{
     PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_record, decode_lock_holder,
     encode_cdc_for_write_tx, encode_cdc_record, encode_lock_holder, hash_opt_item,
     key_scalar_from_attr, parse_pk_ord_from_row_key, to_vector_metric, to_vector_quantizer,
 };
-use volume::{Address, Snapshot};
+use volume::Snapshot;
 
 /// Inline B+Tree payload ceiling (`4 KiB`): payloads at or above this size spill through `SlabPort`.
 pub const SLAB_SPILL_THRESHOLD_BYTES: usize = 4096;
+/// Multi-extent threshold (`256 KiB`): payloads exceeding this split across `ROW_TAG_SLAB_MULTI`.
+const SLAB_MULTI_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Inline LSI entry size ceiling before falling back to a base-row pointer marker.
-pub const INLINE_ROW_LIMIT: usize = 60 * 1024;
-
-pub(super) const ROW_TAG_INLINE: u8 = 0x00;
-pub(super) const ROW_TAG_OVERFLOW: u8 = 0x01;
+pub(crate) const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
+pub(crate) const ROW_TAG_SLAB_MULTI: u8 = 0x04;
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
+
+/// Zero-copy return wrapper for inline, single-extent `SlabPort`, or multi-extent reassembled payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawOrSlab<'a> {
+    Inline(&'a [u8]),
+    Slab(Bytes),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for RawOrSlab<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Inline(slice) => slice,
+            Self::Slab(bytes) => bytes.as_ref(),
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl Deref for RawOrSlab<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
 
 /// Encodes an `Item` using `contracts::table` `GJTB01` binary codec without cloning the map.
 pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
@@ -52,37 +83,134 @@ pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
     }
 }
 
-/// Decodes a `ROW_TAG_SLAB` value into its [`ExtentPtr`], returning `Ok(None)` for other tags.
-pub(crate) fn decode_slab_row_ptr(raw: &[u8]) -> Result<Option<ExtentPtr>> {
-    if raw.first().copied() != Some(ROW_TAG_SLAB) {
-        return Ok(None);
+/// Decodes a `ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` value into its [`ExtentPtr`] list.
+pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
+    let Some((&tag, rest)) = raw.split_first() else {
+        return Ok(Vec::new());
+    };
+    match tag {
+        ROW_TAG_SLAB => Ok(vec![ExtentPtr::decode(rest)?]),
+        ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest),
+        _ => Ok(Vec::new()),
     }
-    ExtentPtr::decode(&raw[1..]).map(Some)
 }
 
-/// Schedules a post-commit [`SlabPort::release_extent`] if `old_raw` is a `ROW_TAG_SLAB` pointer.
+fn decode_slab_multi_ptrs(rest: &[u8]) -> Result<Vec<ExtentPtr>> {
+    if rest.len() < 2 {
+        return Err(Error::corruption("truncated ROW_TAG_SLAB_MULTI header"));
+    }
+    let count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    if count == 0 {
+        return Err(Error::corruption("ROW_TAG_SLAB_MULTI requires >= 1 chunk"));
+    }
+    let mut offset = 2usize;
+    let mut ptrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        if rest.len().saturating_sub(offset) < 5 {
+            return Err(Error::corruption(
+                "truncated ExtentPtr in ROW_TAG_SLAB_MULTI",
+            ));
+        }
+        let codec_byte = rest[offset + 4];
+        let ptr_len = if codec_byte == SlabCodec::ZstdDeltaDepth1 as u8 {
+            EXTENT_PTR_DELTA_BYTES
+        } else {
+            EXTENT_PTR_INLINE_BYTES
+        };
+        let end = offset
+            .checked_add(ptr_len)
+            .filter(|&end| end <= rest.len())
+            .ok_or_else(|| Error::corruption("truncated ExtentPtr in ROW_TAG_SLAB_MULTI"))?;
+        ptrs.push(ExtentPtr::decode(&rest[offset..end])?);
+        offset = end;
+    }
+    if offset != rest.len() {
+        return Err(Error::corruption("trailing bytes in ROW_TAG_SLAB_MULTI"));
+    }
+    Ok(ptrs)
+}
+
+/// Schedules post-commit [`SlabPort::release_extent`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
 pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
     let Some(raw) = old_raw else {
         return Ok(());
     };
-    if let Some(ptr) = decode_slab_row_ptr(raw)? {
-        tx.schedule_slab_release(ptr);
+    let Some((&tag, rest)) = raw.split_first() else {
+        return Ok(());
+    };
+    match tag {
+        ROW_TAG_SLAB => {
+            tx.schedule_slab_release(ExtentPtr::decode(rest)?);
+        }
+        ROW_TAG_SLAB_MULTI => {
+            for ptr in decode_slab_multi_ptrs(rest)? {
+                tx.schedule_slab_release(ptr);
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
 
-fn spill_slab_payload_tx(
+pub(super) fn decode_slab_payload(
+    slab: &dyn SlabPort,
+    tag: u8,
+    rest: &[u8],
+) -> Result<RawOrSlab<'static>> {
+    match tag {
+        ROW_TAG_SLAB => {
+            let ptr = ExtentPtr::decode(rest)?;
+            Ok(RawOrSlab::Slab(slab.get_extent(&ptr)?))
+        }
+        ROW_TAG_SLAB_MULTI => {
+            let ptrs = decode_slab_multi_ptrs(rest)?;
+            let chunks = slab.get_extents_parallel(&ptrs)?;
+            let total_len: usize = ptrs
+                .iter()
+                .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
+                .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI size overflow"))?;
+            let mut out = Vec::with_capacity(total_len);
+            for chunk in chunks {
+                out.extend_from_slice(&chunk);
+            }
+            Ok(RawOrSlab::Owned(out))
+        }
+        _ => Err(Error::corruption("unknown slab payload tag")),
+    }
+}
+
+fn encode_slab_payload_into_tx(
     tx: &mut TableWriteTx,
-    payload: &[u8],
+    payload_start: usize,
     old_raw: Option<&[u8]>,
-) -> Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let payload_len = out.len().saturating_sub(payload_start);
+    let chunk_cap = SLAB_MULTI_CHUNK_BYTES.min(MAX_SLAB_CHUNK_BYTES as usize);
+    if payload_len <= chunk_cap {
+        let ptr = tx.slab_put_chunk(&out[payload_start..])?;
+        release_slab_blob_tx(tx, old_raw)?;
+        out.clear();
+        out.reserve(1 + EXTENT_PTR_INLINE_BYTES);
+        out.push(ROW_TAG_SLAB);
+        ptr.encode_into(out)?;
+        return Ok(());
+    }
+    let ptrs = {
+        let slices: Vec<&[u8]> = out[payload_start..].chunks(chunk_cap).collect();
+        tx.slab_put_chunks(&slices)?
+    };
+    let count = u16::try_from(ptrs.len())
+        .map_err(|_| Error::InvalidArgument("multi-slab chunk count exceeds u16::MAX".into()))?;
     release_slab_blob_tx(tx, old_raw)?;
-    let ptr = tx.slab_put_chunk(payload)?;
-    let encoded_ptr = ptr.encode()?;
-    let mut out = Vec::with_capacity(1 + EXTENT_PTR_INLINE_BYTES);
-    out.push(ROW_TAG_SLAB);
-    out.extend_from_slice(&encoded_ptr);
-    Ok(out)
+    out.clear();
+    out.reserve(3 + ptrs.len() * EXTENT_PTR_DELTA_BYTES);
+    out.push(ROW_TAG_SLAB_MULTI);
+    out.extend_from_slice(&count.to_be_bytes());
+    for ptr in &ptrs {
+        ptr.encode_into(out)?;
+    }
+    Ok(())
 }
 
 pub(super) fn encode_inline_or_slab_tx(
@@ -97,10 +225,12 @@ pub(super) fn encode_inline_or_slab_tx(
         release_slab_blob_tx(tx, old_raw)?;
         return Ok(out);
     }
-    spill_slab_payload_tx(tx, &out[1..], old_raw)
+    encode_slab_payload_into_tx(tx, 1, old_raw, &mut out)?;
+    Ok(out)
 }
 
-/// Serializes an `Item` for B+Tree storage, spilling payloads `>= 4 KiB` to `SlabPort`.
+/// Serializes an `Item` for B+Tree storage, spilling payloads `>= 4 KiB` to `SlabPort`
+/// (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_SLAB_CHUNK_BYTES`).
 pub fn encode_row_for_write_tx(
     tx: &mut TableWriteTx,
     item: &Item,
@@ -110,34 +240,23 @@ pub fn encode_row_for_write_tx(
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot` + `SlabPort`.
-pub fn decode_row_from_snapshot(snap: &Snapshot, slab: &dyn SlabPort, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, slab, |addr, buf| snap.read_bytes(addr, buf))
+pub fn decode_row_from_snapshot(_snap: &Snapshot, slab: &dyn SlabPort, raw: &[u8]) -> Result<Item> {
+    decode_row_with(raw, slab)
 }
 
 /// Reads and decodes a stored row value from an active `TableWriteTx`.
 pub fn decode_row_from_write_tx(tx: &TableWriteTx, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, tx.slab_port(), |addr, buf| tx.read_bytes(addr, buf))
+    decode_row_with(raw, tx.slab_port())
 }
 
-fn decode_row_with(
-    raw: &[u8],
-    slab: &dyn SlabPort,
-    read_overflow: impl FnOnce(Address, &mut [u8]) -> Result<()>,
-) -> Result<Item> {
+fn decode_row_with(raw: &[u8], slab: &dyn SlabPort) -> Result<Item> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match tag {
         ROW_TAG_INLINE => decode_item_bytes(rest),
-        ROW_TAG_OVERFLOW => {
-            let (addr, len) = parse_overflow_ptr(rest)?;
-            let mut buf = vec![0u8; len];
-            read_overflow(addr, &mut buf)?;
-            decode_item_bytes(&buf)
-        }
-        ROW_TAG_SLAB => {
-            let ptr = ExtentPtr::decode(rest)?;
-            let bytes = slab.get_extent(&ptr)?;
+        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
+            let bytes = decode_slab_payload(slab, tag, rest)?;
             decode_item_bytes(&bytes)
         }
         _ => Err(Error::corruption("unknown stored row tag")),
@@ -151,30 +270,29 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match tag {
         ROW_TAG_INLINE => Ok(rest.len()),
-        ROW_TAG_OVERFLOW => {
-            let (_, len) = parse_overflow_ptr(rest)?;
-            Ok(len)
-        }
         ROW_TAG_SLAB => Ok(ExtentPtr::decode(rest)?.raw_len as usize),
+        ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest)?
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
+            .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI logical size overflow")),
         _ => Err(Error::corruption("unknown stored row tag")),
     }
 }
 
-pub(super) fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
-    if rest.len() != Address::ENCODED_BYTES + 4 {
-        return Err(Error::corruption("invalid overflow row pointer length"));
+/// Returns the logical payload byte size for metadata written by [`encode_raw_or_slab_owned_tx`].
+pub(crate) fn stored_raw_or_slab_bytes(raw: &[u8]) -> Result<usize> {
+    match raw.first().copied() {
+        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI) => stored_row_logical_bytes(raw),
+        _ => Ok(raw.len()),
     }
-    let addr = Address::decode(&rest[..Address::ENCODED_BYTES])?;
-    let len = model::binary::read_u32_be(&rest[Address::ENCODED_BYTES..])? as usize;
-    Ok((addr, len))
 }
 
-/// Encodes a projected LSI entry (`0x00 || item` if <= 60 KiB, else `0x02` pointer marker).
+/// Encodes a projected LSI entry (`0x00 || item` if <= 4 KiB, else `0x02` pointer marker).
 pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
     out.push(LSI_TAG_INLINE);
     encode_item_into(projected, &mut out)?;
-    if out.len() - 1 <= INLINE_ROW_LIMIT {
+    if out.len() - 1 <= SLAB_SPILL_THRESHOLD_BYTES {
         Ok(out)
     } else {
         Ok(vec![LSI_TAG_BASE_PTR])
@@ -193,32 +311,37 @@ pub fn decode_lsi_value(raw: &[u8]) -> Result<Option<Item>> {
     }
 }
 
-/// Stores raw metadata bytes directly when `< 4 KiB` (and not `ROW_TAG_SLAB`), spilling larger
-/// payloads into `SlabPort` via `ROW_TAG_SLAB`.
+/// Stores raw metadata bytes directly when `< 4 KiB` (and not `ROW_TAG_SLAB*`), spilling larger
+/// payloads into `SlabPort` via `ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI`.
 pub(crate) fn encode_raw_or_slab_owned_tx(
     tx: &mut TableWriteTx,
-    bytes: Vec<u8>,
+    mut bytes: Vec<u8>,
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES && bytes.first().copied() != Some(ROW_TAG_SLAB) {
+    if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES
+        && !matches!(
+            bytes.first().copied(),
+            Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+        )
+    {
         release_slab_blob_tx(tx, old_raw)?;
         return Ok(bytes);
     }
-    spill_slab_payload_tx(tx, &bytes, old_raw)
+    encode_slab_payload_into_tx(tx, 0, old_raw, &mut bytes)?;
+    Ok(bytes)
 }
 
-/// Decodes raw metadata or `ROW_TAG_SLAB`-spilled bytes via [`SlabPort`], borrowing inline bytes.
-pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-    if raw.first().copied() == Some(ROW_TAG_SLAB) {
-        let ptr = ExtentPtr::decode(&raw[1..])?;
-        let bytes = slab.get_extent(&ptr)?;
-        Ok(Cow::Owned(bytes.to_vec()))
-    } else {
-        Ok(Cow::Borrowed(raw))
+/// Decodes raw metadata or `ROW_TAG_SLAB*`-spilled bytes via [`SlabPort`], zero-copy for inline & single chunks.
+pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
+    match raw.first().copied() {
+        Some(tag @ (ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)) => {
+            decode_slab_payload(slab, tag, &raw[1..])
+        }
+        _ => Ok(RawOrSlab::Inline(raw)),
     }
 }
 
-/// Decodes raw metadata or `ROW_TAG_SLAB`-spilled bytes from an active [`TableWriteTx`].
-pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+/// Decodes raw metadata or `ROW_TAG_SLAB*`-spilled bytes from an active [`TableWriteTx`].
+pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     decode_raw_or_slab(tx.slab_port(), raw)
 }

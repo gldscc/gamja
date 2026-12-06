@@ -99,6 +99,14 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         volume::device::Group::open(&config.datasets.devices)?,
         limits.clone(),
     )?;
+    if let Some(wal_dir) = config.datasets.approval_directory.as_deref() {
+        raw_store.attach_overlay_wal_dir(wal_dir)?;
+    }
+    let memtable_budget = usize::try_from(zero_knob.memtable_budget_bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
+    raw_store.set_overlay_flush_threshold_bytes(memtable_budget)?;
+    raw_store.set_wal_group_commit_max(zero_knob.wal_group_commit_max)?;
     let pool_id = raw_store.id();
     if let Some(expected) = config.expected_group()?
         && pool_id != expected

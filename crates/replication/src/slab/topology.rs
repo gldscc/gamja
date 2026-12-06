@@ -128,8 +128,11 @@ pub fn plan_slab_placement(
             if chosen.len() == total_shards {
                 break;
             }
-            let cand = &map.targets()[idx];
-            if cand.unhealthy || cand.draining || used_nodes.contains(&cand.node) {
+            let cand_id = map.targets()[idx].replica;
+            let Some(&cand) = healthy_targets.iter().find(|t| t.replica == cand_id) else {
+                continue;
+            };
+            if used_nodes.contains(&cand.node) {
                 continue;
             }
             used_nodes.insert(cand.node.clone());

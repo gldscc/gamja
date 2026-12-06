@@ -83,7 +83,7 @@ impl Group {
         .into())
     }
 
-    fn try_allocate_from_active_cursor(
+    pub(super) fn try_allocate_from_active_cursor(
         &self,
         req: ActiveCursorRequest,
     ) -> Result<Option<(usize, u64)>> {

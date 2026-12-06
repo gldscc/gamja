@@ -3,7 +3,8 @@
 use super::MAX_PEER_QUEUE;
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
-    AuthorityTerm, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch,
+    AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReadFenceRequest, ReplicaGroupId, ReplicaId,
+    ReplicatedBatch,
 };
 use model::{OrderedMutex, lock_order};
 #[allow(clippy::disallowed_types)]
@@ -278,6 +279,42 @@ impl PeerQueue {
             };
             queue = next;
         }
+    }
+
+    pub(super) fn drain_contiguous_replicates(
+        &self,
+        first: &ReplicatedBatch,
+    ) -> Vec<(Arc<ReplicatedBatch>, Arc<VoteState>)> {
+        let mut drained = Vec::new();
+        let Ok(mut queue) = self.items.lock() else {
+            return drained;
+        };
+        let mut cur_tail = first.last_order();
+        let mut cur_entries = first.entries.len();
+        let mut cur_bytes: usize = first.entries.iter().map(|e| e.payload.len()).sum();
+
+        while let Some(PeerCommand::Replicate { batch, .. }) = queue.front() {
+            let next_bytes: usize = batch.entries.iter().map(|e| e.payload.len()).sum();
+            let can_merge = batch.group == first.group
+                && batch.term == first.term
+                && batch.leader == first.leader
+                && batch.entry_term == first.entry_term
+                && batch.prev_term == first.entry_term
+                && batch.prev_order == cur_tail
+                && cur_entries.saturating_add(batch.entries.len()) <= MAX_BATCH_ENTRIES
+                && cur_bytes.saturating_add(next_bytes) <= MAX_BATCH_BYTES;
+            if !can_merge {
+                break;
+            }
+            let Some(PeerCommand::Replicate { batch, votes }) = queue.pop_front() else {
+                break;
+            };
+            cur_tail = batch.last_order();
+            cur_entries += batch.entries.len();
+            cur_bytes += next_bytes;
+            drained.push((batch, votes));
+        }
+        drained
     }
 }
 

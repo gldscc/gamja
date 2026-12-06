@@ -38,16 +38,6 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
             Ok(())
         })?;
         let first_ptr = ptrs[0];
-        let header_len = replication::slab::format::SlabSegmentHeader {
-            version: replication::slab::format::SlabSegmentHeader::VERSION,
-            slab_id: first_ptr.slab_id,
-            shard_index: 0,
-            profile: replication::slab::format::SlabErasureProfile::Single,
-            epoch: 1,
-            created_at_ms: 0,
-        }
-        .encode()?
-        .len() as u64;
         let mut slab_root = f.path.as_os_str().to_os_string();
         slab_root.push(".slab");
         let replica_hex = model::hex::encode(&f.store.id());
@@ -60,6 +50,13 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
             .read(true)
             .write(true)
             .open(&shard_path)?;
+        let mut prefix_len_buf = [0u8; 4];
+        file.read_exact(&mut prefix_len_buf)?;
+        let seg_len = u64::from(u32::from_be_bytes(prefix_len_buf));
+        file.seek(SeekFrom::Start(4 + seg_len))?;
+        file.read_exact(&mut prefix_len_buf)?;
+        let stripe_len = u64::from(u32::from_be_bytes(prefix_len_buf));
+        let header_len = 8 + seg_len + stripe_len;
         let offset = header_len + u64::from(first_ptr.byte_offset);
         let mut first = [0];
         file.seek(SeekFrom::Start(offset))?;
