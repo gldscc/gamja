@@ -411,6 +411,7 @@ impl BlobPort for NativeBlob {
         input: &mut dyn Read,
     ) -> Result<PreparedReceipt> {
         let _active = self.enter()?;
+        let _prepare = self.enter_prepare()?;
         let _stripe = self.stripe(dataset, operation)?;
         let _work = self.inner.store.reserve_memory(MAX_SMALL_BYTES)?;
         drop(

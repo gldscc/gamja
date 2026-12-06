@@ -260,7 +260,20 @@ impl NativeBlob {
                         checksum: frame.checksum,
                     });
                 } else {
-                    chunk.payload = Some(Payload::Owned(frame.fetch(at, &mut fetch)?));
+                    let fetched = frame.fetch(at, &mut fetch)?;
+                    let raw = if frame.is_raw() {
+                        fetched
+                    } else {
+                        let decoded =
+                            Chunk::decode_raw_owned(frame.codec, &fetched, frame.logical as usize)?;
+                        if ChunkId::from_bytes(&decoded) != frame.hash {
+                            return Err(Error::corruption(
+                                "decoded restored journal frame differs",
+                            ));
+                        }
+                        decoded
+                    };
+                    chunk.payload = Some(Payload::Owned(raw));
                 }
             }
             at += frame.stored();

@@ -68,6 +68,7 @@ pub(crate) struct Inner {
     pub slab: Arc<dyn SlabPort>,
     pub fabric: Option<Arc<SlabFabric>>,
     active: CachePadded<AtomicUsize>,
+    stream_prepares: CachePadded<AtomicUsize>,
     journal_reuses: CachePadded<AtomicUsize>,
     in_flight: Mutex<Vec<(DatasetId, OperationId)>>,
 }
@@ -92,6 +93,14 @@ pub(crate) struct Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self.inner.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+pub(crate) struct PrepareGuard {
+    inner: Arc<Inner>,
+}
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        self.inner.stream_prepares.fetch_sub(1, Ordering::AcqRel);
     }
 }
 pub(crate) struct JournalReuseGuard {
@@ -243,6 +252,7 @@ impl NativeBlob {
             slab,
             fabric,
             active: CachePadded::new(AtomicUsize::new(0)),
+            stream_prepares: CachePadded::new(AtomicUsize::new(0)),
             journal_reuses: CachePadded::new(AtomicUsize::new(0)),
             in_flight: Mutex::new(Vec::new()),
         });
@@ -270,13 +280,37 @@ impl NativeBlob {
         }
     }
     pub(crate) fn enter(&self) -> Result<Active> {
+        const MAX_CONCURRENT_OPERATIONS: usize = 64;
         self.inner
             .active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                if n < 4 { Some(n + 1) } else { None }
+                if n < MAX_CONCURRENT_OPERATIONS {
+                    Some(n + 1)
+                } else {
+                    None
+                }
             })
             .map_err(|_| Error::ResourceExhausted("native Blob operation limit reached".into()))?;
         Ok(Active {
+            inner: self.inner.clone(),
+        })
+    }
+
+    pub(crate) fn enter_prepare(&self) -> Result<PrepareGuard> {
+        const MAX_CONCURRENT_PREPARES: usize = 4;
+        self.inner
+            .stream_prepares
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n < MAX_CONCURRENT_PREPARES {
+                    Some(n + 1)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| {
+                Error::ResourceExhausted("native Blob stream prepare limit reached".into())
+            })?;
+        Ok(PrepareGuard {
             inner: self.inner.clone(),
         })
     }
