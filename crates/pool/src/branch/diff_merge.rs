@@ -2,10 +2,16 @@
 //! `O(|delta|)` branch diff and atomic multi-strategy branch merge.
 
 use super::catalog::{
-    BranchPinPresenceCache, get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx,
-    record_main_preimage,
+    BranchPinPresenceCache, read_internal_state_snap, read_main_last_write_gen_snap,
+    record_main_preimage_op,
 };
-use crate::{SCAN_PAGE, WRITE_WAIT};
+use crate::{
+    SCAN_PAGE,
+    branch::commit::{
+        BranchDurabilityBridge, OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay,
+        lock_two_overlays,
+    },
+};
 use branch::{
     codec::{State, encode_ref},
     iter::{RangeScanner, ScanRange},
@@ -18,7 +24,7 @@ use contracts::branch::{
 };
 use model::{Error, Result};
 use std::{cmp::Ordering, sync::Arc};
-use volume::{Snapshot, Store, Transaction};
+use volume::{Snapshot, Store};
 
 type OverlayRow = (Vec<u8>, Option<Vec<u8>>);
 
@@ -213,37 +219,38 @@ fn classify_diff(
     Ok(Some(entry))
 }
 
-/// Atomically merge `source_branch` into `target_branch` via `volume::Store` transaction.
+/// Atomically merge `source_branch` into `target_branch` through [`BranchDurabilityBridge`].
 pub(super) fn merge_branch(
     store: &Arc<Store>,
+    bridge: &dyn BranchDurabilityBridge,
     pin_cache: &BranchPinPresenceCache,
     req: &MergeBranchReq,
     now_ms: u64,
 ) -> Result<MergeReport> {
+    bridge.before_write()?;
+    let _catalog_guard = lock_catalog();
+    let _overlay_locks = if req.target_branch.is_main() {
+        (lock_overlay(&req.source_branch), None)
+    } else {
+        lock_two_overlays(&req.source_branch, &req.target_branch)
+    };
     let source_entries = collect_branch_overlay(store, &req.source_branch)?;
-    store.transaction_wait(WRITE_WAIT, |tx| {
-        merge_branch_in_tx(tx, pin_cache, req, &source_entries, now_ms)
-    })
-}
-
-fn merge_branch_in_tx(
-    tx: &mut Transaction<'_>,
-    pin_cache: &BranchPinPresenceCache,
-    req: &MergeBranchReq,
-    source_entries: &[OverlayRow],
-    now_ms: u64,
-) -> Result<MergeReport> {
+    let snap = store.snapshot()?;
     let (mut source_ref, source_state) =
-        load_active_branch_in_tx(tx, &req.source_branch, "source")?;
+        load_active_branch_in_snap(&snap, &req.source_branch, "source")?;
     let mut target_branch_state = if req.target_branch.is_main() {
         None
     } else {
-        Some(load_active_branch_in_tx(tx, &req.target_branch, "target")?)
+        Some(load_active_branch_in_snap(
+            &snap,
+            &req.target_branch,
+            "target",
+        )?)
     };
 
     if req.strategy == MergeStrategy::FastForward {
-        check_fast_forward_precondition(
-            tx,
+        check_fast_forward_precondition_snap(
+            &snap,
             &req.target_branch,
             &source_ref,
             source_state,
@@ -251,29 +258,37 @@ fn merge_branch_in_tx(
         )?;
     }
 
-    let conflicts = detect_conflicts_in_tx(
-        tx,
+    let conflicts = detect_conflicts_in_snap(
+        &snap,
         &req.target_branch,
         source_ref.base_generation,
-        source_entries,
+        &source_entries,
     )?;
 
     if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
         return Ok(conflict_report(req, conflicts, now_ms));
     }
 
-    let write_gen = tx.generation().saturating_add(1);
+    let write_gen = snap.generation().saturating_add(1);
     let overwritten_keys = conflicts.len() as u64;
+    let mut ops = Vec::with_capacity(source_entries.len().saturating_mul(2) + 4);
     let (merged_keys, deleted_keys) = if req.target_branch.is_main() {
-        apply_merge_to_main_tx(tx, pin_cache, source_entries, write_gen, now_ms)?
+        apply_merge_to_main_ops(
+            &snap,
+            pin_cache,
+            &source_entries,
+            write_gen,
+            now_ms,
+            &mut ops,
+        )?
     } else if let Some((mut tref, mut tstate)) = target_branch_state.take() {
-        apply_merge_to_branch_tx(
-            tx,
+        apply_merge_to_branch_ops(
+            &snap,
             &req.target_branch,
             &mut tref,
             &mut tstate,
-            source_entries,
-            write_gen,
+            &source_entries,
+            &mut ops,
         )?
     } else {
         (0, 0)
@@ -281,8 +296,13 @@ fn merge_branch_in_tx(
 
     source_ref.status = BranchStatus::Merged;
     let encoded_src = encode_ref(&source_ref)?;
-    tx.put(&keys::branch_meta_key(&req.source_branch), &encoded_src)?;
+    ops.push(OwnedKvOp::Put(
+        keys::branch_meta_key(&req.source_branch),
+        encoded_src,
+    ));
+    drop(snap);
 
+    commit_branch_ops(store, bridge, &ops, true)?;
     Ok(MergeReport {
         source_branch: req.source_branch.clone(),
         target_branch: req.target_branch.clone(),
@@ -314,96 +334,110 @@ fn conflict_report(
     }
 }
 
-fn load_active_branch_in_tx(
-    tx: &mut Transaction<'_>,
+fn load_active_branch_in_snap(
+    snap: &Snapshot,
     branch_id: &BranchId,
     role: &str,
 ) -> Result<(BranchRef, State)> {
-    let branch_ref = get_branch_in_tx(tx, branch_id)?;
+    let branch_ref = get_branch_from_snapshot(snap, branch_id)?;
     if branch_ref.status != BranchStatus::Active {
         return Err(Error::Conflict(
             format!("{role} branch '{branch_id}' is not active").into(),
         ));
     }
-    let state = read_internal_state_tx(tx, branch_id, branch_ref.base_generation)?;
+    let state = read_internal_state_snap(snap, branch_id, branch_ref.base_generation)?;
     Ok((branch_ref, state))
 }
 
-fn apply_merge_to_main_tx(
-    tx: &mut Transaction<'_>,
+fn apply_merge_to_main_ops(
+    snap: &Snapshot,
     pin_cache: &BranchPinPresenceCache,
     source_entries: &[OverlayRow],
     write_gen: u64,
     now_ms: u64,
+    ops: &mut Vec<OwnedKvOp>,
 ) -> Result<(u64, u64)> {
     let mut merged_keys = 0u64;
     let mut deleted_keys = 0u64;
-    let pinned = pin_cache.has_any_pins_tx(tx)?;
+    let pinned = pin_cache.has_any_pins_snap(snap)?;
     for (uk, val_opt) in source_entries {
         if pinned {
-            record_main_preimage(tx, uk, write_gen)?;
+            ops.push(record_main_preimage_op(snap, uk, write_gen)?);
         }
         match val_opt {
             Some(val) => {
-                tx.put(uk, val)?;
+                ops.push(OwnedKvOp::Put(uk.clone(), val.clone()));
                 merged_keys = merged_keys.saturating_add(1);
             }
             None => {
-                tx.delete(uk)?;
+                ops.push(OwnedKvOp::Delete(uk.clone()));
                 deleted_keys = deleted_keys.saturating_add(1);
             }
         }
     }
-    tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
-    tx.put(
-        &keys::branch_ts_key(now_ms, write_gen),
-        &write_gen.to_be_bytes(),
-    )?;
+    ops.push(OwnedKvOp::Put(
+        keys::MAIN_LAST_GEN.to_vec(),
+        write_gen.to_be_bytes().to_vec(),
+    ));
+    ops.push(OwnedKvOp::Put(
+        keys::branch_ts_key(now_ms, write_gen).to_vec(),
+        write_gen.to_be_bytes().to_vec(),
+    ));
     Ok((merged_keys, deleted_keys))
 }
 
-fn apply_merge_to_branch_tx(
-    tx: &mut Transaction<'_>,
+fn apply_merge_to_branch_ops(
+    snap: &Snapshot,
     target_branch: &BranchId,
     tref: &mut BranchRef,
     tstate: &mut State,
     source_entries: &[OverlayRow],
-    write_gen: u64,
+    ops: &mut Vec<OwnedKvOp>,
 ) -> Result<(u64, u64)> {
+    let write_gen = tstate
+        .last_overlay_gen
+        .saturating_add(1)
+        .max(snap.generation().saturating_add(1));
     let mut merged_keys = 0u64;
     let mut deleted_keys = 0u64;
     for (uk, val_opt) in source_entries {
         let okey = keys::branch_overlay_key(target_branch, uk)?;
-        if tx.get(&okey)?.is_none() {
+        if snap.get_with(&okey, |_| Ok(()))?.is_none() {
             tref.overlay_key_count = tref.overlay_key_count.saturating_add(1);
         }
         match val_opt {
             Some(val) => {
-                tx.put(&okey, &keys::encode_live_value(val)?)?;
+                ops.push(OwnedKvOp::Put(okey, keys::encode_live_value(val)?));
                 merged_keys = merged_keys.saturating_add(1);
             }
             None => {
-                tx.put(&okey, &keys::encode_tombstone())?;
+                ops.push(OwnedKvOp::Put(okey, keys::encode_tombstone().to_vec()));
                 deleted_keys = deleted_keys.saturating_add(1);
             }
         }
     }
     tstate.last_overlay_gen = write_gen;
     let encoded_tref = encode_ref(tref)?;
-    tx.put(&keys::branch_meta_key(target_branch), &encoded_tref)?;
-    tx.put(&keys::branch_state_key(target_branch), &tstate.encode())?;
+    ops.push(OwnedKvOp::Put(
+        keys::branch_meta_key(target_branch),
+        encoded_tref,
+    ));
+    ops.push(OwnedKvOp::Put(
+        keys::branch_state_key(target_branch),
+        tstate.encode().to_vec(),
+    ));
     Ok((merged_keys, deleted_keys))
 }
 
-fn check_fast_forward_precondition(
-    tx: &mut Transaction<'_>,
+fn check_fast_forward_precondition_snap(
+    snap: &Snapshot,
     target_branch: &BranchId,
     source_ref: &BranchRef,
     source_state: State,
     target_state_opt: Option<&(BranchRef, State)>,
 ) -> Result<()> {
     if target_branch.is_main() {
-        let current_main_gen = read_main_last_write_gen_tx(tx)?;
+        let current_main_gen = read_main_last_write_gen_snap(snap)?;
         if current_main_gen > source_state.base_main_write_gen {
             return Err(Error::Conflict(
                 "fast-forward merge rejected: main changed since branch point".into(),
@@ -428,8 +462,8 @@ fn check_fast_forward_precondition(
     Ok(())
 }
 
-fn detect_conflicts_in_tx(
-    tx: &mut Transaction<'_>,
+fn detect_conflicts_in_snap(
+    snap: &Snapshot,
     target_branch: &BranchId,
     source_base_gen: u64,
     source_entries: &[(Vec<u8>, Option<Vec<u8>>)],
@@ -446,11 +480,11 @@ fn detect_conflicts_in_tx(
         if target_branch.is_main() {
             let hist_prefix = keys::branch_hist_prefix(uk)?;
             let after = keys::branch_hist_key(uk, source_base_gen)?;
-            let scan = tx.scan(Some(&after), 1)?;
+            let scan = snap.scan(Some(&after), 1)?;
             if let Some((hk, _)) = scan.entries.first()
                 && hk.starts_with(&hist_prefix)
             {
-                let cur_target = tx.get(uk)?;
+                let cur_target = snap.get(uk)?;
                 if cur_target.as_deref() != src_val.as_deref() {
                     conflicts.push(MergeConflict {
                         key_hex: model::hex::encode(uk),
@@ -463,7 +497,7 @@ fn detect_conflicts_in_tx(
             }
         } else {
             let okey = keys::branch_overlay_key(target_branch, uk)?;
-            if let Some(raw_target) = tx.get(&okey)? {
+            if let Some(raw_target) = snap.get(&okey)? {
                 let target_val = match keys::decode_overlay_value(&raw_target)? {
                     OverlayEntry::Live(bytes) => Some(bytes),
                     OverlayEntry::Tombstone => None,

@@ -2,30 +2,19 @@
 //! Isolated branch overlay mutations (`put`, `put_receipt`, `delete`, `write_batch`).
 
 use super::BranchOverlayView;
-use crate::{WRITE_WAIT, branch::keys as pool_keys};
+use crate::branch::{
+    commit::{commit_kv_ops, lock_overlay},
+    keys as pool_keys,
+};
 use branch::{
     codec::{State, encode_ref},
     keys,
     view::get_branch_from_snapshot,
 };
-use contracts::branch::{BranchId, BranchStatus};
-use model::{CachePadded, Error, PreparedReceipt, Result};
-use parking_lot::Mutex;
+use contracts::branch::BranchStatus;
+use model::{Error, PreparedReceipt, Result};
 use std::collections::HashSet;
 use volume::KvOp;
-
-const OVERLAY_LOCK_SHARDS: usize = 64;
-static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; OVERLAY_LOCK_SHARDS] =
-    [const { CachePadded::new(Mutex::new(())) }; OVERLAY_LOCK_SHARDS];
-
-fn branch_lock_shard(branch_id: &BranchId) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in branch_id.as_str().as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (OVERLAY_LOCK_SHARDS - 1)
-}
 
 impl BranchOverlayView {
     /// Stage/commit a live key write isolated strictly inside this branch's `\x82br/<id>\0` overlay.
@@ -68,9 +57,8 @@ impl BranchOverlayView {
             }
         }
         let branch_id = branch_id.clone();
-        let _branch_guard = BRANCH_OVERLAY_LOCKS[branch_lock_shard(&branch_id)].lock();
+        let _branch_guard = lock_overlay(&branch_id);
         let store = self.inner.store();
-        let overlay_guard = store.begin_overlay_write_wait(WRITE_WAIT)?;
         let snap = store.snapshot()?;
         let mut meta = get_branch_from_snapshot(&snap, &branch_id)?;
         if meta.status != BranchStatus::Active {
@@ -122,6 +110,6 @@ impl BranchOverlayView {
         kv_ops.push(KvOp::Put(meta_key.as_slice(), encoded_meta.as_slice()));
         kv_ops.push(KvOp::Put(state_key.as_slice(), encoded_state.as_slice()));
 
-        overlay_guard.commit_kv_ops(&kv_ops, WRITE_WAIT)
+        commit_kv_ops(store, self.bridge.as_ref(), &kv_ops)
     }
 }

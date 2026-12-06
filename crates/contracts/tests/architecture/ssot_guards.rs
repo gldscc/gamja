@@ -2066,3 +2066,183 @@ fn wp4b_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_
     assert!(scan_authz_evaluate_calls("crates/auth/src/authz/eval.rs", bad_eval_caller).is_empty());
     assert!(scan_authz_evaluate_calls(TRANSPORT_RBAC_REL, bad_eval_caller).is_empty());
 }
+
+const TABLE_BRANCH_WRITE_REL: &str = "crates/table/src/engine/branch/write.rs";
+const AUTO_RAG_WORKER_REL: &str = "crates/table/src/auto_rag/worker.rs";
+const AUTO_RAG_STORE_REL: &str = "crates/table/src/auto_rag/store.rs";
+const POOL_BRANCH_MUTATE_REL: &str = "crates/pool/src/branch/catalog/mutate.rs";
+const POOL_BRANCH_DIFF_MERGE_REL: &str = "crates/pool/src/branch/diff_merge.rs";
+const AGENT_TABLE_RUNTIME_BRANCH_REL: &str = "apps/agent/src/table_runtime/branch.rs";
+
+const A13_NO_DIRECT_STORE_WRITES_RELS: &[&str] = &[
+    TABLE_BRANCH_WRITE_REL,
+    AUTO_RAG_WORKER_REL,
+    AUTO_RAG_STORE_REL,
+    POOL_BRANCH_MUTATE_REL,
+    POOL_BRANCH_DIFF_MERGE_REL,
+];
+
+fn scan_a13_direct_store_write_bypasses(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(&masked);
+        for forbidden in [
+            "transaction_wait",
+            "begin_write_wait",
+            "begin_overlay_write_wait",
+        ] {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden direct Store write `{forbidden}` bypassing DurabilityBridge / PoolApprovalRuntime"
+                ));
+            }
+        }
+        if rel == POOL_BRANCH_OVERLAY_WRITE_REL {
+            let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains(".commit_kv_ops(") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden direct receiver `.commit_kv_ops(` bypassing `branch::commit::commit_kv_ops`"
+                ));
+            }
+        } else if idents.contains(&"commit_kv_ops") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden direct `commit_kv_ops` bypassing DurabilityBridge / PoolApprovalRuntime"
+            ));
+        }
+        if rel == AGENT_TABLE_RUNTIME_BRANCH_REL && masked.contains("BranchStore::new(") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unbridged `BranchStore::new(` (use `BranchStore::with_runtime`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn a13_branch_and_autorag_route_through_durability_bridge() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+
+    for &rel in A13_NO_DIRECT_STORE_WRITES_RELS {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_a13_direct_store_write_bypasses(rel, &content));
+    }
+
+    let table_branch_write =
+        model::fs::read_text(&root.join(TABLE_BRANCH_WRITE_REL), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {TABLE_BRANCH_WRITE_REL}: {e}"));
+    assert!(
+        table_branch_write.contains("self.bridge.before_write(")
+            && table_branch_write.contains("self.bridge.after_commit("),
+        "{TABLE_BRANCH_WRITE_REL}: expected `DurabilityBridge` gating"
+    );
+
+    let auto_rag_worker = model::fs::read_text(&root.join(AUTO_RAG_WORKER_REL), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {AUTO_RAG_WORKER_REL}: {e}"));
+    assert!(
+        auto_rag_worker.contains("commit_auto_rag_tx("),
+        "{AUTO_RAG_WORKER_REL}: expected `TableEngine::commit_auto_rag_tx(` bridge routing"
+    );
+
+    let overlay_write =
+        model::fs::read_text(&root.join(POOL_BRANCH_OVERLAY_WRITE_REL), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {POOL_BRANCH_OVERLAY_WRITE_REL}: {e}"));
+    violations.extend(scan_a13_direct_store_write_bypasses(
+        POOL_BRANCH_OVERLAY_WRITE_REL,
+        &overlay_write,
+    ));
+
+    let agent_branch =
+        model::fs::read_text(&root.join(AGENT_TABLE_RUNTIME_BRANCH_REL), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {AGENT_TABLE_RUNTIME_BRANCH_REL}: {e}"));
+    assert!(
+        agent_branch.contains("BranchStore::with_runtime("),
+        "{AGENT_TABLE_RUNTIME_BRANCH_REL}: expected `BranchStore::with_runtime(`"
+    );
+    violations.extend(scan_a13_direct_store_write_bypasses(
+        AGENT_TABLE_RUNTIME_BRANCH_REL,
+        &agent_branch,
+    ));
+
+    assert!(
+        violations.is_empty(),
+        "A13 DurabilityBridge / PoolApprovalRuntime bypass violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn a13_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let routed_sample = r#"
+        // store.commit_kv_ops(&ops, w), store.transaction_wait(w, |_| Ok(())), store.begin_overlay_write_wait(w) in comments are ignored.
+        fn bypass_writes(store: &Store) {
+            let _ = "store.commit_kv_ops store.transaction_wait begin_write_wait begin_overlay_write_wait";
+            let g = store.begin_overlay_write_wait(W).unwrap();
+            let _ = g.commit_kv_ops(&ops, W);
+            let _ = store.transaction_wait(W, |_| Ok(()));
+            let _ = store.begin_write_wait(W);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test(store: &Store) {
+                let _ = store.commit_kv_ops(&ops, W);
+                let _ = store.transaction_wait(W, |_| Ok(()));
+            }
+        }
+    "#;
+    let routed_hits = scan_a13_direct_store_write_bypasses(AUTO_RAG_WORKER_REL, routed_sample);
+    assert_eq!(
+        routed_hits.len(),
+        4,
+        "unexpected routed module bypass hits: {routed_hits:?}"
+    );
+
+    let overlay_sample = r#"
+        // overlay_guard.commit_kv_ops(&kv_ops, WRITE_WAIT) in comments is ignored.
+        fn write_overlay(store: &Store, bridge: &dyn BranchDurabilityBridge) {
+            let _ = "overlay_guard.commit_kv_ops(";
+            let g = store.begin_overlay_write_wait(W).unwrap();
+            let _ = g.commit_kv_ops(&ops, W);
+            let _ = commit_kv_ops(store, bridge, &ops);
+        }
+        #[cfg(test)]
+        fn ok_in_test(store: &Store) {
+            let g = store.begin_overlay_write_wait(W).unwrap();
+            let _ = g.commit_kv_ops(&ops, W);
+        }
+    "#;
+    let overlay_hits =
+        scan_a13_direct_store_write_bypasses(POOL_BRANCH_OVERLAY_WRITE_REL, overlay_sample);
+    assert_eq!(
+        overlay_hits.len(),
+        2,
+        "unexpected overlay bypass hits: {overlay_hits:?}"
+    );
+
+    let agent_sample = r#"
+        // BranchStore::new(store) in comment is ignored.
+        fn unbridged(store: Arc<Store>) -> BranchStore {
+            let _ = "BranchStore::new(";
+            BranchStore::new(store)
+        }
+        #[cfg(test)]
+        fn ok_in_test(store: Arc<Store>) -> BranchStore {
+            BranchStore::new(store)
+        }
+    "#;
+    let agent_hits =
+        scan_a13_direct_store_write_bypasses(AGENT_TABLE_RUNTIME_BRANCH_REL, agent_sample);
+    assert_eq!(
+        agent_hits.len(),
+        1,
+        "unexpected agent branch hits: {agent_hits:?}"
+    );
+}

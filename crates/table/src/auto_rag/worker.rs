@@ -9,11 +9,11 @@ use crate::{
             NoopEmbedder,
         },
         store::{
-            ExtentTaggedUpdate, INLINE_THRESHOLD_BYTES, commit_extent_tagged_update, dlq_key,
-            dlq_policy_prefix, encode_policy_inline, encode_stats_inline, encode_tagged_inline,
-            ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key, ext_idx_policy_prefix, idx_key,
-            idx_policy_prefix, load_idx_snap, load_policy_snap, load_stats_snap, policy_key,
-            read_tagged_dlq_snap, stats_key,
+            ExtentTaggedUpdate, INLINE_THRESHOLD_BYTES, dlq_key, dlq_policy_prefix,
+            encode_policy_inline, encode_stats_inline, encode_tagged_inline, ext_dlq_key,
+            ext_dlq_policy_prefix, ext_idx_key, ext_idx_policy_prefix, idx_key, idx_policy_prefix,
+            load_idx_snap, load_policy_snap, load_stats_snap, policy_key, read_tagged_dlq_snap,
+            stage_extent_tagged_update, stats_key,
         },
     },
     engine::{TableEngine, store_io::scan_snapshot_prefix},
@@ -28,14 +28,10 @@ use contracts::{
 };
 use model::{CachePadded, Error, Result, cdc::FastCdcParams, io, time::now_ms};
 use parking_lot::Mutex;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
-use volume::KvOp;
 
 static DLQ_SEQ: AtomicU64 = AtomicU64::new(1);
 const WORKER_RMW_LOCK_SHARDS: usize = 64;
@@ -78,7 +74,6 @@ pub struct AutoRagWorker {
     embedder: Arc<dyn ChunkEmbedder>,
     fastcdc: FastCdcParams,
     embed_batch_size: usize,
-    tx_timeout: Duration,
     worker_lock: Arc<parking_lot::Mutex<()>>,
 }
 
@@ -90,7 +85,6 @@ impl AutoRagWorker {
             embedder,
             fastcdc: FastCdcParams::default(),
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
-            tx_timeout: Duration::from_secs(10),
             worker_lock: Arc::new(parking_lot::Mutex::new(())),
         }
     }
@@ -124,17 +118,13 @@ impl AutoRagWorker {
             policy_id: policy.policy_id.clone(),
             ..AutoRagStats::default()
         })?;
-        let store = self.engine.store();
-        let overlay_guard = store.begin_overlay_write_wait(self.tx_timeout)?;
-        let snap = store.snapshot()?;
-        let need_stats = snap.get_with(&skey, |_| Ok(()))?.is_none();
-        drop(snap);
-        let mut kv_ops = Vec::with_capacity(2);
-        kv_ops.push(KvOp::Put(pkey.as_slice(), encoded_policy.as_slice()));
-        if need_stats {
-            kv_ops.push(KvOp::Put(skey.as_slice(), encoded_stats.as_slice()));
-        }
-        overlay_guard.commit_kv_ops(&kv_ops, self.tx_timeout)
+        self.engine.commit_auto_rag_tx(|tx| {
+            tx.put_auto_rag_kv(&pkey, &encoded_policy)?;
+            if !tx.contains_key(&skey)? {
+                tx.put_auto_rag_kv(&skey, &encoded_stats)?;
+            }
+            Ok(())
+        })
     }
 
     /// Load a single policy by `policy_id`.
@@ -158,27 +148,27 @@ impl AutoRagWorker {
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        let store = self.engine.store();
-        let overlay_guard = store.begin_overlay_write_wait(self.tx_timeout)?;
-        let snap = store.snapshot()?;
-        let mut keys_to_del = vec![policy_key(policy_id), stats_key(policy_id)];
-        for prefix in [
-            idx_policy_prefix(policy_id),
-            dlq_policy_prefix(policy_id),
-            ext_idx_policy_prefix(policy_id),
-            ext_dlq_policy_prefix(policy_id),
-        ] {
-            scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
-                keys_to_del.push(k.to_vec());
-                Ok(true)
-            })?;
-        }
-        drop(snap);
-        let kv_ops: Vec<KvOp<'_>> = keys_to_del
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        overlay_guard.commit_kv_ops(&kv_ops, self.tx_timeout)
+        self.engine.commit_auto_rag_tx(|tx| {
+            let snap = tx
+                .snapshot_ref()
+                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
+            let mut keys_to_del = vec![policy_key(policy_id), stats_key(policy_id)];
+            for prefix in [
+                idx_policy_prefix(policy_id),
+                dlq_policy_prefix(policy_id),
+                ext_idx_policy_prefix(policy_id),
+                ext_dlq_policy_prefix(policy_id),
+            ] {
+                scan_snapshot_prefix(snap, &prefix, None, true, |k, _v| {
+                    keys_to_del.push(k.to_vec());
+                    Ok(true)
+                })?;
+            }
+            for k in &keys_to_del {
+                tx.delete_auto_rag_kv(k)?;
+            }
+            Ok(())
+        })
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.
@@ -450,41 +440,36 @@ impl AutoRagWorker {
         increment_counts: bool,
     ) -> Result<()> {
         let skey = stats_key(policy_id);
-        let store = self.engine.store();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        let overlay_guard = store.begin_overlay_write_wait(self.tx_timeout)?;
-        let snap = store.snapshot()?;
-        let mut stats = load_stats_snap(&snap, policy_id)?;
-        if increment_counts {
-            stats.failed_events = stats.failed_events.saturating_add(1);
-            stats.dlq_count = stats.dlq_count.saturating_add(1);
-        }
-        stats.last_error = Some(err_msg.to_owned());
-        let encoded_stats = encode_stats_inline(&stats)?;
-        drop(snap);
-
-        if payload.len() >= INLINE_THRESHOLD_BYTES {
-            drop(overlay_guard);
-            return commit_extent_tagged_update(
-                store,
-                self.tx_timeout,
-                ExtentTaggedUpdate {
-                    key,
-                    ext_key,
-                    payload,
-                    extra_deletes: &[],
-                    stats_key: &skey,
-                    encoded_stats: &encoded_stats,
-                },
-            );
-        }
-        let tagged = encode_tagged_inline(payload);
-        let kv_ops = [
-            KvOp::Put(key, tagged.as_slice()),
-            KvOp::Delete(ext_key),
-            KvOp::Put(skey.as_slice(), encoded_stats.as_slice()),
-        ];
-        overlay_guard.commit_kv_ops(&kv_ops, self.tx_timeout)
+        self.engine.commit_auto_rag_tx(|tx| {
+            let snap = tx
+                .snapshot_ref()
+                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
+            let mut stats = load_stats_snap(snap, policy_id)?;
+            if increment_counts {
+                stats.failed_events = stats.failed_events.saturating_add(1);
+                stats.dlq_count = stats.dlq_count.saturating_add(1);
+            }
+            stats.last_error = Some(err_msg.to_owned());
+            let encoded_stats = encode_stats_inline(&stats)?;
+            if payload.len() >= INLINE_THRESHOLD_BYTES {
+                return stage_extent_tagged_update(
+                    tx,
+                    ExtentTaggedUpdate {
+                        key,
+                        ext_key,
+                        payload,
+                        extra_deletes: &[],
+                        stats_key: &skey,
+                        encoded_stats: &encoded_stats,
+                    },
+                );
+            }
+            let tagged = encode_tagged_inline(payload);
+            tx.put_auto_rag_kv(key, &tagged)?;
+            tx.delete_auto_rag_kv(ext_key)?;
+            tx.put_auto_rag_kv(&skey, &encoded_stats)
+        })
     }
 
     fn commit_success_and_clear_dlq(
@@ -503,76 +488,69 @@ impl AutoRagWorker {
             .transpose()?;
         let sync_ms = event.timestamp_ms.max(now_ms());
         let skey = stats_key(&policy.policy_id);
-        let store = self.engine.store();
+        let ext_dlq_k = clear_dlq.map(|(_, entry_id)| ext_dlq_key(&policy.policy_id, entry_id));
 
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
-        let overlay_guard = store.begin_overlay_write_wait(self.tx_timeout)?;
-        let snap = store.snapshot()?;
-        let mut stats = load_stats_snap(&snap, &policy.policy_id)?;
-        match event.kind {
-            AutoRagEventKind::Put => {
-                stats.indexed_objects = stats.indexed_objects.saturating_add(1);
-                stats.indexed_chunks = stats.indexed_chunks.saturating_add(outcome.indexed_chunks);
-                stats.skipped_unchanged_chunks = stats
-                    .skipped_unchanged_chunks
-                    .saturating_add(outcome.skipped_unchanged_chunks);
+        self.engine.commit_auto_rag_tx(|tx| {
+            let snap = tx
+                .snapshot_ref()
+                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
+            let mut stats = load_stats_snap(snap, &policy.policy_id)?;
+            match event.kind {
+                AutoRagEventKind::Put => {
+                    stats.indexed_objects = stats.indexed_objects.saturating_add(1);
+                    stats.indexed_chunks =
+                        stats.indexed_chunks.saturating_add(outcome.indexed_chunks);
+                    stats.skipped_unchanged_chunks = stats
+                        .skipped_unchanged_chunks
+                        .saturating_add(outcome.skipped_unchanged_chunks);
+                }
+                AutoRagEventKind::Delete => {
+                    stats.deleted_objects = stats.deleted_objects.saturating_add(1);
+                }
             }
-            AutoRagEventKind::Delete => {
-                stats.deleted_objects = stats.deleted_objects.saturating_add(1);
+            stats.last_sync_ms = sync_ms;
+            if clear_dlq.is_some() {
+                stats.dlq_count = stats.dlq_count.saturating_sub(1);
+                if stats.dlq_count == 0 {
+                    stats.last_error = None;
+                }
             }
-        }
-        stats.last_sync_ms = sync_ms;
-        let ext_dlq_k = clear_dlq.map(|(_, entry_id)| ext_dlq_key(&policy.policy_id, entry_id));
-        if clear_dlq.is_some() {
-            stats.dlq_count = stats.dlq_count.saturating_sub(1);
-            if stats.dlq_count == 0 {
-                stats.last_error = None;
-            }
-        }
-        let encoded_stats = encode_stats_inline(&stats)?;
-        drop(snap);
+            let encoded_stats = encode_stats_inline(&stats)?;
 
-        if let Some(bytes) = encoded_rec.as_deref()
-            && bytes.len() >= INLINE_THRESHOLD_BYTES
-        {
-            drop(overlay_guard);
-            let mut extra_deletes = Vec::new();
+            if let Some(bytes) = encoded_rec.as_deref()
+                && bytes.len() >= INLINE_THRESHOLD_BYTES
+            {
+                let mut extra_deletes = Vec::new();
+                if let (Some((dlq_k, _)), Some(ext_dlq)) = (clear_dlq, ext_dlq_k.as_deref()) {
+                    extra_deletes.push(dlq_k);
+                    extra_deletes.push(ext_dlq);
+                }
+                return stage_extent_tagged_update(
+                    tx,
+                    ExtentTaggedUpdate {
+                        key: &idx_k,
+                        ext_key: &ext_idx_k,
+                        payload: bytes,
+                        extra_deletes: &extra_deletes,
+                        stats_key: &skey,
+                        encoded_stats: &encoded_stats,
+                    },
+                );
+            }
+
+            let tagged_rec = encoded_rec.as_deref().map(encode_tagged_inline);
+            match tagged_rec.as_deref() {
+                Some(tagged) => tx.put_auto_rag_kv(&idx_k, tagged)?,
+                None => tx.delete_auto_rag_kv(&idx_k)?,
+            }
+            tx.delete_auto_rag_kv(&ext_idx_k)?;
             if let (Some((dlq_k, _)), Some(ext_dlq)) = (clear_dlq, ext_dlq_k.as_deref()) {
-                extra_deletes.push(dlq_k);
-                extra_deletes.push(ext_dlq);
+                tx.delete_auto_rag_kv(dlq_k)?;
+                tx.delete_auto_rag_kv(ext_dlq)?;
             }
-            return commit_extent_tagged_update(
-                store,
-                self.tx_timeout,
-                ExtentTaggedUpdate {
-                    key: &idx_k,
-                    ext_key: &ext_idx_k,
-                    payload: bytes,
-                    extra_deletes: &extra_deletes,
-                    stats_key: &skey,
-                    encoded_stats: &encoded_stats,
-                },
-            );
-        }
-
-        let tagged_rec = encoded_rec.as_deref().map(encode_tagged_inline);
-        let mut kv_ops = Vec::with_capacity(5);
-        match tagged_rec.as_deref() {
-            Some(tagged) => {
-                kv_ops.push(KvOp::Put(idx_k.as_slice(), tagged));
-                kv_ops.push(KvOp::Delete(ext_idx_k.as_slice()));
-            }
-            None => {
-                kv_ops.push(KvOp::Delete(idx_k.as_slice()));
-                kv_ops.push(KvOp::Delete(ext_idx_k.as_slice()));
-            }
-        }
-        if let (Some((dlq_k, _)), Some(ext_dlq)) = (clear_dlq, ext_dlq_k.as_deref()) {
-            kv_ops.push(KvOp::Delete(dlq_k));
-            kv_ops.push(KvOp::Delete(ext_dlq));
-        }
-        kv_ops.push(KvOp::Put(skey.as_slice(), encoded_stats.as_slice()));
-        overlay_guard.commit_kv_ops(&kv_ops, self.tx_timeout)
+            tx.put_auto_rag_kv(&skey, &encoded_stats)
+        })
     }
 }
 

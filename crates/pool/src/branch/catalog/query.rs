@@ -63,33 +63,25 @@ pub(super) fn list_branches_from_snapshot(
     Ok(out)
 }
 
-pub(in crate::branch) fn get_branch_in_tx(
-    tx: &mut Transaction<'_>,
-    branch_id: &BranchId,
-) -> Result<BranchRef> {
-    let key = keys::branch_meta_key(branch_id);
-    let Some(raw) = tx.get(&key)? else {
-        return Err(Error::NotFound);
-    };
-    decode_ref(&raw)
-}
-
-pub(in crate::branch) fn read_internal_state_tx(
-    tx: &mut Transaction<'_>,
+pub(in crate::branch) fn read_internal_state_snap(
+    snap: &Snapshot,
     branch_id: &BranchId,
     base_generation: u64,
 ) -> Result<State> {
-    if let Some(raw) = tx.get(&keys::branch_state_key(branch_id))? {
-        return State::decode(&raw);
+    if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
+        return Ok(state);
     }
-    if let Some(raw) = tx.get(&keys::branch_pin_key(base_generation, branch_id))? {
-        return State::decode(&raw);
+    if let Some(state) = snap.get_with(
+        &keys::branch_pin_key(base_generation, branch_id),
+        State::decode,
+    )? {
+        return Ok(state);
     }
     Ok(State::default())
 }
 
-pub(in crate::branch) fn read_main_last_write_gen_tx(tx: &mut Transaction<'_>) -> Result<u64> {
-    match tx.get(keys::MAIN_LAST_GEN)? {
+pub(in crate::branch) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
+    match snap.get(keys::MAIN_LAST_GEN)? {
         Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw),
         Some(_) => Err(Error::Corruption("invalid main last_write_gen".into())),
         None => Ok(0),
@@ -102,4 +94,12 @@ pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
         .entries
         .first()
         .is_some_and(|(k, _)| k.starts_with(keys::PIN)))
+}
+
+pub(super) fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
+    if !snap.may_contain_prefix(keys::PIN) {
+        return Ok(false);
+    }
+    let page = snap.scan_prefix(keys::PIN, None, 1)?;
+    Ok(!page.entries.is_empty())
 }

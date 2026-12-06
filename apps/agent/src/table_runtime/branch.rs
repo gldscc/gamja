@@ -26,9 +26,9 @@ use std::{collections::BTreeMap, sync::Arc};
 const MAX_STAGED_REQUESTS: usize = 512;
 
 impl TableRuntime {
-    /// Returns Wave 1's [`BranchStore`] backed by the agent's [`volume::Store`].
+    /// Returns [`BranchStore`] wired to the agent's Tier 1 `pool::approval::Runtime`.
     pub fn branch_store(&self) -> BranchStore {
-        BranchStore::new(Arc::clone(&self.store))
+        BranchStore::with_runtime(Arc::clone(&self.store), Arc::clone(&self.runtime))
     }
 
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
@@ -331,6 +331,117 @@ mod tests {
             handler.load("staged:__br_stage/slow-1"),
             Err(Error::NotFound)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn table_runtime_follower_fences_branch_catalog_overlay_and_auto_rag_writes() -> Result<()> {
+        use contracts::{
+            auto_rag::CreateAutoRagPolicyReq,
+            table::{
+                AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput,
+                PutItemReq, ReturnValues, TableId, TableSchema,
+            },
+        };
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("tr-follower.img");
+        drop(pool::Pool::create_image(
+            &img,
+            64 << 20,
+            volume::Limits::default(),
+        )?);
+        let rt =
+            pool::approval::Runtime::open(std::slice::from_ref(&img), volume::Limits::default())?;
+        let tr = TableRuntime::open(
+            rt.pool().raw_store(),
+            rt.clone(),
+            TableRuntimeConfig::default(),
+        )?;
+
+        let tid = TableId(55);
+        tr.create_table(&TableSchema {
+            id: tid,
+            name: "docs".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+        })?;
+        tr.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("feat-agent")?,
+            parent_branch: None,
+            scope: BranchScope::Table("docs".into()),
+            as_of: None,
+        })?;
+        let pol = CreateAutoRagPolicyReq {
+            policy_id: "rag-agent-1".into(),
+            source_bucket: "corpus".into(),
+            prefix_filter: "docs/".into(),
+            target_table: "docs".into(),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 64,
+            chunk_overlap: 8,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024 * 1024,
+            enabled: true,
+        }
+        .into_policy(1_700_000_000_000)?;
+        tr.upsert_auto_rag_policy(&pol)?;
+
+        // Demote runtime to Tier-1 Follower: every branch & Auto-RAG mutation must fail closed.
+        rt.set_follower_mode();
+        assert!(matches!(
+            tr.create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse("feat-blocked")?,
+                parent_branch: None,
+                scope: BranchScope::Table("docs".into()),
+                as_of: None,
+            }),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            tr.record_branch_timestamp(5_000),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            tr.put_item_branch(
+                &PutItemReq {
+                    table_id: tid,
+                    item: BTreeMap::from([("pk".into(), AttributeValue::S("k1".into()))]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
+                Some(&TableBranchContext {
+                    branch_name: Some("feat-agent".into()),
+                    as_of_ms: None,
+                }),
+            ),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            tr.upsert_auto_rag_policy(&pol),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            tr.auto_rag().delete_policy(&pol.policy_id),
+            Err(Error::Conflict(_))
+        ));
+        assert!(tr.auto_rag().get_policy(&pol.policy_id)?.is_some());
         Ok(())
     }
 }
