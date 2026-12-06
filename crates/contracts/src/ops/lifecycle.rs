@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Snapshot schedules, verifiable backup manifests, restore requests, and ILM lifecycle policies.
+//! Snapshot schedules and ILM lifecycle policies.
 
 use crate::serde_defaults::default_true;
 use model::{Error, Result};
@@ -33,70 +33,6 @@ impl SnapshotSchedule {
         if self.interval_secs == 0 {
             return Err(Error::InvalidArgument(
                 "snapshot interval_secs must be > 0".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Reference to a single content-addressed chunk within a [`BackupManifest`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BackupChunkRef {
-    pub chunk_hash: String,
-    pub offset: u64,
-    pub len: u64,
-}
-
-/// Self-contained verifiable backup manifest supporting incremental delta chains.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BackupManifest {
-    pub backup_id: String,
-    pub dataset: String,
-    pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_backup_id: Option<String>,
-    pub total_bytes: u64,
-    pub chunk_count: u64,
-    #[serde(default)]
-    pub chunks: Vec<BackupChunkRef>,
-    pub manifest_checksum: String,
-}
-
-/// Verification outcome for a backup bundle and all referenced BLAKE3 chunks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BackupVerifyResult {
-    pub backup_id: String,
-    pub valid: bool,
-    pub verified_chunks: u64,
-    pub missing_chunks: u64,
-    pub corrupt_chunks: u64,
-    #[serde(default)]
-    pub errors: Vec<String>,
-}
-
-/// Request to restore a dataset or point-in-time snapshot from backup.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestoreRequest {
-    pub backup_id: String,
-    pub target_dataset: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_timestamp_ms: Option<u64>,
-    #[serde(default = "default_true")]
-    pub verify_before_restore: bool,
-}
-
-impl RestoreRequest {
-    pub fn validate(&self) -> Result<()> {
-        if self.backup_id.is_empty() || self.backup_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid restore backup_id".into()));
-        }
-        if self.target_dataset.is_empty() || self.target_dataset.len() > 256 {
-            return Err(Error::InvalidArgument(
-                "invalid restore target_dataset".into(),
             ));
         }
         Ok(())

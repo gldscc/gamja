@@ -1,8 +1,5 @@
 use super::{
-    ports::{
-        ComposedFilesPort, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-        FilesReadIoPort, FilesWriteIoPort, SegregatedFilesPort,
-    },
+    ports::{FilesNamespaceReadPort, FilesNamespaceWritePort, FilesReadIoPort},
     *,
 };
 
@@ -247,29 +244,6 @@ fn files_subports_compose_into_object_safe_files_port_and_arc_blanket() {
     );
     assert_eq!((&*port as &dyn FilesTreePort).tree_epoch().unwrap(), 42);
     assert_eq!(wrapped.tree_epoch().unwrap(), 42);
-
-    // Fine-grained Level-2 ISP sub-ports automatically satisfied via blanket impls.
-    let seg: Arc<dyn SegregatedFilesPort> = Arc::new(StubPort);
-    assert_eq!(
-        (&*seg as &dyn FilesNamespaceReadPort)
-            .export_info()
-            .unwrap()
-            .dataset,
-        7
-    );
-    assert!(
-        (&*seg as &dyn FilesNamespaceWritePort)
-            .remove(1, "x")
-            .is_err()
-    );
-    assert!((&*seg as &dyn FilesHandlePort).open(7).is_ok());
-    assert_eq!(
-        (&*seg as &dyn FilesReadIoPort)
-            .read(7, 0, &mut [0; 4])
-            .unwrap(),
-        0
-    );
-    assert!((&*seg as &dyn FilesWriteIoPort).commit(7, 0, 0).is_ok());
 }
 
 #[test]
@@ -368,166 +342,6 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
         allow: false,
     };
     assert_eq!(denied.export_info(), Err(FilesError::Access));
-
-    // Full 7-subport segregated implementation bridged into FilesPort via ComposedFilesPort.
-    struct SegregatedImpl(ReadOnlyFiles);
-    impl FilesNamespaceReadPort for SegregatedImpl {
-        crate::delegate_files_namespace_read_port!(self => self.0; all);
-    }
-    impl FilesNamespaceWritePort for SegregatedImpl {
-        fn create(
-            &self,
-            _: u64,
-            _: &str,
-            _: FileKind,
-            _: &FileSetAttributes,
-            _: Option<[u8; 8]>,
-        ) -> FilesResult<u64> {
-            Ok(99)
-        }
-        fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
-            Ok(())
-        }
-        fn remove_checked(&self, _: u64, _: &str, _: EntryCondition) -> FilesResult<()> {
-            Ok(())
-        }
-        fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
-            Ok(())
-        }
-        fn rename_checked(
-            &self,
-            _: u64,
-            _: &str,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: EntryCondition,
-        ) -> FilesResult<()> {
-            Ok(())
-        }
-        fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
-            Ok(())
-        }
-        fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
-            Ok(())
-        }
-    }
-    impl FilesHandlePort for SegregatedImpl {
-        fn open(&self, _: u64) -> FilesResult<()> {
-            Ok(())
-        }
-        fn close(&self, _: u64) -> FilesResult<()> {
-            Ok(())
-        }
-    }
-    impl FilesReadIoPort for SegregatedImpl {
-        crate::delegate_files_read_io_port!(self => self.0; all);
-    }
-    impl FilesWriteIoPort for SegregatedImpl {
-        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
-            Ok(())
-        }
-        fn write(&self, _: u64, _: u64, input: &[u8]) -> FilesResult<usize> {
-            Ok(input.len())
-        }
-        fn write_checked(
-            &self,
-            _: u64,
-            _: u64,
-            _: u64,
-            _: u64,
-            input: &[u8],
-        ) -> FilesResult<usize> {
-            Ok(input.len())
-        }
-        fn replace_file(
-            &self,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: &[u8],
-            _: Option<&[FileProperty]>,
-            _: &mut dyn Read,
-        ) -> FilesResult<FileAttributes> {
-            Ok(sample_attrs(0o644))
-        }
-        fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-            Ok(ops.iter().map(|op| op.data.len()).collect())
-        }
-    }
-    impl FilesPropertyPort for SegregatedImpl {
-        fn properties_get(&self, _: u64) -> FilesResult<Vec<FileProperty>> {
-            Ok(vec![])
-        }
-        fn properties_patch(
-            &self,
-            _: u64,
-            _: &str,
-            _: EntryCondition,
-            _: &[PropertyChange],
-        ) -> FilesResult<FileAttributes> {
-            Ok(sample_attrs(0o644))
-        }
-        fn metadata_for_version(
-            &self,
-            _: u64,
-            _: u64,
-            _: u64,
-        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-            Ok((None, vec![]))
-        }
-    }
-    impl FilesTreePort for SegregatedImpl {
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            Ok(55)
-        }
-        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
-            Ok(sample_attrs(0o755))
-        }
-    }
-
-    struct WrappedSegregated(SegregatedImpl);
-    impl FilesNamespaceReadPort for WrappedSegregated {
-        crate::delegate_files_namespace_read_port!(self => self.0; all);
-    }
-    impl FilesNamespaceWritePort for WrappedSegregated {
-        crate::delegate_files_namespace_write_port!(self => self.0; all);
-    }
-    impl FilesHandlePort for WrappedSegregated {
-        crate::delegate_files_handle_port!(self => self.0; all);
-    }
-    impl FilesReadIoPort for WrappedSegregated {
-        crate::delegate_files_read_io_port!(self => self.0; all);
-    }
-    impl FilesWriteIoPort for WrappedSegregated {
-        crate::delegate_files_write_io_port!(self => self.0; all);
-    }
-    impl FilesPropertyPort for WrappedSegregated {
-        crate::delegate_files_property_port!(self => self.0; all);
-    }
-    impl FilesTreePort for WrappedSegregated {
-        crate::delegate_files_tree_port!(self => self.0; all);
-    }
-
-    let bridged: Arc<dyn FilesPort> = Arc::new(ComposedFilesPort::new(WrappedSegregated(
-        SegregatedImpl(ReadOnlyFiles),
-    )));
-    assert_eq!(FilesMetaPort::export_info(&*bridged).unwrap().dataset, 11);
-    assert_eq!(FilesIoPort::write(&*bridged, 7, 0, b"xyz").unwrap(), 3);
-    assert_eq!(
-        FilesIoPort::write_group_slices(
-            &*bridged,
-            &[WriteSlice {
-                inode: 7,
-                offset: 0,
-                data: b"ab",
-                precondition: None,
-            }]
-        )
-        .unwrap(),
-        vec![2]
-    );
-    assert_eq!(FilesTreePort::tree_epoch(&*bridged).unwrap(), 55);
 }
 
 #[test]
@@ -839,24 +653,12 @@ fn dir_entry_attrs_serde_compatibility_and_readdir_plus_forwarding() {
             Err(FilesError::ReadOnly)
         }
     }
-    impl FilesHandlePort for CountingReadPort {
-        fn open(&self, _: u64) -> FilesResult<()> {
-            Ok(())
-        }
-        fn close(&self, _: u64) -> FilesResult<()> {
-            Ok(())
-        }
-    }
-
-    let composed = Arc::new(ComposedFilesPort::new(CountingReadPort {
+    let direct = CountingReadPort {
         readdir_calls: AtomicUsize::new(0),
         readdir_plus_calls: AtomicUsize::new(0),
-    }));
-    let page = FilesMetaPort::readdir_plus(&composed, 1, 0, 16).unwrap();
+    };
+    let page = FilesNamespaceReadPort::readdir_plus(&direct, 1, 0, 16).unwrap();
     assert_eq!(page.entries[0].attrs, Some(sample_attrs(0o644)));
-    assert_eq!(
-        composed.inner().readdir_plus_calls.load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(composed.inner().readdir_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(direct.readdir_plus_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(direct.readdir_calls.load(Ordering::Relaxed), 0);
 }

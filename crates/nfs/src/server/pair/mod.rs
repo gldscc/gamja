@@ -5,20 +5,21 @@ pub(super) mod shape;
 use super::{Shared, operations};
 use crate::{state::State, wire::*};
 use bytes::Bytes;
-use std::{
-    io,
-    net::IpAddr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{io, net::IpAddr};
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PairStats {
+pub(super) struct PairStats {
     pub received_pairs: u64,
     pub eligible_pairs: u64,
     pub committed_pairs: u64,
     pub unsupported_pairs: u64,
     pub failed_pairs: u64,
 }
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Counters {
     received: AtomicU64,
@@ -27,9 +28,29 @@ pub(super) struct Counters {
     unsupported: AtomicU64,
     failed: AtomicU64,
 }
+#[cfg(not(test))]
+#[derive(Default)]
+pub(super) struct Counters;
+
+#[cfg(test)]
 impl Counters {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
     pub(super) fn received(&self) {
         self.received.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn eligible(&self) {
+        self.eligible.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn unsupported(&self) {
+        self.unsupported.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn committed(&self) {
+        self.committed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn failed(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
     }
     pub(super) fn snapshot(&self) -> PairStats {
         PairStats {
@@ -40,6 +61,24 @@ impl Counters {
             failed_pairs: self.failed.load(Ordering::Relaxed),
         }
     }
+}
+
+#[cfg(not(test))]
+impl Counters {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self
+    }
+    #[inline]
+    pub(super) fn received(&self) {}
+    #[inline]
+    pub(super) fn eligible(&self) {}
+    #[inline]
+    pub(super) fn unsupported(&self) {}
+    #[inline]
+    pub(super) fn committed(&self) {}
+    #[inline]
+    pub(super) fn failed(&self) {}
 }
 pub(super) fn validate(
     write: &shape::Write<'_>,
@@ -107,12 +146,12 @@ pub(super) fn dispatch(
     if validate(b, shared, &mut state) != Ok(handle) {
         return Ok(None);
     }
-    shared.pairs.eligible.fetch_add(1, Ordering::Relaxed);
+    shared.pairs.eligible();
     let Some(result) = shared
         .fs
         .write_pair(handle.0, a.offset, a.data, b.offset, b.data)
     else {
-        shared.pairs.unsupported.fetch_add(1, Ordering::Relaxed);
+        shared.pairs.unsupported();
         return Ok(None);
     };
     let result = result.and_then(|counts| {
@@ -123,9 +162,9 @@ pub(super) fn dispatch(
         }
     });
     if result.is_ok() {
-        shared.pairs.committed.fetch_add(1, Ordering::Relaxed);
+        shared.pairs.committed();
     } else {
-        shared.pairs.failed.fetch_add(1, Ordering::Relaxed);
+        shared.pairs.failed();
     }
     let responses = [
         Bytes::from(reply::encode(

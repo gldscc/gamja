@@ -102,16 +102,6 @@ impl FromStr for Tier2ApprovalMode {
     }
 }
 
-/// Execution mode derived from [`AutopilotConfig`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutopilotExecutionMode {
-    /// No LLM network traffic or background polling is permitted.
-    Disabled,
-    /// Outbound LLM calls are enabled against the configured provider endpoint.
-    Enabled,
-}
-
 const fn default_max_steps() -> usize {
     MAX_AGENT_STEPS
 }
@@ -255,14 +245,6 @@ impl AutopilotConfig {
             && is_explicit_local_url(&self.base_url)
     }
 
-    pub fn execution_mode(&self) -> AutopilotExecutionMode {
-        if self.is_llm_enabled() {
-            AutopilotExecutionMode::Enabled
-        } else {
-            AutopilotExecutionMode::Disabled
-        }
-    }
-
     pub fn effective_max_steps(&self) -> usize {
         self.max_steps.clamp(1, MAX_AGENT_STEPS)
     }
@@ -331,7 +313,6 @@ mod tests {
     #[test]
     fn default_config_is_disabled_and_redacts_secret_debug() {
         let cfg = AutopilotConfig::default();
-        assert_eq!(cfg.execution_mode(), AutopilotExecutionMode::Disabled);
         assert!(!cfg.is_llm_enabled());
         assert_eq!(cfg.fast_model, "google/gemini-2.5-flash");
         assert_eq!(cfg.deep_model, "anthropic/claude-sonnet-4");

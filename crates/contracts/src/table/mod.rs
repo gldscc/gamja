@@ -46,7 +46,7 @@ pub use conflict::{
 };
 pub use dto::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,
-    BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps, CdcEvent, CdcEventKind,
+    BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps, CdcEventKind,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
     MAX_BATCH_WRITE_ITEMS, MAX_CDC_POLL_LIMIT, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
     MAX_VECTOR_NPROBE, MAX_VECTOR_OVERSAMPLE, MAX_VECTOR_TOP_K, PollCdcReq, PollCdcResp,

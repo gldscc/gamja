@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::DocBitset;
+#[cfg(test)]
 use crate::{Error, Result};
 
 /// Fail-closed `u32` document ID allocator with free-list reuse under churn.
@@ -40,6 +41,7 @@ impl DocIdAllocator {
 
     /// Allocates a `u32` document ID, reusing freed IDs before advancing `next_id`,
     /// failing closed with [`Error::ResourceExhausted`] instead of wrapping around.
+    #[cfg(test)]
     pub fn alloc(&mut self) -> Result<u32> {
         if let Some(reused) = self.free_list.pop() {
             self.live.insert(reused);
@@ -59,6 +61,7 @@ impl DocIdAllocator {
     }
 
     /// Frees a live `doc_id` for immediate reuse; rejects unknown or already-freed IDs.
+    #[cfg(test)]
     pub fn free(&mut self, id: u32) -> Result<()> {
         if !self.live.remove(id) {
             return Err(Error::InvalidArgument(
@@ -88,6 +91,7 @@ impl DocIdAllocator {
     }
 
     /// Resets allocator state to dense `[0..live_count)` after compaction.
+    #[cfg(test)]
     pub(crate) fn reset_dense(&mut self, live_count: u32) {
         self.free_list.clear();
         self.free_list.shrink_to_fit();
@@ -111,6 +115,7 @@ impl DocIdAllocator {
     }
 
     /// Number of freed `doc_id`s queued for reuse.
+    #[cfg(test)]
     #[inline]
     pub fn free_count(&self) -> usize {
         self.free_list.len()

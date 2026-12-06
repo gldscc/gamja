@@ -110,9 +110,6 @@ pub struct MicroBatchFusion {
     cv: Condvar,
 }
 
-/// Alias matching scheduler naming conventions.
-pub type FusionScheduler = MicroBatchFusion;
-
 impl Default for MicroBatchFusion {
     fn default() -> Self {
         Self {

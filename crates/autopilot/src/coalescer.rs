@@ -69,7 +69,6 @@ pub struct CoalescedIncident {
     pub suppressed_duplicates: usize,
     pub max_severity: EventSeverity,
     pub event_types: Vec<String>,
-    pub root_event_id: String,
     pub correlated_event_ids: Vec<String>,
     pub latest_summary: String,
 }
@@ -253,7 +252,6 @@ impl IncidentCoalescer {
             suppressed_duplicates: 0,
             max_severity: alert.severity,
             event_types: vec![alert.event_type.clone()],
-            root_event_id: alert.event_id.clone(),
             correlated_event_ids: vec![alert.event_id.clone()],
             latest_summary: alert.summary.clone(),
         }

@@ -135,14 +135,6 @@ impl CloudEvent {
             .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON bytes".into()))
     }
 
-    /// Decode and validate a CloudEvents 1.0 JSON string.
-    pub fn from_json(input: &str) -> Result<Self> {
-        let event: Self = serde_json::from_str(input)
-            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON payload".into()))?;
-        event.validate()?;
-        Ok(event)
-    }
-
     /// Decode and validate a CloudEvents 1.0 JSON byte slice.
     pub fn from_json_bytes(input: &[u8]) -> Result<Self> {
         let event: Self = serde_json::from_slice(input)

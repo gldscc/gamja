@@ -4,15 +4,18 @@ use super::{HookDispatchReport, HookEngine, filter::matches_event_filter, state:
 use crate::{
     error::{HookError, Result},
     format::{format_hook_payload_with_secret, resolve_pagerduty_routing_key},
-    secret::{GAMJA_SIGNATURE_HEADER, HookSecret, sign_hmac_sha256},
+    secret::{GAMJA_SIGNATURE_HEADER, sign_hmac_sha256},
 };
-use contracts::events::{CloudEvent, HookConfig, HookTargetPreset};
+use contracts::{
+    SecretString,
+    events::{CloudEvent, HookConfig, HookTargetPreset},
+};
 use model::ExponentialBackoff;
 use std::sync::atomic::Ordering;
 use transport::http_client::{Bytes, HttpRequest};
 
 enum HookGateOutcome {
-    Deliver(HookConfig, Option<HookSecret>),
+    Deliver(HookConfig, Option<SecretString>),
     SkippedFilter,
     SuppressedDedup,
     SkippedCircuitOpen,
@@ -40,7 +43,7 @@ struct DeliverySendParams<'a> {
     url: &'a str,
     event: &'a CloudEvent,
     payload_bytes: &'a [u8],
-    secret: Option<&'a HookSecret>,
+    secret: Option<&'a SecretString>,
     signature: Option<&'a str>,
 }
 
@@ -211,8 +214,8 @@ fn build_delivery_request(
     }
     let secret_str = params
         .secret
-        .filter(|s| !s.is_empty())
-        .map(HookSecret::as_str);
+        .map(SecretString::expose_secret)
+        .filter(|s| !s.is_empty());
     match params.preset {
         HookTargetPreset::Opsgenie => {
             if let Some(api_key) = secret_str {
@@ -240,19 +243,22 @@ fn build_delivery_request(
 fn serialize_payload(
     config: &HookConfig,
     event: &CloudEvent,
-    secret: Option<&HookSecret>,
+    secret: Option<&SecretString>,
 ) -> Result<Vec<u8>> {
     let payload_value = format_hook_payload_with_secret(
         config.preset,
         event,
-        secret.filter(|s| !s.is_empty()).map(HookSecret::as_str),
+        secret
+            .map(SecretString::expose_secret)
+            .filter(|s| !s.is_empty()),
     )?;
     serde_json::to_vec(&payload_value)
         .map_err(|e| HookError::InvalidArgument(format!("failed to serialize hook payload: {e}")))
 }
 
-fn sign_payload(secret: Option<&HookSecret>, payload_bytes: &[u8]) -> Option<String> {
+fn sign_payload(secret: Option<&SecretString>, payload_bytes: &[u8]) -> Option<String> {
     secret
+        .map(SecretString::expose_secret)
         .filter(|s| !s.is_empty())
         .map(|s| sign_hmac_sha256(s.as_bytes(), payload_bytes))
 }

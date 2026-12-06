@@ -5,7 +5,6 @@ mod config;
 mod stable_write;
 mod state_io;
 mod worker;
-pub use batch::BatchStats;
 #[cfg(test)]
 pub(crate) use compound::run as test_compound;
 pub use config::Config;
@@ -19,7 +18,6 @@ mod pair;
 pub(crate) mod pair;
 mod reads;
 mod replay;
-pub use pair::PairStats;
 
 use crate::{filesystem::FileSystem, replay_log::ReplayLog, state::State};
 pub(super) use model::io::trace::{self as request_trace, Operation, Stage, Trace};
@@ -303,8 +301,8 @@ impl Server {
                 stable_writes: stable_write::Inodes::default(),
                 admission: Admission::default(),
                 administration: Mutex::new(()),
-                pairs: pair::Counters::default(),
-                batches: batch::Counters::default(),
+                pairs: pair::Counters::new(),
+                batches: batch::Counters::new(),
                 reader: Mutex::new(None),
             }),
         })
@@ -394,13 +392,6 @@ impl Server {
     }
 }
 impl RunningServer {
-    pub fn batch_stats(&self) -> BatchStats {
-        self.shared.batches.snapshot()
-    }
-    /// Constant-space counters; these are not persisted or reset during measurement.
-    pub fn pair_stats(&self) -> PairStats {
-        self.shared.pairs.snapshot()
-    }
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }

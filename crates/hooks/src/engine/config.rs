@@ -7,9 +7,6 @@ use std::time::Duration;
 /// Default hard cap for the in-memory deduplication cache.
 pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 10_000;
 
-/// Maximum number of webhook deliveries executed concurrently during event fanout.
-pub(super) const MAX_CONCURRENT_FANOUT: usize = 16;
-
 /// Configuration for [`super::HookEngine`].
 #[derive(Clone, Debug)]
 pub struct HookDispatcherConfig {

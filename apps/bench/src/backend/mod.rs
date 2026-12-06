@@ -71,7 +71,7 @@ impl Backend {
         let memory = store.budget_stats();
         let limits = store.limits();
         Ok(json!({
-            "group": hex(&stats.id),
+            "group": model::hex::encode(&stats.id),
             "generation": stats.generation,
             "app_root": stats.app_root.map(|root| json!({
                 "device": root.device,
@@ -86,7 +86,7 @@ impl Backend {
             "segment_bytes": volume::SEGMENT_BYTES,
             "devices": stats.devices.iter().map(|device| json!({
                 "id": device.id,
-                "uuid": hex(&device.uuid),
+                "uuid": model::hex::encode(&device.uuid),
                 "capacity": device.capacity,
                 "observed_capacity": device.observed_capacity,
                 "committed_tail": device.committed_tail,
@@ -112,8 +112,4 @@ impl Backend {
             }
         }))
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

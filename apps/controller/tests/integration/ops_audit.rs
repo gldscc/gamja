@@ -281,9 +281,18 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
     node.shutdown()?;
     {
         let ro = ControllerStore::open(&state_dir, gid, rid)?;
+        let limits = ro.runtime_limits();
         assert!(
-            ro.get_scrub_iops_limit("node-a-1").unwrap().iops_limit == 2_500
-                && ro.get_rebalance_throttle("rack-drain").unwrap().mbps == 250
+            limits
+                .scrub_iops_limits
+                .iter()
+                .find(|r| r.target_node_id == "node-a-1")
+                .is_some_and(|r| r.iops_limit == 2_500)
+                && limits
+                    .rebalance_throttles
+                    .iter()
+                    .find(|r| r.target == "rack-drain")
+                    .is_some_and(|r| r.mbps == 250)
                 && ro.verify_full_audit_chain()? == all.len()
         );
     }

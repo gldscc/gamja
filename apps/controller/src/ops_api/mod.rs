@@ -10,10 +10,11 @@ mod projections;
 mod shield;
 
 use crate::{
-    api::{error_json, propose_error_response, require_roles},
+    api::{error_json, error_response, propose_error_response, require_roles},
     consensus::ConsensusEngine,
 };
 use contracts::controller::PeerRole;
+use pki::PeerPrincipal;
 use std::sync::Arc;
 use transport::{ControllerHttpRequest, ControllerHttpResponse};
 
@@ -100,4 +101,15 @@ fn require_readable(
         .require_readable_quorum()
         .map(|_| ())
         .map_err(propose_error_response)
+}
+
+pub(super) fn authenticate_peer(
+    req: &ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+) -> Result<PeerPrincipal, ControllerHttpResponse> {
+    let Some(peer) = req.peer.as_ref() else {
+        return Err(error_response(model::Error::Unauthorized));
+    };
+    require_roles(Some(peer), allowed_roles)?;
+    Ok(peer.clone())
 }

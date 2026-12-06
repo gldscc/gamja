@@ -36,7 +36,7 @@ pub fn configure_low_latency_tcp<S: LowLatencyTcpStream + ?Sized>(
 
 /// Classification of a TCP `accept()` failure for resilient server loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcceptErrorAction {
+enum AcceptErrorAction {
     /// Transient per-connection error (e.g. client RST before accept); retry immediately.
     RetryImmediate,
     /// Resource-pressure or OS-level error (e.g. `EMFILE`/`ENFILE`); sleep briefly before retrying.
@@ -44,7 +44,7 @@ pub enum AcceptErrorAction {
 }
 
 /// Classify a TCP `accept()` `std::io::Error` into immediate retry vs short backoff.
-pub fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
     match err.kind() {
         ErrorKind::ConnectionReset
         | ErrorKind::ConnectionAborted

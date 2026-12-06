@@ -323,10 +323,7 @@ fn init_cli(path: &Path) -> Result<()> {
             .map_err(|_| Error::InvalidArgument("invalid controller init configuration".into()))?
     };
     let out = init_cluster(&configs)?;
-    let mut pin_hex = String::with_capacity(64);
-    for byte in out.ca_sha256_pin {
-        pin_hex.push_str(&format!("{byte:02x}"));
-    }
+    let pin_hex = model::hex::encode(&out.ca_sha256_pin);
     println!(
         "{}",
         serde_json::json!({

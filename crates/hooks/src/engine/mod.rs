@@ -16,9 +16,7 @@ pub use filter::wildcard_match;
 use crate::{
     circuit::{CircuitBreaker, CircuitState},
     error::{HookError, Result},
-    secret::HookSecret,
 };
-use config::MAX_CONCURRENT_FANOUT;
 use contracts::{
     REDACTED, SecretString,
     events::{CloudEvent, HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
@@ -114,16 +112,13 @@ impl HookEngine {
         if let Some(prev) = existing
             && is_preserved_secret_input(req.secret.as_ref(), prev.config.secret_masked.as_deref())
         {
-            normalized.secret = prev.secret.as_ref().map(|s| SecretString::new(s.as_str()));
+            normalized.secret = prev.secret.clone();
         }
         normalized
             .validate_with_loopback(self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let masked = normalized.to_masked_config();
-        let secret = normalized
-            .secret
-            .as_ref()
-            .map(|s| HookSecret::new(s.expose_secret()));
+        let secret = normalized.secret;
         let circuit = existing
             .map(|h| h.circuit.clone())
             .unwrap_or_else(|| CircuitBreaker::new(self.config.circuit_breaker));
@@ -199,6 +194,7 @@ impl HookEngine {
             return Ok(Vec::new());
         }
 
+        const MAX_CONCURRENT_FANOUT: usize = 16;
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FANOUT));
         let mut join_set = tokio::task::JoinSet::new();
         let total = enabled_hooks.len();

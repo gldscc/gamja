@@ -255,6 +255,7 @@ struct CtrlState {
 #[derive(Default)]
 struct MockCtrl {
     ca_pem: String,
+    pki_dir: Option<tempfile::TempDir>,
     maint_active: AtomicBool,
     s: Mutex<CtrlState>,
 }
@@ -310,9 +311,10 @@ fn start_mock_controller(
         };
         (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
     };
-    let ((cc, ck), (ac, ak)) = (
+    let ((cc, ck), (ac, ak), (apc, apk)) = (
         sign(2, PeerRole::Controller, "ctrl-1"),
         sign(3, PeerRole::Console, "console-admin"),
+        sign(4, PeerRole::Console, "autopilot-1"),
     );
     let join_token = JoinToken {
         token_id: [0x11; 16],
@@ -322,6 +324,15 @@ fn start_mock_controller(
     .encode();
 
     let ca_arc = Arc::new(ca);
+    let pki_dir = tempfile::tempdir().unwrap();
+    model::fs::atomic_write(
+        &pki_dir.path().join("ca.crt"),
+        ca_arc.cert_pem().as_bytes(),
+        None,
+    )
+    .unwrap();
+    model::fs::atomic_write(&pki_dir.path().join("tls.crt"), apc.as_bytes(), None).unwrap();
+    model::fs::atomic_write(&pki_dir.path().join("tls.key"), apk.as_bytes(), Some(0o600)).unwrap();
     let grp_rec: ReplicaGroupRecord = de(&format!(
         r#"{{"group_id":"{}","leader_replica":"{}","term":2,"members":["{}","{}","{}"],"erasure":null,"last_promotion_ms":0,"sub_quorum_fail_closed":false}}"#,
         grp(9).to_hex(),
@@ -332,6 +343,7 @@ fn start_mock_controller(
     ));
     let st = Arc::new(MockCtrl {
         ca_pem: ca_arc.cert_pem().into(),
+        pki_dir: Some(pki_dir),
         maint_active: AtomicBool::new(false),
         s: Mutex::new(CtrlState {
             agents: vec![
@@ -433,17 +445,20 @@ fn start_mock_controller(
     (origin, join_token.to_string(), cli, srv, st)
 }
 
-async fn start_ctrl_node(cli: &ControllerClient, ai: AutopilotConfig) -> Result<AutopilotNode> {
-    AutopilotNode::start_with_controller(
-        AutopilotAppConfig {
-            listen_addr: lo0(),
-            metrics_addr: None,
-            event_poll_interval_ms: 60_000,
-            ai,
-            ..Default::default()
-        },
-        Some(cli.clone()),
-    )
+async fn start_ctrl_node(
+    origin: &str,
+    st: &MockCtrl,
+    ai: AutopilotConfig,
+) -> Result<AutopilotNode> {
+    AutopilotNode::start(AutopilotAppConfig {
+        listen_addr: lo0(),
+        metrics_addr: None,
+        controller_endpoints: vec![origin.to_owned()],
+        tls_dir: st.pki_dir.as_ref().map(|d| d.path().to_path_buf()),
+        event_poll_interval_ms: 60_000,
+        ai,
+        ..Default::default()
+    })
     .await
 }
 async fn start_enrolled(
@@ -627,7 +642,7 @@ async fn decision_ai_auto_approve_fallbacks_circuit_breaker_and_rpcs() -> Result
         v("approve", 97),
     ])
     .await;
-    let (_, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(false);
+    let (ctrl_origin, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(false);
     let or_ai = |key: &str, cap_hr: u32| AutopilotConfig {
         provider: LlmProvider::OpenRouter,
         api_key: Some(SecretString::new(key)),
@@ -636,7 +651,7 @@ async fn decision_ai_auto_approve_fallbacks_circuit_breaker_and_rpcs() -> Result
         ..Default::default()
     };
 
-    let node = start_ctrl_node(&ctrl_cli, or_ai("sk-or-1", 12)).await?;
+    let node = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-1", 12)).await?;
     let (api, gid) = (node.http_addr(), grp(9).to_hex());
     run_cases(api, None, &format!(r#"
 GET /v1/autopilot/status | 200 | - | {{"tier2_approval_mode":"auto_approve"}}
@@ -668,11 +683,11 @@ GET /v1/autopilot/status | 200 | - | {{"chain_valid":true}}
     node.shutdown().await?;
 
     st.reset_active();
-    let ag = start_ctrl_node(&ctrl_cli, AutopilotConfig::default()).await?;
+    let ag = start_ctrl_node(&ctrl_origin, &st, AutopilotConfig::default()).await?;
     run_cases(ag.http_addr(), None, r#"POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"ag"} | {"blocked_cards":[{"ai_review":{"fallback_reason":"llm_unconfigured"}}]}"#).await;
     ag.shutdown().await?;
 
-    let n2 = start_ctrl_node(&ctrl_cli, or_ai("sk-or-2", 12)).await?;
+    let n2 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-2", 12)).await?;
     run_cases(n2.http_addr(), None, r#"
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"low"} | {"blocked_cards":[{"ai_review":{"fallback_reason":"low_confidence:62<85"}}]}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"esc"} | {"blocked_cards":[{"ai_review":{"fallback_reason":"escalate_to_human"}}]}
@@ -684,7 +699,7 @@ POST /v1/autopilot/mode | 200 | {"mode":"manual_only"} | {"tier2_approval_mode":
     n2.shutdown().await?;
 
     st.reset_active();
-    let n3 = start_ctrl_node(&ctrl_cli, or_ai("sk-or-3", 2)).await?;
+    let n3 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-3", 2)).await?;
     run_cases(n3.http_addr(), None, r#"
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb1"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb2"} | {"prescription":{"status":"approved"}}
@@ -1384,18 +1399,17 @@ async fn api_raw_with_headers(
 
 #[tokio::test]
 async fn autopilot_enforces_dual_token_boundaries_and_rejects_actor_spoofing() -> Result<()> {
-    let (_, _, ctrl_cli, ctrl_srv, _) = start_mock_controller(false);
-    let node = AutopilotNode::start_with_controller(
-        AutopilotAppConfig {
-            listen_addr: lo0(),
-            metrics_addr: None,
-            ingest_token: Some(AutopilotTokenConfig::new("ing-tok-1", "alertmanager-prod")),
-            operator_token: Some(AutopilotTokenConfig::new("ops-tok-2", "sre-alice")),
-            event_poll_interval_ms: 60_000,
-            ..Default::default()
-        },
-        Some(ctrl_cli),
-    )
+    let (ctrl_origin, _, _, ctrl_srv, st) = start_mock_controller(false);
+    let node = AutopilotNode::start(AutopilotAppConfig {
+        listen_addr: lo0(),
+        metrics_addr: None,
+        controller_endpoints: vec![ctrl_origin],
+        tls_dir: st.pki_dir.as_ref().map(|d| d.path().to_path_buf()),
+        ingest_token: Some(AutopilotTokenConfig::new("ing-tok-1", "alertmanager-prod")),
+        operator_token: Some(AutopilotTokenConfig::new("ops-tok-2", "sre-alice")),
+        event_poll_interval_ms: 60_000,
+        ..Default::default()
+    })
     .await?;
     let api = node.http_addr();
 
@@ -1571,11 +1585,12 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
 -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state_dir = dir.path().join("autopilot-state");
-    let (ctrl_origin, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(true);
+    let (ctrl_origin, _, _, ctrl_srv, st) = start_mock_controller(true);
     let mk_cfg = || AutopilotAppConfig {
         listen_addr: lo0(),
         metrics_addr: None,
         controller_endpoints: vec![ctrl_origin.clone()],
+        tls_dir: st.pki_dir.as_ref().map(|d| d.path().to_path_buf()),
         state_dir: Some(state_dir.clone()),
         node_id: "ap-ha".to_owned(),
         event_poll_interval_ms: 25,
@@ -1588,7 +1603,7 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
     };
 
     // Replica 1 boots first, skips pre-existing seq=1..=2, processes seq=3, and persists cursor=3.
-    let rep1 = AutopilotNode::start_with_controller(mk_cfg(), Some(ctrl_cli.clone())).await?;
+    let rep1 = AutopilotNode::start(mk_cfg()).await?;
     st.push_evt(
         3,
         "io.gamja.disk.io_slow",
@@ -1603,7 +1618,7 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
 
     // Replica 2 starts against the same state_dir while Replica 1 holds the lease: must stay standby
     // (does not process seq=4) and must fail closed on Tier-2 execution.
-    let rep2 = AutopilotNode::start_with_controller(mk_cfg(), Some(ctrl_cli.clone())).await?;
+    let rep2 = AutopilotNode::start(mk_cfg()).await?;
     let card_on_rep2 = rep2
         .service()
         .ingest_alert(autopilot::AlertEvent {

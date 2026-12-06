@@ -12,23 +12,16 @@
 //! - [`FilesWriteIoPort`]: `commit`, durable writes, version-checked writes, atomic streaming
 //!   file replacement, and atomic multi-inode write groups.
 //!
-//! Together with [`super::FilesPropertyPort`] and [`super::FilesTreePort`], these compose into:
-//! - [`SegregatedFilesPort`]: full 7-capability segregated filesystem port.
-//!
-//! Every existing [`super::FilesMetaPort`] / [`super::FilesIoPort`] / [`super::FilesPort`]
-//! implementor automatically satisfies the corresponding fine-grained sub-ports via blanket
-//! implementations, while new segregated implementations can bridge back to [`super::FilesPort`]
-//! via [`ComposedFilesPort`].
+//! Together with [`super::FilesPropertyPort`] and [`super::FilesTreePort`], every existing
+//! [`super::FilesMetaPort`] / [`super::FilesIoPort`] / [`super::FilesPort`] implementor
+//! automatically satisfies the corresponding fine-grained sub-ports via blanket
+//! implementations.
 
 mod blanket;
-mod composed;
-
-pub use composed::ComposedFilesPort;
 
 use super::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesPropertyPort, FilesResult, FilesTreePort, WriteGroupError, WriteOp,
-    WriteSlice,
+    FilesExportInfo, FilesResult, WriteGroupError, WriteOp, WriteSlice,
 };
 use std::io::{Read, Write};
 
@@ -201,31 +194,4 @@ pub trait FilesWriteIoPort: Send + Sync {
         let owned = write_slices_to_owned(ops);
         Self::write_group(self, &owned)
     }
-}
-
-/// Full 7-capability segregated filesystem port.
-///
-/// Automatically implemented for any type implementing all five fine-grained namespace/I/O
-/// sub-ports alongside [`FilesPropertyPort`] and [`FilesTreePort`].
-pub trait SegregatedFilesPort:
-    FilesNamespaceReadPort
-    + FilesNamespaceWritePort
-    + FilesHandlePort
-    + FilesReadIoPort
-    + FilesWriteIoPort
-    + FilesPropertyPort
-    + FilesTreePort
-{
-}
-
-impl<T> SegregatedFilesPort for T where
-    T: FilesNamespaceReadPort
-        + FilesNamespaceWritePort
-        + FilesHandlePort
-        + FilesReadIoPort
-        + FilesWriteIoPort
-        + FilesPropertyPort
-        + FilesTreePort
-        + ?Sized
-{
 }

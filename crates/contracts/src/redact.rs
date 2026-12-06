@@ -268,7 +268,8 @@ fn is_already_redacted(val: &str, tag: &str) -> bool {
     val == tag || val.starts_with("[REDACTED")
 }
 
-fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
+/// Returns `true` when `idx` sits on an ASCII non-alphanumeric word boundary.
+pub fn is_boundary_before(bytes: &[u8], idx: usize) -> bool {
     idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
 }
 

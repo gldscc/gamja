@@ -52,12 +52,6 @@ impl BinaryWriter {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Write a magic prefix followed by a `u16` format version in `endian` byte order.
-    pub fn write_header(&mut self, magic: &[u8], version: u16, endian: Endian) {
-        self.write_bytes(magic);
-        self.write_u16(version, endian);
-    }
-
     /// Write a single byte.
     pub fn write_u8(&mut self, value: u8) {
         self.buf.push(value);
@@ -222,11 +216,6 @@ impl BinaryWriter {
         self.write_len_u32(bytes.len(), max_len, field, endian)?;
         self.write_bytes(bytes);
         Ok(())
-    }
-
-    /// Write a `u8`-length-prefixed UTF-8 string bounded by `max_len` bytes.
-    pub fn write_str_u8(&mut self, value: &str, max_len: usize, field: &'static str) -> Result<()> {
-        self.write_bytes_u8(value.as_bytes(), max_len, field)
     }
 
     /// Write a `u16`-length-prefixed UTF-8 string bounded by `max_len` bytes.

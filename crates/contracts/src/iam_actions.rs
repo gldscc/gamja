@@ -22,21 +22,6 @@ pub enum IamService {
 }
 
 impl IamService {
-    /// Parse a service prefix case-insensitively (e.g. `"s3"`, `"DynamoDB"`, `"STS"`).
-    pub fn parse_ignore_ascii_case(service: &str) -> Option<Self> {
-        if service.eq_ignore_ascii_case("s3") {
-            Some(Self::S3)
-        } else if service.eq_ignore_ascii_case("sts") {
-            Some(Self::Sts)
-        } else if service.eq_ignore_ascii_case("dynamodb") {
-            Some(Self::DynamoDb)
-        } else if service.eq_ignore_ascii_case("gamjavector") {
-            Some(Self::GamjaVector)
-        } else {
-            None
-        }
-    }
-
     /// Canonical lowercase IAM service prefix.
     pub const fn as_str(self) -> &'static str {
         match self {

@@ -11,6 +11,6 @@ pub mod state;
 pub mod wire;
 
 pub use filesystem::{FileSystem, PreparedWriteBatch};
-pub use server::{BatchStats, Config, PairStats, RunningServer, Server};
+pub use server::{Config, RunningServer, Server};
 pub use state::HandoffToken;
 pub use wire::{NfsError, Result};

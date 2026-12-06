@@ -1,8 +1,7 @@
 //! Tool registry strictly excluding ALL data-body read operations.
 
-use super::{ACTION_DESCRIPTORS, ActionTier, descriptor::tool_parameters_schema, normalize_name};
+use super::{ACTION_DESCRIPTORS, ActionTier, descriptor::tool_parameters_schema};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 /// JSON Schema tool definition sent in OpenAI/OpenRouter `tools` array.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,12 +22,6 @@ pub struct FunctionSchema {
 pub struct ToolRegistry;
 
 impl ToolRegistry {
-    /// Returns `true` if `name` attempts any forbidden data/payload read operation.
-    pub fn is_forbidden_data_body_tool(name: &str) -> bool {
-        let norm = normalize_name(name);
-        Self::is_forbidden_normalized(&norm)
-    }
-
     pub(crate) fn is_forbidden_normalized(norm: &str) -> bool {
         if norm.starts_with("download_") || (norm.starts_with("download") && norm != "download") {
             return true;
@@ -65,34 +58,6 @@ impl ToolRegistry {
                 )
             })
             .collect()
-    }
-
-    /// Full allowed tool definitions for ticket triage (Tier-0 + bounded Tier-1 + deep escalation).
-    /// Zero data-body read tools are ever registered.
-    pub fn allowed_tool_definitions() -> Vec<ToolDefinition> {
-        let mut defs = Self::tier0_only_definitions();
-        defs.extend(
-            ACTION_DESCRIPTORS
-                .iter()
-                .filter(|desc| desc.tier == ActionTier::Tier1SafeAutonomous)
-                .map(|desc| {
-                    fn_def(
-                        desc.wire_name,
-                        desc.description,
-                        tool_parameters_schema(desc.id),
-                    )
-                }),
-        );
-        defs.push(fn_def(
-            "escalate_deep_rca",
-            "Escalate triage from fast model to deep RCA model when root cause is unclear or critical.",
-            json!({
-                "type": "object",
-                "properties": { "reason": { "type": "string" } },
-                "required": ["reason"]
-            }),
-        ));
-        defs
     }
 }
 

@@ -29,10 +29,7 @@ pub use doctor::{
     ClusterFeatureGate, DoctorCheckItem, DoctorCheckStatus, DoctorReport, PlacementPolicySummary,
     PreflightReport, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
 };
-pub use lifecycle::{
-    BackupChunkRef, BackupManifest, BackupVerifyResult, IlmAction, IlmPolicy, IlmRule,
-    RestoreRequest, SnapshotSchedule,
-};
+pub use lifecycle::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule};
 pub use limits::{QuotaRule, TenantQuota, ZeroKnobLimits, compute_zero_knob_limits};
 pub use telemetry::{
     CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS,

@@ -130,7 +130,7 @@ impl ErasureCodec for LocalReconstructionCode {
     }
 }
 
-/// Summary returned by [`reconstruct_verified`] and [`LocalReconstructionCode::reconstruct_local_verified`].
+/// Summary returned by [`reconstruct_verified`].
 #[forbid(unsafe_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {

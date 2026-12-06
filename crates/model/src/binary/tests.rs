@@ -192,8 +192,8 @@ impl Decode for SampleRecord {
             count_le: r.read_u32(Endian::Little)?,
             ts_be: r.read_u64(Endian::Big)?,
             ts_le: r.read_u64(Endian::Little)?,
-            id_be: r.read_u128(Endian::Big)?,
-            id_le: r.read_u128(Endian::Little)?,
+            id_be: r.read_u128_be()?,
+            id_le: r.read_u128_le()?,
             name: r.read_str_u16(64, "name", Endian::Little)?.to_owned(),
             note: r
                 .read_opt_str_u16(64, "note", Endian::Big)?
@@ -223,24 +223,33 @@ fn encode_decode_traits_and_sealed_versioned_frames_roundtrip_and_reject_corrupt
         big_text: "gamja-binary".into(),
     };
 
-    let raw = record.encode_to_vec().unwrap();
-    assert_eq!(SampleRecord::decode_exact(&raw, "sample").unwrap(), record);
+    let mut writer = BinaryWriter::new();
+    record.encode(&mut writer).unwrap();
+    let raw = writer.into_bytes();
+    let mut reader = BinaryReader::new(&raw, "sample");
+    let decoded = SampleRecord::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(decoded, record);
 
     // Truncated raw payload must fail closed at every cut point.
     for cut in 0..raw.len() {
-        assert!(matches!(
-            SampleRecord::decode_exact(&raw[..cut], "sample"),
-            Err(Error::Corruption(_))
-        ));
+        let mut r = BinaryReader::new(&raw[..cut], "sample");
+        let res = SampleRecord::decode(&mut r).and_then(|v| {
+            r.finish()?;
+            Ok(v)
+        });
+        assert!(matches!(res, Err(Error::Corruption(_))));
     }
 
     // Trailing bytes must fail closed.
     let mut trailing = raw.clone();
     trailing.push(0x00);
-    assert!(matches!(
-        SampleRecord::decode_exact(&trailing, "sample"),
-        Err(Error::Corruption(_))
-    ));
+    let mut r_trailing = BinaryReader::new(&trailing, "sample");
+    let trailing_res = SampleRecord::decode(&mut r_trailing).and_then(|v| {
+        r_trailing.finish()?;
+        Ok(v)
+    });
+    assert!(matches!(trailing_res, Err(Error::Corruption(_))));
 
     // Sealed magic + version + BLAKE3 frame roundtrip (both endiannesses and None option).
     let mut none_record = record.clone();
@@ -296,7 +305,8 @@ fn encode_decode_traits_and_sealed_versioned_frames_roundtrip_and_reject_corrupt
 #[test]
 fn binary_writer_and_reader_enforce_bounds_headers_utf8_and_strict_tags() {
     let mut w = BinaryWriter::with_capacity(32);
-    w.write_header(b"HDR1", 7, Endian::Big);
+    w.write_bytes(b"HDR1");
+    w.write_u16(7, Endian::Big);
     assert!(matches!(
         w.write_bytes_u16(&[0u8; 9], 8, "payload", Endian::Big),
         Err(Error::InvalidArgument(_))
@@ -309,19 +319,14 @@ fn binary_writer_and_reader_enforce_bounds_headers_utf8_and_strict_tags() {
     let bytes = w.into_bytes();
 
     let mut r = BinaryReader::new(&bytes, "hdr-test");
-    r.expect_header(b"HDR1", 7, Endian::Big).unwrap();
+    assert_eq!(r.read_header(b"HDR1", Endian::Big).unwrap(), 7);
     assert_eq!(r.read_str_u16(8, "name", Endian::Big).unwrap(), "ok");
     r.finish().unwrap();
 
-    // Wrong header magic/version.
+    // Wrong header magic.
     let mut r_bad_magic = BinaryReader::new(&bytes, "hdr-test");
     assert!(matches!(
-        r_bad_magic.expect_header(b"NOPE", 7, Endian::Big),
-        Err(Error::Corruption(_))
-    ));
-    let mut r_bad_ver = BinaryReader::new(&bytes, "hdr-test");
-    assert!(matches!(
-        r_bad_ver.expect_header(b"HDR1", 8, Endian::Big),
+        r_bad_magic.read_header(b"NOPE", Endian::Big),
         Err(Error::Corruption(_))
     ));
 
@@ -392,7 +397,6 @@ fn binary_writer_checked_length_widths_roundtrip_and_fail_closed_on_overflow() {
     let mut w = BinaryWriter::new();
     assert_eq!(w.write_len_u8(3, 8, "count8").unwrap(), 3);
     w.write_bytes_u8(b"abc", 8, "bytes8").unwrap();
-    w.write_str_u8("ok", 8, "str8").unwrap();
     assert!(matches!(
         w.write_len_u8(9, 8, "count8"),
         Err(Error::InvalidArgument(_))
@@ -420,7 +424,6 @@ fn binary_writer_checked_length_widths_roundtrip_and_fail_closed_on_overflow() {
     let mut r = BinaryReader::new(&buf, "len-u8-test");
     assert_eq!(r.read_len_u8(8, "count8").unwrap(), 3);
     assert_eq!(r.read_bytes_u8(8, "bytes8").unwrap(), b"abc");
-    assert_eq!(r.read_str_u8(8, "str8").unwrap(), "ok");
     r.finish().unwrap();
 
     let mut r_over = BinaryReader::new(&[10u8], "len-u8-over");

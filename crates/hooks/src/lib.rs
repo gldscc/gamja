@@ -14,7 +14,7 @@ pub use engine::{
 pub use error::{HookError, Result};
 pub use format::{
     DiscordFormatter, OpsgenieFormatter, PagerDutyFormatter, SlackFormatter, TargetFormatter,
-    TeamsFormatter, WebhookFormatter, derive_dedup_key, format_hook_payload,
-    format_hook_payload_with_secret, formatter_for, resolve_pagerduty_routing_key,
+    TeamsFormatter, WebhookFormatter, derive_dedup_key, format_hook_payload_with_secret,
+    formatter_for, resolve_pagerduty_routing_key,
 };
-pub use secret::{GAMJA_SIGNATURE_HEADER, HookSecret, sign_hmac_sha256, verify_hmac_sha256};
+pub use secret::{GAMJA_SIGNATURE_HEADER, sign_hmac_sha256, verify_hmac_sha256};

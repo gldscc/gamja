@@ -33,7 +33,8 @@ impl PayloadIndex {
     }
 
     /// Returns the exact cardinality (number of matching documents) for `predicate`.
-    pub fn estimate_cardinality(&self, predicate: &PayloadPredicate) -> Result<usize> {
+    #[cfg(test)]
+    pub(crate) fn estimate_cardinality(&self, predicate: &PayloadPredicate) -> Result<usize> {
         match predicate {
             PayloadPredicate::Eq { field, value } => self.count_eq(field, value),
             PayloadPredicate::BoolEq { field, value } => {
@@ -110,6 +111,7 @@ impl PayloadIndex {
         Ok(DocIdSet::from_sorted(ids))
     }
 
+    #[cfg(test)]
     fn count_range(
         &self,
         field: &str,

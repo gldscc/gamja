@@ -22,7 +22,7 @@ pub use lire::{
 };
 pub use list::{PostingList, PostingListAppendScratch};
 pub use loader::PostingListLoader;
-pub use microbatch::{FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
+pub use microbatch::{MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
 pub use search::{
     SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh,
     search_spfresh_cascade, search_spfresh_with_cascade, search_spfresh_with_rerank,

@@ -80,6 +80,7 @@ impl<K: Eq + Hash, V> WeightedCache<K, V> {
     /// Returns `Err(value)` if the entry exceeds `max_bytes` (or `max_bytes == 0`); if `key`
     /// previously existed, the stale entry is still removed so stale data is never served.
     /// Otherwise returns `Ok(previous_value)`.
+    #[cfg(test)]
     pub fn try_insert(
         &mut self,
         key: K,

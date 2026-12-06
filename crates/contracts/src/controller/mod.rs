@@ -13,6 +13,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use admin::join_token_target_label;
 pub use admin::{
     AdminOpKind, AdminOpReply, AdminOpRequest, AuditEntry, AuditListReply, AuditListRequest,
     ForceRecoverReply, ForceRecoverRequest, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS,

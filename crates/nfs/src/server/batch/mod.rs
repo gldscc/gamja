@@ -10,18 +10,21 @@ use prepare::coordinate;
 use super::{Request, Shared, compound, operations::Handle};
 use crate::rpc;
 use bytes::Bytes;
+#[cfg(test)]
 use model::AtomicPeak;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io,
     net::{IpAddr, TcpStream},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub(super) const MAX_RECORDS: usize = 4;
 pub(super) const WRITE_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BatchStats {
+pub(super) struct BatchStats {
     pub groups_committed: u64,
     pub cross_inode_groups_committed: u64,
     pub write_requests_committed: u64,
@@ -49,6 +52,7 @@ pub struct BatchStats {
     pub follower_state_rejections: u64,
     pub preflight_ready: u64,
 }
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct Counters {
     committed: AtomicU64,
@@ -78,7 +82,106 @@ pub(super) struct Counters {
     follower_state_rejections: AtomicU64,
     preflight_ready: AtomicU64,
 }
+#[cfg(not(test))]
+#[derive(Default)]
+pub(super) struct Counters;
+
+#[cfg(test)]
 impl Counters {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    pub(super) fn inc(&self, counter: impl FnOnce(&Self) -> &AtomicU64) {
+        counter(self).fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_by(&self, counter: impl FnOnce(&Self) -> &AtomicU64, value: u64) {
+        counter(self).fetch_add(value, Ordering::Relaxed);
+    }
+
+    pub(super) fn observe(&self, peak: impl FnOnce(&Self) -> &AtomicPeak, value: u64) {
+        peak(self).observe(value);
+    }
+
+    pub(super) fn record_first_shape_rejection(&self) {
+        self.inc(|c| &c.first_shape_rejections);
+    }
+    pub(super) fn record_lookahead_marker_missing(&self) {
+        self.inc(|c| &c.lookahead_marker_missing);
+    }
+    pub(super) fn record_lookahead_marker_invalid(&self) {
+        self.inc(|c| &c.lookahead_marker_invalid);
+    }
+    pub(super) fn record_batch_limit_unavailable(&self) {
+        self.inc(|c| &c.batch_limit_unavailable);
+    }
+    pub(super) fn record_batch_limit_pair_only(&self) {
+        self.inc(|c| &c.batch_limit_pair_only);
+    }
+    pub(super) fn record_refused(&self) {
+        self.inc(|c| &c.refused);
+    }
+    pub(super) fn record_fallback(&self) {
+        self.inc(|c| &c.fallback);
+    }
+    pub(super) fn record_preflight_ready(&self) {
+        self.inc(|c| &c.preflight_ready);
+    }
+    pub(super) fn record_first_state_rejection(&self) {
+        self.inc(|c| &c.first_state_rejections);
+    }
+    pub(super) fn record_preview_marker_missing(&self) {
+        self.inc(|c| &c.preview_marker_missing);
+    }
+    pub(super) fn record_preview_marker_invalid(&self) {
+        self.inc(|c| &c.preview_marker_invalid);
+    }
+    pub(super) fn record_preview_body_short(&self) {
+        self.inc(|c| &c.preview_body_short);
+    }
+    pub(super) fn record_follower_credit_refusal(&self) {
+        self.inc(|c| &c.follower_credit_refusals);
+    }
+    pub(super) fn record_preview_buffer_refusal(&self) {
+        self.inc(|c| &c.preview_buffer_refusals);
+    }
+    pub(super) fn record_follower_shape_rejection(&self) {
+        self.inc(|c| &c.follower_shape_rejections);
+    }
+    pub(super) fn record_follower_state_rejection(&self) {
+        self.inc(|c| &c.follower_state_rejections);
+    }
+    pub(super) fn record_unlocked(&self) {
+        self.inc(|c| &c.unlocked);
+    }
+    pub(super) fn record_committed(&self, requests: u64, cross_inode: bool) {
+        self.inc(|c| &c.committed);
+        if cross_inode {
+            self.inc(|c| &c.cross_inode);
+        }
+        self.inc_by(|c| &c.requests, requests);
+        self.observe(|c| &c.maximum, requests);
+    }
+    pub(super) fn record_failed(&self) {
+        self.inc(|c| &c.failed);
+    }
+    pub(super) fn time_reacquire<T>(&self, f: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let out = f();
+        let waited = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.inc_by(|c| &c.reacquire_total, waited);
+        self.observe(|c| &c.reacquire_max, waited);
+        out
+    }
+    pub(super) fn time_backend<T>(&self, f: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let out = f();
+        let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.inc_by(|c| &c.backend_total, elapsed);
+        self.observe(|c| &c.backend_max, elapsed);
+        out
+    }
+
     pub(super) fn snapshot(&self) -> BatchStats {
         BatchStats {
             groups_committed: self.committed.load(Ordering::Relaxed),
@@ -108,6 +211,60 @@ impl Counters {
             follower_state_rejections: self.follower_state_rejections.load(Ordering::Relaxed),
             preflight_ready: self.preflight_ready.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(not(test))]
+impl Counters {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self
+    }
+    #[inline]
+    pub(super) fn record_first_shape_rejection(&self) {}
+    #[inline]
+    pub(super) fn record_lookahead_marker_missing(&self) {}
+    #[inline]
+    pub(super) fn record_lookahead_marker_invalid(&self) {}
+    #[inline]
+    pub(super) fn record_batch_limit_unavailable(&self) {}
+    #[inline]
+    pub(super) fn record_batch_limit_pair_only(&self) {}
+    #[inline]
+    pub(super) fn record_refused(&self) {}
+    #[inline]
+    pub(super) fn record_fallback(&self) {}
+    #[inline]
+    pub(super) fn record_preflight_ready(&self) {}
+    #[inline]
+    pub(super) fn record_first_state_rejection(&self) {}
+    #[inline]
+    pub(super) fn record_preview_marker_missing(&self) {}
+    #[inline]
+    pub(super) fn record_preview_marker_invalid(&self) {}
+    #[inline]
+    pub(super) fn record_preview_body_short(&self) {}
+    #[inline]
+    pub(super) fn record_follower_credit_refusal(&self) {}
+    #[inline]
+    pub(super) fn record_preview_buffer_refusal(&self) {}
+    #[inline]
+    pub(super) fn record_follower_shape_rejection(&self) {}
+    #[inline]
+    pub(super) fn record_follower_state_rejection(&self) {}
+    #[inline]
+    pub(super) fn record_unlocked(&self) {}
+    #[inline]
+    pub(super) fn record_committed(&self, _requests: u64, _cross_inode: bool) {}
+    #[inline]
+    pub(super) fn record_failed(&self) {}
+    #[inline]
+    pub(super) fn time_reacquire<T>(&self, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+    #[inline]
+    pub(super) fn time_backend<T>(&self, f: impl FnOnce() -> T) -> T {
+        f()
     }
 }
 pub(super) struct Completed {

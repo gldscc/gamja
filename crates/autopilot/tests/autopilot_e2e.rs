@@ -423,7 +423,11 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
     let mut off = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
     assert!(!off.is_llm_enabled());
     let custom = r#"{"version":1,"rules":[{"rule_id":"c1","title":"t","root_cause":"r","priority":99,"confidence_pct":95,"condition":{"op":"metric_threshold","metric":"scrub_lag_pct","cmp":">=","value":10},"action":{"tier":"tier1","action":{"kind":"adjust_scrub_iops","iops_limit":1},"verify_after_exec":true}}]}"#;
-    assert_eq!(off.reload_decision_rules_json(custom).unwrap(), 1);
+    assert_eq!(
+        off.reload_rules(autopilot::RuleSet::from_json_str(custom).unwrap())
+            .unwrap(),
+        1
+    );
     let a3 = ev(
         "e3",
         "node-07",
@@ -655,9 +659,9 @@ async fn ask_operator_fallback_llm_redaction_and_step_cap() {
 
     // Data-body tool blocking + step cap + keyless local Ollama.
     assert!(
-        ToolRegistry::allowed_tool_definitions()
+        ToolRegistry::tier0_only_definitions()
             .iter()
-            .all(|d| !ToolRegistry::is_forbidden_data_body_tool(&d.function.name))
+            .all(|d| !d.function.name.starts_with("read_"))
     );
     let tc = |id: &str, name: &str, args: &str| {
         ok_msg(

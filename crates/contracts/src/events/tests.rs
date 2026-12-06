@@ -24,11 +24,11 @@ fn cloudevent_hook_and_outbox_validation_and_redaction() -> Result<()> {
             &json!("warning")
         )
     );
-    assert_eq!(CloudEvent::from_json(&enc)?, ev);
+    assert_eq!(CloudEvent::from_json_bytes(enc.as_bytes())?, ev);
     assert_eq!(CloudEvent::from_json_bytes(&ev.to_json_bytes()?)?, ev);
     assert!(
-        CloudEvent::from_json(
-            r#"{"id":"1","source":"s","type":"t","time_ms":1,"subject":"sub","severity":"info"}"#
+        CloudEvent::from_json_bytes(
+            br#"{"id":"1","source":"s","type":"t","time_ms":1,"subject":"sub","severity":"info"}"#
         )
         .is_err()
     );

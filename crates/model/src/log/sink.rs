@@ -17,6 +17,7 @@ pub struct LogEntry<'a> {
 /// Write a single structured log record terminated by `\n` to `writer` when `entry.level >= min_level`.
 ///
 /// Returns `true` when the record passed level filtering and was written.
+#[cfg(test)]
 pub fn log_to<W: IoWrite>(
     writer: &mut W,
     format: LogFormat,

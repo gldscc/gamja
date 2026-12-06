@@ -5,9 +5,10 @@ use model::ExponentialBackoff;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -153,23 +154,66 @@ pub(super) fn configure() -> io::Result<()> {
     }
 }
 
+static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct EphemeralFile {
+    path: PathBuf,
+}
+
+impl EphemeralFile {
+    fn create(root: &Path, prefix: &str, bytes: &[u8]) -> io::Result<Self> {
+        const MAX_ATTEMPTS: usize = 64;
+        for attempt in 0..MAX_ATTEMPTS {
+            let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(".{prefix}-{}-{seq}.tmp", std::process::id()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    file.write_all(bytes)?;
+                    file.flush()?;
+                    return Ok(guard);
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted ephemeral file attempts",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn map_file(
     root: &Path,
     volume: VolumeId,
     grant: &PublishGrant,
     writer: [u8; 16],
-) -> io::Result<tempfile::NamedTempFile> {
+) -> io::Result<EphemeralFile> {
     let encoded =
         kernel_map::encode(grant, volume, writer, MAX_IO_BYTES).map_err(io::Error::other)?;
-    let mut map = tempfile::NamedTempFile::new_in(root)?;
-    map.write_all(&encoded)?;
-    Ok(map)
+    EphemeralFile::create(root, "gamja-map", &encoded)
 }
 
-fn token_file(root: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    file.write_all(b"spiffe-mtls")?;
-    Ok(file)
+fn token_file(root: &Path) -> io::Result<EphemeralFile> {
+    EphemeralFile::create(root, "gamja-tok", b"spiffe-mtls")
 }
 
 fn helper_error(operation: &str, output: &Output) -> io::Error {

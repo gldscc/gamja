@@ -3,7 +3,7 @@ use super::{Held, MAX_RECORDS, lock_state, original};
 use crate::{filesystem::WriteGroupResult, wire::*};
 use bytes::Bytes;
 use contracts::files::WriteGroupError;
-use std::{io, sync::atomic::Ordering};
+use std::io;
 
 pub(super) fn execute_and_reply<'a>(
     first: &[u8],
@@ -63,16 +63,9 @@ fn run_backend_writes<'a>(
         return Ok((result, state));
     };
     drop(state);
-    shared.batches.unlocked.fetch_add(1, Ordering::Relaxed);
+    shared.batches.record_unlocked();
     let result = timed_backend_write(shared, writes, handles, &parsed[0].principal);
-    let started = std::time::Instant::now();
-    state = lock_state(shared)?;
-    let waited = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    shared
-        .batches
-        .reacquire_total
-        .fetch_add(waited, Ordering::Relaxed);
-    shared.batches.reacquire_max.observe(waited);
+    state = shared.batches.time_reacquire(|| lock_state(shared))?;
     pin.finish(&mut state);
     // A concurrent read/maintenance persistence failure must not reopen a fenced server.
     let result = result.map(|outcome| {
@@ -90,15 +83,9 @@ fn timed_backend_write(
     handles: &[Handle],
     principal: &crate::rpc::Principal,
 ) -> Option<WriteGroupResult> {
-    let started = std::time::Instant::now();
-    let result = backend_write(shared, writes, handles, principal);
-    let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     shared
         .batches
-        .backend_total
-        .fetch_add(elapsed, Ordering::Relaxed);
-    shared.batches.backend_max.observe(elapsed);
-    result
+        .time_backend(|| backend_write(shared, writes, handles, principal))
 }
 
 struct BatchReplyCtx<'a, 'b> {
@@ -118,7 +105,7 @@ fn build_batch_replies(
 ) -> Vec<Bytes> {
     let mut replies = Vec::with_capacity(ctx.parsed.len());
     let Some(result) = result else {
-        shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
+        shared.batches.record_fallback();
         replies.push(Bytes::from(original(ctx.first, shared, state)));
         for record in ctx.held {
             replies.push(Bytes::from(original(record.frame.body(), shared, state)));
@@ -138,17 +125,11 @@ fn build_batch_replies(
         }
     });
     if result.is_ok() {
-        shared.batches.committed.fetch_add(1, Ordering::Relaxed);
-        if ctx.multiple {
-            shared.batches.cross_inode.fetch_add(1, Ordering::Relaxed);
-        }
         shared
             .batches
-            .requests
-            .fetch_add(ctx.writes.len() as u64, Ordering::Relaxed);
-        shared.batches.maximum.observe(ctx.writes.len() as u64);
+            .record_committed(ctx.writes.len() as u64, ctx.multiple);
     } else {
-        shared.batches.failed.fetch_add(1, Ordering::Relaxed);
+        shared.batches.record_failed();
     }
     // All members were received before this successful common post-commit point.
     let mut post = None;

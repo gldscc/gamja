@@ -93,32 +93,6 @@ pub fn rrf_fuse_detailed(
     sort_and_truncate_hits(map, top_k)
 }
 
-/// Safe min-max normalized weighted linear fusion of dense and sparse ranked hits.
-///
-/// Set `dense_is_distance = true` when `dense` scores are distances (smaller is better, e.g.
-/// SPFresh `SearchHit.distance`) or `false` when `dense` scores are similarities (larger is better).
-pub fn weighted_linear_fuse(
-    dense: &[(u64, f32)],
-    sparse: &[(u64, f32)],
-    dense_weight: f32,
-    sparse_weight: f32,
-    dense_is_distance: bool,
-    top_k: usize,
-) -> Vec<(u64, f32)> {
-    weighted_linear_fuse_with_norm(
-        dense,
-        sparse,
-        dense_weight,
-        sparse_weight,
-        dense_is_distance,
-        LinearNorm::MinMax,
-        top_k,
-    )
-    .into_iter()
-    .map(|h| (h.id, h.score))
-    .collect()
-}
-
 /// Configurable weighted linear fusion supporting [`LinearNorm::MinMax`] and [`LinearNorm::Rank`].
 pub fn weighted_linear_fuse_with_norm(
     dense: &[(u64, f32)],

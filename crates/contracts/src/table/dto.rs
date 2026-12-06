@@ -477,8 +477,6 @@ pub struct TableStreamRecord {
     pub new_image: Option<Item>,
 }
 
-pub type CdcEvent = TableStreamRecord;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollCdcReq {
     pub table_id: TableId,

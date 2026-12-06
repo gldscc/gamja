@@ -377,7 +377,7 @@ mod tests {
             json!({"credit_stalls": 7, "scrub_lag_pct": 30}),
         );
         let ev = EvidenceBundle {
-            playbook: PlaybookKind::DiskIoSlow, collected_at_ms: 1_700_000_000_000,
+            playbook: PlaybookKind::DiskIoSlow,
             items: vec![EvidenceItem {
                 tool: "get_node_metrics".into(),
                 summary: json!({"nodes":[{"node_id":"node-03","state":"degraded","committed_bytes":850,"capacity_bytes":1000,"mem_used_bytes":600,"mem_budget_bytes":1000,"p99_latency_ms":310}]}).to_string(),

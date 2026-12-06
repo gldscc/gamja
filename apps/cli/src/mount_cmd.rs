@@ -2,7 +2,7 @@
 
 use crate::{
     ArgCursor,
-    branch::http::{BackendFlags, CliTarget, encode_query_component},
+    branch::http::{BackendFlags, CliTarget},
     output::OutputFormat,
     remote::ConnectionFlags,
     text,
@@ -179,7 +179,10 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         }
         CliTarget::Console(ep) => {
             let suffix = match &source_kind {
-                Some(kind) => format!("?source_kind={}", encode_query_component(kind)),
+                Some(kind) => format!(
+                    "?source_kind={}",
+                    model::encoding::uri_encode(kind.as_bytes())
+                ),
                 None => String::new(),
             };
             out_fmt.present(&ep.get(&suffix)?)

@@ -41,14 +41,6 @@ impl ExecutionContext {
             reason: reason.into(),
         }
     }
-
-    pub fn system_native() -> Self {
-        Self::new(
-            "decision-ai:native",
-            "decision-ai:native",
-            "autonomous tier-1 remediation",
-        )
-    }
 }
 
 /// Narrow cluster backend port: exposes ONLY metadata/health/metrics/scrub/placement/log-metadata
@@ -287,12 +279,7 @@ impl EvidencePlaybook {
     }
 
     /// Template workflow: build Tier-0 queries -> execute bounded backend calls -> scrub & cap.
-    pub async fn collect(
-        &self,
-        subject: &str,
-        backend: &dyn ClusterBackend,
-        now_ms: u64,
-    ) -> EvidenceBundle {
+    pub async fn collect(&self, subject: &str, backend: &dyn ClusterBackend) -> EvidenceBundle {
         let mut items = Vec::new();
         let mut truncated = false;
 
@@ -320,7 +307,6 @@ impl EvidencePlaybook {
 
         EvidenceBundle {
             playbook: self.kind,
-            collected_at_ms: now_ms,
             items,
             truncated,
             zero_data_payload_reads: true,
@@ -339,7 +325,6 @@ pub struct EvidenceItem {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceBundle {
     pub playbook: PlaybookKind,
-    pub collected_at_ms: u64,
     pub items: Vec<EvidenceItem>,
     pub truncated: bool,
     pub zero_data_payload_reads: bool,
@@ -350,10 +335,9 @@ pub async fn collect_preflight_evidence(
     playbook: PlaybookKind,
     subject: &str,
     backend: &dyn ClusterBackend,
-    now_ms: u64,
 ) -> EvidenceBundle {
     EvidencePlaybook::new(playbook)
-        .collect(subject, backend, now_ms)
+        .collect(subject, backend)
         .await
 }
 

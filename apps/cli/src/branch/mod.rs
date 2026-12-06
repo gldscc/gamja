@@ -2,12 +2,13 @@
 
 pub(crate) mod http;
 
-use self::http::{BackendFlags, CliTarget, encode_query_component};
+use self::http::{BackendFlags, CliTarget};
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::branch::{
     AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
     MergeBranchReq, MergeStrategy,
 };
+use model::encoding::uri_encode;
 use model::{Error, Result};
 use serde_json::json;
 use std::ffi::OsString;
@@ -150,7 +151,7 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
                 Some(s) => format!(
                     "?kind={}&target={}",
                     s.kind_str(),
-                    encode_query_component(s.target())
+                    uri_encode(s.target().as_bytes())
                 ),
                 None => String::new(),
             };

@@ -1,8 +1,9 @@
 //! In-memory hook registry, circuit breakers, and bounded deduplication cache.
 
 use super::config::{HookDispatchReport, HookDispatcherConfig};
-use crate::{circuit::CircuitBreaker, secret::HookSecret};
+use crate::circuit::CircuitBreaker;
 use contracts::{
+    SecretString,
     events::{CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry},
     secret::REDACTED,
 };
@@ -11,7 +12,7 @@ use std::{collections::BTreeMap, fmt};
 #[derive(Clone)]
 pub(super) struct RegisteredHook {
     pub(super) config: HookConfig,
-    pub(super) secret: Option<HookSecret>,
+    pub(super) secret: Option<SecretString>,
     pub(super) circuit: CircuitBreaker,
 }
 
@@ -201,7 +202,7 @@ mod tests {
                 dedup_window_secs: 0,
                 filter: HookEventFilter::default(),
             },
-            secret: Some(HookSecret::new(secret_val)),
+            secret: Some(SecretString::new(secret_val)),
             circuit: CircuitBreaker::new(CircuitBreakerConfig::default()),
         };
         let dbg = format!("{hook:?}");

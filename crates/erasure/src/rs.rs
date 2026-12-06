@@ -50,7 +50,8 @@ impl RsDecodePlan {
 
     /// Returns true if all data/parity reconstruction steps use only XOR/copy
     /// coefficients (`0` or `1`, no general GF multiplication).
-    pub fn is_pure_xor(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_pure_xor(&self) -> bool {
         self.decode_matrix.iter().all(|&c| c <= 1) && self.missing_parity.iter().all(|&p| p == 0)
     }
 
@@ -124,7 +125,7 @@ impl ReedSolomon {
     }
 
     /// Returns the `data_shards`-length encoding row for parity shard `parity_idx`.
-    pub fn parity_row(&self, parity_idx: usize) -> &[u8] {
+    pub(crate) fn parity_row(&self, parity_idx: usize) -> &[u8] {
         let start = parity_idx * self.data_shards;
         &self.parity_matrix[start..start + self.data_shards]
     }

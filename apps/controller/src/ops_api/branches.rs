@@ -1,15 +1,12 @@
-use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
+use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES, authenticate_peer};
 use crate::{
-    api::{error_response, ok_json, propose_error_response, require_roles, run_blocking},
+    api::{error_response, ok_json, propose_error_response, run_blocking},
     consensus::ConsensusEngine,
     svc::branch::BranchService,
 };
-use contracts::{
-    branch::{
-        AsOfPoint, BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq,
-        DiffBranchReq, MergeBranchReq,
-    },
-    controller::PeerRole,
+use contracts::branch::{
+    AsOfPoint, BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+    MergeBranchReq,
 };
 use pki::PeerPrincipal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -165,17 +162,6 @@ async fn handle_resolve_as_of(
     .await
 }
 
-fn authenticate_peer(
-    req: &ControllerHttpRequest,
-    allowed_roles: &[PeerRole],
-) -> Result<PeerPrincipal, ControllerHttpResponse> {
-    let Some(peer) = req.peer.as_ref() else {
-        return Err(error_response(model::Error::Unauthorized));
-    };
-    require_roles(Some(peer), allowed_roles)?;
-    Ok(peer.clone())
-}
-
 async fn dispatch_read<Req, P, F>(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
@@ -250,6 +236,7 @@ fn map_branch_result<T: Serialize>(result: model::Result<T>) -> ControllerHttpRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::controller::PeerRole;
 
     fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
         ControllerHttpRequest {

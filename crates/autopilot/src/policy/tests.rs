@@ -3,10 +3,10 @@ use serde_json::json;
 
 #[test]
 fn forbidden_data_body_tools_rejected_and_absent_from_registry() {
-    for tool in ToolRegistry::allowed_tool_definitions() {
-        assert!(!ToolRegistry::is_forbidden_data_body_tool(
+    for tool in ToolRegistry::tier0_only_definitions() {
+        assert!(!ToolRegistry::is_forbidden_normalized(&normalize_name(
             &tool.function.name
-        ));
+        )));
     }
     for name in [
         "get_object",
