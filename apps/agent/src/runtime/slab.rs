@@ -441,8 +441,7 @@ impl AgentSlabPlane {
             let is_local = agent.replica_id == self.local_target.replica;
             let draining = agent.node_state == NodeState::Draining;
             let unhealthy = agent.node_state == NodeState::Fenced
-                || unavailable_set.contains(&agent.replica_id)
-                || (!is_local && !self.transport.is_replica_healthy(agent.replica_id));
+                || unavailable_set.contains(&agent.replica_id);
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
             }
@@ -463,9 +462,17 @@ impl AgentSlabPlane {
         }
         targets.sort_by_key(|t| t.replica);
 
+        let expected_unhealthy: HashSet<ReplicaId> = targets
+            .iter()
+            .filter(|t| t.unhealthy || t.draining)
+            .map(|t| t.replica)
+            .collect();
         {
             let last = self.last_synced.lock();
-            if last.peers == peers && last.targets == targets {
+            if last.peers == peers
+                && last.targets == targets
+                && self.fabric.unhealthy_replicas_snapshot() == expected_unhealthy
+            {
                 return;
             }
         }
@@ -796,6 +803,152 @@ mod tests {
             plane.fabric.current_profile()?,
             replication::slab::SlabErasureProfile::RS_2_1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_from_agents_ignores_transient_transport_cooldown_and_recovers_fabric_degradation()
+    -> Result<()> {
+        let dir = TempDir::new()?;
+        let tok = "slab-sync-cooldown-test-token-32";
+        let local_id = ReplicaId([1; 16]);
+        let peer2_id = ReplicaId([2; 16]);
+        let peer3_id = ReplicaId([3; 16]);
+
+        let l1 = Arc::new(LocalSlabTransport::open(dir.path().join("p1"))?);
+        let l2 = Arc::new(LocalSlabTransport::open(dir.path().join("p2"))?);
+        let l3 = Arc::new(LocalSlabTransport::open(dir.path().join("p3"))?);
+
+        let start_srv = |local: Arc<LocalSlabTransport>| {
+            start_multiplex(
+                ServerConfig::loopback(0, tok),
+                MultiplexServices::builder()
+                    .with_extension(
+                        &SlabRpcExtension::new(Arc::new(LocalSlabRpcHandler::new(local)))
+                            .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
+                    )
+                    .unwrap()
+                    .build(),
+            )
+            .unwrap()
+        };
+        let srv2 = start_srv(Arc::clone(&l2));
+        let srv3 = start_srv(Arc::clone(&l3));
+        let closed_addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.local_addr()?
+        };
+
+        let mut local_target = test_target(1, 100);
+        local_target.capacity_bytes = 64 << 20;
+        let peer_addrs = HashMap::from([(peer2_id, srv2.address()), (peer3_id, srv3.address())]);
+        let transport = Arc::new(DirectPeerSlabTransport::new(
+            local_id,
+            Arc::clone(&l1),
+            peer_addrs.clone(),
+            Arc::new(DirectPeerPool::new_plaintext_with_token(tok)),
+            Duration::from_secs(1),
+        ));
+        let targets = vec![local_target.clone(), test_target(2, 50), test_target(3, 50)];
+        let mut cfg = SlabFabricConfig::new(targets.clone());
+        cfg.primary_hint = Some(local_id);
+        cfg.fault_tolerance = 1;
+        cfg.cache_budget_bytes = 0;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn SlabShardTransport>,
+        )?);
+        let plane = AgentSlabPlane {
+            fabric,
+            transport,
+            rpc_handler: Arc::new(LocalSlabRpcHandler::new(l1)),
+            local_target,
+            last_synced: Mutex::new(SyncedTopology {
+                peers: peer_addrs,
+                targets,
+                last_unavailable: HashSet::new(),
+            }),
+        };
+
+        let mk_agent =
+            |id: u8, role: contracts::replication::ReplicaRole, addr: SocketAddr| AgentRecord {
+                replica_id: ReplicaId([id; 16]),
+                pool_id: format!("{id:032x}"),
+                node_id: format!("node-{id}"),
+                rack: format!("rack-{id}"),
+                rpc_addr: addr.to_string(),
+                metrics_addr: None,
+                role,
+                node_state: NodeState::Active,
+                last_heartbeat_ms: 0,
+                last_status: None,
+                zone: None,
+                media_class: None,
+                tier_role: None,
+                labels: Default::default(),
+                primary_affinity: Some(if id == 1 { 100 } else { 50 }),
+            };
+        let agents = vec![
+            mk_agent(
+                1,
+                contracts::replication::ReplicaRole::Primary,
+                "127.0.0.1:27001".parse().unwrap(),
+            ),
+            mk_agent(
+                2,
+                contracts::replication::ReplicaRole::Follower,
+                srv2.address(),
+            ),
+            mk_agent(
+                3,
+                contracts::replication::ReplicaRole::Follower,
+                srv3.address(),
+            ),
+        ];
+        plane.sync_from_agents(&agents, Some(&[]));
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_2_1
+        );
+
+        // Trigger a peer write failure on `peer3_id` by temporarily routing it to a closed port:
+        // `DirectPeerSlabTransport` puts `peer3_id` on a 5s cooldown AND `SlabFabric::degrade_and_commit`
+        // internally marks `peer3_id` unhealthy (`RS_1_1`).
+        plane.transport.update_peers(HashMap::from([
+            (peer2_id, srv2.address()),
+            (peer3_id, closed_addr),
+        ]));
+        let ptr = plane.fabric.put_chunk(&vec![0xAB; 16 * 1024])?;
+        assert!(!plane.transport.is_replica_healthy(peer3_id));
+        assert!(
+            plane
+                .fabric
+                .unhealthy_replicas_snapshot()
+                .contains(&peer3_id)
+        );
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_1_1
+        );
+        assert_eq!(plane.fabric.get_extent(&ptr)?.as_ref(), &[0xAB; 16 * 1024]);
+
+        // Subsequent `sync_from_agents(&agents, None)` MUST NOT bake the 5s transport cooldown into
+        // `target.unhealthy`, and MUST detect `fabric.unhealthy_replicas_snapshot() != expected_unhealthy`
+        // even when `last_synced.peers == peers && last_synced.targets == targets`, restoring RS(2,1).
+        plane.sync_from_agents(&agents, None);
+        assert!(plane.fabric.unhealthy_replicas_snapshot().is_empty());
+        assert_eq!(
+            plane.fabric.current_profile()?,
+            replication::slab::SlabErasureProfile::RS_2_1
+        );
+        {
+            let synced = plane.last_synced.lock();
+            assert!(synced.targets.iter().all(|t| !t.unhealthy));
+        }
+
+        // Verify writes succeed again against all 3 nodes.
+        let ptr2 = plane.fabric.put_chunk(&vec![0xCD; 16 * 1024])?;
+        assert_eq!(plane.fabric.get_extent(&ptr2)?.as_ref(), &[0xCD; 16 * 1024]);
         Ok(())
     }
 }
