@@ -515,36 +515,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         Ok(result)
     }
-    pub fn scan_pending_roots(
-        &self,
-        after: Option<[u8; 24]>,
-        limit: usize,
-    ) -> Result<Vec<([u8; 24], PreparedReceipt)>> {
-        if limit == 0 || limit > 128 {
-            return Err(Error::Invalid);
-        }
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(DECISIONS).map_err(backend)?;
-        tx.open_table(STAGES).map_err(backend)?;
-        tx.open_table(OBJECT_META).map_err(backend)?;
-        let lower = after.as_ref().map_or(std::ops::Bound::Unbounded, |k| {
-            std::ops::Bound::Excluded(k.as_slice())
-        });
-        let mut result = Vec::with_capacity(limit);
-        for row in table
-            .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
-            .map_err(backend)?
-            .take(limit)
-        {
-            let (k, v) = row.map_err(backend)?;
-            let key = k
-                .value()
-                .try_into()
-                .map_err(|_| corrupt("invalid decision key"))?;
-            result.push((key, decode_receipt(v.value())?));
-        }
-        Ok(result)
-    }
 }
 
 #[cfg(test)]

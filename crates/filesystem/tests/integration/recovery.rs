@@ -141,12 +141,12 @@ fn kill_at_prepare_publish_abort_and_truncate_boundaries_recovers_cleanly() {
     ] {
         let root = tempfile::tempdir().unwrap();
         kill_at(root.path(), point);
-        let fs = open(root.path());
+        let (store, fs) = open_with_store(root.path());
         let inode = fs.lookup(1, "file").unwrap();
         assert_eq!(read(&fs, inode), bytes(seed, 3 * BLOCK), "point {point}");
-        assert!(fs.scan_pending_roots(None, 128).unwrap().is_empty());
+        assert_eq!(pending_decision_count(&store), 0);
         if reopen_check {
-            drop(fs);
+            drop((fs, store));
             assert_eq!(read(&open(root.path()), inode), bytes(seed, 3 * BLOCK));
         }
     }

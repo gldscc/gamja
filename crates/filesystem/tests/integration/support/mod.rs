@@ -172,20 +172,37 @@ pub fn create_with_blob(root: &Path) -> (Fs, Arc<TestBlob>) {
     .unwrap();
     (fs, blob)
 }
-pub fn open(root: &Path) -> Fs {
+pub fn open_with_store(root: &Path) -> (Arc<volume::Store>, Fs) {
     let store = open_store(root);
     let meta = Arc::new(
         MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
             .unwrap(),
     );
     let blob = Arc::new(TestBlob::new(root));
-    FileSystem::open_database(
-        kv::Database::raw(store, b"filesystem").unwrap(),
+    let fs = FileSystem::open_database(
+        kv::Database::raw(store.clone(), b"filesystem").unwrap(),
         DATASET,
         meta,
         blob,
     )
-    .unwrap()
+    .unwrap();
+    (store, fs)
+}
+pub fn open(root: &Path) -> Fs {
+    open_with_store(root).1
+}
+pub fn pending_decision_count(store: &Arc<volume::Store>) -> usize {
+    let db = kv::Database::raw(store.clone(), b"filesystem").unwrap();
+    let tx = db.begin_read().unwrap();
+    let mut count = 0usize;
+    filesystem::roots::visit_snapshot_receipts(&tx, DATASET, &mut |root| {
+        if root.reason == filesystem::roots::ReceiptReason::DecisionReplay {
+            count += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    count
 }
 pub fn bytes(mut s: u64, len: usize) -> Vec<u8> {
     (0..len)

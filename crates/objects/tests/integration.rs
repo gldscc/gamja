@@ -93,7 +93,15 @@ impl BlobPort for TestBlob {
 
 type Fs = FileSystem<MetadataStore, TestBlob>;
 
-fn open_fs(img: &Path, create: bool) -> (Arc<volume::Store>, Arc<Fs>) {
+fn open_fs_ports(
+    img: &Path,
+    create: bool,
+) -> (
+    Arc<volume::Store>,
+    Arc<MetadataStore>,
+    Arc<TestBlob>,
+    Arc<Fs>,
+) {
     let grp = if create {
         volume::device::Group::create_image(img, 64 << 20).unwrap()
     } else {
@@ -112,12 +120,17 @@ fn open_fs(img: &Path, create: bool) -> (Arc<volume::Store>, Arc<Fs>) {
     );
     let blob = Arc::new(TestBlob(store.clone()));
     let fs = if create {
-        FileSystem::initialize(fdb, DATASET, meta, blob)
+        FileSystem::initialize(fdb, DATASET, Arc::clone(&meta), Arc::clone(&blob))
     } else {
-        FileSystem::open_database(fdb, DATASET, meta, blob)
+        FileSystem::open_database(fdb, DATASET, Arc::clone(&meta), Arc::clone(&blob))
     }
     .unwrap();
-    (store, Arc::new(fs))
+    (store, meta, blob, Arc::new(fs))
+}
+
+fn open_fs(img: &Path, create: bool) -> (Arc<volume::Store>, Arc<Fs>) {
+    let (store, _, _, fs) = open_fs_ports(img, create);
+    (store, fs)
 }
 
 fn read_all(svc: &dyn ObjectService, key: &str) -> Result<Vec<u8>> {

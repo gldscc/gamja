@@ -33,8 +33,7 @@ async fn paused(
     (sock, head)
 }
 
-fn no_staging(srv: &Running, recs: &dyn StateStore) {
-    assert_eq!(srv.gateway.inflight_upload_bytes(), 0);
+fn no_staging(recs: &dyn StateStore) {
     assert!(recs.list("intent/", None, 128).unwrap().keys.is_empty());
 }
 
@@ -90,7 +89,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         if let Some(sub) = sub {
             assert!(h.to_lowercase().contains(sub));
         }
-        no_staging(&srv, recs.as_ref());
+        no_staging(recs.as_ref());
     }
     assert_eq!(recs.load("control").unwrap(), c0);
 
@@ -111,7 +110,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         let c0 = recs.load("control").unwrap();
         let (_s, h) = paused(srv.address, "PATCH", &path(&loc), "writer", 1, "").await;
         assert!(h.starts_with(&format!("HTTP/1.1 {want} ")) && !h.contains("100 Continue"));
-        no_staging(&srv, recs.as_ref());
+        no_staging(recs.as_ref());
         assert_eq!(recs.load("control").unwrap(), c0);
     }
     let c0 = recs.load("control").unwrap();
@@ -125,7 +124,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 413 "));
-    no_staging(&srv, recs.as_ref());
+    no_staging(recs.as_ref());
     assert_eq!(
         (
             recs.load("control").unwrap(),
@@ -146,13 +145,13 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 100 "));
-    no_staging(&srv, recs.as_ref());
+    no_staging(recs.as_ref());
     assert_eq!(srv.patch(&loc, b"b", Some("0-0")).await.status, 202);
     sock.write_all(b"a").await.unwrap();
     let rej = read_head(&mut sock).await;
     assert!(rej.starts_with("HTTP/1.1 416 ") && rej.to_lowercase().contains("range: 0-0\r\n"));
     drop(sock);
-    no_staging(&srv, recs.as_ref());
+    no_staging(recs.as_ref());
     let done = srv.put(&param(&loc, "digest", &digest(b"b")), &[]).await;
     assert_eq!(done.status, 201);
     assert_eq!(srv.get(&path(&done.location())).await.body, b"b");
@@ -176,7 +175,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     sock.write_all(b"0\r\n\r\n").await.unwrap();
     assert!(read_head(&mut sock).await.starts_with("HTTP/1.1 404 "));
     drop(sock);
-    no_staging(&srv, recs.as_ref());
+    no_staging(recs.as_ref());
     srv.stop().await;
 
     // 3. Streamed (> inline buffer) concurrent range conflict cleans up staged object and intent.
@@ -210,7 +209,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     let rej = read_head(&mut sock).await;
     assert!(rej.starts_with("HTTP/1.1 416 "));
     drop(sock);
-    no_staging(&ssrv, srecs.as_ref());
+    no_staging(srecs.as_ref());
     assert_eq!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()

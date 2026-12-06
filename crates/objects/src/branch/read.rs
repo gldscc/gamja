@@ -1,6 +1,6 @@
 use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
 use crate::branch_codec::{
-    BranchObjectEntry, InlineReadBody, ReceiptReadBody, decode_branch_entry, entry_to_object_info,
+    BranchObjectEntry, ReceiptReadBody, decode_branch_entry, entry_to_object_info,
 };
 use contracts::{
     branch::BranchSelector,
@@ -47,21 +47,10 @@ impl BranchedObjectService {
                     .ok_or(Error::NotFound)?;
                 let body: Box<dyn ReadBody> = match entry {
                     BranchObjectEntry::Deleted => return Err(Error::NotFound),
-                    BranchObjectEntry::LiveInline { payload, .. } => Box::new(InlineReadBody {
-                        object: object.clone(),
-                        payload: Arc::new(payload),
+                    BranchObjectEntry::LiveReceipt { receipt, .. } => Box::new(ReceiptReadBody {
+                        blob: Arc::clone(&self.blob),
+                        receipt,
                     }),
-                    BranchObjectEntry::LiveReceipt { receipt, .. } => {
-                        let blob = self.blob.as_ref().ok_or_else(|| {
-                            Error::InvalidArgument(
-                                "blob port required for receipt branch read".into(),
-                            )
-                        })?;
-                        Box::new(ReceiptReadBody {
-                            blob: Arc::clone(blob),
-                            receipt,
-                        })
-                    }
                 };
                 return Ok(ReadReply { object, body });
             }
@@ -87,7 +76,7 @@ impl BranchedObjectService {
         let Some(sel) = resolve_non_main_selector(selector) else {
             return self.inner.get_range(object, offset, length, output);
         };
-        let end = offset
+        offset
             .checked_add(length)
             .filter(|&e| e <= object.size)
             .ok_or(Error::InvalidArgument("read exceeds object size".into()))?;
@@ -96,18 +85,8 @@ impl BranchedObjectService {
         if let Some(raw) = view.get(&okey)? {
             match decode_branch_entry(&raw)? {
                 BranchObjectEntry::Deleted => return Err(Error::NotFound),
-                BranchObjectEntry::LiveInline { payload, .. } => {
-                    if (end as usize) > payload.len() {
-                        return Err(Error::Corruption("branch inline payload truncated".into()));
-                    }
-                    output.write_all(&payload[offset as usize..end as usize])?;
-                    return Ok(());
-                }
                 BranchObjectEntry::LiveReceipt { receipt, .. } => {
-                    let blob = self.blob.as_ref().ok_or_else(|| {
-                        Error::InvalidArgument("blob port required for receipt branch read".into())
-                    })?;
-                    return blob.read_range(&receipt, offset, length, output);
+                    return self.blob.read_range(&receipt, offset, length, output);
                 }
             }
         }

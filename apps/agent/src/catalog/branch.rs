@@ -8,8 +8,8 @@ use contracts::{
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
-    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
-    encode_branch_object_key,
+    BranchedObjectService, ObjectBranchStore, ObjectBranchView, SyncBlobPort, SyncNamespacePort,
+    decode_branch_object_key, encode_branch_object_key,
 };
 use pool::branch::{BranchOverlayView, BranchStore};
 use std::{
@@ -93,9 +93,19 @@ pub struct BranchObjectRouter {
 }
 
 impl BranchObjectRouter {
-    pub fn new(inner: Arc<dyn ObjectService>, store: Arc<Store>) -> Self {
+    pub fn new(
+        inner: Arc<dyn ObjectService>,
+        store: Arc<Store>,
+        blob: Arc<dyn SyncBlobPort>,
+        namespace: Arc<dyn SyncNamespacePort>,
+    ) -> Self {
         let branch_store: Arc<dyn ObjectBranchStore> = Arc::new(PoolObjectBranchStore::new(store));
-        let branched = Arc::new(BranchedObjectService::new(Arc::clone(&inner), branch_store));
+        let branched = Arc::new(BranchedObjectService::new(
+            Arc::clone(&inner),
+            branch_store,
+            blob,
+            namespace,
+        ));
         Self { inner, branched }
     }
 
@@ -279,8 +289,7 @@ impl ObjectService for BranchObjectRouter {
             let inner_dst = Self::split_key(destination)?.map_or(destination, |(_, d)| d);
             return self
                 .branched
-                .scoped(sel)
-                .rename_object(dataset, inner_src, inner_dst);
+                .rename_object_branch(dataset, inner_src, inner_dst, Some(&sel));
         }
         self.inner.rename_object(dataset, source, destination)
     }

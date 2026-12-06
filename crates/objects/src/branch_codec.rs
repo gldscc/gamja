@@ -1,21 +1,17 @@
 //! Codec, key envelopes, and Send+Sync trait adapters for object branches.
 
-use contracts::{BlobPort, NamespacePort, shard::ReadBody};
-use model::{
-    ChunkId, DatasetId, Error, FileReference, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result,
+use contracts::{
+    BlobPort, NamespacePort,
+    branch::{BRANCH_RECEIPT_MAGIC, BranchSelector},
+    shard::ReadBody,
+    validation::validate_object_key_len,
 };
+use model::{ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result};
 use std::{io::Write, sync::Arc};
-
-use contracts::branch::{BRANCH_RECEIPT_MAGIC, BranchSelector};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
 const TAG_DELETED: u8 = 0;
-const TAG_LIVE_INLINE: u8 = 1;
-
-/// Maximum inline object payload stored directly in a branch overlay entry.
-/// Larger payloads use `BlobPort` + `put_receipt` when available.
-pub const MAX_INLINE_BRANCH_OBJECT_BYTES: usize = 48 * 1024;
 
 /// `BlobPort` adapter with `Send + Sync` bounds required by `ReadBody` and `ObjectService`.
 pub trait SyncBlobPort: BlobPort + Send + Sync {}
@@ -38,13 +34,6 @@ pub fn decode_branch_object_key(raw_key: &str) -> Result<Option<(BranchSelector,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BranchObjectEntry {
     Deleted,
-    LiveInline {
-        size: u64,
-        modified_secs: Option<u64>,
-        content_hash: Option<ChunkId>,
-        application_metadata: Vec<u8>,
-        payload: Vec<u8>,
-    },
     LiveReceipt {
         modified_secs: Option<u64>,
         application_metadata: Vec<u8>,
@@ -61,11 +50,7 @@ pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
 }
 
 pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
-    if key.is_empty() || key.len() > 4096 {
-        return Err(Error::InvalidArgument(
-            "object key must contain 1..=4096 UTF-8 bytes".into(),
-        ));
-    }
+    validate_object_key_len(key)?;
     let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9 + key.len());
     out.extend_from_slice(BRANCH_OBJ_PREFIX);
     out.extend_from_slice(&dataset.0.to_be_bytes());
@@ -79,70 +64,6 @@ pub(crate) fn encode_deleted_entry() -> Vec<u8> {
     out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
     out.push(TAG_DELETED);
     out
-}
-
-pub(crate) fn encode_inline_entry(
-    size: u64,
-    modified_secs: Option<u64>,
-    content_hash: Option<ChunkId>,
-    application_metadata: &[u8],
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    model::validate_meta(application_metadata)?;
-    if payload.len() > MAX_INLINE_BRANCH_OBJECT_BYTES {
-        return Err(Error::InvalidArgument(
-            "inline branch object payload exceeds limit".into(),
-        ));
-    }
-    let total = BRANCH_OBJ_RECORD_MAGIC.len()
-        + 1
-        + 8
-        + 1
-        + 8
-        + 1
-        + 32
-        + 4
-        + application_metadata.len()
-        + 4
-        + payload.len();
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
-    out.push(TAG_LIVE_INLINE);
-    out.extend_from_slice(&size.to_be_bytes());
-    match modified_secs {
-        Some(ts) => {
-            out.push(1);
-            out.extend_from_slice(&ts.to_be_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_be_bytes());
-        }
-    }
-    match content_hash {
-        Some(h) => {
-            out.push(1);
-            out.extend_from_slice(&h.0);
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&[0u8; 32]);
-        }
-    }
-    out.extend_from_slice(
-        &model::binary::checked_u32_len(
-            application_metadata.len(),
-            "branch object application metadata",
-        )?
-        .to_be_bytes(),
-    );
-    out.extend_from_slice(application_metadata);
-    out.extend_from_slice(
-        &model::binary::checked_u32_len(payload.len(), "branch object inline payload")?
-            .to_be_bytes(),
-    );
-    out.extend_from_slice(payload);
-    Ok(out)
 }
 
 pub(crate) fn encode_receipt_entry_meta(
@@ -232,44 +153,6 @@ pub(crate) fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
             }
             Ok(BranchObjectEntry::Deleted)
         }
-        TAG_LIVE_INLINE => {
-            if body.len() < 8 + 1 + 8 + 1 + 32 + 4 + 4 {
-                return Err(Error::Corruption("truncated inline branch object".into()));
-            }
-            let size = model::binary::read_u64_be(&body[..8])?;
-            let modified_secs = match body[8] {
-                0 => None,
-                1 => Some(model::binary::read_u64_be(&body[9..17])?),
-                _ => return Err(Error::Corruption("invalid modified flag".into())),
-            };
-            let content_hash = match body[17] {
-                0 => None,
-                1 => Some(ChunkId(model::binary::read_bytes::<32>(&body[18..50])?)),
-                _ => return Err(Error::Corruption("invalid hash flag".into())),
-            };
-            let meta_len =
-                u32::from_be_bytes(model::binary::read_bytes::<4>(&body[50..54])?) as usize;
-            let meta_end = 54usize
-                .checked_add(meta_len)
-                .filter(|&end| meta_len <= MAX_META_BYTES && end + 4 <= body.len())
-                .ok_or_else(|| Error::Corruption("invalid branch object metadata len".into()))?;
-            let application_metadata = body[54..meta_end].to_vec();
-            let payload_len = u32::from_be_bytes(model::binary::read_bytes::<4>(
-                &body[meta_end..meta_end + 4],
-            )?) as usize;
-            if meta_end + 4 + payload_len != body.len() {
-                return Err(Error::Corruption(
-                    "invalid branch object payload len".into(),
-                ));
-            }
-            Ok(BranchObjectEntry::LiveInline {
-                size,
-                modified_secs,
-                content_hash,
-                application_metadata,
-                payload: body[meta_end + 4..].to_vec(),
-            })
-        }
         _ => Err(Error::Corruption("unknown branch object tag".into())),
     }
 }
@@ -282,31 +165,6 @@ pub(crate) fn entry_to_object_info(
 ) -> Result<Option<ObjectInfo>> {
     match entry {
         BranchObjectEntry::Deleted => Ok(None),
-        BranchObjectEntry::LiveInline {
-            size,
-            modified_secs,
-            content_hash,
-            application_metadata,
-            ..
-        } => {
-            let hash_bytes = content_hash.unwrap_or_else(|| ChunkId::from_bytes(key.as_bytes()));
-            let info = ObjectInfo::from_file(
-                dataset,
-                key.to_owned(),
-                FileReference {
-                    export_id: [0xB4; 16],
-                    inode: u64::from_be_bytes(model::binary::read_bytes::<8>(&hash_bytes.0[..8])?)
-                        .max(1),
-                    generation: as_of_gen.max(1),
-                    change: 1,
-                },
-                *size,
-                *content_hash,
-                application_metadata.clone(),
-                *modified_secs,
-            )?;
-            Ok(Some(info))
-        }
         BranchObjectEntry::LiveReceipt {
             modified_secs: _,
             application_metadata,
@@ -326,22 +184,6 @@ pub(crate) fn entry_to_object_info(
     }
 }
 
-pub(crate) struct InlineReadBody {
-    pub(crate) object: ObjectInfo,
-    pub(crate) payload: Arc<Vec<u8>>,
-}
-
-impl ReadBody for InlineReadBody {
-    fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
-        let end = offset
-            .checked_add(length)
-            .filter(|&e| e <= self.object.size)
-            .ok_or(Error::InvalidArgument("read exceeds object size".into()))?;
-        output.write_all(&self.payload[offset as usize..end as usize])?;
-        Ok(())
-    }
-}
-
 pub(crate) struct ReceiptReadBody {
     pub(crate) blob: Arc<dyn SyncBlobPort>,
     pub(crate) receipt: PreparedReceipt,
@@ -350,5 +192,106 @@ pub(crate) struct ReceiptReadBody {
 impl ReadBody for ReceiptReadBody {
     fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
         self.blob.read_range(&self.receipt, offset, length, output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{OperationDecision, OperationId};
+    use std::io::Read;
+
+    struct MemoryBlob(Vec<u8>);
+
+    impl BlobPort for MemoryBlob {
+        fn prepare(
+            &self,
+            dataset_id: DatasetId,
+            operation_id: OperationId,
+            input: &mut dyn Read,
+        ) -> Result<PreparedReceipt> {
+            let mut buf = Vec::new();
+            input.read_to_end(&mut buf)?;
+            Ok(PreparedReceipt {
+                dataset_id,
+                operation_id,
+                content_hash: ChunkId::from_bytes(&buf),
+                logical_bytes: buf.len() as u64,
+            })
+        }
+
+        fn read_range(
+            &self,
+            _receipt: &PreparedReceipt,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            let end = offset
+                .checked_add(length)
+                .filter(|&e| e <= self.0.len() as u64)
+                .ok_or_else(|| Error::InvalidArgument("range out of bounds".into()))?;
+            output.write_all(&self.0[offset as usize..end as usize])?;
+            Ok(())
+        }
+
+        fn apply_decision(&self, _decision: &OperationDecision) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rejects_removed_inline_tag_and_round_trips_receipt_entry() {
+        let mut inline_record = Vec::from(BRANCH_OBJ_RECORD_MAGIC.as_slice());
+        inline_record.push(1);
+        inline_record.extend_from_slice(&[0u8; 64]);
+        assert!(matches!(
+            decode_branch_entry(&inline_record),
+            Err(Error::Corruption(_))
+        ));
+
+        assert_eq!(
+            decode_branch_entry(&encode_deleted_entry()).unwrap(),
+            BranchObjectEntry::Deleted
+        );
+
+        let payload = b"receipt-backed-branch-payload";
+        let blob: Arc<dyn SyncBlobPort> = Arc::new(MemoryBlob(payload.to_vec()));
+        let receipt = blob
+            .prepare(
+                DatasetId(7),
+                OperationId(42),
+                &mut std::io::Cursor::new(payload),
+            )
+            .unwrap();
+        let meta_bytes = encode_receipt_entry_meta(Some(1_700_000_000), b"meta-v1").unwrap();
+        let mut encoded = Vec::from(BRANCH_RECEIPT_MAGIC);
+        encoded.extend_from_slice(&receipt.dataset_id.0.to_be_bytes());
+        encoded.extend_from_slice(&receipt.operation_id.0.to_be_bytes());
+        encoded.extend_from_slice(&receipt.content_hash.0);
+        encoded.extend_from_slice(&receipt.logical_bytes.to_be_bytes());
+        encoded.extend_from_slice(&meta_bytes);
+
+        let decoded = decode_branch_entry(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            BranchObjectEntry::LiveReceipt {
+                modified_secs: Some(1_700_000_000),
+                application_metadata: b"meta-v1".to_vec(),
+                receipt: receipt.clone(),
+            }
+        );
+
+        let info = entry_to_object_info(DatasetId(7), "obj/key", 5, &decoded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.size, payload.len() as u64);
+        assert_eq!(info.application_metadata, b"meta-v1");
+
+        let mut out = Vec::new();
+        Box::new(ReceiptReadBody { blob, receipt })
+            .copy(8, 6, &mut out)
+            .unwrap();
+        assert_eq!(out, &payload[8..14]);
     }
 }

@@ -129,11 +129,11 @@ fn append_inline(
     let part = Part {
         key: object_key.clone(),
         bytes: byte_len,
-        sha256: Some(format!(
+        sha256: format!(
             "sha256:{}",
             model::hex::encode(&sha2::Sha256::digest(bytes))
-        )),
-        object_version: Some(model::hex::encode(&uploaded.version.0)),
+        ),
+        object_version: model::hex::encode(&uploaded.version.0),
     };
     let part_bytes = match encoded(&part) {
         Ok(bytes) => bytes,

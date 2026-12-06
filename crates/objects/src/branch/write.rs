@@ -1,7 +1,6 @@
 use super::{BranchedObjectService, resolve_non_main_selector, validate_branch_key};
 use crate::branch_codec::{
-    BranchObjectEntry, MAX_INLINE_BRANCH_OBJECT_BYTES, encode_deleted_entry, encode_inline_entry,
-    encode_receipt_entry_meta, entry_to_object_info,
+    BranchObjectEntry, encode_deleted_entry, encode_receipt_entry_meta, entry_to_object_info,
 };
 use contracts::branch::{BranchId, BranchSelector};
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
@@ -43,48 +42,9 @@ impl BranchedObjectService {
         self.check_condition(dataset, key, condition, sel)?;
         let okey = validate_branch_key(dataset, key)?;
 
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
-        let mut exceed_inline = false;
-        loop {
-            let n = input.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            if buf.len() + n > MAX_INLINE_BRANCH_OBJECT_BYTES {
-                exceed_inline = true;
-                buf.extend_from_slice(&chunk[..n]);
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-
+        let op = self.namespace.allocate_operation(dataset)?;
+        let receipt = self.blob.prepare(dataset, op, input)?;
         let modified = Some(model::time::now_secs());
-        if !exceed_inline {
-            let hash = model::ChunkId::from_bytes(&buf);
-            let size = buf.len() as u64;
-            let encoded =
-                encode_inline_entry(size, modified, Some(hash), application_metadata, &buf)?;
-            view.put(&okey, &encoded)?;
-            let entry = BranchObjectEntry::LiveInline {
-                size,
-                modified_secs: modified,
-                content_hash: Some(hash),
-                application_metadata: application_metadata.to_vec(),
-                payload: buf,
-            };
-            return entry_to_object_info(dataset, key, view.as_of_generation().max(1), &entry)?
-                .ok_or(Error::NotFound);
-        }
-
-        let (Some(blob), Some(ns)) = (&self.blob, &self.namespace) else {
-            return Err(Error::InvalidArgument(
-                "large branch object write requires BlobPort".into(),
-            ));
-        };
-        let op = ns.allocate_operation(dataset)?;
-        let mut reader = std::io::Cursor::new(buf).chain(input);
-        let receipt = blob.prepare(dataset, op, &mut reader)?;
         let meta_hdr = encode_receipt_entry_meta(modified, application_metadata)?;
         view.put_receipt(&okey, &receipt, &meta_hdr)?;
         let entry = BranchObjectEntry::LiveReceipt {

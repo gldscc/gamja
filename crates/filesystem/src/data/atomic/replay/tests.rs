@@ -345,7 +345,9 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
         offset: 0,
         length: fa.size,
     };
-    assert!(is_corrupt(hole_files.pin_file(fa.inode).map(|_| ())));
+    assert!(is_corrupt(
+        hole_files.pin_object("foreign-base").map(|_| ())
+    ));
     assert!(is_corrupt(
         hole_files
             .read_version_base_frames(vreq, &mut NoRead)

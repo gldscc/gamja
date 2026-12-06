@@ -172,6 +172,8 @@ fn build_user_object_router(
     let branched: Arc<dyn ObjectService> = Arc::new(crate::catalog::BranchObjectRouter::new(
         admitted_user,
         owner.raw_store(),
+        owner.pool().blob(),
+        owner.pool().metadata(),
     ));
     Ok(quota.wrap_objects(branched))
 }

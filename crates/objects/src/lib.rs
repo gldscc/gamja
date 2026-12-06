@@ -8,9 +8,8 @@ mod read;
 mod write;
 
 pub use branch::{
-    BranchedObjectService, MAX_INLINE_BRANCH_OBJECT_BYTES, ObjectBranchStore, ObjectBranchView,
-    ScopedBranchObjects, SyncBlobPort, SyncNamespacePort, decode_branch_object_key,
-    encode_branch_object_key, is_main_latest_selector,
+    BranchedObjectService, ObjectBranchStore, ObjectBranchView, SyncBlobPort, SyncNamespacePort,
+    decode_branch_object_key, encode_branch_object_key,
 };
 
 use contracts::{

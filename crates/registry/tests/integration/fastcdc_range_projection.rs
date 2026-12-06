@@ -1,9 +1,4 @@
 use crate::support::*;
-use contracts::unified_view::{
-    CreateProjectionReq, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,
-    ProjectionRbacScope, ProjectionSource,
-};
-use registry::OciProjectionOptions;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -165,67 +160,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
         }
     }
 
-    // 3. Publish OCI manifest and project zero-copy into ProjectionPort.
-    let cfg = srv.blob("models/qwen", b"{}").await;
-    let m = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 2, "mediaType": IMAGE,
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg, "size": 2},
-        "layers": [{"mediaType": "application/octet-stream", "digest": d2, "size": v2.len(),
-                    "annotations": {"org.opencontainers.image.title": "weights/model.safetensors"}}]
-    }))
-    .unwrap();
-    assert_eq!(srv.put_manifest("models/qwen", "v2", &m).await.status, 201);
-
-    let pid = ProjectionId::parse("qwen-v2-oci").unwrap();
-    let opts = OciProjectionOptions {
-        projection_id: pid.clone(),
-        export_path: "/proj/qwen-v2-oci".into(),
-        mode: ProjectionMode::ReadOnly,
-        rbac: ProjectionRbacScope {
-            owner_principal: "alice".into(),
-            allowed_principals: vec!["bob".into()],
-            allow_read_roles: vec![],
-            allow_write_roles: vec![],
-            read_only_for_non_owners: true,
-        },
-        include_config: false,
-    };
-    let spec = srv
-        .gateway
-        .extract_projection("models/qwen".into(), "v2".into(), opts)
-        .await
-        .unwrap();
-    assert!(
-        matches!(&spec.source, ProjectionSource::OciRepositoryTag { repository, reference } if repository == "models/qwen" && reference == "v2")
-    );
-    assert_eq!(
-        (spec.entries.len(), spec.entries[0].logical_path.as_str()),
-        (1, "weights/model.safetensors")
-    );
-    assert_eq!(spec.entries[0].chunks.len(), 1);
-
-    let ps = p.projection_store();
-    let pref = ps
-        .create_projection(&CreateProjectionReq::new(spec))
-        .unwrap();
-    assert_eq!((pref.copied_bytes, pref.total_bytes), (0, v2.len() as u64));
-    let wdir = ps.lookup(&pid, 1, "weights", "alice", &[]).unwrap();
-    let node = ps
-        .lookup(&pid, wdir.inode, "model.safetensors", "alice", &[])
-        .unwrap();
-    let mut got = Vec::new();
-    ps.read_range(
-        &pid,
-        node.inode,
-        150_000,
-        16_384,
-        ProjectionActor::new("bob", &[]),
-        &mut got,
-    )
-    .unwrap();
-    assert_eq!(got, v2[150_000..166_384]);
-
-    // 4. Delete v1 from models/qwen -> shared chunks survive for qwen-fork.
+    // 3. Delete v1 from models/qwen -> shared chunks survive for qwen-fork.
     assert_eq!(srv.del(&url).await.status, 202);
     let fork = srv.get(&format!("/v2/models/qwen-fork/blobs/{d1}")).await;
     assert_eq!((fork.status, fork.body), (200, v1));

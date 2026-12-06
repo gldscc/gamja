@@ -25,7 +25,7 @@ impl BranchedObjectService {
                 "object list limit must be 1..=128".into(),
             ));
         }
-        if prefix.len() > 4096 || prefix.contains('\0') {
+        if prefix.len() > contracts::validation::MAX_OBJECT_KEY_BYTES || prefix.contains('\0') {
             return Err(Error::InvalidArgument(
                 "invalid shared object list bounds".into(),
             ));
