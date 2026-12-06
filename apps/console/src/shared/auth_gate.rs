@@ -4,21 +4,17 @@ use super::error_mapper::{ApiResult, UserApiError};
 use auth::{
     Authority,
     authz::{
-        ActorAuthority, AuthzRequest, CapabilityResult, MAX_CAPABILITIES_BATCH,
-        UpsertNamespaceInput, UpsertRoleInput,
+        ActorAuthority, AuthzRequest, MAX_CAPABILITIES_BATCH, UpsertNamespaceInput, UpsertRoleInput,
     },
+    http::front_door::{CsrfOriginGuard, ParsedAuthorization},
     sts::SigningCredential,
 };
-use bytes::Bytes;
 use contracts::authz::Principal;
-use http::{HeaderMap, Method, Request};
-use http_body_util::{BodyExt, Full};
+use http::{HeaderMap, Method};
 pub(crate) use model::crypto::ct_eq;
 #[cfg(test)]
 pub(crate) use model::pattern::glob_match;
 use model::{Error, Result};
-use serde::Deserialize;
-use std::net::{IpAddr, Ipv4Addr};
 
 const ROOT_ADMIN_TRUST_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
 const ROOT_ADMIN_INLINE_POLICY: &str =
@@ -28,7 +24,6 @@ const ROOT_ADMIN_INLINE_POLICY: &str =
 #[derive(Clone, Debug)]
 pub struct ConsoleHttpAuth {
     pub principal: String,
-    pub public_origin: String,
     pub cookie: String,
     pub csrf_token: String,
     pub signing_access_key: Option<String>,
@@ -53,44 +48,6 @@ pub(crate) fn request_cookie(headers: &HeaderMap, name: &str) -> Option<String> 
         }
     }
     found
-}
-
-pub(crate) fn is_mutation_method(method: &Method) -> bool {
-    !matches!(*method, Method::GET | Method::HEAD)
-}
-
-pub(crate) fn verify_mutation_origin(
-    method: &Method,
-    headers: &HeaderMap,
-    public_origin: &str,
-) -> Result<()> {
-    if is_mutation_method(method) {
-        let origin = headers
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if origin != public_origin {
-            return Err(Error::Unauthorized);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn verify_mutation_csrf(
-    method: &Method,
-    headers: &HeaderMap,
-    expected_csrf: &str,
-) -> Result<()> {
-    if is_mutation_method(method) {
-        let csrf = headers
-            .get("x-csrf-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !ct_eq(csrf.as_bytes(), expected_csrf.as_bytes()) {
-            return Err(Error::Unauthorized);
-        }
-    }
-    Ok(())
 }
 
 /// Idempotently ensure `root` namespace and `Administrator` role exist in `AuthzStore`
@@ -133,14 +90,6 @@ pub async fn ensure_root_admin_role(authority: &Authority) -> Result<()> {
     .map_err(|_| Error::ResourceExhausted("authz seed task failed".into()))?
 }
 
-fn bearer_access_key(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get("authorization")?.to_str().ok()?.trim();
-    raw.strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 /// Authenticate a console HTTP request via either STS Bearer `RoleSession` (`Authorization: Bearer`)
 /// or signed `gamja_session` cookie + Origin/CSRF validation.
 pub async fn authorize_http_caller(
@@ -149,7 +98,8 @@ pub async fn authorize_http_caller(
     headers: &HeaderMap,
     public_origin: &str,
 ) -> Result<ConsoleHttpAuth> {
-    if let Some(access_key) = bearer_access_key(headers) {
+    if let Some(ParsedAuthorization::Bearer(bearer)) = ParsedAuthorization::from_headers(headers)? {
+        let access_key = bearer.expose_secret();
         let sess = authority
             .signing_session(access_key)
             .await?
@@ -176,7 +126,6 @@ pub async fn authorize_http_caller(
             .to_owned();
         return Ok(ConsoleHttpAuth {
             principal: display_principal,
-            public_origin: public_origin.to_owned(),
             cookie: String::new(),
             csrf_token: String::new(),
             signing_access_key: Some(access_key.to_owned()),
@@ -185,24 +134,19 @@ pub async fn authorize_http_caller(
         });
     }
 
-    verify_mutation_origin(method, headers, public_origin)?;
+    let origin_guard = CsrfOriginGuard::new(public_origin)?;
+    origin_guard.verify_mutation_origin(method, headers)?;
     let cookie = request_cookie(headers, "gamja_session").unwrap_or_default();
     let session = authority.user_session(&cookie).await?;
-    verify_mutation_csrf(method, headers, &session.csrf_token)?;
+    CsrfOriginGuard::verify_mutation_csrf(method, headers, &session.csrf_token)?;
     Ok(ConsoleHttpAuth {
         principal: session.principal,
-        public_origin: public_origin.to_owned(),
         cookie,
         csrf_token: session.csrf_token,
         signing_access_key: None,
         signing_credential: None,
         authz_principal: None,
     })
-}
-
-#[derive(Deserialize)]
-struct CapabilitiesEnvelope {
-    results: Vec<CapabilityResult>,
 }
 
 /// Evaluate one `(action, resource)` check through `auth::authz::Authorizer`.
@@ -280,59 +224,19 @@ pub(crate) async fn authorize_batch(
     }
 
     ensure_root_admin_role(authority).await?;
+    let role_arn =
+        (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator");
     let mut allowed = Vec::with_capacity(checks.len());
-    let mut payload = serde_json::Map::new();
-    if caller.principal == "admin" {
-        payload.insert(
-            "role_arn".to_owned(),
-            serde_json::Value::String("arn:gamja:iam::root:role/Administrator".to_owned()),
-        );
-    }
     for chunk in checks.chunks(MAX_CAPABILITIES_BATCH) {
-        let json_checks: Vec<serde_json::Value> = chunk
-            .iter()
-            .map(|(action, resource)| serde_json::json!({ "action": action, "resource": resource }))
-            .collect();
-        payload.insert("checks".to_owned(), serde_json::Value::Array(json_checks));
-        let body = serde_json::to_vec(&serde_json::Value::Object(payload.clone()))
-            .map_err(Error::backend)?;
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri("/auth/v1/authz/capabilities")
-            .header("cookie", format!("gamja_session={}", caller.cookie))
-            .header("origin", &caller.public_origin)
-            .header("x-csrf-token", &caller.csrf_token)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(Error::backend)?;
-        req.headers_mut().insert(
-            http::header::HOST,
-            http::HeaderValue::from_static("127.0.0.1"),
-        );
-        if caller.public_origin.starts_with("https://") {
-            req.headers_mut()
-                .insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
-        }
-        let resp = authority
-            .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST))
-            .await;
-        if resp.status() == http::StatusCode::UNAUTHORIZED {
-            return Err(UserApiError::Core(Error::Unauthorized));
-        }
-        if !resp.status().is_success() {
-            return Err(UserApiError::Core(Error::backend_message(
-                "capabilities evaluation failed",
-            )));
-        }
-        let raw_body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(Error::backend)?
-            .to_bytes();
-        let parsed: CapabilitiesEnvelope =
-            serde_json::from_slice(&raw_body).map_err(Error::backend)?;
-        allowed.extend(parsed.results.into_iter().map(|r| r.decision.is_allow()));
+        let chunk_allowed = authority
+            .evaluate_session_capabilities(
+                &caller.cookie,
+                Some(&caller.csrf_token),
+                role_arn,
+                chunk,
+            )
+            .await?;
+        allowed.extend(chunk_allowed);
     }
     Ok(allowed)
 }

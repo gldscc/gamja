@@ -1,8 +1,8 @@
 //! Policy, Role, Bucket Resource Policy CRUD, bundle resolution, and cursor-paginated listing.
 
 use super::{
-    AuthzStore, MAX_CAS_RETRIES, condition_for, decode_json, encode_json, ns_counts_key,
-    policy_key, resource_s3_key, role_key,
+    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, policy_key,
+    resource_s3_key, role_key,
 };
 use crate::authz::types::{
     ActorAuthority, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord,
@@ -10,6 +10,7 @@ use crate::authz::types::{
     RoleRecord, UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput,
     validate_optional_text,
 };
+use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
 use contracts::{
     StateCondition, StateMutation,
     authz::{
@@ -40,78 +41,76 @@ impl AuthzStore {
         let ckey = ns_counts_key(&input.namespace);
         let now = now_secs();
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let existing =
-                self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz policy CAS contention",
+            || {
+                let existing =
+                    self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
-            if let Some((mut prev, prev_raw)) = existing {
-                prev.description = input.description.clone();
-                prev.policy_json = input.policy_json.clone();
-                prev.version = prev.version.saturating_add(1);
-                prev.updated_at = now;
-                let changes = [
-                    StateMutation {
-                        key: pkey.clone(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                        value: Some(encode_json(&prev)?),
-                    },
-                    epoch_mut,
-                ];
-                match self.authz.apply(&changes) {
-                    Ok(()) => return Ok((prev, next_epoch)),
-                    Err(Error::Conflict(_)) => continue,
-                    Err(err) => return Err(err),
+                if let Some((mut prev, prev_raw)) = existing {
+                    prev.description = input.description.clone();
+                    prev.policy_json = input.policy_json.clone();
+                    prev.version = prev.version.saturating_add(1);
+                    prev.updated_at = now;
+                    return Ok(CasStep::Apply {
+                        changes: vec![
+                            StateMutation {
+                                key: pkey.clone(),
+                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                value: Some(encode_json(&prev)?),
+                            },
+                            epoch_mut,
+                        ],
+                        output: (prev, next_epoch),
+                    });
                 }
-            }
 
-            let Some((mut counts, counts_raw)) =
-                self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            if self.quotas.max_policies_per_namespace > 0
-                && counts.policies >= self.quotas.max_policies_per_namespace
-            {
-                return Err(Error::ResourceExhausted(
-                    "authz policy quota exceeded for namespace".into(),
-                ));
-            }
-            counts.policies = counts
-                .policies
-                .checked_add(1)
-                .ok_or_else(|| Error::Corruption("policy counter overflow".into()))?;
-            let record = ManagedPolicyRecord {
-                namespace: input.namespace.clone(),
-                name: input.name.clone(),
-                description: input.description.clone(),
-                policy_json: input.policy_json.clone(),
-                version: 1,
-                created_at: now,
-                updated_at: now,
-            };
-            let changes = [
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    value: Some(encode_json(&counts)?),
-                },
-                StateMutation {
-                    key: pkey.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(encode_json(&record)?),
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok((record, next_epoch)),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz policy CAS contention".into(),
-        ))
+                let Some((mut counts, counts_raw)) =
+                    self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                if self.quotas.max_policies_per_namespace > 0
+                    && counts.policies >= self.quotas.max_policies_per_namespace
+                {
+                    return Err(Error::ResourceExhausted(
+                        "authz policy quota exceeded for namespace".into(),
+                    ));
+                }
+                counts.policies = counts
+                    .policies
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corruption("policy counter overflow".into()))?;
+                let record = ManagedPolicyRecord {
+                    namespace: input.namespace.clone(),
+                    name: input.name.clone(),
+                    description: input.description.clone(),
+                    policy_json: input.policy_json.clone(),
+                    version: 1,
+                    created_at: now,
+                    updated_at: now,
+                };
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            value: Some(encode_json(&counts)?),
+                        },
+                        StateMutation {
+                            key: pkey.clone(),
+                            condition: StateCondition::Missing,
+                            value: Some(encode_json(&record)?),
+                        },
+                        epoch_mut,
+                    ],
+                    output: (record, next_epoch),
+                })
+            },
+        )
     }
 
     pub fn get_policy(&self, ns: &str, name: &str) -> Result<Option<ManagedPolicyRecord>> {
@@ -129,42 +128,42 @@ impl AuthzStore {
         let pkey = policy_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let Some((_, raw)) =
-                self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            let (mut counts, counts_raw) = self
-                .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
-                .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
-            counts.policies = counts
-                .policies
-                .checked_sub(1)
-                .ok_or_else(|| Error::Corruption("policy counter underflow".into()))?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
-            let changes = [
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    value: Some(encode_json(&counts)?),
-                },
-                StateMutation {
-                    key: pkey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                    value: None,
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok(next_epoch),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz policy delete contention".into(),
-        ))
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz policy delete contention",
+            || {
+                let Some((_, raw)) =
+                    self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                let (mut counts, counts_raw) = self
+                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
+                counts.policies = counts
+                    .policies
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::Corruption("policy counter underflow".into()))?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            value: Some(encode_json(&counts)?),
+                        },
+                        StateMutation {
+                            key: pkey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                            value: None,
+                        },
+                        epoch_mut,
+                    ],
+                    output: next_epoch,
+                })
+            },
+        )
     }
 
     fn validate_and_normalize_role_refs(
@@ -254,85 +253,85 @@ impl AuthzStore {
         let ckey = ns_counts_key(&input.namespace);
         let now = now_secs();
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let existing = self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz role CAS contention",
+            || {
+                let existing = self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
-            if let Some((mut prev, prev_raw)) = existing {
-                prev.description = input.description.clone();
-                prev.trust_policy_json = input.trust_policy_json.clone();
-                prev.attached_policies = attached_policies.clone();
-                prev.inline_policy_json = input.inline_policy_json.clone();
-                prev.permission_boundary = permission_boundary.clone();
-                prev.max_session_secs = input.max_session_secs;
-                prev.allow_console_admin = input.allow_console_admin;
-                prev.enabled = input.enabled;
-                prev.updated_at = now;
-                let changes = [
-                    StateMutation {
-                        key: rkey.clone(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                        value: Some(encode_json(&prev)?),
-                    },
-                    epoch_mut,
-                ];
-                match self.authz.apply(&changes) {
-                    Ok(()) => return Ok((prev, next_epoch)),
-                    Err(Error::Conflict(_)) => continue,
-                    Err(err) => return Err(err),
+                if let Some((mut prev, prev_raw)) = existing {
+                    prev.description = input.description.clone();
+                    prev.trust_policy_json = input.trust_policy_json.clone();
+                    prev.attached_policies = attached_policies.clone();
+                    prev.inline_policy_json = input.inline_policy_json.clone();
+                    prev.permission_boundary = permission_boundary.clone();
+                    prev.max_session_secs = input.max_session_secs;
+                    prev.allow_console_admin = input.allow_console_admin;
+                    prev.enabled = input.enabled;
+                    prev.updated_at = now;
+                    return Ok(CasStep::Apply {
+                        changes: vec![
+                            StateMutation {
+                                key: rkey.clone(),
+                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                value: Some(encode_json(&prev)?),
+                            },
+                            epoch_mut,
+                        ],
+                        output: (prev, next_epoch),
+                    });
                 }
-            }
 
-            let Some((mut counts, counts_raw)) =
-                self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            if self.quotas.max_roles_per_namespace > 0
-                && counts.roles >= self.quotas.max_roles_per_namespace
-            {
-                return Err(Error::ResourceExhausted(
-                    "authz role quota exceeded for namespace".into(),
-                ));
-            }
-            counts.roles = counts
-                .roles
-                .checked_add(1)
-                .ok_or_else(|| Error::Corruption("role counter overflow".into()))?;
-            let record = RoleRecord {
-                namespace: input.namespace.clone(),
-                name: input.name.clone(),
-                description: input.description.clone(),
-                trust_policy_json: input.trust_policy_json.clone(),
-                attached_policies: attached_policies.clone(),
-                inline_policy_json: input.inline_policy_json.clone(),
-                permission_boundary: permission_boundary.clone(),
-                max_session_secs: input.max_session_secs,
-                allow_console_admin: input.allow_console_admin,
-                enabled: input.enabled,
-                created_at: now,
-                updated_at: now,
-            };
-            let changes = [
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    value: Some(encode_json(&counts)?),
-                },
-                StateMutation {
-                    key: rkey.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(encode_json(&record)?),
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok((record, next_epoch)),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted("authz role CAS contention".into()))
+                let Some((mut counts, counts_raw)) =
+                    self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                if self.quotas.max_roles_per_namespace > 0
+                    && counts.roles >= self.quotas.max_roles_per_namespace
+                {
+                    return Err(Error::ResourceExhausted(
+                        "authz role quota exceeded for namespace".into(),
+                    ));
+                }
+                counts.roles = counts
+                    .roles
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corruption("role counter overflow".into()))?;
+                let record = RoleRecord {
+                    namespace: input.namespace.clone(),
+                    name: input.name.clone(),
+                    description: input.description.clone(),
+                    trust_policy_json: input.trust_policy_json.clone(),
+                    attached_policies: attached_policies.clone(),
+                    inline_policy_json: input.inline_policy_json.clone(),
+                    permission_boundary: permission_boundary.clone(),
+                    max_session_secs: input.max_session_secs,
+                    allow_console_admin: input.allow_console_admin,
+                    enabled: input.enabled,
+                    created_at: now,
+                    updated_at: now,
+                };
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            value: Some(encode_json(&counts)?),
+                        },
+                        StateMutation {
+                            key: rkey.clone(),
+                            condition: StateCondition::Missing,
+                            value: Some(encode_json(&record)?),
+                        },
+                        epoch_mut,
+                    ],
+                    output: (record, next_epoch),
+                })
+            },
+        )
     }
 
     pub fn get_role(&self, ns: &str, name: &str) -> Result<Option<RoleRecord>> {
@@ -356,42 +355,42 @@ impl AuthzStore {
         let rkey = role_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        for _ in 0..MAX_CAS_RETRIES {
-            let Some((_, raw)) =
-                self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            let (mut counts, counts_raw) = self
-                .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
-                .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
-            counts.roles = counts
-                .roles
-                .checked_sub(1)
-                .ok_or_else(|| Error::Corruption("role counter underflow".into()))?;
-            let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
-            let changes = [
-                StateMutation {
-                    key: ckey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                    value: Some(encode_json(&counts)?),
-                },
-                StateMutation {
-                    key: rkey.clone(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                    value: None,
-                },
-                epoch_mut,
-            ];
-            match self.authz.apply(&changes) {
-                Ok(()) => return Ok(next_epoch),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz role delete contention".into(),
-        ))
+        cas_mutate(
+            self.authz.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz role delete contention",
+            || {
+                let Some((_, raw)) =
+                    self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                let (mut counts, counts_raw) = self
+                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
+                counts.roles = counts
+                    .roles
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::Corruption("role counter underflow".into()))?;
+                let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
+                Ok(CasStep::Apply {
+                    changes: vec![
+                        StateMutation {
+                            key: ckey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            value: Some(encode_json(&counts)?),
+                        },
+                        StateMutation {
+                            key: rkey.clone(),
+                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                            value: None,
+                        },
+                        epoch_mut,
+                    ],
+                    output: next_epoch,
+                })
+            },
+        )
     }
 
     /// Create or update an S3 bucket resource policy (`authz-resource/v1/s3/<bucket>`).
@@ -414,26 +413,26 @@ impl AuthzStore {
             updated_at: now_secs(),
         };
         let encoded = encode_json(&record)?;
-        for _ in 0..MAX_CAS_RETRIES {
-            let existing =
-                self.load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?;
-            let condition = condition_for(existing.as_ref().map(|(_, r)| r));
-            match self.resources.apply(&[StateMutation {
-                key: rkey.clone(),
-                condition,
-                value: Some(encoded.clone()),
-            }]) {
-                Ok(()) => {
-                    let epoch = self.bump_epoch_alone()?;
-                    return Ok((record, epoch));
-                }
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz resource policy CAS contention".into(),
-        ))
+        cas_mutate(
+            self.resources.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz resource policy CAS contention",
+            || {
+                let existing = self
+                    .load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?;
+                let condition = condition_for(existing.as_ref().map(|(_, r)| r));
+                Ok(CasStep::Apply {
+                    changes: vec![StateMutation {
+                        key: rkey.clone(),
+                        condition,
+                        value: Some(encoded.clone()),
+                    }],
+                    output: (),
+                })
+            },
+        )?;
+        let epoch = self.bump_epoch_alone()?;
+        Ok((record, epoch))
     }
 
     pub fn get_resource_policy(&self, bucket: &str) -> Result<Option<ResourcePolicyRecord>> {
@@ -447,28 +446,30 @@ impl AuthzStore {
     pub fn delete_resource_policy(&self, actor: &ActorAuthority, bucket: &str) -> Result<u64> {
         validate_bucket_name(bucket)?;
         let rkey = resource_s3_key(bucket);
-        for _ in 0..MAX_CAS_RETRIES {
-            let Some((existing, raw)) =
-                self.load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?
-            else {
-                return Err(Error::NotFound);
-            };
-            if !actor.can_mutate_namespace(&existing.authoring_namespace) {
-                return Err(Error::Unauthorized);
-            }
-            match self.resources.apply(&[StateMutation {
-                key: rkey.clone(),
-                condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                value: None,
-            }]) {
-                Ok(()) => return self.bump_epoch_alone(),
-                Err(Error::Conflict(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "authz resource policy delete contention".into(),
-        ))
+        cas_mutate(
+            self.resources.as_ref(),
+            DEFAULT_CAS_RETRIES,
+            "authz resource policy delete contention",
+            || {
+                let Some((existing, raw)) = self
+                    .load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?
+                else {
+                    return Err(Error::NotFound);
+                };
+                if !actor.can_mutate_namespace(&existing.authoring_namespace) {
+                    return Err(Error::Unauthorized);
+                }
+                Ok(CasStep::Apply {
+                    changes: vec![StateMutation {
+                        key: rkey.clone(),
+                        condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                        value: None,
+                    }],
+                    output: (),
+                })
+            },
+        )?;
+        self.bump_epoch_alone()
     }
 
     /// Resolve a role and all attached policies, permission boundary, and authoring namespace boundaries.

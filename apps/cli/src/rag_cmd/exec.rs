@@ -1,4 +1,4 @@
-//! Execution backends (Console HTTP and local offline `volume::Store`) for `gamja rag ...`.
+//! Execution backends (Console HTTP and offline `Pool`) for `gamja rag ...`.
 
 use super::parse::{ParsedRagCommand, RagAction};
 use crate::branch::http::{CliTarget, encode_query_component};
@@ -8,9 +8,10 @@ use contracts::auto_rag::{
     codec::{decode_dlq_record, decode_policy, decode_stats, encode_policy, encode_stats},
 };
 use model::{Error, Result, time::now_ms};
+use pool::PoolStorageAccess;
 use serde_json::json;
 use std::time::Duration;
-use volume::{Snapshot, Store, extent::ExtentRef, tree::MAX_SCAN};
+use volume::{Snapshot, extent::ExtentRef, tree::MAX_SCAN};
 
 const INLINE_TAG: u8 = 0;
 const EXTENT_TAG: u8 = 1;
@@ -18,14 +19,14 @@ const EXTENT_TAG: u8 = 1;
 pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
     match (cmd.backend.open_rag_backend()?, cmd.action) {
-        (CliTarget::Local(store), RagAction::Create(req)) => {
-            format.present(&local_upsert_policy(&store, *req)?)
+        (CliTarget::Local(pool), RagAction::Create(req)) => {
+            format.present(&local_upsert_policy(pool.pool(), *req)?)
         }
         (CliTarget::Console(ep), RagAction::Create(req)) => {
             format.present(&ep.post("/create", &req)?)
         }
-        (CliTarget::Local(store), RagAction::List { bucket }) => {
-            let mut policies = local_list_statuses(&store)?;
+        (CliTarget::Local(pool), RagAction::List { bucket }) => {
+            let mut policies = local_list_statuses(pool.pool())?;
             if let Some(b) = bucket.as_deref() {
                 policies.retain(|p| p.policy.source_bucket == b);
             }
@@ -38,14 +39,14 @@ pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
             };
             format.present(&ep.get(&suffix)?)
         }
-        (CliTarget::Local(store), RagAction::Status { policy_id }) => {
-            format.present(&local_get_status(&store, &policy_id)?)
+        (CliTarget::Local(pool), RagAction::Status { policy_id }) => {
+            format.present(&local_get_status(pool.pool(), &policy_id)?)
         }
         (CliTarget::Console(ep), RagAction::Status { policy_id }) => {
             format.present(&ep.get(&format!("/{}", encode_query_component(&policy_id)))?)
         }
-        (CliTarget::Local(store), RagAction::Delete { policy_id }) => {
-            local_delete_policy(&store, &policy_id)?;
+        (CliTarget::Local(pool), RagAction::Delete { policy_id }) => {
+            local_delete_policy(pool.pool(), &policy_id)?;
             format.present(&json!({
                 "deleted": true,
                 "policy_id": policy_id,
@@ -132,7 +133,10 @@ fn build_status_reply(snap: &Snapshot, policy: AutoRagPolicy) -> Result<AutoRagS
     })
 }
 
-fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
+fn local_upsert_policy(
+    store: &dyn PoolStorageAccess,
+    req: CreateAutoRagPolicyReq,
+) -> Result<AutoRagStatusReply> {
     let policy = req.into_policy(now_ms())?;
     let p_key = policy_key(&policy.policy_id);
     let s_key = stats_key(&policy.policy_id);
@@ -142,7 +146,7 @@ fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<Aut
         ..AutoRagStats::default()
     };
     let s_bytes = encode_stats(&init_stats)?;
-    store.transaction_wait(Duration::from_secs(10), |tx| {
+    store.write_tx_wait(Duration::from_secs(10), &mut |tx| {
         tx.put(&p_key, &p_bytes)?;
         if tx.get(&s_key)?.is_none() {
             tx.put(&s_key, &s_bytes)?;
@@ -152,14 +156,14 @@ fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<Aut
     local_get_status(store, &policy.policy_id)
 }
 
-fn local_get_status(store: &Store, policy_id: &str) -> Result<AutoRagStatusReply> {
+fn local_get_status(store: &dyn PoolStorageAccess, policy_id: &str) -> Result<AutoRagStatusReply> {
     let snap = store.snapshot()?;
     let raw_pol = snap.get(&policy_key(policy_id))?.ok_or(Error::NotFound)?;
     let policy = decode_policy(&raw_pol)?;
     build_status_reply(&snap, policy)
 }
 
-fn local_list_statuses(store: &Store) -> Result<Vec<AutoRagStatusReply>> {
+fn local_list_statuses(store: &dyn PoolStorageAccess) -> Result<Vec<AutoRagStatusReply>> {
     let snap = store.snapshot()?;
     let policy_rows = scan_prefix(&snap, AUTO_RAG_POLICY_PREFIX)?;
     let mut out = Vec::with_capacity(policy_rows.len());
@@ -170,7 +174,7 @@ fn local_list_statuses(store: &Store) -> Result<Vec<AutoRagStatusReply>> {
     Ok(out)
 }
 
-fn local_delete_policy(store: &Store, policy_id: &str) -> Result<()> {
+fn local_delete_policy(store: &dyn PoolStorageAccess, policy_id: &str) -> Result<()> {
     let snap = store.snapshot()?;
     let p_key = policy_key(policy_id);
     if snap.get(&p_key)?.is_none() {
@@ -186,7 +190,7 @@ fn local_delete_policy(store: &Store, policy_id: &str) -> Result<()> {
         }
     }
     drop(snap);
-    store.transaction_wait(Duration::from_secs(10), |tx| {
+    store.write_tx_wait(Duration::from_secs(10), &mut |tx| {
         for k in &keys_to_del {
             tx.delete(k)?;
         }
@@ -201,15 +205,13 @@ mod tests {
         AutoRagEventKind, AutoRagObjectEvent,
         codec::{AutoRagDlqRecord, encode_dlq_record},
     };
-    use volume::{Limits, device::Group};
+    use pool::Pool;
+    use volume::Limits;
 
     #[test]
     fn local_rag_store_roundtrips_binary_records_and_rejects_legacy_json() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Store::new(
-            Group::create_image(dir.path().join("rag-cli.img"), 64 << 20)?,
-            Limits::default(),
-        )?;
+        let pool = Pool::create_image(dir.path().join("rag-cli.img"), 64 << 20, Limits::default())?;
         let req = CreateAutoRagPolicyReq {
             policy_id: "cli-pol".into(),
             source_bucket: "docs".into(),
@@ -224,7 +226,7 @@ mod tests {
             max_object_bytes: 1024 * 1024,
             enabled: true,
         };
-        let status = local_upsert_policy(&store, req)?;
+        let status = local_upsert_policy(&pool, req)?;
         assert_eq!(status.policy.policy_id, "cli-pol");
         assert!(status.dlq_entries.is_empty());
 
@@ -254,17 +256,19 @@ mod tests {
         let mut tagged = vec![INLINE_TAG];
         tagged.extend_from_slice(&encode_dlq_record(&dlq_rec)?);
         let d_key = [AUTO_RAG_DLQ_PREFIX, b"cli-pol/dlq-1"].concat();
-        store.transaction(|tx| tx.put(&d_key, &tagged))?;
+        pool.write_tx_wait(Duration::from_secs(10), &mut |tx| tx.put(&d_key, &tagged))?;
 
-        let fetched = local_get_status(&store, "cli-pol")?;
+        let fetched = local_get_status(&pool, "cli-pol")?;
         assert_eq!(fetched.dlq_entries, vec![dlq_rec.entry]);
-        assert_eq!(local_list_statuses(&store)?.len(), 1);
+        assert_eq!(local_list_statuses(&pool)?.len(), 1);
 
         // Overwrite policy with legacy JSON and confirm fail-closed rejection.
         let legacy_json = serde_json::to_vec(&fetched.policy).unwrap();
-        store.transaction(|tx| tx.put(&policy_key("cli-pol"), &legacy_json))?;
+        pool.write_tx_wait(Duration::from_secs(10), &mut |tx| {
+            tx.put(&policy_key("cli-pol"), &legacy_json)
+        })?;
         assert!(matches!(
-            local_get_status(&store, "cli-pol"),
+            local_get_status(&pool, "cli-pol"),
             Err(Error::Corruption(_))
         ));
         Ok(())

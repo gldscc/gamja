@@ -1,9 +1,11 @@
 //! Thin CLI HTTP/1.1 + SSE client backed by `transport::http_client`.
 
+use contracts::{SecretString, secret::REDACTED};
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    fmt,
     io::{BufRead, BufReader},
     sync::OnceLock,
     time::Duration,
@@ -83,10 +85,189 @@ pub fn http_post_json<T: Serialize>(
     http_request("POST", url, &headers, &bytes, timeout)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ConsoleSession {
     pub cookie: Option<String>,
     pub csrf_token: Option<String>,
+}
+
+impl fmt::Debug for ConsoleSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsoleSession")
+            .field("cookie", &self.cookie.as_ref().map(|_| REDACTED))
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+/// Unified HTTP/1.1 CLI session client reusing `transport::http_client::HttpClient`
+/// with automatic `Origin`, `Cookie`, `X-CSRF-Token`, and Bearer token injection.
+#[derive(Clone)]
+pub struct CliSessionClient {
+    origin: String,
+    session: ConsoleSession,
+    bearer_token: Option<SecretString>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for CliSessionClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliSessionClient")
+            .field("origin", &self.origin)
+            .field("session", &self.session)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| REDACTED),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// Builder for [`CliSessionClient`], normalizing origin URL and performing optional login.
+#[derive(Clone)]
+pub struct CliSessionClientBuilder {
+    base_url: String,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
+    username: Option<String>,
+    password: Option<SecretString>,
+    bearer_token: Option<SecretString>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for CliSessionClientBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliSessionClientBuilder")
+            .field("base_url", &self.base_url)
+            .field("cookie", &self.cookie.as_ref().map(|_| REDACTED))
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| REDACTED))
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| REDACTED))
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| REDACTED),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+impl CliSessionClientBuilder {
+    pub fn cookie(mut self, cookie: Option<String>) -> Self {
+        self.cookie = cookie;
+        self
+    }
+
+    pub fn csrf_token(mut self, csrf: Option<String>) -> Self {
+        self.csrf_token = csrf;
+        self
+    }
+
+    pub fn username(mut self, username: Option<String>) -> Self {
+        self.username = username;
+        self
+    }
+
+    pub fn password(mut self, password: Option<SecretString>) -> Self {
+        self.password = password;
+        self
+    }
+
+    pub fn bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token.map(SecretString::new);
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn build(self) -> Result<CliSessionClient> {
+        let origin = origin_of(&self.base_url)?;
+        let mut cookie = self.cookie;
+        let mut csrf_token = self.csrf_token;
+        if cookie.is_none()
+            && self.bearer_token.is_none()
+            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_ref())
+        {
+            let sess = console_login(&origin, u, p.expose_secret(), self.timeout)?;
+            cookie = sess.cookie;
+            if csrf_token.is_none() {
+                csrf_token = sess.csrf_token;
+            }
+        }
+        Ok(CliSessionClient {
+            origin,
+            session: ConsoleSession { cookie, csrf_token },
+            bearer_token: self.bearer_token,
+            timeout: self.timeout,
+        })
+    }
+}
+
+impl CliSessionClient {
+    pub fn builder(base_url: impl Into<String>) -> CliSessionClientBuilder {
+        CliSessionClientBuilder {
+            base_url: base_url.into(),
+            cookie: None,
+            csrf_token: None,
+            username: None,
+            password: None,
+            bearer_token: None,
+            timeout: Duration::from_secs(15),
+        }
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn get(&self, path: &str) -> Result<HttpResponse> {
+        self.send_raw("GET", path, &[], false)
+    }
+
+    pub fn post_json<T: Serialize>(&self, path: &str, payload: &T) -> Result<HttpResponse> {
+        let bytes = serde_json::to_vec(payload).map_err(Error::backend)?;
+        self.send_raw("POST", path, &bytes, true)
+    }
+
+    pub fn put_json<T: Serialize>(&self, path: &str, payload: &T) -> Result<HttpResponse> {
+        let bytes = serde_json::to_vec(payload).map_err(Error::backend)?;
+        self.send_raw("PUT", path, &bytes, true)
+    }
+
+    fn send_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        json_content_type: bool,
+    ) -> Result<HttpResponse> {
+        let url = format!("{}{path}", self.origin);
+        let auth_hdr = self
+            .bearer_token
+            .as_ref()
+            .map(|t| format!("Bearer {}", t.expose_secret()));
+        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(5);
+        if json_content_type {
+            headers.push(("Content-Type", "application/json"));
+        }
+        if !matches!(method, "GET" | "HEAD") {
+            headers.push(("Origin", &self.origin));
+        }
+        if let Some(auth) = auth_hdr.as_deref() {
+            headers.push(("Authorization", auth));
+        }
+        if let Some(c) = self.session.cookie.as_deref() {
+            headers.push(("Cookie", c));
+        }
+        if let Some(t) = self.session.csrf_token.as_deref() {
+            headers.push(("X-CSRF-Token", t));
+        }
+        http_request(method, &url, &headers, body, self.timeout)
+    }
 }
 
 pub fn console_login(
@@ -255,6 +436,39 @@ mod tests {
             err.message(),
             Some(format!("HTTP response exceeds {MAX_HTTP_BODY_BYTES} byte limit").as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_session_client_redacts_secrets_and_injects_headers() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(raw.contains("origin: http://"));
+                assert!(raw.contains("cookie: gamja_session=sess-secret"));
+                assert!(raw.contains("x-csrf-token: csrf-secret"));
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let client = CliSessionClient::builder(format!("http://{addr}/ignored"))
+            .cookie(Some("gamja_session=sess-secret".into()))
+            .csrf_token(Some("csrf-secret".into()))
+            .bearer_token(Some("bearer-secret".into()))
+            .build()?;
+        let dbg = format!("{client:?}");
+        assert!(dbg.contains(REDACTED));
+        assert!(!dbg.contains("sess-secret"));
+        assert!(!dbg.contains("csrf-secret"));
+        assert!(!dbg.contains("bearer-secret"));
+
+        let resp = client.post_json("/test", &serde_json::json!({ "ok": true }))?;
+        assert_eq!(resp.status, 200);
+        srv.join().expect("server thread");
         Ok(())
     }
 }

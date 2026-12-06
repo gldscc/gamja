@@ -1,17 +1,14 @@
 //! OCI Registry Role-First JWT / WebIdentity entry and `auth::authz::Authorizer` enforcement.
 
 use crate::config::RegistryGatewayConfig;
-use auth::sts::AssumeWebIdentityParams;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+use auth::{
+    http::front_door::{ParsedAuthorization, TrustedProxy},
+    sts::AssumeWebIdentityParams,
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::{authz::Principal, registry::RegistryRole};
 use gateway_kit::security::SecuritySyncTracker;
-use http::{
-    HeaderMap,
-    header::{AUTHORIZATION, HOST},
-};
+use http::HeaderMap;
 use model::{
     Error, Result,
     cache::ShardedTtlClockCache,
@@ -41,8 +38,7 @@ pub struct IdentityAuthorizer {
     role_claim: String,
     host: String,
     default_port: u16,
-    proxy_ips: Vec<IpAddr>,
-    proxy_networks: Vec<ipnet::IpNet>,
+    proxy: TrustedProxy,
     insecure_loopback: bool,
     sync_tracker: Arc<SecuritySyncTracker>,
     session_cache: ShardedTtlClockCache<model::ChunkId, CachedRoleSession>,
@@ -61,17 +57,19 @@ impl IdentityAuthorizer {
             role_claim: config.authz.role_claim.clone(),
             host: origin[url::Position::BeforeHost..url::Position::AfterPort].to_owned(),
             default_port: if origin.scheme() == "https" { 443 } else { 80 },
-            proxy_ips: config.origin.trusted_proxy_ips.clone(),
-            proxy_networks: config
-                .origin
-                .trusted_proxy_cidrs
-                .iter()
-                .map(|cidr| {
-                    cidr.parse().map_err(|_| {
-                        Error::InvalidArgument("invalid registry proxy network".into())
+            proxy: TrustedProxy::new(
+                config.origin.trusted_proxy_ips.clone(),
+                config
+                    .origin
+                    .trusted_proxy_cidrs
+                    .iter()
+                    .map(|cidr| {
+                        cidr.parse().map_err(|_| {
+                            Error::InvalidArgument("invalid registry proxy network".into())
+                        })
                     })
-                })
-                .collect::<Result<_>>()?,
+                    .collect::<Result<_>>()?,
+            ),
             insecure_loopback: config.origin.allow_insecure_loopback
                 && config.base.bind.ip().is_loopback(),
             sync_tracker,
@@ -83,13 +81,11 @@ impl IdentityAuthorizer {
     }
 
     fn transport(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
-        let trusted = self.proxy_ips.contains(&peer)
-            || self.proxy_networks.iter().any(|net| net.contains(&peer));
-        verify_transport(
+        self.proxy.verify_host_and_transport(
+            peer,
             &self.host,
             self.default_port,
-            trusted,
-            self.insecure_loopback && peer.is_loopback(),
+            self.insecure_loopback,
             headers,
         )
     }
@@ -163,114 +159,34 @@ impl IdentityAuthorizer {
     }
 }
 
-fn verify_transport(
-    expected_host: &str,
-    default_port: u16,
-    trusted: bool,
-    insecure_loopback: bool,
-    headers: &HeaderMap,
-) -> Result<bool> {
-    let host = single(headers, HOST.as_str())
-        .ok_or(Error::InvalidArgument("registry Host is required".into()))?;
-    if !matches!(
-        (host_port(host, default_port), host_port(expected_host, default_port)),
-        (Some(actual), Some(expected)) if actual == expected
-    ) {
-        return Err(Error::InvalidArgument(
-            "registry Host does not match public origin".into(),
-        ));
-    }
-    let https = if trusted {
-        single(headers, "x-forwarded-proto") == Some("https")
-    } else {
-        insecure_loopback && !headers.contains_key("x-forwarded-proto")
-    };
-    if !https {
-        return Err(Error::InvalidArgument(
-            "registry credentials require a trusted HTTPS transport".into(),
-        ));
-    }
-    Ok(trusted && single(headers, "x-forwarded-proto") == Some("https"))
-}
-
-fn host_port(value: &str, default_port: u16) -> Option<(String, u16)> {
-    if value.len() > 2048 || value.contains('@') {
-        return None;
-    }
-    let authority = value.parse::<http::uri::Authority>().ok()?;
-    let raw_host = authority.host();
-    if raw_host.is_empty() {
-        return None;
-    }
-    let suffix = value.strip_prefix(raw_host)?;
-    let port = if suffix.is_empty() {
-        default_port
-    } else {
-        let digits = suffix.strip_prefix(':')?;
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse::<u16>().ok()?
-    };
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    let host = host
-        .parse::<IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string());
-    Some((host, port))
-}
-
-fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        None
-    } else {
-        Some(value)
-    }
-}
-
 fn extract_credentials(headers: &HeaderMap) -> Option<(Option<String>, Zeroizing<String>)> {
-    let value = single(headers, AUTHORIZATION.as_str())?;
-    if value.len() > 24 * 1024 {
-        return None;
-    }
-    let value = value.trim_matches([' ', '\t']);
-    let (scheme, credential) = value.split_once(' ')?;
-    let credential = credential.trim_start_matches(' ');
-    if credential.is_empty() || credential.contains(char::is_whitespace) {
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("bearer") {
-        if credential.len() > 16 * 1024 {
-            return None;
+    match ParsedAuthorization::from_headers(headers).ok()?? {
+        ParsedAuthorization::Bearer(tok) => {
+            let secret = tok.expose_secret();
+            if secret.len() > 16 * 1024 {
+                return None;
+            }
+            Some((None, Zeroizing::new(secret.to_owned())))
         }
-        return Some((None, Zeroizing::new(credential.into())));
+        ParsedAuthorization::Basic(creds) => {
+            let jwt = creds.password.expose_secret();
+            let alias = creds.username.as_str();
+            if alias.len() > 256
+                || !alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-:/".contains(&b))
+                || jwt.len() > 16 * 1024
+            {
+                return None;
+            }
+            let role_hint = if matches!(alias, "bearer" | "_jwt") {
+                None
+            } else {
+                Some(creds.username)
+            };
+            Some((role_hint, Zeroizing::new(jwt.to_owned())))
+        }
     }
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = Zeroizing::new(STANDARD.decode(credential).ok()?);
-    let decoded = std::str::from_utf8(&decoded).ok()?;
-    let (alias, jwt) = decoded.split_once(':')?;
-    if alias.is_empty()
-        || alias.len() > 256
-        || !alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-:/".contains(&b))
-        || jwt.is_empty()
-        || jwt.len() > 16 * 1024
-    {
-        return None;
-    }
-    let role_hint = if matches!(alias, "bearer" | "_jwt") {
-        None
-    } else {
-        Some(alias.into())
-    };
-    Some((role_hint, Zeroizing::new(jwt.into())))
 }
 
 fn untrusted_jwt_role_hints(jwt: &str, role_claim: &str) -> (Option<String>, Option<String>) {
@@ -404,7 +320,7 @@ impl Authorizer for IdentityAuthorizer {
             }
             let (iam_action, resource) = iam_action_and_resource(action, repository);
             let mut req = auth::authz::AuthzRequest::new(iam_action, &resource);
-            req.source_ip = Some(peer);
+            req.source_ip = Some(self.proxy.client_ip(peer, headers));
             req.secure_transport = Some(secure_proxy);
             let decision = self
                 .authority

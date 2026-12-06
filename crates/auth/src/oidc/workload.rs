@@ -46,17 +46,27 @@ impl WorkloadOidcConfig {
 
     /// Convert back to the canonical `contracts::ops::WorkloadOidcIssuerConfig` DTO.
     pub fn to_contract(&self) -> WorkloadOidcIssuerConfig {
+        let Self {
+            name,
+            issuer,
+            audiences,
+            allowed_algorithms,
+            jwks_uri_override,
+            approved_endpoint_origins: _,
+            cache_ttl: _,
+            refresh_cooldown: _,
+            enabled,
+        } = self;
         WorkloadOidcIssuerConfig {
-            name: self.name.clone(),
-            issuer_url: self.issuer.clone(),
-            audiences: self.audiences.clone(),
-            allowed_algorithms: self
-                .allowed_algorithms
+            name: name.clone(),
+            issuer_url: issuer.clone(),
+            audiences: audiences.clone(),
+            allowed_algorithms: allowed_algorithms
                 .iter()
                 .filter_map(|alg| algorithm_name(*alg).map(str::to_owned))
                 .collect(),
-            jwks_uri_override: self.jwks_uri_override.clone(),
-            enabled: self.enabled,
+            jwks_uri_override: jwks_uri_override.clone(),
+            enabled: *enabled,
         }
     }
 
@@ -204,7 +214,7 @@ fn is_supported_workload_algorithm(alg: Algorithm) -> bool {
     )
 }
 
-fn algorithm_name(alg: Algorithm) -> Option<&'static str> {
+pub(crate) fn algorithm_name(alg: Algorithm) -> Option<&'static str> {
     match alg {
         Algorithm::RS256 => Some("RS256"),
         Algorithm::RS384 => Some("RS384"),

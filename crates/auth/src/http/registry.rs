@@ -98,6 +98,42 @@ impl Authority {
         self.registry_query_response(request, cookie, &access).await
     }
 
+    /// Create an OCI registry repository directly in-process via `user_registry` without HTTP hop.
+    pub async fn create_user_registry_repository(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        repository: &str,
+    ) -> Result<bool> {
+        let _permit = self.enter()?;
+        if repository.len() > 255 {
+            return Err(Error::InvalidArgument("repository too long".into()));
+        }
+        let Some(port) = self.config.ports.user_registry.clone() else {
+            return Ok(false);
+        };
+        if !cookie.is_empty() {
+            let policy = self.session_access(cookie, Some(csrf)).await?;
+            self.check_write_allowed(&policy.principal, Some(&policy.upload_owner))?;
+            let identity = self.session_identity(cookie).await?;
+            let access = Access {
+                policy,
+                identity,
+                port: port.clone(),
+            };
+            let grants = access.grants(Some(repository));
+            if !access.allows("push", repository, grants.push) {
+                return Err(Error::Unauthorized);
+            }
+        } else {
+            self.check_write_allowed("sts-caller", None)?;
+        }
+        let repo = repository.to_owned();
+        self.registry_work(port, move |p| p.create_repository(&repo))
+            .await?;
+        Ok(true)
+    }
+
     async fn registry_command_response<B>(
         &self,
         request: Request<B>,

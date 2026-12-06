@@ -3,6 +3,7 @@
 mod authority;
 pub mod authz;
 pub mod cache;
+mod cas;
 mod config;
 pub mod external;
 pub mod file_settings;
@@ -29,7 +30,10 @@ pub use config::{
     AuthBackendPorts, AuthIdentityProviders, AuthNetworkConfig, AuthSessionLimits, Config,
     MemoryReserve,
 };
-pub use external::{ExternalAuthState, parse_saml_idp_metadata_xml};
+pub use external::{
+    ExternalAuthState, RedactedOidcSnapshot, RedactedSamlSnapshot, RedactedScimSnapshot,
+    RedactedSnapshot, RedactedWorkloadOidcSnapshot, parse_saml_idp_metadata_xml,
+};
 pub use file_settings::{
     AuthFileSettings, OidcFileSettings, OidcVerifierSettings, OriginAuthFileSettings,
     RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings, WebdavAuthFileSettings,

@@ -292,7 +292,6 @@ mod tests {
             .unwrap();
         UserHttpAuth {
             principal: sess.principal,
-            public_origin: "http://127.0.0.1:8080".into(),
             cookie: sess.cookie,
             csrf_token: sess.csrf_token,
             signing_access_key: None,
@@ -612,5 +611,42 @@ mod tests {
             Err(UserApiError::Core(Error::Backend(_)))
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn volumes_fail_closed_503_when_branch_and_state_backends_unavailable() {
+        let svc = crate::user_ops::tests::test_user_ops(None)
+            .await
+            .with_branch_store(None);
+        let auth = setup_test_auth(
+            &svc.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"*"}]}"#,
+        )
+        .await;
+        let vol_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let is_503 = |err: UserApiError| {
+            crate::shared::error_mapper::ConsoleErrorMapper::user_to_response(&err).status()
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert!(is_503(svc.list_volumes(&auth).await.unwrap_err()));
+        assert!(is_503(
+            svc.list_volume_snapshots(&auth, vol_id).await.unwrap_err()
+        ));
+        assert!(is_503(
+            svc.create_volume_snapshot(
+                &auth,
+                vol_id,
+                CreateVolumeSnapshotRequest {
+                    name: "unavail-snap".into(),
+                },
+            )
+            .await
+            .unwrap_err()
+        ));
+        assert!(is_503(
+            svc.restore_volume_snapshot(&auth, vol_id, "snap-0001")
+                .await
+                .unwrap_err()
+        ));
     }
 }

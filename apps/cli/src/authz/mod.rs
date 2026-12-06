@@ -4,15 +4,15 @@ mod yaml;
 
 use crate::{
     ArgCursor,
-    http_client::{ConsoleSession, console_login, http_post_json, http_request, origin_of},
+    http_client::CliSessionClient,
     output::{OutputFormat, env_non_empty},
     remote::ConnectionFlags,
 };
-use contracts::{secret::REDACTED, validation::MAX_CONFIG_BYTES};
+use contracts::{SecretString, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::OsString, fmt, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 
 const AUTHZ_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -113,21 +113,6 @@ fn default_root() -> String {
     "root".to_owned()
 }
 
-struct AuthClient {
-    origin: String,
-    session: ConsoleSession,
-}
-
-impl fmt::Debug for AuthClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthClient")
-            .field("origin", &self.origin)
-            .field("cookie", &self.session.cookie.as_ref().map(|_| REDACTED))
-            .field("csrf", &self.session.csrf_token.as_ref().map(|_| REDACTED))
-            .finish()
-    }
-}
-
 struct AuthOpts {
     username: String,
     password: Option<String>,
@@ -187,7 +172,7 @@ fn parse_auth_flag(flag: &str, cursor: &mut ArgCursor<'_>, auth: &mut AuthOpts) 
     Ok(true)
 }
 
-fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<AuthClient> {
+fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<CliSessionClient> {
     let raw_url = conn
         .console_url
         .as_deref()
@@ -196,8 +181,6 @@ fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<AuthClient>
         .ok_or_else(|| {
             Error::InvalidArgument("set --console <url> or GAMJA_CONSOLE for gamja authz".into())
         })?;
-    let origin = origin_of(&raw_url)?;
-
     let cookie = auth
         .cookie
         .clone()
@@ -206,14 +189,12 @@ fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<AuthClient>
         .csrf
         .clone()
         .or_else(|| env_non_empty("GAMJA_AUTHZ_CSRF"));
-    if let (Some(c), Some(t)) = (cookie, csrf) {
-        return Ok(AuthClient {
-            origin,
-            session: ConsoleSession {
-                cookie: Some(c),
-                csrf_token: Some(t),
-            },
-        });
+    if cookie.is_some() && csrf.is_some() {
+        return CliSessionClient::builder(raw_url)
+            .cookie(cookie)
+            .csrf_token(csrf)
+            .timeout(AUTHZ_HTTP_TIMEOUT)
+            .build();
     }
 
     let pw = if let Some(p) = &auth.password {
@@ -231,8 +212,11 @@ fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<AuthClient>
         ));
     };
 
-    let session = console_login(&origin, &auth.username, &pw, AUTHZ_HTTP_TIMEOUT)?;
-    Ok(AuthClient { origin, session })
+    CliSessionClient::builder(raw_url)
+        .username(Some(auth.username.clone()))
+        .password(Some(SecretString::new(pw)))
+        .timeout(AUTHZ_HTTP_TIMEOUT)
+        .build()
 }
 
 #[derive(Serialize)]
@@ -437,33 +421,17 @@ fn run_explain(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
         "tags": tags,
         "claims": claims,
     });
-    let url = format!("{}/auth/v1/authz/explain", client.origin);
-    let mut headers: Vec<(&str, &str)> = vec![("Origin", &client.origin)];
-    if let Some(c) = &client.session.cookie {
-        headers.push(("Cookie", c));
-    }
-    if let Some(t) = &client.session.csrf_token {
-        headers.push(("X-CSRF-Token", t));
-    }
-    let resp = http_post_json(&url, &headers, &payload, AUTHZ_HTTP_TIMEOUT)?;
+    let resp = client.post_json("/auth/v1/authz/explain", &payload)?;
     let val = parse_http_reply(resp.status, &resp.body)?;
     format.present(&val)
 }
 
-fn put_json<T: Serialize>(client: &AuthClient, path_and_query: &str, payload: &T) -> Result<Value> {
-    let url = format!("{}{path_and_query}", client.origin);
-    let bytes = serde_json::to_vec(payload).map_err(Error::backend)?;
-    let mut headers: Vec<(&str, &str)> = vec![
-        ("Content-Type", "application/json"),
-        ("Origin", &client.origin),
-    ];
-    if let Some(c) = &client.session.cookie {
-        headers.push(("Cookie", c));
-    }
-    if let Some(t) = &client.session.csrf_token {
-        headers.push(("X-CSRF-Token", t));
-    }
-    let resp = http_request("PUT", &url, &headers, &bytes, AUTHZ_HTTP_TIMEOUT)?;
+fn put_json<T: Serialize>(
+    client: &CliSessionClient,
+    path_and_query: &str,
+    payload: &T,
+) -> Result<Value> {
+    let resp = client.put_json(path_and_query, payload)?;
     parse_http_reply(resp.status, &resp.body)
 }
 

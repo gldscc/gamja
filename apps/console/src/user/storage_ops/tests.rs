@@ -188,7 +188,6 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         .unwrap();
     let user_auth = UserHttpAuth {
         principal: admin_sess.principal.clone(),
-        public_origin: "http://127.0.0.1:8080".into(),
         cookie: admin_sess.cookie.clone(),
         csrf_token: admin_sess.csrf_token.clone(),
         signing_access_key: None,

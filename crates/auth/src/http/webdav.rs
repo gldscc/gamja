@@ -1,6 +1,8 @@
 //! Role-authorized HTTP/WebDAV access for native DAV clients and CSRF-protected console sessions.
-use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use super::{
+    front_door::{CsrfOriginGuard, ParsedAuthorization, single_header},
+    *,
+};
 struct Permissions(crate::user::Access);
 impl crate::webdav::Permissions for Permissions {
     fn allows(&self, share: &str, path: &str, action: &str) -> bool {
@@ -56,48 +58,29 @@ impl Authority {
     ) -> Result<crate::webdav::Reply> {
         let admission = self.enter()?;
         let service = self.config.ports.webdav.clone().ok_or(Error::NotFound)?;
-        if !self.config.accepts_transport(
-            peer,
-            request
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok()),
-        ) {
+        if !self
+            .config
+            .accepts_transport(peer, single_header(request.headers(), "x-forwarded-proto"))
+        {
             return Err(Error::Unauthorized);
         }
         let headers = request.headers();
-        if headers.get_all("authorization").iter().count() > 1
-            || headers.get_all("origin").iter().count() > 1
-        {
-            return Err(Error::Unauthorized);
-        }
-        let origin = self
-            .config
-            .network
-            .public_origin
-            .origin()
-            .ascii_serialization();
-        if headers
-            .get("origin")
-            .is_some_and(|v| v.to_str().ok() != Some(origin.as_str()))
-        {
-            return Err(Error::Unauthorized);
-        }
-        let access = if let Some(header) = headers.get("authorization") {
-            let value = header.to_str().map_err(|_| Error::Unauthorized)?;
-            let (scheme, value) = value.split_once(' ').ok_or(Error::Unauthorized)?;
-            let (token, username) = if scheme.eq_ignore_ascii_case("bearer") {
-                (value.to_owned(), None)
-            } else if scheme.eq_ignore_ascii_case("basic") {
-                if value.len() > 24 * 1024 {
-                    return Err(Error::Unauthorized);
-                }
-                let decoded = STANDARD.decode(value).map_err(|_| Error::Unauthorized)?;
-                let decoded = String::from_utf8(decoded).map_err(|_| Error::Unauthorized)?;
-                let (name, token) = decoded.split_once(':').ok_or(Error::Unauthorized)?;
-                (token.to_owned(), Some(name.to_owned()))
-            } else {
-                return Err(Error::Unauthorized);
+        let origin_guard = CsrfOriginGuard::new(
+            &self
+                .config
+                .network
+                .public_origin
+                .origin()
+                .ascii_serialization(),
+        )?;
+        origin_guard.verify_optional_origin(headers)?;
+        let access = if let Some(auth) = ParsedAuthorization::from_headers(headers)? {
+            let (token, username) = match auth {
+                ParsedAuthorization::Bearer(tok) => (tok.expose_secret().to_owned(), None),
+                ParsedAuthorization::Basic(creds) => (
+                    creds.password.expose_secret().to_owned(),
+                    Some(creds.username),
+                ),
             };
             if username.as_deref() == Some("oidc") && token.starts_with("dav1_") {
                 self.dav_credential_access(&token).await?
@@ -126,15 +109,8 @@ impl Authority {
             let cookie = request_cookie(&request, "gamja_session").ok_or(Error::Unauthorized)?;
             let write = !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
             let csrf = if write {
-                if headers.get("origin").and_then(|v| v.to_str().ok()) != Some(origin.as_str()) {
-                    return Err(Error::Unauthorized);
-                }
-                Some(
-                    headers
-                        .get("x-csrf-token")
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or(Error::Unauthorized)?,
-                )
+                origin_guard.verify_origin(headers)?;
+                Some(single_header(headers, "x-csrf-token").ok_or(Error::Unauthorized)?)
             } else {
                 None
             };
@@ -150,6 +126,7 @@ impl Authority {
             self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         }
         let owner = access.upload_owner.clone();
+        let origin = origin_guard.public_origin().to_owned();
         service
             .handle(
                 request,
@@ -175,16 +152,10 @@ impl Authority {
         if self.config.ports.webdav.is_none() {
             return Err(Error::NotFound);
         }
-        let (principal, expires) = if let Some(header) = request.headers().get("authorization") {
-            if request.headers().get_all("authorization").iter().count() != 1 {
-                return Err(Error::Unauthorized);
-            }
-            let header = header.to_str().map_err(|_| Error::Unauthorized)?;
-            let (scheme, token) = header.split_once(' ').ok_or(Error::Unauthorized)?;
-            if !scheme.eq_ignore_ascii_case("bearer") {
-                return Err(Error::Unauthorized);
-            }
-            let (identity, expires) = self.verify_external(token, None).await?;
+        let (principal, expires) = if let Some(ParsedAuthorization::Bearer(tok)) =
+            ParsedAuthorization::from_headers(request.headers())?
+        {
+            let (identity, expires) = self.verify_external(tok.expose_secret(), None).await?;
             let role = self
                 .resolve_role_for_external_identity(
                     &identity,

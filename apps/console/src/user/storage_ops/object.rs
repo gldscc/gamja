@@ -87,34 +87,28 @@ impl UserOpsService {
             }
         };
 
-        if auth.cookie.is_empty() {
-            let buckets = Arc::clone(&self.bucket_storage);
-            let src_b = req.source_bucket.clone();
-            let src_k = req.source_key.clone();
-            let dst_b = req.dest_bucket.clone();
-            let dst_k = req.dest_key.clone();
-            let copied = tokio::task::spawn_blocking(move || {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                buckets.copy(&src_b, &src_k, &version, &dst_b, &dst_k, &cancel)
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("bucket copy failed".into()))??;
-            return Ok(serde_json::json!({
-                "ok": true,
-                "version": copied.version,
-            }));
+        if !auth.cookie.is_empty() {
+            self.authority
+                .verify_session_write(&auth.cookie, &auth.csrf_token)
+                .await?;
+        } else {
+            self.authority.check_write_allowed(&auth.principal, None)?;
         }
-
-        let payload = serde_json::json!({
-            "operation": "copy",
-            "share": req.source_bucket,
-            "path": req.source_key,
-            "version": version,
-            "target_share": req.dest_bucket,
-            "target": req.dest_key,
-        });
-        self.delegate_authority_post(auth, "/console/api/user/objects/command", &payload)
-            .await
+        let buckets = Arc::clone(&self.bucket_storage);
+        let src_b = req.source_bucket.clone();
+        let src_k = req.source_key.clone();
+        let dst_b = req.dest_bucket.clone();
+        let dst_k = req.dest_key.clone();
+        let copied = tokio::task::spawn_blocking(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            buckets.copy(&src_b, &src_k, &version, &dst_b, &dst_k, &cancel)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("bucket copy failed".into()))??;
+        Ok(serde_json::json!({
+            "ok": true,
+            "version": copied.version,
+        }))
     }
 
     pub async fn presign_object(

@@ -2,6 +2,7 @@
 pub mod console;
 mod containers;
 mod denial;
+pub mod front_door;
 #[cfg(test)]
 mod proxy_tests;
 mod registry;
@@ -183,10 +184,7 @@ impl Authority {
         };
         if !self.config.accepts_transport(
             peer,
-            request
-                .headers()
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok()),
+            front_door::single_header(request.headers(), "x-forwarded-proto"),
         ) {
             return text(403, "untrusted transport");
         }
@@ -216,12 +214,13 @@ impl Authority {
         let cookie = request_cookie(&request, "gamja_session").unwrap_or_default();
         let pending = request_cookie(&request, "gamja_oidc_pending").unwrap_or_default();
         let saml_pending = request_cookie(&request, "gamja_saml_pending").unwrap_or_default();
-        let csrf = header_str(&request, "x-csrf-token")
+        let csrf = front_door::single_header(request.headers(), "x-csrf-token")
             .unwrap_or("")
             .to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
         let console_navigation = self.config.ports.console.is_some()
-            && header_str(&request, "accept").is_some_and(|v| v.contains("text/html"));
+            && front_door::single_header(request.headers(), "accept")
+                .is_some_and(|v| v.contains("text/html"));
         validate_http_route_request(&method, &path, &query, &request, &self.config)?;
 
         match (method.clone(), path.as_str()) {
@@ -275,10 +274,15 @@ impl Authority {
                         .handle_service_account_route(&method, &path, &cookie, &csrf, request)
                         .await;
                 }
+                let client_peer = front_door::TrustedProxy::from_slices(
+                    &self.config.network.trusted_proxy_ips,
+                    &self.config.network.trusted_proxy_cidrs,
+                )
+                .client_ip(peer, request.headers());
                 self.handle_auth_or_sts(
                     request,
                     routes::AuthRouteContext {
-                        peer,
+                        peer: client_peer,
                         method: &method,
                         path: &path,
                         query: &query,
@@ -304,7 +308,8 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        let auth_header = header_str(&request, "authorization").map(str::to_owned);
+        let auth_header =
+            front_door::single_header(request.headers(), "authorization").map(str::to_owned);
         let query = request.uri().query().unwrap_or("").to_owned();
         let body_bytes = if matches!(
             *method,
@@ -425,10 +430,6 @@ impl Authority {
     }
 }
 
-fn header_str<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
-    request.headers().get(name)?.to_str().ok()
-}
-
 fn validate_http_route_request<B>(
     method: &http::Method,
     path: &str,
@@ -460,17 +461,11 @@ fn validate_http_route_request<B>(
         && path != "/auth/saml/acs"
         && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))
         && (path.starts_with("/auth/") || path.starts_with("/console/api/"))
-        && header_str(request, "origin")
-            != Some(
-                config
-                    .network
-                    .public_origin
-                    .origin()
-                    .ascii_serialization()
-                    .as_str(),
-            )
     {
-        return Err(Error::Unauthorized);
+        let origin_guard = front_door::CsrfOriginGuard::new(
+            &config.network.public_origin.origin().ascii_serialization(),
+        )?;
+        origin_guard.verify_origin(request.headers())?;
     }
     Ok(())
 }

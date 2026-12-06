@@ -80,31 +80,27 @@ impl UserOpsService {
                     .version
             }
         };
-        if auth.cookie.is_empty() {
-            let files = Arc::clone(&self.file_share_storage);
-            let share = req.share.clone();
-            let path = req.path.clone();
-            let target = req.target.clone();
-            let moved = tokio::task::spawn_blocking(move || {
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                files.move_item(&share, &path, &version, &share, &target, &cancel)
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("file move failed".into()))??;
-            return Ok(serde_json::json!({
-                "ok": true,
-                "source_removed": moved.source_removed,
-            }));
+        if !auth.cookie.is_empty() {
+            self.authority
+                .verify_session_write(&auth.cookie, &auth.csrf_token)
+                .await?;
+        } else {
+            self.authority.check_write_allowed(&auth.principal, None)?;
         }
-        let payload = serde_json::json!({
-            "operation": "move",
-            "share": req.share,
-            "path": req.path,
-            "version": version,
-            "target": req.target,
-        });
-        self.delegate_authority_post(auth, "/console/api/user/files/command", &payload)
-            .await
+        let files = Arc::clone(&self.file_share_storage);
+        let share = req.share.clone();
+        let path = req.path.clone();
+        let target = req.target.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            files.move_item(&share, &path, &version, &share, &target, &cancel)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("file move failed".into()))??;
+        Ok(serde_json::json!({
+            "ok": true,
+            "source_removed": moved.source_removed,
+        }))
     }
 
     pub async fn create_repository(
@@ -120,11 +116,20 @@ impl UserOpsService {
             "registry push denied",
         )
         .await?;
-        let payload = serde_json::json!({
-            "operation": "create",
-            "repository": req.repository,
-        });
-        self.delegate_authority_post(auth, "/console/api/user/registry/command", &payload)
+        let created = self
+            .authority
+            .create_user_registry_repository(&auth.cookie, &auth.csrf_token, &req.repository)
             .await
+            .map_err(|err| match err {
+                Error::Unauthorized => {
+                    crate::shared::error_mapper::UserApiError::Forbidden("registry push denied")
+                }
+                other => crate::shared::error_mapper::UserApiError::Core(other),
+            })?;
+        Ok(if created {
+            serde_json::json!({ "ok": true })
+        } else {
+            serde_json::json!({ "configured": false, "items": [], "next_cursor": null })
+        })
     }
 }

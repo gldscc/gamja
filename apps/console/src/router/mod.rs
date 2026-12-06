@@ -88,13 +88,12 @@ impl RouterConfig {
     }
 
     fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
-        let trusted = self.trusted_proxy_ips.contains(&peer)
-            || self.trusted_proxy_cidrs.iter().any(|n| n.contains(&peer));
-        if trusted {
-            forwarded_proto == Some("https")
-        } else {
-            peer.is_loopback()
-        }
+        auth::http::front_door::TrustedProxy::accepts_transport_for(
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            peer,
+            forwarded_proto,
+        )
     }
 }
 
@@ -253,10 +252,8 @@ fn into_http_reply(resp: Response<BoxBody>) -> HttpReply {
 
 impl RouterState {
     async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
-        let forwarded_proto = req
-            .headers()
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok());
+        let forwarded_proto =
+            auth::http::front_door::single_header(req.headers(), "x-forwarded-proto");
         if !self.cfg.accepts_transport(peer, forwarded_proto) {
             return into_http_reply(boxed_text(403, "untrusted transport"));
         }

@@ -73,19 +73,33 @@ impl Drop for ServiceAccountRecord {
 
 impl ServiceAccountRecord {
     pub(crate) fn to_summary(&self) -> ServiceAccountSummary {
+        let Self {
+            access_key,
+            name,
+            description,
+            owner_subject,
+            owner_identity,
+            role_arn,
+            policy_json,
+            secret_salt: _,
+            created_at,
+            expires_at,
+            disabled,
+            revoked,
+        } = self;
         ServiceAccountSummary {
-            access_key: self.access_key.clone(),
-            name: self.name.clone(),
-            description: self.description.clone(),
-            owner_subject: self.owner_subject.clone(),
-            owner_provider: self.owner_identity.provider,
-            owner_issuer: self.owner_identity.issuer.clone(),
-            role_arn: self.role_arn.clone(),
-            policy_json: self.policy_json.clone(),
-            created_at: self.created_at,
-            expires_at: self.expires_at,
-            disabled: self.disabled,
-            revoked: self.revoked,
+            access_key: access_key.clone(),
+            name: name.clone(),
+            description: description.clone(),
+            owner_subject: owner_subject.clone(),
+            owner_provider: owner_identity.provider,
+            owner_issuer: owner_identity.issuer.clone(),
+            role_arn: role_arn.clone(),
+            policy_json: policy_json.clone(),
+            created_at: *created_at,
+            expires_at: *expires_at,
+            disabled: *disabled,
+            revoked: *revoked,
         }
     }
 

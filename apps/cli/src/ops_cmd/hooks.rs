@@ -2,11 +2,7 @@
 
 use super::parse_severity;
 use crate::{
-    ArgCursor,
-    http_client::{http_post_json, origin_of},
-    output::OutputFormat,
-    remote::ConnectionFlags,
-    text,
+    ArgCursor, http_client::CliSessionClient, output::OutputFormat, remote::ConnectionFlags, text,
 };
 use contracts::events::{
     HookConfig, HookEventFilter, HookTargetPreset, HookUpsertRequest, OutboxReplayRequest,
@@ -46,14 +42,11 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
                 .ok_or(Error::NotFound)?;
             found.validate()?;
             if let Some(base) = console_override.or_else(|| conn.console_url.clone()) {
-                let origin = origin_of(&base)?;
-                let url = format!("{origin}/console/api/hooks/test");
-                let resp = http_post_json(
-                    &url,
-                    &[("Origin", &origin)],
-                    &json!({ "hook_id": hook_id }),
-                    Duration::from_secs(5),
-                )?;
+                let client = CliSessionClient::builder(base)
+                    .timeout(Duration::from_secs(5))
+                    .build()?;
+                let resp =
+                    client.post_json("/console/api/hooks/test", &json!({ "hook_id": hook_id }))?;
                 if resp.status < 300 {
                     let parsed: Value = serde_json::from_slice(&resp.body)
                         .unwrap_or_else(|_| json!({ "status": resp.status }));

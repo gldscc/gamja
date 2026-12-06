@@ -2,12 +2,13 @@
 
 use crate::{
     Authority,
-    oidc::{OidcConfig, WorkloadOidcConfig},
-    saml::{SamlConfig, xml},
+    oidc::{OidcConfig, WorkloadOidcConfig, algorithm_name},
+    saml::{SamlConfig, SamlCore, xml},
     scim::ScimConfig,
 };
-use contracts::{authz::MAX_PRINCIPAL_TAGS, ops::OidcDiscoveryTestResp};
+use contracts::{authz::MAX_PRINCIPAL_TAGS, events::mask_secret, ops::OidcDiscoveryTestResp};
 use model::{Error, Result};
+use serde::Serialize;
 use std::sync::Arc;
 
 /// Maximum number of arbitrary JWT claims captured into `Principal.claims` (`${gamja:claim/<name>}`).
@@ -22,7 +23,182 @@ pub struct ExternalAuthState {
     pub workload_oidc: Vec<WorkloadOidcConfig>,
 }
 
+/// Exhaustively projected, secret-redacted view of [`OidcConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedOidcSnapshot {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_masked: Option<String>,
+    pub client_secret_post: bool,
+    pub scopes: Vec<String>,
+    pub allowed_algorithms: Vec<String>,
+    pub approved_endpoint_origins: Vec<String>,
+    pub cache_ttl_secs: u64,
+    pub refresh_cooldown_secs: u64,
+}
+
+/// Exhaustively projected, secret-redacted view of [`WorkloadOidcConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedWorkloadOidcSnapshot {
+    pub name: String,
+    pub issuer: String,
+    pub audiences: Vec<String>,
+    pub allowed_algorithms: Vec<String>,
+    pub jwks_uri_override: Option<String>,
+    pub approved_endpoint_origins: Vec<String>,
+    pub cache_ttl_secs: u64,
+    pub refresh_cooldown_secs: u64,
+    pub enabled: bool,
+}
+
+/// Exhaustively projected, secret-redacted view of [`SamlConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedSamlSnapshot {
+    pub core: SamlCore,
+    pub idp_certificate_configured: bool,
+    pub clock_skew_secs: u64,
+}
+
+/// Exhaustively projected, secret-redacted view of [`ScimConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedScimSnapshot {
+    pub enabled: bool,
+    pub static_bearer_token_masked: Option<String>,
+    pub max_users: u64,
+    pub max_groups: u64,
+    pub max_tokens: u64,
+}
+
+/// Exhaustively projected, secret-redacted snapshot of [`ExternalAuthState`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RedactedSnapshot {
+    pub oidc: Option<RedactedOidcSnapshot>,
+    pub saml: Option<RedactedSamlSnapshot>,
+    pub scim: RedactedScimSnapshot,
+    pub workload_oidc: Vec<RedactedWorkloadOidcSnapshot>,
+}
+
+fn redact_oidc(cfg: &OidcConfig) -> RedactedOidcSnapshot {
+    let OidcConfig {
+        issuer,
+        client_id,
+        client_secret,
+        client_secret_post,
+        scopes,
+        allowed_algorithms,
+        approved_endpoint_origins,
+        cache_ttl,
+        refresh_cooldown,
+    } = cfg;
+    RedactedOidcSnapshot {
+        issuer: issuer.clone(),
+        client_id: client_id.clone(),
+        client_secret_masked: client_secret.as_deref().map(|s| mask_secret(s)),
+        client_secret_post: *client_secret_post,
+        scopes: scopes.clone(),
+        allowed_algorithms: allowed_algorithms
+            .iter()
+            .filter_map(|alg| algorithm_name(*alg).map(str::to_owned))
+            .collect(),
+        approved_endpoint_origins: approved_endpoint_origins.clone(),
+        cache_ttl_secs: cache_ttl.as_secs(),
+        refresh_cooldown_secs: refresh_cooldown.as_secs(),
+    }
+}
+
+fn redact_saml(cfg: &SamlConfig) -> RedactedSamlSnapshot {
+    let SamlConfig {
+        core,
+        idp_certificate_pem,
+        clock_skew_secs,
+    } = cfg;
+    let SamlCore {
+        entity_id,
+        sso_url,
+        sp_entity_id,
+        groups_attribute,
+        roles_attribute,
+        email_attribute,
+        name_attribute,
+        label,
+    } = core;
+    RedactedSamlSnapshot {
+        core: SamlCore {
+            entity_id: entity_id.clone(),
+            sso_url: sso_url.clone(),
+            sp_entity_id: sp_entity_id.clone(),
+            groups_attribute: groups_attribute.clone(),
+            roles_attribute: roles_attribute.clone(),
+            email_attribute: email_attribute.clone(),
+            name_attribute: name_attribute.clone(),
+            label: label.clone(),
+        },
+        idp_certificate_configured: !idp_certificate_pem.trim().is_empty(),
+        clock_skew_secs: *clock_skew_secs,
+    }
+}
+
+fn redact_scim(cfg: &ScimConfig) -> RedactedScimSnapshot {
+    let ScimConfig {
+        enabled,
+        static_bearer_token,
+        max_users,
+        max_groups,
+        max_tokens,
+    } = cfg;
+    RedactedScimSnapshot {
+        enabled: *enabled,
+        static_bearer_token_masked: static_bearer_token.as_deref().map(|s| mask_secret(s)),
+        max_users: *max_users,
+        max_groups: *max_groups,
+        max_tokens: *max_tokens,
+    }
+}
+
+fn redact_workload_oidc(cfg: &WorkloadOidcConfig) -> RedactedWorkloadOidcSnapshot {
+    let WorkloadOidcConfig {
+        name,
+        issuer,
+        audiences,
+        allowed_algorithms,
+        jwks_uri_override,
+        approved_endpoint_origins,
+        cache_ttl,
+        refresh_cooldown,
+        enabled,
+    } = cfg;
+    RedactedWorkloadOidcSnapshot {
+        name: name.clone(),
+        issuer: issuer.clone(),
+        audiences: audiences.clone(),
+        allowed_algorithms: allowed_algorithms
+            .iter()
+            .filter_map(|alg| algorithm_name(*alg).map(str::to_owned))
+            .collect(),
+        jwks_uri_override: jwks_uri_override.clone(),
+        approved_endpoint_origins: approved_endpoint_origins.clone(),
+        cache_ttl_secs: cache_ttl.as_secs(),
+        refresh_cooldown_secs: refresh_cooldown.as_secs(),
+        enabled: *enabled,
+    }
+}
+
 impl ExternalAuthState {
+    /// Produce an exhaustive secret-redacted projection without exposing raw secret fields.
+    pub fn redacted_snapshot(&self) -> RedactedSnapshot {
+        let Self {
+            oidc,
+            saml,
+            scim,
+            workload_oidc,
+        } = self;
+        RedactedSnapshot {
+            oidc: oidc.as_ref().map(redact_oidc),
+            saml: saml.as_ref().map(redact_saml),
+            scim: redact_scim(scim),
+            workload_oidc: workload_oidc.iter().map(redact_workload_oidc).collect(),
+        }
+    }
     pub fn validate(&self, allow_insecure_loopback: bool) -> Result<()> {
         if let Some(oidc) = &self.oidc {
             oidc.validate(allow_insecure_loopback)?;
@@ -76,6 +252,11 @@ impl Authority {
     /// Return a wait-free clone of the current external auth configuration.
     pub fn active_external_auth(&self) -> Arc<ExternalAuthState> {
         self.external_auth.load_full()
+    }
+
+    /// Return an exhaustive secret-redacted snapshot of the active external auth configuration.
+    pub fn redacted_snapshot(&self) -> RedactedSnapshot {
+        self.with_external_auth(ExternalAuthState::redacted_snapshot)
     }
 
     /// Validate and atomically swap live OIDC/SAML/SCIM configuration without restarting.
@@ -272,6 +453,67 @@ mod tests {
             authority.with_external_auth(|e| e.oidc.as_ref().map(|o| o.issuer.clone())),
             Some("https://idp-15.example.test".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn redacted_snapshot_masks_secrets_and_preserves_metadata() -> Result<()> {
+        let oidc_secret = "super-secret-oidc-client-credential-9876";
+        let scim_token = "scim-bearer-secret-token-value-123456";
+        let saml_cert = "-----BEGIN CERTIFICATE-----\nFAKECERTDATA\n-----END CERTIFICATE-----\n";
+
+        let mut oidc = OidcConfig::new("https://idp.example.test", "console-client");
+        oidc.client_secret = Some(zeroize::Zeroizing::new(oidc_secret.to_owned()));
+        oidc.scopes = vec!["openid".into(), "email".into()];
+
+        let mut scim = crate::ScimConfig::new();
+        scim.enabled = true;
+        scim.static_bearer_token = Some(zeroize::Zeroizing::new(scim_token.to_owned()));
+
+        let mut saml_core = crate::SamlCore::new(
+            "https://idp.example.test/saml",
+            "https://idp.example.test/sso",
+        );
+        saml_core.sp_entity_id = Some("https://console.example.test/sp".into());
+        let saml = SamlConfig {
+            core: saml_core,
+            idp_certificate_pem: saml_cert.to_owned(),
+            clock_skew_secs: 90,
+        };
+
+        let workload = WorkloadOidcConfig::new(
+            "k8s-prod",
+            "https://k8s.example.test",
+            vec!["sts.example.test".into()],
+        );
+
+        let state = ExternalAuthState {
+            oidc: Some(oidc),
+            saml: Some(saml),
+            scim,
+            workload_oidc: vec![workload],
+        };
+
+        let snap = state.redacted_snapshot();
+        let json = serde_json::to_string(&snap).map_err(Error::backend)?;
+        assert!(!json.contains(oidc_secret));
+        assert!(!json.contains(scim_token));
+        assert!(!json.contains("FAKECERTDATA"));
+
+        let oidc_snap = snap.oidc.as_ref().expect("oidc snapshot present");
+        assert_eq!(oidc_snap.issuer, "https://idp.example.test");
+        assert_eq!(oidc_snap.client_id, "console-client");
+        assert_eq!(oidc_snap.client_secret_masked.as_deref(), Some("****9876"));
+        assert!(snap.scim.enabled);
+        assert_eq!(
+            snap.scim.static_bearer_token_masked.as_deref(),
+            Some("****3456")
+        );
+        let saml_snap = snap.saml.as_ref().expect("saml snapshot present");
+        assert!(saml_snap.idp_certificate_configured);
+        assert_eq!(saml_snap.clock_skew_secs, 90);
+        assert_eq!(snap.workload_oidc.len(), 1);
+        assert_eq!(snap.workload_oidc[0].name, "k8s-prod");
         Ok(())
     }
 }

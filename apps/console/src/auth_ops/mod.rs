@@ -15,17 +15,17 @@ mod tests;
 pub use backend::AuthConfigBackend;
 
 use auth::{
-    Authority, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
-    parse_saml_idp_metadata_xml,
+    Authority, ExternalAuthState, OidcConfig, RedactedOidcSnapshot, RedactedSamlSnapshot,
+    RedactedScimSnapshot, RedactedSnapshot, RedactedWorkloadOidcSnapshot, ScimConfig,
+    WorkloadOidcConfig, parse_saml_idp_metadata_xml,
 };
 use backend::{AuthSecretCache, ControllerAuthConfigBackend, UnavailableAuthConfigBackend};
 use contracts::{
     SecretString,
-    events::mask_secret,
     ops::{
         ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq,
         OidcDiscoveryTestResp, OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig,
-        ScimExternalAuthConfig, ScimRotateTokenResp,
+        ScimExternalAuthConfig, ScimRotateTokenResp, WorkloadOidcIssuerConfig,
     },
 };
 use model::{Error, Result};
@@ -371,24 +371,51 @@ pub(super) fn build_config_from_authority(
     public_origin: &str,
 ) -> ExternalAuthConfig {
     let base = public_origin.trim_end_matches('/');
+    let RedactedSnapshot {
+        oidc,
+        saml,
+        scim:
+            RedactedScimSnapshot {
+                enabled: scim_enabled,
+                static_bearer_token_masked,
+                max_users: _,
+                max_groups: _,
+                max_tokens: _,
+            },
+        workload_oidc,
+    } = active.redacted_snapshot();
     ExternalAuthConfig {
-        oidc: match &active.oidc {
-            Some(o) => OidcExternalAuthConfig {
+        oidc: match oidc {
+            Some(RedactedOidcSnapshot {
+                issuer,
+                client_id,
+                client_secret_masked,
+                client_secret_post: _,
+                scopes: _,
+                allowed_algorithms: _,
+                approved_endpoint_origins: _,
+                cache_ttl_secs: _,
+                refresh_cooldown_secs: _,
+            }) => OidcExternalAuthConfig {
                 enabled: true,
                 preset: OidcPreset::Custom,
-                issuer_url: o.issuer.clone(),
-                client_id: o.client_id.clone(),
-                client_secret_masked: o.client_secret.as_deref().map(|s| mask_secret(s)),
+                issuer_url: issuer,
+                client_id,
+                client_secret_masked,
                 ..Default::default()
             },
             None => OidcExternalAuthConfig::default(),
         },
-        saml: match &active.saml {
-            Some(s) => SamlExternalAuthConfig {
+        saml: match saml {
+            Some(RedactedSamlSnapshot {
+                core,
+                idp_certificate_configured: _,
+                clock_skew_secs: _,
+            }) => SamlExternalAuthConfig {
                 enabled: true,
                 idp_metadata_url: None,
                 idp_metadata_xml: None,
-                sp_entity_id: s.core.sp_entity_id.clone(),
+                sp_entity_id: core.sp_entity_id,
                 acs_url: Some(format!("{base}/auth/saml/acs")),
             },
             None => SamlExternalAuthConfig {
@@ -397,18 +424,32 @@ pub(super) fn build_config_from_authority(
             },
         },
         scim: ScimExternalAuthConfig {
-            enabled: active.scim.enabled,
-            token_masked: active
-                .scim
-                .static_bearer_token
-                .as_deref()
-                .map(|s| mask_secret(s)),
+            enabled: scim_enabled,
+            token_masked: static_bearer_token_masked,
             scim_endpoint: Some(format!("{base}/scim/v2")),
         },
-        workload_oidc_issuers: active
-            .workload_oidc
-            .iter()
-            .map(WorkloadOidcConfig::to_contract)
+        workload_oidc_issuers: workload_oidc
+            .into_iter()
+            .map(
+                |RedactedWorkloadOidcSnapshot {
+                     name,
+                     issuer,
+                     audiences,
+                     allowed_algorithms,
+                     jwks_uri_override,
+                     approved_endpoint_origins: _,
+                     cache_ttl_secs: _,
+                     refresh_cooldown_secs: _,
+                     enabled,
+                 }| WorkloadOidcIssuerConfig {
+                    name,
+                    issuer_url: issuer,
+                    audiences,
+                    allowed_algorithms,
+                    jwks_uri_override,
+                    enabled,
+                },
+            )
             .collect(),
         updated_at_ms: 0,
     }

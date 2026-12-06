@@ -42,8 +42,11 @@ impl Authority {
         let binding = URL_SAFE_NO_PAD
             .decode(&flow.binding)
             .map_err(|_| Error::Unauthorized)?;
-        if flow.expires <= crate::now()?
-            || flow.nonce != in_response_to
+        if flow.expires <= crate::now()? {
+            let _ = self.delete_counted(Kind::Flow, &flow_key, &raw_flow).await;
+            return Err(Error::Unauthorized);
+        }
+        if flow.nonce != in_response_to
             || !self.verify_signature("saml-browser", pending_cookie.as_bytes(), &binding)
         {
             return Err(Error::Unauthorized);

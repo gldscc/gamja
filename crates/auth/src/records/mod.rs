@@ -34,6 +34,17 @@ pub(crate) enum Kind {
     ScimGroup,
     ScimToken,
 }
+impl Kind {
+    pub(crate) fn ttl_prefix(self) -> Option<&'static str> {
+        match self {
+            Kind::Session => Some("session"),
+            Kind::Flow => Some("flow"),
+            Kind::Credential => Some("credential"),
+            Kind::DavCredential => Some("davcredential"),
+            Kind::ScimUser | Kind::ScimGroup | Kind::ScimToken => None,
+        }
+    }
+}
 impl Counters {
     fn value(&mut self, kind: Kind) -> &mut u64 {
         match kind {
@@ -142,13 +153,20 @@ impl Authority {
         limit: u64,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        for _ in 0..4 {
+        let mut pruned_expired = false;
+        for _ in 0..5 {
             let (mut counts, raw) = self
                 .json::<Counters>(COUNTERS.into())
                 .await?
                 .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
             let count = counts.value(kind);
             if *count >= limit {
+                if !pruned_expired && kind.ttl_prefix().is_some() {
+                    pruned_expired = true;
+                    if self.prune_expired_for_kind(kind).await? > 0 {
+                        continue;
+                    }
+                }
                 return Err(Error::ResourceExhausted(
                     "authority record limit reached".into(),
                 ));
