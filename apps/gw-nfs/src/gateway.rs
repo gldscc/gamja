@@ -12,9 +12,7 @@ use contracts::{
     files::FilesPort,
     security_shield::QuarantinedPrincipal,
 };
-use gateway_kit::{
-    SupervisedWorker, bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics,
-};
+use gateway_kit::{bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics};
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
@@ -25,6 +23,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::{sync::watch, task::JoinHandle};
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-nfs";
@@ -37,7 +36,7 @@ pub struct NfsGatewayNode {
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
     quarantine: Arc<QuarantineSet>,
-    sync_worker: Option<SupervisedWorker>,
+    sync_worker: Option<SecuritySyncHandle>,
     server: Option<nfs::RunningServer>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -210,8 +209,8 @@ impl NfsGatewayNode {
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
         }
-        if let Some(worker) = self.sync_worker.take() {
-            capture_error(&mut failure, worker.shutdown());
+        if let Some(mut worker) = self.sync_worker.take() {
+            capture_error(&mut failure, worker.shutdown(self.drain_timeout));
         }
         if let Some(server) = self.server.take() {
             if freeze {
@@ -242,32 +241,96 @@ impl Drop for NfsGatewayNode {
     }
 }
 
+struct SecuritySyncHandle {
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl SecuritySyncHandle {
+    fn spawn(
+        pool: transport::AgentPool,
+        quarantine: Arc<QuarantineSet>,
+        interval: Duration,
+    ) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .thread_name("gw-nfs-security-sync")
+            .enable_time()
+            .build()
+            .map_err(Error::Io)?;
+        let (stop, stopping) = watch::channel(false);
+        let _guard = runtime.enter();
+        let task = gateway_kit::runtime::spawn_periodic_blocking_task(
+            COMPONENT,
+            "security-sync",
+            interval,
+            stopping,
+            move || gateway_kit::security::sync_quarantine(&pool, &quarantine),
+        );
+        Ok(Self {
+            stop,
+            task: Some(task),
+            runtime: Some(runtime),
+        })
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn shutdown(&mut self, drain_timeout: Duration) -> Result<()> {
+        let _ = self.stop.send(true);
+        let drain = drain_timeout.max(Duration::from_millis(100));
+        let mut outcome = Ok(());
+        if let (Some(mut task), Some(runtime)) = (self.task.take(), self.runtime.as_ref()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                task.abort();
+            } else {
+                outcome = runtime.block_on(async move {
+                    match tokio::time::timeout(drain, &mut task).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(join_err)) => Err(Error::ResourceExhausted(
+                            format!("gw-nfs security sync task failed: {join_err}").into(),
+                        )),
+                        Err(_) => {
+                            task.abort();
+                            let _ = task.await;
+                            Err(Error::ResourceExhausted(
+                                "gw-nfs security sync task exceeded drain deadline".into(),
+                            ))
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(runtime) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            } else {
+                runtime.shutdown_timeout(drain);
+            }
+        }
+        outcome
+    }
+}
+
+impl Drop for SecuritySyncHandle {
+    fn drop(&mut self) {
+        if self.task.is_some() || self.runtime.is_some() {
+            let _ = self.shutdown(Duration::from_secs(1));
+        }
+    }
+}
+
 fn spawn_security_sync_worker(
     pool: transport::AgentPool,
     quarantine: Arc<QuarantineSet>,
     interval: Duration,
-) -> Result<SupervisedWorker> {
-    SupervisedWorker::spawn("gw-nfs-shield-sync", move |signal| {
-        loop {
-            if signal.is_stopped() {
-                break;
-            }
-            if let Err(err) = gateway_kit::security::sync_quarantine(&pool, &quarantine) {
-                model::log::warn(
-                    COMPONENT,
-                    "periodic background sync failed; preserving last-known state",
-                    &[
-                        model::log::Field::str("task", "security-sync"),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-            }
-            if !signal.wait_interval(interval) {
-                break;
-            }
-        }
-        Ok(())
-    })
+) -> Result<SecuritySyncHandle> {
+    SecuritySyncHandle::spawn(pool, quarantine, interval)
 }
 
 fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {
@@ -379,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn supervised_security_sync_preserves_state_on_transient_errors_and_shuts_down_promptly()
+    fn periodic_security_sync_preserves_state_on_transient_errors_and_shuts_down_promptly()
     -> Result<()> {
         let shield = Arc::new(ToggleShieldState::default());
         let initial = vec![QuarantinedPrincipal {
@@ -408,7 +471,7 @@ mod tests {
         )?;
         let quarantine = Arc::new(QuarantineSet::default());
 
-        let worker = spawn_security_sync_worker(
+        let mut worker = spawn_security_sync_worker(
             pool.clone(),
             Arc::clone(&quarantine),
             Duration::from_millis(20),
@@ -426,7 +489,6 @@ mod tests {
             shield.load_calls.load(Ordering::Acquire) >= before_err_calls + 2
         }));
         assert!(quarantine.is_quarantined("nfs:share:finance"));
-        assert!(!worker.has_failed());
         assert!(!worker.is_finished());
 
         // 3. Recovery: once backend succeeds again, periodic sync applies updated quarantine state.
@@ -450,15 +512,16 @@ mod tests {
                 && !quarantine.is_quarantined("nfs:share:finance")
         }));
 
-        worker.shutdown()?;
-        assert!(!worker.has_failed());
+        worker.shutdown(Duration::from_secs(2))?;
+        assert!(worker.is_finished());
 
         // 4. Long sync interval still exits immediately on cooperative shutdown.
-        let long_worker = spawn_security_sync_worker(pool, quarantine, Duration::from_secs(60))?;
+        let mut long_worker =
+            spawn_security_sync_worker(pool, quarantine, Duration::from_secs(60))?;
         let started = Instant::now();
-        long_worker.shutdown()?;
+        long_worker.shutdown(Duration::from_secs(2))?;
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(!long_worker.has_failed());
+        assert!(long_worker.is_finished());
 
         agent.shutdown()?;
         Ok(())

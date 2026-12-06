@@ -16,6 +16,7 @@ blake3.workspace = true
 ipnet.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 
 [dev-dependencies]

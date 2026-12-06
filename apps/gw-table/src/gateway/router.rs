@@ -10,8 +10,8 @@ use crate::{
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
     mapper::{TableControlPlane, dispatch_target, inspect_target_auth},
     vector::{
-        VectorGatewayBackend, extract_table_name_field, handle_rest_hybrid_search,
-        handle_rest_multivec_search, handle_rest_vector_query,
+        VectorGatewayBackend, handle_rest_hybrid_search, handle_rest_multivec_search,
+        handle_rest_vector_query,
     },
 };
 use bytes::Bytes;
@@ -161,6 +161,7 @@ impl GatewayApp {
                 request,
                 auth_meta.iam_action,
                 &auth_meta.table_names,
+                auth_meta.table_scoped,
                 auth_meta.is_write,
             )
             .await
@@ -210,10 +211,18 @@ impl GatewayApp {
                 );
             }
         };
-        let iam_action = kind.iam_action();
-        let table_name = match kind.path_table_name() {
-            Some(t) => t,
-            None => match extract_table_name_field(&json_body) {
+        let spec = kind.target_spec();
+        let tables: Vec<&str> = match kind.path_table_name() {
+            Some(t) => {
+                if t.trim().is_empty() {
+                    return DynamoErrorMapper::to_http_response(
+                        &DynamoError::validation("request requires TableName"),
+                        req_id,
+                    );
+                }
+                vec![t]
+            }
+            None => match spec.tables(&json_body) {
                 Ok(t) => t,
                 Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
             },
@@ -226,8 +235,13 @@ impl GatewayApp {
             body: body_bytes,
         };
         if let Err(err) = self
-            .verifier
-            .verify_and_authorize(request, iam_action, Some(table_name), false)
+            .authorize_tables(
+                request,
+                spec.iam_action,
+                &tables,
+                spec.is_table_scoped(),
+                spec.is_write,
+            )
             .await
         {
             return DynamoErrorMapper::to_http_response(&err, req_id);
@@ -270,9 +284,15 @@ impl GatewayApp {
         request: SigV4Request<'_>,
         action: &str,
         tables: &[&str],
+        table_scoped: bool,
         is_write: bool,
     ) -> std::result::Result<(), DynamoError> {
         if tables.is_empty() {
+            if table_scoped {
+                return Err(DynamoError::validation(
+                    "table-scoped request requires at least one TableName",
+                ));
+            }
             let _ = self
                 .verifier
                 .verify_and_authorize(request, action, None, is_write)

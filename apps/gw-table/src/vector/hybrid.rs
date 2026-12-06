@@ -7,7 +7,7 @@ use super::{
         decode_hybrid_query_req, decode_multivec_query_req, encode_hybrid_resp_with_pushdown,
         encode_multivec_resp_with_pushdown,
     },
-    http::{VectorGatewayBackend, extract_table_name_field},
+    http::VectorGatewayBackend,
     pushdown::{
         PushdownStats, canonical_key_bytes, hydrate_missing_items, scatter_gather_partitions,
     },
@@ -92,7 +92,7 @@ fn dispatch_hybrid_search(
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let table_name = match table_override {
         Some(t) => t,
-        None => extract_table_name_field(body)?,
+        None => crate::mapper::require_table_name(body)?,
     };
     let schema = executor.resolve_schema(table_name)?;
     let (req, pk_hint) = decode_hybrid_query_req(body, &schema)?;
@@ -136,7 +136,7 @@ fn dispatch_multivec_search(
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let table_name = match table_override {
         Some(t) => t,
-        None => extract_table_name_field(body)?,
+        None => crate::mapper::require_table_name(body)?,
     };
     let schema = executor.resolve_schema(table_name)?;
     let (req, pk_hint) = decode_multivec_query_req(body, &schema)?;

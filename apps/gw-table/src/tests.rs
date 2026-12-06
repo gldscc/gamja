@@ -328,3 +328,109 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let _ = tx.send(true);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn gateway_rejects_table_name_alias_and_empty_table_sets_before_authz() {
+    let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
+    let (addr, tx, srv) = start_gateway(MapCluster::<MockPart>::empty(), true, Some(pol)).await;
+
+    // Unsigned requests (svc = None) on table-scoped ops with missing/snake_case/empty tables
+    // MUST fail closed with ValidationException BEFORE authorization is evaluated (never
+    // falling through to AccessDeniedException or empty-table "*" authorization).
+    let invalid_requests: Vec<(&str, Option<&str>, Value)> = vec![
+        (
+            "/",
+            Some("DynamoDB_20120810.GetItem"),
+            json!({ "table_name": "orders", "Key": { "pk": { "S": "k1" } } }),
+        ),
+        (
+            "/",
+            Some("DynamoDB_20120810.PutItem"),
+            json!({ "table_name": "orders", "Item": { "pk": { "S": "k1" } } }),
+        ),
+        (
+            "/",
+            Some("DynamoDB_20120810.BatchGetItem"),
+            json!({ "RequestItems": {} }),
+        ),
+        (
+            "/",
+            Some("DynamoDB_20120810.BatchWriteItem"),
+            json!({ "RequestItems": {} }),
+        ),
+        (
+            "/",
+            Some("DynamoDB_20120810.TransactGetItems"),
+            json!({ "TransactItems": [] }),
+        ),
+        (
+            "/",
+            Some("DynamoDB_20120810.TransactWriteItems"),
+            json!({ "TransactItems": [] }),
+        ),
+        (
+            "/",
+            Some("GamjaVector_20260101.QueryVectors"),
+            json!({ "table_name": "orders", "IndexName": "emb", "Vector": [1.0, 0.0] }),
+        ),
+        (
+            "/",
+            Some("GamjaVector_20260101.HybridSearch"),
+            json!({ "table_name": "orders", "DenseIndex": "emb", "DenseVector": [1.0, 0.0] }),
+        ),
+        (
+            "/v1/vector/hybrid",
+            None,
+            json!({ "table_name": "orders", "DenseIndex": "emb", "DenseVector": [1.0, 0.0] }),
+        ),
+        (
+            "/v1/vector/multivec",
+            None,
+            json!({ "table_name": "orders", "IndexName": "mv", "QueryVectors": [[1.0, 0.0]] }),
+        ),
+    ];
+
+    for (path, target, body) in invalid_requests {
+        let (st, err) = http_post_json(addr, path, target, None, &body).await;
+        assert_eq!(st, 400, "expected 400 for path={path} target={target:?}");
+        assert!(
+            err["__type"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("ValidationException"),
+            "expected pre-authz ValidationException for path={path} target={target:?}, got {err}"
+        );
+    }
+
+    // By contrast, unscoped ListTables reaches authorization and fails with AccessDeniedException
+    // when unsigned, while succeeding when properly signed.
+    let (st, err) = http_post_json(
+        addr,
+        "/",
+        Some("DynamoDB_20120810.ListTables"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert!(
+        err["__type"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("AccessDeniedException"),
+        "expected AccessDeniedException for unsigned ListTables, got {err}"
+    );
+    let (st, ok) = http_post_json(
+        addr,
+        "/",
+        Some("DynamoDB_20120810.ListTables"),
+        Some("dynamodb"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(ok["TableNames"].is_array());
+
+    let _ = tx.send(true);
+    srv.await.unwrap();
+}
