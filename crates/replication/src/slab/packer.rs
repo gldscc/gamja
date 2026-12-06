@@ -1,0 +1,209 @@
+//! Stage D (part 1): Byte-exact log-structured `64 KiB` stripe packer (`0` internal padding).
+#![forbid(unsafe_code)]
+
+use super::format::{
+    SLAB_SEGMENT_MAX_BYTES, SLAB_SHARD_ALIGN_BYTES, SLAB_STRIPE_ALIGN_BYTES, SlabErasureProfile,
+    SlabStripeHeader,
+};
+use contracts::slab::{ContentId, DeltaBasePtr, ExtentPtr, SlabCodec, SlabId};
+use model::{Error, Result};
+
+/// One encoded chunk buffered inside an open staging stripe prior to EC flush.
+#[derive(Clone, Debug)]
+pub struct StagedChunk {
+    pub content_id: ContentId,
+    pub codec: SlabCodec,
+    pub raw_len: u32,
+    pub stored_len: u32,
+    pub delta_base: Option<DeltaBasePtr>,
+    pub stored_bytes: Vec<u8>,
+}
+
+/// Finalized stripe payload ready for `crates/erasure` encoding and parallel shard append.
+#[derive(Clone, Debug)]
+pub struct PackedStripe {
+    pub header: SlabStripeHeader,
+    /// Contiguous `padded_stripe_bytes = shard_bytes * k` payload (`payload_bytes` + tail align).
+    pub stripe_bytes: Vec<u8>,
+    /// Finalized `ExtentPtr`s at exact byte offsets `(slab_id, byte_offset, stored_len, ...)`.
+    pub extents: Vec<ExtentPtr>,
+}
+
+/// Byte-exact log-structured packer packing variable-length chunks back-to-back into dense
+/// `64 KiB` (`4 KiB`-shard-aligned) stripes inside append-only `64 MiB` slab segments.
+pub struct StripePacker {
+    next_slab_id: u64,
+    active_slab_id: SlabId,
+    active_stripe_index: u32,
+    active_logical_offset: u32,
+    staging: Vec<u8>,
+    staged_chunks: Vec<(u32, ExtentPtr)>,
+}
+
+impl StripePacker {
+    pub fn new(initial_slab_id: u64) -> Self {
+        let first = initial_slab_id.max(1);
+        Self {
+            next_slab_id: first + 1,
+            active_slab_id: SlabId(first),
+            active_stripe_index: 0,
+            active_logical_offset: 0,
+            staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
+            staged_chunks: Vec::new(),
+        }
+    }
+
+    pub const fn active_slab_id(&self) -> SlabId {
+        self.active_slab_id
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.staged_chunks.is_empty()
+    }
+
+    /// Force rotation to a new `SlabId` (used on compaction/drain or topology change).
+    pub fn rotate_slab(&mut self) -> SlabId {
+        let next = SlabId(self.next_slab_id);
+        self.next_slab_id = self.next_slab_id.saturating_add(1);
+        self.active_slab_id = next;
+        self.active_stripe_index = 0;
+        self.active_logical_offset = 0;
+        next
+    }
+
+    /// Compute aligned stripe geometry (`shard_bytes`, `padded_stripe_bytes`) for `payload_len` and `k`.
+    pub fn stripe_geometry(payload_len: usize, data_shards: usize) -> Result<(u32, u32)> {
+        if payload_len == 0 || data_shards == 0 {
+            return Err(Error::InvalidArgument(
+                "stripe payload_len and data_shards must be nonzero".into(),
+            ));
+        }
+        let shard_bytes = payload_len
+            .div_ceil(data_shards)
+            .next_multiple_of(SLAB_SHARD_ALIGN_BYTES);
+        let padded_stripe_bytes = shard_bytes
+            .checked_mul(data_shards)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Error::InvalidArgument("stripe size overflow".into()))?;
+        let shard_u32 = u32::try_from(shard_bytes)
+            .map_err(|_| Error::InvalidArgument("shard_bytes overflow".into()))?;
+        Ok((shard_u32, padded_stripe_bytes))
+    }
+
+    /// Stage one encoded chunk back-to-back (`0` internal padding).
+    ///
+    /// Returns `Some(PackedStripe)` if staging reached `>= 64 KiB` or adding the chunk would
+    /// overflow the current `64 MiB` slab segment (automatically flushing prior staged bytes).
+    pub fn push_chunk(
+        &mut self,
+        chunk: StagedChunk,
+        profile: SlabErasureProfile,
+    ) -> Result<Option<PackedStripe>> {
+        if chunk.stored_bytes.len() != chunk.stored_len as usize {
+            return Err(Error::InvalidArgument(
+                "StagedChunk stored_len mismatch".into(),
+            ));
+        }
+        let k = profile.data_shards();
+        let projected_payload = self.staging.len().saturating_add(chunk.stored_bytes.len());
+        let (_, projected_padded) = Self::stripe_geometry(projected_payload, k)?;
+
+        // Flush existing staged chunks first if adding this chunk exceeds 64 MiB slab capacity.
+        let mut flushed = None;
+        if !self.staged_chunks.is_empty()
+            && self
+                .active_logical_offset
+                .checked_add(projected_padded)
+                .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+        {
+            flushed = self.flush_with_profile(profile)?;
+            self.rotate_slab();
+        } else if self
+            .active_logical_offset
+            .checked_add(projected_padded)
+            .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+        {
+            self.rotate_slab();
+        }
+
+        let rel_offset = u32::try_from(self.staging.len())
+            .map_err(|_| Error::InvalidArgument("staging offset overflow".into()))?;
+        let ptr = ExtentPtr {
+            content_id: chunk.content_id,
+            slab_id: self.active_slab_id,
+            byte_offset: self.active_logical_offset + rel_offset,
+            stored_len: chunk.stored_len,
+            raw_len: chunk.raw_len,
+            codec: chunk.codec,
+            delta_base: chunk.delta_base,
+        };
+        ptr.validate()?;
+        self.staging.extend_from_slice(&chunk.stored_bytes);
+        self.staged_chunks.push((rel_offset, ptr));
+
+        if self.staging.len() >= SLAB_STRIPE_ALIGN_BYTES && flushed.is_none() {
+            flushed = self.flush_with_profile(profile)?;
+        }
+        Ok(flushed)
+    }
+
+    /// Flush all currently staged chunks into a `4 KiB`-shard-aligned [`PackedStripe`].
+    pub fn flush_with_profile(
+        &mut self,
+        profile: SlabErasureProfile,
+    ) -> Result<Option<PackedStripe>> {
+        if self.staged_chunks.is_empty() {
+            return Ok(None);
+        }
+        let payload_bytes = u32::try_from(self.staging.len())
+            .map_err(|_| Error::InvalidArgument("stripe payload exceeds u32".into()))?;
+        let (shard_bytes, padded_stripe_bytes) =
+            Self::stripe_geometry(self.staging.len(), profile.data_shards())?;
+
+        if self
+            .active_logical_offset
+            .checked_add(padded_stripe_bytes)
+            .is_none_or(|end| end > SLAB_SEGMENT_MAX_BYTES)
+        {
+            return Err(Error::ResourceExhausted(
+                "flush exceeds active 64 MiB slab segment capacity".into(),
+            ));
+        }
+
+        let mut stripe_bytes = std::mem::take(&mut self.staging);
+        let payload_digest = *blake3::hash(&stripe_bytes).as_bytes();
+        stripe_bytes.resize(padded_stripe_bytes as usize, 0);
+
+        let header = SlabStripeHeader {
+            version: SlabStripeHeader::VERSION,
+            slab_id: self.active_slab_id,
+            stripe_index: self.active_stripe_index,
+            logical_offset: self.active_logical_offset,
+            payload_bytes,
+            padded_stripe_bytes,
+            shard_bytes,
+            profile,
+            payload_digest,
+        };
+        header.validate()?;
+
+        let extents = std::mem::take(&mut self.staged_chunks)
+            .into_iter()
+            .map(|(_, ptr)| ptr)
+            .collect();
+
+        self.active_stripe_index = self.active_stripe_index.saturating_add(1);
+        self.active_logical_offset = self
+            .active_logical_offset
+            .saturating_add(padded_stripe_bytes);
+        if self.active_logical_offset >= SLAB_SEGMENT_MAX_BYTES {
+            self.rotate_slab();
+        }
+
+        Ok(Some(PackedStripe {
+            header,
+            stripe_bytes,
+            extents,
+        }))
+    }
+}

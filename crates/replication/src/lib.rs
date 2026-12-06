@@ -35,6 +35,7 @@ mod quorum;
 mod reader;
 mod sealer;
 mod shard_store;
+pub mod slab;
 mod state;
 
 #[cfg(test)]
@@ -70,6 +71,10 @@ pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use reader::{ErasureReader, ReadReport};
 pub use sealer::{AutoSealDecision, SealRequest, SealStripeRequest, SegmentSealer};
 pub use shard_store::{LocalShardEntry, LocalShardStore};
+pub use slab::{
+    LocalSlabTransport, SlabErasureProfile, SlabFabric, SlabFabricConfig, SlabFabricStats,
+    SlabS3FifoCache, SlabSegmentHeader, SlabShardTransport, SlabStripeHeader,
+};
 pub use state::{
     DecodedManifestRecord, MANIFEST_MUTATION_MAGIC, MAX_MANIFEST_SCAN_LIMIT, META_KEY,
     ManifestPreparedStage, ManifestStore, OrphanReason, PENDING_SHARD_DELETE_PREFIX,
