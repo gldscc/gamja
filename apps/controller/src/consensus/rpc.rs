@@ -88,10 +88,11 @@ impl ConsensusEngine {
             let mut st = self.state.lock();
             let mut meta = self.store.raft_meta();
             if req.term.0 < meta.current_term {
-                let (durable_order, _) = self.store.last_log_cursor();
+                let (durable_order, durable_term) = self.store.last_log_cursor();
                 return Ok(ConsensusHeartbeatReply {
                     term: AuthorityTerm(meta.current_term),
                     durable_order,
+                    durable_term,
                 });
             }
             if req.term.0 > meta.current_term {
@@ -113,10 +114,10 @@ impl ConsensusEngine {
             meta.current_term
         };
 
-        let (durable_order, _) = self.store.last_log_cursor();
-        let target_commit = req.leader_commit.min(durable_order);
-        if target_commit > self.store.raft_meta().applied_order {
-            let _ = self.store.apply_committed_up_to(target_commit)?;
+        let applied = self
+            .store
+            .commit_matching(req.leader_commit, req.leader_commit_term)?;
+        if !applied.is_empty() {
             let meta = self.store.raft_meta();
             let _ = self.revision_tx.send(meta.revision);
             if self.store.get_ca_root()?.is_some() {
@@ -124,9 +125,11 @@ impl ConsensusEngine {
             }
         }
 
+        let (durable_order, durable_term) = self.store.last_log_cursor();
         Ok(ConsensusHeartbeatReply {
             term: AuthorityTerm(current_term),
             durable_order,
+            durable_term,
         })
     }
 }
@@ -177,11 +180,16 @@ impl QuorumReplica for ConsensusEngine {
                 current_term: AuthorityTerm(meta.current_term),
             });
         }
-        let (durable_order, _) = self.store.last_log_cursor();
+        let (durable_order, durable_term) = self.store.last_log_cursor();
         Ok(ReadFenceReply::Confirmed {
             term: AuthorityTerm(meta.current_term),
             durable_order,
+            durable_term,
         })
+    }
+
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        self.handle_vote(request)
     }
 
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {

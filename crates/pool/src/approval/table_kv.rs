@@ -407,10 +407,18 @@ mod tests {
     use bytes::Bytes;
     use contracts::{agent::OnlineGcRequest, replication::AuthorityTerm};
     use replication::{
-        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer,
-        ReplState, ReplicaApplier,
+        ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
+        QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog,
     };
     use volume::Limits;
+
+    /// Deliver the leader's commit to the follower, as its next replicated message would.
+    fn learn_commit(applier: &ReplicaApplier, coord: &QuorumCoordinator) -> Result<()> {
+        applier
+            .replicated_log()
+            .commit_through(coord.committed_order())
+            .map(drop)
+    }
 
     enum BatchOp<'a> {
         Put(&'a [u8], &'a [u8]),
@@ -565,16 +573,19 @@ mod tests {
             vec![QuorumPeer {
                 replica: rep_f,
                 node: "follower".into(),
-                client: applier_f,
+                client: applier_f.clone(),
             }],
             Arc::new(ReplState::new(rt_p.pool().raw_store())),
-            Arc::new(CatchupLog::open(
-                dir.path().join("cl-p"),
-                rt_p.pool().raw_store(),
-                DEFAULT_MAX_CATCHUP_BYTES,
-            )?),
-            0,
-            AuthorityTerm::ZERO,
+            ReplicatedLog::new(
+                group,
+                rep_p,
+                &(rt_p.clone() as Arc<dyn ApprovalApplyPort>),
+                Arc::new(CatchupLog::open(
+                    dir.path().join("cl-p"),
+                    rt_p.pool().raw_store(),
+                    DEFAULT_MAX_CATCHUP_BYTES,
+                )?),
+            )?,
         )?;
         rt_p.attach_quorum(coord.clone())?;
         let workers = DispatchWorkers::start(&rt_p, 1);
@@ -586,6 +597,7 @@ mod tests {
                 BatchOp::ExtentPut(ext_raw_key, 22, &payload_raw),
             ]),
         )?;
+        learn_commit(&applier_f, &coord)?;
         for rt in [&rt_p, &rt_f] {
             let snap = rt.pool().raw_store().snapshot()?;
             let (ev, er) = (
@@ -601,7 +613,7 @@ mod tests {
         }
         workers.shutdown()?;
         coord.shutdown();
-        drop((coord, rt_p, rt_f));
+        drop((coord, applier_f, rt_p, rt_f));
 
         let reopened_f = Runtime::open(std::slice::from_ref(&img_f), limits)?;
         let snap_f = reopened_f.pool().raw_store().snapshot()?;
@@ -684,16 +696,19 @@ mod tests {
                 vec![QuorumPeer {
                     replica: rep_f,
                     node: "follower".into(),
-                    client: applier_f,
+                    client: applier_f.clone(),
                 }],
                 Arc::new(ReplState::new(rt_p.pool().raw_store())),
-                Arc::new(CatchupLog::open(
-                    dir.path().join("cl-kv-p"),
-                    rt_p.pool().raw_store(),
-                    DEFAULT_MAX_CATCHUP_BYTES,
-                )?),
-                0,
-                AuthorityTerm::ZERO,
+                ReplicatedLog::new(
+                    group,
+                    rep_p,
+                    &(rt_p.clone() as Arc<dyn ApprovalApplyPort>),
+                    Arc::new(CatchupLog::open(
+                        dir.path().join("cl-kv-p"),
+                        rt_p.pool().raw_store(),
+                        DEFAULT_MAX_CATCHUP_BYTES,
+                    )?),
+                )?,
             )?;
             rt_p.attach_quorum(coord.clone())?;
             let workers = DispatchWorkers::start(&rt_p, 1);
@@ -702,6 +717,7 @@ mod tests {
                 7,
                 encode_batch(&[BatchOp::Put(k1, b"rep-v1"), BatchOp::Put(k2, b"rep-v2")]),
             )?;
+            learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
             assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
 
@@ -712,10 +728,12 @@ mod tests {
                     BatchOp::Delete(k2),
                 ]),
             )?;
+            learn_commit(&applier_f, &coord)?;
             assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
             assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
 
             rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
             assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
 
@@ -724,12 +742,14 @@ mod tests {
             let gen_p_before = rt_p.pool().raw_store().generation()?;
             let gen_f_before = rt_f.pool().raw_store().generation()?;
             rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Delete(schema_k)]))?;
+            learn_commit(&applier_f, &coord)?;
             assert_eq!(rt_p.pool().raw_store().overlay_pending_ops(), 0);
             assert_eq!(rt_f.pool().raw_store().overlay_pending_ops(), 0);
             assert!(rt_p.pool().raw_store().generation()? > gen_p_before);
             assert!(rt_f.pool().raw_store().generation()? > gen_f_before);
 
             rt_p.commit_table_kv_batch(7, encode_batch(&[BatchOp::Put(k3, b"post-extent")]))?;
+            learn_commit(&applier_f, &coord)?;
             assert!(rt_p.pool().raw_store().overlay_pending_ops() > 0);
             assert!(rt_f.pool().raw_store().overlay_pending_ops() > 0);
 

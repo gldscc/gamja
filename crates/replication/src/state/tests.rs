@@ -47,6 +47,7 @@ fn binary_repl_meta_roundtrips_and_rejects_corrupt_frames_and_legacy_json() -> R
         current_term: AuthorityTerm(9),
         committed_order: 42,
         committed_term: AuthorityTerm(8),
+        voted_for: Some(rep_id(3)),
     };
     model::binary::assert_sealed_codec_contract(
         &meta,

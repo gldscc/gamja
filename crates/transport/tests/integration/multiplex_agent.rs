@@ -6,6 +6,7 @@ use contracts::{
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
+    controller::{VoteReply, VoteRequest},
     files::*,
     replication::*,
     routing::{OwnerEpoch, ShardId},
@@ -50,6 +51,14 @@ impl QuorumReplica for MockQuorum {
         Ok(ReadFenceReply::Confirmed {
             term: r.term,
             durable_order: self.1.load(Ordering::SeqCst),
+            durable_term: r.term,
+        })
+    }
+    fn request_vote(&self, r: VoteRequest) -> Result<VoteReply> {
+        r.validate()?;
+        Ok(VoteReply {
+            term: r.term,
+            granted: true,
         })
     }
     fn fetch_log(&self, r: FetchLogRequest) -> Result<FetchLogReply> {
@@ -532,6 +541,7 @@ fn mtls_replication_quorum_and_shard_store_spiffe_rbac() -> Result<()> {
         leader: ReplicaId(id16(2)),
         prev_order: 0,
         prev_term: AuthorityTerm::ZERO,
+        entry_term: AuthorityTerm(4),
         leader_commit: 0,
         entries: vec![ReplicatedEntry {
             order: 1,

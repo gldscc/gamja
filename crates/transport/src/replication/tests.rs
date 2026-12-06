@@ -2,6 +2,7 @@
 use super::*;
 use crate::ClientConfig;
 use bytes::Bytes;
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::*;
 use model::{ChunkId, Error, Result};
 use std::{
@@ -55,6 +56,7 @@ fn mk_batch(
         leader: rep(1),
         prev_order,
         prev_term: AuthorityTerm(prev_term),
+        entry_term: AuthorityTerm(term),
         leader_commit: prev_order,
         entries,
     }
@@ -85,7 +87,7 @@ impl QuorumReplica for MockQuorum {
             return Ok(ReplicateReply::LogGap {
                 term: *cur,
                 last_durable_order: last,
-                last_durable_term: log.last().map_or(AuthorityTerm::ZERO, |x| x.term),
+                last_durable_term: log.last().map_or(AuthorityTerm::ZERO, |x| x.entry_term),
             });
         }
         let d = b.last_order();
@@ -101,14 +103,23 @@ impl QuorumReplica for MockQuorum {
         if r.term < cur {
             return Ok(ReadFenceReply::StaleTerm { current_term: cur });
         }
+        let log = self.2.lock().unwrap();
         Ok(ReadFenceReply::Confirmed {
             term: cur,
-            durable_order: self
-                .2
-                .lock()
-                .unwrap()
-                .last()
-                .map_or(0, ReplicatedBatch::last_order),
+            durable_order: log.last().map_or(0, ReplicatedBatch::last_order),
+            durable_term: log.last().map_or(AuthorityTerm::ZERO, |b| b.entry_term),
+        })
+    }
+    fn request_vote(&self, r: VoteRequest) -> Result<VoteReply> {
+        r.validate()?;
+        let mut cur = self.1.lock().unwrap();
+        let granted = r.term > *cur;
+        if granted {
+            *cur = r.term;
+        }
+        Ok(VoteReply {
+            term: *cur,
+            granted,
         })
     }
     fn fetch_log(&self, r: FetchLogRequest) -> Result<FetchLogReply> {
@@ -241,7 +252,29 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         cli.read_fence(fq)?,
         ReadFenceReply::Confirmed {
             term: AuthorityTerm(2),
-            durable_order: 2
+            durable_order: 2,
+            durable_term: AuthorityTerm(2)
+        }
+    );
+    let vote = VoteRequest {
+        group: grp(1),
+        term: AuthorityTerm(3),
+        candidate: rep(2),
+        last_order: 2,
+        last_term: AuthorityTerm(2),
+    };
+    assert_eq!(
+        cli.request_vote(vote)?,
+        VoteReply {
+            term: AuthorityTerm(3),
+            granted: true
+        }
+    );
+    assert_eq!(
+        cli.request_vote(vote)?,
+        VoteReply {
+            term: AuthorityTerm(3),
+            granted: false
         }
     );
     *q1.1.lock().unwrap() = AuthorityTerm(5);

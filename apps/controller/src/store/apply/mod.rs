@@ -27,7 +27,6 @@ use self::{
 };
 use super::{
     COMMAND_CODEC, COMMAND_MUTATION_TAG, StoreInner,
-    catchup::batch_entry_term,
     commands::{ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind},
     save_raft_meta,
     snapshot::{ControllerReadSnapshot, SnapshotDelta},
@@ -175,7 +174,7 @@ pub(super) fn apply_locked(
         let mut next_meta = guard.meta.clone();
         next_meta.committed_order = next_meta.committed_order.max(target_commit);
         next_meta.applied_order = next_order;
-        next_meta.applied_term = batch_entry_term(&batch).0;
+        next_meta.applied_term = batch.entry_term.0;
 
         let (outcome, delta) =
             apply_command_in_tx(&tx, &mut next_meta, cmd, guard.allow_loopback_hooks)?;

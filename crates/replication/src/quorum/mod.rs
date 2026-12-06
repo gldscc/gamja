@@ -1,8 +1,8 @@
 //! Tier 1 Quorum coordinator with `r - 1` persistent bounded peer-sender threads.
 //!
 //! Guarantees that a dead or slow minority replica never stalls quorum progress,
-//! enforces strict monotonic authority terms on step-down, automatically backfills
-//! lagging peers on `LogGap` from [`super::CatchupLog`], and provides quorum `read_fence`.
+//! enforces strict monotonic authority terms on step-down, repairs lagging or divergent peers
+//! on `LogGap` from [`super::ReplicatedLog`], and provides quorum `read_fence`.
 
 mod coordinator;
 mod dispatch;

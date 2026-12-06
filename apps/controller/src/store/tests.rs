@@ -41,6 +41,7 @@ fn batch(order: u64, term: u64, len: usize) -> ReplicatedBatch {
         leader: ReplicaId([1; 16]),
         prev_order: prev,
         prev_term: AuthorityTerm(if prev == 0 { 0 } else { term }),
+        entry_term: AuthorityTerm(term),
         leader_commit: prev,
         entries: vec![ReplicatedEntry {
             order,
@@ -255,6 +256,7 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
         leader: pid,
         prev_order: 1,
         prev_term: AuthorityTerm(1),
+        entry_term: AuthorityTerm(1),
         leader_commit: 1,
         entries: vec![batch(2, 1, 16).entries.remove(0)],
     };
@@ -276,7 +278,7 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
             && is_unk(store.apply_committed_up_to(2))
             && is_unk(store.handle_replicate_batch(&rep_b))
             && is_unk(store.handle_fetch_log(fl))
-            && store.fetch_batches_after(0, 8, 1024) == (0, vec![], false)
+            && is_unk(store.fetch_batches_after(0, 8, 1024))
             && store.list_agents().unwrap().len() == 4
             && store.raft_meta().applied_order == 8
     );
@@ -806,4 +808,101 @@ fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
     drop(store);
     let reopened = ControllerStore::open(dir.path(), gid, rid).unwrap();
     assert_eq!(reopened.raft_meta().domain_revisions, expected);
+}
+
+mod log_matching {
+    use super::{Cmd, ControllerStore};
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicateReply};
+    use tempfile::{TempDir, tempdir};
+
+    const GID: ReplicaGroupId = ReplicaGroupId([9; 16]);
+    const T1: AuthorityTerm = AuthorityTerm(1);
+    const T2: AuthorityTerm = AuthorityTerm(2);
+
+    fn replica(id: u8) -> (TempDir, ControllerStore) {
+        let dir = tempdir().unwrap();
+        let store = ControllerStore::open(dir.path(), GID, ReplicaId([id; 16])).unwrap();
+        (dir, store)
+    }
+
+    fn accepted(reply: ReplicateReply) {
+        assert!(
+            matches!(reply, ReplicateReply::Accepted { .. }),
+            "expected Accepted, got {reply:?}"
+        );
+    }
+
+    /// B1: a follower holding an uncommitted entry from a deposed term must not commit it when
+    /// the new leader advertises a commit point at the same order from a different term.
+    #[test]
+    fn heartbeat_commit_requires_entry_term_match() {
+        let (_da, a) = replica(1);
+        let (_df, f) = replica(2);
+        let (_dc, c) = replica(3);
+
+        // Term 1: leader A writes orders 1 and 2; only order 1 commits before A is deposed.
+        a.persist_term_and_vote(1, Some(ReplicaId([1; 16])))
+            .unwrap();
+        let b1 = a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        accepted(f.handle_replicate_batch(&b1).unwrap());
+        a.apply_committed_up_to(1).unwrap();
+        let b2 = a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        accepted(f.handle_replicate_batch(&b2).unwrap());
+        assert_eq!(f.raft_meta().committed_order, 1);
+
+        // Term 2: C (which only holds order 1) wins and writes its own order 2.
+        accepted(c.handle_replicate_batch(&b1).unwrap());
+        c.persist_term_and_vote(2, Some(ReplicaId([3; 16])))
+            .unwrap();
+        let mut c2 = c.stage_leader_batch(T2, &Cmd::Noop).unwrap();
+
+        // C advertises commit (2, term 2). F's entry at order 2 is from term 1: commit nothing.
+        assert!(f.commit_matching(2, T2).unwrap().is_empty());
+        assert_eq!(f.raft_meta().committed_order, 1);
+        assert!(!f.log_matches(2, T2).unwrap());
+
+        // C repairs F: the divergent tail is replaced and C's entry commits.
+        c2.leader_commit = 2;
+        accepted(f.handle_replicate_batch(&c2).unwrap());
+        assert_eq!(f.raft_meta().committed_order, 2);
+        assert!(f.log_matches(2, T2).unwrap());
+    }
+
+    /// A batch verifies the follower log only through its own last order; a longer local tail
+    /// from a deposed term stays uncommitted even when the leader's commit point is beyond it.
+    #[test]
+    fn replicate_commit_is_bounded_by_verified_prefix() {
+        let (_da, a) = replica(1);
+        let (_df, f) = replica(2);
+
+        a.persist_term_and_vote(1, Some(ReplicaId([1; 16])))
+            .unwrap();
+        let b1 = a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        let b2 = a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        let b3 = a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        for b in [&b1, &b2, &b3] {
+            accepted(f.handle_replicate_batch(b).unwrap());
+        }
+        assert_eq!(f.raft_meta().committed_order, 0);
+
+        // A term-2 leader that shares only order 1 reships it while its commit point is 3.
+        let mut reship = b1.clone();
+        reship.term = T2;
+        reship.leader = ReplicaId([3; 16]);
+        reship.leader_commit = 3;
+        accepted(f.handle_replicate_batch(&reship).unwrap());
+        assert_eq!(f.raft_meta().committed_order, 1);
+    }
+
+    /// The leader's advertised commit cursor names the term of its committed entry.
+    #[test]
+    fn commit_cursor_reports_committed_entry_term() {
+        let (_da, a) = replica(1);
+        assert_eq!(a.commit_cursor().unwrap(), (0, AuthorityTerm::ZERO));
+        a.persist_term_and_vote(1, Some(ReplicaId([1; 16])))
+            .unwrap();
+        a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
+        a.apply_committed_up_to(1).unwrap();
+        assert_eq!(a.commit_cursor().unwrap(), (1, T1));
+    }
 }

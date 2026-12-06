@@ -172,6 +172,13 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        path: "/v1/repl/quorum/vote",
+        opcode: opcode::QUORUM_VOTE,
+        qos: QosTier::P0,
+        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        target: DispatchTarget::Replication,
+    },
+    RpcRoute {
         path: wire::agent::PATH_STATUS,
         opcode: opcode::AGENT_STATUS,
         qos: QosTier::P0,
@@ -505,7 +512,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 32);
+        assert_eq!(ROUTE_TABLE.len(), 33);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -540,6 +547,7 @@ mod tests {
             opcode::QUORUM_REPLICATE,
             opcode::QUORUM_FENCE,
             opcode::QUORUM_FETCH,
+            opcode::QUORUM_VOTE,
             opcode::AGENT_STATUS,
             opcode::AGENT_ADMIN,
             opcode::CONTROL,

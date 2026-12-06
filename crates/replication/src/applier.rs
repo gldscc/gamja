@@ -1,45 +1,23 @@
 //! Tier 1 `QuorumReplica` implementation for deterministic follower apply,
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
-use super::{CatchupLog, QuorumCoordinator, ReplState};
+use super::{
+    ApprovalApplyPort, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    ReplicatedLog,
+};
 use contracts::agent::PromoteTermRequest;
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
-    QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
-    ReplicatedBatch,
+    AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
+    MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
+    ReplicaId, ReplicateReply, ReplicatedBatch,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Weak};
 use volume::journal::approval::{ApprovalJournal, ReplicatedRecord};
 
 const MAX_CHECKPOINT_RETRIES: usize = 8;
-
-/// Narrow hexagonal port decoupling [`ReplicaApplier`] from the concrete approval runtime
-/// (`pool::approval::Runtime`).
-pub trait ApprovalApplyPort: Send + Sync {
-    /// Highest durable approval order applied on this local replica.
-    fn last_order(&self) -> u64;
-
-    /// Authority term of the highest durable approval order (`0` before first term).
-    fn last_term(&self) -> u64;
-
-    /// Deterministically apply a contiguous batch of replicated approval records locally.
-    fn apply_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
-
-    /// Recommended maximum number of records to checkpoint per retry step.
-    fn checkpoint_batch_limit(&self) -> usize;
-
-    /// Checkpoint up to `maximum` applied approval records into the underlying COW store,
-    /// returning the number of records checkpointed.
-    fn checkpoint(&self, maximum: usize) -> Result<usize>;
-
-    /// Wake the background checkpoint worker if pending approval records crossed the threshold.
-    fn notify_checkpoint_if_needed(&self);
-}
 
 /// Summary returned by [`ReplicaApplier::catch_up_from`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,13 +39,38 @@ pub type StepDownHook = Arc<dyn Fn(AuthorityTerm) + Send + Sync>;
 pub struct ReplicaApplier {
     group: ReplicaGroupId,
     replica: ReplicaId,
+    /// Keeps the approval runtime alive; [`ReplicatedLog`] only holds it weakly.
     runtime: Arc<dyn ApprovalApplyPort>,
     state: Arc<ReplState>,
-    catchup: Arc<CatchupLog>,
+    log: Arc<ReplicatedLog>,
     coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
     on_step_down: Mutex<Option<StepDownHook>>,
-    apply_lock: Mutex<()>,
-    committed_order: AtomicU64,
+    /// Serializes log mutation and holds the prefix proven to match the current term's leader.
+    apply_lock: Mutex<LeaderMatch>,
+}
+
+/// The longest log prefix this replica has proven identical to the leader of `term`.
+///
+/// A leader's commit index is only safe to adopt within this prefix: below it every entry is the
+/// leader's own, so committing there can never make a deposed entry visible.
+#[derive(Clone, Copy, Debug, Default)]
+struct LeaderMatch {
+    term: AuthorityTerm,
+    order: u64,
+}
+
+impl LeaderMatch {
+    fn record(&mut self, term: AuthorityTerm, order: u64) {
+        if self.term != term {
+            *self = Self { term, order };
+        } else {
+            self.order = self.order.max(order);
+        }
+    }
+
+    fn through(self, term: AuthorityTerm, leader_commit: u64) -> Option<u64> {
+        (self.term == term).then(|| leader_commit.min(self.order))
+    }
 }
 
 impl ReplicaApplier {
@@ -78,20 +81,17 @@ impl ReplicaApplier {
         state: Arc<ReplState>,
         catchup: Arc<CatchupLog>,
     ) -> Result<Self> {
-        group.validate()?;
-        replica.validate()?;
-        let meta = state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
-        let initial_committed = meta.committed_order.max(runtime.last_order());
+        let log = ReplicatedLog::new(group, replica, &runtime, catchup)?;
+        state.ensure_meta(group, replica, AuthorityTerm::ZERO)?;
         Ok(Self {
             group,
             replica,
             runtime,
             state,
-            catchup,
+            log,
             coordinator: Mutex::new(None),
             on_step_down: Mutex::new(None),
-            apply_lock: Mutex::new(()),
-            committed_order: AtomicU64::new(initial_committed),
+            apply_lock: Mutex::new(LeaderMatch::default()),
         })
     }
 
@@ -122,26 +122,55 @@ impl ReplicaApplier {
         self.runtime.last_order()
     }
 
-    pub fn committed_order(&self) -> u64 {
-        let local = self.committed_order.load(Ordering::Acquire);
-        self.coordinator_ref()
-            .map_or(local, |coord| local.max(coord.committed_order()))
+    pub fn replica_id(&self) -> ReplicaId {
+        self.replica
     }
 
-    pub fn catchup_log(&self) -> &Arc<CatchupLog> {
-        &self.catchup
+    /// Raft up-to-date cursor of this replica's last durable entry (creation term, order).
+    pub fn last_log(&self) -> LogCursor {
+        LogCursor::new(
+            AuthorityTerm(self.runtime.last_term()),
+            self.runtime.last_order(),
+        )
+    }
+
+    /// The replicated log this replica applies to and ships from.
+    pub fn replicated_log(&self) -> &Arc<ReplicatedLog> {
+        &self.log
+    }
+
+    /// Durably adopt a strictly higher authority `term` observed from a peer (clearing this
+    /// replica's vote for the old term) and depose any attached lower-term coordinator.
+    pub fn observe_term(&self, term: AuthorityTerm) -> Result<AuthorityTerm> {
+        term.validate()?;
+        let _guard = self.apply_lock.lock();
+        let meta = self.state.advance_term(term)?;
+        self.notify_step_down(meta.current_term);
+        Ok(meta.current_term)
+    }
+
+    /// Highest order known committed: the local committed floor, or the attached leader's.
+    pub fn committed_order(&self) -> u64 {
+        let local = self.log.committed_floor().unwrap_or(0);
+        self.coordinator_ref()
+            .map_or(local, |coord| local.max(coord.committed_order()))
     }
 
     pub fn repl_state(&self) -> &Arc<ReplState> {
         &self.state
     }
 
-    /// Promote this caught-up replica to a strictly higher `new_term`, verifying that
-    /// its durable applied order meets `min_required_order` BEFORE persisting the new term.
+    /// Commit this replica as the owner of `new_term`, verifying that its durable applied order
+    /// meets `min_required_order` BEFORE persisting anything.
     ///
-    /// On success, `ReplMeta.current_term` is durably persisted to `new_term`, any attached
-    /// lower-term `QuorumCoordinator` is stepped down, and the replica's durable order is
-    /// returned so the caller can attach a new Primary `QuorumCoordinator` at `new_term`.
+    /// `new_term` must either be strictly higher than the durable `current_term` (the term is then
+    /// claimed by recording this replica's own vote for it) or equal to it with this replica's
+    /// vote already cast for itself (an election it won). Any other equal term belongs to, or may
+    /// still be granted to, another candidate and is rejected as stale, so no two replicas can
+    /// both commit leadership of one term.
+    ///
+    /// On success, `ReplMeta.current_term` is durably `new_term` with `voted_for = self`, any
+    /// attached lower-term `QuorumCoordinator` is stepped down, and the durable order is returned.
     pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
         new_term.validate()?;
         let _guard = self.apply_lock.lock();
@@ -150,7 +179,8 @@ impl ReplicaApplier {
             .state
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-        if new_term <= meta.current_term {
+        let owns_term = new_term == meta.current_term && meta.voted_for == Some(self.replica);
+        if new_term < meta.current_term || (new_term == meta.current_term && !owns_term) {
             return Err(PromoteTermRequest::stale_term_error(
                 new_term,
                 meta.current_term,
@@ -164,34 +194,79 @@ impl ReplicaApplier {
             ).into()));
         }
 
+        if !owns_term {
+            let (_, granted) = self.state.cast_vote(new_term, self.replica, true)?;
+            if !granted {
+                return Err(PromoteTermRequest::stale_term_error(
+                    new_term,
+                    meta.current_term,
+                ));
+            }
+        }
         let durable_term = AuthorityTerm(self.runtime.last_term());
         if durable_order > 0 && durable_term > AuthorityTerm::ZERO {
             self.state
                 .record_committed(new_term, durable_order, durable_term)?;
-        } else {
-            self.state.advance_term(new_term)?;
         }
-        self.committed_order
-            .fetch_max(durable_order, Ordering::AcqRel);
+        self.log.commit_through(durable_order)?;
         self.notify_step_down(new_term);
         Ok(durable_order)
     }
 
-    /// Pull and deterministically apply all committed batches strictly after this
-    /// replica's durable order from `leader` via bounded `FetchLog` rounds.
+    /// Establish verified Primary leadership for the term this replica owns: build a
+    /// [`QuorumCoordinator`] at `config.term`, confirm it with a quorum `ReadFence(config.term)`
+    /// (fencing any returning stale Primary), and attach it to this applier.
+    ///
+    /// Fails closed (coordinator shut down, nothing attached) unless this replica durably owns
+    /// `config.term` (see [`Self::promote_to_term`]) and the quorum read fence succeeds.
+    pub fn assume_leadership(
+        &self,
+        config: QuorumConfig,
+        peers: Vec<QuorumPeer>,
+    ) -> Result<std::sync::Arc<QuorumCoordinator>> {
+        if config.group != self.group || config.replica != self.replica {
+            return Err(Error::InvalidArgument(
+                "leadership config does not match this replica".into(),
+            ));
+        }
+        let meta = self
+            .state
+            .load_meta()?
+            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
+        if meta.current_term != config.term || meta.voted_for != Some(self.replica) {
+            return Err(PromoteTermRequest::stale_term_error(
+                config.term,
+                meta.current_term,
+            ));
+        }
+        let coordinator =
+            QuorumCoordinator::new(config, peers, self.state.clone(), self.log.clone())?;
+        if let Err(error) = coordinator.read_fence(self.last_log().order) {
+            coordinator.shutdown();
+            return Err(error);
+        }
+        self.attach_coordinator(&coordinator);
+        Ok(coordinator)
+    }
+
+    /// Pull `leader`'s log after this replica's committed floor via bounded `FetchLog` rounds,
+    /// replacing any divergent uncommitted suffix and applying what the leader holds.
+    ///
+    /// Starting from the committed floor (not the local log end) lets a longer divergent tail
+    /// be verified entry by entry and replaced, instead of hiding the leader's entries.
     pub fn catch_up_from(&self, leader: &dyn QuorumReplica) -> Result<CatchupReport> {
         let mut applied_batches = 0u64;
         let mut applied_entries = 0u64;
         let mut last_term = self.current_term()?;
+        let mut cursor = self.log.committed_floor()?;
 
         loop {
-            let after_order = self.runtime.last_order();
             let min_term = self.current_term()?;
             let reply = leader.fetch_log(FetchLogRequest {
                 group: self.group,
                 requester: self.replica,
                 min_term,
-                after_order,
+                after_order: cursor,
                 max_entries: MAX_FETCH_LOG_ENTRIES as u32,
                 max_bytes: MAX_FETCH_LOG_BYTES as u32,
             })?;
@@ -206,15 +281,13 @@ impl ReplicaApplier {
                 ));
             }
             if reply.term > min_term {
-                self.state.advance_term(reply.term)?;
-                self.notify_step_down(reply.term);
-                last_term = reply.term;
+                last_term = self.observe_term(reply.term)?;
             }
             if reply.earliest_retained_order > 1
-                && after_order.saturating_add(1) < reply.earliest_retained_order
+                && cursor.saturating_add(1) < reply.earliest_retained_order
             {
                 return Err(CatchupLog::follower_lags_retained_error(
-                    after_order,
+                    cursor,
                     reply.earliest_retained_order,
                 ));
             }
@@ -222,7 +295,7 @@ impl ReplicaApplier {
                 break;
             }
 
-            let mut progressed = false;
+            let start = cursor;
             for batch in reply.batches {
                 let entry_count = batch.entries.len() as u64;
                 let before = self.runtime.last_order();
@@ -232,10 +305,10 @@ impl ReplicaApplier {
                         durable_order,
                     } => {
                         last_term = term;
+                        cursor = durable_order;
                         if durable_order > before {
                             applied_batches += 1;
                             applied_entries += entry_count;
-                            progressed = true;
                         }
                     }
                     ReplicateReply::StaleTerm { current_term } => {
@@ -247,13 +320,21 @@ impl ReplicaApplier {
                     ReplicateReply::LogGap {
                         last_durable_order, ..
                     } => {
-                        return Err(Error::Conflict(format!(
-                            "unexpected LogGap during catch-up at local order {last_durable_order}"
-                        ).into()));
+                        // A divergent suffix was removed: resume from the reported cursor.
+                        if last_durable_order >= start {
+                            return Err(Error::Conflict(
+                                format!(
+                                    "catch-up made no progress at local order {last_durable_order}"
+                                )
+                                .into(),
+                            ));
+                        }
+                        cursor = last_durable_order;
+                        break;
                     }
                 }
             }
-            if !reply.has_more || !progressed {
+            if cursor == start || (!reply.has_more && cursor > start) {
                 break;
             }
         }
@@ -283,10 +364,10 @@ impl ReplicaApplier {
         }
     }
 
-    fn apply_with_checkpoint_retry(&self, records: &[ReplicatedRecord<'_>]) -> Result<()> {
+    fn append_with_checkpoint_retry(&self, records: &[ReplicatedRecord<'_>]) -> Result<()> {
         let mut attempts = 0usize;
         loop {
-            match self.runtime.apply_replicated_batch(records) {
+            match self.runtime.append_replicated_batch(records) {
                 Ok(_) => return Ok(()),
                 Err(error)
                     if ApprovalJournal::needs_checkpoint(&error)
@@ -303,6 +384,9 @@ impl ReplicaApplier {
             }
         }
     }
+
+    /// Raft `AppendEntries`: accept `batch` only where this log matches the leader at
+    /// `(prev_order, prev_term)`, replacing a conflicting uncommitted suffix.
     fn apply_batch(
         &self,
         batch: &ReplicatedBatch,
@@ -315,13 +399,13 @@ impl ReplicaApplier {
             ));
         }
         let rpc_term = authority_term.unwrap_or(batch.term);
-        if rpc_term < batch.term {
+        if rpc_term < batch.entry_term {
             return Err(Error::InvalidArgument(
                 "authority term precedes replicated batch term".into(),
             ));
         }
 
-        let _guard = self.apply_lock.lock();
+        let mut leader_match = self.apply_lock.lock();
 
         let mut meta = self
             .state
@@ -337,74 +421,84 @@ impl ReplicaApplier {
             meta = self.state.advance_term(rpc_term)?;
             self.notify_step_down(rpc_term);
         }
+        let gap = |cursor: LogCursor| ReplicateReply::LogGap {
+            term: meta.current_term,
+            last_durable_order: cursor.order,
+            last_durable_term: cursor.term,
+        };
 
-        let local_order = self.runtime.last_order();
-        let local_term = AuthorityTerm(self.runtime.last_term());
-        let first_order = batch.first_order();
-        let last_order = batch.last_order();
-
-        // Idempotent duplicate handling for already-applied batches.
-        if last_order <= local_order {
-            if let Some(existing_digest) = self.catchup.lookup_digest(first_order, last_order)
-                && existing_digest != batch.batch_digest()
-            {
-                return Err(Error::Corruption(
-                    "replicated batch digest conflicts with already-applied log entries".into(),
-                ));
+        // Log matching at the predecessor. The committed prefix is identical on every replica
+        // (Leader Completeness), so only an uncommitted predecessor needs its term checked.
+        let local = self.log.last_log()?;
+        if batch.prev_order > local.order {
+            return Ok(gap(local));
+        }
+        let floor = self.log.committed_floor()?;
+        if batch.prev_order > floor {
+            let held = self.log.term_at(batch.prev_order)?.ok_or_else(|| {
+                Error::Corruption("held uncommitted replicated entry has no term".into())
+            })?;
+            if held != batch.prev_term {
+                self.log.truncate_after(batch.prev_order - 1)?;
+                return Ok(gap(self.log.last_log()?));
             }
-            let next_commit = batch.leader_commit.min(local_order);
-            self.committed_order
-                .fetch_max(next_commit, Ordering::AcqRel);
-            return Ok(ReplicateReply::Accepted {
-                term: meta.current_term,
-                durable_order: local_order,
-            });
         }
 
-        // Partial overlap or log gap -> instruct leader to resend strictly from `local_order`.
-        if batch.prev_order != local_order {
-            return Ok(ReplicateReply::LogGap {
-                term: meta.current_term,
-                last_durable_order: local_order,
-                last_durable_term: local_term,
-            });
-        }
-        if batch.prev_order > 0 && batch.prev_term != local_term {
-            return Err(Error::Conflict(
-                format!(
-                    "replicated batch prev_term {} disagrees with local durable term {local_term}",
-                    batch.prev_term
-                )
-                .into(),
-            ));
+        // Entries this replica already holds are verified against what it actually holds: a
+        // different creation term marks a deposed suffix to replace; the same term with
+        // different content can never happen and is corruption.
+        let mut matched = 0usize;
+        let overlap_through = local.order.min(batch.last_order());
+        if overlap_through > batch.prev_order {
+            for (held_term, held) in self.log.held_entries(batch.prev_order, overlap_through)? {
+                if held_term != batch.entry_term {
+                    if held.order <= floor {
+                        return Err(Error::Corruption(
+                            "replicated batch conflicts with a committed log entry".into(),
+                        ));
+                    }
+                    self.log.truncate_after(held.order - 1)?;
+                    break;
+                }
+                if held != batch.entries[matched] {
+                    return Err(Error::Corruption(
+                        "replicated entry differs from the held entry of the same term".into(),
+                    ));
+                }
+                matched += 1;
+            }
         }
 
-        let records: Vec<ReplicatedRecord<'_>> = batch
-            .entries
+        // Commit what the leader committed and this log now provably shares, so checkpointing
+        // can free journal space before the append.
+        let prefix = batch.prev_order + matched as u64;
+        self.log.commit_through(batch.leader_commit.min(prefix))?;
+
+        let records: Vec<ReplicatedRecord<'_>> = batch.entries[matched..]
             .iter()
             .map(|entry| ReplicatedRecord {
                 order: entry.order,
                 epoch: entry.epoch,
-                term: batch.term.get(),
+                term: batch.entry_term.get(),
                 origin_incarnation: entry.origin_incarnation,
                 origin_sequence: entry.origin_sequence,
                 mutation: &entry.mutation,
                 payload: entry.payload.as_ref(),
             })
             .collect();
+        if !records.is_empty() {
+            self.append_with_checkpoint_retry(&records)?;
+        }
 
-        self.apply_with_checkpoint_retry(&records)?;
-        self.catchup.append(batch)?;
-
-        let durable_order = self.runtime.last_order();
-        let next_commit = batch.leader_commit.min(durable_order);
-        self.committed_order
-            .fetch_max(next_commit, Ordering::AcqRel);
+        let matched_through = batch.last_order();
+        leader_match.record(meta.current_term, matched_through);
+        self.log
+            .commit_through(batch.leader_commit.min(matched_through))?;
         self.runtime.notify_checkpoint_if_needed();
 
         Ok(ReplicateReply::Accepted {
             term: meta.current_term,
-            durable_order,
+            durable_order: matched_through,
         })
     }
 }
@@ -423,7 +517,7 @@ impl QuorumReplica for ReplicaApplier {
         if request.group != self.group {
             return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
         }
-        let _guard = self.apply_lock.lock();
+        let leader_match = self.apply_lock.lock();
         let mut meta = self
             .state
             .load_meta()?
@@ -438,9 +532,33 @@ impl QuorumReplica for ReplicaApplier {
             meta = self.state.advance_term(request.term)?;
             self.notify_step_down(request.term);
         }
+        // The fence doubles as the leader's commit notification (its read index is committed).
+        if let Some(through) = leader_match.through(meta.current_term, request.read_order) {
+            self.log.commit_through(through)?;
+        }
+        let last = self.last_log();
         Ok(ReadFenceReply::Confirmed {
             term: meta.current_term,
-            durable_order: self.runtime.last_order(),
+            durable_order: last.order,
+            durable_term: last.term,
+        })
+    }
+
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        request.validate()?;
+        if request.group != self.group {
+            return Err(Error::InvalidArgument("vote request group mismatch".into()));
+        }
+        let _guard = self.apply_lock.lock();
+        let candidate_log = LogCursor::new(request.last_term, request.last_order);
+        let up_to_date = candidate_log >= self.last_log();
+        let (meta, granted) = self
+            .state
+            .cast_vote(request.term, request.candidate, up_to_date)?;
+        self.notify_step_down(meta.current_term);
+        Ok(VoteReply {
+            term: meta.current_term,
+            granted,
         })
     }
 
@@ -462,7 +580,7 @@ impl QuorumReplica for ReplicaApplier {
                 .into(),
             ));
         }
-        let slice = self.catchup.fetch(
+        let slice = self.log.read(
             request.after_order,
             request.max_entries as usize,
             request.max_bytes as usize,

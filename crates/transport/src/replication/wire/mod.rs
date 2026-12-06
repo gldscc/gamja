@@ -7,6 +7,7 @@ pub(crate) use batch::{BatchRequestReader, read_batch_body};
 pub(crate) use stream::read_fetch_log_reply_stream;
 
 use crate::wire::{Decoder, Encoder, REQUEST_MAGIC, VERSION};
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES,
     MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
@@ -21,6 +22,7 @@ use std::io::Write;
 pub(crate) const PATH_QUORUM_REPLICATE: &str = "/v1/repl/quorum/replicate";
 pub(crate) const PATH_QUORUM_FENCE: &str = "/v1/repl/quorum/fence";
 pub(crate) const PATH_QUORUM_FETCH: &str = "/v1/repl/quorum/fetch";
+pub(crate) const PATH_QUORUM_VOTE: &str = "/v1/repl/quorum/vote";
 pub(crate) const PATH_SHARD_PUT: &str = "/v1/repl/shard/put";
 pub(crate) const PATH_SHARD_GET: &str = "/v1/repl/shard/get";
 pub(crate) const PATH_SHARD_GET_RANGE: &str = "/v1/repl/shard/get_range";
@@ -35,9 +37,10 @@ pub(crate) const CMD_GET_SHARD: u8 = 44;
 pub(crate) const CMD_GET_SHARD_RANGE: u8 = 45;
 pub(crate) const CMD_HEAD_SHARD: u8 = 46;
 pub(crate) const CMD_DELETE_SHARD: u8 = 47;
+pub(crate) const CMD_REQUEST_VOTE: u8 = 48;
 
 pub(crate) const REQUEST_HEADER_BYTES: usize = 11;
-pub(crate) const BATCH_BODY_HEADER_BYTES: usize = 66;
+pub(crate) const BATCH_BODY_HEADER_BYTES: usize = 74;
 pub(crate) const REPLICATE_PREFIX_BYTES: usize = REQUEST_HEADER_BYTES + BATCH_BODY_HEADER_BYTES;
 pub(crate) const ENTRY_META_HEADER_BYTES: usize = 44;
 pub(crate) const ENTRY_PAYLOAD_HEADER_BYTES: usize = 40;
@@ -237,10 +240,12 @@ pub(crate) fn encode_read_fence_reply(reply: ReadFenceReply) -> Result<Vec<u8>> 
         ReadFenceReply::Confirmed {
             term,
             durable_order,
+            durable_term,
         } => {
             e.u8(0);
             e.u64(term.0);
             e.u64(durable_order);
+            e.u64(durable_term.0);
         }
         ReadFenceReply::StaleTerm { current_term } => {
             e.u8(1);
@@ -255,12 +260,53 @@ pub(crate) fn decode_read_fence_reply(d: &mut Decoder<'_>) -> Result<ReadFenceRe
         0 => Ok(ReadFenceReply::Confirmed {
             term: AuthorityTerm(d.u64()?),
             durable_order: d.u64()?,
+            durable_term: AuthorityTerm(d.u64()?),
         }),
         1 => Ok(ReadFenceReply::StaleTerm {
             current_term: AuthorityTerm(d.u64()?),
         }),
         _ => Err(Error::Corruption("invalid ReadFenceReply tag".into())),
     }
+}
+
+pub(crate) fn encode_vote_request(req: VoteRequest) -> Result<Encoder> {
+    req.validate()?;
+    let mut e = Encoder::request(CMD_REQUEST_VOTE);
+    e.fixed(&req.group.0);
+    e.u64(req.term.0);
+    e.fixed(&req.candidate.0);
+    e.u64(req.last_order);
+    e.u64(req.last_term.0);
+    Ok(e)
+}
+
+pub(crate) fn decode_vote_request(d: &mut Decoder<'_>) -> Result<VoteRequest> {
+    let req = VoteRequest {
+        group: ReplicaGroupId(read_bytes(d.take(16)?)?),
+        term: AuthorityTerm(d.u64()?),
+        candidate: ReplicaId(read_bytes(d.take(16)?)?),
+        last_order: d.u64()?,
+        last_term: AuthorityTerm(d.u64()?),
+    };
+    req.validate()?;
+    Ok(req)
+}
+
+pub(crate) fn encode_vote_reply(reply: VoteReply) -> Result<Vec<u8>> {
+    let mut e = Encoder::response();
+    e.u64(reply.term.0);
+    e.u8(u8::from(reply.granted));
+    e.finish()
+}
+
+pub(crate) fn decode_vote_reply(d: &mut Decoder<'_>) -> Result<VoteReply> {
+    let term = AuthorityTerm(d.u64()?);
+    let granted = match d.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corruption("invalid VoteReply granted flag".into())),
+    };
+    Ok(VoteReply { term, granted })
 }
 
 pub(crate) fn encode_fetch_log_request(req: FetchLogRequest) -> Result<Encoder> {

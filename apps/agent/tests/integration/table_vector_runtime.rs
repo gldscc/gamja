@@ -618,7 +618,7 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         rid(2),
         rt1.clone(),
         st1.clone(),
-        cl1.clone(),
+        cl1,
     )?);
     let dur = app1.applied_order();
     app1.promote_to_term(AuthorityTerm(3), dur)?;
@@ -631,9 +631,7 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         QuorumConfig::new(grp, rid(2), AuthorityTerm(3)),
         peers,
         st1,
-        cl1,
-        dur,
-        AuthorityTerm(rt1.last_term()),
+        app1.replicated_log().clone(),
     )?;
     rt1.attach_quorum(coord1.clone())?;
     let r1w = rt1.clone();
@@ -659,6 +657,8 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         tid,
         mk_item("beta", 3, 30, "post", [0.0, 0.0, 1.0, 0.0], None),
     ))?;
+    // Followers learn the commit from the leader's next message; the read fence delivers it.
+    rt1.read_fence()?;
     assert!(
         tbl_f2
             .get_item(&get_req(tid, "beta", 3, false))?
@@ -666,6 +666,7 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
             .is_some()
     );
     tbl1.engine().delete_table(tid)?;
+    rt1.read_fence()?;
     assert!(matches!(tbl_f2.get_table_schema(tid), Err(Error::NotFound)));
 
     drop((tbl1, tbl_f2, app1));

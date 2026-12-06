@@ -1,6 +1,6 @@
 use super::{
     ConsensusEngine,
-    peers::CatchUpTask,
+    peers::{CatchUpTask, LeaderEnvelope, repair_from},
     types::{ConsensusRole, random_duration_ms, random_election_timeout},
 };
 use crate::store::ControllerCommand;
@@ -223,22 +223,26 @@ impl ConsensusEngine {
     }
 
     pub(super) fn send_leader_heartbeats(&self, term: AuthorityTerm) {
-        let meta = self.store.raft_meta();
+        let (leader_commit, leader_commit_term) = match self.store.commit_cursor() {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                model::log::error(
+                    "gamja-controller",
+                    "leader commit cursor unreadable; skipping heartbeat round",
+                    &[model::log::Field::display("error", &err)],
+                );
+                return;
+            }
+        };
         let (my_last_order, _) = self.store.last_log_cursor();
-        let hb = Arc::new(ConsensusHeartbeat {
-            group: self.config.group_id,
-            term,
-            leader: self.config.replica_id,
-            leader_commit: meta.committed_order,
-            leader_addr: self.advertise_addr.as_ref().to_owned(),
-        });
+        let hb = Arc::new(self.heartbeat(term, leader_commit, leader_commit_term));
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
         let deadline = Instant::now() + Duration::from_millis(350);
         let rx = self.dispatcher.dispatch_heartbeat(hb, deadline);
 
         let mut acks = 1usize;
-        let mut lagging_peers = Vec::new();
+        let mut repair_peers = Vec::new();
 
         for _ in 0..total_peers {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -263,8 +267,13 @@ impl ConsensusEngine {
                     acks += 1;
                     self.ephemeral
                         .record_peer_reachable(peer.replica_id, reply.durable_order);
-                    if reply.durable_order < my_last_order {
-                        lagging_peers.push((peer, reply.durable_order));
+                    if let Some(from_order) = repair_from(
+                        &self.store,
+                        my_last_order,
+                        reply.durable_order,
+                        reply.durable_term,
+                    ) {
+                        repair_peers.push((peer, from_order));
                     }
                 }
                 Ok((peer, Err(_))) => {
@@ -281,30 +290,47 @@ impl ConsensusEngine {
             }
         }
 
-        // Catch up any lagging follower on its bounded per-peer worker without spawning threads.
-        let leader_id = self.config.replica_id;
-        let leader_commit = meta.committed_order;
-        for (peer, durable_order) in lagging_peers {
+        // Repair followers on their bounded per-peer worker without spawning threads.
+        let envelope = LeaderEnvelope {
+            term,
+            leader: self.config.replica_id,
+            leader_commit,
+        };
+        for (peer, from_order) in repair_peers {
             self.dispatcher.dispatch_catch_up(
                 peer.replica_id,
                 CatchUpTask {
-                    from_order: durable_order,
-                    leader_term: term,
-                    leader_id,
-                    leader_commit,
+                    from_order,
+                    envelope,
                 },
             );
         }
     }
 
-    pub(super) fn fire_commit_heartbeat(&self, term: AuthorityTerm, leader_commit: u64) {
-        let hb = Arc::new(ConsensusHeartbeat {
+    /// Push the leader's commit point to followers promptly (best-effort, coalesced per peer).
+    pub(super) fn fire_commit_heartbeat(
+        &self,
+        term: AuthorityTerm,
+        leader_commit: u64,
+        leader_commit_term: AuthorityTerm,
+    ) {
+        let hb = Arc::new(self.heartbeat(term, leader_commit, leader_commit_term));
+        self.dispatcher.dispatch_commit_heartbeat(hb);
+    }
+
+    fn heartbeat(
+        &self,
+        term: AuthorityTerm,
+        leader_commit: u64,
+        leader_commit_term: AuthorityTerm,
+    ) -> ConsensusHeartbeat {
+        ConsensusHeartbeat {
             group: self.config.group_id,
             term,
             leader: self.config.replica_id,
             leader_commit,
+            leader_commit_term,
             leader_addr: self.advertise_addr.as_ref().to_owned(),
-        });
-        self.dispatcher.dispatch_commit_heartbeat(hb);
+        }
     }
 }

@@ -281,7 +281,8 @@ impl ConsensusEngine {
 
         // Push commit index to followers promptly (best-effort async fire-and-forget).
         if !self.peers.is_empty() {
-            self.fire_commit_heartbeat(term, meta.committed_order);
+            let (leader_commit, leader_commit_term) = self.store.commit_cursor()?;
+            self.fire_commit_heartbeat(term, leader_commit, leader_commit_term);
         }
 
         let outcome = outcomes

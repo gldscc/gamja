@@ -2,7 +2,10 @@
 
 mod journal;
 mod lane;
+mod log;
 mod merge;
+
+pub use log::LogEntry;
 
 use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
@@ -54,6 +57,9 @@ pub struct ApprovalJournal {
     active: AtomicU8,
     order: AtomicU64,
     term: AtomicU64,
+    /// Highest order projected into read views. Replicated records above it are durable log
+    /// entries awaiting commit: never visible, never checkpointed, and still removable.
+    projected: AtomicU64,
     visible: [AtomicU64; 2],
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for journal checkpointing.
@@ -145,12 +151,12 @@ impl LaneCheckpoint {
     }
 }
 
-/// Uncheckpointed approval occupancy across the Store's two physical lanes.
+/// Checkpointable (visible, uncheckpointed) approval occupancy across the Store's two lanes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PendingStatus {
-    /// Number of uncheckpointed durable records currently queued in each lane.
+    /// Number of visible, uncheckpointed records currently queued in each lane.
     pub lanes: [usize; 2],
-    /// Total uncheckpointed durable records across both lanes.
+    /// Total visible, uncheckpointed records across both lanes.
     pub total: usize,
     /// Maximum uncheckpointed records per lane before checkpointing is required.
     pub max_lane: usize,

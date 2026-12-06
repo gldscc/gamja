@@ -4,6 +4,7 @@ use super::{
     AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, MAX_FETCH_LOG_BYTES,
     MAX_FETCH_LOG_ENTRIES, ReplicaGroupId, ReplicaId,
 };
+use crate::controller::{VoteReply, VoteRequest};
 use bytes::Bytes;
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -56,17 +57,50 @@ impl ReplicatedEntry {
     }
 }
 
+/// Raft up-to-date log position of a replica: its last durable entry's creation term and order.
+///
+/// The derived ordering compares `term` first and `order` second, which is exactly Raft's
+/// "at least as up-to-date" rule (§5.4.1): a log whose last entry has a newer term wins regardless
+/// of length, so a longer stale-term uncommitted tail never outranks a committed newer-term log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogCursor {
+    pub term: AuthorityTerm,
+    pub order: u64,
+}
+
+impl LogCursor {
+    pub const EMPTY: Self = Self {
+        term: AuthorityTerm::ZERO,
+        order: 0,
+    };
+
+    pub fn new(term: AuthorityTerm, order: u64) -> Self {
+        Self { term, order }
+    }
+}
+
 /// One contiguous, term-fenced Tier 1 batch replicated from Primary to Quorum Followers.
+///
+/// Two terms travel with every batch and must never be conflated:
+/// - `term` is the sender's *authority* term, the fencing term the receiver checks against its
+///   durable `current_term`. A leader re-sending historical batches (backfill) re-wraps them under
+///   its own authority with [`ReplicatedBatch::with_authority`].
+/// - `entry_term` is the term in which the entries were *created*. Receivers persist it as each
+///   record's term, so every replica holds an identical term history for the same orders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplicatedBatch {
     pub group: ReplicaGroupId,
+    /// Sender's authority (fencing) term.
     pub term: AuthorityTerm,
     pub leader: ReplicaId,
     /// Global order of the entry immediately preceding `entries[0]` (`0` for the first batch).
     pub prev_order: u64,
-    /// Authority term of `prev_order` (`AuthorityTerm::ZERO` iff `prev_order == 0`).
+    /// Creation term of `prev_order` (`AuthorityTerm::ZERO` iff `prev_order == 0`).
     pub prev_term: AuthorityTerm,
+    /// Creation term of every entry in this batch (`prev_term <= entry_term <= term`).
+    pub entry_term: AuthorityTerm,
     /// Leader's known quorum-committed global order (piggybacked commit notification).
     pub leader_commit: u64,
     /// `1..=MAX_BATCH_ENTRIES` strictly contiguous entries.
@@ -77,9 +111,11 @@ impl ReplicatedBatch {
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
         self.term.validate()?;
+        self.entry_term.validate()?;
         self.leader.validate()?;
         if (self.prev_order == 0) != (self.prev_term == AuthorityTerm::ZERO)
-            || self.prev_term > self.term
+            || self.prev_term > self.entry_term
+            || self.entry_term > self.term
         {
             return Err(Error::InvalidArgument(
                 "invalid replicated batch predecessor cursor or term".into(),
@@ -114,6 +150,19 @@ impl ReplicatedBatch {
         Ok(())
     }
 
+    /// Re-wrap this batch (typically a stored historical batch) under a leader's authority
+    /// `term` for re-sending, preserving its `entry_term`, predecessor cursor, and digest.
+    pub fn with_authority(mut self, term: AuthorityTerm, leader: ReplicaId) -> Self {
+        self.term = term;
+        self.leader = leader;
+        self
+    }
+
+    /// Log cursor of this batch's last entry.
+    pub fn last_cursor(&self) -> LogCursor {
+        LogCursor::new(self.entry_term, self.last_order())
+    }
+
     pub fn first_order(&self) -> u64 {
         self.entries.first().map_or(0, |e| e.order)
     }
@@ -127,11 +176,14 @@ impl ReplicatedBatch {
     }
 
     /// Deterministic BLAKE3 fingerprint of this batch's logical contents for idempotency checks.
+    ///
+    /// Covers the creation `entry_term`, never the sender's authority `term`, so a historical batch
+    /// re-wrapped under a newer leader keeps the digest every replica stored for it.
     pub fn batch_digest(&self) -> ChunkId {
         let mut buf = Vec::with_capacity(64 + self.entries.len() * 112);
-        buf.extend_from_slice(b"gamja/repl/batch/v1");
+        buf.extend_from_slice(b"gamja/repl/batch/v2");
         buf.extend_from_slice(&self.group.0);
-        buf.extend_from_slice(&self.term.0.to_be_bytes());
+        buf.extend_from_slice(&self.entry_term.0.to_be_bytes());
         buf.extend_from_slice(&self.prev_order.to_be_bytes());
         buf.extend_from_slice(&self.prev_term.0.to_be_bytes());
         buf.extend_from_slice(
@@ -183,10 +235,25 @@ pub struct ReadFenceRequest {
     pub group: ReplicaGroupId,
     pub term: AuthorityTerm,
     pub leader: ReplicaId,
+    /// The leader's read index. It never exceeds the leader's commit index, so a follower adopts
+    /// it as committed within the log prefix it has proven to share with this term's leader.
     pub read_order: u64,
 }
 
 impl ReadFenceRequest {
+    /// A term probe sent by a replica that does not (yet) lead `term`: an election candidate or a
+    /// restarting primary checking for a newer term. It fences peers up to `term` and collects
+    /// their log cursors but carries no read index (`read_order == 0`), because the sender knows
+    /// no commit index that a peer could adopt within its prefix matched to `term`'s leader.
+    pub fn probe(group: ReplicaGroupId, term: AuthorityTerm, sender: ReplicaId) -> Self {
+        Self {
+            group,
+            term,
+            leader: sender,
+            read_order: 0,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
         self.term.validate()?;
@@ -196,12 +263,17 @@ impl ReadFenceRequest {
 }
 
 /// Follower response to `QuorumReplica::read_fence`.
+///
+/// A read fence only confirms or fences authority; it never grants leadership. Leadership of a
+/// term is granted exclusively through `QuorumReplica::request_vote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFenceReply {
+    /// Follower accepts `term`; reports its last durable log cursor for election ranking.
     Confirmed {
         term: AuthorityTerm,
         durable_order: u64,
+        durable_term: AuthorityTerm,
     },
     StaleTerm {
         current_term: AuthorityTerm,
@@ -261,6 +333,12 @@ pub trait QuorumReplica: Send + Sync {
 
     /// Confirm the caller's `AuthorityTerm` is still current without requiring disk sync.
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply>;
+
+    /// Grant or deny this replica's single vote for `request.term` (Raft `RequestVote`).
+    ///
+    /// A replica grants at most one candidate per term (durably recorded before replying) and
+    /// only a candidate whose last log cursor is at least as up-to-date as its own.
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply>;
 
     /// Return committed batches strictly after `request.after_order` for catch-up sync.
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply>;

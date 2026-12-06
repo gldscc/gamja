@@ -6,6 +6,7 @@ mod fs_ops;
 mod proof;
 mod recovery;
 mod segments;
+mod trim;
 
 use crate::device::frame_io as frames;
 use format::{Cursor, HEADER, Identity, Page};

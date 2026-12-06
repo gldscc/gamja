@@ -71,12 +71,11 @@ impl ReplState {
                     current_term: min_term,
                     committed_order: 0,
                     committed_term: AuthorityTerm::ZERO,
+                    voted_for: None,
                 },
             };
-            let changed = tx.get(META_KEY)?.is_none() || min_term > meta.current_term;
-            if min_term > meta.current_term {
-                meta.current_term = min_term;
-            }
+            let fresh = tx.get(META_KEY)?.is_none();
+            let changed = meta.observe_term(min_term) || fresh;
             meta.validate()?;
             if changed {
                 let encoded = encode_meta(&meta)?;
@@ -94,13 +93,50 @@ impl ReplState {
                 .get(META_KEY)?
                 .ok_or_else(|| Error::Conflict("replication metadata not initialized".into()))?;
             let mut meta = decode_meta(&raw)?;
-            if new_term > meta.current_term {
-                meta.current_term = new_term;
+            if meta.observe_term(new_term) {
                 meta.validate()?;
                 let encoded = encode_meta(&meta)?;
                 tx.put(META_KEY, &encoded)?;
             }
             Ok(meta)
+        })
+    }
+
+    /// Durably decide this replica's single vote for `term` in one fsynced COW transaction.
+    ///
+    /// A strictly higher `term` is adopted first (clearing any earlier vote). The vote is granted
+    /// to `candidate` only when `candidate_up_to_date` holds and this replica has not already
+    /// granted `term` to a different candidate; re-requests by the same candidate are idempotent.
+    /// A stale `term` is never granted. Returns the resulting metadata and the decision.
+    pub fn cast_vote(
+        &self,
+        term: AuthorityTerm,
+        candidate: ReplicaId,
+        candidate_up_to_date: bool,
+    ) -> Result<(ReplMeta, bool)> {
+        term.validate()?;
+        candidate.validate()?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let raw = tx
+                .get(META_KEY)?
+                .ok_or_else(|| Error::Conflict("replication metadata not initialized".into()))?;
+            let mut meta = decode_meta(&raw)?;
+            if term < meta.current_term {
+                return Ok((meta, false));
+            }
+            let mut changed = meta.observe_term(term);
+            let granted =
+                candidate_up_to_date && meta.voted_for.is_none_or(|voted| voted == candidate);
+            if granted && meta.voted_for.is_none() {
+                meta.voted_for = Some(candidate);
+                changed = true;
+            }
+            if changed {
+                meta.validate()?;
+                let encoded = encode_meta(&meta)?;
+                tx.put(META_KEY, &encoded)?;
+            }
+            Ok((meta, granted))
         })
     }
 
@@ -129,11 +165,7 @@ impl ReplState {
                     "cannot record commit under stale authority term".into(),
                 ));
             }
-            let mut changed = false;
-            if term > meta.current_term {
-                meta.current_term = term;
-                changed = true;
-            }
+            let mut changed = meta.observe_term(term);
             if committed_order > meta.committed_order {
                 meta.committed_order = committed_order;
                 meta.committed_term = committed_term;

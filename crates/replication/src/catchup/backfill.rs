@@ -83,7 +83,7 @@ fn plan_fetch_locations(inner: &Inner, after_order: u64, max_entries: usize) -> 
 
 fn slice_overlapping_batch(batch: &mut ReplicatedBatch, after_order: u64) -> bool {
     if batch.first_order() <= after_order {
-        let split_prev_term = batch.term;
+        let split_prev_term = batch.entry_term;
         batch.entries.retain(|e| e.order > after_order);
         if batch.entries.is_empty() {
             return false;
@@ -119,6 +119,7 @@ fn split_oversized_batch(
         leader: batch.leader,
         prev_order: batch.prev_order,
         prev_term: batch.prev_term,
+        entry_term: batch.entry_term,
         leader_commit: batch.leader_commit,
         entries: chunk_entries,
     };
@@ -271,6 +272,7 @@ mod tests {
             leader: rep_id(1),
             prev_order: first_order - 1,
             prev_term: AuthorityTerm(if first_order > 1 { 2 } else { 0 }),
+            entry_term: AuthorityTerm(2),
             leader_commit: last_order,
             entries,
         }

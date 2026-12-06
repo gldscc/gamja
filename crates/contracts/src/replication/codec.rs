@@ -14,7 +14,7 @@ use model::{
 pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
     batch.validate()?;
     let entry_count = checked_u32_len(batch.entries.len(), "replicated_batch_entries")?;
-    let mut total = 68usize;
+    let mut total = 76usize;
     for entry in &batch.entries {
         total = total
             .checked_add(40 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
@@ -28,6 +28,7 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
     out.extend_from_slice(&batch.leader.0);
     out.extend_from_slice(&batch.prev_order.to_be_bytes());
     out.extend_from_slice(&batch.prev_term.0.to_be_bytes());
+    out.extend_from_slice(&batch.entry_term.0.to_be_bytes());
     out.extend_from_slice(&batch.leader_commit.to_be_bytes());
     out.extend_from_slice(&entry_count.to_be_bytes());
     for entry in &batch.entries {
@@ -54,6 +55,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
     let leader = ReplicaId(cursor.read_bytes::<16>()?);
     let prev_order = cursor.read_u64_be()?;
     let prev_term = AuthorityTerm(cursor.read_u64_be()?);
+    let entry_term = AuthorityTerm(cursor.read_u64_be()?);
     let leader_commit = cursor.read_u64_be()?;
     let count = cursor.read_u32_be()? as usize;
     if count == 0 || count > MAX_BATCH_ENTRIES {
@@ -99,6 +101,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
         leader,
         prev_order,
         prev_term,
+        entry_term,
         leader_commit,
         entries,
     };
@@ -119,6 +122,7 @@ mod tests {
             leader: ReplicaId([3; 16]),
             prev_order: 10,
             prev_term: AuthorityTerm(2),
+            entry_term: AuthorityTerm(2),
             leader_commit: 9,
             entries: vec![
                 ReplicatedEntry {

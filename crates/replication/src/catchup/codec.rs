@@ -8,7 +8,7 @@ use model::{
 pub(super) fn encode_frame_header(
     first_order: u64,
     last_order: u64,
-    term: AuthorityTerm,
+    entry_term: AuthorityTerm,
     digest: ChunkId,
     body: &[u8],
 ) -> Result<[u8; FRAME_HEADER_BYTES]> {
@@ -17,7 +17,7 @@ pub(super) fn encode_frame_header(
     hdr[..8].copy_from_slice(FRAME_MAGIC);
     hdr[8..16].copy_from_slice(&first_order.to_be_bytes());
     hdr[16..24].copy_from_slice(&last_order.to_be_bytes());
-    hdr[24..32].copy_from_slice(&term.get().to_be_bytes());
+    hdr[24..32].copy_from_slice(&entry_term.get().to_be_bytes());
     hdr[32..64].copy_from_slice(&digest.0);
     hdr[64..68].copy_from_slice(&body_len.to_be_bytes());
     let hash = frame::checksum(&hdr[..68], body);
@@ -35,14 +35,14 @@ pub(super) fn parse_frame_header(
     }
     let first_order = cursor.read_u64_be()?;
     let last_order = cursor.read_u64_be()?;
-    let term = AuthorityTerm(cursor.read_u64_be()?);
+    let entry_term = AuthorityTerm(cursor.read_u64_be()?);
     let digest = ChunkId(cursor.read_bytes::<32>()?);
     let body_len = cursor.read_u32_be()?;
     let checksum = cursor.read_bytes::<32>()?;
     cursor.finish()?;
     if first_order == 0
         || last_order < first_order
-        || term.validate().is_err()
+        || entry_term.validate().is_err()
         || body_len == 0
         || body_len as usize > MAX_FRAME_BODY_BYTES
     {
@@ -50,5 +50,12 @@ pub(super) fn parse_frame_header(
             "invalid catchup frame header fields".into(),
         ));
     }
-    Ok((first_order, last_order, term, digest, body_len, checksum))
+    Ok((
+        first_order,
+        last_order,
+        entry_term,
+        digest,
+        body_len,
+        checksum,
+    ))
 }

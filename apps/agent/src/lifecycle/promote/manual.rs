@@ -1,11 +1,10 @@
 use super::super::cluster::{PeerEndpoint, ReplicationCluster};
-use crate::config::{ReplicationConfig, ReplicationPeer, ReplicationRole};
+use crate::config::{ReplicationConfig, ReplicationPeer};
 use contracts::{
     agent::{PromotePeer, PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
 use model::{Error, Result};
-use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::Arc,
@@ -32,11 +31,12 @@ impl ReplicationCluster {
     /// Complete Tier 1 promotion & fencing handshake:
     /// 1. Resolve quorum peer endpoints (from `req.peers` or configured quorum peers).
     /// 2. Execute `FetchLog` catch-up from surviving peers if local order < `min_required_order`.
-    /// 3. Persist `ReplMeta.term = new_term` and verify `durable_order >= min_required_order`.
-    /// 4. Build `QuorumCoordinator` at `new_term` and execute `ReadFence(new_term)` across quorum
-    ///    (fencing any returning stale Primary); fail closed without switching role if quorum fails.
-    /// 5. ONLY after `ReadFence` + catch-up succeed, attach/switch `Runtime` quorum and flip role
-    ///    to `Primary` (caller then wakes immediate heartbeat to `gamja-controller`).
+    /// 3. Claim `new_term` (durable term + own vote) and verify `durable_order >= min_required_order`.
+    /// 4. `replication::ReplicaApplier::assume_leadership` builds the `QuorumCoordinator` at
+    ///    `new_term` and executes `ReadFence(new_term)` across quorum (fencing any returning stale
+    ///    Primary); fail closed without switching role if quorum fails.
+    /// 5. ONLY after `ReadFence` + catch-up succeed, switch `Runtime` quorum and flip role to
+    ///    `Primary` and wake an immediate heartbeat to `gamja-controller`.
     pub fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
         req.validate()?;
         if req.group != self.meta.config.group_id {
@@ -78,67 +78,21 @@ impl ReplicationCluster {
             }
         }
 
-        // 2. Persist `ReplMeta.term = new_term` and enforce `durable_order >= min_required_order`.
+        // 2. Claim `new_term` (durable term + own vote) and enforce `durable_order >= min_required_order`.
         let durable_order = self
             .engines
             .applier
             .promote_to_term(req.new_term, req.min_required_order)?;
 
-        // 3. Connect `QuorumCoordinator` at `new_term` and execute quorum `ReadFence(new_term)`.
-        let quorum_peers: Vec<QuorumPeer> = quorum_endpoints
-            .iter()
-            .map(|peer| QuorumPeer {
-                replica: peer.config.replica_id,
-                node: peer.config.node.clone(),
-                client: peer.client.clone(),
-            })
-            .collect();
-        let mut quorum_cfg = QuorumConfig::new(
-            self.meta.config.group_id,
-            self.meta.config.replica_id,
-            req.new_term,
-        );
-        quorum_cfg.rpc_timeout = self.meta.config.rpc_timeout();
-        let coord = QuorumCoordinator::new(
-            quorum_cfg,
-            quorum_peers,
-            self.engines.state.clone(),
-            self.engines.catchup.clone(),
-            self.engines.runtime.last_order(),
-            AuthorityTerm(self.engines.runtime.last_term()),
+        // 3. Build the `QuorumCoordinator` at `new_term`, confirm it with a quorum
+        //    `ReadFence(new_term)` and attach it; fail closed without switching role otherwise.
+        let coord = self.engines.applier.assume_leadership(
+            self.quorum_config(req.new_term),
+            super::commit::quorum_peers(&quorum_endpoints),
         )?;
 
-        if let Err(err) = coord.read_fence(durable_order) {
-            // Fail closed: do NOT flip role or attach coordinator if quorum ReadFence failed!
-            coord.shutdown();
-            return Err(err);
-        }
-
-        // 4. Quorum ReadFence + catch-up succeeded -> switch Runtime quorum and flip to Primary!
-        self.engines.applier.attach_coordinator(&coord);
-        let prev_rt_coord = self.engines.runtime.replace_quorum(coord.clone());
-        let prev_role_coord = {
-            let _write = self.role.role_state_lock.lock();
-            let mut next = (**self.role.role_state.load()).clone();
-            next.role = ReplicationRole::Primary;
-            let mut next_peers: Vec<PeerEndpoint> = next
-                .peers
-                .iter()
-                .filter(|p| !p.config.quorum)
-                .cloned()
-                .collect();
-            next_peers.extend(quorum_endpoints);
-            next.peers = next_peers;
-            let prev = next.coordinator.replace(coord);
-            self.role.role_state.store(Arc::new(next));
-            prev
-        };
-        if let Some(old) = prev_role_coord {
-            self.retire_coordinator(old);
-        }
-        if let Some(old) = prev_rt_coord {
-            self.retire_coordinator(old);
-        }
+        // 4. Switch Runtime quorum and flip to Primary.
+        self.install_primary(coord, Some(quorum_endpoints));
 
         Ok(PromoteTermReply {
             term: req.new_term,
@@ -213,7 +167,6 @@ impl ReplicationCluster {
 pub(in crate::lifecycle) fn probe_higher_peer_term(
     config: &ReplicationConfig,
     peers: &[PeerEndpoint],
-    read_order: u64,
 ) -> Option<AuthorityTerm> {
     let clients: Vec<_> = peers
         .iter()
@@ -224,12 +177,7 @@ pub(in crate::lifecycle) fn probe_higher_peer_term(
         return None;
     }
     let current_term_bound = AuthorityTerm(config.term);
-    let req = ReadFenceRequest {
-        group: config.group_id,
-        term: current_term_bound,
-        leader: config.replica_id,
-        read_order,
-    };
+    let req = ReadFenceRequest::probe(config.group_id, current_term_bound, config.replica_id);
     model::exec::global_fanout_pool()
         .map(clients, move |client| match client.read_fence(req) {
             Ok(ReadFenceReply::StaleTerm { current_term }) if current_term > current_term_bound => {

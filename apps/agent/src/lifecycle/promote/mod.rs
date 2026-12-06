@@ -1,9 +1,12 @@
 //! Tier 1 planned step-down, manual `promote_term`, and parallel RPO=0 quorum self-promotion
 //! driven by incoming `ClusterMapEpoch` (`epoch E -> E+1`, `min_term = E+1`) over `GJRPC01` `P0`.
+//!
+//! The election protocol itself (probe, ranking, one-vote-per-term, catch-up, term commit) is
+//! owned by `replication::run_election`; this module only maps cluster state into it and installs
+//! the resulting role.
 
 mod commit;
 mod manual;
-mod quorum;
 mod types;
 
 pub(super) use manual::probe_higher_peer_term;
@@ -13,14 +16,14 @@ pub use types::{
 
 use super::cluster::{PeerEndpoint, ReplicationCluster};
 use crate::config::ReplicationRole;
-use commit::OutcomeParams;
+use commit::{OutcomeParams, quorum_peers};
 use contracts::{
     agent::NodeState,
     controller::ClusterMapEpoch,
     replication::{AuthorityTerm, ReplicaId},
 };
 use model::{Error, Result};
-use quorum::CatchupStage;
+use replication::ElectionOutcome;
 use std::{collections::BTreeSet, time::Instant};
 
 struct EpochPromotionContext {
@@ -37,11 +40,9 @@ enum EpochPrep {
 
 impl ReplicationCluster {
     /// Execute RPO=0 quorum self-promotion on this group when `epoch` (`min_term = E+1`) indicates
-    /// this agent belongs to an affected replica group whose leader failed:
-    /// 1. Probe surviving peers in parallel via `ReadFence(term >= E+1)` (`GJRPC01` `P0`).
-    /// 2. Verify quorum consensus and elect the highest `durable_order` eligible candidate (`RPO=0`).
-    /// 3. Catch up missing log entries via `FetchLog` (`P0` lane); followers fence locally and exit.
-    /// 4. Commit Primary leadership at `target_term` and attach a verified `QuorumCoordinator`.
+    /// this agent belongs to an affected replica group whose leader failed, by running
+    /// `replication::run_election` at `target_term` and installing the resulting role: Primary
+    /// when this replica won the term's vote quorum, fenced Follower otherwise.
     pub fn promote_from_cluster_epoch(
         &self,
         epoch: &ClusterMapEpoch,
@@ -62,60 +63,82 @@ impl ReplicationCluster {
             EpochPrep::Outcome(outcome) => return Ok(Some(outcome)),
             EpochPrep::Proceed(ctx) => ctx,
         };
-
         let total_replicas = 1 + ctx.quorum_peers.len();
-        let local_order = self.engines.applier.applied_order();
 
-        // Stage 1: Peer probe (`ReadFence(target_term)` across quorum peers).
-        let confirmed_peers =
-            self.probe_quorum_peers(target_term, local_order, &ctx.quorum_peers)?;
-
-        // Stage 2: Quorum consensus & RPO=0 highest-order candidate election.
-        let election = self.elect_quorum_winner(
-            target_term,
-            local_order,
-            total_replicas,
-            &confirmed_peers,
+        let election = replication::run_election(
+            &self.engines.applier,
+            self.quorum_config(target_term),
+            quorum_peers(&ctx.quorum_peers),
             &ctx.ineligible,
-        )?;
+        );
+        let outcome = match election {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.fence_local_at_term(self.engines.applier.current_term()?)?;
+                return Err(error);
+            }
+        };
 
-        // Stage 3: Log catch-up via `FetchLog` (`P0`); non-winners fence locally and return.
-        if let CatchupStage::FollowerFenced { durable_order } =
-            self.catchup_promotion_logs(target_term, &election, &confirmed_peers)?
-        {
-            return Ok(Some(self.build_promotion_outcome(OutcomeParams {
-                epoch: epoch.epoch,
-                new_term: target_term,
-                winner_replica: election.winner_replica,
-                winner_node_id: election.winner_node_id,
+        let params = match outcome {
+            ElectionOutcome::Leader {
+                coordinator,
                 durable_order,
-                quorum_confirmed: election.quorum_confirmed,
-                total_replicas,
-                promoted_locally: false,
-                fenced_replicas: &ctx.unavailable,
-                started,
-            })));
+                votes_granted,
+            } => {
+                self.install_primary(coordinator, None);
+                OutcomeParams {
+                    epoch: epoch.epoch,
+                    new_term: target_term,
+                    winner_replica: self.meta.config.replica_id,
+                    winner_node_id: self.meta.node_id.clone(),
+                    durable_order,
+                    quorum_confirmed: votes_granted,
+                    total_replicas,
+                    promoted_locally: true,
+                    fenced_replicas: &ctx.unavailable,
+                    started,
+                }
+            }
+            ElectionOutcome::Follower {
+                winner,
+                winner_node,
+                durable_order,
+                quorum_confirmed,
+            } => {
+                self.fence_local_at_term(target_term)?;
+                OutcomeParams {
+                    epoch: epoch.epoch,
+                    new_term: target_term,
+                    winner_replica: winner,
+                    winner_node_id: winner_node,
+                    durable_order,
+                    quorum_confirmed,
+                    total_replicas,
+                    promoted_locally: false,
+                    fenced_replicas: &ctx.unavailable,
+                    started,
+                }
+            }
+        };
+        Ok(Some(self.build_promotion_outcome(params)))
+    }
+
+    /// Return all group replica IDs not present in `fenced_replicas`.
+    pub fn surviving_members(&self, fenced_replicas: &[ReplicaId]) -> Vec<ReplicaId> {
+        let fenced: BTreeSet<ReplicaId> = fenced_replicas.iter().copied().collect();
+        let mut members = Vec::new();
+        if !fenced.contains(&self.meta.config.replica_id) {
+            members.push(self.meta.config.replica_id);
         }
-
-        // Stage 4: Elected winner commits `target_term` and attaches `QuorumCoordinator`.
-        let durable_order = self.commit_promoted_primary(
-            target_term,
-            &ctx.quorum_peers,
-            election.max_observed_order,
-        )?;
-
-        Ok(Some(self.build_promotion_outcome(OutcomeParams {
-            epoch: epoch.epoch,
-            new_term: target_term,
-            winner_replica: self.meta.config.replica_id,
-            winner_node_id: self.meta.node_id.clone(),
-            durable_order,
-            quorum_confirmed: election.quorum_confirmed,
-            total_replicas,
-            promoted_locally: true,
-            fenced_replicas: &ctx.unavailable,
-            started,
-        })))
+        let guard = self.role.role_state.load();
+        for peer in &guard.peers {
+            let id = peer.config.replica_id;
+            if !fenced.contains(&id) && !members.contains(&id) {
+                members.push(id);
+            }
+        }
+        members.sort();
+        members
     }
 
     fn prepare_epoch_promotion(

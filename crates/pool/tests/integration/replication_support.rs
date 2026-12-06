@@ -1,4 +1,5 @@
 use crate::support::create_image;
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
     ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, SegmentId,
@@ -202,6 +203,16 @@ impl QuorumReplica for FaultyQuorumPeer {
         self.inner_arc()?.read_fence(request)
     }
 
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(VoteReply {
+                term: current_term,
+                granted: false,
+            });
+        }
+        self.inner_arc()?.request_vote(request)
+    }
+
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
         if self.offline.load(Ordering::Acquire) {
             return Err(sim_offline("simulated peer offline"));
@@ -315,7 +326,6 @@ pub struct ReplicaNode {
     pub img: PathBuf,
     pub rt: Arc<Runtime>,
     pub state: Arc<ReplState>,
-    pub log: Arc<CatchupLog>,
     pub applier: Arc<ReplicaApplier>,
     pub peer: Arc<FaultyQuorumPeer>,
 }
@@ -335,7 +345,7 @@ impl ReplicaNode {
         };
         let rt = open_shared_runtime(&img)?;
         let state = Arc::new(ReplState::new(rt.pool().raw_store()));
-        let log = Arc::new(CatchupLog::open(
+        let archive = Arc::new(CatchupLog::open(
             dir.join(format!("clog-{tag}")),
             rt.pool().raw_store(),
             DEFAULT_MAX_CATCHUP_BYTES,
@@ -345,14 +355,13 @@ impl ReplicaNode {
             rep_id(idx),
             rt.clone(),
             state.clone(),
-            log.clone(),
+            archive,
         )?);
         let peer = FaultyQuorumPeer::new(applier.clone());
         Ok(Self {
             img,
             rt,
             state,
-            log,
             applier,
             peer,
         })
@@ -365,8 +374,6 @@ pub fn start_quorum(
     term: u64,
     primary: &ReplicaNode,
     followers: &[&ReplicaNode],
-    init_order: u64,
-    init_term: AuthorityTerm,
 ) -> Result<Arc<QuorumCoordinator>> {
     let peers = followers
         .iter()
@@ -380,9 +387,7 @@ pub fn start_quorum(
         QuorumConfig::new(group, rep_id(primary_idx), AuthorityTerm(term)),
         peers,
         primary.state.clone(),
-        primary.log.clone(),
-        init_order,
-        init_term,
+        primary.applier.replicated_log().clone(),
     )?;
     primary.applier.attach_coordinator(&coord);
     primary.rt.attach_quorum(coord.clone())?;
@@ -468,6 +473,7 @@ pub fn dummy_batch(
         leader: rep_id(1),
         prev_order: order - 1,
         prev_term: AuthorityTerm(prev_term),
+        entry_term: AuthorityTerm(term),
         leader_commit: order,
         entries: vec![contracts::replication::ReplicatedEntry {
             order,

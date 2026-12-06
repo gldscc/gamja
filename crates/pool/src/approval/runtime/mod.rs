@@ -39,7 +39,7 @@ pub(crate) use types::Job;
 use types::{Control, QuorumMode, Reply, SLOTS};
 use volume::{
     Limits,
-    journal::approval::{BarrierGuard, PendingStatus, ReplicatedRecord},
+    journal::approval::{BarrierGuard, LogEntry, PendingStatus, ReplicatedRecord},
 };
 
 const QUORUM_LOCK_LEVEL: u8 = 5;
@@ -104,33 +104,69 @@ impl Runtime {
         self.bound.shared.executor.visible_sequences()
     }
 
-    /// Deterministically apply a pre-ordered Tier 1 replicated batch onto lane 0 and project
-    /// into Block, Files, S3, and Tier 2 StripeManifest overlays.
-    pub fn apply_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+    /// Durably append a pre-ordered Tier 1 replicated batch onto lane 0 as uncommitted log
+    /// entries. Nothing becomes visible until [`Self::project_through`] learns the commit.
+    pub fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+        self.bound.shared.executor.append_replicated(records)
+    }
+
+    /// Highest replicated order projected into Block, Files, S3, manifest and table views.
+    pub fn projected_order(&self) -> u64 {
+        self.bound.shared.executor.projected_order()
+    }
+
+    /// Project every committed replicated entry through `order` into Block, Files, S3, Tier 2
+    /// StripeManifest and table KV views, returning the new projected order.
+    pub fn project_through(&self, order: u64) -> Result<u64> {
         let shared = &self.bound.shared;
-        let published =
-            shared
-                .executor
-                .apply_replicated_batch(records, |_, payload, record, decision| {
-                    if pool_block::approval::matches(&decision) {
-                        shared.block.project(payload, record, decision)
-                    } else if files::matches(&decision) {
-                        shared.files.project(payload, record, decision)
-                    } else if s3::matches(&decision) {
-                        shared.objects.project(payload, record, decision)
-                    } else if replication::matches_manifest_decision(&decision) {
-                        shared.manifests.project(payload, record, decision)
-                    } else if super::table_kv::matches(&decision) {
-                        super::table_kv::project(&self.bound.pool.store, payload, record, decision)
-                    } else {
-                        Err(Error::Corruption(
-                            "unknown replicated Pool approval decision".into(),
-                        ))
-                    }
-                })?;
+        let projected = shared
+            .executor
+            .project_through(order, |payload, record, decision| {
+                if pool_block::approval::matches(&decision) {
+                    shared.block.project(payload, record, decision)
+                } else if files::matches(&decision) {
+                    shared.files.project(payload, record, decision)
+                } else if s3::matches(&decision) {
+                    shared.objects.project(payload, record, decision)
+                } else if replication::matches_manifest_decision(&decision) {
+                    shared.manifests.project(payload, record, decision)
+                } else if super::table_kv::matches(&decision) {
+                    super::table_kv::project(&self.bound.pool.store, payload, record, decision)
+                } else {
+                    Err(Error::Corruption(
+                        "unknown replicated Pool approval decision".into(),
+                    ))
+                }
+            })?;
         self.notify_checkpoint_progress();
         self.notify_checkpoint_if_needed();
-        Ok(published.len())
+        Ok(projected)
+    }
+
+    /// Remove the uncommitted replicated suffix after `order`.
+    pub fn truncate_replicated_after(&self, order: u64) -> Result<()> {
+        self.bound.shared.executor.truncate_after(order)
+    }
+
+    /// Read held replicated log entries after `after_order`.
+    pub fn read_replicated_log(
+        &self,
+        after_order: u64,
+        max_entries: usize,
+        max_payload_bytes: usize,
+        with_payload: bool,
+    ) -> Result<Vec<LogEntry>> {
+        self.bound.shared.executor.read_log(
+            after_order,
+            max_entries,
+            max_payload_bytes,
+            with_payload,
+        )
+    }
+
+    /// Creation term of the held replicated entry at `order`.
+    pub fn replicated_term_at(&self, order: u64) -> Result<Option<u64>> {
+        self.bound.shared.executor.term_at(order)
     }
 
     pub fn pool(&self) -> &Pool {

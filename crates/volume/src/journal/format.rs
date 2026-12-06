@@ -30,6 +30,16 @@ impl Cursor {
     };
 }
 
+/// Durable in-flight removal of the publication suffix `(keep_through, void_through]`.
+///
+/// Written before any proof slot is cleared and deleted once the suffix is gone, so recovery can
+/// finish a removal that a crash interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Removal {
+    pub keep_through: u64,
+    pub void_through: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecordData<'a> {
     pub(super) incarnation: [u8; 16],
@@ -217,6 +227,71 @@ impl Identity {
         let mut key = *b"\x80volume/shard-cut/\x00\x00";
         key[18..].copy_from_slice(&shard.to_be_bytes());
         key
+    }
+
+    /// COW key of this shard's in-flight [`Removal`].
+    pub(super) fn removal_key(self) -> [u8; 20] {
+        let mut key = *b"\x80volume/shard-trm/\x00\x00";
+        key[18..].copy_from_slice(&self.shard.to_be_bytes());
+        key
+    }
+
+    /// COW key recording that the publication batch starting at `batch_start` was cut short.
+    pub(super) fn batch_head_key(self, batch_start: u64) -> [u8; 27] {
+        let mut key = *b"\x80volume/shard-hd/\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        key[17..19].copy_from_slice(&self.shard.to_be_bytes());
+        key[19..].copy_from_slice(&batch_start.to_be_bytes());
+        key
+    }
+
+    pub(super) fn encode_removal(self, removal: Removal) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(&self.incarnation);
+        bytes[16..24].copy_from_slice(&removal.keep_through.to_be_bytes());
+        bytes[24..].copy_from_slice(&removal.void_through.to_be_bytes());
+        bytes
+    }
+
+    pub(super) fn decode_removal(self, bytes: Option<&[u8]>) -> Result<Option<Removal>> {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        if bytes.len() != 32 || bytes[..16] != self.incarnation {
+            return Err(Error::corruption(
+                "shard removal marker belongs to another journal",
+            ));
+        }
+        let removal = Removal {
+            keep_through: number(bytes, 16)?,
+            void_through: number(bytes, 24)?,
+        };
+        if removal.void_through <= removal.keep_through {
+            return Err(Error::corruption("invalid shard removal marker"));
+        }
+        Ok(Some(removal))
+    }
+
+    pub(super) fn encode_batch_head(self, members: u16) -> [u8; 18] {
+        let mut bytes = [0; 18];
+        bytes[..16].copy_from_slice(&self.incarnation);
+        bytes[16..].copy_from_slice(&members.to_be_bytes());
+        bytes
+    }
+
+    pub(super) fn decode_batch_head(self, bytes: Option<&[u8]>) -> Result<Option<u16>> {
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        if bytes.len() != 18 || bytes[..16] != self.incarnation {
+            return Err(Error::corruption(
+                "shard batch head belongs to another journal",
+            ));
+        }
+        let members = model::binary::read_u16_be(&bytes[16..])?;
+        if members == 0 {
+            return Err(Error::corruption("empty shard batch head"));
+        }
+        Ok(Some(members))
     }
 
     pub(super) fn fits(tail: u64) -> bool {

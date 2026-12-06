@@ -69,6 +69,7 @@ pub mod opcode {
     pub const AGENT_STATUS: u8 = 0x13;
     pub const AGENT_ADMIN: u8 = 0x14;
     pub const CONTROL: u8 = 0x15;
+    pub const QUORUM_VOTE: u8 = 0x16;
 
     // P1: Foreground data & metadata planes
     pub const BLOCK: u8 = 0x20;

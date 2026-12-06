@@ -1,10 +1,10 @@
-//! Primary authority step-down, in-flight draining, and peer barrier flushing.
+//! Primary authority step-down, in-flight draining, and peer commit-handoff flushing.
 
 use super::{
     QuorumCoordinator,
-    state::{BarrierState, PeerCommand, PeerTrack},
+    state::{BarrierState, PeerCommand, PeerTrack, VoteState},
 };
-use contracts::replication::AuthorityTerm;
+use contracts::replication::{AuthorityTerm, ReadFenceRequest};
 use model::{Error, Result};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -27,7 +27,7 @@ impl QuorumCoordinator {
     /// Gracefully step down leadership from `expected_term`:
     /// 1. Stops admitting new batches (`begin_batch` / `read_fence` reject with `Conflict`).
     /// 2. Waits up to `timeout` for all already-admitted in-flight quorum batches to finish
-    ///    and flushes queued peer replication work.
+    ///    and flushes queued peer replication work, then hands the final commit index to peers.
     /// 3. Persists the committed order cursor and fences local authority for `expected_term`.
     pub fn planned_step_down(
         &self,
@@ -41,7 +41,7 @@ impl QuorumCoordinator {
             return Ok(already_settled);
         }
 
-        self.flush_lagging_peers(deadline);
+        self.flush_peers(deadline);
         self.persist_step_down_cursor()
     }
 
@@ -104,26 +104,39 @@ impl QuorumCoordinator {
         Ok(None)
     }
 
-    fn flush_lagging_peers(&self, deadline: Instant) {
-        // Best-effort flush of already-queued peer batches before fencing local workers.
-        let committed_before_flush = self.committed_order();
-        if committed_before_flush == 0 || self.shared.peers.is_empty() {
+    /// Best-effort handoff flush before fencing local workers: every reachable peer finishes its
+    /// queued batches and then learns the final commit index through a read fence, so committed
+    /// entries become visible on followers without waiting for the next leader's first message.
+    pub(super) fn flush_peers(&self, deadline: Instant) {
+        let committed = self.committed_order();
+        if committed == 0 || self.shared.peers.is_empty() {
             return;
         }
-        let lagging: Vec<&Arc<PeerTrack>> = self
+        let reachable: Vec<&Arc<PeerTrack>> = self
             .shared
             .peers
             .iter()
-            .filter(|p| {
-                p.reachable.load(Ordering::Acquire)
-                    && p.durable_order.load(Ordering::Acquire) < committed_before_flush
-            })
+            .filter(|p| p.reachable.load(Ordering::Acquire))
             .collect();
-        if lagging.is_empty() {
+        if reachable.is_empty() {
             return;
         }
-        let barrier = BarrierState::new(lagging.len());
-        for peer in lagging {
+        let request = ReadFenceRequest {
+            group: self.shared.identity.group,
+            term: self.shared.identity.term,
+            leader: self.shared.identity.replica,
+            read_order: committed,
+        };
+        let votes = VoteState::new(reachable.len());
+        let barrier = BarrierState::new(reachable.len());
+        for peer in reachable {
+            let fence = PeerCommand::ReadFence {
+                request,
+                votes: votes.clone(),
+            };
+            if !peer.queue.try_push(fence) {
+                votes.record_failure();
+            }
             if !peer.queue.try_push(PeerCommand::Barrier(barrier.clone())) {
                 barrier.arrive();
             }

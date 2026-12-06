@@ -279,6 +279,7 @@ mod tests {
                                             serde_json::to_vec(&ConsensusHeartbeatReply {
                                                 term: AuthorityTerm(3),
                                                 durable_order: 42,
+                                                durable_term: AuthorityTerm(3),
                                             })
                                             .unwrap(),
                                         ),
@@ -338,6 +339,7 @@ mod tests {
                     term: AuthorityTerm(3),
                     leader: rid,
                     leader_commit: 42,
+                    leader_commit_term: AuthorityTerm(3),
                     leader_addr: origin.clone(),
                 },
                 timeout,
@@ -354,6 +356,7 @@ mod tests {
                 leader: rid,
                 prev_order: 42,
                 prev_term: AuthorityTerm(3),
+                entry_term: AuthorityTerm(3),
                 leader_commit: 42,
                 entries: vec![ReplicatedEntry {
                     order: 43,

@@ -22,7 +22,7 @@ use volume::Store;
 pub(super) struct FrameIndex {
     pub first_order: u64,
     pub last_order: u64,
-    pub term: AuthorityTerm,
+    pub entry_term: AuthorityTerm,
     pub digest: ChunkId,
     pub offset: u64,
     pub body_len: u32,
@@ -56,7 +56,7 @@ pub(super) struct SegmentAppendTarget<'a> {
 pub(super) struct OwnedEncodedFrame {
     pub first_order: u64,
     pub last_order: u64,
-    pub term: AuthorityTerm,
+    pub entry_term: AuthorityTerm,
     pub digest: ChunkId,
     pub header: [u8; FRAME_HEADER_BYTES],
     pub body: Vec<u8>,
@@ -67,7 +67,7 @@ impl OwnedEncodedFrame {
         EncodedFrame {
             first_order: self.first_order,
             last_order: self.last_order,
-            term: self.term,
+            entry_term: self.entry_term,
             digest: self.digest,
             header: &self.header,
             body: &self.body,
@@ -79,7 +79,7 @@ impl OwnedEncodedFrame {
 pub(super) struct EncodedFrame<'a> {
     pub first_order: u64,
     pub last_order: u64,
-    pub term: AuthorityTerm,
+    pub entry_term: AuthorityTerm,
     pub digest: ChunkId,
     pub header: &'a [u8; FRAME_HEADER_BYTES],
     pub body: &'a [u8],
@@ -182,7 +182,15 @@ pub(super) fn classify_against_inner(
                 ));
             }
         }
-        return Ok(FrameCheck::Duplicate);
+        // Only an exact, digest-verified frame may be re-appended; any other overlap names
+        // history the archive cannot verify and is never silently accepted.
+        return Err(Error::Conflict(
+            format!(
+                "catchup log append [{first_order}..={last_order}] overlaps archived history \
+                 without matching a stored frame"
+            )
+            .into(),
+        ));
     }
 
     if inner.last_order != 0 && first_order != inner.last_order + 1 {
@@ -252,7 +260,7 @@ fn build_frame_indices(
         indices.push(FrameIndex {
             first_order: frame.first_order,
             last_order: frame.last_order,
-            term: frame.term,
+            entry_term: frame.entry_term,
             digest: frame.digest,
             offset,
             body_len,
@@ -470,7 +478,7 @@ fn scan_next_clog_frame(
     let mut header_buf = [0u8; FRAME_HEADER_BYTES];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut header_buf)?;
-    let Ok((first_order, last_order, term, digest, body_len, expected_hash)) =
+    let Ok((first_order, last_order, entry_term, digest, body_len, expected_hash)) =
         parse_frame_header(&header_buf)
     else {
         return frame::on_tail(tail_policy, offset, "corrupt catchup log frame header");
@@ -499,7 +507,7 @@ fn scan_next_clog_frame(
     let batch = decode_batch(&body)?;
     if batch.first_order() != first_order
         || batch.last_order() != last_order
-        || batch.term != term
+        || batch.entry_term != entry_term
         || batch.batch_digest() != digest
     {
         return Err(Error::Corruption(
@@ -511,7 +519,7 @@ fn scan_next_clog_frame(
         header: FrameIndex {
             first_order,
             last_order,
-            term,
+            entry_term,
             digest,
             offset,
             body_len,
@@ -578,11 +586,11 @@ pub(super) fn read_verified_frame_from_file(
     file.seek(SeekFrom::Start(frame.offset))?;
     let mut header = [0u8; FRAME_HEADER_BYTES];
     file.read_exact(&mut header)?;
-    let (first_order, last_order, term, digest, body_len, expected_hash) =
+    let (first_order, last_order, entry_term, digest, body_len, expected_hash) =
         parse_frame_header(&header)?;
     if first_order != frame.first_order
         || last_order != frame.last_order
-        || term != frame.term
+        || entry_term != frame.entry_term
         || digest != frame.digest
         || body_len != frame.body_len
     {
