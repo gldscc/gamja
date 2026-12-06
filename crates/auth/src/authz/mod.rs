@@ -1,0 +1,34 @@
+//! Pure role-only IAM authorization engine, store, bounded cache, denial emitter, and bootstrap.
+
+pub mod authorizer;
+pub mod bootstrap;
+pub mod cache;
+pub mod denial;
+pub mod http;
+pub mod store;
+pub mod types;
+pub mod yaml;
+
+#[cfg(test)]
+mod tests;
+
+pub use authorizer::{ActiveIssuerCheck, Authorizer, CredentialRevokedCheck};
+pub use bootstrap::{
+    AuthzManifest, BootstrapReport, ManifestNamespace, ManifestPolicy, ManifestResourcePolicy,
+    ManifestRole, PolicyDocInput, apply_manifest, bootstrap_from_file,
+};
+pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
+pub use denial::{DenialEmitter, DenialEventSink};
+pub use store::{
+    AUTHZ_EPOCH_KEY, AUTHZ_NS_COUNT_KEY, AuthzStore, decode_authz_epoch, verify_no_legacy_rbac_keys,
+};
+pub use types::{
+    ActorAuthority, AuthzConfig, AuthzRequest, CapabilityResult, DEFAULT_DENIAL_EVENT_TTL_SECS,
+    DEFAULT_EFFECTIVE_CACHE_BYTES, DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS,
+    ExplainResult, LazyResourceContext, LazyTagLoader, MAX_ATTACHED_POLICIES,
+    MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH, MAX_SESSION_SECS, MIN_SESSION_SECS,
+    ManagedPolicyRecord, MutateReply, NamespaceCounts, NamespaceRecord, PageResult, PolicyRef,
+    ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord, UpsertNamespaceInput, UpsertPolicyInput,
+    UpsertResourcePolicyInput, UpsertRoleInput, is_shared_root_policy_name,
+};
+pub use yaml::parse_json_or_yaml;

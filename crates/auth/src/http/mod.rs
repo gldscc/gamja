@@ -10,7 +10,7 @@ mod storage;
 mod usage;
 mod user;
 mod webdav;
-mod wire;
+pub(crate) mod wire;
 
 pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
 pub(crate) use wire::{form, iso8601};
@@ -458,7 +458,14 @@ fn validate_http_route_request<B>(
     }
     let service_account_mutation = matches!(*method, http::Method::PATCH | http::Method::DELETE)
         && (path == "/auth/service-accounts" || path.starts_with("/auth/service-accounts/"));
-    if (*method == http::Method::POST || service_account_mutation)
+    let authz_mutation = matches!(
+        *method,
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) && path.starts_with("/auth/v1/authz/")
+        && !request.headers().contains_key("authorization");
+    if ((*method == http::Method::POST && !path.starts_with("/auth/v1/authz/"))
+        || service_account_mutation
+        || authz_mutation)
         && path != "/auth/saml/acs"
         && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))
         && (path.starts_with("/auth/") || path.starts_with("/console/api/"))

@@ -208,7 +208,9 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         alice["provider"] == "saml"
             && vr["scim_managed"] == true
             && vr["spaces"]["buckets"]["targets"][0]["name"] == "finance-ledger"
-            && vr["spaces"]["files"]["targets"][0]["id"] == "dataset-team"
+            && vr["spaces"]["files"]["targets"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
     );
 
     let sim = h.post_json("/auth/rbac/simulate", asess, json!({"subject":"p","provider":"oidc","groups":["d"],"draft_settings":{"scopes":["groups"],"default_role":null,"policy_csv":"g, groups:d, role:d\np, role:d, buckets, get, documents, allow\np, role:d, objects, get, documents/*, allow"}})).await;

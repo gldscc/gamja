@@ -11,12 +11,12 @@ const MAX_K8S_OBJECT_FIELDS: usize = 32;
 const MAX_K8S_CLAIM_BYTES: usize = 256;
 
 #[derive(Deserialize)]
-struct Claims {
+pub(super) struct Claims {
     #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
-    iss: String,
-    sub: String,
-    aud: Audience,
+    pub(super) extra: BTreeMap<String, Value>,
+    pub(super) iss: String,
+    pub(super) sub: String,
+    pub(super) aud: Audience,
     exp: u64,
     iat: u64,
     #[serde(default)]
@@ -26,20 +26,20 @@ struct Claims {
     #[serde(default)]
     nonce: Option<String>,
     #[serde(default)]
-    groups: Vec<String>,
+    pub(super) groups: Vec<String>,
     #[serde(default)]
-    roles: Vec<String>,
+    pub(super) roles: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Audience {
+pub(super) enum Audience {
     One(String),
     Many(Vec<String>),
 }
 
 impl Audience {
-    fn values(&self) -> &[String] {
+    pub(super) fn values(&self) -> &[String] {
         match self {
             Self::One(value) => std::slice::from_ref(value),
             Self::Many(values) => values,
@@ -366,6 +366,14 @@ impl Authority {
                 captured.insert(key.to_owned(), vec![val]);
             }
         }
+        super::claims::capture_configured_claims(
+            &self.config.providers.claim_capture,
+            &claims,
+            &mut captured,
+        );
+        let (mut tags, transitive_tag_keys) = super::claims::extract_aws_oidc_tags(&claims.extra)?;
+        super::claims::apply_claim_to_tag(&self.config.providers.claim_to_tag, &claims, &mut tags);
+        let source_identity = super::claims::extract_source_identity(&claims.extra)?;
         let email = (claims.extra.get("email_verified") == Some(&Value::Bool(true)))
             .then(|| {
                 claims
@@ -389,6 +397,10 @@ impl Authority {
             display_name,
             groups: claims.groups,
             roles: claims.roles,
+            aud: claims.aud.values().to_vec(),
+            tags,
+            transitive_tag_keys,
+            source_identity,
         };
         identity.validate()?;
         Ok((identity, claims.exp))

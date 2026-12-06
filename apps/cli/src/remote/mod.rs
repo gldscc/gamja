@@ -274,6 +274,7 @@ pub fn run_command(
         RemoteCommand::Backup => crate::lifecycle_cmd::run_backup(&conn, &rest, format),
         RemoteCommand::Quota => crate::lifecycle_cmd::run_quota(&conn, &rest, format),
         RemoteCommand::Ilm => crate::lifecycle_cmd::run_ilm(&conn, &rest, format),
+        RemoteCommand::Authz => crate::authz::run(&conn, &rest, format),
         RemoteCommand::Branch => crate::branch::run(&conn, &rest, format),
         RemoteCommand::Mount => crate::mount_cmd::run(&conn, &rest, format),
         RemoteCommand::Rag => crate::rag_cmd::run(&conn, &rest, format),

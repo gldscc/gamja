@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! External OIDC identities, explicit resource mappings and one recovery-only local admin.
 mod authority;
+pub mod authz;
 pub mod cache;
 mod config;
 pub mod external;
@@ -25,6 +26,7 @@ pub mod user;
 pub mod webdav;
 
 pub use authority::{Authority, Status};
+pub use authz::{Authorizer, AuthzConfig, AuthzStore};
 pub use config::{
     AuthBackendPorts, AuthIdentityProviders, AuthNetworkConfig, AuthSessionLimits, Config,
     MemoryReserve,

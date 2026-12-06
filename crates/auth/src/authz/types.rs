@@ -1,0 +1,441 @@
+//! Pure role-only authorization configuration, stored record schemas, and request/response DTOs.
+
+use contracts::authz::{
+    AuthzQuotas, Decision, LintReport, PolicyKind, Principal, Recorder,
+    arn::normalize_account_to_namespace, compile_policy, lint_policy, parse_arn,
+    validate_namespace, validate_policy_name,
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, sync::Arc};
+
+/// Minimum STS session duration in seconds (`300s` = 5 minutes).
+pub const MIN_SESSION_SECS: u64 = 300;
+/// Maximum STS session duration in seconds (`43_200s` = 12 hours).
+pub const MAX_SESSION_SECS: u64 = 43_200;
+/// Default STS session duration in seconds (`3_600s` = 1 hour).
+pub const DEFAULT_SESSION_SECS: u64 = 3_600;
+/// Maximum managed policies attached directly to a single Role.
+pub const MAX_ATTACHED_POLICIES: usize = 20;
+/// Maximum batch size for `POST /auth/v1/authz/capabilities`.
+pub const MAX_CAPABILITIES_BATCH: usize = 256;
+/// Default `Authorizer` security-sync staleness threshold (`120s`).
+pub const DEFAULT_SECURITY_MAX_STALENESS_SECS: u64 = 120;
+/// Default `EffectiveSetCache` byte budget (16 MiB).
+pub const DEFAULT_EFFECTIVE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Default denial-event rate-limit window (`60s`).
+pub const DEFAULT_DENIAL_EVENT_TTL_SECS: u64 = 60;
+/// Maximum serialized byte size of a single stored authz record (`128 KiB`).
+pub const MAX_AUTHZ_RECORD_BYTES: usize = 128 * 1024;
+
+/// Runtime configuration for the pure role-only `auth::authz` subsystem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthzConfig {
+    pub quotas: AuthzQuotas,
+    pub security_max_staleness_secs: u64,
+    pub effective_cache_bytes: usize,
+    pub denial_event_ttl_secs: u64,
+    pub bootstrap_file: Option<PathBuf>,
+}
+
+impl Default for AuthzConfig {
+    fn default() -> Self {
+        Self {
+            quotas: AuthzQuotas::default(),
+            security_max_staleness_secs: DEFAULT_SECURITY_MAX_STALENESS_SECS,
+            effective_cache_bytes: DEFAULT_EFFECTIVE_CACHE_BYTES,
+            denial_event_ttl_secs: DEFAULT_DENIAL_EVENT_TTL_SECS,
+            bootstrap_file: None,
+        }
+    }
+}
+
+impl AuthzConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.quotas.validate()?;
+        if self.security_max_staleness_secs == 0 || self.effective_cache_bytes < 4096 {
+            return Err(Error::InvalidArgument(
+                "invalid authz staleness or cache configuration".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Authority of the caller mutating authz entities (enforces namespace boundaries & delegation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActorAuthority {
+    pub caller_namespace: String,
+    pub is_root_admin: bool,
+}
+
+impl ActorAuthority {
+    pub fn root() -> Self {
+        Self {
+            caller_namespace: "root".to_owned(),
+            is_root_admin: true,
+        }
+    }
+
+    pub fn from_principal(principal: &Principal) -> Self {
+        Self {
+            caller_namespace: principal.namespace().to_owned(),
+            is_root_admin: principal.is_authenticated() && principal.namespace() == "root",
+        }
+    }
+
+    pub fn can_mutate_namespace(&self, target_ns: &str) -> bool {
+        self.is_root_admin || self.caller_namespace == target_ns
+    }
+
+    pub fn can_attach_policy(
+        &self,
+        target_role_ns: &str,
+        policy_ns: &str,
+        policy_name: &str,
+    ) -> bool {
+        if self.is_root_admin {
+            return true;
+        }
+        if self.caller_namespace != target_role_ns {
+            return false;
+        }
+        policy_ns == target_role_ns
+            || (policy_ns == "root" && is_shared_root_policy_name(policy_name))
+    }
+}
+
+/// True when `policy_name` denotes a shared root policy (`shared`, `shared-*`, `shared_*`, `shared.*`).
+pub fn is_shared_root_policy_name(policy_name: &str) -> bool {
+    policy_name == "shared"
+        || policy_name.starts_with("shared-")
+        || policy_name.starts_with("shared_")
+        || policy_name.starts_with("shared.")
+}
+
+/// Canonical `(namespace, name)` reference to a managed IAM policy.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PolicyRef {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl PolicyRef {
+    pub fn parse(raw: &str, default_namespace: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidArgument("empty policy reference".into()));
+        }
+        let (ns, name) = if trimmed.starts_with("arn:") {
+            let parsed = parse_arn(trimmed)?;
+            if parsed.service != "iam" || parsed.namespace.is_empty() {
+                return Err(Error::InvalidArgument("expected IAM policy ARN".into()));
+            }
+            let Some(name) = parsed.resource.strip_prefix("policy/") else {
+                return Err(Error::InvalidArgument(
+                    "expected IAM policy/<name> ARN".into(),
+                ));
+            };
+            (parsed.namespace, name.to_owned())
+        } else if let Some((ns_raw, name)) = trimmed.split_once('/') {
+            let ns = normalize_account_to_namespace(ns_raw).to_owned();
+            (ns, name.to_owned())
+        } else {
+            (default_namespace.to_owned(), trimmed.to_owned())
+        };
+        validate_namespace(&ns)?;
+        validate_policy_name(&name)?;
+        Ok(Self {
+            namespace: ns,
+            name,
+        })
+    }
+
+    pub fn canonical_string(&self) -> String {
+        format!("{}/{}", self.namespace, self.name)
+    }
+}
+
+/// Stored metadata and optional root-authored boundary policy for a namespace (`authz/v1/ns/<ns>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespaceRecord {
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_policy_json: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Atomic per-namespace O(1) entity counters (`authz/v1/ns/<ns>/meta/counts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespaceCounts {
+    pub policies: u64,
+    pub roles: u64,
+}
+
+/// Stored managed IAM policy (`authz/v1/ns/<ns>/policy/<name>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedPolicyRecord {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub policy_json: String,
+    pub version: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Stored IAM Role (`authz/v1/ns/<ns>/role/<name>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRecord {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub trust_policy_json: String,
+    #[serde(default)]
+    pub attached_policies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_policy_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_boundary: Option<String>,
+    pub max_session_secs: u64,
+    #[serde(default)]
+    pub allow_console_admin: bool,
+    pub enabled: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Stored S3 bucket resource policy (`authz-resource/v1/s3/<bucket>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcePolicyRecord {
+    pub bucket: String,
+    pub authoring_namespace: String,
+    pub policy_json: String,
+    pub updated_at: u64,
+}
+
+/// Cursor-paginated list result returned by `AuthzStore` and `/auth/v1/authz/*` list endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageResult<T> {
+    pub items: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Write payload for creating/updating a namespace.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertNamespaceInput {
+    pub namespace: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub boundary_policy_json: Option<String>,
+}
+
+/// Write payload for creating/updating a managed IAM policy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertPolicyInput {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub policy_json: String,
+}
+
+/// Write payload for creating/updating an IAM role.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertRoleInput {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub trust_policy_json: String,
+    #[serde(default)]
+    pub attached_policies: Vec<String>,
+    #[serde(default)]
+    pub inline_policy_json: Option<String>,
+    #[serde(default)]
+    pub permission_boundary: Option<String>,
+    #[serde(default = "default_session_secs")]
+    pub max_session_secs: u64,
+    #[serde(default)]
+    pub allow_console_admin: bool,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Write payload for creating/updating a bucket resource policy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertResourcePolicyInput {
+    pub bucket: String,
+    #[serde(default = "default_root_ns")]
+    pub authoring_namespace: String,
+    pub policy_json: String,
+}
+
+const fn default_session_secs() -> u64 {
+    DEFAULT_SESSION_SECS
+}
+
+const fn default_enabled() -> bool {
+    true
+}
+
+fn default_root_ns() -> String {
+    "root".to_owned()
+}
+
+/// Lazy resource-tag loader invoked only when phase-1 `needs(...)` reports tag predicates.
+pub type LazyTagLoader<'a> =
+    &'a dyn Fn(&contracts::authz::ContextNeeds) -> Result<LazyResourceContext>;
+
+/// Lazy-loaded resource attributes returned by [`LazyTagLoader`].
+#[derive(Clone, Debug, Default)]
+pub struct LazyResourceContext {
+    pub resource_tags: BTreeMap<String, String>,
+    pub existing_object_tags: BTreeMap<String, String>,
+    pub leading_keys: Vec<String>,
+}
+
+/// Authorization evaluation request consumed by [`super::Authorizer`].
+#[derive(Clone)]
+pub struct AuthzRequest<'a> {
+    pub action: &'a str,
+    pub resource: &'a str,
+    pub source_ip: Option<IpAddr>,
+    pub secure_transport: Option<bool>,
+    pub request_tags: &'a BTreeMap<String, String>,
+    pub resource_tags: &'a BTreeMap<String, String>,
+    pub existing_object_tags: &'a BTreeMap<String, String>,
+    pub s3_prefix: Option<&'a str>,
+    pub s3_delimiter: Option<&'a str>,
+    pub s3_max_keys: Option<u64>,
+    pub leading_keys: &'a [String],
+    pub session_policy_json: Option<&'a str>,
+    pub allow_console_admin: Option<bool>,
+    pub tag_loader: Option<LazyTagLoader<'a>>,
+}
+
+static EMPTY_STR_MAP: BTreeMap<String, String> = BTreeMap::new();
+
+impl<'a> AuthzRequest<'a> {
+    pub fn new(action: &'a str, resource: &'a str) -> Self {
+        Self {
+            action,
+            resource,
+            source_ip: None,
+            secure_transport: None,
+            request_tags: &EMPTY_STR_MAP,
+            resource_tags: &EMPTY_STR_MAP,
+            existing_object_tags: &EMPTY_STR_MAP,
+            s3_prefix: None,
+            s3_delimiter: None,
+            s3_max_keys: None,
+            leading_keys: &[],
+            session_policy_json: None,
+            allow_console_admin: None,
+            tag_loader: None,
+        }
+    }
+
+    pub fn with_session_policy(mut self, session_policy_json: &'a str) -> Self {
+        self.session_policy_json = Some(session_policy_json);
+        self
+    }
+}
+
+/// Response returned by `Authorizer::explain` and `POST /auth/v1/authz/explain`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainResult {
+    pub decision: Decision,
+    pub trace: Recorder,
+    pub effective_doc_ids: Vec<String>,
+}
+
+/// Single capability check result returned by `Authorizer::capabilities`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityResult {
+    pub action: String,
+    pub resource: String,
+    pub decision: Decision,
+}
+
+/// Mutation reply carrying optional `?validate=true` lint diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MutateReply<T> {
+    pub item: T,
+    pub epoch: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lint: Option<LintReport>,
+}
+
+/// Resolved role bundle loaded from `AuthzStore` for policy compilation and caching.
+#[derive(Clone, Debug)]
+pub struct ResolvedRoleBundle {
+    pub role: RoleRecord,
+    pub attached_policies: Vec<ManagedPolicyRecord>,
+    pub permission_boundary: Option<ManagedPolicyRecord>,
+    pub namespace_boundaries: BTreeMap<String, Arc<NamespaceRecord>>,
+}
+
+pub(crate) fn validate_optional_text(
+    val: Option<&str>,
+    max_len: usize,
+    label: &'static str,
+) -> Result<()> {
+    if let Some(text) = val
+        && (text.len() > max_len || text.chars().any(char::is_control))
+    {
+        return Err(Error::InvalidArgument(label.into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_policy_doc_and_lint(
+    json: &str,
+    kind: PolicyKind,
+    run_lint: bool,
+) -> Result<Option<LintReport>> {
+    if run_lint {
+        let report = lint_policy(json, kind);
+        if !report.valid {
+            let msg = report
+                .issues
+                .first()
+                .map(|i| i.message.clone())
+                .unwrap_or_else(|| "invalid IAM policy".to_owned());
+            return Err(Error::InvalidArgument(msg.into()));
+        }
+        return Ok(Some(report));
+    }
+    compile_policy(json, kind)?;
+    Ok(None)
+}
+
+/// Extract the bucket name from an S3 resource ARN (`arn:{aws,gamja}:s3:::<bucket>[/<key>]`).
+pub(crate) fn extract_s3_bucket_from_resource(resource: &str) -> Option<&str> {
+    let rest = resource
+        .strip_prefix("arn:aws:s3:::")
+        .or_else(|| resource.strip_prefix("arn:gamja:s3:::"))?;
+    let bucket = rest.split_once('/').map_or(rest, |(b, _)| b);
+    contracts::validation::validate_bucket_name(bucket).ok()?;
+    Some(bucket)
+}

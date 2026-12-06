@@ -7,6 +7,7 @@ pub use domains::{
     AuthBackendPorts, AuthIdentityProviders, AuthNetworkConfig, AuthSessionLimits, MemoryReserve,
 };
 
+use crate::authz::AuthzConfig;
 use model::Result;
 use std::net::IpAddr;
 
@@ -15,6 +16,7 @@ pub struct Config {
     pub limits: AuthSessionLimits,
     pub providers: AuthIdentityProviders,
     pub ports: AuthBackendPorts,
+    pub authz: AuthzConfig,
 }
 
 impl Config {
@@ -29,6 +31,7 @@ impl Config {
             limits: AuthSessionLimits::default(),
             providers: AuthIdentityProviders::default(),
             ports: AuthBackendPorts::default(),
+            authz: AuthzConfig::default(),
         }
     }
 
@@ -56,9 +59,16 @@ impl Config {
         self
     }
 
+    /// Apply a cohesive [`AuthzConfig`] block to this authority configuration.
+    pub fn with_authz(mut self, authz: AuthzConfig) -> Self {
+        self.authz = authz;
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.network.validate()?;
         self.limits.validate()?;
+        self.authz.validate()?;
         self.providers
             .validate(self.network.allow_insecure_loopback)
     }

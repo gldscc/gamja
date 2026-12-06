@@ -138,6 +138,7 @@ impl Authority {
             groups,
             roles,
             claims,
+            ..Identity::default()
         };
         identity.validate()?;
         let admin_match = crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref());

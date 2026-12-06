@@ -257,8 +257,11 @@ AssertionConsumerServiceURL=\"{}\">\
             self.validate_saml_conditions_and_subject(config, assertion, &in_response_to)?;
         let (identity, role_arn) =
             self.build_saml_identity(config, &ext, assertion, issuer, subject)?;
-        self.create_session(Principal::External { identity, role_arn })
-            .await
+        self.create_session(Principal::External {
+            identity: Box::new(identity),
+            role_arn,
+        })
+        .await
     }
 }
 

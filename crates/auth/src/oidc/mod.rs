@@ -1,5 +1,6 @@
 //! OIDC code/PKCE flow and public-key JWT verification with bounded discovery/JWKS.
 
+mod claims;
 mod discovery;
 mod interactive;
 mod keys;

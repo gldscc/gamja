@@ -56,6 +56,12 @@ impl Authority {
             | ("POST", "/auth/mapping")
             | ("POST", "/auth/revoke") => self.handle_session_route(request, &ctx).await,
             ("POST", "/") | ("POST", "/sts") => self.handle_sts_route(request).await,
+            (_, p) if p.starts_with("/auth/v1/authz/") => {
+                self.handle_authz_route(
+                    ctx.method, ctx.path, ctx.query, ctx.cookie, ctx.csrf, request,
+                )
+                .await
+            }
             _ => Err(Error::NotFound),
         }
     }

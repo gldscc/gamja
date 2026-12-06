@@ -1,7 +1,9 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::authz::{MAX_CLAIM_VALUES_PER_KEY, MAX_PRINCIPAL_CLAIMS, MAX_PRINCIPAL_TAGS};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,7 +42,15 @@ pub struct Identity {
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(default)]
-    pub claims: std::collections::BTreeMap<String, Vec<String>>,
+    pub claims: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub aud: Vec<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transitive_tag_keys: Vec<String>,
+    #[serde(default)]
+    pub source_identity: Option<String>,
 }
 impl Identity {
     pub fn validate(&self) -> Result<()> {
@@ -58,12 +68,38 @@ impl Identity {
                 .is_some_and(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
             || !valid_claims(&self.groups)
             || !valid_claims(&self.roles)
-            || self.claims.len() > 8
+            || self.claims.len() > MAX_PRINCIPAL_CLAIMS
             || self.claims.iter().any(|(name, values)| {
-                name.len() > 128
-                    || values.len() > 64
-                    || values.iter().any(|s| s.is_empty() || s.len() > 256)
+                name.is_empty()
+                    || name.len() > 128
+                    || name.chars().any(char::is_control)
+                    || values.len() > MAX_CLAIM_VALUES_PER_KEY
+                    || values
+                        .iter()
+                        .any(|s| s.is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
             })
+            || self.aud.len() > 16
+            || self
+                .aud
+                .iter()
+                .any(|a| a.is_empty() || a.len() > 256 || a.chars().any(char::is_control))
+            || self.tags.len() > MAX_PRINCIPAL_TAGS
+            || self.tags.iter().any(|(k, v)| {
+                k.is_empty()
+                    || k.len() > 128
+                    || k.chars().any(char::is_control)
+                    || v.len() > 256
+                    || v.chars().any(char::is_control)
+            })
+            || self.transitive_tag_keys.len() > MAX_PRINCIPAL_TAGS
+            || self
+                .transitive_tag_keys
+                .iter()
+                .any(|k| k.is_empty() || k.len() > 128 || k.chars().any(char::is_control))
+            || self
+                .source_identity
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
         {
             return Err(Error::Unauthorized);
         }

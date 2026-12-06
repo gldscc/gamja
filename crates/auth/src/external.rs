@@ -7,9 +7,12 @@ use crate::{
     saml::{SamlConfig, xml},
     scim::ScimConfig,
 };
-use contracts::ops::OidcDiscoveryTestResp;
+use contracts::{authz::MAX_PRINCIPAL_TAGS, ops::OidcDiscoveryTestResp};
 use model::{Error, Result};
 use std::sync::Arc;
+
+/// Maximum number of arbitrary JWT claims captured into `Principal.claims` (`${gamja:claim/<name>}`).
+pub const MAX_CLAIM_CAPTURE: usize = 16;
 
 /// Snapshot of live external authentication providers held by [`Authority`].
 #[derive(Clone, Default)]
@@ -40,6 +43,36 @@ impl ExternalAuthState {
                 || value.chars().any(char::is_control))
         {
             return Err(Error::InvalidArgument("invalid admin claim mapping".into()));
+        }
+        Ok(())
+    }
+
+    pub fn validate_claim_mappings(
+        claim_to_tag: &std::collections::BTreeMap<String, String>,
+        claim_capture: &[String],
+    ) -> Result<()> {
+        if claim_capture.len() > MAX_CLAIM_CAPTURE
+            || claim_capture
+                .iter()
+                .any(|c| c.trim().is_empty() || c.len() > 128 || c.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidArgument(
+                "external_auth.claim_capture exceeds 16 entries or contains invalid key".into(),
+            ));
+        }
+        if claim_to_tag.len() > MAX_PRINCIPAL_TAGS
+            || claim_to_tag.iter().any(|(k, v)| {
+                k.trim().is_empty()
+                    || k.len() > 128
+                    || k.chars().any(char::is_control)
+                    || v.trim().is_empty()
+                    || v.len() > 128
+                    || v.chars().any(char::is_control)
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "external_auth.claim_to_tag contains invalid mapping".into(),
+            ));
         }
         Ok(())
     }

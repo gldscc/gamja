@@ -14,6 +14,7 @@
 //!   `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`).
 //! - Offline local storage maintenance (`storage ...`) over `pool` & `volume`.
 
+mod authz;
 mod branch;
 mod command_spec;
 mod completions;

@@ -227,7 +227,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         let a = auth.clone();
         async move {
             a.create_session(Principal::External {
-                identity: ext_id(sub, grp),
+                identity: Box::new(ext_id(sub, grp)),
                 role_arn: "oidc:rbac".into(),
             })
             .await
@@ -417,7 +417,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     let admin = auth.create_session(Principal::LocalAdmin).await?;
     let alice = auth
         .create_session(Principal::External {
-            identity: ext_id("alice", "devs"),
+            identity: Box::new(ext_id("alice", "devs")),
             role_arn: "oidc:rbac".into(),
         })
         .await?;

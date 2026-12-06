@@ -1,11 +1,11 @@
 //! Cohesive domain sub-configurations and validation helpers for [`super::Config`].
 
 use crate::{
-    ExternalAuthState, Mapping, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, http, oidc,
-    rbac, user, webdav,
+    ExternalAuthState, Mapping, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz,
+    http, oidc, rbac, user, webdav,
 };
 use model::{Error, Result};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
@@ -106,8 +106,8 @@ impl AuthSessionLimits {
     pub fn validate(&self) -> Result<()> {
         if self.session_ttl < Duration::from_secs(1)
             || self.session_ttl > Duration::from_secs(86400)
-            || self.credential_max_ttl < Duration::from_secs(900)
-            || self.credential_max_ttl > Duration::from_secs(3600)
+            || self.credential_max_ttl < Duration::from_secs(authz::MIN_SESSION_SECS)
+            || self.credential_max_ttl > Duration::from_secs(authz::MAX_SESSION_SECS)
             || self.max_sessions == 0
             || self.max_sessions > 65536
             || self.max_credentials == 0
@@ -135,6 +135,8 @@ pub struct AuthIdentityProviders {
     pub scim: ScimConfig,
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
     pub initial_mappings: Vec<Mapping>,
+    pub claim_to_tag: BTreeMap<String, String>,
+    pub claim_capture: Vec<String>,
 }
 
 impl Default for AuthIdentityProviders {
@@ -148,6 +150,8 @@ impl Default for AuthIdentityProviders {
             scim: ScimConfig::new(),
             bootstrap_admin_password: None,
             initial_mappings: Vec::new(),
+            claim_to_tag: BTreeMap::new(),
+            claim_capture: Vec::new(),
         }
     }
 }
@@ -161,7 +165,10 @@ impl AuthIdentityProviders {
             &self.scim,
             self.initial_mappings.len(),
             allow_insecure_loopback,
-        )
+        )?;
+        ExternalAuthState::validate_claim_mappings(&self.claim_to_tag, &self.claim_capture)?;
+        self.to_external_auth_state()
+            .validate(allow_insecure_loopback)
     }
 
     pub fn to_external_auth_state(&self) -> ExternalAuthState {
@@ -189,6 +196,9 @@ pub struct AuthBackendPorts {
     pub webdav: Option<Arc<dyn webdav::Service>>,
     pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
+    pub authz_state: Option<Arc<dyn contracts::StateStore>>,
+    pub authz_resource_state: Option<Arc<dyn contracts::StateStore>>,
+    pub authz_denial_sink: Option<authz::DenialEventSink>,
 }
 
 pub(super) fn validate_auth_network(

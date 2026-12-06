@@ -38,7 +38,10 @@ pub struct SigningSession {
     pub credential: SigningCredential,
     pub(super) policy: Arc<Policy>,
     pub(super) session_policy: Option<Arc<Policy>>,
+    pub(super) session_policy_json: Option<String>,
     pub(super) identity: Option<Arc<Identity>>,
+    pub(super) authz_principal: Option<contracts::authz::Principal>,
+    pub(super) authorizer: Option<Arc<crate::authz::Authorizer>>,
     pub(super) rbac: Option<Arc<crate::rbac::Policy>>,
     pub(super) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) chain_depth: u8,
@@ -67,6 +70,11 @@ impl SigningSession {
 
     pub fn session_policy(&self) -> Option<&Policy> {
         self.session_policy.as_deref()
+    }
+
+    /// Return the resolved role-only [`contracts::authz::Principal`] if issued against `AuthzStore`.
+    pub fn authz_principal(&self) -> Option<&contracts::authz::Principal> {
+        self.authz_principal.as_ref()
     }
 
     pub fn caller_arn(&self) -> String {
@@ -100,6 +108,17 @@ impl SigningSession {
     }
 
     pub fn allows(&self, action: &str, resource: &str) -> Result<bool> {
+        if let (Some(authorizer), Some(principal)) = (&self.authorizer, &self.authz_principal) {
+            if self.check_quarantine(action).is_err() {
+                return Ok(false);
+            }
+            let mut req = crate::authz::AuthzRequest::new(action, resource);
+            if let Some(sp_json) = &self.session_policy_json {
+                req = req.with_session_policy(sp_json);
+            }
+            let decision = authorizer.authorize(principal, &req)?;
+            return Ok(decision.is_allow());
+        }
         if self.check_quarantine(action).is_err() {
             return Ok(false);
         }
@@ -145,6 +164,8 @@ pub(crate) struct Issued {
     pub(super) assumed_via_sts: bool,
     #[serde(default)]
     pub(super) caller_principals: Vec<String>,
+    #[serde(default)]
+    pub(super) revocation_epoch: Option<u64>,
 }
 
 impl Issued {
@@ -270,6 +291,12 @@ impl Authority {
                 .map_err(|_| Error::Corruption("invalid stored STS inline policy".into()))?;
             return Ok(Some(issued));
         }
+        if let Some(role) = self.authz_store.resolve_role_by_arn(&issued.role_arn)? {
+            if !role.enabled {
+                return Ok(None);
+            }
+            return Ok(Some(issued));
+        }
         if self
             .mapping(&issued.role_arn)
             .await?
@@ -342,7 +369,13 @@ impl Authority {
             },
             policy: Arc::clone(&cached.policy),
             session_policy: cached.session_policy.as_ref().map(Arc::clone),
+            session_policy_json: cached.session_policy_json.clone(),
             identity: cached.identity.as_ref().map(Arc::clone),
+            authz_principal: cached.authz_principal.clone(),
+            authorizer: cached
+                .authz_principal
+                .as_ref()
+                .map(|_| Arc::clone(&self.authorizer)),
             rbac: self.active_rbac(),
             quarantine: Arc::clone(&self.quarantine),
             chain_depth: cached.chain_depth,

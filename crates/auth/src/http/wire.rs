@@ -42,7 +42,7 @@ where
 pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
     let mut fields = std::collections::BTreeMap::new();
     for (key, value) in url::form_urlencoded::parse(bytes) {
-        if fields.len() >= 32
+        if fields.len() >= 160
             || key.len() > 128
             || fields
                 .insert(key.into_owned(), value.into_owned())
@@ -93,7 +93,7 @@ pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
     bytes_response(status, None, Bytes::copy_from_slice(value.as_bytes()))
 }
 
-pub(super) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+pub(crate) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
     let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
     Ok(bytes_response(
         200,
