@@ -1,22 +1,31 @@
-//! Path + SPIFFE [`PeerRole`] + scope RBAC matrix enforced BEFORE reading request bodies.
+//! Pre-body SPIFFE peer authorization backed by `contracts::authz::builtin::PEER_POLICIES`
+//! and `contracts::state::namespace::STATE_NAMESPACES`.
 
 use super::{
     registry::ExtensionRbacPolicy,
     routes::{RouteRbacPolicy, RpcRoute},
 };
+use contracts::{
+    authz::{
+        AuthMethod, AuthenticatedPrincipalSpec, AuthzDoc, EffectiveSet, EffectiveSetInput, NoTrace,
+        PolicyKind, Principal, PrincipalKind, RequestContext, builtin, evaluate,
+    },
+    iam_actions::peer as peer_actions,
+};
 use hyper::HeaderMap;
 use model::{DatasetId, Error, Result};
 use pki::{PeerPrincipal, PeerRole};
+use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Authentication mode for an mTLS transport server listener (`:7000` / `:7443`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthMode {
     /// Cluster default: require verified mTLS peer certificate carrying a valid SPIFFE
-    /// `PeerPrincipal` and enforce the full path + role + scope RBAC matrix. No Bearer token required.
+    /// `PeerPrincipal` and enforce the full path + role + scope policy. No Bearer token required.
     #[default]
     MtlsPrincipal,
     /// Defense-in-depth: require BOTH a valid `Authorization: Bearer` token AND a valid
-    /// SPIFFE `PeerPrincipal` + full path/role/scope RBAC.
+    /// SPIFFE `PeerPrincipal` + full path/role/scope policy.
     MtlsAndBearer,
 }
 
@@ -43,7 +52,102 @@ pub(crate) enum AuthorizedScope {
     Table { role: Option<PeerRole> },
 }
 
-/// Enforce the Slice 5A path + `PeerRole` + scope matrix BEFORE reading any request body.
+static PEER_EFFECTIVE_SETS: OnceLock<Vec<(&'static str, EffectiveSet)>> = OnceLock::new();
+
+fn peer_effective_sets() -> &'static [(&'static str, EffectiveSet)] {
+    PEER_EFFECTIVE_SETS.get_or_init(|| {
+        builtin::PEER_POLICIES
+            .iter()
+            .map(|spec| {
+                let policy = builtin::peer_policy_for_role_name(spec.role)
+                    .unwrap_or_else(|| panic!("missing builtin peer policy for {}", spec.role));
+                let set = EffectiveSet::build(EffectiveSetInput {
+                    identity_docs: vec![AuthzDoc {
+                        doc_id: format!("builtin-peer-{}", spec.role),
+                        authoring_namespace: "root".to_owned(),
+                        kind: PolicyKind::Managed,
+                        policy,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| {
+                    panic!("invalid builtin peer effective set {}: {e}", spec.role)
+                });
+                (spec.role, set)
+            })
+            .collect()
+    })
+}
+
+fn effective_set_for_role(role: PeerRole) -> Option<&'static EffectiveSet> {
+    let role_str = role.as_str();
+    peer_effective_sets()
+        .iter()
+        .find(|(r, _)| *r == role_str)
+        .map(|(_, set)| set)
+}
+
+fn peer_role_principal(role: PeerRole, node_id: &str) -> Result<Principal> {
+    let role_str = role.as_str();
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::Peer,
+        arn: format!("arn:gamja:peer:::{role_str}/{node_id}"),
+        namespace: "root".to_owned(),
+        userid: format!("{role_str}/{node_id}"),
+        role_name: Some(role_str.to_owned()),
+        role_session_name: None,
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::PeerMtls,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: Some(node_id.to_owned()),
+    })
+    .map_err(|_| Error::Unauthorized)
+}
+
+fn eval_peer_policy(
+    principal: &Principal,
+    role: PeerRole,
+    action: &str,
+    resource: &str,
+    allow_console_admin: Option<bool>,
+) -> bool {
+    let Some(effective) = effective_set_for_role(role) else {
+        return false;
+    };
+    let ctx = RequestContext::new(principal, action, resource, 0)
+        .with_allow_console_admin(allow_console_admin);
+    evaluate(effective, &ctx, &mut NoTrace).is_allow()
+}
+
+fn require_peer_action(
+    principal: &Principal,
+    role: PeerRole,
+    action: &str,
+    resource: &str,
+    allow_console_admin: Option<bool>,
+) -> Result<()> {
+    if eval_peer_policy(principal, role, action, resource, allow_console_admin) {
+        Ok(())
+    } else {
+        Err(Error::Unauthorized)
+    }
+}
+
+fn rpc_resource(path: &str) -> String {
+    format!("arn:gamja:rpc:::{path}")
+}
+
+/// Enforce route authorization and header scope extraction BEFORE reading any request body.
 #[cfg(test)]
 pub(crate) fn authorize_route(
     path: &str,
@@ -71,59 +175,132 @@ pub(crate) fn authorize_resolved_route(
     principal: Option<&PeerPrincipal>,
     allow_console_admin: bool,
 ) -> Result<AuthorizedScope> {
-    let role = if enforce_role_rbac {
-        let p = principal.ok_or(Error::Unauthorized)?;
-        Some(p.role)
+    let peer = if enforce_role_rbac {
+        Some(principal.ok_or(Error::Unauthorized)?)
     } else {
         None
     };
+    let authz = peer
+        .map(|p| peer_role_principal(p.role, &p.node_id).map(|ap| (p.role, ap)))
+        .transpose()?;
 
     match route.rbac {
-        RouteRbacPolicy::Roles(allowed) => {
-            require_role(role, allowed)?;
+        RouteRbacPolicy::Rpc => {
+            if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::RPC_INVOKE,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+            }
             Ok(AuthorizedScope::None)
         }
-        RouteRbacPolicy::BlockAdmin(allowed) => {
-            require_role(role, allowed)?;
+        RouteRbacPolicy::BlockAdmin => {
+            let role = if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::BLOCK_ADMIN,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+                Some(role)
+            } else {
+                None
+            };
             Ok(AuthorizedScope::BlockAdmin { role })
         }
-        RouteRbacPolicy::Files(allowed) => {
-            require_role(role, allowed)?;
+        RouteRbacPolicy::Files => {
+            if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::RPC_INVOKE,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+            }
             let dataset = extract_optional_dataset(headers)?;
             Ok(AuthorizedScope::Files { dataset })
         }
-        RouteRbacPolicy::Catalog(allowed) => {
-            require_role(role, allowed)?;
+        RouteRbacPolicy::Catalog => {
+            let role = if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::RPC_INVOKE,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+                Some(role)
+            } else {
+                None
+            };
             Ok(AuthorizedScope::Catalog { role })
         }
-        RouteRbacPolicy::Table(allowed) => {
-            require_role(role, allowed)?;
+        RouteRbacPolicy::Table => {
+            let role = if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::RPC_INVOKE,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+                Some(role)
+            } else {
+                None
+            };
             Ok(AuthorizedScope::Table { role })
         }
         RouteRbacPolicy::AgentAdmin => {
-            if let Some(role) = role {
-                let allowed = matches!(role, PeerRole::Controller | PeerRole::CliAdmin)
-                    || (role == PeerRole::Console && allow_console_admin);
-                if !allowed {
-                    return Err(Error::Unauthorized);
-                }
+            if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::AGENT_ADMIN,
+                    &rpc_resource(route.path),
+                    Some(allow_console_admin),
+                )?;
             }
             Ok(AuthorizedScope::None)
         }
         RouteRbacPolicy::ObjectScope => {
             let scope = extract_object_scope(headers)?;
-            if let Some(role) = role
-                && !object_scope_allowed(role, &scope)
-            {
-                return Err(Error::Unauthorized);
+            if let Some((role, ref ap)) = authz {
+                require_peer_action(
+                    ap,
+                    role,
+                    peer_actions::RPC_INVOKE,
+                    &rpc_resource(route.path),
+                    None,
+                )?;
+                let scope_res = format!("arn:gamja:object-scope:::{scope}");
+                require_peer_action(ap, role, peer_actions::OBJECT_SCOPE, &scope_res, None)?;
             }
             Ok(AuthorizedScope::Object { scope })
         }
         RouteRbacPolicy::StateNamespace => {
             let namespace = extract_state_namespace(headers)?;
-            let read_only = match role {
-                Some(role) => {
-                    state_namespace_access(role, &namespace).ok_or(Error::Unauthorized)?
+            let read_only = match authz {
+                Some((role, ref ap)) => {
+                    require_peer_action(
+                        ap,
+                        role,
+                        peer_actions::RPC_INVOKE,
+                        &rpc_resource(route.path),
+                        None,
+                    )?;
+                    let ssot_ro =
+                        contracts::state::namespace::state_namespace_access(role, &namespace)
+                            .ok_or(Error::Unauthorized)?;
+                    let state_res = format!("arn:gamja:state:::{namespace}");
+                    require_peer_action(ap, role, peer_actions::STATE_READ, &state_res, None)?;
+                    let can_write =
+                        eval_peer_policy(ap, role, peer_actions::STATE_WRITE, &state_res, None);
+                    ssot_ro || !can_write
                 }
                 None => false,
             };
@@ -147,17 +324,14 @@ pub(crate) fn authorize_extension_route(
     let peer = principal.ok_or(Error::Unauthorized)?;
     match policy {
         ExtensionRbacPolicy::AnyAuthenticatedPeer => Ok(()),
-        ExtensionRbacPolicy::Roles(allowed) => require_role(Some(peer.role), allowed),
+        ExtensionRbacPolicy::Roles(allowed) => {
+            if allowed.contains(&peer.role) {
+                Ok(())
+            } else {
+                Err(Error::Unauthorized)
+            }
+        }
     }
-}
-
-fn require_role(role: Option<PeerRole>, allowed: &[PeerRole]) -> Result<()> {
-    if let Some(role) = role
-        && !allowed.contains(&role)
-    {
-        return Err(Error::Unauthorized);
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_object_scope(scope: &str) -> Result<()> {
@@ -168,20 +342,6 @@ pub(crate) fn validate_object_scope(scope: &str) -> Result<()> {
         })
     {
         return Err(Error::InvalidArgument("invalid object scope header".into()));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_state_namespace(ns: &str) -> Result<()> {
-    if ns.is_empty()
-        || ns.len() > 64
-        || !ns
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Error::InvalidArgument(
-            "invalid state namespace header".into(),
-        ));
     }
     Ok(())
 }
@@ -214,7 +374,7 @@ fn extract_state_namespace(headers: &HeaderMap) -> Result<String> {
     let ns = single_header(headers, contracts::headers::STATE_NS)?.ok_or(
         Error::InvalidArgument("missing x-gamja-state-ns header".into()),
     )?;
-    validate_state_namespace(ns)?;
+    contracts::state::namespace::validate_state_namespace(ns)?;
     Ok(ns.to_owned())
 }
 
@@ -233,72 +393,7 @@ fn extract_optional_dataset(headers: &HeaderMap) -> Result<Option<DatasetId>> {
     Ok(Some(DatasetId(id)))
 }
 
-fn object_scope_allowed(role: PeerRole, scope: &str) -> bool {
-    match role {
-        PeerRole::GatewayS3 => matches!(scope, "user" | "tenant:s3-parts"),
-        PeerRole::GatewayRegistry => scope == "protocol:registry",
-        PeerRole::Console => {
-            matches!(
-                scope,
-                "user" | "protocol:registry" | "tenant:web-multipart-parts"
-            )
-        }
-        PeerRole::Agent => scope == "user",
-        _ => false,
-    }
-}
-
-/// Returns `Some(read_only)` if allowed, `None` if denied.
-fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
-    const SHIELD_NS: &str = contracts::security_shield::SHIELD_STATE_NS;
-    const BRANCH_NS: &str = contracts::branch::BRANCH_STATE_NS;
-    const BRANCH_TABLE_NS: &str = contracts::table::BRANCH_TABLE_STATE_NS;
-    const AUTO_RAG_NS: &str = contracts::auto_rag::AUTO_RAG_STATE_NS;
-    const PROJECTION_NS: &str = contracts::projection::PROJECTION_STATE_NS;
-
-    // Hard-cut dead legacy dummy namespaces across every role.
-    if matches!(ns, "branches" | "projections" | "autorag") {
-        return None;
-    }
-
-    match role {
-        PeerRole::GatewayS3 => match ns {
-            "s3-state" | "identity" | AUTO_RAG_NS => Some(false),
-            SHIELD_NS => Some(true),
-            _ => None,
-        },
-        PeerRole::GatewayNfs => match ns {
-            SHIELD_NS | PROJECTION_NS => Some(true),
-            other if other.starts_with("nfs-") && other.len() > 4 => Some(false),
-            _ => None,
-        },
-        PeerRole::GatewayTable => match ns {
-            "identity" | BRANCH_TABLE_NS => Some(false),
-            SHIELD_NS => Some(true),
-            _ => None,
-        },
-        PeerRole::GatewayRegistry => match ns {
-            "registry" | "identity" => Some(false),
-            SHIELD_NS => Some(true),
-            _ => None,
-        },
-        PeerRole::GatewayWebdav => match ns {
-            "webdav-locks" | "identity" => Some(false),
-            SHIELD_NS => Some(true),
-            _ => None,
-        },
-        PeerRole::Console => match ns {
-            "identity" | "web-multipart" | BRANCH_NS | BRANCH_TABLE_NS | AUTO_RAG_NS
-            | PROJECTION_NS => Some(false),
-            "registry" | SHIELD_NS => Some(true),
-            _ => None,
-        },
-        PeerRole::Controller => Some(false),
-        PeerRole::Agent | PeerRole::CsiNode | PeerRole::CsiController | PeerRole::CliAdmin => None,
-    }
-}
-
-/// Check catalog mutation permission (`CREATE`/`DELETE`) for the caller's role.
+/// Check catalog mutation permission (`CREATE`/`DELETE`) via `PEER_POLICIES`.
 pub(crate) fn authorize_catalog_mutation(
     role: Option<PeerRole>,
     kind: contracts::containers::Kind,
@@ -306,20 +401,48 @@ pub(crate) fn authorize_catalog_mutation(
     let Some(role) = role else {
         return Ok(());
     };
-    let allowed = match role {
-        PeerRole::Console | PeerRole::Controller => true,
-        PeerRole::GatewayS3 => kind == contracts::containers::Kind::Bucket,
-        _ => false,
-    };
-    if !allowed {
-        return Err(Error::Unauthorized);
-    }
-    Ok(())
+    let principal = peer_role_principal(role, "catalog-peer")?;
+    let resource = format!("arn:gamja:catalog:::{}", kind.prefix());
+    require_peer_action(
+        &principal,
+        role,
+        peer_actions::CATALOG_CREATE,
+        &resource,
+        None,
+    )?;
+    require_peer_action(
+        &principal,
+        role,
+        peer_actions::CATALOG_DELETE,
+        &resource,
+        None,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ClientConfig, StateClient,
+        server::{MultiplexServices, ServerConfig, StateServices, start_multiplex_tls},
+    };
+    use bytes::Bytes;
+    use contracts::{
+        StateMutation, StatePage, StateStore, StateValue,
+        containers::Kind as ContainerKind,
+        state::namespace::{
+            AUTHZ_RESOURCE_STATE_NS, AUTHZ_STATE_NS, STATE_NAMESPACES,
+            state_namespace_access_by_role_name,
+        },
+    };
+    use hyper::header::HeaderValue;
+    use parking_lot::Mutex;
+    use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, now_secs};
+    use std::{
+        collections::BTreeMap as StdBTreeMap,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::Arc,
+    };
 
     const ALL_ROLES: [PeerRole; 11] = [
         PeerRole::Agent,
@@ -335,7 +458,9 @@ mod tests {
         PeerRole::CliAdmin,
     ];
 
-    const ALL_NAMESPACES: [&str; 16] = [
+    const ALL_NAMESPACES: [&str; 18] = [
+        AUTHZ_STATE_NS,
+        AUTHZ_RESOURCE_STATE_NS,
         "identity",
         "s3-state",
         "nfs-ds1",
@@ -354,112 +479,325 @@ mod tests {
         "unknown-ns",
     ];
 
-    #[test]
-    fn state_namespace_access_exhaustive_matrix_across_all_roles() {
-        const SHIELD: &str = contracts::security_shield::SHIELD_STATE_NS;
-        const BRANCH: &str = contracts::branch::BRANCH_STATE_NS;
-        const BRANCH_TABLE: &str = contracts::table::BRANCH_TABLE_STATE_NS;
-        const AUTO_RAG: &str = contracts::auto_rag::AUTO_RAG_STATE_NS;
-        const PROJECTION: &str = contracts::projection::PROJECTION_STATE_NS;
+    fn principal(role: PeerRole) -> PeerPrincipal {
+        PeerPrincipal {
+            fingerprint: [0u8; 16],
+            role,
+            node_id: "node-1".into(),
+        }
+    }
 
+    fn state_headers(ns: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            contracts::headers::STATE_NS,
+            HeaderValue::from_str(ns).unwrap(),
+        );
+        h
+    }
+
+    fn object_headers(scope: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            contracts::headers::OBJECT_SCOPE,
+            HeaderValue::from_str(scope).unwrap(),
+        );
+        h
+    }
+
+    #[test]
+    fn state_namespace_acl_exhaustive_matrix_across_all_roles() {
         for role in ALL_ROLES {
+            let p = principal(role);
             for ns in ALL_NAMESPACES {
-                let expected = if matches!(ns, "branches" | "projections" | "autorag") {
-                    None
-                } else {
-                    match role {
-                        PeerRole::Controller => Some(false),
-                        PeerRole::GatewayS3 => match ns {
-                            "s3-state" | "identity" | AUTO_RAG => Some(false),
-                            SHIELD => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::GatewayNfs => match ns {
-                            "nfs-ds1" => Some(false),
-                            SHIELD | PROJECTION => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::GatewayTable => match ns {
-                            "identity" | BRANCH_TABLE => Some(false),
-                            SHIELD => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::GatewayRegistry => match ns {
-                            "registry" | "identity" => Some(false),
-                            SHIELD => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::GatewayWebdav => match ns {
-                            "webdav-locks" | "identity" => Some(false),
-                            SHIELD => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::Console => match ns {
-                            "identity" | "web-multipart" | BRANCH | BRANCH_TABLE | AUTO_RAG
-                            | PROJECTION => Some(false),
-                            "registry" | SHIELD => Some(true),
-                            _ => None,
-                        },
-                        PeerRole::Agent
-                        | PeerRole::CsiNode
-                        | PeerRole::CsiController
-                        | PeerRole::CliAdmin => None,
-                    }
-                };
-                assert_eq!(
-                    state_namespace_access(role, ns),
-                    expected,
-                    "RBAC mismatch for role={role:?} ns={ns:?}"
+                let expected = state_namespace_access_by_role_name(role.as_str(), ns);
+                let res = authorize_route(
+                    crate::wire::state::PATH,
+                    &state_headers(ns),
+                    true,
+                    Some(&p),
+                    false,
                 );
+                match expected {
+                    None => assert!(
+                        matches!(res, Err(Error::Unauthorized)),
+                        "expected Unauthorized for role={role:?} ns={ns:?}, got {res:?}"
+                    ),
+                    Some(ro) => assert_eq!(
+                        res.unwrap(),
+                        AuthorizedScope::State {
+                            namespace: ns.to_owned(),
+                            read_only: ro,
+                        },
+                        "RBAC mismatch for role={role:?} ns={ns:?}"
+                    ),
+                }
             }
         }
-        // Explicitly verify removed dead dummy namespaces are denied for Console and every role.
-        for dead_ns in ["branches", "projections", "autorag"] {
-            assert_eq!(state_namespace_access(PeerRole::Console, dead_ns), None);
-            for role in ALL_ROLES {
+        // Verify registered non-prefix namespaces from STATE_NAMESPACES all authorize cleanly.
+        for spec in STATE_NAMESPACES {
+            let ns = if spec.is_prefix {
+                format!("{}ds99", spec.name)
+            } else {
+                spec.name.to_owned()
+            };
+            for &writer in spec.writers {
+                let role = PeerRole::parse(writer).unwrap();
+                let p = principal(role);
                 assert_eq!(
-                    state_namespace_access(role, dead_ns),
-                    None,
-                    "dead dummy namespace {dead_ns:?} must be denied for {role:?}"
+                    authorize_route(
+                        crate::wire::state::PATH,
+                        &state_headers(&ns),
+                        true,
+                        Some(&p),
+                        false,
+                    )
+                    .unwrap(),
+                    AuthorizedScope::State {
+                        namespace: ns.clone(),
+                        read_only: false,
+                    }
                 );
             }
         }
     }
 
     #[test]
-    fn internal_gamja_namespaces_have_non_controller_access_and_legacy_dummies_denied() {
-        const INTERNAL_NAMESPACES: [&str; 5] = [
-            contracts::security_shield::SHIELD_STATE_NS,
-            contracts::branch::BRANCH_STATE_NS,
-            contracts::table::BRANCH_TABLE_STATE_NS,
-            contracts::auto_rag::AUTO_RAG_STATE_NS,
-            contracts::projection::PROJECTION_STATE_NS,
+    fn object_scope_and_catalog_mutation_parity_across_all_roles() {
+        let scopes = [
+            "user",
+            "tenant:s3-parts",
+            "protocol:registry",
+            "tenant:web-multipart-parts",
+            "unknown-scope",
         ];
-
-        for ns in INTERNAL_NAMESPACES {
-            assert!(
-                ns.starts_with("__gamja_"),
-                "internal state namespace {ns:?} must use __gamja_* prefix"
-            );
-            let non_controller_allowed = ALL_ROLES
-                .iter()
-                .copied()
-                .filter(|&role| role != PeerRole::Controller)
-                .any(|role| state_namespace_access(role, ns).is_some());
-            assert!(
-                non_controller_allowed,
-                "internal state namespace {ns:?} must grant access to at least one non-Controller PeerRole"
-            );
-        }
-
-        for legacy_dummy in ["branches", "projections", "autorag"] {
-            for role in ALL_ROLES {
+        for role in ALL_ROLES {
+            let p = principal(role);
+            for scope in scopes {
+                let expected = match role {
+                    PeerRole::GatewayS3 => matches!(scope, "user" | "tenant:s3-parts"),
+                    PeerRole::GatewayRegistry => scope == "protocol:registry",
+                    PeerRole::Console => matches!(
+                        scope,
+                        "user" | "protocol:registry" | "tenant:web-multipart-parts"
+                    ),
+                    PeerRole::Agent => scope == "user",
+                    _ => false,
+                };
+                let res =
+                    authorize_route("/v1/objects", &object_headers(scope), true, Some(&p), false);
                 assert_eq!(
-                    state_namespace_access(role, legacy_dummy),
-                    None,
-                    "legacy dummy namespace {legacy_dummy:?} must remain denied for {role:?}"
+                    res.is_ok(),
+                    expected,
+                    "object scope mismatch for role={role:?} scope={scope:?}"
+                );
+            }
+
+            for kind in [ContainerKind::Bucket, ContainerKind::Share] {
+                let expected = matches!(role, PeerRole::Console | PeerRole::Controller)
+                    || (role == PeerRole::GatewayS3 && kind == ContainerKind::Bucket);
+                assert_eq!(
+                    authorize_catalog_mutation(Some(role), kind).is_ok(),
+                    expected,
+                    "catalog mutation mismatch for role={role:?} kind={kind:?}"
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct MemState {
+        rows: Mutex<StdBTreeMap<String, Vec<u8>>>,
+    }
+
+    impl StateStore for MemState {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            Ok(self.rows.lock().get(key).cloned().map(Bytes::from))
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.rows.lock().insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.rows.lock().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            let rows = self.rows.lock();
+            let keys: Vec<String> = rows
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .filter(|k| after.is_none_or(|a| k.as_str() > a))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(StatePage {
+                keys,
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+            let mut rows = self.rows.lock();
+            for ch in changes {
+                match &ch.value {
+                    Some(v) => {
+                        rows.insert(ch.key.clone(), v.to_vec());
+                    }
+                    None => {
+                        rows.remove(&ch.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn issue_peer_cert(
+        ca: &CaAuthority,
+        serial: u64,
+        role: PeerRole,
+        node: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|_| b"rbac-mtls-pop".to_vec())?;
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let signed = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id: node,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now_secs(),
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    }
+
+    #[test]
+    fn authz_and_authz_resource_state_namespaces_end_to_end_over_mtls() -> Result<()> {
+        let (mat, ca) = CaAuthority::generate("Gamja-WP4b-Authz-CA", now_secs())?;
+        let ca_pem = mat.cert_pem.into_bytes();
+        let (srv_cert, srv_key) = issue_peer_cert(&ca, 1, PeerRole::Agent, "agent-1")?;
+
+        let authz_store = Arc::new(MemState::default());
+        let resource_store = Arc::new(MemState::default());
+        let services = MultiplexServices::default().with_state(
+            StateServices::new()
+                .with_namespace(AUTHZ_STATE_NS, authz_store)
+                .with_namespace(AUTHZ_RESOURCE_STATE_NS, resource_store),
+        );
+        let server = start_multiplex_tls(
+            ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            services,
+            &srv_cert,
+            &srv_key,
+            &ca_pem,
+        )?;
+        let addr = server.address();
+
+        let connect = |serial: u64, role: PeerRole, node: &str, ns: &str| -> Result<StateClient> {
+            let (cert, key) = issue_peer_cert(&ca, serial, role, node)?;
+            StateClient::with_tls(ClientConfig::mtls(addr), ns, &ca_pem, &cert, &key)
+        };
+
+        // Console and Controller can read & write both `authz` and `authz-resource`.
+        let console_authz = connect(2, PeerRole::Console, "console-1", AUTHZ_STATE_NS)?;
+        console_authz.save("authz/v1/epoch", b"1")?;
+        assert_eq!(
+            console_authz.load("authz/v1/epoch")?.as_deref(),
+            Some(&b"1"[..])
+        );
+
+        let ctrl_authz = connect(3, PeerRole::Controller, "ctrl-1", AUTHZ_STATE_NS)?;
+        ctrl_authz.save("authz/v1/ns/root", b"root")?;
+        assert_eq!(
+            ctrl_authz.load("authz/v1/epoch")?.as_deref(),
+            Some(&b"1"[..])
+        );
+
+        let console_res = connect(4, PeerRole::Console, "console-1", AUTHZ_RESOURCE_STATE_NS)?;
+        console_res.save("authz-resource/v1/s3/bkt-a", b"pol-a")?;
+
+        // GatewayS3: read-only on `authz`, read-write on `authz-resource`.
+        let s3_authz = connect(5, PeerRole::GatewayS3, "gw-s3-1", AUTHZ_STATE_NS)?;
+        assert_eq!(s3_authz.load("authz/v1/epoch")?.as_deref(), Some(&b"1"[..]));
+        assert!(matches!(
+            s3_authz.save("authz/v1/epoch", b"999"),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            s3_authz.remove("authz/v1/epoch"),
+            Err(Error::Unauthorized)
+        ));
+
+        let s3_res = connect(6, PeerRole::GatewayS3, "gw-s3-1", AUTHZ_RESOURCE_STATE_NS)?;
+        assert_eq!(
+            s3_res.load("authz-resource/v1/s3/bkt-a")?.as_deref(),
+            Some(&b"pol-a"[..])
+        );
+        s3_res.save("authz-resource/v1/s3/bkt-b", b"pol-b")?;
+        assert_eq!(
+            s3_res.load("authz-resource/v1/s3/bkt-b")?.as_deref(),
+            Some(&b"pol-b"[..])
+        );
+
+        // Other gateways (Table, NFS, Registry, WebDAV): read-only on both `authz` and `authz-resource`.
+        for (idx, (role, node)) in [
+            (PeerRole::GatewayTable, "gw-table-1"),
+            (PeerRole::GatewayNfs, "gw-nfs-1"),
+            (PeerRole::GatewayRegistry, "gw-reg-1"),
+            (PeerRole::GatewayWebdav, "gw-dav-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 10 + (idx as u64) * 2;
+            let ro_authz = connect(base, role, node, AUTHZ_STATE_NS)?;
+            assert_eq!(ro_authz.load("authz/v1/epoch")?.as_deref(), Some(&b"1"[..]));
+            assert!(matches!(
+                ro_authz.save("authz/v1/epoch", b"2"),
+                Err(Error::Unauthorized)
+            ));
+
+            let ro_res = connect(base + 1, role, node, AUTHZ_RESOURCE_STATE_NS)?;
+            assert_eq!(
+                ro_res.load("authz-resource/v1/s3/bkt-b")?.as_deref(),
+                Some(&b"pol-b"[..])
+            );
+            assert!(matches!(
+                ro_res.save("authz-resource/v1/s3/bkt-b", b"x"),
+                Err(Error::Unauthorized)
+            ));
+        }
+
+        // Non-gateway internal roles are denied both reading and writing `authz` and `authz-resource`.
+        for (idx, (role, node)) in [
+            (PeerRole::Agent, "agent-2"),
+            (PeerRole::CsiNode, "csi-node-1"),
+            (PeerRole::CsiController, "csi-ctrl-1"),
+            (PeerRole::CliAdmin, "cli-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 30 + (idx as u64) * 2;
+            let denied_authz = connect(base, role, node, AUTHZ_STATE_NS)?;
+            assert!(matches!(
+                denied_authz.load("authz/v1/epoch"),
+                Err(Error::Unauthorized)
+            ));
+            let denied_res = connect(base + 1, role, node, AUTHZ_RESOURCE_STATE_NS)?;
+            assert!(matches!(
+                denied_res.load("authz-resource/v1/s3/bkt-a"),
+                Err(Error::Unauthorized)
+            ));
+        }
+
+        server.shutdown()
     }
 }
