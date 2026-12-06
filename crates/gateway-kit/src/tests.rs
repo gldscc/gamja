@@ -109,10 +109,10 @@ fn cli_io_worker_threads_and_gateway_runtime() {
             .num_workers(),
         3
     );
-    let mt = GatewayRuntime::multi_thread(2).with_shutdown_timeout(Duration::from_secs(7));
+    let mt = GatewayRuntime::multi_thread(2);
     assert_eq!(mt.worker_threads(), 2);
     assert_eq!(mt.max_blocking_workers(), None);
-    assert_eq!(mt.shutdown_timeout(), Duration::from_secs(7));
+    assert_eq!(mt.shutdown_timeout(), Duration::from_secs(10));
     let built_mt = mt.build().unwrap();
     assert_eq!(
         built_mt.handle().runtime_flavor(),

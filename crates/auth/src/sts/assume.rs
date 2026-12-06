@@ -196,8 +196,6 @@ impl Authority {
                 inline_policy_json: None,
                 session_policy_json: params.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
-                assumed_via_sts: true,
-                caller_principals: vec![caller.caller_arn(), caller_access_key.to_owned()],
                 revocation_epoch: None,
             })
             .await?;

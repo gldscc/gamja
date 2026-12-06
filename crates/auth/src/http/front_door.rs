@@ -38,6 +38,21 @@ impl TrustedProxy {
         Self { ips, cidrs }
     }
 
+    pub fn parse(
+        ips: Vec<IpAddr>,
+        cidrs: &[String],
+        invalid_cidr_err: &'static str,
+    ) -> Result<Self> {
+        let parsed = cidrs
+            .iter()
+            .map(|c| {
+                c.parse()
+                    .map_err(|_| Error::InvalidArgument(invalid_cidr_err.into()))
+            })
+            .collect::<Result<Vec<IpNet>>>()?;
+        Ok(Self::new(ips, parsed))
+    }
+
     pub fn from_slices(ips: &[IpAddr], cidrs: &[IpNet]) -> Self {
         Self {
             ips: ips.to_vec(),

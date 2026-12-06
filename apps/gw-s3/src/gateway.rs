@@ -42,7 +42,7 @@ pub struct S3GatewayNode {
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
     gateway: Option<s3::Gateway>,
-    authority: Option<Arc<auth::Authority>>,
+    authority: Arc<auth::Authority>,
     quarantine: Arc<contracts::QuarantineSet>,
     shield: Arc<GatewayShieldDetector>,
     outbox: Arc<S3OutboxEmitter>,
@@ -111,10 +111,7 @@ fn build_object_pipeline(
 async fn build_identity_authority(
     pool: &transport::AgentPool,
     config: &S3GatewayConfig,
-) -> Result<Option<Arc<auth::Authority>>> {
-    if !config.access.use_identity_authority || !config.access.static_credentials.is_empty() {
-        return Ok(None);
-    }
+) -> Result<Arc<auth::Authority>> {
     let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
     let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
     let authz_resource_state =
@@ -124,11 +121,10 @@ async fn build_identity_authority(
     auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
     auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
     auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-    Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
+    auth::Authority::new(identity_state, auth_cfg).await
 }
 
 const COMPONENT: &str = "gamja-gw-s3";
-const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
 
 struct GatewayMemoryCharge {
@@ -169,7 +165,7 @@ fn bounded_gateway_memory_reserve(limit_bytes: usize) -> Arc<s3::MemoryReserve> 
 async fn build_s3_config(
     config: &S3GatewayConfig,
     pipeline: &S3ObjectPipeline,
-    authority: Option<Arc<auth::Authority>>,
+    authority: Arc<auth::Authority>,
     sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
 ) -> Result<s3::Config> {
     let mut s3_cfg = s3::Config::new(
@@ -185,33 +181,15 @@ async fn build_s3_config(
         .iter()
         .map(|(k, &v)| (k.clone(), DatasetId(v)))
         .collect();
-    if !config.access.static_credentials.is_empty() {
-        let cat = Arc::clone(&pipeline.catalog);
-        let listed = tokio::task::spawn_blocking(move || {
-            contracts::containers::Directory::containers(
-                cat.as_ref(),
-                contracts::containers::Kind::Bucket,
-            )
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("catalog list worker failed".into()))??;
-        for entry in listed {
-            s3_cfg
-                .security
-                .buckets
-                .entry(entry.name)
-                .or_insert(DatasetId(entry.dataset));
-        }
+    if !s3_cfg.security.buckets.is_empty() {
         pipeline.outbox.seed_buckets(&s3_cfg.security.buckets);
     }
     s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
-    s3_cfg.security.credentials = config.access.static_credentials.clone();
-    s3_cfg.security.authorizer = authority.as_ref().map(|auth| Arc::clone(auth.authorizer()));
+    s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
     s3_cfg.security.trusted_proxy_ips = config.access.auth.trusted_proxy_ips.clone();
     s3_cfg.security.trusted_proxy_cidrs = config.access.auth.trusted_proxy_cidrs.clone();
     s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
         authority,
-        &s3_cfg.security.credentials,
         Arc::clone(&pipeline.quarantine),
         Arc::clone(&pipeline.writers),
         Arc::clone(&pipeline.shield),
@@ -299,11 +277,11 @@ impl S3GatewayNode {
         let (exited_tx, exited) = oneshot::channel();
         let sync_pool = pool.clone();
         let quarantine_state = Arc::clone(&pipeline.quarantine);
-        let sync_authority = authority.clone();
+        let sync_authority = Arc::clone(&authority);
         let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
             COMPONENT,
             "security-sync",
-            SECURITY_SYNC_INTERVAL,
+            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
             move || {
                 let (_status, res) = gateway_kit::security::sync_security_state_tracked(
@@ -312,20 +290,14 @@ impl S3GatewayNode {
                     |records| {
                         apply_quarantine_targets(
                             &quarantine_state,
-                            sync_authority.as_deref(),
+                            Some(sync_authority.as_ref()),
                             records,
                         )
                     },
+                    || sync_authority.sync_revocation_epoch().map(|_| ()),
                     || {
-                        sync_authority
-                            .as_deref()
-                            .map_or(Ok(()), |auth| auth.sync_revocation_epoch().map(|_| ()))
-                    },
-                    || {
-                        if let Some(auth) = sync_authority.as_deref() {
-                            auth.sync_authz_epoch()?;
-                            auth.authorizer().record_security_sync();
-                        }
+                        sync_authority.sync_authz_epoch()?;
+                        sync_authority.authorizer().record_security_sync();
                         Ok(())
                     },
                 );
@@ -382,36 +354,27 @@ impl S3GatewayNode {
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        self.authority.as_ref()
+        Some(&self.authority)
     }
 
     pub fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
         self.quarantine.quarantine(record.clone())?;
-        if let Some(auth) = &self.authority {
-            auth.quarantine_principal(record)?;
-        }
+        self.authority.quarantine_principal(record)?;
         Ok(())
     }
 
     pub fn unquarantine_principal(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
         let local = self.quarantine.unquarantine(principal_id);
-        let auth = self
-            .authority
-            .as_ref()
-            .and_then(|a| a.unquarantine_principal(principal_id));
+        let auth = self.authority.unquarantine_principal(principal_id);
         local.or(auth)
     }
 
     pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
-        apply_quarantine_targets(&self.quarantine, self.authority.as_deref(), records)
+        apply_quarantine_targets(&self.quarantine, Some(self.authority.as_ref()), records)
     }
 
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
-        self.quarantine.is_quarantined(principal_id)
-            || self
-                .authority
-                .as_ref()
-                .is_some_and(|a| a.is_quarantined(principal_id))
+        self.quarantine.is_quarantined(principal_id) || self.authority.is_quarantined(principal_id)
     }
 
     pub fn sync_quarantine_now(&self) -> Result<()> {
@@ -474,10 +437,10 @@ impl S3GatewayNode {
             capture_error(&mut failure, gw.quiesce(remaining_drain(deadline)).await);
             drop(gw);
         }
-        if let Some(auth) = self.authority.take() {
-            capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
-            drop(auth);
-        }
+        capture_error(
+            &mut failure,
+            self.authority.quiesce(remaining_drain(deadline)).await,
+        );
         self.outbox.shutdown(remaining_drain(deadline)).await;
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)

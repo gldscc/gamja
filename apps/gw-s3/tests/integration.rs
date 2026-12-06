@@ -35,8 +35,39 @@ use transport::{
 };
 
 const AGENT_TOKEN: &str = "gamja-gw-s3-integration-token-32bytes";
-const AK: &str = "AKTEST0001";
-const SK: &str = "SKTESTSECRET0001";
+
+async fn create_test_sa(
+    authority: &auth::Authority,
+    name: &str,
+    policy_json: &str,
+) -> (String, String) {
+    let sess = authority
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()),
+        )
+        .await
+        .unwrap();
+    let created = authority
+        .create_service_account(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::service_account::CreateServiceAccountRequest {
+                name: name.into(),
+                description: "gw-s3 integration test".into(),
+                role_arn: None,
+                policy_json: Some(policy_json.to_owned()),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    (
+        created.access_key,
+        created.secret_access_key.expose_secret().to_owned(),
+    )
+}
 
 #[derive(Default)]
 struct MemState {
@@ -265,22 +296,6 @@ async fn send_signed(
     client.send(req).await.unwrap()
 }
 
-fn start_agent(
-    buckets: &[&str],
-    id: Arc<MemState>,
-    outbox: Arc<MemState>,
-    shield: Arc<MemState>,
-) -> Result<ServerHandle> {
-    start_agent_with_authz(
-        buckets,
-        id,
-        Arc::new(MemState::default()),
-        Arc::new(MemState::default()),
-        outbox,
-        shield,
-    )
-}
-
 fn start_agent_with_authz(
     buckets: &[&str],
     id: Arc<MemState>,
@@ -313,9 +328,13 @@ struct Harness {
     _dir: tempfile::TempDir,
     agent: ServerHandle,
     gw: S3GatewayNode,
+    seed_auth: Arc<auth::Authority>,
     client: transport::http_client::HttpClient,
     outbox: Arc<MemState>,
     shield: Arc<MemState>,
+    ak: String,
+    sk: String,
+    principal: String,
 }
 
 impl Harness {
@@ -325,22 +344,49 @@ impl Harness {
         adjust: impl FnOnce(&mut S3GatewayConfig),
     ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let (id, outbox, shield) = (
+        let (id, authz, authz_resource, outbox, shield) = (
+            Arc::new(MemState::default()),
+            Arc::new(MemState::default()),
             Arc::new(MemState::default()),
             Arc::new(MemState::with_delay(delay)),
             Arc::new(MemState::default()),
         );
-        let agent = start_agent(buckets, id, outbox.clone(), shield.clone())?;
+        let mut seed_cfg = auth::Config::new("http://127.0.0.1:8080")?;
+        seed_cfg.network.allow_insecure_loopback = true;
+        seed_cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()));
+        seed_cfg.ports.authz_state = Some(authz.clone());
+        seed_cfg.ports.authz_resource_state = Some(authz_resource.clone());
+        let seed_auth = auth::Authority::new(id.clone(), seed_cfg).await?;
+        let (ak, sk) = create_test_sa(
+            &seed_auth,
+            "default-writer",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"arn:aws:s3:::*"}]}"#,
+        )
+        .await;
+        let agent = start_agent_with_authz(
+            buckets,
+            id,
+            authz,
+            authz_resource,
+            outbox.clone(),
+            shield.clone(),
+        )?;
         let mut cfg = base_cfg(&dir.path().join("spool"), agent.address());
         adjust(&mut cfg);
         let gw = S3GatewayNode::start(cfg).await?;
+        let principal = format!("sa:{ak}");
         Ok(Self {
             _dir: dir,
             agent,
             gw,
+            seed_auth,
             client: transport::http_client::HttpClient::new(Default::default()).unwrap(),
             outbox,
             shield,
+            ak,
+            sk,
+            principal,
         })
     }
     async fn call(
@@ -359,7 +405,7 @@ impl Harness {
             q,
             b,
             h,
-            (AK, SK, None),
+            (&self.ak, &self.sk, None),
         )
         .await
     }
@@ -374,6 +420,7 @@ impl Harness {
     }
     async fn shutdown(self) -> Result<()> {
         self.gw.shutdown().await?;
+        self.seed_auth.quiesce(Duration::from_secs(2)).await?;
         self.agent.shutdown()?;
         Ok(())
     }
@@ -384,13 +431,6 @@ fn base_cfg(work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConf
     cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     cfg.base.metrics_bind = None;
     cfg.work_directory = work_dir.to_path_buf();
-    cfg.access.static_credentials = vec![s3::Credential {
-        access_key: AK.into(),
-        secret_key: SK.into(),
-        buckets: vec!["demo".into()],
-        read: true,
-        write: true,
-    }];
     cfg.base.bootstrap = Some(BootstrapSettings {
         controller_seeds: Vec::new(),
         join_token: None,
@@ -421,20 +461,8 @@ fn probe_status(addr: SocketAddr, path: &str) -> u16 {
 
 #[tokio::test]
 async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
-    let cred = |ak: &str, sk: &str, b: &str, write: bool| s3::Credential {
-        access_key: ak.into(),
-        secret_key: sk.into(),
-        buckets: vec![b.into()],
-        read: true,
-        write,
-    };
     let h = Harness::start(&["demo", "other"], Duration::ZERO, |c| {
         c.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        c.access.static_credentials = vec![
-            cred(AK, SK, "demo", true),
-            cred("AKREAD01", "SKREAD01", "demo", false),
-            cred("AKOTHER01", "SKOTHER01", "other", true),
-        ];
     })
     .await?;
     let m = h.gw.metrics_addr().expect("metrics");
@@ -443,11 +471,31 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
         (200, 200)
     );
 
+    let auth = &h.seed_auth;
+    let (w_ak, w_sk) = create_test_sa(
+        auth,
+        "demo-writer",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":["arn:aws:s3:::demo","arn:aws:s3:::demo/*"]}]}"#,
+    )
+    .await;
+    let (r_ak, r_sk) = create_test_sa(
+        auth,
+        "demo-reader",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::demo","arn:aws:s3:::demo/*"]}]}"#,
+    )
+    .await;
+    let (o_ak, o_sk) = create_test_sa(
+        auth,
+        "other-writer",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":["arn:aws:s3:::other","arn:aws:s3:::other/*"]}]}"#,
+    )
+    .await;
+
     let addr = h.gw.s3_addr();
     let (w, r, o) = (
-        (AK, SK, None),
-        ("AKREAD01", "SKREAD01", None),
-        ("AKOTHER01", "SKOTHER01", None),
+        (w_ak.as_str(), w_sk.as_str(), None),
+        (r_ak.as_str(), r_sk.as_str(), None),
+        (o_ak.as_str(), o_sk.as_str(), None),
     );
     let go = |m, b, hdrs, c| send_signed(&h.client, m, addr, "/demo/k.txt", "", b, hdrs, c);
 

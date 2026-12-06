@@ -1,5 +1,6 @@
 //! Bounded zero-dependency YAML-subset & JSON-to-`serde_json::Value` parser for authz manifests.
 
+use crate::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde_json::{Map, Number, Value};
 
@@ -8,6 +9,11 @@ const MAX_YAML_DEPTH: usize = 32;
 
 /// Parse either JSON or standard declarative YAML into [`serde_json::Value`].
 pub fn parse_json_or_yaml(raw: &str) -> Result<Value> {
+    if raw.len() > MAX_CONFIG_BYTES {
+        return Err(Error::InvalidArgument(
+            "manifest exceeds maximum 256 KiB size".into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidArgument("empty authz manifest".into()));

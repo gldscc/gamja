@@ -331,12 +331,6 @@ def main():
             "enabled": True,
             "publicOrigin": "https://registry.example.com",
             "trustedProxyCIDRs": ["10.240.10.0/24"],
-            "roles": [{
-                "name": "writer",
-                "enabled": True,
-                "groups_any": ["engineering"],
-                "repositories": [{"repository": "engineering/*", "pull": True, "push": True}],
-            }],
         },
         "webdav": {"enabled": True},
         "table": {"enabled": True},
@@ -451,8 +445,6 @@ def main():
         {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
         {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
         {"nfs": {"enabled": True}},  # missing allowedPeers
-        {"auth": {"mappingFiles": ["s3.json"]}},
-        {"auth": {"mappingFiles": ["../secret.json"], "mappingConfigMap": "maps"}},
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},

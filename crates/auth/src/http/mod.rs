@@ -6,6 +6,7 @@ pub mod front_door;
 #[cfg(test)]
 mod proxy_tests;
 mod registry;
+pub mod role_session;
 mod routes;
 mod storage;
 mod usage;
@@ -14,6 +15,7 @@ mod webdav;
 pub(crate) mod wire;
 
 pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
+pub use wire::text_plain_response;
 pub(crate) use wire::{form, iso8601};
 
 /// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].

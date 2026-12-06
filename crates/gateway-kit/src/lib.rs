@@ -40,7 +40,8 @@ pub use runtime::{
     serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,
 };
 pub use security::{
-    SecuritySyncStatus, SecuritySyncTracker, sync_security_state, sync_security_state_tracked,
+    DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker, sync_security_state,
+    sync_security_state_tracked,
 };
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,

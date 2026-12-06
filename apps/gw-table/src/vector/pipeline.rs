@@ -61,13 +61,7 @@ pub(crate) trait QueryPlan {
         table_id: TableId,
         vector_backend: &dyn VectorGatewayBackend,
     ) -> Result<(Self::Resp, usize), DynamoError> {
-        let mut effective = req.clone();
-        Self::set_include_item(&mut effective, false);
-        let per_partition =
-            scatter_gather_partitions(partitions, table_id, vector_backend, move |port| {
-                Self::execute_partition(port, &effective)
-            })?;
-        Ok(Self::merge(req, per_partition))
+        default_scatter_and_merge::<Self>(req, partitions, table_id, vector_backend)
     }
 
     fn merge(req: &Self::Req, resps: Vec<Self::Resp>) -> (Self::Resp, usize);
@@ -84,6 +78,21 @@ pub(crate) trait QueryPlan {
         pascal_case: bool,
         pushdown: &PushdownStats,
     ) -> Value;
+}
+
+pub(super) fn default_scatter_and_merge<Q: QueryPlan + ?Sized>(
+    req: &Q::Req,
+    partitions: &[PartitionRange],
+    table_id: TableId,
+    vector_backend: &dyn VectorGatewayBackend,
+) -> Result<(Q::Resp, usize), DynamoError> {
+    let mut effective = req.clone();
+    Q::set_include_item(&mut effective, false);
+    let per_partition =
+        scatter_gather_partitions(partitions, table_id, vector_backend, move |port| {
+            Q::execute_partition(port, &effective)
+        })?;
+    Ok(Q::merge(req, per_partition))
 }
 
 /// Shared Template Method pipeline handling admission, branch routing, pk-hint routing,

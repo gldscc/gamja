@@ -1,6 +1,6 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
-use contracts::{registry::RegistryRole, validation::RejectUnknownFields};
+use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
     TransferLimits, TransferLimitsWire, default_security_max_staleness_secs, load_env,
@@ -9,23 +9,11 @@ use gateway_kit::{
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
 use transport::BootstrapConfig;
-
-const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-gw-registry",
-    bind_env_key: gamja_env::REGISTRY_BIND,
-    invalid_bind_err: "invalid GAMJA_REGISTRY_BIND",
-    config_too_large_err: "gamja-gw-registry config exceeds 128 KiB",
-    config_utf8_err: "gamja-gw-registry config must be UTF-8",
-    invalid_toml_err: "invalid gamja-gw-registry TOML config",
-    invalid_limits_err: "invalid gamja-gw-registry worker or drain limits",
-    port_collision_err: "registry bind and metrics_bind cannot share a port",
-};
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(5000)
@@ -172,42 +160,6 @@ impl RegistryStorageLimits {
     }
 }
 
-fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
-    let mut names = BTreeSet::new();
-    if roles.len() > 64 {
-        return Err(Error::InvalidArgument("too many registry roles".into()));
-    }
-    for role in roles {
-        if role.name.is_empty()
-            || role.name.len() > 128
-            || !role
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            || !names.insert(&role.name)
-            || role.repositories.len() > 64
-        {
-            return Err(Error::InvalidArgument(
-                "invalid or duplicate registry role alias".into(),
-            ));
-        }
-        for grant in &role.repositories {
-            if grant.repository.is_empty()
-                || grant.repository.len() > 255
-                || !grant
-                    .repository
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-*?".contains(&b))
-            {
-                return Err(Error::InvalidArgument(
-                    "invalid registry repository pattern".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Top-level configuration for `gamja-gw-registry`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "RegistryGatewayConfigWire")]
@@ -220,8 +172,6 @@ pub struct RegistryGatewayConfig {
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub limits: RegistryStorageLimits,
-    #[serde(default)]
-    pub roles: Vec<RegistryRole>,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
@@ -241,8 +191,6 @@ struct RegistryGatewayConfigWire {
     #[serde(flatten)]
     limits: RegistryStorageBoundsWire,
     #[serde(default)]
-    roles: Vec<RegistryRole>,
-    #[serde(default)]
     auth: AuthSettings,
     #[serde(default)]
     authz: AuthzSettings,
@@ -257,7 +205,6 @@ impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
             origin: w.origin,
             runtime: w.runtime,
             limits: w.limits.into_limits(w.stream),
-            roles: w.roles,
             auth: w.auth,
             authz: w.authz,
         }
@@ -271,7 +218,6 @@ impl Default for RegistryGatewayConfig {
             origin: OriginSecurity::default(),
             runtime: RuntimeLimits::default(),
             limits: RegistryStorageLimits::default(),
-            roles: Vec::new(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
         }
@@ -282,10 +228,10 @@ impl RegistryGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::REGISTRY,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::REGISTRY.invalid_toml_err.into()))
             },
             |base, cfg| {
                 if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
@@ -307,25 +253,17 @@ impl RegistryGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base.apply_env(&env, &BASE_SPEC)?;
+        self.base.apply_env(&env, &BaseSpec::REGISTRY)?;
         self.origin.apply_env(
             &env,
             &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
-        if let Some(v) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
-            self.authz.bootstrap_file = Some(PathBuf::from(v));
-        }
-        env.set_parsed(
-            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+        env.apply_authz_env(
+            &mut self.authz.bootstrap_file,
             &mut self.authz.security_max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
         )?;
         if let Some(v) = env.get("GAMJA_REGISTRY_ROLE_CLAIM") {
             self.authz.role_claim = v;
-        }
-        if let Some(v) = env.get("GAMJA_REGISTRY_ROLES_JSON") {
-            self.roles = serde_json::from_str(&v)
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON".into()))?;
         }
         Ok(())
     }
@@ -351,7 +289,8 @@ impl RegistryGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base.build_bootstrap_config(BASE_SPEC.service_name)
+        self.base
+            .build_bootstrap_config(BaseSpec::REGISTRY.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -362,17 +301,18 @@ impl RegistryGatewayConfig {
         }
         self.origin_url()?;
         self.build_auth_config()?;
-        self.limits
-            .stream
-            .validate(&self.limits.stream_bounds(), BASE_SPEC.invalid_limits_err)?;
+        self.limits.stream.validate(
+            &self.limits.stream_bounds(),
+            BaseSpec::REGISTRY.invalid_limits_err,
+        )?;
         self.build_registry_config().validate()?;
         self.origin.validate_proxy_exposure(
             self.base.bind,
             "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
         )?;
-        self.runtime.validate(64, BASE_SPEC.invalid_limits_err)?;
-        validate_registry_roles(&self.roles)?;
-        self.base.validate(&BASE_SPEC)
+        self.runtime
+            .validate(64, BaseSpec::REGISTRY.invalid_limits_err)?;
+        self.base.validate(&BaseSpec::REGISTRY)
     }
 }
 

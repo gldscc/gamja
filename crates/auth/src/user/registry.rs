@@ -19,6 +19,9 @@ pub struct Grants {
 /// Implementations intersect OIDC RBAC roles with native repository grants to report
 /// exact pull/push/delete/catalog capabilities for a verified [`Identity`].
 pub trait Registry: contracts::registry::Registry {
+    fn has_native_grants(&self) -> bool {
+        true
+    }
     fn endpoint(&self) -> &str;
     fn policy_revision(&self) -> &str;
     fn grants(&self, identity: &Identity, repository: Option<&str>) -> Grants;

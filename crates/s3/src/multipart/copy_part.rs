@@ -399,13 +399,9 @@ mod tests {
         cfg.security
             .buckets
             .insert("bucket".into(), model::DatasetId(1));
-        cfg.security.credentials.push(crate::Credential {
-            access_key: "key".into(),
-            secret_key: "secret".into(),
-            buckets: vec!["bucket".into()],
-            read: true,
-            write: true,
-        });
+        cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+            "key", "secret",
+        ));
         let gw = Gateway::build(storage, cfg, false).unwrap();
 
         for (src_bucket, src_key) in [("bucket", "evil\x1ekey"), ("bad\x1ebucket", "ok")] {
@@ -421,7 +417,7 @@ mod tests {
                 })
                 .build()
                 .unwrap();
-            let req = S3Request {
+            let mut req = S3Request {
                 input,
                 method: http::Method::PUT,
                 uri: http::Uri::from_static(
@@ -437,6 +433,7 @@ mod tests {
                 service: None,
                 trailing_headers: None,
             };
+            crate::authentication::insert_test_identity(&mut req, "key", "user:key");
             let err = copy_part(&gw, req).await.unwrap_err();
             assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidArgument);
         }

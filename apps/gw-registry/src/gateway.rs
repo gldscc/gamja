@@ -23,7 +23,6 @@ use tokio::{
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-registry";
-const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Running stateless `gamja-gw-registry` server handle.
 pub struct RegistryGatewayNode {
@@ -105,7 +104,7 @@ impl RegistryGatewayNode {
         let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
             COMPONENT,
             "security-sync",
-            SECURITY_SYNC_INTERVAL,
+            gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
             move || {
                 let (_status, res) = gateway_kit::security::sync_security_state_tracked(

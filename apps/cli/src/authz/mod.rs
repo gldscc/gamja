@@ -1,14 +1,15 @@
 //! `gamja authz` CLI subcommands (`apply` and `explain` only — role-only IAM model).
 
-mod yaml;
-
 use crate::{
     ArgCursor,
     http_client::CliSessionClient,
     output::{OutputFormat, env_non_empty},
     remote::ConnectionFlags,
 };
-use contracts::{SecretString, serde_defaults::default_true, validation::MAX_CONFIG_BYTES};
+use contracts::{
+    SecretString, authz::parse_json_or_yaml, serde_defaults::default_true,
+    validation::MAX_CONFIG_BYTES,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,7 +174,7 @@ fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<CliSessionC
         .console_url
         .as_deref()
         .map(str::to_owned)
-        .or_else(|| env_non_empty("GAMJA_CONSOLE"))
+        .or_else(|| env_non_empty(model::env::CONSOLE))
         .ok_or_else(|| {
             Error::InvalidArgument("set --console <url> or GAMJA_CONSOLE for gamja authz".into())
         })?;
@@ -200,7 +201,7 @@ fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<CliSessionC
             .map_err(|_| Error::InvalidArgument("password env var missing".into()))?
     } else if let Some(path) = &auth.password_file {
         model::fs::read_text(path, 4096)?.trim().to_owned()
-    } else if let Some(env_pw) = env_non_empty("GAMJA_CONSOLE_PASSWORD") {
+    } else if let Some(env_pw) = env_non_empty(model::env::CONSOLE_PASSWORD) {
         env_pw
     } else {
         return Err(Error::InvalidArgument(
@@ -245,7 +246,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     let path = file_path
         .ok_or_else(|| Error::InvalidArgument("missing required `-f <manifest>`".into()))?;
     let raw = model::fs::read_text(&path, MAX_CONFIG_BYTES)?;
-    let val = yaml::parse_json_or_yaml(&raw)?;
+    let val = parse_json_or_yaml(&raw)?;
     let manifest: ManifestFile = serde_json::from_value(val)
         .map_err(|e| Error::invalid_input("invalid authz manifest", e))?;
 
@@ -491,7 +492,7 @@ roles:
     attached_policies:
       - analytics/read-data
 "#;
-        let parsed: ManifestFile = serde_json::from_value(yaml::parse_json_or_yaml(yaml_raw)?)
+        let parsed: ManifestFile = serde_json::from_value(parse_json_or_yaml(yaml_raw)?)
             .map_err(|e| Error::invalid_input("manifest parse", e))?;
         assert_eq!(parsed.namespaces.len(), 1);
         assert_eq!(parsed.policies.len(), 1);

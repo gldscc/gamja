@@ -323,9 +323,11 @@ fn policy_enforces_read_only_max_file_bytes_and_conditional_overwrite() {
         Arc::new(move |_| c30_b.clone()),
         "localhost".into(),
         2049,
-        DefaultFilesPolicy::default()
-            .with_max_file_bytes(Some(5))
-            .with_conditional_overwrite(false),
+        DefaultFilesPolicy {
+            max_file_bytes: Some(5),
+            allow_conditional_overwrite: false,
+            ..Default::default()
+        },
     );
     let ok = bounded
         .upload("docs", "ok.txt", &mut Cursor::new(b"hello".to_vec()))

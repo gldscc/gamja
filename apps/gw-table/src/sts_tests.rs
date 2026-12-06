@@ -356,7 +356,7 @@ async fn signed(
         sh.push((contracts::headers::amz::SECURITY_TOKEN, t));
     }
     if let Some(t) = tgt {
-        sh.push(("x-amz-target", t));
+        sh.push((contracts::headers::amz::TARGET, t));
     }
     sh.sort_by_key(|a| a.0);
     let az = auth_sign_v4(
@@ -571,7 +571,6 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         "us-east-1",
         true,
         300,
-        &[],
         Some(Arc::clone(&auth)),
     )?);
     let app = GatewayApp::new(
@@ -899,7 +898,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         unrec.as_deref()
     );
 
-    let parsed: TableGatewayConfig = toml::from_str("use_identity_authority = true\n[auth]\npublic_origin = \"https://table.example.com\"\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n[[auth.workload_oidc_issuers]]\nname = \"k8s-prod\"\nissuer_url = \"https://kubernetes.default.svc.cluster.local\"\naudiences = [\"gamja-sts\"]\nallowed_algorithms = [\"RS256\", \"ES256\", \"EdDSA\"]\nenabled = true\n").unwrap();
+    let parsed: TableGatewayConfig = toml::from_str("[auth]\npublic_origin = \"https://table.example.com\"\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\n[[auth.workload_oidc_issuers]]\nname = \"k8s-prod\"\nissuer_url = \"https://kubernetes.default.svc.cluster.local\"\naudiences = [\"gamja-sts\"]\nallowed_algorithms = [\"RS256\", \"ES256\", \"EdDSA\"]\nenabled = true\n").unwrap();
     parsed.validate()?;
     assert_eq!(parsed.auth.workload_oidc_issuers.len(), 1);
 
@@ -1001,16 +1000,9 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     );
     let agent = transport::start_multiplex(transport::ServerConfig::loopback(0, token), svcs)?;
 
-    let work_dir = std::env::temp_dir().join(format!(
-        "gamja-gw-table-quarantine-{}-{}",
-        std::process::id(),
-        now_secs()
-    ));
     let mut cfg = TableGatewayConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         metrics_bind: None,
-        work_directory: work_dir.clone(),
-        use_identity_authority: true,
         require_sigv4: true,
         bootstrap: Some(transport::BootstrapSettings {
             controller_seeds: vec![],
@@ -1067,6 +1059,5 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
 
     gw.shutdown().await?;
     agent.shutdown()?;
-    let _ = std::fs::remove_dir_all(&work_dir);
     Ok(())
 }

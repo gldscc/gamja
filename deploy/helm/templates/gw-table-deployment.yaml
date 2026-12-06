@@ -100,15 +100,8 @@ spec:
               readOnly: true
             - name: pki
               mountPath: /run/gamja/pki
-            - name: spool
-              mountPath: /var/spool/gamja/table
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.auth.mappingConfigMap }}
-            - name: mappings
-              mountPath: /etc/gamja/mappings
-              readOnly: true
-            {{- end }}
             {{- include "gamja.authzVolumeMount" . | nindent 12 }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
@@ -124,15 +117,8 @@ spec:
                 path: gw-table.toml
         - name: pki
           emptyDir: {sizeLimit: 16Mi}
-        - name: spool
-          emptyDir: {sizeLimit: {{ .Values.table.spoolSizeLimit | quote }}}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
-        {{- if .Values.auth.mappingConfigMap }}
-        - name: mappings
-          configMap:
-            name: {{ .Values.auth.mappingConfigMap | quote }}
-        {{- end }}
         {{- include "gamja.authzVolume" . | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
         - name: direct-tls

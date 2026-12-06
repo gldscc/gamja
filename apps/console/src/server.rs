@@ -152,6 +152,8 @@ pub struct ConsoleNode {
 
 struct StorageBackends {
     identity_state: Arc<dyn contracts::StateStore>,
+    authz_state: Arc<dyn contracts::StateStore>,
+    authz_resource_state: Arc<dyn contracts::StateStore>,
     catalog: Arc<dyn contracts::containers::Directory>,
     user_objects: Arc<dyn ObjectService>,
     web_parts: Arc<dyn ObjectService>,
@@ -166,7 +168,12 @@ fn build_storage_backends(
     pool: &transport::AgentPool,
     config: &ConsoleConfig,
 ) -> Result<StorageBackends> {
-    let identity_state: Arc<dyn contracts::StateStore> = Arc::new(pool.pooled_state("identity")?);
+    let identity_state: Arc<dyn contracts::StateStore> =
+        Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
+    let authz_state: Arc<dyn contracts::StateStore> =
+        Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
+    let authz_resource_state: Arc<dyn contracts::StateStore> =
+        Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
     let user_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let web_parts: Arc<dyn ObjectService> =
@@ -195,7 +202,6 @@ fn build_storage_backends(
             reg_objects,
             reg_records,
             reg_endpoint.clone(),
-            config.registry_roles.clone(),
         )?)
     } else {
         None
@@ -207,6 +213,8 @@ fn build_storage_backends(
     ));
     Ok(StorageBackends {
         identity_state,
+        authz_state,
+        authz_resource_state,
         catalog,
         user_objects,
         web_parts,
@@ -306,6 +314,8 @@ fn wire_auth_config(
     remote_uploads: Arc<RemoteUploads>,
 ) {
     auth_cfg.ports.console = Some(console_ui);
+    auth_cfg.ports.authz_state = Some(Arc::clone(&backends.authz_state));
+    auth_cfg.ports.authz_resource_state = Some(Arc::clone(&backends.authz_resource_state));
     auth_cfg.ports.containers = Some(Arc::clone(&backends.catalog));
     auth_cfg.ports.user_catalog = Some(Arc::clone(&backends.bucket_storage) as _);
     auth_cfg.ports.user_objects = Some(Arc::clone(&backends.bucket_storage) as _);

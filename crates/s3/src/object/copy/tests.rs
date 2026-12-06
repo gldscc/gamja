@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Config, Credential, Gateway, object::read_meta};
+use crate::{Config, Gateway, object::read_meta};
 use contracts::{ObjectCloning, ObjectService, object_meta::S3_METADATA_VERSION};
 use md5::{Digest, Md5};
 use model::{
@@ -296,18 +296,13 @@ fn build_gateway(store: Arc<CountingCloneStore>, dir: &std::path::Path) -> Gatew
     );
     cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
     cfg.security.buckets.insert("bucket-b".into(), DatasetId(2));
-    cfg.security.credentials.push(Credential {
-        access_key: "ak".into(),
-        secret_key: "sk".into(),
-        buckets: vec!["bucket-a".into(), "bucket-b".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider =
+        Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
     Gateway::new(store, cfg).unwrap()
 }
 
 fn copy_req(input: CopyObjectInput) -> S3Request<CopyObjectInput> {
-    S3Request {
+    let mut req = S3Request {
         input,
         method: http::Method::PUT,
         uri: http::Uri::from_static("/bucket-a/dst"),
@@ -320,7 +315,9 @@ fn copy_req(input: CopyObjectInput) -> S3Request<CopyObjectInput> {
         region: None,
         service: None,
         trailing_headers: None,
-    }
+    };
+    crate::authentication::insert_test_identity(&mut req, "ak", "user:ak");
+    req
 }
 
 fn sample_meta(body: &[u8]) -> ObjectMeta {

@@ -119,21 +119,11 @@ pub(super) fn run_blocking_sync<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-pub(super) fn check_static_authorizer(
+pub(super) fn check_anonymous_authorizer(
     authorizer: &Authorizer,
-    bucket: Option<&str>,
     ctx: &S3AuthContext<'_>,
-    require_allow: bool,
 ) -> model::Result<bool> {
     run_blocking_sync(|| {
-        let has_resource_policy = bucket
-            .map(|b| authorizer.store().get_resource_policy(b))
-            .transpose()?
-            .flatten()
-            .is_some();
-        if !require_allow && !has_resource_policy {
-            return Ok(true);
-        }
         let principal = Principal::anonymous();
         let decision =
             ctx.with_authz_request(None, |req| authorizer.authorize(&principal, &req))?;

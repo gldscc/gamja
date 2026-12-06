@@ -35,7 +35,6 @@ pub struct AuthzConfig {
     pub quotas: AuthzQuotas,
     pub security_max_staleness_secs: u64,
     pub effective_cache_bytes: usize,
-    pub denial_event_ttl_secs: u64,
     pub bootstrap_file: Option<PathBuf>,
 }
 
@@ -45,7 +44,6 @@ impl Default for AuthzConfig {
             quotas: AuthzQuotas::default(),
             security_max_staleness_secs: DEFAULT_SECURITY_MAX_STALENESS_SECS,
             effective_cache_bytes: DEFAULT_EFFECTIVE_CACHE_BYTES,
-            denial_event_ttl_secs: DEFAULT_DENIAL_EVENT_TTL_SECS,
             bootstrap_file: None,
         }
     }
@@ -377,7 +375,6 @@ impl<'a> AuthzRequest<'a> {
 pub struct ExplainResult {
     pub decision: Decision,
     pub trace: Recorder,
-    pub effective_doc_ids: Vec<String>,
 }
 
 /// Single capability check result returned by `Authorizer::capabilities`.

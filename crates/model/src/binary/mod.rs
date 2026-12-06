@@ -4,6 +4,7 @@
 
 mod codec;
 pub mod contract;
+pub mod der;
 pub mod frame;
 pub mod magic;
 mod primitives;

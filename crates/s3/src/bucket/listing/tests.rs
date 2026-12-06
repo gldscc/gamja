@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use s3s::{S3Request, dto::*};
 
 use super::{jump_cursor_past_prefix, list};
-use crate::{Config, Credential, Gateway, object::encode_meta};
+use crate::{Config, Gateway, object::encode_meta};
 
 #[derive(Default)]
 struct CountingListStore {
@@ -158,18 +158,13 @@ fn build_gateway(store: Arc<CountingListStore>, dir: &std::path::Path) -> Gatewa
         crate::test_support::in_memory_persistent_state(),
     );
     cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
-    cfg.security.credentials.push(Credential {
-        access_key: "ak".into(),
-        secret_key: "sk".into(),
-        buckets: vec!["bucket-a".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider =
+        Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
     Gateway::new(store, cfg).unwrap()
 }
 
 fn list_req(input: ListObjectsV2Input) -> S3Request<ListObjectsV2Input> {
-    S3Request {
+    let mut req = S3Request {
         input,
         method: http::Method::GET,
         uri: http::Uri::from_static("/bucket-a?list-type=2"),
@@ -182,7 +177,9 @@ fn list_req(input: ListObjectsV2Input) -> S3Request<ListObjectsV2Input> {
         region: None,
         service: None,
         trailing_headers: None,
-    }
+    };
+    crate::authentication::insert_test_identity(&mut req, "ak", "user:ak");
+    req
 }
 
 fn prefix_names(output: &ListObjectsV2Output) -> Vec<String> {

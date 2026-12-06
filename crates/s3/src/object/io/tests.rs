@@ -107,13 +107,9 @@ async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
         crate::test_support::in_memory_persistent_state(),
     );
     cfg.security.buckets.insert("bucket".into(), DatasetId(7));
-    cfg.security.credentials.push(crate::Credential {
-        access_key: "key".into(),
-        secret_key: "secret".into(),
-        buckets: vec!["bucket".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+        "key", "secret",
+    ));
     cfg.limits.stream_buffer_bytes = 4096;
     let gw = Gateway::new(be.clone(), cfg).unwrap();
 
@@ -174,13 +170,9 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
         crate::test_support::in_memory_persistent_state(),
     );
     cfg.security.buckets.insert("bucket".into(), DatasetId(7));
-    cfg.security.credentials.push(crate::Credential {
-        access_key: "key".into(),
-        secret_key: "secret".into(),
-        buckets: vec!["bucket".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+        "key", "secret",
+    ));
     cfg.limits.stream_buffer_bytes = 4096;
     cfg.admission.memory_reserve = Some(Arc::new(move |n| {
         charged_clone.fetch_add(n, Ordering::SeqCst);

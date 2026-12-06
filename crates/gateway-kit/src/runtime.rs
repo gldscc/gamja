@@ -77,15 +77,6 @@ impl GatewayRuntime {
         }
     }
 
-    /// Override runtime shutdown drain timeout.
-    pub const fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
-        let Self::MultiThread {
-            shutdown_timeout, ..
-        } = &mut self;
-        *shutdown_timeout = timeout;
-        self
-    }
-
     /// Configured Tokio I/O worker thread count.
     pub const fn worker_threads(&self) -> usize {
         let Self::MultiThread { worker_threads, .. } = *self;

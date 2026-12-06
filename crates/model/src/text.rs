@@ -45,6 +45,18 @@ pub fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Append `candidate` to `out` if non-empty and not already present (preserving insertion order).
+pub fn push_unique(out: &mut Vec<String>, candidate: &str) {
+    if !candidate.is_empty() && !out.iter().any(|existing| existing == candidate) {
+        out.push(candidate.to_owned());
+    }
+}
+
+/// Append `candidate.trim()` to `out` if non-empty and not already present.
+pub fn push_unique_trimmed(out: &mut Vec<String>, candidate: &str) {
+    push_unique(out, candidate.trim());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,7 @@ use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
     default_connections, default_drain_secs, default_metrics_bind,
     default_security_max_staleness_secs, default_timeout_secs, default_true, load_env,
-    loopback_addr, read_config, resolve_relative_path, split_csv_entries,
+    loopback_addr, read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -14,25 +14,11 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: BaseSpec = BaseSpec {
-    service_name: "gamja-gw-table",
-    bind_env_key: gamja_env::TABLE_BIND,
-    invalid_bind_err: "invalid GAMJA_TABLE_BIND",
-    config_too_large_err: "gamja-gw-table config exceeds 128 KiB",
-    config_utf8_err: "gamja-gw-table config must be UTF-8",
-    invalid_toml_err: "invalid gamja-gw-table TOML config",
-    invalid_limits_err: "invalid gamja-gw-table resource limits",
-    port_collision_err: "table gateway bind and metrics_bind cannot share a port",
-};
-
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(8000)
-}
-fn default_work_dir() -> PathBuf {
-    std::env::temp_dir().join("gamja-gw-table-spool")
 }
 fn default_region() -> String {
     "us-east-1".to_owned()
@@ -75,21 +61,6 @@ impl Default for AuthzSettings {
     }
 }
 
-/// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StaticTableCredential {
-    pub access_key: String,
-    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
-    pub secret_key: contracts::SecretString,
-    #[serde(default)]
-    pub tables: Vec<String>,
-    #[serde(default = "default_true")]
-    pub read: bool,
-    #[serde(default = "default_true")]
-    pub write: bool,
-}
-
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
@@ -98,8 +69,6 @@ pub type AuthSettings = auth::OriginAuthFileSettings;
 pub struct TableAuthConfig {
     pub region: String,
     pub require_sigv4: bool,
-    pub static_credentials: Vec<StaticTableCredential>,
-    pub use_identity_authority: bool,
     pub auth: AuthSettings,
     pub max_clock_skew_seconds: u64,
 }
@@ -109,8 +78,6 @@ impl Default for TableAuthConfig {
         Self {
             region: default_region(),
             require_sigv4: true,
-            static_credentials: Vec::new(),
-            use_identity_authority: true,
             auth: AuthSettings::default(),
             max_clock_skew_seconds: default_clock_skew_secs(),
         }
@@ -120,13 +87,7 @@ impl Default for TableAuthConfig {
 #[cfg(test)]
 impl TableAuthConfig {
     pub fn validate(&self) -> Result<()> {
-        validate_table_auth(
-            &self.region,
-            self.require_sigv4,
-            self.use_identity_authority,
-            &self.auth,
-            &self.static_credentials,
-        )
+        validate_table_auth(&self.region, &self.auth)
     }
 }
 
@@ -177,24 +138,11 @@ impl TableThroughputLimits {
     }
 }
 
-fn validate_table_auth(
-    region: &str,
-    require_sigv4: bool,
-    use_identity_authority: bool,
-    auth: &AuthSettings,
-    static_credentials: &[StaticTableCredential],
-) -> Result<()> {
+fn validate_table_auth(region: &str, auth: &AuthSettings) -> Result<()> {
     if region.is_empty() || region.len() > 64 {
         return Err(Error::InvalidArgument("invalid AWS region".into()));
     }
-    if use_identity_authority {
-        auth.to_auth_config()?;
-    }
-    if require_sigv4 && !use_identity_authority && static_credentials.is_empty() {
-        return Err(Error::InvalidArgument(
-            "gamja-gw-table requires use_identity_authority or static_credentials".into(),
-        ));
-    }
+    auth.to_auth_config()?;
     Ok(())
 }
 
@@ -206,16 +154,10 @@ pub struct TableGatewayConfig {
     pub bind: SocketAddr,
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
-    #[serde(default = "default_work_dir")]
-    pub work_directory: PathBuf,
     #[serde(default = "default_region")]
     pub region: String,
     #[serde(default = "default_true")]
     pub require_sigv4: bool,
-    #[serde(default)]
-    pub static_credentials: Vec<StaticTableCredential>,
-    #[serde(default = "default_true")]
-    pub use_identity_authority: bool,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
@@ -259,11 +201,8 @@ impl Default for TableGatewayConfig {
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
-            work_directory: default_work_dir(),
             region: auth_cfg.region,
             require_sigv4: auth_cfg.require_sigv4,
-            static_credentials: auth_cfg.static_credentials,
-            use_identity_authority: auth_cfg.use_identity_authority,
             auth: auth_cfg.auth,
             authz: AuthzSettings::default(),
             bootstrap: base.bootstrap,
@@ -342,13 +281,12 @@ impl TableGatewayConfig {
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BASE_SPEC,
+            &BaseSpec::TABLE,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::TABLE.invalid_toml_err.into()))
             },
             |base, cfg| {
-                resolve_relative_path(base, &mut cfg.work_directory);
                 if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
                     resolve_relative_path(base, bootstrap);
                 }
@@ -368,16 +306,11 @@ impl TableGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BASE_SPEC)?;
-        env.set_path("GAMJA_TABLE_WORK_DIR", &mut self.work_directory);
+        self.base_mut().apply_env(&env, &BaseSpec::TABLE)?;
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
-        if let Some(path) = env.get("GAMJA_AUTHZ_BOOTSTRAP_FILE") {
-            self.authz.bootstrap_file = Some(PathBuf::from(path));
-        }
-        env.set_parsed(
-            "GAMJA_SECURITY_MAX_STALENESS_SECS",
+        env.apply_authz_env(
+            &mut self.authz.bootstrap_file,
             &mut self.authz.security_max_staleness_secs,
-            "invalid GAMJA_SECURITY_MAX_STALENESS_SECS",
         )?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
@@ -396,34 +329,18 @@ impl TableGatewayConfig {
             &mut self.max_blocking_workers,
             "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS",
         )?;
-        env.set_bool("GAMJA_TABLE_USE_IDENTITY", &mut self.use_identity_authority)?;
         env.set_bool("GAMJA_TABLE_REQUIRE_SIGV4", &mut self.require_sigv4)?;
         env.set_parsed(
             "GAMJA_TABLE_LRU_CAP",
             &mut self.directory_cache_capacity,
             "invalid GAMJA_TABLE_LRU_CAP",
         )?;
-        if let (Some(ak), Some(sk)) = (
-            env.get("GAMJA_TABLE_ACCESS_KEY"),
-            env.get("GAMJA_TABLE_SECRET_KEY"),
-        ) {
-            let tables = env
-                .get("GAMJA_TABLE_STATIC_TABLES")
-                .map(|b| split_csv_entries(&b))
-                .unwrap_or_else(|| vec!["*".to_owned()]);
-            self.static_credentials.push(StaticTableCredential {
-                access_key: ak,
-                secret_key: contracts::SecretString::new(sk),
-                tables,
-                read: true,
-                write: true,
-            });
-        }
         Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base().build_bootstrap_config(BASE_SPEC.service_name)
+        self.base()
+            .build_bootstrap_config(BaseSpec::TABLE.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -432,18 +349,12 @@ impl TableGatewayConfig {
                 "authz.security_max_staleness_secs must be positive".into(),
             ));
         }
-        validate_table_auth(
-            &self.region,
-            self.require_sigv4,
-            self.use_identity_authority,
-            &self.auth,
-            &self.static_credentials,
-        )?;
+        validate_table_auth(&self.region, &self.auth)?;
         self.throughput_limits()
-            .validate(BASE_SPEC.invalid_limits_err)?;
+            .validate(BaseSpec::TABLE.invalid_limits_err)?;
         self.runtime_limits()
-            .validate(128, BASE_SPEC.invalid_limits_err)?;
-        self.base().validate(&BASE_SPEC)
+            .validate(128, BaseSpec::TABLE.invalid_limits_err)?;
+        self.base().validate(&BaseSpec::TABLE)
     }
 }
 
@@ -500,29 +411,5 @@ mod tests {
             ..TableAuthConfig::default()
         };
         assert!(bad_auth.validate().is_err());
-    }
-
-    #[test]
-    fn static_table_credential_debug_redacts_secret_key() {
-        use contracts::secret::REDACTED;
-        let cred = StaticTableCredential {
-            access_key: "AKIATABLEEXAMPLE".into(),
-            secret_key: "super-secret-dynamodb-key-9999".into(),
-            tables: vec!["orders".into()],
-            read: true,
-            write: true,
-        };
-        let cred_dbg = format!("{cred:?}");
-        assert!(cred_dbg.contains("AKIATABLEEXAMPLE"));
-        assert!(cred_dbg.contains(REDACTED));
-        assert!(!cred_dbg.contains("super-secret-dynamodb-key-9999"));
-
-        let cfg = TableGatewayConfig {
-            static_credentials: vec![cred],
-            ..TableGatewayConfig::default()
-        };
-        let cfg_dbg = format!("{cfg:?}");
-        assert!(cfg_dbg.contains(REDACTED));
-        assert!(!cfg_dbg.contains("super-secret-dynamodb-key-9999"));
     }
 }

@@ -1,6 +1,7 @@
 //! Downstream `auth::Config` and `transport::BootstrapConfig` builders for [`ConsoleConfig`].
 
-use super::{BASE_SPEC, ConsoleConfig};
+use super::ConsoleConfig;
+use gateway_kit::BaseSpec;
 use model::Result;
 use transport::BootstrapConfig;
 
@@ -17,6 +18,7 @@ impl ConsoleConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base().build_bootstrap_config(BASE_SPEC.service_name)
+        self.base()
+            .build_bootstrap_config(BaseSpec::CONSOLE.service_name)
     }
 }

@@ -7,7 +7,6 @@ pub mod denial;
 pub mod http;
 pub mod store;
 pub mod types;
-pub mod yaml;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +17,7 @@ pub use bootstrap::{
     ManifestRole, PolicyDocInput, apply_manifest, bootstrap_from_file,
 };
 pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
+pub use contracts::authz::parse_json_or_yaml;
 pub use denial::{DenialEmitter, DenialEventSink};
 pub(crate) use http::ops::{build_session_principal, principal_claims};
 pub use store::{
@@ -32,4 +32,3 @@ pub use types::{
     ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord, UpsertNamespaceInput, UpsertPolicyInput,
     UpsertResourcePolicyInput, UpsertRoleInput, is_shared_root_policy_name,
 };
-pub use yaml::parse_json_or_yaml;

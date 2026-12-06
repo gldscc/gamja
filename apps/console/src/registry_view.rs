@@ -1,24 +1,20 @@
 //! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
 //! and `PooledStateClient("registry")` (zero local storage state).
 
-use crate::encode_hex;
 use auth::{identity::Identity, user::registry::Grants};
 use contracts::{
     ObjectService, StateStore,
-    registry::{Image, Manifest, Page, Registry, RegistryRole},
+    registry::{Image, Manifest, Page, Registry},
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
-use model::{ChunkId, DatasetId, Error, Result, exec::global_fanout_pool};
-use registry::Action;
+use model::{DatasetId, Result, exec::global_fanout_pool};
 use std::{collections::BTreeSet, sync::Arc};
 
 const REGISTRY_FANOUT_CONCURRENCY: usize = 16;
 
 pub struct RemoteRegistryView {
     console: registry::console::Console,
-    roles: Vec<RegistryRole>,
     endpoint: String,
-    revision: String,
 }
 
 impl RemoteRegistryView {
@@ -26,18 +22,13 @@ impl RemoteRegistryView {
         objects: Arc<dyn ObjectService>,
         records: Arc<dyn StateStore>,
         endpoint: String,
-        roles: Vec<RegistryRole>,
     ) -> Result<Arc<Self>> {
-        let bytes = serde_json::to_vec(&roles).map_err(Error::backend)?;
-        let revision = encode_hex(&ChunkId::from_bytes(&bytes).0);
         let mut cfg = registry::Config::stateless(DatasetId::SYSTEM);
         cfg.storage_workers = REGISTRY_FANOUT_CONCURRENCY;
         let console = registry::console::Console::new(objects, records, cfg)?;
         Ok(Arc::new(Self {
             console,
-            roles,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
-            revision,
         }))
     }
 
@@ -250,62 +241,30 @@ impl Registry for RemoteRegistryView {
 }
 
 impl auth::user::registry::Registry for RemoteRegistryView {
+    fn has_native_grants(&self) -> bool {
+        false
+    }
+
     fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
     fn policy_revision(&self) -> &str {
-        &self.revision
+        "authz"
     }
 
-    fn grants(&self, identity: &Identity, repo: Option<&str>) -> Grants {
-        let mut out = Grants::default();
-        for role in self.roles.iter().filter(|r| selected(r, identity)) {
-            out.any_access |= role.catalog
-                || role
-                    .repositories
-                    .iter()
-                    .any(|g| g.pull || g.push || g.delete);
-            out.any_push |= role.repositories.iter().any(|g| g.push);
-            out.any_pull |= role.repositories.iter().any(|g| g.pull);
-            out.catalog |= role.catalog;
-            if permitted(role, repo, Action::Pull) {
-                out.pull = true;
-                out.pull_aliases.push(role.name.clone());
-            }
-            if permitted(role, repo, Action::Push) {
-                out.push = true;
-                out.push_aliases.push(role.name.clone());
-            }
-            out.delete |= permitted(role, repo, Action::Delete);
+    fn grants(&self, _identity: &Identity, _repo: Option<&str>) -> Grants {
+        Grants {
+            any_access: true,
+            any_pull: true,
+            any_push: true,
+            catalog: true,
+            pull: true,
+            push: true,
+            delete: true,
+            pull_aliases: Vec::new(),
+            push_aliases: Vec::new(),
         }
-        out
-    }
-}
-
-fn selected(role: &RegistryRole, identity: &Identity) -> bool {
-    role.enabled
-        && (role.allow_any_authenticated
-            || role.subjects_any.contains(&identity.subject)
-            || role.groups_any.iter().any(|g| identity.groups.contains(g))
-            || role.roles_any.iter().any(|r| identity.roles.contains(r)))
-}
-
-fn permitted(role: &RegistryRole, repository: Option<&str>, action: Action) -> bool {
-    match action {
-        Action::Discover => true,
-        Action::Catalog => role.catalog,
-        Action::Pull | Action::Push | Action::Delete => repository.is_some_and(|repo| {
-            role.repositories.iter().any(|grant| {
-                model::pattern::glob_match(&grant.repository, repo)
-                    && match action {
-                        Action::Pull => grant.pull,
-                        Action::Push => grant.push,
-                        Action::Delete => grant.delete,
-                        _ => false,
-                    }
-            })
-        }),
     }
 }
 
@@ -313,7 +272,7 @@ fn permitted(role: &RegistryRole, repository: Option<&str>, action: Action) -> b
 mod tests {
     use super::*;
     use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
-    use model::{ObjectCondition, ObjectInfo, ObjectPage};
+    use model::{Error, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::{Condvar, Mutex};
     use std::{
         collections::BTreeMap,
@@ -459,7 +418,6 @@ mod tests {
             Arc::new(EmptyObjects),
             records,
             "https://registry.local".into(),
-            vec![],
         )?;
 
         let (empty, trunc_empty) = view.collect_usage(None, 16, 16)?;

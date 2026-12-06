@@ -147,8 +147,6 @@ auth:
     allowedAlgorithms: [RS256]
     scopes: [openid, groups]
     approvedEndpointOrigins: []
-  mappingConfigMap: ""
-  mappingFiles: [] # JSON filenames in the existing ConfigMap; policies are default-deny.
   authz:
     bootstrapConfigMap: ""
     bootstrapFile: "" # JSON filename in auth.authz.bootstrapConfigMap mounted at /etc/gamja/authz/<bootstrapFile>.
@@ -334,7 +332,6 @@ registry:
   publicOrigin: https://registry.example.invalid
   trustedProxyIPs: []
   trustedProxyCIDRs: [] # Actual TLS proxy peers only; required when enabled.
-  roles: [] # Native snake_case role records; explicit pull/push/delete grants.
   maxConnections: 16
   maxActiveRequests: 4
   storageWorkers: 2
@@ -422,7 +419,6 @@ table:
   drainTimeoutSeconds: 30
   defaultRcu: 0
   defaultWcu: 0
-  spoolSizeLimit: 1Gi
   resources:
     requests:
       cpu: 50m

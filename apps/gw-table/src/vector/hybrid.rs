@@ -149,13 +149,12 @@ impl QueryPlan for HybridPlan {
         vector_backend: &dyn VectorGatewayBackend,
     ) -> Result<(Self::Resp, usize), DynamoError> {
         if !PooledTableClient::needs_global_leg_normalization(req) {
-            let mut effective = req.clone();
-            effective.include_item = false;
-            let per_partition =
-                scatter_gather_partitions(partitions, table_id, vector_backend, move |port| {
-                    port.hybrid_query(&effective)
-                })?;
-            return Ok(Self::merge(req, per_partition));
+            return super::pipeline::default_scatter_and_merge::<Self>(
+                req,
+                partitions,
+                table_id,
+                vector_backend,
+            );
         }
 
         let (mut dense_req, mut sparse_req) = PooledTableClient::split_hybrid_legs(req);

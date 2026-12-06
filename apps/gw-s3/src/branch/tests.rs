@@ -402,15 +402,15 @@ fn middleware_header_parsing_and_validation() {
         ),
         (
             "/demo/dst.txt",
-            vec![("x-amz-copy-source".into(), "/demo/a%1ebr%1efoo".into())],
+            vec![(amz::COPY_SOURCE.into(), "/demo/a%1ebr%1efoo".into())],
         ),
         (
             "/demo/dst.txt",
-            vec![("x-amz-copy-source".into(), "/demo/a\x1eb".into())],
+            vec![(amz::COPY_SOURCE.into(), "/demo/a\x1eb".into())],
         ),
         (
             "/demo/dst.txt",
-            vec![("x-amz-copy-source".into(), "/demo/a%00b".into())],
+            vec![(amz::COPY_SOURCE.into(), "/demo/a%00b".into())],
         ),
     ] {
         let err = mw
@@ -494,6 +494,43 @@ fn branching_object_service_isolates_envelopes_and_blocks_as_of_writes() {
     });
 }
 
+struct BranchTestProvider;
+
+#[async_trait::async_trait]
+impl s3::CredentialProvider for BranchTestProvider {
+    async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
+        let sk = match access_key {
+            "AKWRITE01" => "SKWRITE01",
+            "AKREAD01" => "SKREAD01",
+            _ => return Ok(None),
+        };
+        Ok(Some(s3::SigningCredential {
+            secret_key: sk.into(),
+            session_token: None,
+            expires_at: None,
+            principal: format!("user:{access_key}"),
+        }))
+    }
+
+    async fn authorize(
+        &self,
+        access_key: &str,
+        _: Option<&str>,
+        action: &str,
+        resource: &str,
+    ) -> Result<bool> {
+        let in_demo = resource == "arn:aws:s3:::demo" || resource.starts_with("arn:aws:s3:::demo/");
+        if !in_demo {
+            return Ok(false);
+        }
+        match access_key {
+            "AKWRITE01" => Ok(true),
+            "AKREAD01" => Ok(contracts::iam_actions::is_read_only_s3_action(action)),
+            _ => Ok(false),
+        }
+    }
+}
+
 #[tokio::test]
 async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac() {
     let dir = tempfile::tempdir().unwrap();
@@ -507,20 +544,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         },
     );
     cfg.security.buckets.insert("demo".into(), DatasetId(1));
-    cfg.security.credentials.push(s3::Credential {
-        access_key: "AKWRITE01".into(),
-        secret_key: "SKWRITE01".into(),
-        buckets: vec!["demo".into()],
-        read: true,
-        write: true,
-    });
-    cfg.security.credentials.push(s3::Credential {
-        access_key: "AKREAD01".into(),
-        secret_key: "SKREAD01".into(),
-        buckets: vec!["demo".into()],
-        read: true,
-        write: false,
-    });
+    cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     let gw = s3::Gateway::new(objects, cfg).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -687,13 +711,7 @@ fn build_gateway_for_branch_mpu(
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
     let mut cfg = s3::Config::new(dir.to_path_buf(), s3::PersistentState { records, parts });
     cfg.security.buckets.insert("demo".into(), DatasetId(1));
-    cfg.security.credentials.push(s3::Credential {
-        access_key: "AKWRITE01".into(),
-        secret_key: "SKWRITE01".into(),
-        buckets: vec!["demo".into()],
-        read: true,
-        write: true,
-    });
+    cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     s3::Gateway::new(objects, cfg).unwrap()
 }
 

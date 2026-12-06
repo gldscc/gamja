@@ -1,17 +1,17 @@
 //! Environment variable overrides for [`ConsoleConfig`].
 
 use super::{
-    BASE_SPEC, ConsoleConfig,
+    ConsoleConfig,
     types::{SamlSettings, ScimSettings},
 };
-use gateway_kit::EnvReader;
+use gateway_kit::{BaseSpec, EnvReader};
 use model::{Error, Result, env as gamja_env};
 use std::path::PathBuf;
 
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BASE_SPEC)?;
+        self.base_mut().apply_env(&env, &BaseSpec::CONSOLE)?;
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
@@ -42,11 +42,6 @@ impl ConsoleConfig {
             &mut self.history_samples,
             "invalid GAMJA_CONSOLE_HISTORY_SAMPLES",
         )?;
-        if let Some(v) = env.get("GAMJA_CONSOLE_REGISTRY_ROLES_JSON") {
-            self.registry_roles = serde_json::from_str(&v).map_err(|e| {
-                Error::invalid_input("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON", e)
-            })?;
-        }
         self.apply_auth_env(&env)?;
         env.set_opt_str(gamja_env::AUTOPILOT_URL, &mut self.autopilot_url);
         env.set_opt_str(

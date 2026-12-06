@@ -145,10 +145,6 @@ pub(crate) struct Issued {
     #[serde(default)]
     pub(super) chain_depth: u8,
     #[serde(default)]
-    pub(super) assumed_via_sts: bool,
-    #[serde(default)]
-    pub(super) caller_principals: Vec<String>,
-    #[serde(default)]
     pub(super) revocation_epoch: Option<u64>,
 }
 

@@ -64,7 +64,7 @@ pub(super) fn field<'a>(
         .map(String::as_str)
         .ok_or(Error::InvalidArgument("missing required form field".into()))
 }
-fn bytes_response(
+pub(crate) fn bytes_response(
     status: u16,
     content_type: Option<&'static str>,
     body: Bytes,
@@ -89,17 +89,32 @@ fn bytes_response(
     response
 }
 
-pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
+pub(crate) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
     bytes_response(status, None, Bytes::copy_from_slice(value.as_bytes()))
 }
 
-pub(crate) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+pub fn text_plain_response(status: u16, value: &'static str) -> Response<Full<Bytes>> {
+    bytes_response(
+        status,
+        Some("text/plain; charset=utf-8"),
+        Bytes::from_static(value.as_bytes()),
+    )
+}
+
+pub(crate) fn json_status(
+    status: http::StatusCode,
+    value: &impl serde::Serialize,
+) -> Result<Response<Full<Bytes>>> {
     let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
     Ok(bytes_response(
-        200,
+        status.as_u16(),
         Some("application/json"),
         Bytes::from(encoded),
     ))
+}
+
+pub(crate) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+    json_status(http::StatusCode::OK, value)
 }
 
 pub(super) fn checked_security_headers<B>(response: &mut Response<B>) {

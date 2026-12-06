@@ -2,7 +2,6 @@
 use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Credentials, SigV4Verifier, sign_v4},
-    config::StaticTableCredential,
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
     gateway::{GatewayApp, serve_http},
@@ -503,165 +502,120 @@ impl<P: VectorSearchPort + Send + Sync + 'static> VectorGatewayBackend for MapCl
     }
 }
 
-pub fn make_verifier(auth_enabled: bool, policy_json: Option<&str>) -> Arc<SigV4Verifier> {
-    let mut ver = SigV4Verifier::new(
-        "us-east-1",
-        auth_enabled,
-        300,
-        &[StaticTableCredential {
-            access_key: TEST_AK.into(),
-            secret_key: TEST_SK.into(),
-            tables: vec!["*".into()],
-            read: true,
-            write: true,
-        }],
-        None,
-    )
-    .unwrap();
-    if let Some(json) = policy_json {
-        #[derive(Default)]
-        struct TestAuthzStore(Mutex<BTreeMap<String, Vec<u8>>>);
-        impl contracts::StateStore for TestAuthzStore {
-            fn load(&self, key: &str) -> ModelResult<Option<contracts::StateValue>> {
-                Ok(self
-                    .0
-                    .lock()
-                    .unwrap()
-                    .get(key)
-                    .cloned()
-                    .map(bytes::Bytes::from))
-            }
-            fn save(&self, key: &str, value: &[u8]) -> ModelResult<()> {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .insert(key.to_owned(), value.to_vec());
-                Ok(())
-            }
-            fn remove(&self, key: &str) -> ModelResult<()> {
-                self.0.lock().unwrap().remove(key);
-                Ok(())
-            }
-            fn list(
-                &self,
-                prefix: &str,
-                after: Option<&str>,
-                limit: usize,
-            ) -> ModelResult<contracts::StatePage> {
-                let map = self.0.lock().unwrap();
-                let mut keys: Vec<String> = map
-                    .keys()
-                    .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                    .take(limit + 1)
-                    .cloned()
-                    .collect();
-                let more = keys.len() > limit;
-                keys.truncate(limit);
-                let next_cursor = more.then(|| keys.last().cloned()).flatten();
-                Ok(contracts::StatePage { keys, next_cursor })
-            }
-            fn apply(&self, changes: &[contracts::StateMutation]) -> ModelResult<()> {
-                let mut map = self.0.lock().unwrap();
-                for c in changes {
-                    match &c.condition {
-                        contracts::StateCondition::Any => {}
-                        contracts::StateCondition::Missing if map.contains_key(&c.key) => {
-                            return Err(Error::Conflict("exists".into()));
-                        }
-                        contracts::StateCondition::Missing => {}
-                        contracts::StateCondition::Revision(rev)
-                            if map.get(&c.key).map(|v| model::ChunkId::from_bytes(v))
-                                != Some(*rev) =>
-                        {
-                            return Err(Error::Conflict("revision".into()));
-                        }
-                        contracts::StateCondition::Revision(_) => {}
-                    }
-                }
-                for c in changes {
-                    match &c.value {
-                        Some(v) => _ = map.insert(c.key.clone(), v.clone()),
-                        None => _ = map.remove(&c.key),
-                    }
-                }
-                Ok(())
-            }
+const ALLOW_ALL_TABLE_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
+
+static GATEWAY_TEST_CREDS: std::sync::LazyLock<Mutex<BTreeMap<SocketAddr, (String, String)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+pub fn make_verifier(_auth_enabled: bool, _policy_json: Option<&str>) -> Arc<SigV4Verifier> {
+    Arc::new(SigV4Verifier::new("us-east-1", false, 300, None).unwrap())
+}
+
+pub async fn make_auth_verifier(policy_json: Option<&str>) -> (Arc<SigV4Verifier>, String, String) {
+    #[derive(Default)]
+    struct TestState(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl contracts::StateStore for TestState {
+        fn load(&self, key: &str) -> ModelResult<Option<contracts::StateValue>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .map(bytes::Bytes::from))
         }
-        let store = Arc::new(
-            auth::authz::AuthzStore::new(
-                Arc::new(TestAuthzStore::default()),
-                Arc::new(TestAuthzStore::default()),
-                Default::default(),
-            )
-            .unwrap(),
-        );
-        let root = auth::authz::ActorAuthority::root();
-        store
-            .upsert_namespace(
-                &root,
-                auth::authz::UpsertNamespaceInput {
-                    namespace: "root".into(),
-                    display_name: None,
-                    description: None,
-                    boundary_policy_json: None,
-                },
-            )
-            .unwrap();
-        store
-            .upsert_role(
-                &root,
-                auth::authz::UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: "test-role".into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(json.to_owned()),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-        let authorizer = Arc::new(auth::authz::Authorizer::new(
-            store,
-            Arc::new(contracts::QuarantineSet::new()),
-            Arc::new(auth::authz::DenialEmitter::new(
-                Duration::from_secs(60),
-                None,
-            )),
-            120_000,
-            4096,
-        ));
-        let principal = contracts::authz::Principal::authenticated(
-            contracts::authz::AuthenticatedPrincipalSpec {
-                kind: contracts::authz::PrincipalKind::RoleSession,
-                arn: "arn:aws:sts::000000000000:assumed-role/test-role/s".into(),
-                namespace: "root".into(),
-                userid: "u1".into(),
-                role_name: Some("test-role".into()),
-                role_session_name: Some("s".into()),
-                source_identity: None,
-                issuer: None,
-                sub: None,
-                aud: Vec::new(),
-                tags: BTreeMap::new(),
-                transitive_tag_keys: Vec::new(),
-                claims: BTreeMap::new(),
-                auth_method: contracts::authz::AuthMethod::SigV4,
+        fn save(&self, key: &str, value: &[u8]) -> ModelResult<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), value.to_vec());
+            Ok(())
+        }
+        fn remove(&self, key: &str) -> ModelResult<()> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+        fn list(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> ModelResult<contracts::StatePage> {
+            let map = self.0.lock().unwrap();
+            let mut keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                .take(limit + 1)
+                .cloned()
+                .collect();
+            let more = keys.len() > limit;
+            keys.truncate(limit);
+            let next_cursor = more.then(|| keys.last().cloned()).flatten();
+            Ok(contracts::StatePage { keys, next_cursor })
+        }
+        fn apply(&self, changes: &[contracts::StateMutation]) -> ModelResult<()> {
+            let mut map = self.0.lock().unwrap();
+            for c in changes {
+                match &c.condition {
+                    contracts::StateCondition::Any => {}
+                    contracts::StateCondition::Missing if map.contains_key(&c.key) => {
+                        return Err(Error::Conflict("exists".into()));
+                    }
+                    contracts::StateCondition::Missing => {}
+                    contracts::StateCondition::Revision(rev)
+                        if map.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*rev) =>
+                    {
+                        return Err(Error::Conflict("revision".into()));
+                    }
+                    contracts::StateCondition::Revision(_) => {}
+                }
+            }
+            for c in changes {
+                match &c.value {
+                    Some(v) => _ = map.insert(c.key.clone(), v.clone()),
+                    None => _ = map.remove(&c.key),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let identity_state = Arc::new(TestState::default());
+    let authz_state = Arc::new(TestState::default());
+    let authz_resource_state = Arc::new(TestState::default());
+    let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("GwTable-Test-Admin-1234!".into()));
+    cfg.ports.authz_state = Some(authz_state);
+    cfg.ports.authz_resource_state = Some(authz_resource_state);
+    let authority = auth::Authority::new(identity_state, cfg).await.unwrap();
+    let sess = authority
+        .local_login(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "admin",
+            zeroize::Zeroizing::new("GwTable-Test-Admin-1234!".into()),
+        )
+        .await
+        .unwrap();
+    let created = authority
+        .create_service_account(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::service_account::CreateServiceAccountRequest {
+                name: "gw-table-test-sa".into(),
+                description: "gw-table unit test".into(),
+                role_arn: None,
+                policy_json: Some(policy_json.unwrap_or(ALLOW_ALL_TABLE_POLICY).to_owned()),
                 expires_at: None,
-                revocation_epoch: None,
-                scim_active: true,
-                access_key_id: Some(TEST_AK.into()),
-                service_account_id: None,
-                peer_node_id: None,
             },
         )
+        .await
         .unwrap();
-        ver = ver.with_test_authorizer(TEST_AK, authorizer, principal);
-    }
-    Arc::new(ver)
+    let ak = created.access_key;
+    let sk = created.secret_access_key.expose_secret().to_owned();
+    let ver = Arc::new(SigV4Verifier::new("us-east-1", true, 300, Some(authority)).unwrap());
+    (ver, ak, sk)
 }
 
 pub async fn start_gateway<
@@ -671,18 +625,27 @@ pub async fn start_gateway<
     auth_enabled: bool,
     policy_json: Option<&str>,
 ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let (verifier, creds) = if auth_enabled {
+        let (ver, ak, sk) = make_auth_verifier(policy_json).await;
+        (ver, Some((ak, sk)))
+    } else {
+        (make_verifier(false, None), None)
+    };
     let adm = Arc::new(TableAdmissionController::new(16, 4 << 20, 0, 0, 5).unwrap());
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
         backend,
         adm,
-        make_verifier(auth_enabled, policy_json),
+        verifier,
         4 << 20,
         Duration::from_secs(10),
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
+    if let Some(pair) = creds {
+        GATEWAY_TEST_CREDS.lock().unwrap().insert(addr, pair);
+    }
     let (tx, rx) = watch::channel(false);
     let srv = tokio::spawn(async move {
         serve_http(l, app, 16, Duration::from_secs(5), rx)
@@ -723,11 +686,17 @@ pub async fn http_post_json(
         body.len()
     );
     if let Some(service) = svc {
+        let (ak, sk) = GATEWAY_TEST_CREDS
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .cloned()
+            .unwrap_or_else(|| (TEST_AK.to_owned(), TEST_SK.to_owned()));
         let dt = format_amz_date(model::time::now_secs());
         let az = sign_v4(
             SigV4Credentials {
-                access_key: TEST_AK,
-                secret_key: TEST_SK,
+                access_key: &ak,
+                secret_key: &sk,
                 region: "us-east-1",
                 service,
             },

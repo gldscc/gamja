@@ -509,10 +509,7 @@ mod test_rs256 {
 #[tokio::test]
 async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_403() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use contracts::{
-        registry::{RegistryRole, RepositoryGrant},
-        security_shield::{QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS},
-    };
+    use contracts::security_shield::{QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -607,21 +604,6 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         allowed_algorithms: vec!["RS256".into()],
         approved_endpoint_origins: vec![],
     });
-    cfg.roles = vec![RegistryRole {
-        name: "builder".into(),
-        enabled: true,
-        subjects_any: vec!["mallory".into()],
-        groups_any: vec![],
-        roles_any: vec![],
-        allow_any_authenticated: false,
-        catalog: true,
-        repositories: vec![RepositoryGrant {
-            repository: "*".into(),
-            pull: true,
-            push: true,
-            delete: true,
-        }],
-    }];
     cfg.base.bootstrap = Some(BootstrapSettings {
         controller_seeds: vec![],
         join_token: None,
@@ -634,6 +616,42 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     });
 
     let gw = RegistryGatewayNode::start(cfg).await?;
+    let auth = gw.authority().unwrap();
+    let root = auth::authz::ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &root,
+        auth::authz::UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    auth.authz_store().upsert_policy(
+        &root,
+        auth::authz::UpsertPolicyInput {
+            namespace: "root".into(),
+            name: "builder-pol".into(),
+            description: None,
+            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:*"],"Resource":"*"}]}"#.into(),
+        },
+    )?;
+    auth.authz_store().upsert_role(
+        &root,
+        auth::authz::UpsertRoleInput {
+            namespace: "root".into(),
+            name: "builder".into(),
+            description: None,
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"mallory"}}}]}"#.into(),
+            attached_policies: vec!["builder-pol".into()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    auth.sync_authz_epoch()?;
     let now = model::time::now_secs();
     let jwt = test_rs256::sign_jwt(
         &json!({
@@ -745,17 +763,6 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     assert_eq!(restored_push.status, 201);
 
     // 4. Role-First JWT assume (Basic role:jwt & Bearer jwt via role_claim) with PrincipalTag/tenant_id isolation.
-    let auth = gw.authority().unwrap();
-    let root = auth::authz::ActorAuthority::root();
-    auth.authz_store().upsert_namespace(
-        &root,
-        auth::authz::UpsertNamespaceInput {
-            namespace: "root".into(),
-            display_name: None,
-            description: None,
-            boundary_policy_json: None,
-        },
-    )?;
     auth.authz_store().upsert_policy(
         &root,
         auth::authz::UpsertPolicyInput {

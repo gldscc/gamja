@@ -192,8 +192,6 @@ impl Authority {
                 inline_policy_json,
                 session_policy_json,
                 chain_depth: 0,
-                assumed_via_sts: false,
-                caller_principals: Vec::new(),
                 revocation_epoch: None,
             })
             .await?;

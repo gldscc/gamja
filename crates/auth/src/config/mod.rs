@@ -35,12 +35,6 @@ impl Config {
         }
     }
 
-    /// Apply a cohesive [`AuthNetworkConfig`] to this authority configuration.
-    pub fn with_network(mut self, network: AuthNetworkConfig) -> Self {
-        self.network = network;
-        self
-    }
-
     /// Apply a cohesive [`AuthSessionLimits`] block to this authority configuration.
     pub const fn with_limits(mut self, limits: AuthSessionLimits) -> Self {
         self.limits = limits;
@@ -85,10 +79,10 @@ mod tests {
             max_sessions: 256,
             ..AuthSessionLimits::default()
         };
-        let cfg = Config::new("https://initial.example.com")
+        let mut cfg = Config::new("https://initial.example.com")
             .unwrap()
-            .with_network(net)
             .with_limits(valid_limits);
+        cfg.network = net;
         assert_eq!(
             cfg.network.public_origin.as_str(),
             "https://console.example.com/"

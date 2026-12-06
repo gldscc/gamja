@@ -75,45 +75,51 @@ impl RouterState {
             }
             (&Method::POST, "/console/api/admin/ops/preview") => {
                 let body = read_json_body(req).await?;
-                let preview: AdminOpPreviewRequest = parse_json(&body)?;
-                let (action, _) = preview.op.requirement();
-                let resource = preview.op.resource_arn();
-                require_authorized(
-                    &self.authority,
-                    &session,
-                    action,
-                    &resource,
-                    "admin operation denied by IAM policy",
-                )
-                .await?;
-                let sid = console_session_id(&session);
-                let bytes = self
-                    .console_ui
-                    .preview_admin_op(session.principal, sid, body.to_vec())
-                    .await?;
+                let bytes = self.dispatch_admin_op(&session, body, false).await?;
                 Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)))
             }
             (&Method::POST, "/console/api/admin/ops") => {
                 let body = read_json_body(req).await?;
-                let exec: AdminOpExecuteRequest = parse_json(&body)?;
-                let (action, _) = exec.op.requirement();
-                let resource = exec.op.resource_arn();
-                require_authorized(
-                    &self.authority,
-                    &session,
-                    action,
-                    &resource,
-                    "admin operation denied by IAM policy",
-                )
-                .await?;
-                let sid = console_session_id(&session);
-                let bytes = self
-                    .console_ui
-                    .execute_admin_op(session.principal, sid, body.to_vec())
-                    .await?;
+                let bytes = self.dispatch_admin_op(&session, body, true).await?;
                 Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)))
             }
             _ => Err(Error::NotFound.into()),
+        }
+    }
+
+    async fn dispatch_admin_op(
+        &self,
+        session: &ConsoleHttpAuth,
+        body: Bytes,
+        execute: bool,
+    ) -> ApiResult<Vec<u8>> {
+        let op = if execute {
+            parse_json::<AdminOpExecuteRequest>(&body)?.op
+        } else {
+            parse_json::<AdminOpPreviewRequest>(&body)?.op
+        };
+        let (action, _) = op.requirement();
+        let resource = op.resource_arn();
+        require_authorized(
+            &self.authority,
+            session,
+            action,
+            &resource,
+            "admin operation denied by IAM policy",
+        )
+        .await?;
+        let sid = console_session_id(session);
+        let actor = session.principal.clone();
+        if execute {
+            Ok(self
+                .console_ui
+                .execute_admin_op(actor, sid, body.to_vec())
+                .await?)
+        } else {
+            Ok(self
+                .console_ui
+                .preview_admin_op(actor, sid, body.to_vec())
+                .await?)
         }
     }
 }

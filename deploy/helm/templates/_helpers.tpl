@@ -216,7 +216,6 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- if and .Values.s3.enabled (gt (add (int .Values.s3.requestTimeoutSeconds) 2) (int .Values.s3.drainTimeoutSeconds)) }}{{ fail "s3.drainTimeoutSeconds must exceed s3.requestTimeoutSeconds by at least 2" }}{{ end -}}
 {{- if and .Values.s3.enabled (lt (int64 .Values.s3.maxSpoolBytes) (int64 .Values.s3.maxObjectBytes)) }}{{ fail "s3.maxSpoolBytes must be >= s3.maxObjectBytes" }}{{ end -}}
 {{- if and .Values.nfs.enabled (empty .Values.nfs.allowedPeers) }}{{ fail "nfs.allowedPeers must explicitly list trusted client IPs/CIDRs when NFS is enabled" }}{{ end -}}
-{{- if and (not (empty .Values.auth.mappingFiles)) (empty .Values.auth.mappingConfigMap) }}{{ fail "auth.mappingFiles requires auth.mappingConfigMap" }}{{ end -}}
 {{- if and (not (empty .Values.auth.authz.bootstrapFile)) (empty .Values.auth.authz.bootstrapConfigMap) }}{{ fail "auth.authz.bootstrapFile requires auth.authz.bootstrapConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}

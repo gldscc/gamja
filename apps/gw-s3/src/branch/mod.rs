@@ -138,7 +138,7 @@ impl HttpMiddleware for BranchMiddleware {
                 "object key must not contain control separator",
             ));
         }
-        for val in req.header_values("x-amz-copy-source") {
+        for val in req.header_values(contracts::headers::amz::COPY_SOURCE) {
             let text = val.map_err(|_| invalid_argument("invalid x-amz-copy-source header"))?;
             if contains_control_separator(text) {
                 return Err(invalid_argument(

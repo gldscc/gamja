@@ -33,7 +33,6 @@ use tokio::{
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-table";
-const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Running stateless `gamja-gw-table` server handle.
 pub struct TableGatewayNode {
@@ -54,7 +53,6 @@ impl TableGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8000` + `:9090`.
     pub async fn start(config: TableGatewayConfig) -> Result<Self> {
         config.validate()?;
-        tokio::fs::create_dir_all(&config.work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
@@ -63,20 +61,16 @@ impl TableGatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let controller = bootstrap_handle.controller().cloned();
 
-        let authority = if config.use_identity_authority && config.static_credentials.is_empty() {
-            let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
-            let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
-            let authz_resource_state =
-                Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
-            let mut auth_cfg = config.auth.to_auth_config()?;
-            auth_cfg.ports.authz_state = Some(authz_state);
-            auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
-            auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-            auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-            Some(auth::Authority::new(identity_state, auth_cfg).await?)
-        } else {
-            None
-        };
+        let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
+        let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
+        let authz_resource_state =
+            Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
+        let mut auth_cfg = config.auth.to_auth_config()?;
+        auth_cfg.ports.authz_state = Some(authz_state);
+        auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
+        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
+        let authority = auth::Authority::new(identity_state, auth_cfg).await?;
         let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
             model::time::now_ms(),
             config
@@ -104,8 +98,7 @@ impl TableGatewayNode {
                 config.region,
                 config.require_sigv4,
                 config.max_clock_skew_seconds,
-                &config.static_credentials,
-                authority.as_ref().map(Arc::clone),
+                Some(Arc::clone(&authority)),
             )?
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
@@ -125,14 +118,14 @@ impl TableGatewayNode {
 
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let sync_task = authority.as_ref().map(|auth| {
+        let sync_task = {
             let sync_pool = pool.clone();
-            let sync_auth = Arc::clone(auth);
+            let sync_auth = Arc::clone(&authority);
             let sync_tracker = Arc::clone(&sync_tracker);
-            gateway_kit::runtime::spawn_periodic_blocking_task(
+            Some(gateway_kit::runtime::spawn_periodic_blocking_task(
                 COMPONENT,
                 "security-sync",
-                SECURITY_SYNC_INTERVAL,
+                gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
                 stop.subscribe(),
                 move || {
                     let (_status, res) = gateway_kit::security::sync_security_state_tracked(
@@ -148,8 +141,8 @@ impl TableGatewayNode {
                     );
                     res
                 },
-            )
-        });
+            ))
+        };
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let task = tokio::spawn(async move {
@@ -171,7 +164,7 @@ impl TableGatewayNode {
             exited: Some(exited),
             task: Some(task),
             sync_task,
-            authority,
+            authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
         })

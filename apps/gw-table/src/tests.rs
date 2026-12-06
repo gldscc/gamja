@@ -11,8 +11,8 @@ use crate::{
     },
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
     test_support::{
-        MapCluster, TEST_AK, TEST_SK, TestTablePort, format_amz_date, http_post_json,
-        impl_table_port, item_key, make_schema, make_verifier, split_dir, start_gateway, test_adm,
+        MapCluster, TestTablePort, format_amz_date, http_post_json, impl_table_port, item_key,
+        make_auth_verifier, make_schema, make_verifier, split_dir, start_gateway, test_adm,
     },
 };
 use contracts::table::{
@@ -192,7 +192,7 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
 #[tokio::test]
 async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteItem","Resource":"arn:aws:dynamodb:*:*:table/protected*"}]}"#;
-    let ver = make_verifier(true, Some(pol));
+    let (ver, ak, sk) = make_auth_verifier(Some(pol)).await;
     let (body, now) = (
         br#"{"TableName":"protected_1"}"#.as_slice(),
         model::time::now_secs(),
@@ -200,8 +200,8 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let dt = format_amz_date(now);
     let az = sign_v4(
         SigV4Credentials {
-            access_key: TEST_AK,
-            secret_key: TEST_SK,
+            access_key: &ak,
+            secret_key: &sk,
             region: "us-east-1",
             service: "dynamodb",
         },
@@ -220,7 +220,7 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
             contracts::headers::amz::CONTENT_SHA256,
             &crate::auth_sigv4::sha256_hex(body),
         ),
-        ("x-amz-target", "DynamoDB_20120810.PutItem"),
+        (contracts::headers::amz::TARGET, "DynamoDB_20120810.PutItem"),
         ("authorization", az.as_str()),
     ] {
         hdrs.insert(
@@ -246,7 +246,7 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
         .await
         .unwrap()
         .access_key,
-        TEST_AK
+        ak
     );
     for (act, b, code) in [
         (
@@ -312,7 +312,7 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
 
     let mut cfg = TableGatewayConfig::default();
     assert!(cfg.validate().is_ok());
-    cfg.use_identity_authority = false;
+    cfg.region = String::new();
     assert!(cfg.validate().is_err());
 
     let _ = tx.send(true);
