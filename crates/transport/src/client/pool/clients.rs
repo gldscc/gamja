@@ -86,7 +86,7 @@ impl AgentPool {
 
     /// Build a live hot-swapping [`PooledStateClient`] bound to `namespace`.
     pub fn pooled_state(&self, namespace: &str) -> Result<PooledStateClient> {
-        rbac::validate_state_namespace(namespace)?;
+        contracts::state::namespace::validate_state_namespace(namespace)?;
         Ok(PooledStateClient {
             pool: self.clone(),
             namespace: namespace.to_owned(),

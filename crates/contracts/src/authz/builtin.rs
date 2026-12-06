@@ -34,7 +34,12 @@ const AGENT_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/table/admin",
         "arn:gamja:rpc:::/v1/agent/status",
-        "arn:gamja:rpc:::/v1/agent/telemetry"
+        "arn:gamja:rpc:::/v1/agent/telemetry",
+        "arn:gamja:rpc:::/v1/objects",
+        "arn:gamja:rpc:::/v1/objects/read",
+        "arn:gamja:rpc:::/v1/objects/write",
+        "arn:gamja:rpc:::/v1/objects/activation",
+        "arn:gamja:rpc:::/v1/objects/clone"
       ]
     },
     {

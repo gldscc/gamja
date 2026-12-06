@@ -1847,3 +1847,222 @@ fn wp4a_ssot_guard_detector_catches_synthetic_violations_and_ignores_comments_an
         "unexpected WP4a header constant hits: {header_hits:?}"
     );
 }
+
+const TRANSPORT_SERVER_PREFIX: &str = "crates/transport/src/server/";
+const TRANSPORT_RBAC_REL: &str = "crates/transport/src/server/rbac.rs";
+const AUTHZ_EVAL_SRC_PREFIX: &str = "crates/contracts/src/authz/";
+const AUTHZ_EVALUATE_ALLOWLIST_PREFIXES: &[&str] =
+    &["crates/auth/src/authz/", "crates/transport/src/server/"];
+
+const FORBIDDEN_TRANSPORT_NS_LITERALS: &[&str] = &[
+    "\"authz\"",
+    "\"authz-resource\"",
+    "\"identity\"",
+    "\"s3-state\"",
+    "\"nfs-\"",
+    "\"registry\"",
+    "\"webdav-locks\"",
+    "\"web-multipart\"",
+    "\"branches\"",
+    "\"projections\"",
+    "\"autorag\"",
+    "\"__gamja_",
+];
+
+const FORBIDDEN_TRANSPORT_NS_IDENTS: &[&str] = &[
+    "SHIELD_STATE_NS",
+    "BRANCH_STATE_NS",
+    "BRANCH_TABLE_STATE_NS",
+    "AUTO_RAG_STATE_NS",
+    "PROJECTION_STATE_NS",
+];
+
+fn scan_transport_server_legacy_rbac_tables(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with(TRANSPORT_SERVER_PREFIX) {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        if line_declares_fn(&masked, "state_namespace_access") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden local `fn state_namespace_access` in transport server (use `contracts::state::namespace::STATE_NAMESPACES` + `PEER_POLICIES`)"
+            ));
+        }
+        if line_declares_fn(&masked, "validate_state_namespace") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden local `fn validate_state_namespace` in transport server (delegate to `contracts::state::namespace::validate_state_namespace`)"
+            ));
+        }
+        if line_declares_fn(&masked, "object_scope_allowed")
+            || idents.contains(&"object_scope_allowed")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `object_scope_allowed` in transport server (use `PEER_POLICIES`)"
+            ));
+        }
+        for ident in FORBIDDEN_TRANSPORT_NS_IDENTS {
+            if idents.contains(ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden ad-hoc namespace constant `{ident}` in transport server (use `STATE_NAMESPACES`)"
+                ));
+            }
+        }
+        for lit in FORBIDDEN_TRANSPORT_NS_LITERALS {
+            if code.contains(lit) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden ad-hoc state namespace literal {lit} in transport server (use `STATE_NAMESPACES`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_authz_evaluate_calls(rel: &str, content: &str) -> Vec<String> {
+    if rel.starts_with(AUTHZ_EVAL_SRC_PREFIX)
+        || AUTHZ_EVALUATE_ALLOWLIST_PREFIXES
+            .iter()
+            .any(|prefix| rel.starts_with(prefix))
+    {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let direct_call = trimmed.contains("contracts::authz::evaluate")
+            || trimmed.contains("contracts::authz::eval::evaluate")
+            || trimmed.contains("authz::evaluate")
+            || trimmed.contains("authz::eval::evaluate");
+        let import_call = trimmed.starts_with("use ")
+            && trimmed.contains("authz")
+            && rust_identifiers(trimmed)
+                .iter()
+                .any(|id| *id == "evaluate" || *id == "evaluate_trust_policy");
+        if direct_call || import_call {
+            violations.push(format!(
+                "{rel}:{line_no}: `contracts::authz::evaluate` is restricted to `crates/auth/src/authz` and `crates/transport/src/server`: {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn transport_peer_rbac_uses_peer_policies_and_state_namespaces_ssot() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut saw_rbac = false;
+    let mut transport_server_files = 0usize;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel.starts_with(TRANSPORT_SERVER_PREFIX) {
+            transport_server_files += 1;
+            violations.extend(scan_transport_server_legacy_rbac_tables(rel, &content));
+            if rel == TRANSPORT_RBAC_REL {
+                saw_rbac = true;
+                let prod_code: String = strip_rust_comments(&extract_production_lines(&content))
+                    .into_iter()
+                    .map(|(_, line)| line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for required in [
+                    "PEER_POLICIES",
+                    "evaluate(",
+                    "Principal::authenticated(",
+                    "contracts::state::namespace::",
+                    "state_namespace_access",
+                    "validate_state_namespace",
+                ] {
+                    assert!(
+                        prod_code.contains(required),
+                        "{TRANSPORT_RBAC_REL}: missing required SSOT usage `{required}` in production code"
+                    );
+                }
+            }
+        }
+        violations.extend(scan_authz_evaluate_calls(rel, &content));
+    }
+
+    assert!(saw_rbac, "missing `{TRANSPORT_RBAC_REL}`");
+    assert!(
+        transport_server_files >= 10,
+        "expected >=10 production files under `{TRANSPORT_SERVER_PREFIX}`, found {transport_server_files}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Transport peer authz / STATE_NAMESPACES SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wp4b_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let bad_transport_server = r#"
+        // fn state_namespace_access, fn object_scope_allowed, and "s3-state" in comments are ignored.
+        fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
+            match ns {
+                "s3-state" | "branches" => Some(false),
+                SHIELD_STATE_NS => Some(true),
+                _ => None,
+            }
+        }
+        fn object_scope_allowed(role: PeerRole, scope: &str) -> bool {
+            let _ = role;
+            scope == "user"
+        }
+        fn validate_state_namespace(ns: &str) -> Result<()> {
+            let _ = ns;
+            Ok(())
+        }
+        #[cfg(test)]
+        mod tests {
+            fn state_namespace_access() {}
+            fn object_scope_allowed() {}
+            const NS: &str = "s3-state";
+        }
+    "#;
+    let transport_hits =
+        scan_transport_server_legacy_rbac_tables(TRANSPORT_RBAC_REL, bad_transport_server);
+    assert_eq!(
+        transport_hits.len(),
+        6,
+        "unexpected transport server hits: {transport_hits:?}"
+    );
+
+    let bad_eval_caller = r#"
+        // contracts::authz::evaluate in comment is ignored.
+        use contracts::authz::evaluate;
+        fn bypass() {
+            let _ = "contracts::authz::evaluate";
+            let _ = contracts::authz::evaluate(&set, &req, &mut NoTrace);
+            let _ = authz::evaluate_trust_policy(&trust, "t", &req, &mut NoTrace);
+        }
+        #[cfg(test)]
+        fn ok_in_test() {
+            let _ = contracts::authz::evaluate(&set, &req, &mut NoTrace);
+        }
+    "#;
+    let eval_hits = scan_authz_evaluate_calls("apps/gw-s3/src/bad.rs", bad_eval_caller);
+    assert_eq!(
+        eval_hits.len(),
+        3,
+        "unexpected authz evaluate hits: {eval_hits:?}"
+    );
+    assert!(scan_authz_evaluate_calls("crates/auth/src/authz/eval.rs", bad_eval_caller).is_empty());
+    assert!(scan_authz_evaluate_calls(TRANSPORT_RBAC_REL, bad_eval_caller).is_empty());
+}

@@ -1,10 +1,7 @@
 //! Remote `contracts::StateStore` client over `/v1/state` with `x-gamja-state-ns`.
 
 use super::{ClientConfig, Connection};
-use crate::{
-    server::rbac,
-    wire::{self, state as state_wire},
-};
+use crate::wire::{self, state as state_wire};
 use bytes::Bytes;
 use contracts::{
     StateMutation, StatePage, StateStore, StateValue,
@@ -48,7 +45,7 @@ impl StateClient {
         namespace: impl AsRef<str>,
     ) -> Result<Self> {
         let namespace = namespace.as_ref();
-        rbac::validate_state_namespace(namespace)?;
+        contracts::state::namespace::validate_state_namespace(namespace)?;
         let header = HeaderValue::from_str(namespace)
             .map_err(|_| Error::InvalidArgument("invalid state namespace header".into()))?;
         connection.state_namespace = Some(header);

@@ -10,26 +10,25 @@ use crate::{
     rpc::frame::{QosTier, opcode},
     wire,
 };
-use pki::PeerRole;
 
 /// Declarative RBAC and scope-extraction policy enforced BEFORE reading request bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteRbacPolicy {
-    /// Static allowed role set; produces `AuthorizedScope::None`.
-    Roles(&'static [PeerRole]),
-    /// Static allowed role set; produces `AuthorizedScope::BlockAdmin { role }`.
-    BlockAdmin(&'static [PeerRole]),
-    /// Static allowed role set + optional `x-gamja-dataset` header; produces `AuthorizedScope::Files`.
-    Files(&'static [PeerRole]),
-    /// Static allowed role set; produces `AuthorizedScope::Catalog { role }`.
-    Catalog(&'static [PeerRole]),
-    /// Static allowed role set; produces `AuthorizedScope::Table { role }`.
-    Table(&'static [PeerRole]),
-    /// `Controller | CliAdmin`, plus `Console` when `allow_console_admin` is enabled.
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`); produces `AuthorizedScope::None`.
+    Rpc,
+    /// Evaluated against `PEER_POLICIES` (`peer:BlockAdmin`); produces `AuthorizedScope::BlockAdmin { role }`.
+    BlockAdmin,
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`) + optional `x-gamja-dataset` header; produces `AuthorizedScope::Files`.
+    Files,
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`); produces `AuthorizedScope::Catalog { role }`.
+    Catalog,
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`); produces `AuthorizedScope::Table { role }`.
+    Table,
+    /// Evaluated against `PEER_POLICIES` (`peer:AgentAdmin` + `gamja:allow_console_admin`); produces `AuthorizedScope::None`.
     AgentAdmin,
-    /// Per-scope ACL checked via `x-gamja-object-scope`; produces `AuthorizedScope::Object`.
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke` + `peer:ObjectScope`) via `x-gamja-object-scope`; produces `AuthorizedScope::Object`.
     ObjectScope,
-    /// Per-namespace ACL checked via `x-gamja-state-ns`; produces `AuthorizedScope::State`.
+    /// Evaluated against `STATE_NAMESPACES` & `PEER_POLICIES` (`peer:RpcInvoke` + `peer:State{Read,Write}`) via `x-gamja-state-ns`; produces `AuthorizedScope::State`.
     StateNamespace,
 }
 
@@ -102,48 +101,6 @@ pub(crate) struct RpcRoute {
     pub(crate) target: DispatchTarget,
 }
 
-const ROLES_CSI_NODE: &[PeerRole] = &[PeerRole::CsiNode];
-const ROLES_BLOCK_ADMIN: &[PeerRole] = &[
-    PeerRole::CsiController,
-    PeerRole::Controller,
-    PeerRole::CliAdmin,
-];
-const ROLES_AGENT_OR_CONTROLLER: &[PeerRole] = &[PeerRole::Agent, PeerRole::Controller];
-const ROLES_FILES: &[PeerRole] = &[
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayWebdav,
-    PeerRole::Console,
-];
-const ROLES_CATALOG: &[PeerRole] = &[
-    PeerRole::GatewayS3,
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayWebdav,
-    PeerRole::Console,
-    PeerRole::Controller,
-];
-const ROLES_AGENT_READ: &[PeerRole] = &[
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-    PeerRole::Agent,
-];
-const ROLES_TABLE_OP: &[PeerRole] = &[
-    PeerRole::GatewayS3,
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayTable,
-    PeerRole::GatewayRegistry,
-    PeerRole::GatewayWebdav,
-    PeerRole::Console,
-    PeerRole::Agent,
-    PeerRole::Controller,
-];
-const ROLES_TABLE_ADMIN: &[PeerRole] = &[
-    PeerRole::Controller,
-    PeerRole::Agent,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-];
-
 /// Canonical `:7000` multiplexed RPC route table.
 ///
 /// Every route's path, `GJRPC01` opcode, default [`QosTier`], [`RouteRbacPolicy`], and
@@ -154,35 +111,35 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: "/v1/repl/quorum/replicate",
         opcode: opcode::QUORUM_REPLICATE,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/quorum/fence",
         opcode: opcode::QUORUM_FENCE,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/quorum/fetch",
         opcode: opcode::QUORUM_FETCH,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/quorum/vote",
         opcode: opcode::QUORUM_VOTE,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: wire::agent::PATH_STATUS,
         opcode: opcode::AGENT_STATUS,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_READ),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Agent(AgentRoute::ReadOnly),
     },
     RpcRoute {
@@ -196,7 +153,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: control::PATH,
         opcode: opcode::CONTROL,
         qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Control,
     },
     // P1: Foreground data & metadata planes
@@ -204,21 +161,21 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: "/v1/block",
         opcode: opcode::BLOCK,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_CSI_NODE),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Block(BlockRoute::Call),
     },
     RpcRoute {
         path: "/v1/block/read",
         opcode: opcode::BLOCK_READ,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_CSI_NODE),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Block(BlockRoute::Read),
     },
     RpcRoute {
         path: "/v1/block/admin",
         opcode: opcode::BLOCK_ADMIN,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::BlockAdmin(ROLES_BLOCK_ADMIN),
+        rbac: RouteRbacPolicy::BlockAdmin,
         target: DispatchTarget::Block(BlockRoute::Admin),
     },
     RpcRoute {
@@ -260,21 +217,21 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: wire::files::PATH,
         opcode: opcode::FILES,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Files(ROLES_FILES),
+        rbac: RouteRbacPolicy::Files,
         target: DispatchTarget::Files(FilesRoute::Call),
     },
     RpcRoute {
         path: wire::files::PATH_READ,
         opcode: opcode::FILES_READ,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Files(ROLES_FILES),
+        rbac: RouteRbacPolicy::Files,
         target: DispatchTarget::Files(FilesRoute::Read),
     },
     RpcRoute {
         path: wire::files::PATH_WRITE,
         opcode: opcode::FILES_WRITE,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Files(ROLES_FILES),
+        rbac: RouteRbacPolicy::Files,
         target: DispatchTarget::Files(FilesRoute::Write),
     },
     RpcRoute {
@@ -288,49 +245,49 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: wire::catalog::PATH,
         opcode: opcode::CATALOG,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Catalog(ROLES_CATALOG),
+        rbac: RouteRbacPolicy::Catalog,
         target: DispatchTarget::Catalog,
     },
     RpcRoute {
         path: "/v1/metadata",
         opcode: opcode::METADATA,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Metadata,
     },
     RpcRoute {
         path: "/v1/blob/prepare",
         opcode: opcode::BLOB_PREPARE,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Blob(BlobRoute::Prepare),
     },
     RpcRoute {
         path: "/v1/blob/read",
         opcode: opcode::BLOB_READ,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Blob(BlobRoute::Read),
     },
     RpcRoute {
         path: "/v1/blob/apply",
         opcode: opcode::BLOB_APPLY,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Blob(BlobRoute::Apply),
     },
     RpcRoute {
         path: wire::table::PATH_OP,
         opcode: opcode::TABLE_OP,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Table(ROLES_TABLE_OP),
+        rbac: RouteRbacPolicy::Table,
         target: DispatchTarget::Table(TableRoute::Op),
     },
     RpcRoute {
         path: wire::table::PATH_SPLIT,
         opcode: opcode::TABLE_SPLIT,
         qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Table(TableRoute::Split),
     },
     // P2: Background EC shards / scrub / GC / telemetry / table admin
@@ -338,49 +295,49 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         path: "/v1/repl/shard/put",
         opcode: opcode::SHARD_PUT,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/shard/get",
         opcode: opcode::SHARD_GET,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/shard/get_range",
         opcode: opcode::SHARD_GET_RANGE,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/shard/head",
         opcode: opcode::SHARD_HEAD,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: "/v1/repl/shard/delete",
         opcode: opcode::SHARD_DELETE,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_OR_CONTROLLER),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
     },
     RpcRoute {
         path: wire::agent::PATH_TELEMETRY,
         opcode: opcode::AGENT_TELEMETRY,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_AGENT_READ),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Agent(AgentRoute::ReadOnly),
     },
     RpcRoute {
         path: wire::table::PATH_ADMIN,
         opcode: opcode::TABLE_ADMIN,
         qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Roles(ROLES_TABLE_ADMIN),
+        rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Table(TableRoute::Admin),
     },
 ];
@@ -485,8 +442,70 @@ mod tests {
     };
     use hyper::{HeaderMap, header::HeaderValue};
     use model::Error;
-    use pki::PeerPrincipal;
+    use pki::{PeerPrincipal, PeerRole};
     use std::collections::HashSet;
+
+    const ROLES_CSI_NODE: &[PeerRole] = &[PeerRole::CsiNode];
+    const ROLES_BLOCK_ADMIN: &[PeerRole] = &[
+        PeerRole::CsiController,
+        PeerRole::Controller,
+        PeerRole::CliAdmin,
+    ];
+    const ROLES_AGENT_OR_CONTROLLER: &[PeerRole] = &[PeerRole::Agent, PeerRole::Controller];
+    const ROLES_FILES: &[PeerRole] = &[
+        PeerRole::GatewayNfs,
+        PeerRole::GatewayWebdav,
+        PeerRole::Console,
+    ];
+    const ROLES_CATALOG: &[PeerRole] = &[
+        PeerRole::GatewayS3,
+        PeerRole::GatewayNfs,
+        PeerRole::GatewayWebdav,
+        PeerRole::Console,
+        PeerRole::Controller,
+    ];
+    const ROLES_AGENT_READ: &[PeerRole] = &[
+        PeerRole::Controller,
+        PeerRole::Console,
+        PeerRole::CliAdmin,
+        PeerRole::Agent,
+    ];
+    const ROLES_TABLE_OP: &[PeerRole] = &[
+        PeerRole::GatewayS3,
+        PeerRole::GatewayNfs,
+        PeerRole::GatewayTable,
+        PeerRole::GatewayRegistry,
+        PeerRole::GatewayWebdav,
+        PeerRole::Console,
+        PeerRole::Agent,
+        PeerRole::Controller,
+    ];
+    const ROLES_TABLE_ADMIN: &[PeerRole] = &[
+        PeerRole::Controller,
+        PeerRole::Agent,
+        PeerRole::Console,
+        PeerRole::CliAdmin,
+    ];
+
+    fn expected_roles_for_route(route: &RpcRoute) -> &'static [PeerRole] {
+        match route.target {
+            DispatchTarget::Replication
+            | DispatchTarget::Control
+            | DispatchTarget::Metadata
+            | DispatchTarget::Blob(_)
+            | DispatchTarget::Table(TableRoute::Split) => ROLES_AGENT_OR_CONTROLLER,
+            DispatchTarget::Agent(AgentRoute::ReadOnly) => ROLES_AGENT_READ,
+            DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => ROLES_CSI_NODE,
+            DispatchTarget::Block(BlockRoute::Admin) => ROLES_BLOCK_ADMIN,
+            DispatchTarget::Files(_) => ROLES_FILES,
+            DispatchTarget::Catalog => ROLES_CATALOG,
+            DispatchTarget::Table(TableRoute::Op) => ROLES_TABLE_OP,
+            DispatchTarget::Table(TableRoute::Admin) => ROLES_TABLE_ADMIN,
+            DispatchTarget::Agent(AgentRoute::Admin)
+            | DispatchTarget::Objects(_)
+            | DispatchTarget::State => &[],
+        }
+    }
 
     const ALL_ROLES: [PeerRole; 11] = [
         PeerRole::Agent,
@@ -618,14 +637,16 @@ mod tests {
                 let p = principal(role);
                 let result = rbac::authorize_route(route.path, headers, true, Some(&p), false);
                 match route.rbac {
-                    RouteRbacPolicy::Roles(allowed) => {
+                    RouteRbacPolicy::Rpc => {
+                        let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(result.unwrap(), AuthorizedScope::None);
                         } else {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::BlockAdmin(allowed) => {
+                    RouteRbacPolicy::BlockAdmin => {
+                        let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(
                                 result.unwrap(),
@@ -635,14 +656,16 @@ mod tests {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::Files(allowed) => {
+                    RouteRbacPolicy::Files => {
+                        let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(result.unwrap(), AuthorizedScope::Files { dataset: None });
                         } else {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::Catalog(allowed) => {
+                    RouteRbacPolicy::Catalog => {
+                        let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(
                                 result.unwrap(),
@@ -652,7 +675,8 @@ mod tests {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::Table(allowed) => {
+                    RouteRbacPolicy::Table => {
+                        let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(
                                 result.unwrap(),

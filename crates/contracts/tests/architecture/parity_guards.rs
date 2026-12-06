@@ -1,6 +1,6 @@
 //! Cross-boundary SSOT parity CI meta-guards:
 //! 2. Web <-> Rust `x-gamja-*` HTTP header parity (`crates/dashboard/web/src` <-> `crates/contracts/src/headers.rs`)
-//! 5. Agent `__gamja_*` state namespace <-> mTLS Transport RBAC parity (`apps/agent` <-> `crates/transport/src/server/rbac.rs`)
+//! 5. Agent `__gamja_*` state namespace <-> `STATE_NAMESPACES` & `PEER_POLICIES` SSOT parity (`apps/agent` <-> `crates/contracts/src/{state/namespace.rs,authz/builtin.rs}` <-> `crates/transport/src/server/rbac.rs`)
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, extract_production_lines,
@@ -373,233 +373,55 @@ fn extract_all_double_quoted(text: &str) -> Vec<String> {
     out
 }
 
-/// Parse local `const <ALIAS>: &str = <PATH_OR_LITERAL>;` bindings inside `state_namespace_access`.
-fn parse_local_ns_aliases(
-    fn_body: &str,
-    const_to_ns: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut aliases = const_to_ns.clone();
-    for stmt in fn_body.split(';') {
-        let s = stmt.trim();
-        let Some((_, after_const)) = s.split_once("const ") else {
-            continue;
-        };
-        let Some(alias) = rust_identifiers(after_const).into_iter().next() else {
-            continue;
-        };
-        let Some((_, rhs)) = s.split_once('=') else {
-            continue;
-        };
-        if let Some(lit) = extract_first_double_quoted(rhs)
-            && lit.starts_with("__gamja_")
-        {
-            aliases.insert(alias.to_owned(), lit);
-        } else if let Some(target_ident) = rust_identifiers(rhs).last()
-            && let Some(ns) = const_to_ns.get(*target_ident)
-        {
-            aliases.insert(alias.to_owned(), ns.clone());
-        }
-    }
-    aliases
-}
-
-/// Extract the brace-delimited `match role { ... }` block inside `state_namespace_access`.
-fn extract_match_role_block(fn_body: &str) -> String {
-    let start = fn_body
-        .find("match role")
-        .unwrap_or_else(|| panic!("state_namespace_access must contain `match role`"));
-    let rest = &fn_body[start..];
-    let open = rest
-        .find('{')
-        .unwrap_or_else(|| panic!("`match role` must have opening brace"));
-    let mut depth: i32 = 0;
-    for (idx, ch) in rest[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return rest[open + 1..open + idx].to_owned();
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unclosed `match role` block in state_namespace_access");
-}
-
-struct RbacMatrixAudit {
-    /// `__gamja_*` namespace -> non-Controller `PeerRole` names explicitly granting `Some(...)`.
-    non_controller_grants: BTreeMap<String, BTreeSet<String>>,
-    /// Any legacy dummy namespace (`"branches"`, `"projections"`, `"autorag"`) found in `match role`.
-    legacy_dummy_grants: Vec<String>,
-}
-
-fn audit_state_namespace_access_matrix(
-    fn_body: &str,
-    const_to_ns: &BTreeMap<String, String>,
-) -> RbacMatrixAudit {
-    let aliases = parse_local_ns_aliases(fn_body, const_to_ns);
-    let match_role_body = extract_match_role_block(fn_body);
-
-    let mut non_controller_grants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut legacy_dummy_grants = Vec::new();
-
-    // Verify ZERO legacy dummy namespaces appear anywhere in `match role { ... }` grant arms.
-    for lit in extract_all_double_quoted(&match_role_body) {
-        if LEGACY_DUMMY_NAMESPACES.contains(&lit.as_str()) {
-            legacy_dummy_grants.push(format!(
-                "legacy dummy namespace `{lit}` must not appear in `state_namespace_access` role arms"
+fn audit_registered_state_namespaces(
+    registered: &BTreeSet<String>,
+    contracts_ns: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (ident, ns) in contracts_ns {
+        if !registered.contains(ns) {
+            violations.push(format!(
+                "contracts namespace `{ident}` ({ns:?}) is not registered in {AGENT_SERVICES_REL}::build_state_services"
             ));
         }
     }
-
-    // Split `match role` into per-role top-level arms (`PeerRole::<Name> => ...`).
-    let mut current_role: Option<String> = None;
-    let mut arm_buf = String::new();
-    let mut depth: i32 = 0;
-
-    let flush_role_arm =
-        |role: &str,
-         body: &str,
-         aliases: &BTreeMap<String, String>,
-         grants: &mut BTreeMap<String, BTreeSet<String>>| {
-            if role == "Controller" {
-                return;
-            }
-            // Inspect every sub-arm (`<pat> => <expr>`) inside this role's `match ns { ... }`.
-            // Split on `,` at inner brace depth 0 after entering `match ns {`.
-            let sub_body = if let Some(pos) = body.find("match ns") {
-                let after = &body[pos..];
-                if let Some(open) = after.find('{')
-                    && let Some(close) = after.rfind('}')
-                    && close > open
-                {
-                    &after[open + 1..close]
-                } else {
-                    body
-                }
-            } else {
-                body
-            };
-
-            for sub_arm in split_top_level_arms(sub_body) {
-                let Some((pat, rhs)) = sub_arm.split_once("=>") else {
-                    continue;
-                };
-                if !rhs.contains("Some(") {
-                    continue;
-                }
-                let masked_pat = mask_rust_string_literals(pat);
-                for ident in rust_identifiers(&masked_pat) {
-                    if let Some(ns) = aliases.get(ident) {
-                        grants
-                            .entry(ns.clone())
-                            .or_default()
-                            .insert(role.to_owned());
-                    }
-                }
-                for lit in extract_all_double_quoted(pat) {
-                    if lit.starts_with("__gamja_") {
-                        grants.entry(lit).or_default().insert(role.to_owned());
-                    }
-                }
-            }
-        };
-
-    for line in match_role_body.lines() {
-        let trimmed = line.trim();
-        if depth == 0
-            && let Some(after_peer) = trimmed.strip_prefix("PeerRole::")
-            && let Some((lhs, rhs)) = after_peer.split_once("=>")
-        {
-            if let Some(prev_role) = current_role.take() {
-                flush_role_arm(&prev_role, &arm_buf, &aliases, &mut non_controller_grants);
-                arm_buf.clear();
-            }
-            let role_name = rust_identifiers(lhs)
-                .into_iter()
-                .next()
-                .unwrap_or("Unknown")
-                .to_owned();
-            current_role = Some(role_name);
-            arm_buf.push_str(rhs);
-            arm_buf.push('\n');
-        } else if current_role.is_some() {
-            arm_buf.push_str(trimmed);
-            arm_buf.push('\n');
-        }
-
-        let masked = mask_rust_string_literals(trimmed);
-        for ch in masked.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-        }
-    }
-    if let Some(last_role) = current_role.take() {
-        flush_role_arm(&last_role, &arm_buf, &aliases, &mut non_controller_grants);
-    }
-
-    RbacMatrixAudit {
-        non_controller_grants,
-        legacy_dummy_grants,
-    }
-}
-
-fn split_top_level_arms(block: &str) -> Vec<String> {
-    let mut arms = Vec::new();
-    let mut cur = String::new();
-    let mut paren = 0i32;
-    let mut brace = 0i32;
-    let mut in_str = false;
-
-    for ch in block.chars() {
-        if in_str {
-            cur.push(ch);
-            if ch == '"' {
-                in_str = false;
-            }
+    for ns in registered {
+        let Some(spec) = contracts::state::namespace::lookup_state_namespace(ns) else {
+            violations.push(format!(
+                "Agent state namespace {ns:?} registered in {AGENT_SERVICES_REL} is missing from `contracts::state::namespace::STATE_NAMESPACES`"
+            ));
             continue;
-        }
-        match ch {
-            '"' => {
-                in_str = true;
-                cur.push(ch);
-            }
-            '(' => {
-                paren += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                paren -= 1;
-                cur.push(ch);
-            }
-            '{' => {
-                brace += 1;
-                cur.push(ch);
-            }
-            '}' => {
-                brace -= 1;
-                cur.push(ch);
-            }
-            ',' if paren == 0 && brace == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    arms.push(t.to_owned());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
+        };
+        let has_non_ctrl_grant = spec
+            .writers
+            .iter()
+            .chain(spec.readers.iter())
+            .any(|&role| role != "controller");
+        if !has_non_ctrl_grant {
+            violations.push(format!(
+                "Agent state namespace {ns:?} in `STATE_NAMESPACES` has ZERO non-controller peer grants"
+            ));
         }
     }
-    let t = cur.trim();
-    if !t.is_empty() {
-        arms.push(t.to_owned());
+    for legacy_dummy in LEGACY_DUMMY_NAMESPACES {
+        if contracts::state::namespace::lookup_state_namespace(legacy_dummy).is_some() {
+            violations.push(format!(
+                "legacy dummy namespace {legacy_dummy:?} must not appear in `STATE_NAMESPACES`"
+            ));
+        }
+        for spec in contracts::authz::builtin::PEER_POLICIES {
+            if let Some(access) = contracts::state::namespace::state_namespace_access_by_role_name(
+                spec.role,
+                legacy_dummy,
+            ) {
+                violations.push(format!(
+                    "legacy dummy namespace {legacy_dummy:?} must be denied for {} (got {access:?})",
+                    spec.role
+                ));
+            }
+        }
     }
-    arms
+    violations
 }
 
 #[test]
@@ -627,35 +449,21 @@ fn agent_internal_state_namespace_rbac_parity() {
 
     let rbac_src = model::fs::read_text(&root.join(TRANSPORT_RBAC_REL), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {TRANSPORT_RBAC_REL}: {e}"));
-    let rbac_cleaned = strip_rust_comments(&extract_production_lines(&rbac_src));
-    let rbac_body = extract_fn_body(&rbac_cleaned, "state_namespace_access");
-    let audit = audit_state_namespace_access_matrix(&rbac_body, &all_ns_consts);
+    let rbac_prod: String = strip_rust_comments(&extract_production_lines(&rbac_src))
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rbac_prod.contains("contracts::state::namespace::") && rbac_prod.contains("PEER_POLICIES"),
+        "{TRANSPORT_RBAC_REL} must delegate state namespace RBAC to `contracts::state::namespace` and `PEER_POLICIES`"
+    );
 
-    let mut violations = audit.legacy_dummy_grants;
-
-    // Every contracts `__gamja_*` constant must be wired in Agent `build_state_services`.
-    for (ident, ns) in &contracts_ns {
-        if !registered.contains(ns) {
-            violations.push(format!(
-                "contracts namespace `{ident}` ({ns:?}) is not registered in {AGENT_SERVICES_REL}::build_state_services"
-            ));
-        }
-    }
-
-    // Every Agent-registered `__gamja_*` namespace must be mapped in `rbac.rs::state_namespace_access`
-    // for at least one non-Controller PeerRole.
-    for ns in &registered {
-        let granted_roles = audit.non_controller_grants.get(ns);
-        if granted_roles.is_none_or(BTreeSet::is_empty) {
-            violations.push(format!(
-                "Agent state namespace {ns:?} registered in {AGENT_SERVICES_REL} has ZERO non-Controller PeerRole grants in {TRANSPORT_RBAC_REL}::state_namespace_access"
-            ));
-        }
-    }
+    let violations = audit_registered_state_namespaces(&registered, &contracts_ns);
 
     assert!(
         violations.is_empty(),
-        "Agent __gamja_* <-> mTLS Transport RBAC parity violations ({}):\n  - {}",
+        "Agent __gamja_* <-> STATE_NAMESPACES SSOT parity violations ({}):\n  - {}",
         violations.len(),
         violations.join("\n  - ")
     );
@@ -688,33 +496,19 @@ fn parity_guard_detectors_catch_synthetic_drift_and_ignore_comments() {
         .collect();
     assert_eq!(missing, vec!["x-gamja-as-of-ms", "X-Gamja-Bogus"]);
 
-    // Agent <-> Transport RBAC parity detector
+    // Agent <-> STATE_NAMESPACES parity detector
     let mut consts = BTreeMap::new();
     consts.insert("BRANCH_STATE_NS".to_owned(), "__gamja_branch".to_owned());
     consts.insert("NEW_STATE_NS".to_owned(), "__gamja_new".to_owned());
 
-    let synthetic_rbac = r#"
-        fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
-            const BRANCH_NS: &str = contracts::branch::BRANCH_STATE_NS;
-            match role {
-                PeerRole::Console => match ns {
-                    BRANCH_NS | "branches" => Some(false),
-                    _ => None,
-                },
-                PeerRole::Controller => Some(false),
-                _ => None,
-            }
-        }
-    "#;
-    let rbac_cleaned = strip_rust_comments(&extract_production_lines(synthetic_rbac));
-    let body = extract_fn_body(&rbac_cleaned, "state_namespace_access");
-    let audit = audit_state_namespace_access_matrix(&body, &consts);
-    assert!(
-        audit
-            .non_controller_grants
-            .get("__gamja_branch")
-            .is_some_and(|roles| roles.contains("Console"))
+    let registered = BTreeSet::from([
+        "__gamja_branch".to_owned(),
+        "__gamja_unregistered".to_owned(),
+    ]);
+    let drift = audit_registered_state_namespaces(&registered, &consts);
+    assert_eq!(
+        drift.len(),
+        2,
+        "expected 2 parity violations, got {drift:?}"
     );
-    assert!(!audit.non_controller_grants.contains_key("__gamja_new"));
-    assert_eq!(audit.legacy_dummy_grants.len(), 1);
 }
