@@ -1,16 +1,25 @@
 //! SigV4 signing lookup and current per-request authorization. No credential fallback in provider mode.
-pub mod policy;
+mod context;
 pub mod provider;
 mod token;
 
-use crate::server::State;
+use crate::{
+    authentication::provider::{S3AuthContext, S3LazyTagLoader},
+    server::{ClientTransportMeta, State},
+};
+use auth::authz::ActorAuthority;
+use context::{
+    action, check_static_authorizer, extract_list_params, load_object_tags_lazy, resource,
+    run_blocking_sync,
+};
+use contracts::{authz::ContextNeeds, iam_actions::s3 as s3_act};
 use model::DatasetId;
 use s3s::{
     S3Request, S3Result,
     access::{S3Access, S3AccessContext},
     auth::Credentials,
 };
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 struct Identity {
@@ -20,6 +29,7 @@ struct Identity {
     access_key: String,
     principal: String,
     session_token: Option<String>,
+    is_anonymous: bool,
 }
 
 pub(crate) struct Access(pub Arc<State>);
@@ -27,87 +37,147 @@ pub(crate) struct Access(pub Arc<State>);
 #[async_trait::async_trait]
 impl S3Access for Access {
     async fn check(&self, context: &mut S3AccessContext<'_>) -> S3Result<()> {
-        let credentials = context
-            .credentials()
-            .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
-        let access_key = credentials.access_key.clone();
-        let session_token = token::extract(context.headers(), context.uri())?;
+        let transport = context
+            .extensions_mut()
+            .get::<ClientTransportMeta>()
+            .copied()
+            .unwrap_or_default();
         let bucket = context.s3_path().get_bucket_name();
         let key = context.s3_path().as_object().map(|(_, key)| key);
         let op = context.s3_op().name();
         let action = action(op);
         let resource = resource(bucket, key);
-        let mut identity = if let Some(provider) = &self.0.config.security.credential_provider {
-            let (credential, policy) = match provider::take_request_credential(&access_key) {
-                Some(session) => (session.credential, Some(session.policy)),
-                None => (
-                    provider::lookup(provider.as_ref(), &access_key).await?,
-                    None,
-                ),
+        let (s3_prefix, s3_delimiter, s3_max_keys) = extract_list_params(op, context.uri().query());
+
+        let loader_state = self.0.clone();
+        let loader_bucket = bucket.map(str::to_owned);
+        let loader_key = key.map(str::to_owned);
+        let loader =
+            move |needs: &ContextNeeds| -> model::Result<auth::authz::LazyResourceContext> {
+                load_object_tags_lazy(
+                    &loader_state,
+                    loader_bucket.as_deref(),
+                    loader_key.as_deref(),
+                    needs,
+                )
             };
-            if credential
-                .expires_at
-                .is_some_and(|expiry| expiry <= crate::object::now())
-            {
-                return Err(s3s::s3_error!(ExpiredToken));
+        let auth_ctx = S3AuthContext {
+            action: &action,
+            resource: &resource,
+            source_ip: transport.source_ip,
+            secure_transport: transport.secure_transport,
+            s3_prefix: s3_prefix.as_deref(),
+            s3_delimiter: s3_delimiter.as_deref(),
+            s3_max_keys,
+            tag_loader: Some(&loader as S3LazyTagLoader<'_>),
+        };
+
+        let mut identity = match context.credentials() {
+            Some(credentials) => {
+                let access_key = credentials.access_key.clone();
+                let session_token = token::extract(context.headers(), context.uri())?;
+                if let Some(provider) = &self.0.config.security.credential_provider {
+                    let (credential, policy) = match provider::take_request_credential(&access_key)
+                    {
+                        Some(session) => (session.credential, Some(session.policy)),
+                        None => (
+                            provider::lookup(provider.as_ref(), &access_key).await?,
+                            None,
+                        ),
+                    };
+                    if credential
+                        .expires_at
+                        .is_some_and(|expiry| expiry <= crate::object::now())
+                    {
+                        return Err(s3s::s3_error!(ExpiredToken));
+                    }
+                    match (
+                        credential.session_token.as_deref(),
+                        session_token.as_deref(),
+                    ) {
+                        (Some(expected), Some(supplied))
+                            if model::crypto::ct_eq(expected.as_bytes(), supplied.as_bytes()) => {}
+                        (None, None) => {}
+                        _ => return Err(s3s::s3_error!(InvalidToken)),
+                    }
+                    let allowed = if let Some(policy) = policy {
+                        run_blocking_sync(|| policy(&auth_ctx))
+                    } else {
+                        provider
+                            .authorize_context(&access_key, session_token.as_deref(), &auth_ctx)
+                            .await
+                    }
+                    .map_err(provider_error)?;
+                    if !allowed {
+                        return Err(s3s::s3_error!(AccessDenied));
+                    }
+                    Identity {
+                        _lease: None,
+                        bucket: None,
+                        dataset: None,
+                        access_key: access_key.clone(),
+                        principal: credential.principal,
+                        session_token,
+                        is_anonymous: false,
+                    }
+                } else {
+                    if session_token.is_some() {
+                        return Err(s3s::s3_error!(InvalidToken));
+                    }
+                    if let Some(bucket) = bucket {
+                        check_static_grant(&self.0, credentials, bucket, is_write(op))?;
+                    } else if !self
+                        .0
+                        .config
+                        .security
+                        .credentials
+                        .iter()
+                        .any(|grant| grant.access_key == access_key && grant.read)
+                    {
+                        return Err(s3s::s3_error!(AccessDenied));
+                    }
+                    if let Some(authorizer) = &self.0.config.security.authorizer
+                        && !check_static_authorizer(authorizer, bucket, &auth_ctx, false)
+                            .map_err(provider_error)?
+                    {
+                        return Err(s3s::s3_error!(AccessDenied));
+                    }
+                    Identity {
+                        _lease: None,
+                        bucket: None,
+                        dataset: None,
+                        access_key: access_key.clone(),
+                        principal: access_key,
+                        session_token: None,
+                        is_anonymous: false,
+                    }
+                }
             }
-            match (
-                credential.session_token.as_deref(),
-                session_token.as_deref(),
-            ) {
-                (Some(expected), Some(supplied))
-                    if constant_time_eq::constant_time_eq(
-                        expected.as_bytes(),
-                        supplied.as_bytes(),
-                    ) => {}
-                (None, None) => {}
-                _ => return Err(s3s::s3_error!(InvalidToken)),
-            }
-            let allowed = if let Some(policy) = policy {
-                policy(&action, &resource)
-            } else {
-                provider
-                    .authorize(&access_key, session_token.as_deref(), &action, &resource)
-                    .await
-            }
-            .map_err(provider_error)?;
-            if !allowed {
-                return Err(s3s::s3_error!(AccessDenied));
-            }
-            Identity {
-                _lease: None,
-                bucket: None,
-                dataset: None,
-                access_key: access_key.clone(),
-                principal: credential.principal,
-                session_token,
-            }
-        } else {
-            if session_token.is_some() {
-                return Err(s3s::s3_error!(InvalidToken));
-            }
-            if let Some(bucket) = bucket {
-                check_static_grant(&self.0, credentials, bucket, is_write(op))?;
-            } else if !self
-                .0
-                .config
-                .security
-                .credentials
-                .iter()
-                .any(|grant| grant.access_key == access_key && grant.read)
-            {
-                return Err(s3s::s3_error!(AccessDenied));
-            }
-            Identity {
-                _lease: None,
-                bucket: None,
-                dataset: None,
-                access_key: access_key.clone(),
-                principal: access_key,
-                session_token: None,
+            None => {
+                let authorizer = self
+                    .0
+                    .config
+                    .security
+                    .authorizer
+                    .as_ref()
+                    .filter(|_| bucket.is_some())
+                    .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
+                if !check_static_authorizer(authorizer, bucket, &auth_ctx, true)
+                    .map_err(provider_error)?
+                {
+                    return Err(s3s::s3_error!(AccessDenied));
+                }
+                Identity {
+                    _lease: None,
+                    bucket: None,
+                    dataset: None,
+                    access_key: String::new(),
+                    principal: "anonymous".to_owned(),
+                    session_token: None,
+                    is_anonymous: true,
+                }
             }
         };
-        check_policy(&self.0, credentials, &action, bucket, key)?;
         if let Some(bucket) = bucket {
             let (dataset, lease) = resolve_and_enter_bucket(&self.0, bucket, op).await?;
             identity._lease = lease;
@@ -195,58 +265,8 @@ fn is_write(operation: &str) -> bool {
             | "ListParts"
             | "ListMultipartUploads"
             | "GetBucketLocation"
+            | "GetBucketPolicy"
     )
-}
-fn action(operation: &str) -> Cow<'static, str> {
-    match operation {
-        "ListObjects" | "ListObjectsV2" | "HeadBucket" => Cow::Borrowed("s3:ListBucket"),
-        "HeadObject" | "GetObject" => Cow::Borrowed("s3:GetObject"),
-        "PutObject"
-        | "CreateMultipartUpload"
-        | "UploadPart"
-        | "CompleteMultipartUpload"
-        | "CopyObject"
-        | "UploadPartCopy" => Cow::Borrowed("s3:PutObject"),
-        "DeleteObject" => Cow::Borrowed("s3:DeleteObject"),
-        "DeleteObjects" => Cow::Borrowed("s3:DeleteObjects"),
-        "CreateBucket" => Cow::Borrowed("s3:CreateBucket"),
-        "DeleteBucket" => Cow::Borrowed("s3:DeleteBucket"),
-        "GetBucketLocation" => Cow::Borrowed("s3:GetBucketLocation"),
-        "AbortMultipartUpload" => Cow::Borrowed("s3:AbortMultipartUpload"),
-        "ListParts" => Cow::Borrowed("s3:ListMultipartUploadParts"),
-        "ListMultipartUploads" => Cow::Borrowed("s3:ListBucketMultipartUploads"),
-        "ListBuckets" => Cow::Borrowed("s3:ListAllMyBuckets"),
-        "GetBucketPolicy" => Cow::Borrowed("s3:GetBucketPolicy"),
-        "PutBucketPolicy" => Cow::Borrowed("s3:PutBucketPolicy"),
-        "DeleteBucketPolicy" => Cow::Borrowed("s3:DeleteBucketPolicy"),
-        "GetObjectTagging" => Cow::Borrowed("s3:GetObjectTagging"),
-        "PutObjectTagging" => Cow::Borrowed("s3:PutObjectTagging"),
-        "DeleteObjectTagging" => Cow::Borrowed("s3:DeleteObjectTagging"),
-        "GetObjectAttributes" => Cow::Borrowed("s3:GetObjectAttributes"),
-        operation => Cow::Owned(format!("s3:{operation}")),
-    }
-}
-fn resource(bucket: Option<&str>, key: Option<&str>) -> String {
-    match (bucket, key) {
-        (Some(bucket), Some(key)) => format!("arn:aws:s3:::{bucket}/{key}"),
-        (Some(bucket), None) => format!("arn:aws:s3:::{bucket}"),
-        _ => "*".to_owned(),
-    }
-}
-
-pub(crate) fn check_policy(
-    state: &State,
-    credentials: &Credentials,
-    action: &str,
-    bucket: Option<&str>,
-    key: Option<&str>,
-) -> S3Result<()> {
-    if let Some(policy) = state.config.security.policies.get(&credentials.access_key)
-        && !policy.allows(action, &resource(bucket, key))
-    {
-        return Err(s3s::s3_error!(AccessDenied));
-    }
-    Ok(())
 }
 
 pub(crate) fn authorize<T>(
@@ -262,6 +282,16 @@ pub(crate) fn authorize<T>(
             return Err(s3s::s3_error!(AccessDenied));
         }
         return Ok(DatasetId(web.target.dataset));
+    }
+    if let Some(identity) = request.extensions.get::<Identity>()
+        && identity.is_anonymous
+    {
+        if identity.bucket.as_deref() == Some(bucket)
+            && let Some(dataset) = identity.dataset
+        {
+            return Ok(dataset);
+        }
+        return resolve_bucket(state, bucket);
     }
     let credentials = request
         .credentials
@@ -356,6 +386,13 @@ pub(crate) fn owner<T>(state: &State, request: &S3Request<T>) -> S3Result<String
     {
         return Ok(web.target.owner.clone());
     }
+    if request
+        .extensions
+        .get::<Identity>()
+        .is_some_and(|identity| identity.is_anonymous)
+    {
+        return Ok("anonymous".to_owned());
+    }
     if state.config.security.credential_provider.is_some() {
         Ok(validated_identity(request)?.principal.clone())
     } else {
@@ -368,6 +405,30 @@ pub(crate) fn owner<T>(state: &State, request: &S3Request<T>) -> S3Result<String
     }
 }
 
+pub(crate) async fn resolve_actor_authority<T>(
+    state: &State,
+    request: &S3Request<T>,
+) -> S3Result<ActorAuthority> {
+    if request
+        .extensions
+        .get::<Identity>()
+        .is_some_and(|identity| identity.is_anonymous)
+    {
+        return Err(s3s::s3_error!(AccessDenied));
+    }
+    if let Some(provider) = &state.config.security.credential_provider {
+        let identity = validated_identity(request)?;
+        if let Some(principal) = provider
+            .resolve_principal(&identity.access_key, identity.session_token.as_deref())
+            .await
+            .map_err(provider_error)?
+        {
+            return Ok(ActorAuthority::from_principal(&principal));
+        }
+    }
+    Ok(ActorAuthority::root())
+}
+
 pub(crate) async fn allowed<T>(
     state: &State,
     request: &S3Request<T>,
@@ -375,6 +436,46 @@ pub(crate) async fn allowed<T>(
     bucket: Option<&str>,
     key: Option<&str>,
 ) -> S3Result<bool> {
+    let transport = request
+        .extensions
+        .get::<ClientTransportMeta>()
+        .copied()
+        .unwrap_or_default();
+    let res = resource(bucket, key);
+    let loader_state = state;
+    let loader_bucket = bucket.map(str::to_owned);
+    let loader_key = key.map(str::to_owned);
+    let loader = move |needs: &ContextNeeds| -> model::Result<auth::authz::LazyResourceContext> {
+        load_object_tags_lazy(
+            loader_state,
+            loader_bucket.as_deref(),
+            loader_key.as_deref(),
+            needs,
+        )
+    };
+    let auth_ctx = S3AuthContext {
+        action,
+        resource: &res,
+        source_ip: transport.source_ip,
+        secure_transport: transport.secure_transport,
+        s3_prefix: None,
+        s3_delimiter: None,
+        s3_max_keys: None,
+        tag_loader: Some(&loader as S3LazyTagLoader<'_>),
+    };
+
+    if request
+        .extensions
+        .get::<Identity>()
+        .is_some_and(|identity| identity.is_anonymous)
+    {
+        let Some(authorizer) = &state.config.security.authorizer else {
+            return Ok(false);
+        };
+        return check_static_authorizer(authorizer, bucket, &auth_ctx, true)
+            .map_err(provider_error);
+    }
+
     let credentials = request
         .credentials
         .as_ref()
@@ -382,31 +483,36 @@ pub(crate) async fn allowed<T>(
     if let Some(provider) = &state.config.security.credential_provider {
         let identity = validated_identity(request)?;
         if !provider
-            .authorize(
+            .authorize_context(
                 &identity.access_key,
                 identity.session_token.as_deref(),
-                action,
-                &resource(bucket, key),
+                &auth_ctx,
             )
             .await
             .map_err(provider_error)?
         {
             return Ok(false);
         }
-    } else if let Some(bucket) = bucket
+        return Ok(true);
+    }
+    if let Some(bucket) = bucket
         && static_authorize_request_async(
             state,
             request,
             credentials,
             bucket,
-            action != "s3:GetObject" && action != "s3:ListBucket",
+            action != s3_act::GET_OBJECT && action != s3_act::LIST_BUCKET,
         )
         .await
         .is_err()
     {
         return Ok(false);
     }
-    Ok(check_policy(state, credentials, action, bucket, key).is_ok())
+    if let Some(authorizer) = &state.config.security.authorizer {
+        return check_static_authorizer(authorizer, bucket, &auth_ctx, false)
+            .map_err(provider_error);
+    }
+    Ok(true)
 }
 /// Credential-provider failure: an unknown key is `InvalidAccessKeyId`, and a
 /// provider fault or a concurrent provider update is `ServiceUnavailable` (the
@@ -481,6 +587,23 @@ pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
                 .get::<crate::multipart::web::Identity>()
                 .and_then(|i| i.target.lease.clone())
         })
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_identity<T>(
+    request: &mut S3Request<T>,
+    access_key: &str,
+    principal: &str,
+) {
+    request.extensions.insert(Identity {
+        _lease: None,
+        bucket: None,
+        dataset: None,
+        access_key: access_key.to_owned(),
+        principal: principal.to_owned(),
+        session_token: None,
+        is_anonymous: false,
+    });
 }
 
 #[cfg(test)]
@@ -646,10 +769,15 @@ mod tests {
             ("GetObjectAttributes", "s3:GetObjectAttributes"),
         ] {
             let r = action(op);
-            assert!(matches!(r, Cow::Borrowed(_)) && r.as_ref() == want, "{op}");
+            assert!(
+                matches!(r, std::borrow::Cow::Borrowed(_)) && r.as_ref() == want,
+                "{op}"
+            );
         }
         let custom = action("CustomOperation");
-        assert!(matches!(custom, Cow::Owned(_)) && custom.as_ref() == "s3:CustomOperation");
+        assert!(
+            matches!(custom, std::borrow::Cow::Owned(_)) && custom.as_ref() == "s3:CustomOperation"
+        );
 
         for prov in [true, false] {
             let dir = Arc::new(TestDir::default());
@@ -687,6 +815,7 @@ mod tests {
                 access_key: "ak".into(),
                 principal: "user:ak".into(),
                 session_token: None,
+                is_anonymous: false,
             });
             assert_eq!(
                 (

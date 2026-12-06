@@ -149,6 +149,10 @@ auth:
     approvedEndpointOrigins: []
   mappingConfigMap: ""
   mappingFiles: [] # JSON filenames in the existing ConfigMap; policies are default-deny.
+  authz:
+    bootstrapConfigMap: ""
+    bootstrapFile: "" # JSON filename in auth.authz.bootstrapConfigMap mounted at /etc/gamja/authz/<bootstrapFile>.
+    securityMaxStalenessSecs: 120
   # Federated Workload OIDC / Kubernetes ServiceAccount issuers for STS AssumeRoleWithWebIdentity.
   # Entry: {name, issuerUrl, audiences: ["gamja-sts"], allowedAlgorithms: ["RS256", "ES256", "EdDSA"], jwksUriOverride: "", enabled: true}
   workloadOidcIssuers: []

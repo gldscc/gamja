@@ -11,7 +11,8 @@ use crate::{
     },
 };
 use auth::{
-    Authority, Config, Mapping, WorkloadOidcConfig, rbac,
+    Authority, Config, WorkloadOidcConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
     sigv4::{SigV4Credentials, sha256_hex, sign_v4 as auth_sign_v4},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -446,22 +447,6 @@ async fn mock_oidc() -> (String, tokio::task::JoinHandle<()>) {
     (iss, task)
 }
 
-fn mapping(arn: &str, iss: &str, subs: &[&str], tr: &[&str], pol: &str) -> Mapping {
-    Mapping {
-        role_arn: arn.into(),
-        issuer: iss.into(),
-        subjects_any: subs.iter().map(|s| (*s).into()).collect(),
-        groups_any: vec![],
-        roles_any: vec![],
-        allow_any_authenticated: false,
-        console_admin: false,
-        enabled: true,
-        policy_json: pol.into(),
-        trusted_principals: tr.iter().map(|s| (*s).into()).collect(),
-        external_id: None,
-    }
-}
-
 #[tokio::test]
 async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result<()> {
     let (iss, oidc_task) = mock_oidc().await;
@@ -474,41 +459,83 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
-    cfg.providers.rbac = Some(Arc::new(rbac::Policy::new(rbac::Settings {
-        scopes: vec!["groups".into(), "k8s_namespace".into(), "k8s_service_account".into()],
-        default_role: None,
-        policy_csv: "g, k8s_namespace:prod-apps, role:k8s-table\ng, groups:admins, role:admin\np, role:k8s-table, tables, *, orders*, allow\np, role:k8s-table, vectors, *, orders*, allow\np, role:k8s-table, credentials, create, *, allow\np, role:admin, *, *, *, allow\n".into(),
-    })?));
+    cfg.ports.authz_state = Some(Arc::new(MemState::default()));
+    cfg.ports.authz_resource_state = Some(Arc::new(MemState::default()));
     cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-table",
         &iss,
         vec!["gamja-sts".into()],
     )];
-    cfg.providers.initial_mappings = vec![
-        mapping(
-            r_ent,
-            &iss,
-            &["system:serviceaccount:prod-apps:table-worker"],
-            &[],
+    let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+    let root = ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "123456789012".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    for (pname, pjson) in [
+        (
+            "entry-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","sts:AssumeRole"],"Resource":"*"}]}"#,
         ),
-        mapping(
-            r_h1,
-            &iss,
-            &[],
-            &[r_ent],
+        (
+            "hop1-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","gamjavector:QueryVectors","sts:AssumeRole"],"Resource":"arn:aws:dynamodb:us-east-1:000000000000:table/orders"}]}"#,
         ),
-        mapping(
-            r_h2,
-            &iss,
-            &[],
-            &[r_h1],
+        (
+            "hop2-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"}]}"#,
         ),
-    ];
-
-    let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+        (
+            "tenant-leading-keys-pol",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:GetItem","dynamodb:UpdateItem","dynamodb:DeleteItem","dynamodb:Query","dynamodb:BatchGetItem","dynamodb:BatchWriteItem","dynamodb:TransactGetItems","dynamodb:TransactWriteItems"],"Resource":"arn:aws:dynamodb:us-east-1:000000000000:table/orders","Condition":{"ForAllValues:StringEquals":{"dynamodb:LeadingKeys":["${aws:PrincipalTag/tenant_id}"]}}}]}"#,
+        ),
+    ] {
+        auth.authz_store().upsert_policy(
+            &root,
+            UpsertPolicyInput {
+                namespace: "123456789012".into(),
+                name: pname.into(),
+                description: None,
+                policy_json: pjson.into(),
+            },
+        )?;
+    }
+    let web_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"system:serviceaccount:prod-apps:table-worker"}}}]}"#;
+    let h1_trust = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{r_ent}"}},"Action":"sts:AssumeRole"}}]}}"#
+    );
+    let h2_trust = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{r_h1}"}},"Action":"sts:AssumeRole"}}]}}"#
+    );
+    let tenant_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["sts:AssumeRoleWithWebIdentity","sts:TagSession"]}]}"#;
+    for (rname, trust, pol) in [
+        ("k8s-table-entry", web_trust, "entry-pol"),
+        ("k8s-table-hop1", h1_trust.as_str(), "hop1-pol"),
+        ("k8s-table-hop2", h2_trust.as_str(), "hop2-pol"),
+        ("tenant-ddb-worker", tenant_trust, "tenant-leading-keys-pol"),
+    ] {
+        auth.authz_store().upsert_role(
+            &root,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: rname.into(),
+                description: None,
+                trust_policy_json: trust.into(),
+                attached_policies: vec![pol.into()],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+    }
+    auth.sync_authz_epoch()?;
     let auth_srv = Arc::clone(&auth)
         .serve("127.0.0.1:0".parse().unwrap())
         .await?;
@@ -545,7 +572,6 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         true,
         300,
         &[],
-        &BTreeMap::new(),
         Some(Arc::clone(&auth)),
     )?);
     let app = GatewayApp::new(
@@ -669,6 +695,74 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         .0,
         403
     );
+
+    // 1b. dynamodb:LeadingKeys row-level tenant isolation via PrincipalTag/tenant_id.
+    let t_jwt = rs256::sign_jwt(
+        &json!({
+            "iss": iss, "sub": "system:serviceaccount:prod-apps:table-worker", "aud": ["gamja-sts"],
+            "iat": now.saturating_sub(5), "nbf": now.saturating_sub(5), "exp": now + 3600,
+            "tenant_id": "acme"
+        }),
+        "k1",
+    );
+    let (st_t, _, xml_t) = http(
+        auth_addr,
+        "POST",
+        "/sts",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        &form_enc(&[
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            (
+                "RoleArn",
+                "arn:aws:iam::123456789012:role/tenant-ddb-worker",
+            ),
+            ("RoleSessionName", "acme-ddb"),
+            ("DurationSeconds", "1800"),
+            ("WebIdentityToken", &t_jwt),
+            ("Tags.member.1.Key", "tenant_id"),
+            ("Tags.member.1.Value", "acme"),
+        ]),
+    )
+    .await;
+    assert_eq!(st_t, 200);
+    let ct = Creds::from_xml(&xml_t);
+    let acme_put = json!({"TableName":"orders","Item":{"pk":{"S":"acme"},"sk":{"N":"1"}}});
+    let beta_put = json!({"TableName":"orders","Item":{"pk":{"S":"beta"},"sk":{"N":"1"}}});
+    let acme_get = json!({"TableName":"orders","Key":{"pk":{"S":"acme"},"sk":{"N":"1"}}});
+    let beta_get = json!({"TableName":"orders","Key":{"pk":{"S":"beta"},"sk":{"N":"1"}}});
+    let acme_q = json!({"TableName":"orders","KeyConditionExpression":"#p = :v","ExpressionAttributeNames":{"#p":"pk"},"ExpressionAttributeValues":{":v":{"S":"acme"}}});
+    let beta_q = json!({"TableName":"orders","KeyConditionExpression":"#p = :v","ExpressionAttributeNames":{"#p":"pk"},"ExpressionAttributeValues":{":v":{"S":"beta"}}});
+    let batch_mixed = json!({"RequestItems":{"orders":{"Keys":[{"pk":{"S":"acme"},"sk":{"N":"1"}},{"pk":{"S":"beta"},"sk":{"N":"1"}}]}}});
+    let batch_acme =
+        json!({"RequestItems":{"orders":{"Keys":[{"pk":{"S":"acme"},"sk":{"N":"1"}}]}}});
+    let tx_beta = json!({"TransactItems":[{"Put":{"TableName":"orders","Item":{"pk":{"S":"beta"},"sk":{"N":"1"}}}}]});
+
+    assert_eq!(ddb(tbl, "PutItem", &ct, &acme_put).await.0, 200);
+    assert_eq!(ddb(tbl, "GetItem", &ct, &acme_get).await.0, 200);
+    assert_ne!(
+        ddb(tbl, "Query", &ct, &acme_q).await.1["__type"].as_str(),
+        deny.as_deref()
+    );
+    assert_ne!(
+        ddb(tbl, "BatchGetItem", &ct, &batch_acme).await.1["__type"].as_str(),
+        deny.as_deref()
+    );
+
+    for (op, body) in [
+        ("PutItem", &beta_put),
+        ("GetItem", &beta_get),
+        ("Query", &beta_q),
+        ("BatchGetItem", &batch_mixed),
+        ("TransactWriteItems", &tx_beta),
+    ] {
+        let (st_bad, e_bad) = ddb(tbl, op, &ct, body).await;
+        assert_eq!(
+            (st_bad, e_bad["__type"].as_str()),
+            (400, deny.as_deref()),
+            "expected LeadingKeys deny for {op}"
+        );
+    }
 
     // 2. Managed SA (GJSA): allow, out-of-policy deny, quarantine, PATCH disable/narrow, DELETE.
     let org = "http://127.0.0.1:8080";
@@ -814,6 +908,8 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
 async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Result<()> {
     let token = "gamja-gw-table-quarantine-sync-32b";
     let identity_state = Arc::new(MemState::default());
+    let authz_state = Arc::new(MemState::default());
+    let authz_resource_state = Arc::new(MemState::default());
     let shield_state = Arc::new(MemState::default());
 
     // Pre-seed a managed Service Account in the shared `identity` StateStore.
@@ -821,6 +917,8 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     seed_cfg.network.allow_insecure_loopback = true;
     seed_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
+    seed_cfg.ports.authz_state = Some(authz_state.clone());
+    seed_cfg.ports.authz_resource_state = Some(authz_resource_state.clone());
     let seed_auth = Authority::new(identity_state.clone(), seed_cfg).await?;
     let seed_srv = Arc::clone(&seed_auth)
         .serve("127.0.0.1:0".parse().unwrap())
@@ -880,10 +978,15 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     seed_srv.shutdown().await?;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
-    // Start a mock Agent exposing `identity` + `__gamja_shield` state namespaces.
+    // Start a mock Agent exposing `identity`, `authz`, `authz-resource`, and `__gamja_shield`.
     let svcs = transport::MultiplexServices::default().with_state(
         transport::StateServices::new()
             .with_namespace("identity", identity_state)
+            .with_namespace(contracts::state::AUTHZ_STATE_NS, authz_state)
+            .with_namespace(
+                contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                authz_resource_state,
+            )
             .with_namespace(
                 contracts::security_shield::SHIELD_STATE_NS,
                 shield_state.clone(),

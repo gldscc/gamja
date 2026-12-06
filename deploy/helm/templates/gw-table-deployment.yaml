@@ -76,6 +76,7 @@ spec:
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}
+            {{- include "gamja.authzEnv" . | nindent 12 }}
           startupProbe:
             httpGet: {path: /readyz, port: metrics}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
@@ -108,6 +109,7 @@ spec:
               mountPath: /etc/gamja/mappings
               readOnly: true
             {{- end }}
+            {{- include "gamja.authzVolumeMount" . | nindent 12 }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
               mountPath: /etc/gamja/tls
@@ -131,6 +133,7 @@ spec:
           configMap:
             name: {{ .Values.auth.mappingConfigMap | quote }}
         {{- end }}
+        {{- include "gamja.authzVolume" . | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
         - name: direct-tls
           secret:

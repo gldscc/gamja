@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "control", "async-admission"] }
 model = { path = "../model" }
 streaming = { path = "../streaming" }

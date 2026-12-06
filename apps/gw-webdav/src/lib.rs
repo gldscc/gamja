@@ -8,6 +8,7 @@
 
 pub mod config;
 mod gateway;
+mod role_auth;
 mod storage;
 
 pub use config::WebdavGatewayConfig;

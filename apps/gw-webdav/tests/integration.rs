@@ -107,7 +107,18 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
         .with_state(
             StateServices::new()
                 .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace("identity", Arc::new(MemState::default())),
+                .with_namespace(
+                    contracts::state::IDENTITY_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                    Arc::new(MemState::default()),
+                ),
         )
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
@@ -186,6 +197,240 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
 }
 
 #[tokio::test]
+async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag() -> Result<()> {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let jwks = serde_json::json!({
+        "keys": [{
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "k1",
+            "alg": "EdDSA",
+            "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+        }]
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
+    let iss_c = issuer.clone();
+    let jwks_c = jwks;
+    let oidc_task = tokio::spawn(async move {
+        loop {
+            let (mut s, _) = streaming::net::accept_resilient(&listener).await;
+            let (iss, jwks) = (iss_c.clone(), jwks_c.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = s.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (st, body) = match path {
+                    "/.well-known/openid-configuration" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/auth"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                            "code_challenge_methods_supported": ["S256"],
+                        })
+                        .to_string(),
+                    ),
+                    "/jwks" => ("200 OK", jwks),
+                    _ => ("404 Not Found", "{}".into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let acme_share = Container {
+        kind: ContainerKind::Share,
+        name: "acme".into(),
+        id: "acme".into(),
+        dataset: 40,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+    };
+    let beta_share = Container {
+        kind: ContainerKind::Share,
+        name: "beta".into(),
+        id: "beta".into(),
+        dataset: 41,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(
+                    DatasetId(40),
+                    Arc::new(MemFiles::new(40).with_export_id([0x51; 16])),
+                )
+                .with_dataset(
+                    DatasetId(41),
+                    Arc::new(MemFiles::new(41).with_export_id([0x52; 16])),
+                ),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("webdav-locks", Arc::new(MemState::default()))
+                .with_namespace(
+                    contracts::state::IDENTITY_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                    Arc::new(MemState::default()),
+                ),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![
+            acme_share, beta_share,
+        ]))));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+
+    let mut cfg = WebdavGatewayConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_bind: None,
+        public_origin: "http://127.0.0.1:8081".into(),
+        allow_insecure_loopback: true,
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![],
+            join_token: None,
+            pki_dir: None,
+            node_id: None,
+            agent_addr: Some(agent.address().to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+    cfg.auth.oidc = Some(gamja_gw_webdav::config::OidcSettings {
+        issuer: issuer.clone(),
+        client_id: "gamja-webdav".into(),
+        allowed_algorithms: vec!["EdDSA".into()],
+        approved_endpoint_origins: vec![],
+    });
+    let gw = WebdavGatewayNode::start(cfg).await?;
+
+    let auth = gw.authority().unwrap();
+    let root = auth::authz::ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &root,
+        auth::authz::UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    auth.authz_store().upsert_policy(
+        &root,
+        auth::authz::UpsertPolicyInput {
+            namespace: "root".into(),
+            name: "tenant-dav-pol".into(),
+            description: None,
+            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["webdav:Read","webdav:List","webdav:Write","webdav:Delete","webdav:Lock"],"Resource":["arn:gamja:webdav:::share/${aws:PrincipalTag/tenant_id}","arn:gamja:webdav:::share/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
+        },
+    )?;
+    auth.authz_store().upsert_role(
+        &root,
+        auth::authz::UpsertRoleInput {
+            namespace: "root".into(),
+            name: "tenant-dav".into(),
+            description: None,
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+            attached_policies: vec!["tenant-dav-pol".into()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    auth.sync_authz_epoch()?;
+
+    let now = model::time::now_secs();
+    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT","kid":"k1"}"#);
+    let pay = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "iss": issuer,
+            "sub": "tenant-dav-user",
+            "aud": "gamja-webdav",
+            "iat": now,
+            "exp": now + 600,
+            "role": "tenant-dav",
+            "https://aws.amazon.com/tags": { "principal_tags": { "tenant_id": "acme" } }
+        })
+        .to_string(),
+    );
+    let msg = format!("{hdr}.{pay}");
+    let sig = URL_SAFE_NO_PAD.encode(key.sign(msg.as_bytes()).to_bytes());
+    let jwt = format!("{msg}.{sig}");
+    let basic = format!("Basic {}", STANDARD.encode(format!("tenant-dav:{jwt}")));
+    let bearer = format!("Bearer {jwt}");
+
+    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
+    let base = format!("http://{}", gw.webdav_addr());
+    for (idx, auth_hdr) in [&basic, &bearer].into_iter().enumerate() {
+        let dir_path = format!("/dav/acme/folder-{idx}");
+        let mk = client
+            .send(
+                transport::http_client::HttpRequest::new(
+                    transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
+                    format!("{base}{dir_path}"),
+                )
+                .header("authorization", auth_hdr)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mk.status, 201);
+
+        let deny = client
+            .send(
+                transport::http_client::HttpRequest::new(
+                    transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
+                    format!("{base}/dav/beta/denied-{idx}"),
+                )
+                .header("authorization", auth_hdr)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deny.status, 403);
+    }
+
+    oidc_task.abort();
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403() -> Result<()> {
     use contracts::{
         QUARANTINED_MSG,
@@ -222,7 +467,15 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         .with_state(
             StateServices::new()
                 .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace("identity", identity_state.clone())
+                .with_namespace(contracts::state::IDENTITY_STATE_NS, identity_state.clone())
+                .with_namespace(
+                    contracts::state::AUTHZ_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
                 .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
         )
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));

@@ -10,6 +10,7 @@ use contracts::{
         PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
+use gateway_kit::security::SecuritySyncTracker;
 use model::DatasetId;
 use std::{
     io::{Read, Write},
@@ -61,6 +62,7 @@ pub(crate) struct QuarantineFilesDecorator<F> {
     inner: F,
     principals: Vec<String>,
     quarantine: Arc<QuarantineSet>,
+    sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
 
 impl<F> QuarantineFilesDecorator<F> {
@@ -81,10 +83,23 @@ impl<F> QuarantineFilesDecorator<F> {
             inner,
             principals: deduped,
             quarantine,
+            sync_tracker: None,
         }
     }
 
+    pub(crate) fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {
+        self.sync_tracker = Some(tracker);
+        self
+    }
+
     fn ensure_not_quarantined(&self, is_write: bool) -> FilesResult<()> {
+        if self
+            .sync_tracker
+            .as_ref()
+            .is_some_and(|t| t.is_stale_configured(model::time::now_ms()))
+        {
+            return Err(FilesError::Permission);
+        }
         if (is_write || self.quarantine.block_reads())
             && self
                 .principals

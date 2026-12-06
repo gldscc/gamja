@@ -7,7 +7,61 @@ pub struct SigningCredential {
     pub principal: String,
 }
 
-pub type RequestPolicy = Box<dyn Fn(&str, &str) -> model::Result<bool> + Send + Sync>;
+/// Send+Sync lazy resource-tag loader passed across async S3 authorization boundaries.
+pub type S3LazyTagLoader<'a> = &'a (
+        dyn Fn(&contracts::authz::ContextNeeds) -> model::Result<auth::authz::LazyResourceContext>
+            + Send
+            + Sync
+    );
+
+/// Rich S3 request authorization context forwarded to `auth::authz::Authorizer`.
+pub struct S3AuthContext<'a> {
+    pub action: &'a str,
+    pub resource: &'a str,
+    pub source_ip: Option<std::net::IpAddr>,
+    pub secure_transport: Option<bool>,
+    pub s3_prefix: Option<&'a str>,
+    pub s3_delimiter: Option<&'a str>,
+    pub s3_max_keys: Option<u64>,
+    pub tag_loader: Option<S3LazyTagLoader<'a>>,
+}
+
+impl<'a> S3AuthContext<'a> {
+    pub fn new(action: &'a str, resource: &'a str) -> Self {
+        Self {
+            action,
+            resource,
+            source_ip: None,
+            secure_transport: None,
+            s3_prefix: None,
+            s3_delimiter: None,
+            s3_max_keys: None,
+            tag_loader: None,
+        }
+    }
+
+    pub fn with_authz_request<R>(
+        &self,
+        session_policy_json: Option<&str>,
+        f: impl FnOnce(auth::authz::AuthzRequest<'_>) -> R,
+    ) -> R {
+        let mut req = auth::authz::AuthzRequest::new(self.action, self.resource);
+        req.source_ip = self.source_ip;
+        req.secure_transport = self.secure_transport;
+        req.s3_prefix = self.s3_prefix;
+        req.s3_delimiter = self.s3_delimiter;
+        req.s3_max_keys = self.s3_max_keys;
+        req.session_policy_json = session_policy_json;
+        if let Some(loader) = self.tag_loader {
+            let adapter = |needs: &contracts::authz::ContextNeeds| loader(needs);
+            req.tag_loader = Some(&adapter);
+            return f(req);
+        }
+        f(req)
+    }
+}
+
+pub type RequestPolicy = Box<dyn Fn(&S3AuthContext<'_>) -> model::Result<bool> + Send + Sync>;
 
 pub struct RequestCredential {
     pub credential: SigningCredential,
@@ -47,6 +101,22 @@ pub trait CredentialProvider: Send + Sync {
         action: &str,
         resource: &str,
     ) -> model::Result<bool>;
+    async fn authorize_context(
+        &self,
+        access_key: &str,
+        session_token: Option<&str>,
+        ctx: &S3AuthContext<'_>,
+    ) -> model::Result<bool> {
+        self.authorize(access_key, session_token, ctx.action, ctx.resource)
+            .await
+    }
+    async fn resolve_principal(
+        &self,
+        _access_key: &str,
+        _session_token: Option<&str>,
+    ) -> model::Result<Option<contracts::authz::Principal>> {
+        Ok(None)
+    }
 }
 
 pub(crate) struct Signer(pub std::sync::Arc<dyn CredentialProvider>);

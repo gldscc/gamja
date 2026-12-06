@@ -202,7 +202,18 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         .with_state(
             StateServices::new()
                 .with_namespace("registry", reg_state.clone())
-                .with_namespace("identity", Arc::new(MemState::default())),
+                .with_namespace(
+                    contracts::state::IDENTITY_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                    Arc::new(MemState::default()),
+                ),
         );
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
     let make_cfg = || {
@@ -571,7 +582,18 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         .with_state(
             StateServices::new()
                 .with_namespace("registry", reg_state)
-                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace(
+                    contracts::state::IDENTITY_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
+                .with_namespace(
+                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
+                    Arc::new(MemState::default()),
+                )
                 .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
         );
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
@@ -723,6 +745,98 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         .await
         .unwrap();
     assert_eq!(restored_push.status, 201);
+
+    // 4. Role-First JWT assume (Basic role:jwt & Bearer jwt via role_claim) with PrincipalTag/tenant_id isolation.
+    let auth = gw.authority().unwrap();
+    let root = auth::authz::ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &root,
+        auth::authz::UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    auth.authz_store().upsert_policy(
+        &root,
+        auth::authz::UpsertPolicyInput {
+            namespace: "root".into(),
+            name: "tenant-repo-pol".into(),
+            description: None,
+            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:Discover","registry:Pull","registry:Push"],"Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::repository/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
+        },
+    )?;
+    auth.authz_store().upsert_role(
+        &root,
+        auth::authz::UpsertRoleInput {
+            namespace: "root".into(),
+            name: "tenant-pusher".into(),
+            description: None,
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+            attached_policies: vec!["tenant-repo-pol".into()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    auth.sync_authz_epoch()?;
+
+    let tenant_jwt = test_rs256::sign_jwt(
+        &json!({
+            "iss": issuer,
+            "sub": "tenant-ci",
+            "aud": "gamja-registry",
+            "iat": now,
+            "exp": now + 600,
+            "role": "tenant-pusher",
+            "https://aws.amazon.com/tags": {
+                "principal_tags": { "tenant_id": "acme" }
+            }
+        }),
+        "k1",
+    );
+    let tenant_basic = format!(
+        "Basic {}",
+        STANDARD.encode(format!("tenant-pusher:{tenant_jwt}"))
+    );
+    let tenant_bearer = format!("Bearer {tenant_jwt}");
+
+    for auth_hdr in [&tenant_basic, &tenant_bearer] {
+        let own_push = client
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{base}/acme/svc/blobs/uploads/?digest={empty}"
+                ))
+                .header("host", "127.0.0.1:5000")
+                .unwrap()
+                .header("authorization", auth_hdr)
+                .unwrap()
+                .header("content-length", "0")
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_push.status, 201);
+
+        let foreign_push = client
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{base}/beta/svc/blobs/uploads/?digest={empty}"
+                ))
+                .header("host", "127.0.0.1:5000")
+                .unwrap()
+                .header("authorization", auth_hdr)
+                .unwrap()
+                .header("content-length", "0")
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_push.status, 403);
+    }
 
     oidc_task.abort();
     gw.shutdown().await?;

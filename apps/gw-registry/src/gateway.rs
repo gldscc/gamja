@@ -63,13 +63,31 @@ impl RegistryGatewayNode {
         let objects: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
         let records = Arc::new(pool.pooled_state("registry")?);
-        let identity_state = Arc::new(pool.pooled_state("identity")?);
+        let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
+        let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
+        let authz_resource_state =
+            Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
 
-        let auth_cfg = config.build_auth_config()?;
+        let mut auth_cfg = config.build_auth_config()?;
+        auth_cfg.ports.authz_state = Some(authz_state);
+        auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
+        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
+        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
+            model::time::now_ms(),
+            config
+                .authz
+                .security_max_staleness_secs
+                .saturating_mul(1_000),
+        ));
         let authorizer: Arc<dyn registry::Authorizer> = match custom_authorizer {
             Some(authz) => authz,
-            None => Arc::new(IdentityAuthorizer::new(authority.clone(), &config)?),
+            None => Arc::new(IdentityAuthorizer::new(
+                authority.clone(),
+                &config,
+                Arc::clone(&sync_tracker),
+            )?),
         };
 
         let reg_cfg = config.build_registry_config();
@@ -90,11 +108,18 @@ impl RegistryGatewayNode {
             SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
             move || {
-                gateway_kit::security::sync_quarantine_and_revocation(
+                let (_status, res) = gateway_kit::security::sync_security_state_tracked(
+                    &sync_tracker,
                     &sync_pool,
                     |records| sync_auth.replace_quarantine_list(records),
                     || sync_auth.sync_revocation_epoch().map(|_| ()),
-                )
+                    || {
+                        sync_auth.sync_authz_epoch()?;
+                        sync_auth.authorizer().record_security_sync();
+                        Ok(())
+                    },
+                );
+                res
             },
         );
         let gw_clone = gateway.clone();

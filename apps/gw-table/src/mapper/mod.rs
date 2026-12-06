@@ -19,7 +19,10 @@ use crate::{
         handle_target_multivec_search, handle_target_query_vectors,
     },
 };
-use contracts::table::{ConditionExpr, TableId, TablePort, is_partition_moved_error};
+use contracts::{
+    iam_actions::{dynamodb as ddb_act, gamjavector as vec_act},
+    table::{ConditionExpr, TableId, TablePort, is_partition_moved_error},
+};
 use serde_json::{Map, Value};
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
@@ -120,109 +123,109 @@ impl TargetSpec {
         match op {
             TargetOp::CreateTable => Self {
                 op,
-                iam_action: "dynamodb:CreateTable",
+                iam_action: ddb_act::CREATE_TABLE,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::DescribeTable => Self {
                 op,
-                iam_action: "dynamodb:DescribeTable",
+                iam_action: ddb_act::DESCRIBE_TABLE,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::ListTables => Self {
                 op,
-                iam_action: "dynamodb:ListTables",
+                iam_action: ddb_act::LIST_TABLES,
                 is_write: false,
                 table_scope: TableScope::None,
             },
             TargetOp::DeleteTable => Self {
                 op,
-                iam_action: "dynamodb:DeleteTable",
+                iam_action: ddb_act::DELETE_TABLE,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::PutItem => Self {
                 op,
-                iam_action: "dynamodb:PutItem",
+                iam_action: ddb_act::PUT_ITEM,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::GetItem => Self {
                 op,
-                iam_action: "dynamodb:GetItem",
+                iam_action: ddb_act::GET_ITEM,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::UpdateItem => Self {
                 op,
-                iam_action: "dynamodb:UpdateItem",
+                iam_action: ddb_act::UPDATE_ITEM,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::DeleteItem => Self {
                 op,
-                iam_action: "dynamodb:DeleteItem",
+                iam_action: ddb_act::DELETE_ITEM,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::Query => Self {
                 op,
-                iam_action: "dynamodb:Query",
+                iam_action: ddb_act::QUERY,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::Scan => Self {
                 op,
-                iam_action: "dynamodb:Scan",
+                iam_action: ddb_act::SCAN,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::BatchGetItem => Self {
                 op,
-                iam_action: "dynamodb:BatchGetItem",
+                iam_action: ddb_act::BATCH_GET_ITEM,
                 is_write: false,
                 table_scope: TableScope::RequestItems,
             },
             TargetOp::BatchWriteItem => Self {
                 op,
-                iam_action: "dynamodb:BatchWriteItem",
+                iam_action: ddb_act::BATCH_WRITE_ITEM,
                 is_write: true,
                 table_scope: TableScope::RequestItems,
             },
             TargetOp::TransactGetItems => Self {
                 op,
-                iam_action: "dynamodb:TransactGetItems",
+                iam_action: ddb_act::TRANSACT_GET_ITEMS,
                 is_write: false,
                 table_scope: TableScope::TransactGetItems,
             },
             TargetOp::TransactWriteItems => Self {
                 op,
-                iam_action: "dynamodb:TransactWriteItems",
+                iam_action: ddb_act::TRANSACT_WRITE_ITEMS,
                 is_write: true,
                 table_scope: TableScope::TransactWriteItems,
             },
             TargetOp::QueryVectors => Self {
                 op,
-                iam_action: "gamjavector:QueryVectors",
+                iam_action: vec_act::QUERY_VECTORS,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::CompactVectors => Self {
                 op,
-                iam_action: "gamjavector:CompactVectors",
+                iam_action: vec_act::COMPACT_VECTORS,
                 is_write: true,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::HybridSearch => Self {
                 op,
-                iam_action: "gamjavector:HybridSearch",
+                iam_action: vec_act::HYBRID_SEARCH,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
             TargetOp::MultiVectorSearch => Self {
                 op,
-                iam_action: "gamjavector:MultiVectorSearch",
+                iam_action: vec_act::MULTI_VECTOR_SEARCH,
                 is_write: false,
                 table_scope: TableScope::SingleTableName,
             },
@@ -249,6 +252,7 @@ impl TargetSpec {
 /// Pre-parsed target metadata for SigV4 & IAM authorization prior to execution.
 #[derive(Clone, Debug)]
 pub struct TargetAuthMeta<'a> {
+    pub op: TargetOp,
     pub iam_action: &'static str,
     pub table_names: Vec<&'a str>,
     pub table_scoped: bool,
@@ -269,6 +273,7 @@ pub fn inspect_target_auth<'a>(
     }
 
     Ok(TargetAuthMeta {
+        op: spec.op,
         iam_action: spec.iam_action,
         table_names,
         table_scoped: spec.is_table_scoped(),

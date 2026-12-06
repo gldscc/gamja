@@ -3,7 +3,7 @@
 
 use crate::{
     admission::{read_cost_rcu, transact_cost_wcu, write_cost_wcu},
-    auth_sigv4::{IamPolicy, SigV4Credentials, SigV4Request, sign_v4},
+    auth_sigv4::{SigV4Credentials, SigV4Request, sign_v4},
     config::TableGatewayConfig,
     dynamo::{
         decode_attr_value, decode_create_table, decode_item, decode_key, encode_item, encode_key,
@@ -192,16 +192,6 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
 #[tokio::test]
 async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:*","Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteItem","Resource":"arn:aws:dynamodb:*:*:table/protected*"}]}"#;
-    let parsed = IamPolicy::from_json(pol).unwrap();
-    assert!(parsed.allows(
-        "dynamodb:PutItem",
-        "arn:aws:dynamodb:us-east-1:0:table/protected_1"
-    ));
-    assert!(!parsed.allows(
-        "dynamodb:DeleteItem",
-        "arn:aws:dynamodb:us-east-1:0:table/protected_1"
-    ));
-
     let ver = make_verifier(true, Some(pol));
     let (body, now) = (
         br#"{"TableName":"protected_1"}"#.as_slice(),

@@ -1,5 +1,8 @@
 use super::*;
-use auth::{Authority, Config, Mapping, WorkloadOidcConfig, rbac};
+use auth::{
+    Authority, Config, WorkloadOidcConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+};
 use contracts::security_shield::QuarantinedPrincipal;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -219,73 +222,109 @@ fn sts_creds(xml: &str) -> (String, String, String) {
 #[tokio::test]
 async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result<()> {
     let (k8s_issuer, k8s_task) = start_mock_oidc().await;
-    let (id_st, outbox_st, shield_st) = (
+    let (id_st, authz_st, authz_res_st, outbox_st, shield_st) = (
+        Arc::new(MemState::default()),
+        Arc::new(MemState::default()),
         Arc::new(MemState::default()),
         Arc::new(MemState::default()),
         Arc::new(MemState::default()),
     );
     let dir = tempfile::tempdir()?;
-    let agent = start_agent(
+    let agent = start_agent_with_authz(
         &["prod", "restricted"],
         id_st.clone(),
+        authz_st.clone(),
+        authz_res_st.clone(),
         outbox_st,
         shield_st.clone(),
     )?;
 
-    let rbac_cfg = rbac::Settings {
-        scopes: vec!["groups".into(), "k8s_namespace".into(), "k8s_service_account".into()],
-        default_role: None,
-        policy_csv: "g, k8s_namespace:prod-apps, role:k8s-prod\ng, groups:admins, role:admin\np, role:k8s-prod, buckets, *, *, allow\np, role:k8s-prod, objects, *, *, allow\np, role:k8s-prod, credentials, create, *, allow\np, role:admin, *, *, *, allow\n".into(),
-    };
     let (r_entry, r_hop1, r_hop2) = (
         "arn:aws:iam::123456789012:role/k8s-entry",
         "arn:aws:iam::123456789012:role/k8s-hop1",
         "arn:aws:iam::123456789012:role/k8s-hop2",
     );
-    let mk_map = |role: &str, subs: &[&str], trust: &[&str], pol: &str| Mapping {
-        role_arn: role.into(),
-        issuer: k8s_issuer.clone(),
-        subjects_any: subs.iter().map(|s| (*s).into()).collect(),
-        groups_any: vec![],
-        roles_any: vec![],
-        allow_any_authenticated: false,
-        console_admin: false,
-        enabled: true,
-        policy_json: pol.into(),
-        trusted_principals: trust.iter().map(|s| (*s).into()).collect(),
-        external_id: None,
-    };
     let mut auth_cfg = Config::new("http://127.0.0.1:8080")?;
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwS3-Admin-Pass-1234!".into()));
-    auth_cfg.providers.rbac = Some(Arc::new(rbac::Policy::new(rbac_cfg.clone())?));
+    auth_cfg.ports.authz_state = Some(authz_st);
+    auth_cfg.ports.authz_resource_state = Some(authz_res_st);
     auth_cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-prod",
         &k8s_issuer,
         vec!["gamja-sts".into()],
     )];
-    auth_cfg.providers.initial_mappings = vec![
-        mk_map(
-            r_entry,
-            &["system:serviceaccount:prod-apps:s3-worker"],
-            &[],
+    let authority = Authority::new(id_st, auth_cfg).await?;
+    let root = ActorAuthority::root();
+    authority.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "123456789012".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    for (pname, pjson) in [
+        (
+            "entry-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","sts:AssumeRole"],"Resource":"*"}]}"#,
         ),
-        mk_map(
-            r_hop1,
-            &[],
-            &[r_entry],
+        (
+            "hop1-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"arn:aws:s3:::prod/*"}]}"#,
         ),
-        mk_map(
-            r_hop2,
-            &[],
-            &[r_hop1],
+        (
+            "hop2-pol",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#,
         ),
-    ];
-    let authority = Authority::new(id_st, auth_cfg).await?;
+        (
+            "tenant-prefix-pol",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::prod","Condition":{"StringLike":{"s3:prefix":["${aws:PrincipalTag/tenant_id}/*"]}}},{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::prod/${aws:PrincipalTag/tenant_id}/*"}]}"#,
+        ),
+    ] {
+        authority.authz_store().upsert_policy(
+            &root,
+            UpsertPolicyInput {
+                namespace: "123456789012".into(),
+                name: pname.into(),
+                description: None,
+                policy_json: pjson.into(),
+            },
+        )?;
+    }
+    let web_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":"system:serviceaccount:prod-apps:s3-worker"}}}]}"#.to_string();
+    let hop1_trust = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{r_entry}"}},"Action":"sts:AssumeRole"}}]}}"#
+    );
+    let hop2_trust = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{r_hop1}"}},"Action":"sts:AssumeRole"}}]}}"#
+    );
+    let tenant_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["sts:AssumeRoleWithWebIdentity","sts:TagSession"]}]}"#;
+    for (rname, trust, pol) in [
+        ("k8s-entry", web_trust.as_str(), "entry-pol"),
+        ("k8s-hop1", hop1_trust.as_str(), "hop1-pol"),
+        ("k8s-hop2", hop2_trust.as_str(), "hop2-pol"),
+        ("tenant-worker", tenant_trust, "tenant-prefix-pol"),
+    ] {
+        authority.authz_store().upsert_role(
+            &root,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: rname.into(),
+                description: None,
+                trust_policy_json: trust.into(),
+                attached_policies: vec![pol.into()],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+    }
+    authority.sync_authz_epoch()?;
     let auth_srv = authority
         .clone()
         .serve("127.0.0.1:0".parse().unwrap())
@@ -295,13 +334,13 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     let mut gw_cfg = base_cfg(&dir.path().join("spool"), agent.address());
     gw_cfg.access.static_credentials.clear();
     gw_cfg.access.use_identity_authority = true;
-    gw_cfg.access.auth.rbac = Some(rbac_cfg);
     let gw = S3GatewayNode::start(gw_cfg).await?;
     let (s3_addr, client) = (
         gw.s3_addr(),
         transport::http_client::HttpClient::new(Default::default()).unwrap(),
     );
     let s3 = |m, p, b, c| send_signed(&client, m, s3_addr, p, "", b, &[], c);
+    let s3_q = |m, p, q, b, c| send_signed(&client, m, s3_addr, p, q, b, &[], c);
 
     // 1. K8s Projected SA JWT -> STS AssumeRoleWithWebIdentity -> AssumeRole hop1 -> hop2 denied.
     let now = now_secs();
@@ -383,6 +422,121 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     )
     .await;
     assert_eq!(r2.status, 403);
+
+    // 1b. Bucket Policy API (?policy) + same-account Allow/Deny + s3:prefix / tenant_id isolation.
+    let admin_sts = sts_post(
+        &client,
+        auth_addr,
+        None,
+        &[
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", r_entry),
+            ("RoleSessionName", "policy-admin"),
+            ("DurationSeconds", "1800"),
+            ("WebIdentityToken", &jwt),
+        ],
+    )
+    .await;
+    assert_eq!(admin_sts.status, 200);
+    let (adm_ak, adm_sk, adm_tok) = sts_creds(admin_sts.text().unwrap());
+    let cadm = (adm_ak.as_str(), adm_sk.as_str(), Some(adm_tok.as_str()));
+    assert_eq!(s3_q("GET", "/prod", "policy=", b"", cadm).await.status, 404);
+    assert_eq!(
+        s3_q("PUT", "/prod", "policy=", b"{bad json", cadm)
+            .await
+            .status,
+        400
+    );
+    let bucket_pol = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod/irsa/blocked-by-bucket.txt"},{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::123456789012:role/tenant-worker"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::prod/shared/*"}]}"#;
+    assert_eq!(
+        s3_q("PUT", "/prod", "policy=", bucket_pol, cadm)
+            .await
+            .status,
+        204
+    );
+    let got_pol = s3_q("GET", "/prod", "policy=", b"", cadm).await;
+    assert_eq!(got_pol.status, 200);
+    assert!(got_pol.text().unwrap().contains("blocked-by-bucket.txt"));
+    assert_eq!(
+        s3("PUT", "/prod/irsa/blocked-by-bucket.txt", b"x", cadm)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        s3("GET", "/prod/irsa/blocked-by-bucket.txt", b"", cadm)
+            .await
+            .status,
+        403
+    );
+
+    let t_claims = serde_json::json!({
+        "iss": k8s_issuer, "sub": "system:serviceaccount:prod-apps:s3-worker", "aud": ["gamja-sts"],
+        "iat": now.saturating_sub(5), "nbf": now.saturating_sub(5), "exp": now + 3600,
+        "tenant_id": "acme"
+    });
+    let t_jwt = rs256::sign_jwt(&t_claims, "k8s-sa-kid-1");
+    let t_sts = sts_post(
+        &client,
+        auth_addr,
+        None,
+        &[
+            ("Action", "AssumeRoleWithWebIdentity"),
+            ("Version", "2011-06-15"),
+            ("RoleArn", "arn:aws:iam::123456789012:role/tenant-worker"),
+            ("RoleSessionName", "acme-worker"),
+            ("DurationSeconds", "1800"),
+            ("WebIdentityToken", &t_jwt),
+            ("Tags.member.1.Key", "tenant_id"),
+            ("Tags.member.1.Value", "acme"),
+        ],
+    )
+    .await;
+    assert_eq!(t_sts.status, 200);
+    let (tak, tsk, ttok) = sts_creds(t_sts.text().unwrap());
+    let ct = (tak.as_str(), tsk.as_str(), Some(ttok.as_str()));
+    assert_eq!(
+        s3("PUT", "/prod/acme/item.txt", b"ok", ct).await.status,
+        200
+    );
+    assert_eq!(
+        s3("PUT", "/prod/shared/doc.txt", b"ok", cadm).await.status,
+        200
+    );
+    // Bucket policy grants tenant-worker access to /prod/shared/* even though identity policy only allows acme/*.
+    assert_eq!(s3("GET", "/prod/shared/doc.txt", b"", ct).await.status, 200);
+    assert_eq!(
+        s3_q(
+            "GET",
+            "/prod",
+            "delimiter=%2F&list-type=2&prefix=acme%2F",
+            b"",
+            ct
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        s3_q(
+            "GET",
+            "/prod",
+            "delimiter=%2F&list-type=2&prefix=beta%2F",
+            b"",
+            ct
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        s3_q("DELETE", "/prod", "policy=", b"", cadm).await.status,
+        204
+    );
+    assert_eq!(s3_q("GET", "/prod", "policy=", b"", cadm).await.status, 404);
+    // Once bucket policy is deleted, /prod/shared/* is denied again!
+    assert_eq!(s3("GET", "/prod/shared/doc.txt", b"", ct).await.status, 403);
 
     // 2. Managed Service Account (GJSA...) -> SigV4 S3 + quarantine + PATCH/DELETE revocation.
     let origin = "http://127.0.0.1:8080";
