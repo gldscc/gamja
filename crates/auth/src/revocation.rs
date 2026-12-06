@@ -165,6 +165,7 @@ impl Authority {
     /// `Ok(false)` on the O(1) no-change hot path (zero lock contention).
     pub fn sync_revocation_epoch(&self) -> Result<bool> {
         let (remote_epoch, _) = load_remote_epoch_raw(self.records.as_ref())?;
+        self.authorizer.record_security_sync();
         let mut local = self.local_revocation_epoch.load(Ordering::Acquire);
         while remote_epoch > local {
             match self.local_revocation_epoch.compare_exchange_weak(
@@ -176,6 +177,7 @@ impl Authority {
                 Ok(_) => {
                     self.sts_cache.invalidate_all();
                     self.invalidate_scim_cache();
+                    self.authorizer.invalidate_cache();
                     return Ok(true);
                 }
                 Err(actual) => local = actual,
@@ -302,13 +304,13 @@ mod tests {
         let admin = console.create_session(Principal::LocalAdmin).await?;
         let alice_session = console
             .create_session(Principal::External {
-                identity: Identity {
+                identity: Box::new(Identity {
                     provider: IdentityProvider::Oidc,
                     issuer: idp.issuer.clone(),
                     subject: "alice".into(),
                     groups: vec!["devs".into()],
                     ..Default::default()
-                },
+                }),
                 role_arn: "oidc:rbac".into(),
             })
             .await?;

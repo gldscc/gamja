@@ -194,7 +194,7 @@ impl Authority {
             let (identity, expires) = self.verify_external(token, None).await?;
             (
                 crate::session::Principal::External {
-                    identity,
+                    identity: Box::new(identity),
                     role_arn: "oidc:webdav".into(),
                 },
                 expires,

@@ -194,6 +194,7 @@ impl Authority {
                 chain_depth: 0,
                 assumed_via_sts: false,
                 caller_principals: Vec::new(),
+                revocation_epoch: None,
             })
             .await?;
 
@@ -270,7 +271,7 @@ mod tests {
         };
         let user_sess = auth
             .create_session(Principal::External {
-                identity: user_id,
+                identity: Box::new(user_id),
                 role_arn: "oidc:rbac".into(),
             })
             .await?;
@@ -474,12 +475,12 @@ mod tests {
 
         let bob = auth
             .create_session(Principal::External {
-                identity: Identity {
+                identity: Box::new(Identity {
                     provider: IdentityProvider::Oidc,
                     issuer: "https://idp.example.test".into(),
                     subject: "bob".into(),
                     ..Identity::default()
-                },
+                }),
                 role_arn: role.into(),
             })
             .await?;

@@ -99,7 +99,7 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
 
 pub(crate) fn valid_role(role: &str) -> bool {
     role.len() <= 256
-        && role.starts_with("arn:aws:iam::")
+        && (role.starts_with("arn:aws:iam::") || role.starts_with("arn:gamja:iam::"))
         && role.contains(":role/")
         && !role.chars().any(char::is_whitespace)
 }

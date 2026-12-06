@@ -1,16 +1,19 @@
 //! SigV4-authenticated STS `AssumeRole` (with role chaining & trust checks) and `GetCallerIdentity`.
 
 use super::{
-    DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, validate_session_name,
+    DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, trust, validate_session_name,
 };
 use crate::{
     Authority,
+    authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
     identity::{Identity, IdentityProvider},
     policy::{Policy, ct_eq, valid_role},
     sigv4::{SigV4Request, SigV4Verifier},
 };
+use contracts::authz::format_assumed_role_user_arn;
 use http::HeaderMap;
 use model::{Error, Result};
+use std::collections::BTreeMap;
 
 const STS_SIGV4_REGION: &str = "us-east-1";
 const STS_SIGV4_CLOCK_SKEW_SECS: u64 = 300;
@@ -18,13 +21,16 @@ const STS_SIGV4_CLOCK_SKEW_SECS: u64 = 300;
 pub const MAX_ROLE_CHAIN_DEPTH: u8 = 2;
 
 /// Input parameters for SigV4-authenticated `sts:AssumeRole`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AssumeRoleRequest<'a> {
     pub role_arn: &'a str,
     pub role_session_name: &'a str,
     pub duration_seconds: Option<u64>,
     pub policy_json: Option<&'a str>,
     pub external_id: Option<&'a str>,
+    pub tags: &'a [(String, String)],
+    pub transitive_tag_keys: &'a [String],
+    pub source_identity: Option<&'a str>,
 }
 
 /// Issued credentials and AWS STS assumed-role identifiers returned by `AssumeRole`.
@@ -70,13 +76,6 @@ impl Authority {
         }
         validate_session_name(params.role_session_name)?;
 
-        let max_ttl = self.config.limits.credential_max_ttl.as_secs().min(3600);
-        let duration_seconds = params.duration_seconds.unwrap_or(max_ttl);
-        if !(900..=3600).contains(&duration_seconds) || duration_seconds > max_ttl {
-            return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name".into(),
-            ));
-        }
         if let Some(policy_json) = params.policy_json {
             Policy::parse_session_policy(policy_json)?;
         }
@@ -93,6 +92,26 @@ impl Authority {
 
         if !caller.allows(contracts::iam_actions::sts::ASSUME_ROLE, params.role_arn)? {
             return Err(Error::Unauthorized);
+        }
+
+        if let Some(role) = self.authz_store.resolve_role_by_arn(params.role_arn)? {
+            return self
+                .assume_role_sigv4_authz(&caller_access_key, &caller, params, now_secs, role)
+                .await;
+        }
+        if !params.tags.is_empty()
+            || !params.transitive_tag_keys.is_empty()
+            || params.source_identity.is_some()
+        {
+            return Err(Error::Unauthorized);
+        }
+
+        let max_ttl = self.config.limits.credential_max_ttl.as_secs().min(3600);
+        let duration_seconds = params.duration_seconds.unwrap_or(max_ttl);
+        if !(900..=3600).contains(&duration_seconds) || duration_seconds > max_ttl {
+            return Err(Error::InvalidArgument(
+                "invalid STS duration or role session name".into(),
+            ));
         }
 
         let mapping = self
@@ -148,11 +167,122 @@ impl Authority {
                 chain_depth: next_depth,
                 assumed_via_sts: true,
                 caller_principals,
+                revocation_epoch: None,
             })
             .await?;
 
         let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
         let assumed_role_arn = build_assumed_role_arn(&mapping.role_arn, params.role_session_name);
+        Ok(AssumedRoleCredentials {
+            credentials,
+            assumed_role_id,
+            assumed_role_arn,
+        })
+    }
+
+    async fn assume_role_sigv4_authz(
+        &self,
+        caller_access_key: &str,
+        caller: &SigningSession,
+        params: AssumeRoleRequest<'_>,
+        now_secs: u64,
+        role: RoleRecord,
+    ) -> Result<AssumedRoleCredentials> {
+        if !role.enabled {
+            return Err(Error::Unauthorized);
+        }
+        let requested = params
+            .duration_seconds
+            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
+        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
+            return Err(Error::InvalidArgument(
+                "invalid STS duration or role session name".into(),
+            ));
+        }
+        let effective_duration = requested.min(role.max_session_secs);
+        let caller_identity = caller.identity.as_deref();
+        let mut inherited_tags = BTreeMap::new();
+        let mut inherited_transitive = Vec::new();
+        if let Some(cid) = caller_identity {
+            for k in &cid.transitive_tag_keys {
+                if let Some(v) = cid.tags.get(k) {
+                    inherited_tags.insert(k.clone(), v.clone());
+                    inherited_transitive.push(k.clone());
+                }
+            }
+        }
+        let merged = trust::validate_and_merge_tags(
+            &inherited_tags,
+            &inherited_transitive,
+            params.tags,
+            params.transitive_tag_keys,
+        )?;
+        let caller_src = caller_identity.and_then(|c| c.source_identity.clone());
+        let final_source_identity = match (caller_src, params.source_identity) {
+            (Some(existing), Some(explicit)) if existing != explicit => {
+                return Err(Error::Unauthorized);
+            }
+            (Some(existing), _) => Some(existing),
+            (None, Some(explicit)) => Some(explicit.to_owned()),
+            (None, None) => None,
+        };
+        let trust_caller = trust::build_sigv4_trust_caller(
+            caller_access_key,
+            caller,
+            final_source_identity.as_deref(),
+            &merged.request,
+        )?;
+        let require_tag_session = !merged.request.is_empty()
+            || !inherited_tags.is_empty()
+            || !params.transitive_tag_keys.is_empty();
+        trust::evaluate_role_trust(
+            &self.authorizer,
+            &role,
+            &trust_caller,
+            &trust::TrustEvalParams {
+                action: contracts::iam_actions::sts::ASSUME_ROLE,
+                role_arn: params.role_arn,
+                now_secs,
+                request_tags: &merged.request,
+                external_id: params.external_id,
+                require_tag_session,
+            },
+        )?;
+
+        let mut next_identity = caller_identity.cloned().unwrap_or_else(|| Identity {
+            provider: IdentityProvider::Local,
+            issuer: "sts".to_owned(),
+            subject: caller.user_id.chars().take(256).collect(),
+            ..Identity::default()
+        });
+        next_identity.tags = merged.merged;
+        next_identity.transitive_tag_keys = merged.transitive;
+        next_identity.source_identity = final_source_identity;
+        next_identity.validate()?;
+
+        let expires = now_secs
+            .checked_add(effective_duration)
+            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
+        let next_depth = caller.chain_depth + 1;
+        let credentials = self
+            .persist_issued_credentials(Issued {
+                identity: next_identity,
+                role_arn: params.role_arn.to_owned(),
+                session_name: params.role_session_name.to_owned(),
+                expires,
+                revoked: false,
+                inline_policy_json: None,
+                session_policy_json: params.policy_json.map(str::to_owned),
+                chain_depth: next_depth,
+                assumed_via_sts: true,
+                caller_principals: vec![caller.caller_arn(), caller_access_key.to_owned()],
+                revocation_epoch: None,
+            })
+            .await?;
+
+        let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
+        let assumed_role_arn =
+            format_assumed_role_user_arn(params.role_arn, params.role_session_name)?;
         Ok(AssumedRoleCredentials {
             credentials,
             assumed_role_id,
@@ -223,7 +353,10 @@ impl Authority {
 }
 
 pub(super) fn parse_role_account_and_name(role_arn: &str) -> (Option<&str>, Option<&str>) {
-    let Some(rest) = role_arn.strip_prefix("arn:aws:iam::") else {
+    let rest = role_arn
+        .strip_prefix("arn:aws:iam::")
+        .or_else(|| role_arn.strip_prefix("arn:gamja:iam::"));
+    let Some(rest) = rest else {
         return (None, None);
     };
     let Some((account, tail)) = rest.split_once(":role/") else {
@@ -235,6 +368,9 @@ pub(super) fn parse_role_account_and_name(role_arn: &str) -> (Option<&str>, Opti
 }
 
 pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> String {
+    if let Ok(arn) = format_assumed_role_user_arn(role_arn, session_name) {
+        return arn;
+    }
     let (account, role_name) = parse_role_account_and_name(role_arn);
     let account = account.unwrap_or(DEFAULT_ACCOUNT_ID);
     let role_name = role_name.unwrap_or("role");
@@ -696,6 +832,7 @@ mod tests {
                     duration_seconds: Some(900),
                     policy_json: Some(narrow),
                     external_id: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -751,7 +888,7 @@ mod tests {
         auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
             secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("sa:{sak}"),
             policy: Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#).unwrap()),
-            session_policy: None, identity: None, chain_depth: 0, role_arn: String::new(),
+            session_policy: None, session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
             account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
         let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";

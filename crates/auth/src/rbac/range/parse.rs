@@ -46,7 +46,7 @@ impl Authority {
             IdentityProvider::Scim => "scim://directory".into(),
             IdentityProvider::Local => "local".into(),
         };
-        let mut identity = Identity {
+        let identity = Identity {
             provider: req.provider,
             issuer,
             subject: if req.subject.trim().is_empty() {
@@ -59,24 +59,8 @@ impl Authority {
             groups: req.groups,
             roles: req.roles,
             claims: Default::default(),
+            ..Default::default()
         };
-        if let Some(s) = &scim {
-            for g in &s.groups {
-                if !identity.groups.contains(g) && identity.groups.len() < 64 {
-                    identity.groups.push(g.clone());
-                }
-            }
-            for r in &s.roles {
-                if !identity.roles.contains(r) && identity.roles.len() < 64 {
-                    identity.roles.push(r.clone());
-                }
-            }
-            if !identity.groups.is_empty() {
-                identity
-                    .claims
-                    .insert("scim_groups".into(), identity.groups.clone());
-            }
-        }
         identity.validate()?;
         let build_range = |policy: Option<&Arc<Policy>>| {
             let bound = policy.map(|p| p.bind(&identity));

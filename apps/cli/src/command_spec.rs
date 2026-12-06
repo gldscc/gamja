@@ -59,6 +59,7 @@ pub enum RemoteCommand {
     Backup,
     Quota,
     Ilm,
+    Authz,
     Branch,
     Mount,
     Rag,
@@ -89,6 +90,7 @@ impl RemoteCommand {
         Self::Backup,
         Self::Quota,
         Self::Ilm,
+        Self::Authz,
         Self::Branch,
         Self::Mount,
         Self::Rag,
@@ -489,6 +491,18 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         dispatch: CommandDispatch::Remote(RemoteCommand::Ask),
     },
     CliCommandSpec {
+        name: "authz",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Manage pure role-only IAM authz policies and explain decisions",
+        usage_lines: &[
+            "authz apply -f <manifest> [--validate] [--dry-run]",
+            "authz explain [--role <arn> | --principal <arn>] --action <act> --resource <arn>",
+        ],
+        subcommands: &["apply", "explain"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Remote(RemoteCommand::Authz),
+    },
+    CliCommandSpec {
         name: "storage",
         category: CommandCategory::OperabilityLifecycle,
         summary: "Run offline pool and block maintenance",
@@ -679,6 +693,7 @@ mod tests {
                 | RemoteCommand::Backup
                 | RemoteCommand::Quota
                 | RemoteCommand::Ilm
+                | RemoteCommand::Authz
                 | RemoteCommand::Branch
                 | RemoteCommand::Mount
                 | RemoteCommand::Rag

@@ -1,6 +1,6 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
-use crate::{Config, ExternalAuthState, cache, oidc, rbac, records, revocation, scim, sts};
+use crate::{Config, ExternalAuthState, authz, cache, oidc, rbac, records, revocation, scim, sts};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
@@ -50,8 +50,11 @@ pub struct Authority {
     pub(crate) records: Arc<dyn StateStore>,
     pub(crate) config: Config,
     pub(crate) rbac_runtime: ArcSwapOption<rbac::Policy>,
-    pub(crate) external_auth: ArcSwap<ExternalAuthState>,
+    pub(crate) external_auth: Arc<ArcSwap<ExternalAuthState>>,
     pub(crate) quarantine: Arc<contracts::QuarantineSet>,
+    pub(crate) authz_store: Arc<authz::AuthzStore>,
+    pub(crate) authorizer: Arc<authz::Authorizer>,
+    pub(crate) last_security_sync_ms: Arc<AtomicU64>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
@@ -65,7 +68,8 @@ pub struct Authority {
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) policy_cache: model::cache::ShardedCache<[u8; 32], Arc<crate::policy::Policy>>,
-    pub(crate) local_revocation_epoch: AtomicU64,
+    pub(crate) local_revocation_epoch: Arc<AtomicU64>,
+    pub(crate) local_authz_epoch: AtomicU64,
     closing: AtomicBool,
 }
 
@@ -75,16 +79,84 @@ impl Authority {
         let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
         let initial = std::mem::take(&mut config.providers.initial_mappings);
+        let bootstrap_file = config.authz.bootstrap_file.take();
         let oidc_client = oidc::Client::new(config.network.allow_insecure_loopback)?;
         let initial_rbac = config.providers.rbac.clone();
         let max_credentials = config.limits.max_credentials;
-        let initial_external_auth = Arc::new(config.providers.to_external_auth_state());
+        let initial_external_auth = Arc::new(ArcSwap::from_pointee(
+            config.providers.to_external_auth_state(),
+        ));
+        let authz_state = config
+            .ports
+            .authz_state
+            .clone()
+            .unwrap_or_else(|| records.clone());
+        let authz_resource_state = config
+            .ports
+            .authz_resource_state
+            .clone()
+            .unwrap_or_else(|| records.clone());
+        let authz_store = Arc::new(authz::AuthzStore::new(
+            authz_state,
+            authz_resource_state,
+            config.authz.quotas,
+        )?);
+        let quarantine = Arc::new(contracts::QuarantineSet::new());
+        let denials = Arc::new(authz::DenialEmitter::new(
+            Duration::from_secs(authz::DEFAULT_DENIAL_EVENT_TTL_SECS),
+            config.ports.authz_denial_sink.clone(),
+        ));
+        let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
+        let local_revocation_epoch = Arc::new(AtomicU64::new(0));
+        let issuer_ext = initial_external_auth.clone();
+        let authorizer = Arc::new(
+            authz::Authorizer::new(
+                authz_store.clone(),
+                quarantine.clone(),
+                denials,
+                config
+                    .authz
+                    .security_max_staleness_secs
+                    .saturating_mul(1_000),
+                config.authz.effective_cache_bytes,
+            )
+            .with_shared_epochs(
+                last_security_sync_ms.clone(),
+                local_revocation_epoch.clone(),
+            )
+            .with_issuer_check(Arc::new(move |issuer| {
+                let norm = issuer.trim_end_matches('/');
+                if matches!(norm, "" | "local" | "scim://directory" | "sts") {
+                    return true;
+                }
+                let ext = issuer_ext.load();
+                if ext.oidc.is_none() && ext.workload_oidc.is_empty() && ext.saml.is_none() {
+                    return true;
+                }
+                let matches_oidc = ext
+                    .oidc
+                    .as_ref()
+                    .is_some_and(|o| o.issuer.trim_end_matches('/') == norm);
+                let matches_workload = ext
+                    .workload_oidc
+                    .iter()
+                    .any(|w| w.enabled && w.issuer.trim_end_matches('/') == norm);
+                let matches_saml = ext
+                    .saml
+                    .as_ref()
+                    .is_some_and(|s| s.core.entity_id.trim_end_matches('/') == norm);
+                matches_oidc || matches_workload || matches_saml
+            })),
+        );
         let this = Arc::new(Self {
             records,
             config,
-            rbac_runtime: ArcSwapOption::new(initial_rbac),
-            external_auth: ArcSwap::new(initial_external_auth),
-            quarantine: Arc::new(contracts::QuarantineSet::new()),
+            rbac_runtime: ArcSwapOption::new(initial_rbac.clone()),
+            external_auth: initial_external_auth,
+            quarantine,
+            authz_store,
+            authorizer,
+            last_security_sync_ms,
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
@@ -102,9 +174,16 @@ impl Authority {
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
             policy_cache: model::cache::ShardedCache::new(POLICY_CACHE_CAPACITY),
-            local_revocation_epoch: AtomicU64::new(0),
+            local_revocation_epoch,
+            local_authz_epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         });
+        let cur_authz_epoch = this.authz_store.epoch()?;
+        this.local_authz_epoch
+            .store(cur_authz_epoch, Ordering::Release);
+        if initial_rbac.is_none() && initial.is_empty() {
+            authz::verify_no_legacy_rbac_keys(this.records.as_ref())?;
+        }
         if let Some(raw) = this
             .load(revocation::AUTH_REVOCATION_EPOCH_KEY.into(), 8)
             .await?
@@ -124,6 +203,9 @@ impl Authority {
         }
         for mapping in initial {
             this.save_mapping_inner(mapping, true).await?;
+        }
+        if let Some(path) = bootstrap_file {
+            authz::bootstrap_from_file(&this.authz_store, &path)?;
         }
         Ok(this)
     }
@@ -258,6 +340,34 @@ impl Authority {
         records: Vec<contracts::security_shield::QuarantinedPrincipal>,
     ) -> Result<()> {
         self.quarantine.replace_list(records)
+    }
+
+    /// Return the pure role-only [`authz::AuthzStore`].
+    pub fn authz_store(&self) -> &Arc<authz::AuthzStore> {
+        &self.authz_store
+    }
+
+    /// Return the unified 4-stage [`authz::Authorizer`].
+    pub fn authorizer(&self) -> &Arc<authz::Authorizer> {
+        &self.authorizer
+    }
+
+    /// Return the last security sync timestamp (epoch milliseconds) observed by this authority.
+    pub fn last_security_sync_ms(&self) -> u64 {
+        self.last_security_sync_ms.load(Ordering::Acquire)
+    }
+
+    /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` cache if changed.
+    pub fn sync_authz_epoch(&self) -> Result<bool> {
+        let remote = self.authz_store.epoch()?;
+        self.authorizer.record_security_sync();
+        let prev = self.local_authz_epoch.swap(remote, Ordering::AcqRel);
+        if remote > prev {
+            self.authorizer.invalidate_cache();
+            self.sts_cache.invalidate_all();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Wait-free check whether `principal_id` is currently quarantined.

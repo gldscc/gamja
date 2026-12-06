@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum Principal {
     LocalAdmin,
     External {
-        identity: Identity,
+        identity: Box<Identity>,
         role_arn: String,
     },
 }
@@ -316,7 +316,7 @@ impl Authority {
         if self.has_rbac() {
             return self
                 .create_session(Principal::External {
-                    identity,
+                    identity: Box::new(identity),
                     role_arn: "oidc:rbac".into(),
                 })
                 .await;
@@ -324,7 +324,7 @@ impl Authority {
         if crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref()) {
             return self
                 .create_session(Principal::External {
-                    identity,
+                    identity: Box::new(identity),
                     role_arn: "oidc:admin_claim".into(),
                 })
                 .await;
@@ -347,7 +347,7 @@ impl Authority {
         if let Some(mapping) = selected {
             return self
                 .create_session(Principal::External {
-                    identity,
+                    identity: Box::new(identity),
                     role_arn: mapping.role_arn,
                 })
                 .await;
@@ -361,7 +361,7 @@ impl Authority {
         {
             return self
                 .create_session(Principal::External {
-                    identity,
+                    identity: Box::new(identity),
                     role_arn: "oidc:registry".into(),
                 })
                 .await;

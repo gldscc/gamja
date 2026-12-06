@@ -277,7 +277,7 @@ impl Authority {
         let (_, session, _) = self.session(cookie).await?;
         Ok(match session.principal {
             Principal::LocalAdmin => None,
-            Principal::External { identity, .. } => Some(identity),
+            Principal::External { identity, .. } => Some(*identity),
         })
     }
     pub(crate) async fn dav_session_principal(
@@ -394,26 +394,11 @@ fn enrich_identity_with_scim(
 ) -> Identity {
     let mut effective = identity.clone();
     if let Some(s) = scim {
-        for g in &s.groups {
-            if !effective.groups.contains(g) && effective.groups.len() < 64 {
-                effective.groups.push(g.clone());
-            }
-        }
-        for r in &s.roles {
-            if !effective.roles.contains(r) && effective.roles.len() < 64 {
-                effective.roles.push(r.clone());
-            }
-        }
         if effective.display_name.is_none() {
             effective.display_name = s.display_name.clone();
         }
         if effective.email.is_none() {
             effective.email = s.email.clone();
-        }
-        if !effective.groups.is_empty() {
-            effective
-                .claims
-                .insert("scim_groups".into(), effective.groups.clone());
         }
     }
     effective

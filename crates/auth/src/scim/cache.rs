@@ -36,7 +36,6 @@ pub(crate) struct CachedScimDirectory {
     by_external_id: HashMap<String, usize>,
     by_user_name: HashMap<String, usize>,
     by_email: HashMap<String, usize>,
-    effective_groups: Vec<Vec<String>>,
     active_token_hashes: Vec<String>,
 }
 
@@ -55,27 +54,15 @@ impl CachedScimDirectory {
     pub(crate) fn build(
         epoch: u64,
         users: Vec<ScimUserRecord>,
-        groups: &[ScimGroupRecord],
+        _groups: &[ScimGroupRecord],
         active_token_hashes: Vec<String>,
     ) -> Self {
         let len = users.len();
-        let mut member_to_groups: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (group_idx, grp) in groups.iter().enumerate() {
-            for member in &grp.members {
-                member_to_groups
-                    .entry(member.value.as_str())
-                    .or_default()
-                    .push(group_idx);
-            }
-        }
-
         let mut arc_users = Vec::with_capacity(len);
         let mut by_id = HashMap::with_capacity(len);
         let mut by_external_id = HashMap::with_capacity(len);
         let mut by_user_name = HashMap::with_capacity(len);
         let mut by_email = HashMap::with_capacity(len);
-        let mut effective_groups = Vec::with_capacity(len);
-        let mut matched_group_indices = Vec::new();
 
         for (idx, user) in users.into_iter().enumerate() {
             by_id.entry(user.id.clone()).or_insert(idx);
@@ -86,27 +73,6 @@ impl CachedScimDirectory {
             if let Some(email) = &user.email {
                 by_email.entry(email.clone()).or_insert(idx);
             }
-
-            matched_group_indices.clear();
-            if let Some(indices) = member_to_groups.get(user.id.as_str()) {
-                matched_group_indices.extend_from_slice(indices);
-            }
-            if user.user_name != user.id
-                && let Some(indices) = member_to_groups.get(user.user_name.as_str())
-            {
-                matched_group_indices.extend_from_slice(indices);
-            }
-            matched_group_indices.sort_unstable();
-            matched_group_indices.dedup();
-
-            let mut eff = user.groups.clone();
-            for &group_idx in &matched_group_indices {
-                let display_name = &groups[group_idx].display_name;
-                if !eff.contains(display_name) {
-                    eff.push(display_name.clone());
-                }
-            }
-            effective_groups.push(eff);
             arc_users.push(Arc::new(user));
         }
 
@@ -118,7 +84,6 @@ impl CachedScimDirectory {
             by_external_id,
             by_user_name,
             by_email,
-            effective_groups,
             active_token_hashes,
         }
     }
@@ -158,13 +123,15 @@ impl CachedScimDirectory {
 
     fn enrichment_at(&self, idx: usize) -> ScimEnrichment {
         let user = &self.users[idx];
+        // WP2 role-only model: SCIM provisioning is strictly an active/inactive kill-switch
+        // and user metadata record; SCIM groups/roles never enrich RBAC permissions.
         ScimEnrichment {
             user_id: user.id.clone(),
             active: user.active,
             display_name: user.display_name.clone(),
             email: user.email.clone(),
-            groups: self.effective_groups[idx].clone(),
-            roles: user.roles.clone(),
+            groups: Vec::new(),
+            roles: Vec::new(),
         }
     }
 
@@ -500,8 +467,8 @@ mod tests {
             let enriched = console.scim_enrichment(&id).await?.unwrap();
             assert!(enriched.active);
             assert_eq!(enriched.user_id, alice_id);
-            assert_eq!(enriched.groups, vec!["direct-grp", "engineering"]);
-            assert_eq!(enriched.roles, vec!["analyst"]);
+            assert!(enriched.groups.is_empty());
+            assert!(enriched.roles.is_empty());
 
             console.verify_scim_bearer(Some(&bearer_header)).await?;
         }
@@ -523,7 +490,7 @@ mod tests {
                 .await?
                 .unwrap();
             assert!(enriched.active);
-            assert_eq!(enriched.groups, vec!["direct-grp", "engineering"]);
+            assert!(enriched.groups.is_empty());
             gateway.verify_scim_bearer(Some(&bearer_header)).await?;
         }
         assert_eq!(store.scim_list_count(), 3);
@@ -547,14 +514,14 @@ mod tests {
             .scim_enrichment(&identity_for("alice", None))
             .await?
             .unwrap();
-        assert_eq!(local_after_grp.groups, vec!["direct-grp", "platform-eng"]);
+        assert!(local_after_grp.groups.is_empty());
 
         assert!(gateway.sync_revocation_epoch()?);
         let remote_after_grp = gateway
             .scim_enrichment(&identity_for("alice", None))
             .await?
             .unwrap();
-        assert_eq!(remote_after_grp.groups, vec!["direct-grp", "platform-eng"]);
+        assert!(remote_after_grp.groups.is_empty());
 
         // 3. User deactivation immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
         console
@@ -719,8 +686,9 @@ mod tests {
         // external_id takes precedence over user_name.
         let by_ext = dir.enrichment(&identity_for("sub-ext", None)).unwrap();
         assert_eq!(by_ext.user_id, "usr_1");
-        // Deduplicates "direct" and preserves group order ["direct", "alpha", "beta"].
-        assert_eq!(by_ext.groups, vec!["direct", "alpha", "beta"]);
+        // SCIM group enrichment is disabled in the role-only authz model.
+        assert!(by_ext.groups.is_empty());
+        assert!(by_ext.roles.is_empty());
         // Falls back to user_name and email.
         assert_eq!(
             dir.enrichment(&identity_for("u1-name", None))
