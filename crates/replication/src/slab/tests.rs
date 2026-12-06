@@ -1,0 +1,486 @@
+use super::*;
+use crate::slab::cas::CasState;
+use contracts::{
+    replication::ReplicaId,
+    slab::{ContentId, SlabCodec, SlabId, SlabPort},
+};
+use model::{
+    Error, Result,
+    binary::{assert_codec_contract, assert_rejects_legacy_json},
+};
+use placement::replication::ReplicaTarget;
+use std::{
+    fs::OpenOptions,
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+use tempfile::TempDir;
+use volume::Limits;
+
+fn make_target(idx: u8, primary_affinity: u8, unhealthy: bool) -> ReplicaTarget {
+    let mut id = [0u8; 16];
+    id[15] = idx;
+    ReplicaTarget {
+        replica: ReplicaId(id),
+        pool: format!("{:032x}", idx as u128),
+        node: format!("node-{idx:02}"),
+        zone: Some(format!("zone-{}", idx % 3)),
+        rack: Some(format!("rack-{}", idx % 4)),
+        backing_devices: vec![format!("nvme-{idx:02}")],
+        capacity_bytes: 100 * 1024 * 1024 * 1024,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity,
+        draining: false,
+        unhealthy,
+    }
+}
+
+fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
+    let mut s = seed.max(1);
+    (0..len)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect()
+}
+
+fn structured_payload(len: usize, tag: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut seq = 0u64;
+    while out.len() < len {
+        out.extend_from_slice(b"GAMJA-SLAB-RECORD-");
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(b"-PAYLOAD-PADDING-0123456789ABCDEF;");
+        seq += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn open_test_fabric(
+    dir: &TempDir,
+    targets: Vec<ReplicaTarget>,
+    cache_bytes: usize,
+    with_volume: bool,
+) -> Result<(SlabFabric, Arc<LocalSlabTransport>)> {
+    let transport = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let mut cfg = SlabFabricConfig::new(targets);
+    cfg.cache_budget_bytes = cache_bytes;
+    if with_volume {
+        let store = crate::test_support::create_store(
+            dir.path(),
+            "vol.img",
+            16 << 20,
+            Limits::for_memory_budget(8 << 20)?,
+        )?;
+        cfg.volume_store = Some(store);
+    }
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn SlabShardTransport>)?;
+    Ok((fabric, transport))
+}
+
+#[test]
+fn slab_segment_and_stripe_headers_satisfy_codec_contract() {
+    let seg = SlabSegmentHeader {
+        version: SlabSegmentHeader::VERSION,
+        slab_id: SlabId(42),
+        shard_index: 2,
+        profile: SlabErasureProfile::RS_2_1,
+        epoch: 7,
+        created_at_ms: 1_700_000_000_000,
+    };
+    assert_codec_contract(&seg, SlabSegmentHeader::encode, SlabSegmentHeader::decode);
+    assert_rejects_legacy_json(SlabSegmentHeader::decode);
+
+    let stripe = SlabStripeHeader {
+        version: SlabStripeHeader::VERSION,
+        slab_id: SlabId(42),
+        stripe_index: 3,
+        logical_offset: 65_536 * 3,
+        payload_bytes: 54_321,
+        padded_stripe_bytes: 65_536,
+        shard_bytes: 32_768,
+        profile: SlabErasureProfile::RS_2_1,
+        payload_digest: *blake3::hash(b"stripe-sample").as_bytes(),
+    };
+    assert_codec_contract(&stripe, SlabStripeHeader::encode, SlabStripeHeader::decode);
+    assert_rejects_legacy_json(SlabStripeHeader::decode);
+}
+
+#[test]
+fn fastcdc_shift_resistant_dedup_and_zero_extent_work() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![
+        make_target(1, 100, false),
+        make_target(2, 50, false),
+        make_target(3, 50, false),
+    ];
+    let (fabric, _) = open_test_fabric(&dir, targets, 4 << 20, false)?;
+
+    // 1. All-zero chunk -> ZERO_EXTENT (0 stored bytes).
+    let zeros = vec![0u8; 64 * 1024];
+    let zptr = fabric.put_chunk(&zeros)?;
+    assert_eq!(zptr.codec, SlabCodec::Zero);
+    assert_eq!(zptr.stored_len, 0);
+    assert_eq!(zptr.slab_id, SlabId::ZERO);
+    assert_eq!(fabric.get_extent(&zptr)?.as_ref(), zeros.as_slice());
+
+    // 2. FastCDC shift-resistant dedup: insert 4 KiB prefix -> tail chunks hit CAS dedup!
+    let base = pseudo_random(0xCAFE_BABE, 512 * 1024);
+    let base_ptrs = fabric.put_stream_fastcdc(&mut Cursor::new(&base))?;
+    assert!(base_ptrs.len() >= 4);
+
+    let mut shifted = vec![0x7Eu8; 4096];
+    shifted.extend_from_slice(&base);
+    let dedup_before = fabric.stats().cas_dedup_hits;
+    let shifted_ptrs = fabric.put_stream_fastcdc(&mut Cursor::new(&shifted))?;
+    let dedup_after = fabric.stats().cas_dedup_hits;
+
+    assert!(
+        dedup_after > dedup_before,
+        "expected shift-resistant FastCDC tail chunks to hit CAS dedup"
+    );
+    let reassembled = fabric.get_extents_parallel(&shifted_ptrs)?;
+    let mut flat = Vec::with_capacity(shifted.len());
+    for part in reassembled {
+        flat.extend_from_slice(&part);
+    }
+    assert_eq!(flat, shifted);
+    Ok(())
+}
+
+#[test]
+fn depth_1_super_feature_zstd_delta_and_no_depth_2_chaining() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false)];
+    let (fabric, _) = open_test_fabric(&dir, targets, 4 << 20, false)?;
+
+    // Create a base chunk with rich dictionary content (>64 KiB pseudo-random mixed with repeating templates)
+    // so standalone Zstd is substantial (~30+ KiB) while delta vs base compresses >4x smaller!
+    let mut base = pseudo_random(0xDEAD_BEEF_1234, 64 * 1024);
+    // Keep it non-zero and high enough standalone Zstd size so delta achieves >= 4x shrinkage.
+    let base_ptr = fabric.put_chunk(&base)?;
+    assert!(matches!(base_ptr.codec, SlabCodec::Raw | SlabCodec::Zstd));
+
+    // Mutate only 256 bytes in the middle -> same Super-Features hit ClockCache!
+    let mut child1 = base.clone();
+    for b in &mut child1[32_000..32_256] {
+        *b ^= 0x3C;
+    }
+    let child1_ptr = fabric.put_chunk(&child1)?;
+    assert_eq!(
+        child1_ptr.codec,
+        SlabCodec::ZstdDeltaDepth1,
+        "expected Depth-1 Super-Feature Zstd dictionary delta"
+    );
+    let delta_base = child1_ptr.delta_base.expect("delta_base must be set");
+    assert_eq!(delta_base.content_id, base_ptr.content_id);
+    assert!(child1_ptr.try_as_delta_base().is_none());
+    assert_eq!(fabric.get_extent(&child1_ptr)?.as_ref(), child1.as_slice());
+
+    // Mutate another small region -> even if delta applies, base MUST remain Depth-0 (never Depth-2!).
+    let mut child2 = child1.clone();
+    for b in &mut child2[10_000..10_128] {
+        *b ^= 0x55;
+    }
+    let child2_ptr = fabric.put_chunk(&child2)?;
+    if let Some(b2) = child2_ptr.delta_base {
+        assert_ne!(b2.content_id, child1_ptr.content_id);
+        assert_eq!(b2.content_id, base_ptr.content_id);
+    }
+    assert_eq!(fabric.get_extent(&child2_ptr)?.as_ref(), child2.as_slice());
+    let _ = &mut base;
+    Ok(())
+}
+
+#[test]
+fn epoch_pinned_live_to_draining_prevents_gc_dedup_resurrection() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false)];
+    let (fabric, _) = open_test_fabric(&dir, targets, 4 << 20, false)?;
+
+    let chunk = structured_payload(32 * 1024, b"epoch-race");
+    let ptr1 = fabric.put_chunk(&chunk)?;
+    let epoch_before = fabric.cas_index().epoch();
+
+    // Simulate GC beginning to drain ptr1.slab_id.
+    let _ = fabric.cas_index().begin_drain_slab(ptr1.slab_id);
+    let (state, epoch_after, _) = fabric
+        .cas_index()
+        .inspect_entry(ptr1.content_id)
+        .expect("draining entry remains visible as Draining");
+    assert_eq!(state, CasState::Draining);
+    assert!(epoch_after > epoch_before);
+
+    // Concurrent dedup probe MUST NOT return the draining ExtentPtr!
+    assert!(
+        fabric
+            .cas_index()
+            .lookup_live_and_pin(ptr1.content_id)
+            .is_none(),
+        "Draining CAS entry must never satisfy dedup hits"
+    );
+
+    // Rotate active slab to a fresh slab and re-write identical payload -> must allocate new slab!
+    let _ = fabric.seal_active_slab()?;
+    let ptr2 = fabric.put_chunk(&chunk)?;
+    assert_ne!(ptr2.slab_id, ptr1.slab_id);
+    assert_eq!(fabric.get_extent(&ptr2)?.as_ref(), chunk.as_slice());
+    Ok(())
+}
+
+#[test]
+fn adaptive_topology_primary_affinity_degraded_write_and_ec_repair() -> Result<()> {
+    let dir = TempDir::new()?;
+    // 3-node cluster with node-02 having highest primary_affinity.
+    let t1 = make_target(1, 50, false);
+    let t2 = make_target(2, 100, false);
+    let t3 = make_target(3, 50, false);
+    let primary_rep = t2.replica;
+    let (fabric, transport) =
+        open_test_fabric(&dir, vec![t1.clone(), t2.clone(), t3.clone()], 0, false)?;
+
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_2_1);
+
+    // Write structured chunks -> RS(2, 1) with Shard 0 pinned to primary_rep (node-02).
+    let data = structured_payload(80 * 1024, b"rs-2-1-test");
+    let ptrs = fabric.put_aligned_frame(&data, ALIGNED_FRAME_64K)?;
+    let loc = fabric
+        .slab_location(ptrs[0].slab_id)
+        .expect("slab location recorded");
+    assert_eq!(loc.primary_shard_0_replica, primary_rep.0);
+    assert_eq!(loc.primary_shard_0_node, "node-02");
+
+    // Corrupt systematic Shard 0 on disk at the start of the stripe payload (silent bit-rot!)
+    // -> hedged RS(2,1) repair must recover!
+    let shard0_path = transport.shard_path(ReplicaId(loc.shards[0].replica_id), ptrs[0].slab_id, 0);
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&shard0_path)?;
+        let len = f.metadata()?.len();
+        let stripe_start = len.saturating_sub(4096);
+        f.seek(SeekFrom::Start(stripe_start))?;
+        let mut buf = [0u8; 64];
+        f.read_exact(&mut buf)?;
+        for b in &mut buf {
+            *b ^= 0xFF;
+        }
+        f.seek(SeekFrom::Start(stripe_start))?;
+        f.write_all(&buf)?;
+        f.flush()?;
+    }
+
+    let recovered = fabric.get_extents_parallel(&ptrs)?;
+    let mut joined = Vec::new();
+    for r in recovered {
+        joined.extend_from_slice(&r);
+    }
+    assert_eq!(joined, data);
+    assert!(fabric.stats().reads.hedged_ec_repairs >= 1);
+
+    // Now mark node-03 unhealthy (2/3 nodes healthy during rolling restart):
+    // Auto-degrades to RS(1, 1) (q = 2/2) for zero write downtime!
+    let mut t3_down = t3;
+    t3_down.unhealthy = true;
+    fabric.update_targets(vec![t1, t2, t3_down], None)?;
+    assert_eq!(fabric.current_profile()?, SlabErasureProfile::RS_1_1);
+    let during_restart = structured_payload(16 * 1024, b"rolling-restart");
+    let degraded_ptr = fabric.put_chunk(&during_restart)?;
+    assert_eq!(
+        fabric.get_extent(&degraded_ptr)?.as_ref(),
+        during_restart.as_slice()
+    );
+
+    // Delete BOTH shards of degraded_ptr (beyond parity tolerance) -> must fail closed with Error!
+    let degraded_loc = fabric.slab_location(degraded_ptr.slab_id).unwrap();
+    for s in &degraded_loc.shards {
+        transport.delete_slab_shard(
+            ReplicaId(s.replica_id),
+            degraded_ptr.slab_id,
+            s.shard_index,
+        )?;
+    }
+    assert!(fabric.get_extent(&degraded_ptr).is_err());
+    Ok(())
+}
+
+#[test]
+fn lrc_12_2_2_and_rs_4_2_repair_with_straggler_quorum() -> Result<()> {
+    // 6-node RS(4, 2) with f=1 (q=5) and 16-node LRC(12, 2, 2) with f=2 (q=14).
+    let dir6 = TempDir::new()?;
+    let targets6: Vec<ReplicaTarget> = (1..=6).map(|i| make_target(i, 100 - i, false)).collect();
+    let (fabric6, transport6) = open_test_fabric(&dir6, targets6, 0, false)?;
+    assert_eq!(fabric6.current_profile()?, SlabErasureProfile::RS_4_2);
+    let payload6 = structured_payload(64 * 1024, b"rs-4-2");
+    let ptr6 = fabric6.put_chunk(&payload6)?;
+    let loc6 = fabric6.slab_location(ptr6.slab_id).unwrap();
+    // Delete 2 shards (tolerates 2 shard losses!)
+    transport6.delete_slab_shard(ReplicaId(loc6.shards[0].replica_id), ptr6.slab_id, 0)?;
+    transport6.delete_slab_shard(ReplicaId(loc6.shards[1].replica_id), ptr6.slab_id, 1)?;
+    assert_eq!(fabric6.get_extent(&ptr6)?.as_ref(), payload6.as_slice());
+
+    let dir16 = TempDir::new()?;
+    let targets16: Vec<ReplicaTarget> = (1..=16).map(|i| make_target(i, 100 - i, false)).collect();
+    let (fabric16, transport16) = open_test_fabric(&dir16, targets16, 0, false)?;
+    assert_eq!(fabric16.current_profile()?, SlabErasureProfile::LRC_12_2_2);
+    let payload16 = structured_payload(128 * 1024, b"lrc-12-2-2");
+    let ptr16 = fabric16.put_chunk(&payload16)?;
+    let loc16 = fabric16.slab_location(ptr16.slab_id).unwrap();
+    // Delete 3 shards (LRC(12,2,2) tolerates up to r+1 = 3 losses across local/global groups)
+    transport16.delete_slab_shard(ReplicaId(loc16.shards[0].replica_id), ptr16.slab_id, 0)?;
+    transport16.delete_slab_shard(ReplicaId(loc16.shards[6].replica_id), ptr16.slab_id, 6)?;
+    transport16.delete_slab_shard(ReplicaId(loc16.shards[12].replica_id), ptr16.slab_id, 12)?;
+    assert_eq!(fabric16.get_extent(&ptr16)?.as_ref(), payload16.as_slice());
+    assert!(fabric16.stats().reads.hedged_ec_repairs >= 1);
+
+    // Straggler write quorum q = k + f (RS(4,2) with f=1 => q=5):
+    // Inject a write failure on 1 non-primary shard; write MUST still succeed at 5/6 acks!
+    struct OneFailingShardTransport {
+        inner: Arc<LocalSlabTransport>,
+        fail_replica: ReplicaId,
+    }
+    impl SlabShardTransport for OneFailingShardTransport {
+        fn ensure_segment_header(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            header: &[u8],
+        ) -> Result<()> {
+            if replica == self.fail_replica {
+                return Err(Error::OutcomeUnknown("simulated straggler node".into()));
+            }
+            self.inner
+                .ensure_segment_header(replica, slab_id, shard_index, header)
+        }
+        fn append_shard_stripe(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            data: &[u8],
+        ) -> Result<u64> {
+            self.inner
+                .append_shard_stripe(replica, slab_id, shard_index, data)
+        }
+        fn read_shard_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>> {
+            self.inner
+                .read_shard_range(replica, slab_id, shard_index, offset, len)
+        }
+        fn delete_slab_shard(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+        ) -> Result<()> {
+            self.inner.delete_slab_shard(replica, slab_id, shard_index)
+        }
+    }
+
+    let dir_strag = TempDir::new()?;
+    let targets_s: Vec<ReplicaTarget> = (1..=6).map(|i| make_target(i, 100 - i, false)).collect();
+    let local_s = Arc::new(LocalSlabTransport::open(dir_strag.path().join("slabs"))?);
+    let fail_target = targets_s[3].replica;
+    let strag_transport = Arc::new(OneFailingShardTransport {
+        inner: Arc::clone(&local_s),
+        fail_replica: fail_target,
+    });
+    let mut cfg_s = SlabFabricConfig::new(targets_s);
+    cfg_s.cache_budget_bytes = 0;
+    let fabric_s = SlabFabric::new(cfg_s, strag_transport)?;
+    let strag_payload = structured_payload(64 * 1024, b"straggler-q-5-of-6");
+    let strag_ptr = fabric_s.put_chunk(&strag_payload)?;
+    assert_eq!(
+        fabric_s.get_extent(&strag_ptr)?.as_ref(),
+        strag_payload.as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_fifo_bounded_memory_scan_resistance_and_compaction() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false)];
+    // Small 192 KiB cache budget backed by volume::Store.
+    let (fabric, transport) = open_test_fabric(&dir, targets, 192 * 1024, true)?;
+
+    // Write 4 incompressible 64 KiB frames (no Zstd shrinkage -> 64 KiB each).
+    let chunks: Vec<Vec<u8>> = (1..=4)
+        .map(|i| pseudo_random(1000 + i, 64 * 1024))
+        .collect();
+    let mut ptrs = Vec::new();
+    for c in &chunks {
+        let p = fabric.put_chunk(c)?;
+        assert_eq!(p.codec, SlabCodec::Raw);
+        ptrs.push(p);
+    }
+
+    // Warm chunk 0 twice so S3-FIFO promotes it on eviction pressure, then scan chunks 1..=3.
+    assert_eq!(fabric.get_extent(&ptrs[0])?.as_ref(), chunks[0].as_slice());
+    assert_eq!(fabric.get_extent(&ptrs[0])?.as_ref(), chunks[0].as_slice());
+    for i in 1..=3 {
+        assert_eq!(fabric.get_extent(&ptrs[i])?.as_ref(), chunks[i].as_slice());
+    }
+    assert!(fabric.read_cache().stats().used_bytes <= 192 * 1024);
+    assert!(fabric.read_cache().stats().promotions >= 1);
+    let hits_before = fabric.read_cache().stats().hits;
+    assert_eq!(fabric.get_extent(&ptrs[0])?.as_ref(), chunks[0].as_slice());
+    assert_eq!(fabric.read_cache().stats().hits, hits_before + 1);
+
+    // Compaction bypass read must NOT pollute S3-FIFO.
+    let bypassed_before = fabric.read_cache().stats().bypassed;
+    let _ = fabric.get_extent_bypass_cache(&ptrs[2])?;
+    assert_eq!(fabric.read_cache().stats().bypassed, bypassed_before + 1);
+
+    // Release 3 out of 4 chunks (< 50% live!) and compact eligible slabs.
+    for p in &ptrs[0..3] {
+        fabric.release_extent(p)?;
+    }
+    let old_slab = ptrs[3].slab_id;
+    let report = fabric.compact_eligible_slabs()?;
+    assert_eq!(report.compacted_slabs, 1);
+    assert_eq!(report.relocated_extents, 1);
+    assert!(report.reclaimed_bytes > 0);
+
+    // Old slab file was deleted, while surviving chunk 3 was relocated and remains readable from disk!
+    assert!(
+        !transport
+            .shard_path(make_target(1, 100, false).replica, old_slab, 0)
+            .exists()
+    );
+    fabric.read_cache().clear();
+    assert_eq!(fabric.get_extent(&ptrs[3])?.as_ref(), chunks[3].as_slice());
+    Ok(())
+}
+
+#[test]
+fn blake3_verification_rejects_corrupt_extent_content_id() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false)];
+    let (fabric, _) = open_test_fabric(&dir, targets, 0, false)?;
+
+    let payload = b"integrity-check-payload".repeat(512);
+    let mut ptr = fabric.put_chunk(&payload)?;
+    // Tamper expected ContentId in ExtentPtr (single-replica cannot repair against fake ContentId)
+    ptr.content_id = ContentId([0xAA; 32]);
+    let err = fabric.get_extent(&ptr).unwrap_err();
+    assert!(matches!(err, Error::Corruption(_)));
+    Ok(())
+}

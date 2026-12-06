@@ -96,6 +96,8 @@ define_magics! {
     TableWire => b"GJTB01",
     /// Table KV Tier 1 approval mutation tag (`crates/contracts/src/table/mod.rs`).
     TableKvMutation => b"TKV1",
+    /// SlabFabric inline content-addressed extent pointer (`crates/contracts/src/slab.rs`).
+    SlabExtentPtr => b"GSX1",
 
     // --- Branch & Objects (crates/branch, crates/objects) ---
     /// Branch reference sealed binary frame (`crates/branch/src/codec.rs`).
@@ -128,6 +130,10 @@ define_magics! {
     ReplicationManifest => b"RSM1",
     /// Replication pending shard-delete sealed frame (`crates/replication/src/state/mod.rs`).
     ReplicationPendingDelete => b"RPD1",
+    /// SlabFabric 64 MiB shard slab segment file header (`crates/replication/src/slab/format.rs`).
+    SlabSegmentHeader => b"GJSLAB01",
+    /// SlabFabric 64 KiB stripe header (`crates/replication/src/slab/format.rs`).
+    SlabStripeHeader => b"GJSTRP01",
 
     // --- Table engine (crates/table) ---
     /// Table manifest record (`crates/table/src/engine/codec/meta.rs`).
@@ -329,7 +335,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 85);
+        assert_eq!(Magic::ALL.len(), 88);
     }
 
     #[test]
