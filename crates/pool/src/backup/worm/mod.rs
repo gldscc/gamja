@@ -398,29 +398,25 @@ impl WormLockStore {
             .max_write_operations
             .saturating_sub(2)
             .clamp(1, SCAN_PAGE);
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let snap = self.storage.snapshot()?;
-            if !snap.may_contain_prefix(prefix) {
-                break;
-            }
-            let page = snap.scan_prefix(prefix, cursor.as_deref(), batch_limit)?;
-            if page.entries.is_empty() {
-                break;
-            }
+        if !self.storage.snapshot()?.may_contain_prefix(prefix) {
+            return Ok(());
+        }
+        let mut pages = crate::PageCursorIter::from_fetcher(
+            prefix,
+            batch_limit,
+            |after: Option<&[u8]>, limit: usize| {
+                self.storage.snapshot()?.scan_prefix(prefix, after, limit)
+            },
+        );
+        while let Some(page) = pages.next_page()? {
             let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
-            if let Some(last) = keys_to_del.last() {
-                cursor = Some(last.clone());
-            }
+            drop(page);
             self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
                 for key in &keys_to_del {
                     tx.delete(key)?;
                 }
                 Ok(())
             })?;
-            if page.next_cursor.is_none() {
-                break;
-            }
         }
         Ok(())
     }

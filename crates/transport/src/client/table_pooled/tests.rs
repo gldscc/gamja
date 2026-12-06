@@ -1220,3 +1220,75 @@ fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<
     assert!(!first_conn.shares_connection(&rebuilt_conn));
     Ok(())
 }
+
+#[test]
+fn with_partition_moved_retry_respects_bound_and_never_retries_outcome_unknown() {
+    let refreshes = AtomicUsize::new(0);
+    let attempts = AtomicUsize::new(0);
+    let res = PooledTableClient::with_partition_moved_retry(
+        2,
+        0usize,
+        || {
+            let n = refreshes.fetch_add(1, Ordering::AcqRel) + 1;
+            Ok(n)
+        },
+        |&state, attempt| {
+            attempts.fetch_add(1, Ordering::AcqRel);
+            if attempt < 2 {
+                Err(contracts::table::partition_out_of_split_range(
+                    TableId(1),
+                    1,
+                ))
+            } else {
+                Ok(state)
+            }
+        },
+    )
+    .expect("should succeed within retry bound");
+    assert_eq!(res, 2);
+    assert_eq!(refreshes.load(Ordering::Acquire), 2);
+    assert_eq!(attempts.load(Ordering::Acquire), 3);
+
+    // Exhausting retry bound returns PartitionMoved after exactly `max_retries` refreshes.
+    let bounded_refreshes = AtomicUsize::new(0);
+    let bounded_attempts = AtomicUsize::new(0);
+    let bounded_err = PooledTableClient::with_partition_moved_retry(
+        1,
+        (),
+        || {
+            bounded_refreshes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        },
+        |(), _| -> Result<()> {
+            bounded_attempts.fetch_add(1, Ordering::AcqRel);
+            Err(contracts::table::partition_out_of_split_range(
+                TableId(1),
+                2,
+            ))
+        },
+    )
+    .expect_err("persistent PartitionMoved must stop at retry bound");
+    assert!(contracts::table::is_partition_moved_error(&bounded_err));
+    assert_eq!(bounded_refreshes.load(Ordering::Acquire), 1);
+    assert_eq!(bounded_attempts.load(Ordering::Acquire), 2);
+
+    // OutcomeUnknown must NEVER trigger directory refresh or retry.
+    let unk_refreshes = AtomicUsize::new(0);
+    let unk_attempts = AtomicUsize::new(0);
+    let unk_err = PooledTableClient::with_partition_moved_retry(
+        3,
+        (),
+        || {
+            unk_refreshes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        },
+        |(), _| -> Result<()> {
+            unk_attempts.fetch_add(1, Ordering::AcqRel);
+            Err(Error::outcome_unknown("ambiguous mutation outcome"))
+        },
+    )
+    .expect_err("OutcomeUnknown must fail closed without retry");
+    assert!(matches!(unk_err, Error::OutcomeUnknown(_)));
+    assert_eq!(unk_refreshes.load(Ordering::Acquire), 0);
+    assert_eq!(unk_attempts.load(Ordering::Acquire), 1);
+}

@@ -8,10 +8,6 @@ use self::controller_bootstrap::{
 };
 use super::{
     admin::AgentAdminService,
-    maintenance::ActiveMaintenanceTracker,
-    quota::AgentQuotaRuntime,
-    shield::AgentShieldRuntime,
-    telemetry::AgentTelemetryEngine,
     tree::{HeartbeatTarget, TreeSyncState},
 };
 use crate::{
@@ -20,14 +16,13 @@ use crate::{
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
 };
 use contracts::{
-    agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest},
+    agent::{AgentAdmin, NodeState},
     containers::{Directory, Kind as ContainerKind},
     controller::{HeartbeatReply, WatchTopologyDeltaRequest},
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, Result};
 use pki::now_ms;
-use pool::BitRotScrubber;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{ControllerClient, control::GroupPromotionResult, control::PromotionAuditRequest};
 
@@ -246,74 +241,13 @@ pub(super) fn maintenance_loop(
     }
 }
 
-pub(super) fn online_gc_loop(
-    engine: Arc<pool::gc::OnlineGcEngine>,
-    maintenance: Arc<ActiveMaintenanceTracker>,
-    signal: ShutdownSignal,
-    interval: Duration,
-    _lease: volume::budget::MemoryLease,
-) {
-    while signal.wait_interval(interval) {
-        let _guard = maintenance.enter(MaintenanceKind::OnlineGc);
-        if let Err(err) = engine.try_run_once(OnlineGcRequest::default()) {
-            model::log::warn(
-                "gamja-agent",
-                "background online GC sweep skipped",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
-    }
-}
-
-pub(super) fn scrubber_loop(
-    scrubber: Arc<BitRotScrubber>,
-    replication: Option<Arc<ReplicationCluster>>,
-    maintenance: Arc<ActiveMaintenanceTracker>,
-    signal: ShutdownSignal,
-    interval: Duration,
-    _lease: volume::budget::MemoryLease,
-) {
-    while signal.wait_interval(interval) {
-        let _guard = maintenance.enter(MaintenanceKind::Scrub);
-        let res = if let Some(repl) = &replication {
-            let stores = repl.shard_store_map();
-            scrubber.scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
-        } else {
-            scrubber.scrub_once(None, None)
-        };
-        if let Err(err) = res {
-            model::log::warn(
-                "gamja-agent",
-                "background P2 bit-rot scrub tick skipped",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
-    }
-}
-
-pub(super) fn telemetry_loop(
-    engine: Arc<AgentTelemetryEngine>,
-    signal: ShutdownSignal,
-    interval: Duration,
-) {
-    while signal.wait_interval(interval) {
-        if let Err(err) = engine.sample_once() {
-            model::log::warn(
-                "gamja-agent",
-                "background P2 telemetry sampling skipped",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
-    }
-}
-
 pub(super) struct ControllerLoopContext<'a> {
     pub(super) controller: ControllerClient,
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
-    pub(super) quota: &'a Arc<AgentQuotaRuntime>,
-    pub(super) shield: &'a Arc<AgentShieldRuntime>,
+    pub(super) quota: &'a Arc<super::quota::AgentQuotaRuntime>,
+    pub(super) shield: &'a Arc<super::shield::AgentShieldRuntime>,
     pub(super) ilm: &'a Arc<AgentIlmRuntime>,
     pub(super) snapshot_scheduler: &'a Arc<AgentSnapshotRuntime>,
     pub(super) workers: &'a TaskSupervisor,

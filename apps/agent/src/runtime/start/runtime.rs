@@ -1,9 +1,6 @@
 use super::super::{
     admin::TableTelemetryAgentAdmin,
-    workers::{
-        ControllerLoopContext, maintenance_loop, online_gc_loop, scrubber_loop,
-        spawn_controller_loops, telemetry_loop,
-    },
+    workers::{ControllerLoopContext, maintenance_loop, spawn_controller_loops},
 };
 use super::{
     services::{DataServices, ReplicationAndShield},
@@ -13,7 +10,7 @@ use crate::{
     config::AgentConfig,
     lifecycle::{AutoSealWorker, HealerWorker, OrphanGcWorker},
 };
-use contracts::agent::{AgentAdmin, NodeState};
+use contracts::agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest};
 use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -186,9 +183,12 @@ pub(super) fn spawn_background_workers(
         let gc_for_stop = data.online_gc.clone();
         let gc_maint = storage.maintenance.clone();
         let interval = Duration::from_secs(config.gc.interval_secs);
-        let gc_worker = SupervisedWorker::spawn("gamja-online-gc", move |signal| {
-            online_gc_loop(gc_engine, gc_maint, signal, interval, gc_lease);
-            Ok(())
+        let gc_worker = SupervisedWorker::spawn_periodic("gamja-online-gc", interval, move || {
+            let _lease = &gc_lease;
+            let _guard = gc_maint.enter(MaintenanceKind::OnlineGc);
+            gc_engine
+                .try_run_once(OnlineGcRequest::default())
+                .map(|_| ())
         })?
         .with_on_shutdown(move || gc_for_stop.request_stop());
         workers.register(gc_worker);
@@ -201,18 +201,17 @@ pub(super) fn spawn_background_workers(
         let scrub_repl = repl_shield.replication.clone();
         let scrub_maint = storage.maintenance.clone();
         let scrub_interval = Duration::from_secs(config.gc.scrub_interval_secs);
-        let scrub_worker = SupervisedWorker::spawn("gamja-scrubber", move |signal| {
-            scrubber_loop(
-                scrub_worker_ref,
-                scrub_repl,
-                scrub_maint,
-                signal,
-                scrub_interval,
-                scrub_lease,
-            );
-            Ok(())
+        workers.spawn_periodic("gamja-scrubber", scrub_interval, move || {
+            let _lease = &scrub_lease;
+            let _guard = scrub_maint.enter(MaintenanceKind::Scrub);
+            if let Some(repl) = &scrub_repl {
+                let stores = repl.shard_store_map();
+                scrub_worker_ref.scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
+            } else {
+                scrub_worker_ref.scrub_once(None, None)
+            }
+            .map(|_| ())
         })?;
-        workers.register(scrub_worker);
     }
 
     // Background catalog retirement & share orphan maintenance thread.
@@ -225,9 +224,8 @@ pub(super) fn spawn_background_workers(
 
     // Background `P2` telemetry sampling & `_gamja_ops` rollup worker (`gamja-telemetry`).
     let telem_ref = data.telemetry_engine.clone();
-    workers.spawn("gamja-telemetry", move |signal| {
-        telemetry_loop(telem_ref, signal, Duration::from_secs(10));
-        Ok(())
+    workers.spawn_periodic("gamja-telemetry", Duration::from_secs(10), move || {
+        telem_ref.sample_once().map(|_| ())
     })?;
 
     // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).

@@ -217,37 +217,37 @@ impl ProjectionStore {
             .max_write_operations
             .saturating_sub(2)
             .clamp(1, SCAN_PAGE);
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
-            let snap = self.store.snapshot()?;
-            let page = snap.scan_prefix(&prefix, cursor.as_deref(), batch_limit)?;
-            if page.entries.is_empty() {
-                break;
-            }
-            let mut batch_keys = Vec::with_capacity(page.entries.len());
-            for (k, _) in &page.entries {
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                batch_keys.push(k.clone());
-            }
-            if batch_keys.is_empty() {
-                break;
-            }
-            if let Some(last) = batch_keys.last() {
-                cursor = Some(last.clone());
-            }
-            drop(snap);
-            let ops: Vec<KvOp<'_>> = batch_keys
+        let mut pages = crate::PageCursorIter::from_fetcher(
+            &prefix,
+            batch_limit,
+            |after: Option<&[u8]>, limit: usize| {
+                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+                let snap = self.store.snapshot()?;
+                let page = snap.scan_prefix(&prefix, after, limit)?;
+                drop(snap);
+                Ok(GuardedScan(overlay_guard, page))
+            },
+        );
+        while let Some(GuardedScan(overlay_guard, page)) = pages.next_page()? {
+            let ops: Vec<KvOp<'_>> = page
+                .entries
                 .iter()
-                .map(|key| KvOp::Delete(key.as_slice()))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(key, _)| KvOp::Delete(key.as_slice()))
                 .collect();
-            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
-            if page.next_cursor.is_none() || batch_keys.len() < page.entries.len() {
+            if ops.is_empty() {
                 break;
             }
+            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
         }
         Ok(())
+    }
+}
+
+struct GuardedScan<G>(G, volume::Scan);
+
+impl<G> crate::AsScanPage for GuardedScan<G> {
+    fn as_scan_page(&self) -> &volume::tree::ScanPage {
+        &self.1
     }
 }

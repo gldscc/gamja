@@ -3,9 +3,9 @@
 
 use super::keys as pool_keys;
 use crate::{
-    SCAN_PAGE,
     blob::{format as blob_format, keys as blob_keys},
     roots::{RootReason, RootReference},
+    scan_prefix_paged,
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
 use model::Result;
@@ -15,81 +15,33 @@ use volume::{Snapshot, extent::ExtentRef};
 ///
 /// Uses `PrefixFilter::may_contain_prefix` for an `O(1)` 0-page-read fast path when no branches exist.
 pub fn max_active_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
-    if !source.may_contain_prefix(keys::PIN) {
-        return Ok(None);
-    }
     let mut max_gen: Option<u64> = None;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(keys::PIN, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            if !key.starts_with(keys::PIN) {
-                return Ok(max_gen);
-            }
-            let (gen_num, _) = keys::decode_branch_pin_key(key)?;
-            max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(source, keys::PIN).visit(|key, _| {
+        let (gen_num, _) = keys::decode_branch_pin_key(key)?;
+        max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+        Ok(())
+    })?;
     Ok(max_gen)
 }
 
 /// Count active branch pin entries (`\x82branch_pin/`), `O(1)` when no branches exist.
 pub fn active_pin_count(source: &Snapshot) -> Result<u64> {
-    if !source.may_contain_prefix(keys::PIN) {
-        return Ok(0);
-    }
     let mut count = 0u64;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(keys::PIN, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            if !key.starts_with(keys::PIN) {
-                return Ok(count);
-            }
-            keys::decode_branch_pin_key(key)?;
-            count = count.saturating_add(1);
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(source, keys::PIN).visit(|key, _| {
+        keys::decode_branch_pin_key(key)?;
+        count = count.saturating_add(1);
+        Ok(())
+    })?;
     Ok(count)
 }
 
 /// Count branch overlay entries (`\x82br/`), `O(1)` when no overlays exist.
 pub fn overlay_entry_count(source: &Snapshot) -> Result<u64> {
-    if !source.may_contain_prefix(keys::OVERLAY) {
-        return Ok(0);
-    }
     let mut count = 0u64;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(keys::OVERLAY, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            if !key.starts_with(keys::OVERLAY) {
-                return Ok(count);
-            }
-            count = count.saturating_add(1);
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(source, keys::OVERLAY).visit(|_, _| {
+        count = count.saturating_add(1);
+        Ok(())
+    })?;
     Ok(count)
 }
 
@@ -119,36 +71,19 @@ pub fn visit_branch_live_extents(
     emit: &mut dyn FnMut(ExtentRef) -> Result<()>,
 ) -> Result<()> {
     for prefix in [keys::OVERLAY, keys::OHIST] {
-        if !source.may_contain_prefix(prefix) {
-            continue;
-        }
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = source.scan_prefix(prefix, cursor.as_deref(), SCAN_PAGE)?;
-            if page.entries.is_empty() {
-                break;
+        scan_prefix_paged(source, prefix).visit(|key, value| {
+            let user_key = if prefix == keys::OVERLAY {
+                keys::decode_branch_overlay_key(key)?.1
+            } else {
+                keys::decode_branch_ohist_key(key)?.1
+            };
+            if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
+                && let OverlayHistoryEntry::Live(bytes) = keys::decode_overlay_history_value(value)?
+            {
+                emit(ExtentRef::decode(bytes)?)?;
             }
-            for (key, value) in &page.entries {
-                if !key.starts_with(prefix) {
-                    break;
-                }
-                let user_key = if prefix == keys::OVERLAY {
-                    keys::decode_branch_overlay_key(key)?.1
-                } else {
-                    keys::decode_branch_ohist_key(key)?.1
-                };
-                if user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
-                    && let OverlayHistoryEntry::Live(bytes) =
-                        keys::decode_overlay_history_value(value)?
-                {
-                    emit(ExtentRef::decode(bytes)?)?;
-                }
-            }
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                break;
-            }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -158,32 +93,15 @@ pub fn visit_branch_block_references(
     source: &Snapshot,
     emit: &mut dyn FnMut(volume::Address) -> Result<()>,
 ) -> Result<()> {
-    if !source.may_contain_prefix(keys::OVERLAY) {
-        return Ok(());
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(keys::OVERLAY, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
+    scan_prefix_paged(source, keys::OVERLAY).visit(|key, value| {
+        let (_, user_key) = keys::decode_branch_overlay_key(key)?;
+        if let OverlayEntry::Live(bytes) = keys::decode_overlay_value(value)?
+            && let Some(addr) = crate::block::approval::checkpointed_reference(user_key, bytes)?
+        {
+            emit(addr)?;
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(keys::OVERLAY) {
-                return Ok(());
-            }
-            let (_, user_key) = keys::decode_branch_overlay_key(key)?;
-            if let OverlayEntry::Live(bytes) = keys::decode_overlay_value(value)?
-                && let Some(addr) = crate::block::approval::checkpointed_reference(user_key, bytes)?
-            {
-                emit(addr)?;
-            }
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn visit_overlay_receipts(
@@ -191,34 +109,17 @@ fn visit_overlay_receipts(
     prefix: &[u8],
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    if !source.may_contain_prefix(prefix) {
-        return Ok(());
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(prefix, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
+    scan_prefix_paged(source, prefix).visit(|_, value| {
+        if let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)?
+            && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
+        {
+            emit(RootReference {
+                receipt,
+                reason: RootReason::Live,
+            })?;
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(prefix) {
-                return Ok(());
-            }
-            if let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)?
-                && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
-            {
-                emit(RootReference {
-                    receipt,
-                    reason: RootReason::Live,
-                })?;
-            }
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn visit_pinned_base_stages(

@@ -214,6 +214,52 @@ where
     signal_result.and(shutdown_result)
 }
 
+async fn spawn_blocking_policy<T, F>(context: &'static str, is_mutation: bool, op: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(op).await {
+        Ok(res) => res,
+        Err(join_err) => {
+            let kind = if join_err.is_cancelled() {
+                "cancelled"
+            } else {
+                "panicked"
+            };
+            let msg = format!("{context}: worker {kind}");
+            if is_mutation {
+                Err(Error::outcome_unknown(msg))
+            } else {
+                Err(Error::ResourceExhausted(msg.into()))
+            }
+        }
+    }
+}
+
+/// Execute a read-only blocking operation on Tokio's blocking thread pool.
+///
+/// Maps worker `JoinError` (panic or cancellation) to retryable [`Error::ResourceExhausted`].
+pub async fn spawn_blocking_read<T, F>(context: &'static str, op: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    spawn_blocking_policy(context, false, op).await
+}
+
+/// Execute a mutating blocking operation on Tokio's blocking thread pool.
+///
+/// Maps worker `JoinError` (panic or cancellation) fail-closed to [`Error::OutcomeUnknown`]
+/// (never retryable [`Error::ResourceExhausted`]).
+pub async fn spawn_blocking_mutation<T, F>(context: &'static str, op: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    spawn_blocking_policy(context, true, op).await
+}
+
 /// Spawn a periodic background task that runs `tick` on Tokio's blocking thread pool,
 /// logs transient errors via structured [`model::log::warn`] while preserving last-known state,
 /// and exits cooperatively as soon as `stopping` becomes `true` (or its sender is dropped).
@@ -234,28 +280,17 @@ where
                 break;
             }
             let tick_fn = Arc::clone(&tick);
-            match tokio::task::spawn_blocking(move || tick_fn()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    model::log::warn(
-                        component,
-                        "periodic background sync failed; preserving last-known state",
-                        &[
-                            model::log::Field::display("task", &task_name),
-                            model::log::Field::display("error", &err),
-                        ],
-                    );
-                }
-                Err(join_err) => {
-                    model::log::warn(
-                        component,
-                        "periodic background sync worker failed; preserving last-known state",
-                        &[
-                            model::log::Field::display("task", &task_name),
-                            model::log::Field::display("error", &join_err),
-                        ],
-                    );
-                }
+            if let Err(err) =
+                spawn_blocking_read("periodic background sync worker", move || tick_fn()).await
+            {
+                model::log::warn(
+                    component,
+                    "periodic background sync failed; preserving last-known state",
+                    &[
+                        model::log::Field::display("task", &task_name),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
             }
             if *stopping.borrow() {
                 break;
@@ -393,5 +428,39 @@ mod tests {
             .await
             .expect("task must exit when watch sender drops")
             .expect("task join");
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_mutation_maps_panic_to_outcome_unknown_and_read_to_resource_exhausted()
+    {
+        let mut_err = spawn_blocking_mutation::<(), _>("write op", || -> Result<()> {
+            panic!("simulated mutation panic");
+        })
+        .await
+        .expect_err("panicking mutation worker must fail closed");
+        assert!(
+            matches!(mut_err, Error::OutcomeUnknown(_)),
+            "expected Error::OutcomeUnknown for panicking mutation, got {mut_err:?}"
+        );
+
+        let read_err = spawn_blocking_read::<(), _>("read op", || -> Result<()> {
+            panic!("simulated read panic");
+        })
+        .await
+        .expect_err("panicking read worker must return ResourceExhausted");
+        assert!(
+            matches!(read_err, Error::ResourceExhausted(_)),
+            "expected Error::ResourceExhausted for panicking read, got {read_err:?}"
+        );
+
+        let ok_mut = spawn_blocking_mutation("write ok", || Ok(42usize))
+            .await
+            .expect("ok mutation");
+        assert_eq!(ok_mut, 42);
+
+        let ok_read = spawn_blocking_read("read ok", || Ok(7usize))
+            .await
+            .expect("ok read");
+        assert_eq!(ok_read, 7);
     }
 }

@@ -2,8 +2,8 @@
 //! WORM keyspace codecs, branch-lock inspection, and offline/online GC root marking.
 
 use crate::{
-    SCAN_PAGE,
     roots::{RootReason, RootReference},
+    scan_prefix_paged,
 };
 use contracts::security_shield::{WORM_LOCK_PREFIX, WormLockRecord};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -21,55 +21,23 @@ pub(super) const WORM_BLK_PREFIX: &[u8] = b"\x82worm_blk/";
 ///
 /// Uses `may_contain_prefix` for an `O(1)` 0-page-read fast path when no WORM locks exist.
 pub fn max_worm_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
-    if !source.may_contain_prefix(WORM_PIN_PREFIX) {
-        return Ok(None);
-    }
     let mut max_gen: Option<u64> = None;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(WORM_PIN_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            if !key.starts_with(WORM_PIN_PREFIX) {
-                return Ok(max_gen);
-            }
-            let gen_num = decode_worm_pin_gen(key)?;
-            max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(source, WORM_PIN_PREFIX).visit(|key, _| {
+        let gen_num = decode_worm_pin_gen(key)?;
+        max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
+        Ok(())
+    })?;
     Ok(max_gen)
 }
 
 /// Count active WORM generation pins (`\x82worm_pin/`).
 pub fn worm_pin_count(source: &Snapshot) -> Result<u64> {
-    if !source.may_contain_prefix(WORM_PIN_PREFIX) {
-        return Ok(0);
-    }
     let mut count = 0u64;
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = source.scan_prefix(WORM_PIN_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, _) in &page.entries {
-            if !key.starts_with(WORM_PIN_PREFIX) {
-                return Ok(count);
-            }
-            decode_worm_pin_gen(key)?;
-            count = count.saturating_add(1);
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(source, WORM_PIN_PREFIX).visit(|key, _| {
+        decode_worm_pin_gen(key)?;
+        count = count.saturating_add(1);
+        Ok(())
+    })?;
     Ok(count)
 }
 
@@ -88,31 +56,17 @@ pub fn visit_worm_live_receipts(
             std::collections::BTreeSet::new()
         };
     if !active_locks.is_empty() {
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = source.scan_prefix(WORM_RCPT_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
-            if page.entries.is_empty() {
-                break;
+        scan_prefix_paged(source, WORM_RCPT_PREFIX).visit(|key, value| {
+            let lock_id = decode_worm_rcpt_lock_id(key)?;
+            if !active_locks.contains(lock_id) {
+                return Ok(());
             }
-            for (key, value) in &page.entries {
-                if !key.starts_with(WORM_RCPT_PREFIX) {
-                    break;
-                }
-                let lock_id = decode_worm_rcpt_lock_id(key)?;
-                if !active_locks.contains(lock_id) {
-                    continue;
-                }
-                let receipt = decode_receipt(value)?;
-                emit(RootReference {
-                    receipt,
-                    reason: RootReason::Live,
-                })?;
-            }
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                break;
-            }
-        }
+            let receipt = decode_receipt(value)?;
+            emit(RootReference {
+                receipt,
+                reason: RootReason::Live,
+            })
+        })?;
     }
     if let Some(max_pin) = max_worm_pin_generation(source)? {
         crate::branch::visit_pinned_base_stages(source, max_pin, emit)?;
@@ -132,28 +86,11 @@ pub fn is_branch_worm_locked(source: &Snapshot, branch_id: &str) -> Result<bool>
 }
 
 pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {
-    if !snap.may_contain_prefix(WORM_LOCK_PREFIX) {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(WORM_LOCK_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (key, value) in &page.entries {
-            if !key.starts_with(WORM_LOCK_PREFIX) {
-                return Ok(out);
-            }
-            let record = super::codec::decode_worm_lock(value)?;
-            out.push(record);
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+    scan_prefix_paged(snap, WORM_LOCK_PREFIX).visit(|_, value| {
+        out.push(super::codec::decode_worm_lock(value)?);
+        Ok(())
+    })?;
     Ok(out)
 }
 

@@ -103,14 +103,6 @@ impl PooledTableClient {
         }
     }
 
-    pub(super) fn refresh_table_directory(
-        &self,
-        table_id: TableId,
-    ) -> Result<Arc<PartitionDirectorySnapshot>> {
-        self.invalidate_directory(table_id);
-        self.refresh_directory(table_id)
-    }
-
     pub(super) fn execute_with_dir_retry<T>(
         &self,
         table_id: TableId,
@@ -120,13 +112,12 @@ impl PooledTableClient {
         let Ok(dir) = self.directory_for(table_id) else {
             return fallback();
         };
-        match op(&dir) {
-            Err(err) if is_partition_moved_error(&err) => {
-                let fresh = self.refresh_table_directory(table_id)?;
-                op(&fresh)
-            }
-            other => other,
-        }
+        Self::with_partition_moved_retry(
+            Self::MAX_MOVED_RETRIES,
+            dir,
+            || self.refresh_directory(table_id),
+            |dir, _| op(dir),
+        )
     }
 
     fn key_from_last_item(&self, table_id: TableId, item: &Item) -> Option<TableKey> {

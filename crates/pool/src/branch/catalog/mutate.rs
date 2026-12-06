@@ -240,27 +240,23 @@ impl BranchStore {
             .max_write_operations
             .saturating_sub(4)
             .clamp(1, SCAN_PAGE);
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let snap = self.store.snapshot()?;
-            if !snap.may_contain_prefix(prefix) {
-                return Ok(());
-            }
-            let page = snap.scan_prefix(prefix, cursor.as_deref(), batch_limit)?;
-            drop(snap);
-            if page.entries.is_empty() {
-                return Ok(());
-            }
+        if !self.store.snapshot()?.may_contain_prefix(prefix) {
+            return Ok(());
+        }
+        let mut pages = crate::PageCursorIter::from_fetcher(
+            prefix,
+            batch_limit,
+            |after: Option<&[u8]>, limit: usize| {
+                self.store.snapshot()?.scan_prefix(prefix, after, limit)
+            },
+        );
+        while let Some(page) = pages.next_page()? {
             let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
-            if let Some(last) = keys_to_del.last() {
-                cursor = Some(last.clone());
-            }
+            drop(page);
             let ops: Vec<OwnedKvOp> = keys_to_del.into_iter().map(OwnedKvOp::Delete).collect();
             commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-            if page.next_cursor.is_none() {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 }
 

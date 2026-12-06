@@ -3,7 +3,7 @@
 
 use super::get_block_volume;
 use crate::{
-    SCAN_PAGE, WRITE_WAIT,
+    WRITE_WAIT,
     block::format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, Status, load},
     branch::{BranchOverlayView, BranchStore},
 };
@@ -28,59 +28,34 @@ fn collect_restore_sector_keys(
     for ancestor in overlay.parent_chain() {
         let mut pfx = keys::branch_overlay_prefix(ancestor);
         pfx.extend_from_slice(scope.key());
-        if !snap.may_contain_prefix(&pfx) {
-            continue;
-        }
         let ov_base = keys::branch_overlay_prefix(ancestor);
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = snap.scan_prefix(&pfx, cursor.as_deref(), SCAN_PAGE)?;
-            if page.entries.is_empty() {
-                break;
+        crate::scan_prefix_paged(snap, &pfx).visit(|k, _| {
+            if let Some(uk) = k.strip_prefix(ov_base.as_slice())
+                && uk.len() == SECTOR_KEY_BYTES
+                && uk.starts_with(scope.key())
+                && model::binary::read_u64_be(&uk[SCOPE_BYTES..])? < sector_limit
+            {
+                keys_set.insert(uk.to_vec());
             }
-            for (k, _) in &page.entries {
-                if let Some(uk) = k.strip_prefix(ov_base.as_slice())
-                    && uk.len() == SECTOR_KEY_BYTES
-                    && uk.starts_with(scope.key())
-                    && model::binary::read_u64_be(&uk[SCOPE_BYTES..])? < sector_limit
-                {
-                    keys_set.insert(uk.to_vec());
-                }
-            }
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                break;
-            }
-        }
+            Ok(())
+        })?;
     }
     // 2. Collect sectors written on `main` after the snapshot's base generation.
     let mut hist_pfx = Vec::with_capacity(keys::HIST.len() + SCOPE_BYTES);
     hist_pfx.extend_from_slice(keys::HIST);
     hist_pfx.extend_from_slice(scope.key());
-    if snap.may_contain_prefix(&hist_pfx) {
-        let as_of_gen = overlay.as_of_generation();
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = snap.scan_prefix(&hist_pfx, cursor.as_deref(), SCAN_PAGE)?;
-            if page.entries.is_empty() {
-                break;
-            }
-            for (k, _) in &page.entries {
-                let (uk, write_gen) = keys::decode_branch_hist_key(k)?;
-                if write_gen > as_of_gen
-                    && uk.len() == SECTOR_KEY_BYTES
-                    && uk.starts_with(scope.key())
-                    && model::binary::read_u64_be(&uk[SCOPE_BYTES..])? < sector_limit
-                {
-                    keys_set.insert(uk.to_vec());
-                }
-            }
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                break;
-            }
+    let as_of_gen = overlay.as_of_generation();
+    crate::scan_prefix_paged(snap, &hist_pfx).visit(|k, _| {
+        let (uk, write_gen) = keys::decode_branch_hist_key(k)?;
+        if write_gen > as_of_gen
+            && uk.len() == SECTOR_KEY_BYTES
+            && uk.starts_with(scope.key())
+            && model::binary::read_u64_be(&uk[SCOPE_BYTES..])? < sector_limit
+        {
+            keys_set.insert(uk.to_vec());
         }
-    }
+        Ok(())
+    })?;
     Ok(keys_set)
 }
 

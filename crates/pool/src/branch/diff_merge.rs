@@ -5,12 +5,9 @@ use super::catalog::{
     BranchPinPresenceCache, has_active_child_branch_snap, read_internal_state_snap,
     read_main_last_write_gen_snap, record_main_preimage_op,
 };
-use crate::{
-    SCAN_PAGE,
-    branch::commit::{
-        BranchDurabilityBridge, OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay,
-        lock_two_overlays,
-    },
+use crate::branch::commit::{
+    BranchDurabilityBridge, OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay,
+    lock_two_overlays,
 };
 use branch::{
     codec::{State, encode_ref},
@@ -541,30 +538,16 @@ fn detect_conflicts_in_snap(
 fn collect_branch_overlay(store: &Arc<Store>, branch_id: &BranchId) -> Result<Vec<OverlayRow>> {
     let snap = store.snapshot()?;
     let prefix = keys::branch_overlay_prefix(branch_id);
-    if !snap.may_contain_prefix(&prefix) {
-        return Ok(Vec::new());
-    }
     let mut entries = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(&prefix, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        for (k, v) in &page.entries {
-            let Some(uk) = k.strip_prefix(prefix.as_slice()) else {
-                return Ok(entries);
-            };
+    crate::scan_prefix_paged(&snap, &prefix).visit(|k, v| {
+        if let Some(uk) = k.strip_prefix(prefix.as_slice()) {
             let decoded = match keys::decode_overlay_value(v)? {
                 OverlayEntry::Live(bytes) => Some(bytes.to_vec()),
                 OverlayEntry::Tombstone => None,
             };
             entries.push((uk.to_vec(), decoded));
         }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+        Ok(())
+    })?;
     Ok(entries)
 }
