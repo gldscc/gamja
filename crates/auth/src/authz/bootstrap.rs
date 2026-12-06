@@ -3,13 +3,14 @@
 use super::{
     store::AuthzStore,
     types::{
-        ActorAuthority, DEFAULT_SESSION_SECS, UpsertNamespaceInput, UpsertPolicyInput,
-        UpsertResourcePolicyInput, UpsertRoleInput,
+        ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput,
+        UpsertRoleInput, default_root_ns, default_session_secs,
     },
     yaml::parse_json_or_yaml,
 };
 use contracts::{
     authz::{PolicyKind, validate_namespace},
+    serde_defaults::default_true,
     validation::MAX_CONFIG_BYTES,
 };
 use model::{Error, Result};
@@ -126,18 +127,6 @@ pub struct BootstrapReport {
     pub resource_policies_applied: usize,
     pub skipped_unchanged: usize,
     pub epoch: u64,
-}
-
-fn default_root_ns() -> String {
-    "root".to_owned()
-}
-
-const fn default_session_secs() -> u64 {
-    DEFAULT_SESSION_SECS
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl AuthzManifest {

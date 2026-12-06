@@ -429,18 +429,7 @@ impl S3GatewayNode {
     pub(crate) fn exit_future(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        let rx = self.exited.take();
-        Box::pin(async move {
-            match rx {
-                Some(rx) => {
-                    let _ = rx.await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-            Err(Error::ResourceExhausted(
-                "S3 listener stopped unexpectedly".into(),
-            ))
-        })
+        gateway_kit::listener_exit_future(self.exited.take(), "S3 listener stopped unexpectedly")
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce S3 & Authority, stop probes.

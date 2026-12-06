@@ -113,15 +113,6 @@ impl<K: Eq + Hash, V> TtlCache<K, V> {
         self.insert_with_ttl_at(key, value, self.ttl, now)
     }
 
-    /// Inserts or updates `(key, value)` with an explicit per-entry `ttl` at [`Instant::now()`].
-    #[inline]
-    pub fn insert_with_ttl(&mut self, key: K, value: V, ttl: Duration) -> Option<V>
-    where
-        K: Clone,
-    {
-        self.insert_with_ttl_at(key, value, ttl, Instant::now())
-    }
-
     /// Inserts or updates `(key, value)` with an explicit per-entry `ttl` at monotonic `now`,
     /// purging expired entries before evicting live entries when at capacity.
     pub fn insert_with_ttl_at(&mut self, key: K, value: V, ttl: Duration, now: Instant) -> Option<V>

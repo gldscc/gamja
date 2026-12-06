@@ -46,7 +46,7 @@ pub struct SigV4PresignRequest<'a> {
     /// Optional additional headers to sign beyond `host`.
     /// `host` is derived automatically from `endpoint` unless explicitly provided here.
     pub extra_headers: &'a [(&'a str, &'a str)],
-    /// Signing UTC timestamp formatted as `YYYYMMDDTHHMMSSZ` (see [`format_amz_date`]).
+    /// Signing UTC timestamp formatted as `YYYYMMDDTHHMMSSZ` (see [`model::time::format_amz_date`]).
     pub amz_date: &'a str,
     /// URL validity duration in seconds (`1..=604_800`).
     pub expires_secs: u64,
@@ -69,11 +69,6 @@ impl fmt::Debug for SigV4PresignRequest<'_> {
             .field("expires_secs", &self.expires_secs)
             .finish()
     }
-}
-
-/// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
-pub fn format_amz_date(unix_secs: u64) -> String {
-    model::time::format_amz_date(unix_secs)
 }
 
 /// Generate a standard AWS SigV4 (`AWS4-HMAC-SHA256`) query-string presigned URL.

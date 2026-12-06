@@ -98,7 +98,7 @@ impl OpsHooksBackend for ControllerOpsBackend {
         self.controller.delete_hook(hook_id)
     }
 
-    fn resolve_hook_for_test(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
         let Ok(list) = self.controller.list_hooks() else {
             return Ok(None);
         };
@@ -233,7 +233,7 @@ impl OpsHooksBackend for UnavailableOpsBackend {
         Err(controller_unavailable())
     }
 
-    fn resolve_hook_for_test(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+    fn resolve_hook_upsert(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
         Err(controller_unavailable())
     }
 
@@ -382,7 +382,7 @@ impl OpsHooksBackend for InMemoryOpsBackend {
         Ok(())
     }
 
-    fn resolve_hook_for_test(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+    fn resolve_hook_upsert(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
         Ok(None)
     }
 

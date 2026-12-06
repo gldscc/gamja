@@ -72,10 +72,6 @@ impl EffectiveSetCache {
     pub fn effective_len(&self) -> usize {
         self.effective.len()
     }
-
-    pub fn effective_used_bytes(&self) -> usize {
-        self.effective.used_bytes()
-    }
 }
 
 pub(crate) fn policy_cache_digest(kind: PolicyKind, json: &str) -> [u8; 32] {

@@ -180,12 +180,6 @@ impl PayloadIndex {
         self.live_docs.len()
     }
 
-    /// Returns a reference to the live-document dense bitset.
-    #[inline]
-    pub fn live_docs_bitset(&self) -> &DocBitset {
-        &self.live_docs
-    }
-
     /// Resolves the `u64` external document ID mapped to an internal `u32` slot, if any.
     #[inline]
     pub fn resolve_external_id(&self, doc_id: u32) -> Option<u64> {

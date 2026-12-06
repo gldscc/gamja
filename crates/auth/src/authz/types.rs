@@ -5,6 +5,7 @@ use contracts::authz::{
     arn::normalize_account_to_namespace, compile_policy, lint_policy, parse_arn,
     validate_namespace, validate_policy_name,
 };
+use contracts::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, sync::Arc};
@@ -283,7 +284,7 @@ pub struct UpsertRoleInput {
     pub max_session_secs: u64,
     #[serde(default)]
     pub allow_console_admin: bool,
-    #[serde(default = "default_enabled")]
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -297,15 +298,11 @@ pub struct UpsertResourcePolicyInput {
     pub policy_json: String,
 }
 
-const fn default_session_secs() -> u64 {
+pub(crate) const fn default_session_secs() -> u64 {
     DEFAULT_SESSION_SECS
 }
 
-const fn default_enabled() -> bool {
-    true
-}
-
-fn default_root_ns() -> String {
+pub(crate) fn default_root_ns() -> String {
     "root".to_owned()
 }
 

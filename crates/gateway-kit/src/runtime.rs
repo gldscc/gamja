@@ -1,8 +1,12 @@
 //! Tokio runtime construction, OS shutdown signal handling, and async/sync gateway runners.
 
+use crate::config::GatewayConfig;
 use model::{Error, Result, env};
-use std::{future::Future, sync::Arc, time::Duration};
-use tokio::{sync::watch, task::JoinHandle};
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 
 pub(crate) const DEFAULT_IO_WORKER_MIN: usize = 2;
 pub(crate) const DEFAULT_IO_WORKER_MAX: usize = 16;
@@ -212,6 +216,116 @@ where
     runtime.shutdown_timeout(Duration::from_secs(5));
     let shutdown_result = shutdown(node);
     signal_result.and(shutdown_result)
+}
+
+/// Emit the canonical structured `"ready"` startup log line for a gateway daemon.
+pub fn log_gateway_ready(
+    service: &str,
+    endpoint_label: &str,
+    endpoint_addr: &SocketAddr,
+    metrics_addr: Option<SocketAddr>,
+) {
+    model::log::info(
+        service,
+        "ready",
+        &[
+            model::log::Field::display(endpoint_label, endpoint_addr),
+            model::log::Field::debug("metrics", &metrics_addr),
+        ],
+    );
+}
+
+/// Future resolving with [`Error::ResourceExhausted`] if a gateway's listener stops unexpectedly.
+pub fn listener_exit_future(
+    exited: Option<oneshot::Receiver<()>>,
+    msg: &'static str,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    Box::pin(async move {
+        match exited {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+        Err(Error::ResourceExhausted(msg.into()))
+    })
+}
+
+/// Lifecycle contract for an async stateless gateway node driven by [`serve_async_gateway`].
+pub trait AsyncGateway: Sized {
+    type Config: GatewayConfig;
+    const SERVICE_NAME: &'static str;
+    const ENDPOINT_LABEL: &'static str;
+
+    /// Construct the Tokio runtime settings for `config`.
+    fn runtime(config: &Self::Config) -> GatewayRuntime;
+
+    /// Start the gateway node and bind its listeners.
+    fn start(config: Self::Config) -> impl Future<Output = Result<Self>> + Send;
+
+    /// Primary protocol listener address reported in the startup log.
+    fn endpoint_addr(&self) -> SocketAddr;
+
+    /// Optional Prometheus/probe HTTP listener address reported in the startup log.
+    fn metrics_addr(&self) -> Option<SocketAddr>;
+
+    /// Optional future resolving if the primary listener exits before shutdown.
+    fn exit_future(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Gracefully drain and shut down the gateway node.
+    fn shutdown(self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Blocking CLI entrypoint for any [`AsyncGateway`]: build runtime, start, log ready, await exit/signal, drain.
+pub fn serve_async_gateway<G: AsyncGateway>(config: G::Config) -> Result<()> {
+    let runtime = G::runtime(&config);
+    run_async(
+        runtime,
+        || async move {
+            let node = G::start(config).await?;
+            let endpoint = node.endpoint_addr();
+            let metrics = node.metrics_addr();
+            log_gateway_ready(G::SERVICE_NAME, G::ENDPOINT_LABEL, &endpoint, metrics);
+            Ok(node)
+        },
+        G::exit_future,
+        G::shutdown,
+    )
+}
+
+/// Lifecycle contract for a synchronous/blocking-node gateway driven by [`serve_sync_gateway`].
+pub trait SyncGateway: Sized {
+    type Config: GatewayConfig;
+    const SERVICE_NAME: &'static str;
+    const ENDPOINT_LABEL: &'static str;
+
+    /// Start the gateway node and bind its listeners.
+    fn start(config: Self::Config) -> Result<Self>;
+
+    /// Primary protocol listener address reported in the startup log.
+    fn endpoint_addr(&self) -> SocketAddr;
+
+    /// Optional Prometheus/probe HTTP listener address reported in the startup log.
+    fn metrics_addr(&self) -> Option<SocketAddr>;
+
+    /// Gracefully drain and shut down the gateway node.
+    fn shutdown(self) -> Result<()>;
+}
+
+/// Blocking CLI entrypoint for any [`SyncGateway`]: start, log ready, await OS signal, drain.
+pub fn serve_sync_gateway<G: SyncGateway>(config: G::Config) -> Result<()> {
+    run_sync_gateway(
+        || {
+            let node = G::start(config)?;
+            let endpoint = node.endpoint_addr();
+            let metrics = node.metrics_addr();
+            log_gateway_ready(G::SERVICE_NAME, G::ENDPOINT_LABEL, &endpoint, metrics);
+            Ok(node)
+        },
+        G::shutdown,
+    )
 }
 
 async fn spawn_blocking_policy<T, F>(context: &'static str, is_mutation: bool, op: F) -> Result<T>

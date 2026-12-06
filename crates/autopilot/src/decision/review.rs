@@ -78,10 +78,6 @@ impl HourlyCircuitBreaker {
         self.limit
     }
 
-    pub fn set_limit(&mut self, limit: u32) {
-        self.limit = limit;
-    }
-
     /// Prune approval timestamps outside the sliding 3600s window ending at `now_ms`.
     pub fn prune(&mut self, now_ms: u64) {
         while let Some(&front) = self.approval_timestamps_ms.front() {

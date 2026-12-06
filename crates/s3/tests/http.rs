@@ -767,7 +767,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         },
     ];
     recs.apply(&m).unwrap();
-    srv.gateway.cleanup_multipart().await.unwrap();
+    srv.gateway.uploads().cleanup().await.unwrap();
     assert!(
         recs.load(&format!("u/{id}")).unwrap().is_none()
             && ctl(recs.as_ref()) == (Some(0), Some(0))

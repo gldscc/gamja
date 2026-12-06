@@ -48,7 +48,7 @@ pub trait OpsHooksBackend: Send + Sync {
     fn list_hooks(&self) -> Result<Vec<HookConfig>>;
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig>;
     fn delete_hook(&self, hook_id: &str) -> Result<()>;
-    fn resolve_hook_for_test(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>>;
+    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>>;
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
     fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord>;
 }
@@ -115,8 +115,8 @@ impl<T: OpsHooksBackend + ?Sized> OpsHooksBackend for Arc<T> {
     fn delete_hook(&self, hook_id: &str) -> Result<()> {
         (**self).delete_hook(hook_id)
     }
-    fn resolve_hook_for_test(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
-        (**self).resolve_hook_for_test(hook_id)
+    fn resolve_hook_upsert(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+        (**self).resolve_hook_upsert(hook_id)
     }
     fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
         (**self).list_hook_dlq()
@@ -200,7 +200,7 @@ mod tests {
         fn delete_hook(&self, _hook_id: &str) -> Result<()> {
             Ok(())
         }
-        fn resolve_hook_for_test(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+        fn resolve_hook_upsert(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
             Ok(None)
         }
         fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {

@@ -3,8 +3,9 @@
 use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
-    TransferLimitsWire, default_timeout_secs, default_true, default_workers, load_env,
-    loopback_addr, read_config, resolve_relative_path, split_csv_entries,
+    TransferLimitsWire, default_security_max_staleness_secs, default_timeout_secs, default_true,
+    default_workers, load_env, loopback_addr, read_config, resolve_relative_path,
+    split_csv_entries,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -43,9 +44,6 @@ const fn default_multipart_uploads() -> usize {
 }
 const fn default_multipart_ttl_secs() -> u64 {
     3600
-}
-const fn default_security_max_staleness_secs() -> u64 {
-    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.

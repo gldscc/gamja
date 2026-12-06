@@ -8,7 +8,7 @@ use crate::{
     output::{OutputFormat, env_non_empty},
     remote::ConnectionFlags,
 };
-use contracts::{SecretString, validation::MAX_CONFIG_BYTES};
+use contracts::{SecretString, serde_defaults::default_true, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -103,10 +103,6 @@ struct ManifestResourcePolicy {
 
 fn default_session_secs() -> u64 {
     3_600
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_root() -> String {

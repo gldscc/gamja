@@ -1,8 +1,11 @@
 //! Request/response DTOs and query parsing helpers for `/auth/v1/authz/*`.
 
-use crate::authz::{bootstrap::PolicyDocInput, types::DEFAULT_SESSION_SECS};
+use crate::authz::{
+    bootstrap::PolicyDocInput,
+    types::{default_root_ns, default_session_secs},
+};
 use bytes::Bytes;
-use contracts::{authz::LintReport, validation::MAX_CONFIG_BYTES};
+use contracts::{authz::LintReport, serde_defaults::default_true, validation::MAX_CONFIG_BYTES};
 use http::{Request, Response};
 use http_body_util::{BodyExt, Full};
 use model::{Error, Result};
@@ -141,18 +144,6 @@ pub(super) struct ActionCatalogItem {
 struct ValidateFailureBody {
     error: String,
     lint: LintReport,
-}
-
-const fn default_session_secs() -> u64 {
-    DEFAULT_SESSION_SECS
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-fn default_root_ns() -> String {
-    "root".to_owned()
 }
 
 pub(super) fn parse_query_opts(query: &str) -> Result<QueryOpts> {

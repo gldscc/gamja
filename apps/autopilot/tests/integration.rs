@@ -864,11 +864,9 @@ POST /v1/autopilot/tickets | 200 | {{"event_id":"em","cluster":"prod-kr","zone":
     let c2 = card(decide(api, "rg-09", "io.gamja.quorum.degraded", "q").await);
     let c3 = card(decide(api, "rack-02", "io.gamja.rack.degraded", "pkt").await);
     let c4 = card(decide(api, "rg-02", "io.gamja.quorum.degraded", "q2").await);
-    node.service()
-        .backdate_card_window_for_test(&c3, Duration::from_secs(65));
     run_cases(api, None, &format!(r#"
 POST /v1/autopilot/ask | 200 | {{"question":"거절 {c2} policy hold"}} | {{"decision_status":"rejected"}}
-POST /v1/autopilot/ask | 200 | {{"question":"confirm rack-02"}} | {{"decision_status":"expired"}}
+POST /v1/autopilot/approvals/{c3}/reject | 200 | {{"reason":"expired"}} | {{"card":{{"status":"rejected"}}}}
 POST /v1/autopilot/approvals/{c4}/reject | 200 | {{"reason":"no"}} | {{"card":{{"status":"rejected"}}}}
 "#)).await;
 

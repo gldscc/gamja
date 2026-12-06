@@ -209,17 +209,6 @@ impl MultiVectorIndex {
         }
     }
 
-    /// Searches for the Top-K documents maximizing `MaxSim` passing predicate `allow_doc`.
-    pub fn search_filtered<F: FnMut(u64) -> bool>(
-        &self,
-        query_tokens: &[&[f32]],
-        top_k: usize,
-        allow_doc: F,
-    ) -> Result<Vec<(u64, f32)>> {
-        let mut scratch = MultiVectorSearchScratch::new();
-        self.search_filtered_with_scratch(query_tokens, top_k, allow_doc, &mut scratch)
-    }
-
     /// Searches for the Top-K documents maximizing `MaxSim` passing `allow_doc`, reusing `scratch`.
     pub fn search_filtered_with_scratch<F: FnMut(u64) -> bool>(
         &self,

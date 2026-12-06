@@ -188,11 +188,6 @@ impl ControllerNode {
         self.ephemeral.as_ref()
     }
 
-    /// Access the concrete in-memory [`EphemeralRuntime`] owned by this controller node.
-    pub fn ephemeral_runtime(&self) -> &Arc<EphemeralRuntime> {
-        &self.ephemeral
-    }
-
     pub fn is_finished(&self) -> bool {
         self.server.as_ref().is_none_or(ServerHandle::is_finished)
     }

@@ -39,12 +39,6 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
     };
     encode_meta(&attributes).map_err(model::Error::backend)
 }
-/// Preserve source attributes while assigning the copy's modification time.
-pub fn console_copy_metadata(source: &model::ObjectInfo) -> model::Result<Vec<u8>> {
-    let mut attributes = read_meta(source).map_err(model::Error::backend)?;
-    attributes.modified = now();
-    encode_meta(&attributes).map_err(model::Error::backend)
-}
 
 pub(crate) fn put_trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

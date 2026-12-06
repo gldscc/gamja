@@ -120,14 +120,6 @@ impl AutopilotService {
         now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS
     }
 
-    /// Shifts a pending card's conversational confirmation window into the past for tests.
-    #[doc(hidden)]
-    pub fn backdate_card_window_for_test(&self, card_id: &str, age: std::time::Duration) {
-        if let Some(ts) = Instant::now().checked_sub(age) {
-            self.card_windows.lock().insert(card_id.to_owned(), ts);
-        }
-    }
-
     pub async fn set_mode(&self, req: SetModeRequest) -> Result<SetModeReply> {
         let mode = Tier2ApprovalMode::parse(&req.mode).ok_or(Error::InvalidArgument(
             "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only".into(),
@@ -589,8 +581,20 @@ mod tests {
         svc.reject_card(&ids[1], "bob", "fp").await.unwrap();
         assert_eq!(svc.card_windows.lock().len(), 1);
 
-        svc.backdate_card_window_for_test(&ids[2], Duration::from_secs(65));
-        svc.backdate_card_window_for_test("stale-orphan", Duration::from_secs(65));
+        if let Some(expired_at) = Instant::now().checked_sub(Duration::from_secs(65)) {
+            let mut windows = svc.card_windows.lock();
+            windows.insert(ids[2].clone(), expired_at);
+            windows.insert("stale-orphan".to_owned(), expired_at);
+        }
+        let expired_reply = svc
+            .ask(AskRequest {
+                question: format!("confirm {}", ids[2]),
+                context: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(expired_reply["decision_status"], "expired");
+
         svc.ingest_alert(alert("node-04")).await.unwrap();
         let c4 = svc
             .engine_lock()

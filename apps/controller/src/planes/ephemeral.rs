@@ -283,16 +283,6 @@ impl EphemeralRuntime {
             brake_event_seq: AtomicU64::new(1),
         })
     }
-
-    /// Direct reference to the underlying sharded [`LivenessLeaseTable`].
-    pub fn liveness_table(&self) -> &Arc<LivenessLeaseTable> {
-        &self.liveness
-    }
-
-    /// Direct reference to the lock-isolated [`PeerHealthTable`].
-    pub fn peer_health_table(&self) -> &PeerHealthTable {
-        &self.peer_health
-    }
 }
 
 impl EphemeralControlPlane for EphemeralRuntime {

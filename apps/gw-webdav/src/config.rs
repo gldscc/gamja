@@ -4,7 +4,7 @@ use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
     OriginSecurityViewMut, RuntimeLimits, default_agent_wait_secs, default_drain_secs,
     default_metrics_bind, default_nfs_host, default_nfs_port, default_public_origin,
-    default_workers, load_env, loopback_addr, read_config,
+    default_security_max_staleness_secs, default_workers, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,6 @@ const fn default_bind() -> SocketAddr {
 }
 const fn default_max_file_bytes() -> u64 {
     1 << 40
-}
-const fn default_security_max_staleness_secs() -> u64 {
-    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
 fn default_role_claim() -> String {
     "role".to_owned()

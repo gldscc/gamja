@@ -79,15 +79,6 @@ pub(crate) async fn abort(
     Ok(S3Response::new(AbortMultipartUploadOutput::default()))
 }
 
-impl Gateway {
-    pub async fn cleanup_multipart(&self) -> model::Result<usize> {
-        let state = self.state.clone();
-        self.blocking(move || cleanup_state(&state))
-            .await
-            .map_err(model::Error::backend)
-    }
-}
-
 /// Caller owns a storage-worker permit. The listener must never wait for this scan.
 pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
     cleanup(state, 128)

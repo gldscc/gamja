@@ -14,9 +14,9 @@ mod shield_auth;
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;
 
-use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, net::SocketAddr, path::Path, pin::Pin};
 
 impl GatewayConfig for S3GatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -44,34 +44,41 @@ const CLI_SPEC: CliSpec = CliSpec::new(
 
 /// Execute the `gamja-gw-s3` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
-}
-
-fn runtime_for_config(config: &S3GatewayConfig) -> GatewayRuntime {
-    config.runtime.into_runtime()
-}
-
-fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
-    let runtime = runtime_for_config(&config);
-    gateway_kit::run_async(
-        runtime,
-        || async move {
-            let node = S3GatewayNode::start(config).await?;
-            let s3_addr = node.s3_addr();
-            let metrics_addr = node.metrics_addr();
-            model::log::info(
-                "gamja-gw-s3",
-                "ready",
-                &[
-                    model::log::Field::display("s3", &s3_addr),
-                    model::log::Field::debug("metrics", &metrics_addr),
-                ],
-            );
-            Ok(node)
-        },
-        S3GatewayNode::exit_future,
-        S3GatewayNode::shutdown,
+    gateway_kit::run_cli(
+        &CLI_SPEC,
+        args,
+        gateway_kit::serve_async_gateway::<S3GatewayNode>,
     )
+}
+
+impl AsyncGateway for S3GatewayNode {
+    type Config = S3GatewayConfig;
+    const SERVICE_NAME: &'static str = "gamja-gw-s3";
+    const ENDPOINT_LABEL: &'static str = "s3";
+
+    fn runtime(config: &S3GatewayConfig) -> GatewayRuntime {
+        config.runtime.into_runtime()
+    }
+
+    fn start(config: S3GatewayConfig) -> impl std::future::Future<Output = Result<Self>> + Send {
+        Self::start(config)
+    }
+
+    fn endpoint_addr(&self) -> SocketAddr {
+        self.s3_addr()
+    }
+
+    fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr()
+    }
+
+    fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        self.exit_future()
+    }
+
+    fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.shutdown()
+    }
 }
 
 #[cfg(test)]
@@ -84,7 +91,7 @@ mod tests {
             let mut cfg = S3GatewayConfig::default();
             cfg.runtime.io_worker_threads = override_n;
             assert!(matches!(
-                runtime_for_config(&cfg),
+                S3GatewayNode::runtime(&cfg),
                 GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }
                     if override_n.map_or(worker_threads >= check, |_| worker_threads == check)
             ));

@@ -115,10 +115,4 @@ impl DocIdAllocator {
     pub fn free_count(&self) -> usize {
         self.free_list.len()
     }
-
-    /// Next unallocated monotonic `doc_id` (or `max_id` when exhausted).
-    #[inline]
-    pub fn high_water_mark(&self) -> u32 {
-        self.next_id
-    }
 }

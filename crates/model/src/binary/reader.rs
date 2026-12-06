@@ -21,11 +21,6 @@ impl<'a> BinaryReader<'a> {
         }
     }
 
-    /// Wrap an existing [`ByteCursor`] with contextual corruption diagnostics.
-    pub const fn from_cursor(cursor: ByteCursor<'a>, label: &'static str) -> Self {
-        Self { cursor, label }
-    }
-
     /// Borrow the unread suffix.
     pub const fn remaining(&self) -> &'a [u8] {
         self.cursor.remaining()

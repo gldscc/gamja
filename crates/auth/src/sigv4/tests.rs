@@ -373,7 +373,7 @@ fn format_amz_date_roundtrips_and_presign_v4_rejects_invalid_inputs() {
         (1_709_164_800, "20240229T000000Z"),
         (4_102_444_799, "20991231T235959Z"),
     ] {
-        let formatted = format_amz_date(ts);
+        let formatted = model::time::format_amz_date(ts);
         assert_eq!(formatted, expected);
         assert_eq!(parse_amz_date(&formatted, &formatted[..8]).unwrap(), ts);
     }
@@ -553,7 +553,7 @@ fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify
 
             // 4. Timestamp formatting & parsing round-trip across [1970, 2099].
             let ts = rng.gen_range_u64(0, 4_102_444_799);
-            let amz_date = format_amz_date(ts);
+            let amz_date = model::time::format_amz_date(ts);
             assert_eq!(parse_amz_date(&amz_date, &amz_date[..8]).unwrap(), ts);
 
             // 5. End-to-end SigV4 sign + verify determinism across permuted query & header order.

@@ -2,8 +2,9 @@
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs,
-    default_true, load_env, loopback_addr, read_config, resolve_relative_path, split_csv_entries,
+    default_connections, default_drain_secs, default_metrics_bind,
+    default_security_max_staleness_secs, default_timeout_secs, default_true, load_env,
+    loopback_addr, read_config, resolve_relative_path, split_csv_entries,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -53,9 +54,6 @@ const fn default_burst_secs() -> u64 {
 }
 const fn default_directory_cache_capacity() -> usize {
     crate::gateway::gateway_backend::DEFAULT_LRU_CAP
-}
-const fn default_security_max_staleness_secs() -> u64 {
-    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-table`.

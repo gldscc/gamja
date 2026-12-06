@@ -428,14 +428,6 @@ impl DocIdSet {
         }
     }
 
-    /// Materializes all document IDs as a dense [`DocBitset`].
-    pub fn to_bitset(&self) -> DocBitset {
-        match self {
-            Self::Sorted(v) => DocBitset::from_sorted_ids(v),
-            Self::Bitset(b) => b.clone(),
-        }
-    }
-
     /// Consumes `self` into a dense [`DocBitset`].
     pub fn into_bitset(self) -> DocBitset {
         match self {

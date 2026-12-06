@@ -22,7 +22,7 @@ use crate::{
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, fmt::Write as _, path::Path, sync::Arc};
+use std::{fmt, fmt::Write as _, sync::Arc};
 use tier2_review::{CompletedTier2Reviews, Tier2ReviewPlan};
 
 /// Errors returned by [`AutopilotEngine`].
@@ -279,10 +279,6 @@ impl AutopilotEngine {
         self.client.config()
     }
 
-    pub fn llm_client(&self) -> Arc<LlmClient> {
-        Arc::clone(&self.client)
-    }
-
     pub fn is_llm_enabled(&self) -> bool {
         self.client.is_enabled()
     }
@@ -303,10 +299,6 @@ impl AutopilotEngine {
         self.circuit_breaker.status(now_ms())
     }
 
-    pub fn circuit_breaker_status_at(&self, now_ms: u64) -> CircuitBreakerStatus {
-        self.circuit_breaker.status(now_ms)
-    }
-
     pub fn audit_log(&self) -> &AuditLog {
         &self.audit
     }
@@ -323,14 +315,6 @@ impl AutopilotEngine {
         &mut self.maintenance
     }
 
-    pub fn decision_engine(&self) -> &DecisionEngine {
-        &self.decision
-    }
-
-    pub fn decision_rules(&self) -> &RuleSet {
-        self.decision.rules()
-    }
-
     pub fn prescriptions(&self) -> &[DecisionPrescription] {
         self.decision.prescriptions()
     }
@@ -343,14 +327,6 @@ impl AutopilotEngine {
         self.decision
             .reload_rules(rules)
             .map_err(AutopilotError::InvalidConfig)
-    }
-
-    pub fn reload_decision_rules(&mut self, path: Option<&Path>) -> Result<usize, AutopilotError> {
-        let rules = match path {
-            Some(p) => RuleSet::load_from_path(p).map_err(AutopilotError::InvalidConfig)?,
-            None => RuleSet::default_builtin(),
-        };
-        self.reload_rules(rules)
     }
 
     pub fn reload_decision_rules_json(&mut self, json: &str) -> Result<usize, AutopilotError> {

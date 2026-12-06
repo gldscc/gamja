@@ -3,7 +3,8 @@
 use contracts::{registry::RegistryRole, validation::RejectUnknownFields};
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
-    TransferLimits, TransferLimitsWire, load_env, loopback_addr, read_config,
+    TransferLimits, TransferLimitsWire, default_security_max_staleness_secs, load_env,
+    loopback_addr, read_config,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -52,9 +53,6 @@ const fn default_uploads() -> usize {
 }
 const fn default_ttl_secs() -> u64 {
     86_400
-}
-const fn default_security_max_staleness_secs() -> u64 {
-    auth::authz::DEFAULT_SECURITY_MAX_STALENESS_SECS
 }
 fn default_role_claim() -> String {
     "role".to_owned()
