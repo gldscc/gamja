@@ -294,22 +294,55 @@ impl PooledTableClient {
         res
     }
 
+    /// Maximum 1-hop directory-refresh retries on stale-partition redirects.
+    pub const MAX_MOVED_RETRIES: usize = 1;
+
+    /// Execute `op` against `initial` state and, if it fails with a stale-partition redirect
+    /// (`is_partition_moved_error`), refresh routing state via `refresh` and retry up to
+    /// `max_retries` hops.
+    ///
+    /// Strictly preserves write safety: [`Error::OutcomeUnknown`] (and any non-redirect error)
+    /// is returned immediately without refreshing or retrying.
+    pub fn with_partition_moved_retry<S, T>(
+        max_retries: usize,
+        initial: S,
+        mut refresh: impl FnMut() -> Result<S>,
+        mut op: impl FnMut(&S, usize) -> Result<T>,
+    ) -> Result<T> {
+        let mut state = initial;
+        let mut attempt = 0usize;
+        loop {
+            match op(&state, attempt) {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if attempt < max_retries
+                        && !matches!(err, Error::OutcomeUnknown(_))
+                        && is_partition_moved_error(&err) =>
+                {
+                    state = refresh()?;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     fn execute_client_with_moved_retry<T>(
         &self,
         table_id: TableId,
         initial: (SocketAddr, Arc<TableClient>),
-        retry_resolve: impl FnOnce() -> Result<(SocketAddr, Arc<TableClient>)>,
+        mut retry_resolve: impl FnMut() -> Result<(SocketAddr, Arc<TableClient>)>,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        match self.call_with_evict(initial.0, &initial.1, &op) {
-            Err(err) if is_partition_moved_error(&err) => {
-                self.invalidate_directory(table_id);
+        Self::with_partition_moved_retry(
+            Self::MAX_MOVED_RETRIES,
+            initial,
+            || {
                 let _ = self.refresh_directory(table_id)?;
-                let (refreshed_addr, refreshed) = retry_resolve()?;
-                self.call_with_evict(refreshed_addr, &refreshed, &op)
-            }
-            other => other,
-        }
+                retry_resolve()
+            },
+            |&(addr, ref client), _| self.call_with_evict(addr, client, &op),
+        )
     }
 
     pub(super) fn execute_for_partition_id<T>(

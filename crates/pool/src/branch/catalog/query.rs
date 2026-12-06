@@ -2,7 +2,6 @@
 //! Read-only branch catalog queries and `as_of` snapshot/transaction helpers.
 
 use super::BranchStore;
-use crate::SCAN_PAGE;
 use branch::{
     codec::{State, decode_ref},
     keys,
@@ -36,30 +35,14 @@ pub(super) fn list_branches_from_snapshot(
     snap: &Snapshot,
     scope: Option<&BranchScope>,
 ) -> Result<Vec<BranchRef>> {
-    if !snap.may_contain_prefix(keys::META) {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(keys::META, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            break;
+    crate::scan_prefix_paged(snap, keys::META).visit(|_, value| {
+        let item = decode_ref(value)?;
+        if scope.is_none_or(|wanted| &item.scope == wanted) {
+            out.push(item);
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(keys::META) {
-                return Ok(out);
-            }
-            let item = decode_ref(value)?;
-            if scope.is_none_or(|wanted| &item.scope == wanted) {
-                out.push(item);
-            }
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            break;
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -108,28 +91,13 @@ pub(in crate::branch) fn has_active_child_branch_snap(
     snap: &Snapshot,
     parent_id: &BranchId,
 ) -> Result<bool> {
-    if !snap.may_contain_prefix(keys::META) {
-        return Ok(false);
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(keys::META, cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            return Ok(false);
+    let found = crate::scan_prefix_paged(snap, keys::META).visit_until(|_, value| {
+        let item = decode_ref(value)?;
+        if item.status == BranchStatus::Active && item.parent_branch.as_ref() == Some(parent_id) {
+            Ok(std::ops::ControlFlow::Break(()))
+        } else {
+            Ok(std::ops::ControlFlow::Continue(()))
         }
-        for (key, value) in &page.entries {
-            if !key.starts_with(keys::META) {
-                return Ok(false);
-            }
-            let item = decode_ref(value)?;
-            if item.status == BranchStatus::Active && item.parent_branch.as_ref() == Some(parent_id)
-            {
-                return Ok(true);
-            }
-        }
-        cursor = page.next_cursor.clone();
-        if cursor.is_none() {
-            return Ok(false);
-        }
-    }
+    })?;
+    Ok(found.is_some())
 }

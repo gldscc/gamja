@@ -15,6 +15,7 @@ pub mod projection;
 mod protocol;
 pub mod quota_ilm;
 pub mod roots;
+pub mod scan;
 pub mod scrub;
 pub mod shield;
 pub mod storage;
@@ -218,6 +219,8 @@ pub use quota_ilm::{
     IlmStorageClass, QuotaAdmission, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
     QuotaUsage, RateLimitDecision,
 };
+pub use roots::RootReference;
+pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SnapshotPageFetcher, scan_prefix_paged};
 pub use scrub::{BitRotScrubber, ScrubConfig, ScrubReport};
 pub use shield::{ShieldDetector, is_precompressed_format};
 pub use storage::{Finalization, UploadOutcome};

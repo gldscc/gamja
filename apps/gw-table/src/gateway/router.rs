@@ -181,9 +181,12 @@ impl GatewayApp {
 
         let is_write = auth_meta.is_write;
         let app = Arc::clone(self);
-        let result = tokio::time::timeout(
+        run_blocking_request(
             self.request_timeout,
-            tokio::task::spawn_blocking(move || {
+            is_write,
+            DYNAMO_JSON_CONTENT_TYPE,
+            req_id,
+            move || {
                 dispatch_target(
                     &target,
                     &json_body,
@@ -193,11 +196,9 @@ impl GatewayApp {
                     app.coordinator.as_ref(),
                     app.admission.as_ref(),
                 )
-            }),
+            },
         )
-        .await;
-
-        map_blocking_result(result, is_write, DYNAMO_JSON_CONTENT_TYPE, req_id)
+        .await
     }
 
     async fn handle_vector_post(
@@ -269,9 +270,12 @@ impl GatewayApp {
 
         let is_write = spec.is_write;
         let app = Arc::clone(self);
-        let result = tokio::time::timeout(
+        run_blocking_request(
             self.request_timeout,
-            tokio::task::spawn_blocking(move || match kind {
+            is_write,
+            "application/json",
+            req_id,
+            move || match kind {
                 RestVectorKind::DenseQuery(tbl) => handle_rest_vector_query(
                     &tbl,
                     &json_body,
@@ -293,11 +297,9 @@ impl GatewayApp {
                     app.vector_backend.as_ref(),
                     app.admission.as_ref(),
                 ),
-            }),
+            },
         )
-        .await;
-
-        map_blocking_result(result, is_write, "application/json", req_id)
+        .await
     }
 
     async fn authorize_tables(
@@ -332,29 +334,33 @@ impl GatewayApp {
     }
 }
 
-fn map_blocking_result(
-    result: std::result::Result<
-        std::result::Result<std::result::Result<Value, DynamoError>, tokio::task::JoinError>,
-        tokio::time::error::Elapsed,
-    >,
+async fn run_blocking_request<F>(
+    timeout: Duration,
     is_write: bool,
     content_type: &'static str,
     req_id: &str,
-) -> Response<Full<Bytes>> {
-    match result {
+    op: F,
+) -> Response<Full<Bytes>>
+where
+    F: FnOnce() -> std::result::Result<Value, DynamoError> + Send + 'static,
+{
+    let fut = async move {
+        if is_write {
+            gateway_kit::runtime::spawn_blocking_mutation(
+                "write worker failed after dispatch; outcome unknown",
+                move || Ok(op()),
+            )
+            .await
+        } else {
+            gateway_kit::runtime::spawn_blocking_read("gateway worker failed", move || Ok(op()))
+                .await
+        }
+    };
+    match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(Ok(val))) => json_ok_response(&val, content_type, req_id),
         Ok(Ok(Err(err))) => DynamoErrorMapper::to_http_response(&err, req_id),
-        Ok(Err(_)) => {
-            let err = if is_write {
-                DynamoErrorMapper::from_model_error(Error::outcome_unknown(
-                    "write worker failed after dispatch; outcome unknown",
-                ))
-            } else {
-                DynamoErrorMapper::from_model_error(Error::ResourceExhausted(
-                    "gateway worker failed".into(),
-                ))
-            };
-            DynamoErrorMapper::to_http_response(&err, req_id)
+        Ok(Err(err)) => {
+            DynamoErrorMapper::to_http_response(&DynamoErrorMapper::from_model_error(err), req_id)
         }
         Err(_) => {
             let err = if is_write {

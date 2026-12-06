@@ -89,26 +89,28 @@ impl LiveTableBackend {
         self.pooled.invalidate_table(table_id);
     }
 
-    fn partition_range(
+    fn table_client_for_partition(
         &self,
         table_id: TableId,
         partition_id: PartitionId,
-    ) -> std::result::Result<PartitionRange, DynamoError> {
-        let dir = self.directory(table_id)?;
-        if let Some(found) = dir.partitions.iter().find(|p| p.id == partition_id) {
-            return Ok(found.clone());
-        }
-        let fresh = self.refresh_directory(table_id)?;
-        fresh
-            .partitions
-            .iter()
-            .find(|p| p.id == partition_id)
-            .cloned()
-            .ok_or_else(|| {
-                DynamoError::not_found(format!(
-                    "partition {partition_id} not found for table {table_id}"
-                ))
-            })
+    ) -> model::Result<transport::TableClient> {
+        let dir = match self.pooled.cached_directory(table_id) {
+            Some(cached) => cached,
+            None => self.pooled.refresh_directory(table_id)?,
+        };
+        let range = match dir.partitions.iter().find(|p| p.id == partition_id) {
+            Some(found) => found.clone(),
+            None => {
+                let fresh = self.pooled.refresh_directory(table_id)?;
+                fresh
+                    .partitions
+                    .iter()
+                    .find(|p| p.id == partition_id)
+                    .cloned()
+                    .ok_or(Error::NotFound)?
+            }
+        };
+        self.pool.table_client_for_group(range.group_id)
     }
 }
 
@@ -221,10 +223,8 @@ impl PartitionExecutor for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-        let range = self.partition_range(table_id, partition_id)?;
         let client = self
-            .pool
-            .table_client_for_group(range.group_id)
+            .table_client_for_partition(table_id, partition_id)
             .map_err(DynamoErrorMapper::from_model_error)?;
         Ok(Arc::new(client))
     }
@@ -244,10 +244,8 @@ impl VectorGatewayBackend for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
-        let range = self.partition_range(table_id, partition_id)?;
         let client = self
-            .pool
-            .table_client_for_group(range.group_id)
+            .table_client_for_partition(table_id, partition_id)
             .map_err(DynamoErrorMapper::from_model_error)?;
         Ok(Arc::new(client))
     }
@@ -261,8 +259,19 @@ impl VectorGatewayBackend for LiveTableBackend {
         req: &CompactVectorsReq,
     ) -> std::result::Result<CompactVectorsResp, DynamoError> {
         if let Some(pid) = req.partition_id {
-            let port = self.vector_port_for_partition(req.table_id, pid)?;
-            match port.compact_vectors(req) {
+            let initial = self
+                .table_client_for_partition(req.table_id, pid)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let res = PooledTableClient::with_partition_moved_retry(
+                PooledTableClient::MAX_MOVED_RETRIES,
+                initial,
+                || {
+                    let _ = self.pooled.refresh_directory(req.table_id)?;
+                    self.table_client_for_partition(req.table_id, pid)
+                },
+                |client, _| client.compact_vectors(req),
+            );
+            match res {
                 Ok(resp) => return Ok(resp),
                 Err(Error::Unauthorized) if self.controller.is_some() => {}
                 Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),

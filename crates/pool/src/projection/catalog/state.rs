@@ -1,7 +1,7 @@
 //! `ProjectionStore` state, read/list lookups, and `ProjectionPort` adapter methods.
 
 use super::super::{keys, overlay, read};
-use crate::{SCAN_PAGE, blob::NativeBlob};
+use crate::blob::NativeBlob;
 use contracts::{
     BlobPort, OperationAllocator,
     files::FilesError,
@@ -87,27 +87,11 @@ impl ProjectionStore {
     /// List all mounted projections ordered by `projection_id`.
     pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
         let snap = self.store.snapshot()?;
-        if !snap.may_contain_prefix(keys::PROJ_PREFIX) {
-            return Ok(Vec::new());
-        }
         let mut out = Vec::new();
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = snap.scan_prefix(keys::PROJ_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
-            if page.entries.is_empty() {
-                break;
-            }
-            for (key, val) in &page.entries {
-                if !key.starts_with(keys::PROJ_PREFIX) {
-                    return Ok(out);
-                }
-                out.push(keys::decode_projection_ref(val)?);
-            }
-            cursor = page.next_cursor.clone();
-            if cursor.is_none() {
-                break;
-            }
-        }
+        crate::scan_prefix_paged(&snap, keys::PROJ_PREFIX).visit(|_, val| {
+            out.push(keys::decode_projection_ref(val)?);
+            Ok(())
+        })?;
         Ok(out)
     }
 
