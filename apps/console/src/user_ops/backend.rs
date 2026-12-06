@@ -18,6 +18,7 @@ const VOLUME_OWNER_PREFIX: &str = "cu/volume-owner/";
 /// Never stores standalone block volumes or snapshots; real volumes and COW snapshots
 /// live exclusively in `gamja-agent`'s `pool::block` and `BranchStore`.
 pub(crate) trait UserStateBackend: Send + Sync {
+    #[cfg(test)]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
     fn remove_table_owner(&self, table: &str) -> Result<()>;
@@ -45,6 +46,7 @@ impl StateStoreUserStateBackend {
 }
 
 impl UserStateBackend for StateStoreUserStateBackend {
+    #[cfg(test)]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         load_state_entries(
@@ -172,6 +174,7 @@ impl UserStateBackend for StateStoreUserStateBackend {
 pub(crate) struct UnavailableUserStateBackend;
 
 impl UserStateBackend for UnavailableUserStateBackend {
+    #[cfg(test)]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         Err(controller_unavailable())
     }
@@ -240,6 +243,7 @@ pub(crate) struct InMemoryUserStateBackend {
 
 #[cfg(test)]
 impl UserStateBackend for InMemoryUserStateBackend {
+    #[cfg(test)]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().table_owners.clone())
     }

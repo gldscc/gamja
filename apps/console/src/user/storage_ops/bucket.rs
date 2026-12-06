@@ -2,7 +2,7 @@
 
 use crate::{
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService},
+    user_ops::{ApiResult, UserOpsService},
 };
 use auth::user::storage::Storage;
 use contracts::{ops::IlmAction, validation::validate_bucket_name};
@@ -37,17 +37,13 @@ impl UserOpsService {
         bucket: &str,
     ) -> ApiResult<BucketQuotaIlmSummary> {
         validate_bucket_name(bucket)?;
-        let allowed = self
-            .authority
-            .authorize_session(
-                &auth.cookie,
-                "s3:ListBucket",
-                &format!("arn:aws:s3:::{bucket}"),
-            )
-            .await?;
-        if !allowed {
-            return Err(UserApiError::Forbidden("bucket summary access denied"));
-        }
+        self.require_authz(
+            auth,
+            "s3:ListBucket",
+            &format!("arn:aws:s3:::{bucket}"),
+            "bucket summary access denied",
+        )
+        .await?;
         let buckets = Arc::clone(&self.bucket_storage);
         let b_name = bucket.to_owned();
         let (spaces, _) = tokio::task::spawn_blocking(move || {
@@ -63,7 +59,10 @@ impl UserOpsService {
         .await
         .map_err(|_| Error::ResourceExhausted("bucket summary failed".into()))??;
 
-        let full_read = has_full_bucket_access(auth, bucket);
+        let full_read = self
+            .authorize_authz(auth, "s3:GetObject", &format!("arn:aws:s3:::{bucket}/*"))
+            .await
+            .unwrap_or(false);
         let space = spaces.into_iter().next();
         let (used_bytes, object_count) = if full_read {
             (
@@ -125,24 +124,4 @@ impl UserOpsService {
             ilm_rules,
         })
     }
-}
-
-fn has_full_bucket_access(auth: &UserHttpAuth, bucket: &str) -> bool {
-    let Some(range) = &auth.viewer_range else {
-        return auth.is_admin;
-    };
-    let Some(target) = range
-        .spaces
-        .buckets
-        .targets
-        .iter()
-        .find(|t| t.name == bucket || t.id == bucket)
-    else {
-        return auth.is_admin;
-    };
-    target.deny_patterns.is_empty()
-        && target
-            .allow_patterns
-            .iter()
-            .any(|p| p == "*" || p.ends_with(":*") || p.ends_with(&format!("{bucket}/*")))
 }

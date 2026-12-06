@@ -94,8 +94,8 @@ gamja ask "Summarize active Decision AI prescriptions and pending approvals" \
 
 | Control | Mechanism | Guarantee |
 | --- | --- | --- |
-| Live Identity | OIDC / SAML 2.0 / SCIM 2.0 + STS | Live configuration reload with zero gateway downtime and strict tenant RBAC |
-| Guarded Admin Ops | 4-Layer Console Gate | Admin RBAC, `Origin`/CSRF checks, 60s HMAC Preview/Confirm, BLAKE3 audit chain |
+| Live Identity | OIDC / SAML 2.0 / SCIM 2.0 + Pure Role-Only IAM + STS | Live configuration reload with zero gateway downtime, External-IdP Role policies (`gamja authz {apply,explain}`), and fail-closed tenant isolation |
+| Guarded Admin Ops | 4-Layer Console Gate | Pure Role-Only `Authorizer` gate (`ConsoleAdminOp`), `Origin`/CSRF checks, 60s HMAC Preview/Confirm, BLAKE3 audit chain |
 | Webhooks & DLQ | CloudEvents 1.0 + Circuit Breaker | Bounded retries, `X-Gamja-Signature-256` signing, full DLQ inspection and replay |
 | Ransomware Telemetry | `< 50 ns` sliding-window counter | Whitelists `.jpg`, `.png`, `.mp4`, `.gz`, `.zst`, `.zip`, `.parquet`, `.safetensors` |
 | WORM Retention | Fail-closed pre-expiry guard | Up to `10`-year retention (`315,360,000 s`); protected from online GC until expiry |

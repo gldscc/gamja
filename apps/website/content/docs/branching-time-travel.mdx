@@ -77,4 +77,4 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vector/hybrid \
 | Time-travel selectors | `latest`, `gen:<n>`, `ts:<ms>` | Historical `x-gamja-as-of` and `AsOfMs` views reject writes fail-closed |
 | Diff & merge | `fast-forward`, `source-wins`, `fail-on-conflict` | `fail-on-conflict` verifies base generation before promoting changes |
 | GC protection | Base-generation pinning | Online garbage collection retains all chunks referenced by live branches |
-| Console & API parity | `/console/api/{admin,user}/branches*` | RBAC-scoped per tenant; cross-tenant branch access denied fail-closed |
+| Console & API parity | `/console/api/{admin,user}/branches*` | IAM-scoped per tenant Role; cross-tenant branch access denied fail-closed |

@@ -1,4 +1,4 @@
-//! RBAC- and tenant-scoped User Table operations and ownership persistence.
+//! IAM-scoped User Table operations and ownership persistence.
 
 use super::{ApiResult, UserOpsService};
 use crate::{
@@ -6,15 +6,16 @@ use crate::{
     shared::proxy_transport::ProxyTransport,
     user_tables_ops::{
         CreateUserTableRequest, DeleteUserTableItemRequest, PutUserTableItemRequest,
-        ScopedTableQuery, TableItemsQueryRequest, TableItemsResponse, UpdateUserTableItemRequest,
-        UserTablesResponse, authorize_table_access, create_user_table, delete_table_item,
-        delete_user_table, list_scoped_tables, put_table_item, query_table_items,
-        resolve_table_branch_context, update_table_item,
+        TableItemsQueryRequest, TableItemsResponse, UpdateUserTableItemRequest, UserTablesResponse,
+        create_user_table, delete_table_item, delete_user_table, list_all_tables, put_table_item,
+        query_table_items, resolve_table_branch_context, table_arn, table_iam_action,
+        update_table_item,
     },
 };
 use contracts::branch::AsOfPoint;
 use model::{Error, Result};
 use serde_json::Value;
+#[cfg(test)]
 use std::collections::BTreeMap;
 use transport::{AgentPool, ControllerClient};
 
@@ -30,24 +31,32 @@ impl UserOpsService {
     }
 
     pub async fn list_tables(&self, auth: &UserHttpAuth) -> ApiResult<UserTablesResponse> {
-        let rbac = self.is_rbac_configured().await?;
-        let owners = self.load_table_owners()?;
-        let principal = auth.principal.clone();
-        let is_admin = auth.is_admin;
-        let rules = auth.effective_rules().to_vec();
-        Ok(self
-            .run_table_blocking("list tables failed", move |pool, ctrl| {
-                Ok(list_scoped_tables(&ScopedTableQuery {
-                    pool,
-                    controller: ctrl,
-                    principal: &principal,
-                    is_admin,
-                    rbac_configured: rbac,
-                    rules: &rules,
-                    owners: &owners,
-                }))
+        let has_controller = self.ops.provider().controller_client().is_some();
+        let mut tables = self
+            .run_table_blocking("list tables failed", |pool, ctrl| {
+                Ok(list_all_tables(pool, ctrl))
             })
-            .await?)
+            .await?;
+        let mut checks: Vec<(String, String)> = tables
+            .iter()
+            .map(|t| ("tables-console:Describe".to_owned(), table_arn(&t.name)))
+            .collect();
+        let probe_name = auth
+            .authz_principal
+            .as_ref()
+            .and_then(|p| p.tags().get("tenant_id"))
+            .map_or_else(|| "*".to_owned(), |t| table_arn(&format!("{t}_probe")));
+        checks.push(("tables-console:Create".to_owned(), "*".to_owned()));
+        checks.push(("tables-console:Create".to_owned(), probe_name));
+        let allowed = self.authorize_authz_batch(auth, &checks).await?;
+        let create_probe_ok = allowed.get(tables.len()).copied().unwrap_or(false)
+            || allowed.get(tables.len() + 1).copied().unwrap_or(false);
+        let mut allowed_iter = allowed.into_iter();
+        tables.retain(|_| allowed_iter.next().unwrap_or(false));
+        Ok(UserTablesResponse {
+            tables,
+            can_create: has_controller && create_probe_ok,
+        })
     }
 
     pub async fn create_table(
@@ -55,17 +64,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: CreateUserTableRequest,
     ) -> ApiResult<Value> {
-        let rbac = self.is_rbac_configured().await?;
-        let owners = self.load_table_owners()?;
-        authorize_table_access(
-            &auth.principal,
-            auth.is_admin,
-            rbac,
-            auth.effective_rules(),
-            &req.name,
-            "create",
-            owners.get(&req.name).map(String::as_str),
-        )?;
+        self.authorize_table(auth, &req.name, "create").await?;
         let table_name = req.name.clone();
         let ctrl = self.ops.provider().controller_client().cloned();
         let view = tokio::task::spawn_blocking(move || create_user_table(ctrl.as_ref(), req))
@@ -81,18 +80,14 @@ impl UserOpsService {
         table_name: &str,
         action: &str,
     ) -> ApiResult<()> {
-        let rbac = self.is_rbac_configured().await?;
-        let owners = self.load_table_owners()?;
-        authorize_table_access(
-            &auth.principal,
-            auth.is_admin,
-            rbac,
-            auth.effective_rules(),
-            table_name,
-            action,
-            owners.get(table_name).map(String::as_str),
-        )?;
-        Ok(())
+        let iam_action = table_iam_action(action);
+        self.require_authz(
+            auth,
+            iam_action,
+            &table_arn(table_name),
+            "table access denied by IAM policy",
+        )
+        .await
     }
 
     pub async fn delete_table(&self, auth: &UserHttpAuth, table_name: &str) -> ApiResult<Value> {
@@ -163,7 +158,8 @@ impl UserOpsService {
         table_name: &str,
         req: DeleteUserTableItemRequest,
     ) -> ApiResult<Value> {
-        self.authorize_table(auth, table_name, "delete").await?;
+        self.authorize_table(auth, table_name, "delete_item")
+            .await?;
         let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
         let name = table_name.to_owned();
         Ok(self
@@ -173,6 +169,7 @@ impl UserOpsService {
             .await?)
     }
 
+    #[cfg(test)]
     pub(crate) fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         self.user_state.load_table_owners()
     }

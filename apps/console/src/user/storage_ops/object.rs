@@ -2,7 +2,7 @@
 
 use crate::{
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService, now_secs},
+    user_ops::{ApiResult, UserOpsService, now_secs},
 };
 use auth::{
     sigv4::{SigV4Credentials, SigV4PresignRequest, format_amz_date, presign_v4},
@@ -54,25 +54,20 @@ impl UserOpsService {
         validate_object_key(&req.source_key)?;
         validate_object_key(&req.dest_key)?;
 
-        let get_ok = self
-            .authority
-            .authorize_session(
-                &auth.cookie,
-                "s3:GetObject",
-                &format!("arn:aws:s3:::{}/{}", req.source_bucket, req.source_key),
-            )
-            .await?;
-        let put_ok = self
-            .authority
-            .authorize_session(
-                &auth.cookie,
-                "s3:PutObject",
-                &format!("arn:aws:s3:::{}/{}", req.dest_bucket, req.dest_key),
-            )
-            .await?;
-        if !get_ok || !put_ok {
-            return Err(UserApiError::Forbidden("object copy denied by RBAC"));
-        }
+        self.require_authz(
+            auth,
+            "s3:GetObject",
+            &format!("arn:aws:s3:::{}/{}", req.source_bucket, req.source_key),
+            "object copy source read denied by IAM policy",
+        )
+        .await?;
+        self.require_authz(
+            auth,
+            "s3:PutObject",
+            &format!("arn:aws:s3:::{}/{}", req.dest_bucket, req.dest_key),
+            "object copy destination write denied by IAM policy",
+        )
+        .await?;
 
         let version = match req
             .version
@@ -91,6 +86,24 @@ impl UserOpsService {
                     .version
             }
         };
+
+        if auth.cookie.is_empty() {
+            let buckets = Arc::clone(&self.bucket_storage);
+            let src_b = req.source_bucket.clone();
+            let src_k = req.source_key.clone();
+            let dst_b = req.dest_bucket.clone();
+            let dst_k = req.dest_key.clone();
+            let copied = tokio::task::spawn_blocking(move || {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                buckets.copy(&src_b, &src_k, &version, &dst_b, &dst_k, &cancel)
+            })
+            .await
+            .map_err(|_| Error::ResourceExhausted("bucket copy failed".into()))??;
+            return Ok(serde_json::json!({
+                "ok": true,
+                "version": copied.version,
+            }));
+        }
 
         let payload = serde_json::json!({
             "operation": "copy",
@@ -126,17 +139,13 @@ impl UserOpsService {
                 );
             }
         };
-        let allowed = self
-            .authority
-            .authorize_session(
-                &auth.cookie,
-                s3_action,
-                &format!("arn:aws:s3:::{}/{}", req.bucket, req.key),
-            )
-            .await?;
-        if !allowed {
-            return Err(UserApiError::Forbidden("presign denied for bucket or key"));
-        }
+        self.require_authz(
+            auth,
+            s3_action,
+            &format!("arn:aws:s3:::{}/{}", req.bucket, req.key),
+            "presign denied for bucket or key",
+        )
+        .await?;
         let buckets = Arc::clone(&self.bucket_storage);
         let bucket_name = req.bucket.clone();
         let exists = tokio::task::spawn_blocking(move || {
@@ -154,19 +163,41 @@ impl UserOpsService {
         }
 
         let sts_duration = req.expires_secs.clamp(900, 3_600);
-        let issued = self
-            .authority
-            .issue_user_sts(IssueUserStsRequest {
-                cookie: &auth.cookie,
-                csrf: &auth.csrf_token,
-                duration_seconds: sts_duration,
-                scope: UserStsScope::S3,
-                role_session_name: Some("console-presign"),
-            })
-            .await?;
-
         let now = now_secs();
-        let sts_remaining = issued.credentials.expiration.saturating_sub(now);
+        let (access_key, secret_key, session_token, expiration) = if auth.cookie.is_empty()
+            && let (Some(ak), Some(cred)) = (&auth.signing_access_key, &auth.signing_credential)
+        {
+            (
+                ak.clone(),
+                cred.secret_key.expose_secret().to_owned(),
+                cred.session_token.clone(),
+                cred.expires_at
+                    .unwrap_or_else(|| now.saturating_add(sts_duration)),
+            )
+        } else {
+            let issued = self
+                .authority
+                .issue_user_sts(IssueUserStsRequest {
+                    cookie: &auth.cookie,
+                    csrf: &auth.csrf_token,
+                    duration_seconds: sts_duration,
+                    scope: UserStsScope::S3,
+                    role_session_name: Some("console-presign"),
+                })
+                .await?;
+            (
+                issued.credentials.access_key_id,
+                issued
+                    .credentials
+                    .secret_access_key
+                    .expose_secret()
+                    .to_owned(),
+                Some(issued.credentials.session_token),
+                issued.credentials.expiration,
+            )
+        };
+
+        let sts_remaining = expiration.saturating_sub(now);
         if sts_remaining == 0 {
             return Err(Error::Unauthorized.into());
         }
@@ -177,12 +208,12 @@ impl UserOpsService {
         let path = format!("/{}/{}", req.bucket, req.key);
         let url = presign_v4(SigV4PresignRequest {
             credentials: SigV4Credentials {
-                access_key: &issued.credentials.access_key_id,
-                secret_key: issued.credentials.secret_access_key.expose_secret(),
+                access_key: &access_key,
+                secret_key: &secret_key,
                 region: "us-east-1",
                 service: "s3",
             },
-            session_token: Some(issued.credentials.session_token.as_str()),
+            session_token: session_token.as_deref(),
             method: &method,
             endpoint,
             path: &path,

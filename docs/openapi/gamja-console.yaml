@@ -2,15 +2,15 @@ openapi: 3.1.0
 info:
   title: Gamja Console HTTP API
   version: 0.3.0
-  summary: Stateless Gamja operations console, IAM/STS/SCIM endpoint, RBAC-scoped User Space, and 4-layer guarded Admin API.
+  summary: Stateless Gamja operations console, Pure Role-Only IAM/Authz/STS/SCIM endpoint, IAM-scoped User Space, and 4-layer guarded Admin API.
   description: |
     Live HTTP/1.1 API exposed by `gamja-console` (`:8080`, paired with `:9090` `/livez`, `/readyz`, `/metrics`).
 
     **Transport & CSRF security model:**
     - Non-loopback requests require `X-Forwarded-Proto: https` from a configured trusted proxy (`trusted_proxy_ips` / `trusted_proxy_cidrs`); otherwise requests are rejected fail-closed with `403`.
     - Browser session endpoints use an `HttpOnly; SameSite=Strict` session cookie (`gamja_session`). State-changing (`POST` / `PUT`) browser routes enforce strict `Origin` matching against `public_origin` plus the `X-Gamja-CSRF` header.
-    - User Space routes (`/console/api/user/*`) enforce per-resource RBAC and optional `X-Gamja-Branch` selector validation.
-    - Admin routes (`/console/api/admin/*`, `/console/api/ops/*`, `/console/api/events/*`, `/console/api/hooks*`, `/console/api/autopilot/*`, `/console/api/tables/*`) require an authenticated `console_admin` session.
+    - User Space routes (`/console/api/user/*`) enforce per-resource Pure Role-Only IAM policies via `Authorizer` and optional `X-Gamja-Branch` selector validation.
+    - Admin routes (`/console/api/admin/*`, `/console/api/ops/*`, `/console/api/events/*`, `/console/api/hooks*`, `/console/api/autopilot/*`, `/console/api/tables/*`) enforce canonical IAM actions via the static route requirement table and `ConsoleAdminOp::requirement()`.
     - `gamja-console` compiles without `crates/autopilot` and holds zero LLM API keys; `/console/api/autopilot/*` proxies to standalone `gamja-autopilot` (`:8082`) only when `GAMJA_AUTOPILOT_URL` is configured.
   license:
     name: MIT
@@ -25,7 +25,7 @@ servers:
 
 tags:
   - name: Auth & Identity
-    description: Session, OIDC, SAML 2.0, SCIM 2.0, RBAC, STS, and service account management.
+    description: Session, OIDC, SAML 2.0, SCIM 2.0, Pure Role-Only IAM (`/auth/v1/authz/*`), STS, and service account management.
   - name: Admin Cluster & Guarded Ops
     description: Cluster snapshots, placement preview, 4-layer guarded admin ops, telemetry, doctor, quotas, ILM, backups, and erasure summary.
   - name: Admin Auth & Shield
@@ -37,7 +37,7 @@ tags:
   - name: Admin Data Management
     description: Admin COW branches, Unified Projections, Storage-Native Auto-RAG, and hybrid/multi-vector table search.
   - name: User Space
-    description: RBAC-scoped buckets, objects, file shares, OCI registry, tables/vector search, block volumes, webhooks, branches, projections, Auto-RAG, and STS credentials.
+    description: IAM-scoped buckets, objects, file shares, OCI registry, tables/vector search, block volumes, webhooks, branches, projections, Auto-RAG, and STS credentials.
 
 components:
   securitySchemes:
@@ -60,7 +60,7 @@ components:
       name: X-Gamja-Branch
       in: header
       required: false
-      description: Optional COW branch selector validated against caller RBAC on `/console/api/user/*` routes.
+      description: Optional COW branch selector validated against caller IAM permissions on `/console/api/user/*` routes.
       schema:
         type: string
     SegmentId:
@@ -512,22 +512,35 @@ paths:
       responses:
         '302':
           description: Redirect to Console UI with session cookie
-  /auth/rbac:
+  /auth/v1/authz/actions:
     get:
       tags: [Auth & Identity]
-      summary: List RBAC policies and external claim mappings
+      summary: List canonical IAM actions in the Gamja action catalog
       security:
         - SessionCookie: []
       responses:
         '200':
-          description: RBAC mappings JSON
+          description: Action catalog list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /auth/v1/authz/namespaces:
+    get:
+      tags: [Auth & Identity]
+      summary: List pure role-only authorization namespaces
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Paginated namespace list
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
     post:
       tags: [Auth & Identity]
-      summary: Upsert or delete RBAC mappings
+      summary: Create an authorization namespace
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -539,32 +552,382 @@ paths:
               $ref: '#/components/schemas/JsonObject'
       responses:
         '200':
-          description: Updated RBAC state
-  /auth/rbac/simulate:
-    post:
-      tags: [Auth & Identity]
-      summary: Dry-run RBAC evaluation for a principal, action, and resource ARN
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/JsonObject'
-      responses:
-        '200':
-          description: Simulation result
-  /auth/directory:
+          description: Created namespace record
+  /auth/v1/authz/namespaces/{namespace}:
     get:
       tags: [Auth & Identity]
-      summary: List SCIM-provisioned users and groups
+      summary: Fetch an authorization namespace
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Namespace record
+    put:
+      tags: [Auth & Identity]
+      summary: Update an authorization namespace
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated namespace record
+    delete:
+      tags: [Auth & Identity]
+      summary: Delete an empty authorization namespace
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deletion result
+  /auth/v1/authz/namespaces/{namespace}/boundary:
+    put:
+      tags: [Auth & Identity]
+      summary: Set a namespace permission boundary policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated namespace record
+    delete:
+      tags: [Auth & Identity]
+      summary: Clear a namespace permission boundary policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated namespace record
+  /auth/v1/authz/policies:
+    get:
+      tags: [Auth & Identity]
+      summary: List managed IAM policies in a namespace
       security:
         - SessionCookie: []
       responses:
         '200':
-          description: Directory snapshot
+          description: Paginated managed policies list
+    post:
+      tags: [Auth & Identity]
+      summary: Create a managed IAM policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Created managed policy record
+  /auth/v1/authz/policies/{namespace}/{name}:
+    get:
+      tags: [Auth & Identity]
+      summary: Fetch a managed IAM policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Managed policy record
+    put:
+      tags: [Auth & Identity]
+      summary: Update a managed IAM policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated managed policy record
+    delete:
+      tags: [Auth & Identity]
+      summary: Delete an unattached managed IAM policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deletion result
+  /auth/v1/authz/roles:
+    get:
+      tags: [Auth & Identity]
+      summary: List IAM roles in a namespace
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Paginated IAM roles list
+    post:
+      tags: [Auth & Identity]
+      summary: Create an IAM role
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Created IAM role record
+  /auth/v1/authz/roles/{namespace}/{name}:
+    get:
+      tags: [Auth & Identity]
+      summary: Fetch an IAM role
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: IAM role record
+    put:
+      tags: [Auth & Identity]
+      summary: Update an IAM role
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated IAM role record
+    delete:
+      tags: [Auth & Identity]
+      summary: Delete an IAM role
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: namespace
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deletion result
+  /auth/v1/authz/resource-policies:
+    get:
+      tags: [Auth & Identity]
+      summary: List S3 bucket resource policies
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Paginated bucket resource policies
+    post:
+      tags: [Auth & Identity]
+      summary: Upsert an S3 bucket resource policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Resource policy mutation reply
+  /auth/v1/authz/resource-policies/{bucket}:
+    get:
+      tags: [Auth & Identity]
+      summary: Fetch an S3 bucket resource policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: bucket
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Resource policy record
+    put:
+      tags: [Auth & Identity]
+      summary: Create or update an S3 bucket resource policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: bucket
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Resource policy mutation reply
+    delete:
+      tags: [Auth & Identity]
+      summary: Delete an S3 bucket resource policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - name: bucket
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deletion result
+  /auth/v1/authz/explain:
+    post:
+      tags: [Auth & Identity]
+      summary: Evaluate and explain an authorization decision for a Role or Principal
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Decision trace and effective document IDs
+  /auth/v1/authz/capabilities:
+    post:
+      tags: [Auth & Identity]
+      summary: Batch-check IAM capabilities for the authenticated caller
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Batch capability decision results
   /auth/service-accounts:
     get:
       tags: [Auth & Identity]
@@ -1701,7 +2064,7 @@ paths:
           description: Ranked multi-vector hits
 
   # ---------------------------------------------------------------------------
-  # User Space (RBAC-scoped; supports optional X-Gamja-Branch header)
+  # User Space (IAM-scoped via Authorizer; supports optional X-Gamja-Branch header)
   # ---------------------------------------------------------------------------
   /console/api/user/endpoints:
     get:
@@ -1715,7 +2078,7 @@ paths:
   /console/api/user/catalog:
     get:
       tags: [User Space]
-      summary: List RBAC-accessible buckets and file shares for the signed-in user
+      summary: List IAM-accessible buckets and file shares for the signed-in user
       security:
         - SessionCookie: []
       responses:
@@ -1733,7 +2096,7 @@ paths:
   /console/api/user/containers:
     post:
       tags: [User Space]
-      summary: Create a bucket or file share within user RBAC permissions
+      summary: Create a bucket or file share within caller IAM permissions
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -1856,7 +2219,7 @@ paths:
   /console/api/user/tables:
     get:
       tags: [User Space]
-      summary: List RBAC-accessible tables
+      summary: List IAM-accessible tables
       security:
         - SessionCookie: []
       responses:
@@ -1964,7 +2327,7 @@ paths:
   /console/api/user/tables/{table}/hybrid-search:
     post:
       tags: [User Space]
-      summary: Execute RBAC-authorized hybrid dense+BM25 RRF search
+      summary: Execute IAM-authorized hybrid dense+BM25 RRF search
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -1982,7 +2345,7 @@ paths:
   /console/api/user/tables/{table}/multivec-search:
     post:
       tags: [User Space]
-      summary: Execute RBAC-authorized ColBERT `MaxSim` multi-vector search
+      summary: Execute IAM-authorized ColBERT `MaxSim` multi-vector search
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -2000,7 +2363,7 @@ paths:
   /console/api/user/volumes:
     get:
       tags: [User Space]
-      summary: List RBAC-accessible block volumes
+      summary: List IAM-accessible block volumes
       security:
         - SessionCookie: []
       responses:
@@ -2131,7 +2494,7 @@ paths:
           description: 'Branch list (`{ "branches": [...] }`)'
     post:
       tags: [User Space]
-      summary: Create a COW branch within user RBAC scope
+      summary: Create a COW branch within caller IAM scope
       security:
         - SessionCookie: []
           CsrfToken: []
@@ -2248,7 +2611,7 @@ paths:
   /console/api/user/projections:
     get:
       tags: [User Space]
-      summary: List RBAC-accessible Unified Projections
+      summary: List IAM-accessible Unified Projections
       security:
         - SessionCookie: []
       parameters:
@@ -2309,7 +2672,7 @@ paths:
   /console/api/user/autorag:
     get:
       tags: [User Space]
-      summary: List RBAC-accessible Auto-RAG policies
+      summary: List IAM-accessible Auto-RAG policies
       security:
         - SessionCookie: []
       parameters:

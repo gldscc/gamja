@@ -4,6 +4,7 @@ use super::{ConfirmationSigner, DirectAuditRing, direct::execute_direct_agent};
 use crate::{
     admin::ops::{
         AdminOpExecuteRequest, AdminOpPreviewReply, CONFIRMATION_TTL_SECS, ConsoleAdminOp,
+        admin_op_sha256_hex, admin_op_to_controller, validate_admin_op,
     },
     shared::now_secs,
     table_admin,
@@ -73,10 +74,10 @@ impl GuardedOpPipeline<'_> {
     }
 
     fn validate(op: ConsoleAdminOp) -> Result<ValidatedOp> {
-        op.validate()?;
+        validate_admin_op(&op)?;
         let action = op.action_name();
         let target = op.target_label();
-        let cmd_hash = op.canonical_sha256_hex()?;
+        let cmd_hash = admin_op_sha256_hex(&op)?;
         Ok(ValidatedOp {
             op,
             action,
@@ -167,7 +168,7 @@ impl GuardedOpPipeline<'_> {
                 })
             }
             _ => {
-                let controller_op = validated.op.to_controller_op()?;
+                let controller_op = admin_op_to_controller(&validated.op)?;
                 if let Some(controller) = self.controller {
                     let reply = controller.admin_execute(&AdminOpRequest {
                         on_behalf_of: actor.to_owned(),

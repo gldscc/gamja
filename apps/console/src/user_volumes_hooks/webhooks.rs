@@ -60,7 +60,11 @@ impl UserOpsService {
         if req.id.starts_with("u.") {
             return Err(UserApiError::Forbidden("reserved user hook id prefix"));
         }
-        if !auth.is_admin {
+        let allow_wildcard = self
+            .authorize_authz(auth, "system:ConfigPut", "*")
+            .await
+            .unwrap_or(false);
+        if !allow_wildcard {
             validate_user_hook_filter(&req.filter)?;
         }
         let raw_id = req.id.clone();
@@ -87,7 +91,11 @@ impl UserOpsService {
             if hook.id.starts_with("u.") {
                 return Err(UserApiError::Forbidden("reserved user hook id prefix"));
             }
-            if !auth.is_admin {
+            let allow_wildcard = self
+                .authorize_authz(auth, "system:ConfigPut", "*")
+                .await
+                .unwrap_or(false);
+            if !allow_wildcard {
                 validate_user_hook_filter(&hook.filter)?;
             }
             hook.id = scope_hook_id(&auth.principal, &hook.id)?;

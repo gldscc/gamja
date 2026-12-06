@@ -4,7 +4,7 @@ use super::{
     BASE_SPEC, ConsoleConfig,
     types::{SamlSettings, ScimSettings},
 };
-use gateway_kit::{EnvReader, split_csv_entries};
+use gateway_kit::EnvReader;
 use model::{Error, Result, env as gamja_env};
 use std::path::PathBuf;
 
@@ -76,17 +76,6 @@ impl ConsoleConfig {
                 ));
             }
             self.auth.bootstrap_admin_password_file = Some(path);
-        }
-        if let Some(v) = env.get("GAMJA_RBAC_POLICY_CSV") {
-            let scopes = env
-                .get("GAMJA_RBAC_SCOPES")
-                .map(|s| split_csv_entries(&s))
-                .unwrap_or_else(|| vec!["groups".to_owned()]);
-            self.auth.rbac = Some(auth::rbac::Settings {
-                scopes,
-                default_role: env.get("GAMJA_RBAC_DEFAULT_ROLE"),
-                policy_csv: v,
-            });
         }
         if let (Some(entity_id), Some(sso_url)) = (
             env.get("GAMJA_SAML_ENTITY_ID"),

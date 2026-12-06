@@ -1,17 +1,19 @@
 #![forbid(unsafe_code)]
-//! Tenant-scoped User Space unified projection ACLs and CRUD operations for `gamja-console`.
+//! IAM-scoped User Space unified projection ACLs and CRUD operations for `gamja-console`.
 
 use crate::{
     projection_ops::ProjectionCatalogService,
     router::user::UserHttpAuth,
-    shared::auth_gate::check_owner_or_admin,
     user_ops::{ApiResult, UserApiError, UserOpsService},
-    user_tables_ops::eval_effective_rules,
 };
 use contracts::unified_view::{
     CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionMode, ProjectionRef,
     ProjectionSource,
 };
+
+fn projection_arn(id: &ProjectionId) -> String {
+    format!("arn:gamja:storage:::projection/{}", id.as_str())
+}
 
 impl UserOpsService {
     pub(crate) fn projection_catalog(&self) -> &ProjectionCatalogService {
@@ -27,49 +29,34 @@ impl UserOpsService {
         write: bool,
     ) -> ApiResult<()> {
         source.validate()?;
-        let rbac = self.is_rbac_configured().await?;
         match source {
             ProjectionSource::S3Bucket { bucket, prefix } => {
-                let list_ok = self
-                    .authority
-                    .authorize_session(
-                        &auth.cookie,
-                        "s3:ListBucket",
-                        &format!("arn:aws:s3:::{bucket}"),
-                    )
-                    .await?;
-                if !list_ok {
-                    return Err(UserApiError::Forbidden(
-                        "S3 bucket projection access denied",
-                    ));
-                }
+                self.require_authz(
+                    auth,
+                    "s3:ListBucket",
+                    &format!("arn:aws:s3:::{bucket}"),
+                    "S3 bucket projection access denied",
+                )
+                .await?;
                 let trimmed_prefix = prefix.trim_start_matches('/');
                 let obj_resource = format!("arn:aws:s3:::{bucket}/{trimmed_prefix}*");
-                let get_ok = self
-                    .authority
-                    .authorize_session(&auth.cookie, "s3:GetObject", &obj_resource)
-                    .await?;
-                if !get_ok {
-                    return Err(UserApiError::Forbidden(
-                        "S3 object prefix projection access denied",
-                    ));
-                }
-                if write && !auth.is_admin {
+                self.require_authz(
+                    auth,
+                    "s3:GetObject",
+                    &obj_resource,
+                    "S3 object prefix projection access denied",
+                )
+                .await?;
+                if write {
                     let put_ok = self
-                        .authority
-                        .authorize_session(&auth.cookie, "s3:PutObject", &obj_resource)
+                        .authorize_authz(auth, "s3:PutObject", &obj_resource)
                         .await?;
                     let create_ok = self
-                        .authority
-                        .authorize_session(
-                            &auth.cookie,
-                            "s3:CreateBucket",
-                            &format!("arn:aws:s3:::{bucket}"),
-                        )
+                        .authorize_authz(auth, "s3:CreateBucket", &format!("arn:aws:s3:::{bucket}"))
                         .await?;
                     if !put_ok && !create_ok {
                         return Err(UserApiError::Forbidden(
-                            "S3 bucket COW projection mutation denied by RBAC",
+                            "S3 bucket COW projection mutation denied by IAM policy",
                         ));
                     }
                 }
@@ -79,56 +66,25 @@ impl UserOpsService {
                 repository,
                 reference: _,
             } => {
-                if auth.is_admin {
-                    if rbac
-                        && !auth.effective_rules().is_empty()
-                        && !eval_effective_rules(
-                            auth.effective_rules(),
-                            "registry",
-                            if write { "push" } else { "pull" },
-                            repository,
-                        )
-                    {
+                let repo_arn = format!("arn:gamja:registry:::repository/{repository}");
+                if write {
+                    self.require_authz(
+                        auth,
+                        "registry:Push",
+                        &repo_arn,
+                        "OCI COW projection denied by IAM policy",
+                    )
+                    .await?;
+                } else {
+                    let pull_ok = self
+                        .authorize_authz(auth, "registry:Pull", &repo_arn)
+                        .await?;
+                    let push_ok = self
+                        .authorize_authz(auth, "registry:Push", &repo_arn)
+                        .await?;
+                    if !pull_ok && !push_ok {
                         return Err(UserApiError::Forbidden(
-                            "OCI repository projection denied by RBAC",
-                        ));
-                    }
-                    return Ok(());
-                }
-
-                if let Some(range) = &auth.viewer_range {
-                    if !range.spaces.registry.configured {
-                        return Err(UserApiError::Forbidden(
-                            "OCI registry is not configured for user projections",
-                        ));
-                    }
-                    if write && !range.spaces.registry.can_push {
-                        return Err(UserApiError::Forbidden(
-                            "OCI COW projection requires registry push permission",
-                        ));
-                    }
-                    if !write && !range.spaces.registry.can_pull && !range.spaces.registry.can_push
-                    {
-                        return Err(UserApiError::Forbidden(
-                            "OCI projection requires registry pull permission",
-                        ));
-                    }
-                } else if !rbac {
-                    return Err(UserApiError::Forbidden(
-                        "OCI repository projection denied (no RBAC range)",
-                    ));
-                }
-
-                if rbac {
-                    let rules = auth.effective_rules();
-                    let pull_ok = eval_effective_rules(rules, "registry", "pull", repository);
-                    let push_ok = eval_effective_rules(rules, "registry", "push", repository);
-                    if write && !push_ok {
-                        return Err(UserApiError::Forbidden("OCI COW projection denied by RBAC"));
-                    }
-                    if !write && !pull_ok && !push_ok {
-                        return Err(UserApiError::Forbidden(
-                            "OCI repository projection denied by RBAC",
+                            "OCI repository projection denied by IAM policy",
                         ));
                     }
                 }
@@ -143,21 +99,16 @@ impl UserOpsService {
         source_kind: Option<&str>,
     ) -> ApiResult<Vec<ProjectionRef>> {
         let projections = self.projections.list_projections(source_kind)?;
-        let caller_roles: Vec<String> = auth
-            .viewer_range
-            .as_ref()
-            .map(|r| r.roles.clone())
-            .unwrap_or_default();
-
         let mut out = Vec::new();
         for proj in projections {
-            if !auth.is_admin
-                && proj.rbac.owner_principal != auth.principal
-                && proj
-                    .rbac
-                    .authorize(&auth.principal, &caller_roles, false)
-                    .is_err()
-            {
+            let list_ok = self
+                .authorize_authz(
+                    auth,
+                    "storage:ProjectionList",
+                    &projection_arn(&proj.projection_id),
+                )
+                .await?;
+            if !list_ok {
                 continue;
             }
             if self
@@ -178,12 +129,20 @@ impl UserOpsService {
         _explicit_rbac: bool,
     ) -> ApiResult<ProjectionRef> {
         req.validate()?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &req.spec.rbac.owner_principal,
-            &auth.principal,
-            "cross-tenant projection owner denied",
-        )?;
+        self.require_authz(
+            auth,
+            "storage:ProjectionManage",
+            &projection_arn(&req.spec.projection_id),
+            "projection creation denied by IAM policy",
+        )
+        .await?;
+        if req.spec.rbac.owner_principal != auth.principal
+            && !self.authorize_authz(auth, "system:ConfigPut", "*").await?
+        {
+            return Err(UserApiError::Forbidden(
+                "cross-tenant projection owner denied",
+            ));
+        }
 
         let is_write = !req.spec.mode.is_read_only();
         self.authorize_projection_source(auth, &req.spec.source, is_write)
@@ -191,12 +150,14 @@ impl UserOpsService {
 
         if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode
             && self.branches.get_branch(branch_id).is_ok()
-            && !auth.is_admin
             && let Some(owner) = self
                 .user_state
                 .load_branch_owners()?
                 .get(branch_id.as_str())
             && owner != &auth.principal
+            && !self
+                .authorize_authz(auth, "storage:BranchManage", "*")
+                .await?
         {
             return Err(UserApiError::Forbidden(
                 "cross-tenant projection overlay branch denied",
@@ -212,12 +173,20 @@ impl UserOpsService {
         projection_id: &ProjectionId,
     ) -> ApiResult<()> {
         let proj = self.projections.get_projection(projection_id)?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &proj.rbac.owner_principal,
-            &auth.principal,
-            "cross-tenant projection unmount denied",
-        )?;
+        self.require_authz(
+            auth,
+            "storage:ProjectionManage",
+            &projection_arn(projection_id),
+            "projection delete denied by IAM policy",
+        )
+        .await?;
+        if proj.rbac.owner_principal != auth.principal
+            && !self.authorize_authz(auth, "system:ConfigPut", "*").await?
+        {
+            return Err(UserApiError::Forbidden(
+                "cross-tenant projection unmount denied",
+            ));
+        }
         self.authorize_projection_source(auth, &proj.source, false)
             .await?;
         Ok(self.projections.delete_projection(&DeleteProjectionReq {

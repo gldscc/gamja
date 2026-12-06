@@ -4,7 +4,7 @@ use super::http::{BoxBody, boxed_text};
 use http::{Response, StatusCode};
 use model::Error;
 
-/// Error type for RBAC- and tenant-scoped user-space HTTP API operations.
+/// Error type for IAM- and tenant-scoped user-space HTTP API operations.
 #[derive(Debug)]
 pub enum UserApiError {
     Forbidden(&'static str),

@@ -74,6 +74,6 @@ curl --cacert ./local-ca.crt -i \
 | Random file seek | `O(log chunks)` | Binary search over FastCDC/BLAKE3 extent spans for sparse tensor reads |
 | OCI Range lazy-pull | `HTTP 206` / `416` | Streams only chunks intersecting the requested `Range` header |
 | Projection write isolation | `ro` or `cow` | `ro` blocks mutations; `cow` writes solely into the target `--branch` |
-| Unified RBAC & CIDR gate | Fail-closed `403` / `EACCES` | `ProjectionRbacScope` enforces owner/role ACLs; NFS requires `GAMJA_NFS_ALLOWED_PEERS` |
-| OCI repository RBAC | Deny-by-default | `GAMJA_REGISTRY_ROLES_JSON` maps OIDC groups to per-repository `pull`/`push` |
+| Unified IAM & CIDR gate | Fail-closed `403` / `EACCES` | `auth::authz::Authorizer` enforces Role IAM policies; NFS requires `GAMJA_NFS_ALLOWED_PEERS` |
+| OCI repository IAM | Deny-by-default | External-IdP Role policies grant `registry:Pull` / `registry:Push` on `arn:gamja:registry:::repository/*` |
 | Online GC safety | Live receipt pinning | Chunks referenced by active projections are pinned against reclamation |

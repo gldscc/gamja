@@ -28,8 +28,113 @@ use std::{
 
 const VOL_A_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VOL_B_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const TENANT_RBAC_POLICY: &str = "g, gamja_role:team-a, role:team-a\np, role:team-a, buckets, get, bucket-a, allow\np, role:team-a, objects, *, bucket-a/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, *, share-a/*, allow\np, role:team-a, registry, push, team-a/*, allow\np, role:team-a, tables, *, team_a_*, allow\np, role:team-a, volumes, *, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, allow\ng, gamja_role:team-b, role:team-b\np, role:team-b, buckets, get, bucket-b, allow\np, role:team-b, objects, *, bucket-b/*, allow\np, role:team-b, shares, get, share-b, allow\np, role:team-b, files, *, share-b/*, allow\np, role:team-b, registry, push, team-b/*, allow\np, role:team-b, tables, *, team_b_*, allow\np, role:team-b, volumes, get, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, allow\ng, k8s_namespace:prod-apps, role:k8s-worker\np, role:k8s-worker, objects, *, *, allow\np, role:k8s-worker, tables, *, *, allow\np, role:k8s-worker, credentials, create, *, allow\n";
-const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::123456789012:role/k8s-irsa-worker";
+const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::000000000000:role/k8s-irsa-worker";
+const TENANT_RW_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-rw";
+const TENANT_RO_VOL_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-ro-vol";
+
+fn trust_oidc_tags_policy() -> String {
+    serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Principal": "*",
+            "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"]
+        }]
+    })
+    .to_string()
+}
+
+fn tenant_template_policy(volume_actions: serde_json::Value) -> String {
+    serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:ListAllMyBuckets",
+                    "system:Status",
+                    "storage:Status",
+                    "webdav:List",
+                    "tables-console:List",
+                    "volumes:List",
+                    "cluster:HooksManage",
+                    "sts:AssumeRole"
+                ],
+                "Resource": "*"
+            },
+            {
+                "Effect": "Allow",
+                "Action": "s3:*",
+                "Resource": [
+                    "arn:aws:s3:::bucket-${aws:PrincipalTag/tenant_suffix}",
+                    "arn:aws:s3:::bucket-${aws:PrincipalTag/tenant_suffix}/*"
+                ]
+            },
+            {
+                "Effect": "Allow",
+                "Action": "webdav:*",
+                "Resource": [
+                    "arn:gamja:webdav:::share/share-${aws:PrincipalTag/tenant_suffix}",
+                    "arn:gamja:webdav:::share/share-${aws:PrincipalTag/tenant_suffix}/*"
+                ]
+            },
+            {
+                "Effect": "Allow",
+                "Action": "registry:*",
+                "Resource": [
+                    "arn:gamja:registry:::repository/team-${aws:PrincipalTag/tenant_suffix}",
+                    "arn:gamja:registry:::repository/team-${aws:PrincipalTag/tenant_suffix}/*"
+                ]
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["tables-console:*", "dynamodb:*", "gamjavector:*"],
+                "Resource": "arn:aws:dynamodb:*:*:table/team_${aws:PrincipalTag/tenant_suffix}_*"
+            },
+            {
+                "Effect": "Allow",
+                "Action": volume_actions,
+                "Resource": "arn:gamja:volumes::${aws:PrincipalTag/tenant_id}:volume/*"
+            },
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "storage:BranchManage",
+                    "storage:ProjectionList",
+                    "storage:ProjectionManage",
+                    "storage:AutoRagList",
+                    "storage:AutoRagManage"
+                ],
+                "Resource": [
+                    "arn:gamja:storage:::branch/*",
+                    "arn:gamja:storage:::projection/*",
+                    "arn:gamja:storage:::autorag/*"
+                ]
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn sign_tenant_jwt(iss: &str, sub: &str, tenant_id: &str, tenant_suffix: &str) -> String {
+    let now = now_secs();
+    let claims = serde_json::json!({
+        "iss": iss,
+        "sub": sub,
+        "aud": "gamja-sts",
+        "iat": now - 5,
+        "nbf": now - 5,
+        "exp": now + 3600,
+        "https://aws.amazon.com/tags": {
+            "principal_tags": {
+                "tenant_id": tenant_id,
+                "tenant_suffix": tenant_suffix
+            },
+            "transitive_tag_keys": ["tenant_id", "tenant_suffix"]
+        }
+    });
+    rs256::sign_jwt(&claims.to_string(), "rsa-test-1")
+}
 
 async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     let anon = Session::anon();
@@ -92,18 +197,7 @@ impl TenantClusterFixture {
     async fn start() -> Result<Self> {
         let (wh_addr, wh_srv) = start_mock_webhook_server(Arc::new(Mutex::new(Vec::new()))).await;
         let hurl = format!("http://{wh_addr}/hook");
-        let rbac = auth::rbac::Settings {
-            scopes: vec![
-                "gamja_role".into(),
-                "groups".into(),
-                "k8s_namespace".into(),
-                "k8s_service_account".into(),
-            ],
-            default_role: None,
-            policy_csv: TENANT_RBAC_POLICY.into(),
-        };
-        let h =
-            TlsClusterHarness::start("console-pw-w25-123", rbac, Some(hurl.clone()), true).await?;
+        let h = TlsClusterHarness::start("console-pw-w25-123", Some(hurl.clone()), true).await?;
         let mode = Arc::new(Mutex::new(MockOidcMode {
             sub: "tenant-a".into(),
             gamja_role: "team-a".into(),
@@ -112,21 +206,56 @@ impl TenantClusterFixture {
         let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
 
         let adm = Session::login_local(&h.origin, "console-pw-w25-123").await;
+        let trust = trust_oidc_tags_policy();
+        let rw_pol = tenant_template_policy(serde_json::json!("volumes:*"));
+        let ro_pol = tenant_template_policy(serde_json::json!("volumes:Get"));
+        let worker_pol = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": ["s3:*", "dynamodb:*"], "Resource": "*"}]
+        })
+        .to_string();
         adm.run_cases(&format!(
             r#"
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s","admin_claim":"gamja_role","admin_value":"cluster-admin"}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"workload_oidc_issuers":[{{"name":"k8s-prod"}}]}}
+PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"custom","issuer_url":"{iss}","client_id":"console-client","client_secret":"s"}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"workload_oidc_issuers":[{{"name":"k8s-prod"}}]}}
 GET /console/api/admin/auth/config | 200 | - | {{"workload_oidc_issuers":[{{"issuer_url":"{iss}"}}]}}
-POST /auth/mapping | 204 | {{"role_arn":"{WORKLOAD_ROLE_ARN}","issuer":"{iss}","subjects_any":["system:serviceaccount:prod-apps:worker"],"groups_any":[],"roles_any":[],"allow_any_authenticated":false,"console_admin":false,"enabled":true,"policy_json":"{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"Action\":[\"s3:*\",\"dynamodb:*\"],\"Resource\":\"*\"}}]}}"}}
-"#
+POST /auth/v1/authz/roles | 200 | {}
+POST /auth/v1/authz/roles | 200 | {}
+POST /auth/v1/authz/roles | 200 | {}
+"#,
+            serde_json::json!({
+                "namespace": "root",
+                "name": "tenant-rw",
+                "trust_policy_json": trust,
+                "inline_policy_json": rw_pol,
+                "max_session_secs": 3600,
+                "enabled": true
+            }),
+            serde_json::json!({
+                "namespace": "root",
+                "name": "tenant-ro-vol",
+                "trust_policy_json": trust,
+                "inline_policy_json": ro_pol,
+                "max_session_secs": 3600,
+                "enabled": true
+            }),
+            serde_json::json!({
+                "namespace": "root",
+                "name": "k8s-irsa-worker",
+                "trust_policy_json": trust,
+                "inline_policy_json": worker_pol,
+                "max_session_secs": 3600,
+                "enabled": true
+            }),
         ))
         .await;
 
-        let a = Session::login_oidc(&h.origin).await;
-        {
-            let mut m = mode.lock().unwrap();
-            (m.sub, m.gamja_role) = ("tenant-b".into(), "team-b".into());
-        }
-        let b = Session::login_oidc(&h.origin).await;
+        let jwt_a = sign_tenant_jwt(&iss, "tenant-a", "tenant-a", "a");
+        let jwt_b = sign_tenant_jwt(&iss, "tenant-b", "tenant-b", "b");
+        let a = Session::login_web_identity_role(&h.origin, TENANT_RW_ROLE_ARN, &jwt_a, "tenant-a")
+            .await;
+        let b =
+            Session::login_web_identity_role(&h.origin, TENANT_RO_VOL_ROLE_ARN, &jwt_b, "tenant-b")
+                .await;
         for (id, own) in [(VOL_A_ID, &a.principal), (VOL_B_ID, &b.principal)] {
             h.branch_state
                 .seed_block_volume(contracts::block::BlockVolumeInfo {
@@ -472,7 +601,7 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
 }
 
 #[tokio::test]
-async fn console_external_auth_oidc_saml_scim_and_role_rbac() -> Result<()> {
+async fn console_external_auth_oidc_saml_scim_and_role_authz() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
     let (ap_addr, ap_h) = start_mock_autopilot_server("ap-live", cap).await;
     let mode = Arc::new(Mutex::new(MockOidcMode {
@@ -483,7 +612,6 @@ async fn console_external_auth_oidc_saml_scim_and_role_rbac() -> Result<()> {
     let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
     let h = TlsClusterHarness::start_with_autopilot(
         "console-pw-auth-123",
-        None,
         None,
         false,
         Some((ap_addr, "ap-live")),
@@ -507,16 +635,48 @@ async fn console_external_auth_oidc_saml_scim_and_role_rbac() -> Result<()> {
         .status,
         401
     );
+    let trust = trust_oidc_tags_policy();
+    let viewer_pol = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListAllMyBuckets"], "Resource": "*"}]
+    })
+    .to_string();
+    let admin_pol = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
+    })
+    .to_string();
     adm.run_cases(&format!(
         r#"
+GET /auth/rbac | 404
+GET /auth/directory | 404
+POST /auth/mapping | 404 | {{}}
 GET /console/api/admin/auth/config | 200 | - | {{"oidc":{{"enabled":false}},"scim":{{"scim_endpoint":"{}/scim/v2"}}}}
 POST /console/api/admin/auth/oidc/test | 400 | {{"issuer_url":"ftp://bad"}}
 POST /console/api/admin/auth/oidc/test | 200 | {{"issuer_url":"{iss}"}} | {{"jwks_uri":"{iss}/jwks"}}
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":"oidc-secret-9876","admin_claim":"gamja_role","admin_value":"cluster-admin"}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c1"}},"scim":{{"enabled":true}}}} | {{"oidc":{{"client_secret_masked":"****9876"}}}}
-PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":null,"admin_claim":"gamja_role","admin_value":"cluster-admin"}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c2"}},"scim":{{"enabled":true}}}} | {{"oidc":{{"client_secret_masked":"****9876"}},"saml":{{"sp_entity_id":"urn:gamja:c2"}}}}
-POST /auth/mapping | 204 | {{"role_arn":"arn:aws:iam::123456789012:role/viewer","issuer":"{iss}","subjects_any":["viewer-user"],"groups_any":[],"roles_any":[],"allow_any_authenticated":false,"console_admin":false,"enabled":true,"policy_json":"{{\"Statement\":[{{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::*\"}}]}}"}}
+PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":"oidc-secret-9876"}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c1"}},"scim":{{"enabled":true}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"oidc":{{"client_secret_masked":"****9876"}}}}
+PUT /console/api/admin/auth/config | 200 | {{"oidc":{{"enabled":true,"preset":"okta","issuer_url":"{iss}","client_id":"console-client","client_secret":null}},"saml":{{"enabled":true,"idp_metadata_xml":"{saml}","sp_entity_id":"urn:gamja:c2"}},"scim":{{"enabled":true}},"workload_oidc_issuers":[{{"name":"k8s-prod","issuer_url":"{iss}","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}}]}} | {{"oidc":{{"client_secret_masked":"****9876"}},"saml":{{"sp_entity_id":"urn:gamja:c2"}}}}
+POST /auth/v1/authz/roles | 200 | {}
+POST /auth/v1/authz/roles | 200 | {}
 "#,
-        h.origin
+        h.origin,
+        serde_json::json!({
+            "namespace": "root",
+            "name": "viewer",
+            "trust_policy_json": trust,
+            "inline_policy_json": viewer_pol,
+            "max_session_secs": 3600,
+            "enabled": true
+        }),
+        serde_json::json!({
+            "namespace": "root",
+            "name": "cluster-admin",
+            "trust_policy_json": trust,
+            "inline_policy_json": admin_pol,
+            "allow_console_admin": true,
+            "max_session_secs": 3600,
+            "enabled": true
+        }),
     ))
     .await;
 
@@ -542,34 +702,43 @@ POST /auth/mapping | 204 | {{"role_arn":"arn:aws:iam::123456789012:role/viewer",
         );
     }
 
-    let viewer = Session::login_oidc(&h.origin).await;
-    assert_eq!(viewer.info["is_admin"], false);
+    let viewer_jwt = sign_tenant_jwt(&iss, "viewer-user", "viewer", "v");
+    let viewer = Session::login_web_identity_role(
+        &h.origin,
+        "arn:gamja:iam::root:role/viewer",
+        &viewer_jwt,
+        "viewer-user",
+    )
+    .await;
     viewer
         .run_cases(
             r#"
-GET /console/api/autopilot/status | 401|403
-GET /console/api/autopilot/prescriptions | 401|403
-POST /console/api/autopilot/decide | 401|403 | {}
-POST /console/api/autopilot/tickets | 401|403 | {"subject":"n1","event_type":"t","summary":"s"}
-POST /console/api/autopilot/ask | 401|403 | {"question":"s"}
-POST /console/api/autopilot/approvals/c1/approve | 401|403 | {}
-POST /console/api/autopilot/approvals/c1/reject | 401|403 | {"reason":"no"}
-POST /console/api/autopilot/mode | 401|403 | {"mode":"manual_only"}
-GET /console/api/admin/auth/config | 401|403
-PUT /console/api/admin/auth/config | 401|403 | {}
-POST /console/api/admin/auth/oidc/test | 401|403 | {"issuer_url":"http://x"}
-POST /console/api/admin/auth/scim/rotate | 401|403
+GET /console/api/autopilot/status | 403
+GET /console/api/autopilot/prescriptions | 403
+POST /console/api/autopilot/decide | 403 | {}
+POST /console/api/autopilot/tickets | 403 | {"subject":"n1","event_type":"t","summary":"s"}
+POST /console/api/autopilot/ask | 403 | {"question":"s"}
+POST /console/api/autopilot/approvals/c1/approve | 403 | {}
+POST /console/api/autopilot/approvals/c1/reject | 403 | {"reason":"no"}
+POST /console/api/autopilot/mode | 403 | {"mode":"manual_only"}
+GET /console/api/admin/auth/config | 403
+PUT /console/api/admin/auth/config | 403 | {}
+POST /console/api/admin/auth/oidc/test | 403 | {"issuer_url":"http://x"}
+POST /console/api/admin/auth/scim/rotate | 403
+GET /console/api/user/tables | 403
 "#,
         )
         .await;
 
-    {
-        let mut m = mode.lock().unwrap();
-        (m.sub, m.gamja_role) = ("oidc-sre-admin".into(), "cluster-admin".into());
-    }
-    let oadm = Session::login_oidc(&h.origin).await;
-    assert_eq!(oadm.info["is_admin"], true);
-    oadm.run_cases("GET /console/api/autopilot/status | 200\nPOST /console/api/autopilot/mode | 200 | {\"mode\":\"advisory\"} | {\"tier2_approval_mode\":\"advisory\"}").await;
+    let oadm_jwt = sign_tenant_jwt(&iss, "oidc-sre-admin", "root", "adm");
+    let oadm = Session::login_web_identity_role(
+        &h.origin,
+        "arn:gamja:iam::root:role/cluster-admin",
+        &oadm_jwt,
+        "oidc-sre-admin",
+    )
+    .await;
+    oadm.run_cases("GET /console/api/autopilot/status | 200\nPOST /console/api/autopilot/mode | 200 | {\"mode\":\"advisory\"} | {\"tier2_approval_mode\":\"advisory\"}\nGET /console/api/snapshot | 200").await;
 
     ap_h.abort();
     idp_h.abort();
@@ -612,11 +781,13 @@ async fn console_user_space_anon_csrf_origin_and_webhook_dlq_isolation() -> Resu
     ] {
         assert!(
             matches!(
-                fx.a.post_raw(p, Some(&fx.h.origin), Some("bad"), body)
+                fx.adm
+                    .post_raw(p, Some(&fx.h.origin), Some("bad"), body)
                     .await,
                 401 | 403
             ) && matches!(
-                fx.a.post_raw(p, Some("https://evil.example"), Some(&fx.a.csrf), body)
+                fx.adm
+                    .post_raw(p, Some("https://evil.example"), Some(&fx.adm.csrf), body)
                     .await,
                 401 | 403
             )
@@ -670,8 +841,9 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
     )
     .await;
 
-    let s3_sts =
-        fx.a.post_j(
+    let s3_sts = fx
+        .adm
+        .post_j(
             "/console/api/user/sts/credentials",
             r#"{"duration_secs":3600,"scope":"s3","role_session_name":"ci"}"#,
         )
@@ -679,8 +851,9 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
     let s3_ak = s3_sts["access_key_id"].as_str().unwrap().to_owned();
     let s3_sk = s3_sts["secret_access_key"].as_str().unwrap().to_owned();
     let s3_tok = s3_sts["session_token"].as_str().unwrap().to_owned();
-    let ddb_sts =
-        fx.a.post_j(
+    let ddb_sts = fx
+        .adm
+        .post_j(
             "/console/api/user/sts/credentials",
             r#"{"duration_secs":1800,"scope":"dynamodb","role_session_name":"ci-ddb"}"#,
         )
@@ -696,23 +869,25 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
         .signing_session(&ddb_ak)
         .await?
         .expect("Console DynamoDB STS key must validate in Authority::signing_session");
+    let bearer_a_ak = fx.a.access_key_id.clone().unwrap();
+    let bearer_a_sess = authority
+        .signing_session(&bearer_a_ak)
+        .await?
+        .expect("WebIdentity RoleSession key must validate in Authority::signing_session");
     assert!(
         s3_ak.starts_with("GJAS")
             && s3_sess.credential.secret_key.expose_secret() == s3_sk
             && s3_sess.credential.session_token.as_deref() == Some(s3_tok.as_str())
             && s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
-            && !s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-b/hello.txt")?
-            && !s3_sess.allows(
-                "dynamodb:GetItem",
-                "arn:aws:dynamodb:us-east-1:0:table/team_a_docs"
-            )?
-            && ddb_sess.allows(
-                "dynamodb:GetItem",
-                "arn:aws:dynamodb:us-east-1:0:table/team_a_docs"
-            )?
-            && !ddb_sess.allows(
+            && bearer_a_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
+            && !bearer_a_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-b/hello.txt")?
+            && !bearer_a_sess.allows(
                 "dynamodb:GetItem",
                 "arn:aws:dynamodb:us-east-1:0:table/team_b_docs"
+            )?
+            && bearer_a_sess.allows(
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:0:table/team_a_docs"
             )?
             && !ddb_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
             && fx
@@ -733,10 +908,11 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
         ))
         .await;
     assert!(authority.signing_session(&s3_ak).await?.is_none());
-    fx.a.run_cases(
-        r#"POST /console/api/user/sts/credentials | 200 | {"duration_secs":900,"scope":"s3"}"#,
-    )
-    .await;
+    fx.adm
+        .run_cases(
+            r#"POST /console/api/user/sts/credentials | 200 | {"duration_secs":900,"scope":"s3"}"#,
+        )
+        .await;
     fx.shutdown().await
 }
 
@@ -889,19 +1065,13 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
                 .is_empty()
             && fx
                 .b
-                .client
-                .send(
-                    transport::http_client::HttpRequest::get(format!(
-                        "{}/console/api/user/tables",
-                        fx.h.origin
-                    ))
-                    .header("Cookie", &fx.b.cookie)
-                    .unwrap()
-                    .header(contracts::headers::BRANCH, "exp/a-bucket")
-                    .unwrap(),
+                .req_with_headers(
+                    transport::http_client::Method::GET,
+                    "/console/api/user/tables",
+                    &[(contracts::headers::BRANCH, "exp/a-bucket")],
+                    None,
                 )
                 .await
-                .unwrap()
                 .status
                 == 403
     );
@@ -946,15 +1116,7 @@ POST /console/api/user/autorag/rag-a/delete | 200 | {}
 #[tokio::test]
 async fn console_security_shield_policy_worm_and_quarantine_enforcement() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
-    let s3_ak =
-        fx.a.post_j(
-            "/console/api/user/sts/credentials",
-            r#"{"duration_secs":3600,"scope":"s3","role_session_name":"ci"}"#,
-        )
-        .await["access_key_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+    let bearer_a_ak = fx.a.access_key_id.clone().unwrap();
     let authority = fx.h.node.authority().unwrap();
 
     let pol_raw = r#"{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]}"#;
@@ -994,8 +1156,8 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
         .await;
     let blk =
         fx.a.post(
-            "/console/api/user/sts/credentials",
-            r#"{"duration_secs":900,"scope":"s3"}"#,
+            "/console/api/user/objects/presign",
+            r#"{"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
         )
         .await;
     assert!(
@@ -1009,7 +1171,7 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
             && blk.status == 403
             && blk.text().unwrap().contains(contracts::QUARANTINED_MSG)
             && authority
-                .signing_session(&s3_ak)
+                .signing_session(&bearer_a_ak)
                 .await?
                 .is_some_and(|s| s.is_quarantined()
                     && !s
@@ -1022,13 +1184,18 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
             fx.a.principal
         ))
         .await;
-    assert!(authority.signing_session(&s3_ak).await?.is_some_and(|s| {
-        !s.is_quarantined()
-            && s.allows("s3:PutObject", "arn:aws:s3:::bucket-a/hello.txt")
-                .unwrap()
-    }));
+    assert!(
+        authority
+            .signing_session(&bearer_a_ak)
+            .await?
+            .is_some_and(|s| {
+                !s.is_quarantined()
+                    && s.allows("s3:PutObject", "arn:aws:s3:::bucket-a/hello.txt")
+                        .unwrap()
+            })
+    );
     fx.a.run_cases(
-        r#"POST /console/api/user/sts/credentials | 200 | {"duration_secs":900,"scope":"s3"}"#,
+        r#"POST /console/api/user/objects/presign | 200 | {"bucket":"bucket-a","key":"hello.txt","method":"GET","expires_secs":300}"#,
     )
     .await;
     fx.shutdown().await
@@ -1179,121 +1346,189 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
 
     // 5. `x-gamja-branch` and `x-gamja-as-of` headers on unsupported endpoints or write mutations fail closed with 400.
     let unsupported =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::get(format!(
-                    "{}/console/api/user/tables",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header(contracts::headers::BRANCH, "exp/1")
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::GET,
+            "/console/api/user/tables",
+            &[(contracts::headers::BRANCH, "exp/1")],
+            None,
+        )
+        .await;
     assert_eq!(unsupported.status, 400);
 
     let unsupported_as_of =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::get(format!(
-                    "{}/console/api/user/tables",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header(contracts::headers::AS_OF, "1700000000000")
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::GET,
+            "/console/api/user/tables",
+            &[(contracts::headers::AS_OF, "1700000000000")],
+            None,
+        )
+        .await;
     assert_eq!(unsupported_as_of.status, 400);
 
     let as_of_query =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::post(format!(
-                    "{}/console/api/user/tables/team_a_orders/items/query",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header("Origin", &fx.h.origin)
-                .unwrap()
-                .header("X-CSRF-Token", &fx.a.csrf)
-                .unwrap()
-                .header("Content-Type", "application/json")
-                .unwrap()
-                .header(contracts::headers::AS_OF, "1700000000000")
-                .unwrap()
-                .body(br#"{"mode":"get","pk":"o1","sk":"v1"}"#.to_vec()),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::POST,
+            "/console/api/user/tables/team_a_orders/items/query",
+            &[(contracts::headers::AS_OF, "1700000000000")],
+            Some(br#"{"mode":"get","pk":"o1","sk":"v1"}"#),
+        )
+        .await;
     assert_eq!(as_of_query.status, 200);
 
     let as_of_conflict =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::post(format!(
-                    "{}/console/api/user/tables/team_a_orders/items/query",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header("Origin", &fx.h.origin)
-                .unwrap()
-                .header("X-CSRF-Token", &fx.a.csrf)
-                .unwrap()
-                .header("Content-Type", "application/json")
-                .unwrap()
-                .header(contracts::headers::AS_OF, "1700000000000")
-                .unwrap()
-                .body(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#.to_vec()),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::POST,
+            "/console/api/user/tables/team_a_orders/items/query",
+            &[(contracts::headers::AS_OF, "1700000000000")],
+            Some(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#),
+        )
+        .await;
     assert_eq!(as_of_conflict.status, 400);
 
     let as_of_write_rejected =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::post(format!(
-                    "{}/console/api/user/tables/team_a_orders/items/put",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header("Origin", &fx.h.origin)
-                .unwrap()
-                .header("X-CSRF-Token", &fx.a.csrf)
-                .unwrap()
-                .header("Content-Type", "application/json")
-                .unwrap()
-                .header(contracts::headers::AS_OF, "1700000000000")
-                .unwrap()
-                .body(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#.to_vec()),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::POST,
+            "/console/api/user/tables/team_a_orders/items/put",
+            &[(contracts::headers::AS_OF, "1700000000000")],
+            Some(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#),
+        )
+        .await;
     assert_eq!(as_of_write_rejected.status, 400);
 
     let as_of_catalog_rejected =
-        fx.a.client
-            .send(
-                transport::http_client::HttpRequest::get(format!(
-                    "{}/console/api/user/catalog",
-                    fx.h.origin
-                ))
-                .header("Cookie", &fx.a.cookie)
-                .unwrap()
-                .header(contracts::headers::AS_OF, "1700000000000")
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+        fx.a.req_with_headers(
+            transport::http_client::Method::GET,
+            "/console/api/user/catalog",
+            &[(contracts::headers::AS_OF, "1700000000000")],
+            None,
+        )
+        .await;
     assert_eq!(as_of_catalog_rejected.status, 400);
+
+    fx.shutdown().await
+}
+
+#[tokio::test]
+async fn console_route_requirements_enforce_iam_across_routes_and_tenant_tags() -> Result<()> {
+    let fx = TenantClusterFixture::start().await?;
+    let trust = trust_oidc_tags_policy();
+    let ops_only_pol = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["cluster:Snapshot", "cluster:ExternalAuthGet", "storage:TriggerGc"],
+            "Resource": "*"
+        }]
+    })
+    .to_string();
+    let deny_all_pol = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": "sts:GetCallerIdentity",
+            "Resource": "*"
+        }]
+    })
+    .to_string();
+    fx.adm
+        .run_cases(&format!(
+            r#"
+POST /auth/v1/authz/roles | 200 | {}
+POST /auth/v1/authz/roles | 200 | {}
+"#,
+            serde_json::json!({
+                "namespace": "root",
+                "name": "ops-viewer",
+                "trust_policy_json": trust,
+                "inline_policy_json": ops_only_pol,
+                "max_session_secs": 3600,
+                "enabled": true
+            }),
+            serde_json::json!({
+                "namespace": "root",
+                "name": "no-perms",
+                "trust_policy_json": trust,
+                "inline_policy_json": deny_all_pol,
+                "max_session_secs": 3600,
+                "enabled": true
+            }),
+        ))
+        .await;
+
+    let ops_jwt = sign_tenant_jwt(&fx.iss, "ops-user", "root", "ops");
+    let ops = Session::login_web_identity_role(
+        &fx.h.origin,
+        "arn:gamja:iam::root:role/ops-viewer",
+        &ops_jwt,
+        "ops-user",
+    )
+    .await;
+    let empty_jwt = sign_tenant_jwt(&fx.iss, "empty-user", "root", "none");
+    let empty = Session::login_web_identity_role(
+        &fx.h.origin,
+        "arn:gamja:iam::root:role/no-perms",
+        &empty_jwt,
+        "empty-user",
+    )
+    .await;
+
+    // Static route table & ConsoleAdminOp::requirement(): permitted actions -> 200, missing -> 403.
+    ops.run_cases(
+        r#"
+GET /console/api/snapshot | 200
+GET /console/api/admin/auth/config | 200
+POST /console/api/admin/ops/preview | 200 | {"op":{"action":"gc_trigger","target_node_id":"agent-1","mark_timeout_ms":5000,"dry_run":true}}
+POST /console/api/admin/ops/preview | 403 | {"op":{"action":"node_cordon","target_node_id":"agent-1","reason":"maint"}}
+GET /console/api/admin/audit | 403
+GET /console/api/ops/telemetry | 403
+GET /console/api/ops/doctor | 403
+GET /console/api/admin/shield/status | 403
+GET /console/api/hooks | 403
+GET /console/api/admin/branches | 403
+GET /console/api/admin/projections | 403
+GET /console/api/admin/autorag | 403
+GET /console/api/user/tables | 403
+GET /console/api/user/volumes | 403
+"#,
+    )
+    .await;
+
+    empty
+        .run_cases(
+            r#"
+GET /console/api/snapshot | 403
+GET /console/api/cluster/snapshot | 403
+GET /console/api/admin/auth/config | 403
+GET /console/api/admin/audit | 403
+GET /console/api/ops/doctor | 403
+GET /console/api/user/endpoints | 403
+GET /console/api/user/tables | 403
+GET /console/api/user/volumes | 403
+GET /console/api/user/projections | 403
+GET /console/api/user/branches | 403
+GET /console/api/user/autorag | 403
+GET /console/api/user/objects/summary?bucket=bucket-a | 403
+POST /console/api/user/tables | 403 | {"name":"team_a_blocked","partition_key":{"name":"pk","kind":"S"}}
+"#,
+        )
+        .await;
+
+    // PrincipalTag/tenant_id cross-tenant checks across buckets, tables, volumes, projections.
+    fx.a.run_cases(&format!(
+        r#"
+GET /console/api/user/objects/summary?bucket=bucket-a | 200
+GET /console/api/user/objects/summary?bucket=bucket-b | 403
+POST /console/api/user/tables | 200 | {{"name":"team_a_wp3b","partition_key":{{"name":"pk","kind":"S"}}}}
+POST /console/api/user/tables | 403 | {{"name":"team_b_wp3b","partition_key":{{"name":"pk","kind":"S"}}}}
+GET /console/api/user/volumes/{VOL_A_ID}/snapshots | 200
+GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 403
+POST /console/api/user/projections/create | 200 | {{"projection_id":"proj-wp3b-a","export_path":"/s3/wp3b-a","source":{{"kind":"s3_bucket","bucket":"bucket-a","prefix":""}}}}
+POST /console/api/user/projections/create | 403 | {{"projection_id":"proj-wp3b-b","export_path":"/s3/wp3b-b","source":{{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}}}
+POST /console/api/user/projections/proj-wp3b-a/delete | 200 | {{}}
+POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
+"#
+    ))
+    .await;
 
     fx.shutdown().await
 }
