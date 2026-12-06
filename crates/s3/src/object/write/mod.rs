@@ -25,13 +25,10 @@ pub(crate) async fn put(
     let metadata: BTreeMap<String, String> =
         req.input.metadata.unwrap_or_default().into_iter().collect();
     validate_metadata(&metadata)?;
+    let write_cond =
+        super::ObjectCondition::from_etags(req.input.if_match, req.input.if_none_match);
     let expected = gateway
-        .check_write_condition(
-            dataset,
-            &req.input.key,
-            req.input.if_match.as_ref(),
-            req.input.if_none_match.as_ref(),
-        )
+        .check_write_condition(dataset, &req.input.key, &write_cond)
         .await?;
     let receiving = super::put_trace().then(std::time::Instant::now);
     let trace = crate::server::request_trace();

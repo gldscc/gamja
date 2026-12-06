@@ -1,4 +1,4 @@
-use super::{condition_matches, reject_unsupported_headers, timestamp};
+use super::{ObjectCondition, reject_unsupported_headers, timestamp};
 use crate::{Gateway, authentication::authorize};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 pub(crate) async fn get(
@@ -13,19 +13,22 @@ pub(crate) async fn get(
         .as_deref()
         .is_some_and(|value| value != "null")
         || req.input.part_number.is_some()
-        || req.input.if_modified_since.is_some()
-        || req.input.if_unmodified_since.is_some()
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
+    let condition = ObjectCondition::parse(
+        req.input.if_match,
+        req.input.if_none_match,
+        req.input.if_modified_since,
+        req.input.if_unmodified_since,
+    )?;
     let had_range = req.input.range.is_some();
     let prepared = gateway
         .open_get(super::io::GetReadRequest {
             dataset,
             key: req.input.key,
             range: req.input.range,
-            if_match: req.input.if_match,
-            if_none_match: req.input.if_none_match,
+            condition,
         })
         .await?;
     let meta = prepared.meta;
@@ -97,21 +100,18 @@ pub(crate) async fn head(
         .is_some_and(|value| value != "null")
         || req.input.part_number.is_some()
         || req.input.range.is_some()
-        || req.input.if_modified_since.is_some()
-        || req.input.if_unmodified_since.is_some()
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
+    let condition = ObjectCondition::parse(
+        req.input.if_match,
+        req.input.if_none_match,
+        req.input.if_modified_since,
+        req.input.if_unmodified_since,
+    )?;
     let (object, meta) = gateway.head_with_meta(dataset, req.input.key).await?;
+    condition.evaluate_read(&meta.etag)?;
     let etag = ETag::Strong(meta.etag);
-    if req
-        .input
-        .if_match
-        .as_ref()
-        .is_some_and(|condition| !condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(PreconditionFailed));
-    }
     let response = S3Response::new(HeadObjectOutput {
         content_length: Some(object.size as i64),
         content_type: Some(meta.content_type),
@@ -156,13 +156,5 @@ pub(crate) async fn head(
             .flatten(),
         ..Default::default()
     });
-    if req
-        .input
-        .if_none_match
-        .as_ref()
-        .is_some_and(|condition| condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(NotModified));
-    }
     Ok(response)
 }

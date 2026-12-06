@@ -1,6 +1,6 @@
 use super::{
-    condition_matches, encode_meta, now, reject_unsupported_headers, storage_error, timestamp,
-    validate_metadata,
+    ObjectCondition as S3Condition, encode_meta, now, reject_unsupported_headers, storage_error,
+    timestamp, validate_copy_source, validate_metadata,
 };
 use crate::{Gateway, authentication::authorize};
 use contracts::object_meta::ObjectMeta;
@@ -89,12 +89,18 @@ pub(crate) async fn copy(
     else {
         return Err(s3s::s3_error!(NotImplemented));
     };
-    if version_id.as_deref().is_some_and(|value| value != "null")
-        || req.input.copy_source_if_modified_since.is_some()
-        || req.input.copy_source_if_unmodified_since.is_some()
-    {
+    if version_id.as_deref().is_some_and(|value| value != "null") {
         return Err(s3s::s3_error!(NotImplemented));
     }
+    validate_copy_source(&bucket, &key)?;
+    let source_condition = S3Condition::parse(
+        req.input.copy_source_if_match.clone(),
+        req.input.copy_source_if_none_match.clone(),
+        req.input.copy_source_if_modified_since.clone(),
+        req.input.copy_source_if_unmodified_since.clone(),
+    )?;
+    let dest_condition =
+        S3Condition::from_etags(req.input.if_match.clone(), req.input.if_none_match.clone());
     let source = authorize(&gateway.state, &req, &bucket, false)?;
     if !crate::authentication::allowed(
         &gateway.state,
@@ -108,27 +114,9 @@ pub(crate) async fn copy(
         return Err(s3s::s3_error!(AccessDenied));
     }
     let (object, mut meta) = gateway.head_with_meta(source, key.to_string()).await?;
-    let etag = ETag::Strong(meta.etag.clone());
-    if req
-        .input
-        .copy_source_if_match
-        .as_ref()
-        .is_some_and(|condition| !condition_matches(condition, &etag))
-        || req
-            .input
-            .copy_source_if_none_match
-            .as_ref()
-            .is_some_and(|condition| condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(PreconditionFailed));
-    }
+    source_condition.evaluate_source(&meta.etag)?;
     let expected = gateway
-        .check_write_condition(
-            destination,
-            &req.input.key,
-            req.input.if_match.as_ref(),
-            req.input.if_none_match.as_ref(),
-        )
+        .check_write_condition(destination, &req.input.key, &dest_condition)
         .await?;
     if req
         .input

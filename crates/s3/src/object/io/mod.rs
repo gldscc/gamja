@@ -1,4 +1,6 @@
-use super::{condition_matches, encode_meta, now, publish_object, read_meta, storage_error};
+use super::{
+    ObjectCondition as S3Condition, encode_meta, now, publish_object, read_meta, storage_error,
+};
 use crate::{
     Gateway,
     server::{StagedBody, internal, staging::reserve_buffered},
@@ -6,10 +8,7 @@ use crate::{
 use contracts::object_meta::ObjectMeta;
 use model::io::trace::read_failure;
 use model::{DatasetId, ObjectCondition, ObjectInfo};
-use s3s::{
-    S3Result,
-    dto::{ETag, ETagCondition, StreamingBlob},
-};
+use s3s::{S3Result, dto::StreamingBlob};
 use std::io::Write;
 struct InlineBytesStream {
     bytes: Option<bytes::Bytes>,
@@ -36,8 +35,7 @@ pub(crate) struct GetReadRequest {
     pub(crate) dataset: DatasetId,
     pub(crate) key: String,
     pub(crate) range: Option<s3s::dto::Range>,
-    pub(crate) if_match: Option<ETagCondition>,
-    pub(crate) if_none_match: Option<ETagCondition>,
+    pub(crate) condition: S3Condition,
 }
 
 pub(crate) enum GetReadBody {
@@ -74,21 +72,7 @@ impl Gateway {
                 .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
                 .map_err(storage_error)?;
             let meta = read_meta(&read.object)?;
-            let etag = ETag::Strong(meta.etag.clone());
-            if req
-                .if_match
-                .as_ref()
-                .is_some_and(|condition| !condition_matches(condition, &etag))
-            {
-                return Err(s3s::s3_error!(PreconditionFailed));
-            }
-            if req
-                .if_none_match
-                .as_ref()
-                .is_some_and(|condition| condition_matches(condition, &etag))
-            {
-                return Err(s3s::s3_error!(NotModified));
-            }
+            req.condition.evaluate_read(&meta.etag)?;
             let full_size = read.object.size;
             let range = match req.range {
                 Some(range) => range
@@ -391,28 +375,15 @@ impl Gateway {
         &self,
         dataset: DatasetId,
         key: &str,
-        if_match: Option<&ETagCondition>,
-        if_none: Option<&ETagCondition>,
+        condition: &S3Condition,
     ) -> S3Result<ObjectCondition> {
-        if if_match.is_none() && if_none.is_none() {
+        if condition.is_empty() {
             return Ok(ObjectCondition::Any);
         }
         match self.head_with_meta(dataset, key.to_owned()).await {
-            Ok((object, meta)) => {
-                let etag = ETag::Strong(meta.etag);
-                if if_match.is_some_and(|condition| !condition_matches(condition, &etag))
-                    || if_none.is_some_and(|condition| condition_matches(condition, &etag))
-                {
-                    return Err(s3s::s3_error!(PreconditionFailed));
-                }
-                Ok(ObjectCondition::Version(object.version))
-            }
+            Ok((object, meta)) => condition.resolve_write(Some((&object, &meta))),
             Err(error) if error.code() == &s3s::S3ErrorCode::NoSuchKey => {
-                if if_match.is_some() {
-                    Err(s3s::s3_error!(PreconditionFailed))
-                } else {
-                    Ok(ObjectCondition::Missing)
-                }
+                condition.resolve_write(None)
             }
             Err(error) => Err(error),
         }

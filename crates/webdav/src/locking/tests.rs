@@ -39,6 +39,28 @@ struct Records {
     entered: tokio::sync::Notify,
     released: Mutex<bool>,
     changed: Condvar,
+    race_barrier: Mutex<Option<Arc<OneShotBarrier>>>,
+}
+struct OneShotBarrier {
+    remaining: std::sync::atomic::AtomicUsize,
+    barrier: std::sync::Barrier,
+}
+impl OneShotBarrier {
+    fn new(parties: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: std::sync::atomic::AtomicUsize::new(parties),
+            barrier: std::sync::Barrier::new(parties),
+        })
+    }
+    fn wait(&self) {
+        if self
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            self.barrier.wait();
+        }
+    }
 }
 impl Records {
     fn release(&self) {
@@ -89,13 +111,18 @@ impl StateStore for Records {
         if changes
             .iter()
             .any(|c| c.key.starts_with("l/") && c.value.is_some())
-            && self.pause.swap(false, Ordering::AcqRel)
         {
-            self.entered.notify_one();
-            let _g = self
-                .changed
-                .wait_while(self.released.lock().unwrap(), |v| !*v)
-                .unwrap();
+            let barrier = self.race_barrier.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait();
+            }
+            if self.pause.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                let _g = self
+                    .changed
+                    .wait_while(self.released.lock().unwrap(), |v| !*v)
+                    .unwrap();
+            }
         }
         let mut rows = self.rows.lock().unwrap();
         for c in changes {
@@ -381,4 +408,131 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
     r.set_control(0);
     assert_eq!(bl.scan().await.unwrap().len(), 2);
     g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
+    let r = Arc::new(Records::default());
+    let gw_a = gw(&r);
+    let gw_b = gw(&r);
+
+    // 1. Lock acquired on replica A is enforced on replica B (even after A shuts down).
+    let la = bound(&gw_a, "alice", "share-1");
+    let lb = bound(&gw_b, "alice", "share-1");
+    let lb_bob = bound(&gw_b, "bob", "share-1");
+    let doc = DavPath::new("/shared/doc.txt").unwrap();
+
+    let lock = acq(&la, "/shared/doc.txt", "alice", Some(120), false).await;
+    gw_a.quiesce(Duration::from_secs(2)).await.unwrap();
+    drop(gw_a);
+
+    assert_eq!(lb.discover(&doc).await.len(), 1);
+    assert!(
+        lb_bob
+            .check(&doc, Some("bob"), false, false, &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        lb_bob
+            .lock(&doc, Some("bob"), None, None, false, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        lb.check(
+            &doc,
+            Some("alice"),
+            false,
+            false,
+            std::slice::from_ref(&lock.token)
+        )
+        .await
+        .is_ok()
+    );
+
+    let refreshed = lb
+        .refresh(&doc, &lock.token, Some(Duration::from_secs(300)))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.token, lock.token);
+    lb.unlock(&doc, &lock.token).await.unwrap();
+    assert_eq!(r.count(), 0);
+    // Refresh after unlock must fail and never resurrect the lock.
+    assert!(
+        lb.refresh(&doc, &lock.token, Some(Duration::from_secs(300)))
+            .await
+            .is_err()
+    );
+    assert!(r.list("l/", None, 16).unwrap().keys.is_empty());
+
+    // 2. Simultaneous conflicting lock race across two replicas: CAS fencing admits exactly one.
+    let gw_1 = gw(&r);
+    let gw_2 = gw(&r);
+    let l1 = bound(&gw_1, "alice", "share-1");
+    let l2 = bound(&gw_2, "bob", "share-1");
+    *r.race_barrier.lock().unwrap() = Some(OneShotBarrier::new(2));
+
+    let t1 = tokio::spawn(async move {
+        l1.lock(
+            &DavPath::new("/race/doc.txt").unwrap(),
+            Some("alice"),
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+            false,
+        )
+        .await
+    });
+    let t2 = tokio::spawn(async move {
+        l2.lock(
+            &DavPath::new("/race/doc.txt").unwrap(),
+            Some("bob"),
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+            false,
+        )
+        .await
+    });
+    let (res1, res2) = tokio::join!(t1, t2);
+    *r.race_barrier.lock().unwrap() = None;
+    let won = usize::from(res1.unwrap().is_ok()) + usize::from(res2.unwrap().is_ok());
+    assert_eq!(won, 1, "exactly one replica must win exclusive lock");
+    assert_eq!(r.count(), 1);
+
+    // 3. Simultaneous non-conflicting lock race across two replicas: CAS retry commits both.
+    let l1 = bound(&gw_1, "alice", "share-1");
+    let l2 = bound(&gw_2, "bob", "share-1");
+    *r.race_barrier.lock().unwrap() = Some(OneShotBarrier::new(2));
+    let d1 = tokio::spawn(async move {
+        l1.lock(
+            &DavPath::new("/disjoint/a").unwrap(),
+            Some("alice"),
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+            false,
+        )
+        .await
+    });
+    let d2 = tokio::spawn(async move {
+        l2.lock(
+            &DavPath::new("/disjoint/b").unwrap(),
+            Some("bob"),
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+            false,
+        )
+        .await
+    });
+    let (dr1, dr2) = tokio::join!(d1, d2);
+    *r.race_barrier.lock().unwrap() = None;
+    assert!(dr1.unwrap().is_ok() && dr2.unwrap().is_ok());
+    assert_eq!(r.count(), 3);
+
+    gw_1.quiesce(Duration::from_secs(2)).await.unwrap();
+    gw_2.quiesce(Duration::from_secs(2)).await.unwrap();
+    gw_b.quiesce(Duration::from_secs(2)).await.unwrap();
 }

@@ -11,7 +11,7 @@ use super::part::{PartCommit, commit_part_blocking, recover_before_stage};
 use crate::{
     Gateway,
     authentication::authorize,
-    object::{condition_matches, now, reject_unsupported_headers, timestamp},
+    object::{ObjectCondition, now, reject_unsupported_headers, timestamp, validate_copy_source},
     server::{StagedBody, internal, safe_id},
 };
 
@@ -19,6 +19,7 @@ struct ValidatedCopyRequest {
     principal: String,
     source_bucket: String,
     source_key: String,
+    source_condition: ObjectCondition,
     byte_range: Option<(u64, u64)>,
 }
 
@@ -40,11 +41,7 @@ pub(crate) async fn copy_part(
         return Err(s3s::s3_error!(AccessDenied));
     }
     let (object, meta) = gateway.head_with_meta(source, validated.source_key).await?;
-    check_source_conditions(
-        &meta.etag,
-        req.input.copy_source_if_match.as_ref(),
-        req.input.copy_source_if_none_match.as_ref(),
-    )?;
+    validated.source_condition.evaluate_source(&meta.etag)?;
     let (start, length) = resolve_copy_range(
         validated.byte_range,
         object.size,
@@ -110,9 +107,8 @@ fn validate_copy_request(
     else {
         return Err(s3s::s3_error!(NotImplemented));
     };
+    validate_copy_source(&bucket, &key)?;
     if version_id.as_deref().is_some_and(|value| value != "null")
-        || req.input.copy_source_if_modified_since.is_some()
-        || req.input.copy_source_if_unmodified_since.is_some()
         || req.input.copy_source_sse_customer_algorithm.is_some()
         || req.input.copy_source_sse_customer_key.is_some()
         || req.input.copy_source_sse_customer_key_md5.is_some()
@@ -125,6 +121,12 @@ fn validate_copy_request(
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
+    let source_condition = ObjectCondition::parse(
+        req.input.copy_source_if_match.clone(),
+        req.input.copy_source_if_none_match.clone(),
+        req.input.copy_source_if_modified_since.clone(),
+        req.input.copy_source_if_unmodified_since.clone(),
+    )?;
     let byte_range = req
         .input
         .copy_source_range
@@ -135,22 +137,9 @@ fn validate_copy_request(
         principal,
         source_bucket: bucket.into(),
         source_key: key.into(),
+        source_condition,
         byte_range,
     })
-}
-
-fn check_source_conditions(
-    source_etag: &str,
-    if_match: Option<&ETagCondition>,
-    if_none_match: Option<&ETagCondition>,
-) -> S3Result<()> {
-    let etag = ETag::Strong(source_etag.to_owned());
-    if if_match.is_some_and(|condition| !condition_matches(condition, &etag))
-        || if_none_match.is_some_and(|condition| condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(PreconditionFailed));
-    }
-    Ok(())
 }
 
 /// Parses an S3 `x-amz-copy-source-range` header of the exact form `bytes=first-last`.
@@ -399,5 +388,57 @@ mod tests {
         let (spill_etag, spill_checksums) = hash_staged_body(&mut spill).unwrap();
         assert_eq!(spill_etag, buf_etag);
         assert_eq!(spill_checksums, buf_checksums);
+    }
+
+    #[tokio::test]
+    async fn upload_part_copy_rejects_control_separator_in_copy_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = crate::test_support::in_memory_persistent_state();
+        let storage = persistent.parts.clone();
+        let mut cfg = Config::new(dir.path().to_owned(), persistent);
+        cfg.security
+            .buckets
+            .insert("bucket".into(), model::DatasetId(1));
+        cfg.security.credentials.push(crate::Credential {
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+            buckets: vec!["bucket".into()],
+            read: true,
+            write: true,
+        });
+        let gw = Gateway::build(storage, cfg, false).unwrap();
+
+        for (src_bucket, src_key) in [("bucket", "evil\x1ekey"), ("bad\x1ebucket", "ok")] {
+            let input = UploadPartCopyInput::builder()
+                .bucket("bucket".into())
+                .key("dst".into())
+                .part_number(1)
+                .upload_id("0123456789abcdef0123456789abcdef".into())
+                .copy_source(CopySource::Bucket {
+                    bucket: src_bucket.into(),
+                    key: src_key.into(),
+                    version_id: None,
+                })
+                .build()
+                .unwrap();
+            let req = S3Request {
+                input,
+                method: http::Method::PUT,
+                uri: http::Uri::from_static(
+                    "/bucket/dst?partNumber=1&uploadId=0123456789abcdef0123456789abcdef",
+                ),
+                headers: http::HeaderMap::new(),
+                extensions: http::Extensions::new(),
+                credentials: Some(s3s::auth::Credentials {
+                    access_key: "key".into(),
+                    secret_key: "secret".into(),
+                }),
+                region: None,
+                service: None,
+                trailing_headers: None,
+            };
+            let err = copy_part(&gw, req).await.unwrap_err();
+            assert_eq!(err.code(), &s3s::S3ErrorCode::InvalidArgument);
+        }
     }
 }

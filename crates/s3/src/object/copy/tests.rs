@@ -535,3 +535,34 @@ async fn copy_falls_back_for_cross_bucket_self_copy_oversized_and_unavailable_cl
     assert_eq!(store.put_calls.load(Ordering::SeqCst), 4);
     assert_eq!(store.read_stored(DatasetId(1), "no-cloning.txt").1, payload);
 }
+
+#[tokio::test]
+async fn copy_object_rejects_control_separator_in_copy_source_before_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountingCloneStore::new(false, 1024));
+    let gw = build_gateway(store, dir.path());
+
+    for (src_bucket, src_key) in [
+        ("bucket-a", "a\x1ebr\x1efoo"),
+        ("bucket\x1ea", "src.txt"),
+        ("bucket-a", "bad\0key"),
+        ("bucket\0a", "src.txt"),
+    ] {
+        let input = CopyObjectInput::builder()
+            .bucket("bucket-a".into())
+            .key("dst.txt".into())
+            .copy_source(CopySource::Bucket {
+                bucket: src_bucket.into(),
+                key: src_key.into(),
+                version_id: None,
+            })
+            .build()
+            .unwrap();
+        let err = gw.copy_object(copy_req(input)).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            &s3s::S3ErrorCode::InvalidArgument,
+            "expected InvalidArgument for ({src_bucket:?}, {src_key:?})"
+        );
+    }
+}

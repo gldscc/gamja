@@ -166,6 +166,34 @@ pub(super) fn error(error: model::Error) -> s3s::S3Error {
         other => crate::object::storage_error(other),
     }
 }
+pub(super) fn request_branch_scope() -> S3Result<Option<contracts::branch::BranchSelector>> {
+    let Some(sel) = crate::server::current_request_scope::<contracts::branch::BranchSelector>()
+    else {
+        return Ok(None);
+    };
+    sel.validate().map_err(error)?;
+    if sel.as_of_ms.is_some() {
+        return Err(s3s::s3_error!(
+            InvalidArgument,
+            "cannot mutate historical x-gamja-as-of branch view"
+        ));
+    }
+    if sel.is_main_latest() {
+        Ok(None)
+    } else {
+        Ok(Some((*sel).clone()))
+    }
+}
+
+pub(super) fn with_upload_branch<R>(
+    branch: Option<&contracts::branch::BranchSelector>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let scope =
+        branch.map(|branch| std::sync::Arc::new(branch.clone()) as crate::server::RequestScope);
+    crate::server::with_request_scope_sync(scope, f)
+}
+
 pub(super) fn load_upload(
     state: &crate::server::State,
     id: &str,
@@ -174,6 +202,7 @@ pub(super) fn load_upload(
     owner: &str,
 ) -> S3Result<Loaded<Upload>> {
     crate::server::safe_id(id)?;
+    let req_branch = request_branch_scope()?;
     let upload =
         load::<Upload>(state, &upload_key(id))?.ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
     if upload.value.id != id
@@ -181,6 +210,7 @@ pub(super) fn load_upload(
         || upload.value.session.bucket != bucket
         || upload.value.session.key != key
         || upload.value.session.owner != owner
+        || (req_branch.is_some() && req_branch != upload.value.session.branch)
         || (!(state.internal && upload.value.web.is_some())
             && crate::authentication::resolve_bucket(state, bucket)
                 .ok()

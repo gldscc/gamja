@@ -1,4 +1,5 @@
 //! Object protocol operations, bounded I/O, and persisted HTTP metadata.
+pub(crate) mod condition;
 pub(crate) mod copy;
 pub(crate) mod encoding;
 mod io;
@@ -6,10 +7,11 @@ mod metadata;
 pub(crate) mod read;
 mod validation;
 pub(crate) mod write;
+pub(crate) use condition::ObjectCondition;
 pub(crate) use metadata::{encode_meta, now, publish_object, read_meta, storage_error, timestamp};
 pub(crate) use validation::{
-    ChecksumSelection, condition_matches, full_checksums_for, reject_unsupported_headers,
-    validate_body, validate_metadata,
+    ChecksumSelection, full_checksums_for, reject_unsupported_headers, validate_body,
+    validate_copy_source, validate_metadata,
 };
 
 use contracts::object_meta::ObjectMeta;

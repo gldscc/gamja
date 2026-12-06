@@ -1,10 +1,7 @@
 use crate::server::StagedBody;
 use base64::Engine;
 use contracts::headers::amz;
-use s3s::{
-    S3Result,
-    dto::{ETag, ETagCondition},
-};
+use s3s::S3Result;
 use std::collections::BTreeMap;
 pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<()> {
     for (name, value) in headers {
@@ -204,11 +201,20 @@ pub(crate) fn validate_body(
     Ok(())
 }
 
-pub(crate) fn condition_matches(condition: &ETagCondition, etag: &ETag) -> bool {
-    match condition {
-        ETagCondition::Any => true,
-        ETagCondition::ETag(expected) => expected.strong_cmp(etag),
+/// Reject `x-amz-copy-source` bucket/key components containing `\x1e` (branch envelope
+/// separator), NUL, or ASCII control characters before routing or authorization.
+pub(crate) fn validate_copy_source(bucket: &str, key: &str) -> S3Result<()> {
+    let has_forbidden = |s: &str| {
+        s.bytes()
+            .any(|b| b == b'\x1e' || b == 0 || b.is_ascii_control())
+    };
+    if bucket.is_empty() || key.is_empty() || has_forbidden(bucket) || has_forbidden(key) {
+        return Err(s3s::s3_error!(
+            InvalidArgument,
+            "copy source must not contain control separator"
+        ));
     }
+    Ok(())
 }
 
 #[cfg(test)]

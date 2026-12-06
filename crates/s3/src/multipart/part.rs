@@ -102,8 +102,10 @@ pub(super) async fn recover_before_stage(
             {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
-            quota::recover_inflight(&state, &upload)?;
-            Ok(())
+            with_upload_branch(upload.value.session.branch.as_ref(), || {
+                quota::recover_inflight(&state, &upload)?;
+                Ok(())
+            })
         })
         .await
 }
@@ -119,33 +121,38 @@ pub(super) fn commit_part_blocking(state: &State, mut commit: PartCommit) -> S3R
     if !matches!(upload.value.phase, Phase::Open) || upload.value.inflight.is_some() {
         return Err(s3s::s3_error!(OperationAborted));
     }
-    let previous = load_part(state, &upload.value, commit.part_number)?;
-    if previous.as_ref().is_some_and(|old| {
-        old.value.part.bytes == commit.bytes
-            && old.value.part.etag == commit.etag
-            && old.value.part.checksums.get("sha256") == commit.checksums.get("sha256")
-    }) {
-        return Ok(());
-    }
-    let dataset = upload.value.dataset;
-    let (intent_id, data) = reserve_part_intent(
-        state,
-        &mut upload,
-        commit.part_number,
-        commit.bytes,
-        &previous,
-    )?;
-    // Once durable reservation exists, Drop must not refund a possibly committed private body.
-    commit.staged.handoff();
-    write_part_payload(
-        state,
-        dataset,
-        &commit.id,
-        &data,
-        commit.bytes,
-        &mut commit.staged,
-    )?;
-    finalize_part_commit(state, dataset, &intent_id, data, &previous, commit)
+    let snapshot_branch = upload.value.session.branch.clone();
+    let scope =
+        snapshot_branch.map(|branch| std::sync::Arc::new(branch) as crate::server::RequestScope);
+    crate::server::with_request_scope_sync(scope, move || {
+        let previous = load_part(state, &upload.value, commit.part_number)?;
+        if previous.as_ref().is_some_and(|old| {
+            old.value.part.bytes == commit.bytes
+                && old.value.part.etag == commit.etag
+                && old.value.part.checksums.get("sha256") == commit.checksums.get("sha256")
+        }) {
+            return Ok(());
+        }
+        let dataset = upload.value.dataset;
+        let (intent_id, data) = reserve_part_intent(
+            state,
+            &mut upload,
+            commit.part_number,
+            commit.bytes,
+            &previous,
+        )?;
+        // Once durable reservation exists, Drop must not refund a possibly committed private body.
+        commit.staged.handoff();
+        write_part_payload(
+            state,
+            dataset,
+            &commit.id,
+            &data,
+            commit.bytes,
+            &mut commit.staged,
+        )?;
+        finalize_part_commit(state, dataset, &intent_id, data, &previous, commit)
+    })
 }
 
 fn reserve_part_intent(

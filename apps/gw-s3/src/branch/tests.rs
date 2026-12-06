@@ -5,11 +5,12 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::branch::BRANCH_ENVELOPE_PREFIX;
 use contracts::headers::{AS_OF, BRANCH, amz};
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
-    branch::BranchSelector,
+    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
+    StateValue, branch::BranchSelector,
 };
 use model::{
-    ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
+    ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
+    PublicationRequest, Result,
 };
 use s3::{HttpMiddleware, RequestMeta, with_request_scope_sync};
 use std::{
@@ -25,13 +26,21 @@ use tokio::{
 };
 
 type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+type PubMap = BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>;
 
 #[derive(Default)]
-struct TestObjects(Mutex<ObjectMap>);
+struct TestObjects {
+    objects: Mutex<ObjectMap>,
+    pubs: Mutex<PubMap>,
+}
 
 impl ObjectService for TestObjects {
+    fn publication(&self) -> Option<&dyn ObjectPublication> {
+        Some(self)
+    }
+
     fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
-        self.0
+        self.objects
             .lock()
             .unwrap()
             .get(&(ds.0, k.into()))
@@ -60,7 +69,7 @@ impl ObjectService for TestObjects {
         _: ObjectCondition,
         meta: &[u8],
     ) -> Result<ObjectInfo> {
-        let mut m = self.0.lock().unwrap();
+        let mut m = self.objects.lock().unwrap();
         let n = m.len() as u64 + 1;
         let f = FileReference {
             export_id: [1; 16],
@@ -82,7 +91,7 @@ impl ObjectService for TestObjects {
     }
 
     fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let m = self.0.lock().unwrap();
+        let m = self.objects.lock().unwrap();
         let (_, b) = m
             .get(&(o.dataset_id.0, o.key.clone()))
             .ok_or(Error::NotFound)?;
@@ -92,7 +101,7 @@ impl ObjectService for TestObjects {
     }
 
     fn delete_object(&self, ds: DatasetId, k: &str, _: ObjectCondition) -> Result<()> {
-        self.0
+        self.objects
             .lock()
             .unwrap()
             .remove(&(ds.0, k.into()))
@@ -107,7 +116,7 @@ impl ObjectService for TestObjects {
         after: Option<&str>,
         lim: usize,
     ) -> Result<ObjectPage> {
-        let m = self.0.lock().unwrap();
+        let m = self.objects.lock().unwrap();
         let objects = m
             .iter()
             .filter(|((d, k), _)| {
@@ -123,11 +132,46 @@ impl ObjectService for TestObjects {
     }
 
     fn rename_object(&self, ds: DatasetId, src: &str, dst: &str) -> Result<()> {
-        let mut m = self.0.lock().unwrap();
+        let mut m = self.objects.lock().unwrap();
         let (mut info, bytes) = m.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
         info.key = dst.into();
         m.insert((ds.0, dst.into()), (info, bytes));
         Ok(())
+    }
+}
+
+impl ObjectPublication for TestObjects {
+    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+        let map = self.pubs.lock().unwrap();
+        let Some((sig, info)) = map.get(&(request.dataset_id.0, request.request_id.0)) else {
+            return Ok(None);
+        };
+        if *sig != request.signature {
+            return Err(Error::Conflict("publication signature mismatch".into()));
+        }
+        Ok(Some(info.clone()))
+    }
+
+    fn put_object_once(
+        &self,
+        request: &PublicationRequest,
+        input: &mut dyn Read,
+    ) -> Result<ObjectInfo> {
+        if let Some(existing) = self.lookup_publication(request)? {
+            return Ok(existing);
+        }
+        let info = self.put_object(
+            request.dataset_id,
+            &request.key,
+            input,
+            request.condition,
+            &request.application_metadata,
+        )?;
+        self.pubs.lock().unwrap().insert(
+            (request.dataset_id.0, request.request_id.0),
+            (request.signature, info.clone()),
+        );
+        Ok(info)
     }
 }
 
@@ -356,6 +400,18 @@ fn middleware_header_parsing_and_validation() {
             "/demo/k.txt",
             vec![(AS_OF.into(), "10".into()), (AS_OF.into(), "20".into())],
         ),
+        (
+            "/demo/dst.txt",
+            vec![("x-amz-copy-source".into(), "/demo/a%1ebr%1efoo".into())],
+        ),
+        (
+            "/demo/dst.txt",
+            vec![("x-amz-copy-source".into(), "/demo/a\x1eb".into())],
+        ),
+        (
+            "/demo/dst.txt",
+            vec![("x-amz-copy-source".into(), "/demo/a%00b".into())],
+        ),
     ] {
         let err = mw
             .on_request(&RequestMeta::from_slice("GET", path, &hdrs))
@@ -519,7 +575,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
 
     let env_key = format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1emain.txt");
     {
-        let map = raw.0.lock().unwrap();
+        let map = raw.objects.lock().unwrap();
         assert_eq!(
             map.get(&(1, "main.txt".into())).map(|(_, d)| d.as_slice()),
             Some(b"main-v1".as_slice())
@@ -610,9 +666,188 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
     let (del_h, _) = read_http_response(&mut conn, &mut carry).await;
     assert!(del_h.starts_with("HTTP/1.1 204 No Content"), "{del_h}");
     assert!(del_h.to_ascii_lowercase().contains("x-gamja-branch: exp"));
-    assert!(raw.0.lock().unwrap().contains_key(&(1, "main.txt".into())));
+    assert!(
+        raw.objects
+            .lock()
+            .unwrap()
+            .contains_key(&(1, "main.txt".into()))
+    );
 
     let _ = stop.send(true);
     srv.await.unwrap().unwrap();
     gw.quiesce(Duration::from_secs(2)).await.unwrap();
+}
+
+fn build_gateway_for_branch_mpu(
+    dir: &std::path::Path,
+    raw: Arc<TestObjects>,
+    records: Arc<TestStateStore>,
+    parts: Arc<TestObjects>,
+) -> s3::Gateway {
+    let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
+    let mut cfg = s3::Config::new(dir.to_path_buf(), s3::PersistentState { records, parts });
+    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    cfg.security.credentials.push(s3::Credential {
+        access_key: "AKWRITE01".into(),
+        secret_key: "SKWRITE01".into(),
+        buckets: vec!["demo".into()],
+        read: true,
+        write: true,
+    });
+    s3::Gateway::new(objects, cfg).unwrap()
+}
+
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open).unwrap() + open.len();
+    let end = xml[start..].find(&close).unwrap() + start;
+    &xml[start..end]
+}
+
+#[tokio::test]
+async fn multipart_upload_persists_initiating_branch_across_stateless_replicas() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let raw = Arc::new(TestObjects::default());
+    let records = Arc::new(TestStateStore::default());
+    let parts = Arc::new(TestObjects::default());
+
+    // Replica 1 initiates multipart upload on branch `exp`.
+    let gw1 =
+        build_gateway_for_branch_mpu(dir1.path(), raw.clone(), records.clone(), parts.clone());
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let (stop1, mut sr1) = watch::channel(false);
+    let g1 = gw1.clone();
+    let s1 = tokio::spawn(async move {
+        g1.serve_with_middleware(
+            l1,
+            async move {
+                if !*sr1.borrow() {
+                    let _ = sr1.changed().await;
+                }
+            },
+            Some(Arc::new(BranchMiddleware)),
+        )
+        .await
+    });
+
+    let mut c1 = TcpStream::connect(addr1).await.unwrap();
+    let mut carry1 = Vec::new();
+    let init = signed_raw_request(
+        "POST",
+        &addr1.to_string(),
+        "/demo/mpu.bin",
+        "uploads=",
+        b"",
+        &[(BRANCH, "exp"), ("Connection", "close")],
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    c1.write_all(&init).await.unwrap();
+    let (ih, ib) = read_http_response(&mut c1, &mut carry1).await;
+    assert!(ih.starts_with("HTTP/1.1 200 OK"), "{ih}");
+    let upload_id = xml_tag(&String::from_utf8_lossy(&ib), "UploadId").to_owned();
+
+    // Replica 1 shuts down; Replica 2 starts with only the shared StateStore & ObjectService.
+    let _ = stop1.send(true);
+    s1.await.unwrap().unwrap();
+    gw1.quiesce(Duration::from_secs(2)).await.unwrap();
+
+    let gw2 =
+        build_gateway_for_branch_mpu(dir2.path(), raw.clone(), records.clone(), parts.clone());
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let (stop2, mut sr2) = watch::channel(false);
+    let g2 = gw2.clone();
+    let s2 = tokio::spawn(async move {
+        g2.serve_with_middleware(
+            l2,
+            async move {
+                if !*sr2.borrow() {
+                    let _ = sr2.changed().await;
+                }
+            },
+            Some(Arc::new(BranchMiddleware)),
+        )
+        .await
+    });
+
+    let mut c2 = TcpStream::connect(addr2).await.unwrap();
+    let mut carry2 = Vec::new();
+    let host2 = addr2.to_string();
+
+    // UploadPart on Replica 2 WITHOUT x-gamja-branch header succeeds on the persisted session.
+    let part_req = signed_raw_request(
+        "PUT",
+        &host2,
+        "/demo/mpu.bin",
+        &format!("partNumber=1&uploadId={upload_id}"),
+        b"branch-part-payload",
+        &[],
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    c2.write_all(&part_req).await.unwrap();
+    let (ph, _) = read_http_response(&mut c2, &mut carry2).await;
+    assert!(ph.starts_with("HTTP/1.1 200 OK"), "{ph}");
+    let etag = ph
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("etag").then(|| v.trim())
+        })
+        .unwrap()
+        .to_owned();
+
+    // Completing with a DIFFERENT explicit x-gamja-branch fails closed (NoSuchUpload).
+    let complete_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let wrong_branch = signed_raw_request(
+        "POST",
+        &host2,
+        "/demo/mpu.bin",
+        &format!("uploadId={upload_id}"),
+        complete_xml.as_bytes(),
+        &[(BRANCH, "other-branch")],
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    c2.write_all(&wrong_branch).await.unwrap();
+    let (wh, _) = read_http_response(&mut c2, &mut carry2).await;
+    assert!(wh.starts_with("HTTP/1.1 404 Not Found"), "{wh}");
+
+    // CompleteMultipartUpload on Replica 2 WITHOUT x-gamja-branch header commits onto `exp`, NOT `main`!
+    let complete_req = signed_raw_request(
+        "POST",
+        &host2,
+        "/demo/mpu.bin",
+        &format!("uploadId={upload_id}"),
+        complete_xml.as_bytes(),
+        &[("Connection", "close")],
+        "AKWRITE01",
+        "SKWRITE01",
+    );
+    c2.write_all(&complete_req).await.unwrap();
+    let (ch, _) = read_http_response(&mut c2, &mut carry2).await;
+    assert!(ch.starts_with("HTTP/1.1 200 OK"), "{ch}");
+
+    let exp_env = format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1empu.bin");
+    {
+        let map = raw.objects.lock().unwrap();
+        assert!(
+            !map.contains_key(&(1, "mpu.bin".into())),
+            "main branch must remain untouched"
+        );
+        assert_eq!(
+            map.get(&(1, exp_env)).map(|(_, d)| d.as_slice()),
+            Some(b"branch-part-payload".as_slice())
+        );
+    }
+
+    let _ = stop2.send(true);
+    s2.await.unwrap().unwrap();
+    gw2.quiesce(Duration::from_secs(2)).await.unwrap();
 }

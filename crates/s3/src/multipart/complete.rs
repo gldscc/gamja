@@ -12,7 +12,7 @@ use crate::{
     Gateway,
     authentication::authorize,
     object::{
-        condition_matches, encode_meta, full_checksums_for, now, read_meta,
+        ObjectCondition, encode_meta, full_checksums_for, now, read_meta,
         reject_unsupported_headers,
     },
 };
@@ -27,8 +27,7 @@ struct NativeCompleteContext {
     signature: String,
     request_checksums: RequestChecksums,
     mpu_object_size: Option<i64>,
-    if_match: Option<ETagCondition>,
-    if_none_match: Option<ETagCondition>,
+    condition: ObjectCondition,
 }
 
 pub(crate) async fn complete(
@@ -50,6 +49,7 @@ pub(crate) async fn complete(
     let bucket = req.input.bucket;
     let key = req.input.key;
     let response = (bucket.clone(), key.clone());
+    let condition = ObjectCondition::from_etags(req.input.if_match, req.input.if_none_match);
     let ctx = NativeCompleteContext {
         dataset,
         id,
@@ -60,8 +60,7 @@ pub(crate) async fn complete(
         signature,
         request_checksums,
         mpu_object_size: req.input.mpu_object_size,
-        if_match: req.input.if_match,
-        if_none_match: req.input.if_none_match,
+        condition,
     };
     let (etag, checksums) = gateway
         .blocking(move || {
@@ -79,79 +78,81 @@ fn complete_blocking(
     ctx: NativeCompleteContext,
 ) -> S3Result<(String, BTreeMap<String, String>)> {
     let mut upload = load_upload(state, &ctx.id, &ctx.bucket, &ctx.key, &ctx.principal)?;
-    if matches!(upload.value.phase, Phase::Aborting) {
-        return Err(s3s::s3_error!(NoSuchUpload));
-    }
-    if let Some(completed) = &upload.value.session.completed {
-        if completed.signature != ctx.signature {
-            return Err(s3s::s3_error!(InvalidPart));
+    let branch_scope = upload
+        .value
+        .session
+        .branch
+        .as_ref()
+        .map(|branch| Arc::new(branch.clone()) as crate::server::RequestScope);
+    crate::server::with_request_scope_sync(branch_scope, move || {
+        if matches!(upload.value.phase, Phase::Aborting) {
+            return Err(s3s::s3_error!(NoSuchUpload));
         }
-        return Ok((
-            completed.etag.clone(),
-            upload.value.session.metadata.checksums,
-        ));
-    }
-    if let Phase::Completing {
-        signature: previous,
-        condition,
-        publication_signature,
-    } = &upload.value.phase
-    {
-        if previous != &ctx.signature {
-            return Err(s3s::s3_error!(InvalidPart));
+        if let Some(completed) = &upload.value.session.completed {
+            if completed.signature != ctx.signature {
+                return Err(s3s::s3_error!(InvalidPart));
+            }
+            return Ok((
+                completed.etag.clone(),
+                upload.value.session.metadata.checksums,
+            ));
         }
-        let condition = condition.clone();
-        let publication_signature = *publication_signature;
-        return resume_completing(
+        if let Phase::Completing {
+            signature: previous,
+            condition,
+            publication_signature,
+        } = &upload.value.phase
+        {
+            if previous != &ctx.signature {
+                return Err(s3s::s3_error!(InvalidPart));
+            }
+            let condition = condition.clone();
+            let publication_signature = *publication_signature;
+            return resume_completing(
+                state,
+                &mut upload,
+                &ctx.id,
+                ctx.parts,
+                ctx.signature,
+                &condition,
+                publication_signature,
+            );
+        }
+        if upload.value.inflight.is_some() {
+            quota::recover_inflight(state, &upload)?;
+            upload = load_upload(
+                state,
+                &ctx.id,
+                &ctx.bucket,
+                &ctx.key,
+                &upload.value.session.owner,
+            )?;
+        }
+        let (etag, publication_signature) = validate_parts_and_hash(
+            state,
+            &upload.value,
+            &ctx.parts,
+            &ctx.signature,
+            ctx.mpu_object_size,
+        )?;
+        verify_full_checksums(
+            state,
+            &mut upload.value,
+            &ctx.id,
+            &ctx.parts,
+            &ctx.request_checksums,
+        )?;
+        let condition =
+            resolve_condition(state, &upload.value, ctx.dataset, &ctx.key, &ctx.condition)?;
+        commit_and_publish(
             state,
             &mut upload,
-            &ctx.id,
-            ctx.parts,
-            ctx.signature,
-            &condition,
+            ctx,
+            etag,
             publication_signature,
-        );
-    }
-    if upload.value.inflight.is_some() {
-        quota::recover_inflight(state, &upload)?;
-        upload = load_upload(
-            state,
-            &ctx.id,
-            &ctx.bucket,
-            &ctx.key,
-            &upload.value.session.owner,
-        )?;
-    }
-    let (etag, publication_signature) = validate_parts_and_hash(
-        state,
-        &upload.value,
-        &ctx.parts,
-        &ctx.signature,
-        ctx.mpu_object_size,
-    )?;
-    verify_full_checksums(
-        state,
-        &mut upload.value,
-        &ctx.id,
-        &ctx.parts,
-        &ctx.request_checksums,
-    )?;
-    let condition = resolve_condition(
-        state,
-        &upload.value,
-        ctx.dataset,
-        &ctx.key,
-        ctx.if_match.as_ref(),
-        ctx.if_none_match.as_ref(),
-    )?;
-    commit_and_publish(
-        state,
-        &mut upload,
-        ctx,
-        etag,
-        publication_signature,
-        condition,
-    )
+            condition,
+        )
+    })
 }
 
 fn resume_completing(
@@ -242,8 +243,7 @@ fn resolve_condition(
     upload: &Upload,
     dataset: model::DatasetId,
     key: &str,
-    if_match: Option<&ETagCondition>,
-    if_none_match: Option<&ETagCondition>,
+    condition: &ObjectCondition,
 ) -> S3Result<Frozen> {
     if let Some(web) = &upload.web {
         return Ok(match web.expected {
@@ -251,7 +251,7 @@ fn resolve_condition(
             None => Frozen::Missing,
         });
     }
-    freeze(state, dataset, key, if_match, if_none_match)
+    freeze(state, dataset, key, condition)
 }
 
 fn commit_and_publish(
@@ -325,27 +325,27 @@ fn freeze(
     state: &crate::server::State,
     dataset: model::DatasetId,
     key: &str,
-    if_match: Option<&ETagCondition>,
-    if_none: Option<&ETagCondition>,
+    condition: &ObjectCondition,
 ) -> S3Result<Frozen> {
-    match state.storage.head_object(dataset, key) {
+    let resolved = match state.storage.head_object(dataset, key) {
         Ok(object) => {
-            let etag = ETag::Strong(read_meta(&object)?.etag);
-            if if_match.is_some_and(|condition| !condition_matches(condition, &etag))
-                || if_none.is_some_and(|condition| condition_matches(condition, &etag))
-            {
-                return Err(s3s::s3_error!(PreconditionFailed));
+            let meta = read_meta(&object)?;
+            if condition.is_empty() {
+                return Ok(Frozen::Version(object.version.0));
             }
-            Ok(Frozen::Version(object.version.0))
+            condition.resolve_write(Some((&object, &meta)))?
         }
         Err(model::Error::NotFound) => {
-            if if_match.is_some() {
-                Err(s3s::s3_error!(PreconditionFailed))
-            } else {
-                Ok(Frozen::Missing)
+            if condition.is_empty() {
+                return Ok(Frozen::Missing);
             }
+            condition.resolve_write(None)?
         }
-        Err(failure) => Err(error(failure)),
+        Err(failure) => return Err(error(failure)),
+    };
+    match resolved {
+        model::ObjectCondition::Version(version) => Ok(Frozen::Version(version.0)),
+        model::ObjectCondition::Missing | model::ObjectCondition::Any => Ok(Frozen::Missing),
     }
 }
 
