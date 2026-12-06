@@ -326,7 +326,7 @@ fn copy_req(input: CopyObjectInput) -> S3Request<CopyObjectInput> {
 fn sample_meta(body: &[u8]) -> ObjectMeta {
     ObjectMeta {
         version: S3_METADATA_VERSION,
-        etag: hex::encode(Md5::digest(body)),
+        etag: model::hex::encode(&Md5::digest(body)),
         content_type: "text/plain".into(),
         content_encoding: Some("gzip".into()),
         metadata: BTreeMap::from([("orig".into(), "value".into())]),

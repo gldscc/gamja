@@ -43,6 +43,10 @@ crate = "percent-encoding"
 wrappers = ["axum", "dav-server", "form_urlencoded", "tonic", "url"]
 reason = "Use model::encoding in Gamja crates instead of adding direct percent-encoding dependencies."
 
+[[bans.deny]]
+crate = "hex"
+reason = "Use model::hex SSOT instead"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

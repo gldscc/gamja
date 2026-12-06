@@ -63,7 +63,7 @@ pub(crate) async fn put(
             ],
         );
     }
-    let etag = hex::encode(staged.md5);
+    let etag = model::hex::encode(&staged.md5);
     let checksum_crc32 =
         base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes());
     let checksum_md5 = base64::engine::general_purpose::STANDARD.encode(staged.md5);
@@ -136,9 +136,8 @@ fn signed_body_digest(gateway: &Gateway, req: &S3Request<PutObjectInput>) -> Opt
     if value.len() != 64 || values.next().is_some() {
         return None;
     }
-    let mut digest = [0; 32];
-    hex::decode_to_slice(value, &mut digest).ok()?;
-    Some(digest)
+    let value = std::str::from_utf8(value).ok()?;
+    model::hex::decode_array_exact::<32>(value, "invalid sha256 hex").ok()
 }
 
 pub(crate) async fn delete(

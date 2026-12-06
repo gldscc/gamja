@@ -13,7 +13,6 @@ placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
-hex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true

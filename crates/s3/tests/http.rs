@@ -23,7 +23,6 @@ use std::{
     time::Duration,
 };
 
-use ::hex;
 use bytes::Bytes;
 use contracts::{
     ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
@@ -521,7 +520,7 @@ fn amz_timestamp() -> String {
 fn sigv4_signature(sec: &str, date: &str, sts: &str) -> String {
     let k1 = hmac(format!("AWS4{sec}").as_bytes(), date);
     let k = hmac(&hmac(&hmac(&k1, "us-east-1"), "s3"), "aws4_request");
-    hex::encode(hmac(&k, sts))
+    model::hex::encode(&hmac(&k, sts))
 }
 
 async fn request(
@@ -561,7 +560,7 @@ fn signed_headers(
         ("host".into(), addr.to_string()),
         (
             contracts::headers::amz::CONTENT_SHA256.into(),
-            hex::encode(Sha256::digest(body)),
+            model::hex::encode(&Sha256::digest(body)),
         ),
         (contracts::headers::amz::DATE.into(), amzdate.clone()),
     ]);
@@ -589,7 +588,7 @@ fn signed_headers(
         let ph = &hdrs[contracts::headers::amz::CONTENT_SHA256];
         let canon = format!("{m}\n{uri}\n{qstr}\n{canon_h}\n{signed}\n{ph}");
         let scope = format!("{date}/us-east-1/s3/aws4_request");
-        let ch = hex::encode(Sha256::digest(canon.as_bytes()));
+        let ch = model::hex::encode(&Sha256::digest(canon.as_bytes()));
         let sts = format!("AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n{ch}");
         let sig = sigv4_signature(sec, date, &sts);
         let auth = format!(
@@ -1044,7 +1043,7 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let etag = put.etag();
     assert_eq!(
         etag,
-        format!("\"{}\"", hex::encode(Md5::digest(b"hello world")))
+        format!("\"{}\"", model::hex::encode(&Md5::digest(b"hello world")))
     );
     let hd = srv.req("HEAD", "/test-bucket/key").await;
     assert!(hd.status == 200 && hd.hdr("content-length") == "11");

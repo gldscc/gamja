@@ -142,7 +142,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "gamja-gw-table",
 ];
 
-const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding"];
+const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];
 
 /// Narrow explicit allowlist for SIMD kernel dispatch/intrinsics exceeding 620 LOC.
 const PROD_LOC_ALLOWLIST: &[&str] = &[
@@ -552,7 +552,7 @@ fn workspace_dependency_ssot_and_banned_crates() {
         }
     }
 
-    // 2. Zero banned crates (`reqwest`, `percent-encoding`) anywhere in workspace metadata.
+    // 2. Zero banned crates (`reqwest`, `percent-encoding`, `hex`) anywhere in workspace metadata.
     for pkg in members.values() {
         for (dep_name, kind) in &pkg.all_deps {
             if BANNED_CRATES.contains(&dep_name.as_str()) {

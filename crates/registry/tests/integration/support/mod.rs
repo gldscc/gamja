@@ -214,7 +214,10 @@ pub fn param(loc: &str, name: &str, val: &str) -> String {
 }
 
 pub fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", ::hex::encode(sha2::Sha256::digest(bytes)))
+    format!(
+        "sha256:{}",
+        model::hex::encode(&sha2::Sha256::digest(bytes))
+    )
 }
 
 pub fn pattern(len: usize, mut s: u64) -> Vec<u8> {

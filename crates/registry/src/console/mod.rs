@@ -182,8 +182,8 @@ impl Registry for Console {
             if let Some(after) = after {
                 wire::repository(after)?;
             }
-            let cursor = after.map(|s| format!("repo/{}", hex::encode(s)));
-            let start = format!("repo/{}", hex::encode(prefix));
+            let cursor = after.map(|s| format!("repo/{}", model::hex::encode(s.as_bytes())));
+            let start = format!("repo/{}", model::hex::encode(prefix.as_bytes()));
             let page = state.records.list(&start, cursor.as_deref(), limit)?;
             let mut items = Vec::with_capacity(page.keys.len());
             if !page.keys.is_empty() {
@@ -222,7 +222,7 @@ impl Registry for Console {
                 return Err(wire::Error::new(404, "NAME_UNKNOWN", "repository unknown"));
             }
             let prefix = if manifests {
-                format!("m/{}/", hex::encode(repo))
+                format!("m/{}/", model::hex::encode(repo.as_bytes()))
             } else {
                 manifest::tprefix(repo)
             };
@@ -271,7 +271,7 @@ impl Registry for Console {
     fn create_repository(&self, repo: &str) -> Result<()> {
         self.work(4096, |state| {
             wire::repository(repo)?;
-            let key = format!("repo/{}", hex::encode(repo));
+            let key = format!("repo/{}", model::hex::encode(repo.as_bytes()));
             state.records.apply(&[contracts::StateMutation {
                 key,
                 condition: contracts::StateCondition::Missing,
@@ -468,7 +468,11 @@ mod tests {
     ) -> Vec<u8> {
         let record = Record {
             digest: digest.to_owned(),
-            key: format!("r/{}/manifests/{}", hex::encode(repo), &digest[7..]),
+            key: format!(
+                "r/{}/manifests/{}",
+                model::hex::encode(repo.as_bytes()),
+                &digest[7..]
+            ),
             media: "application/vnd.oci.image.manifest.v1+json".to_owned(),
             size: 512,
             incarnation: inc.to_owned(),

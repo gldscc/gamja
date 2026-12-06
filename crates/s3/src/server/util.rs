@@ -7,7 +7,7 @@ pub(crate) fn internal(_error: impl std::fmt::Display) -> s3s::S3Error {
 pub(crate) fn random_id() -> s3s::S3Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(internal)?;
-    Ok(hex::encode(bytes))
+    Ok(model::hex::encode(&bytes))
 }
 
 pub(crate) fn safe_id(id: &str) -> s3s::S3Result<()> {

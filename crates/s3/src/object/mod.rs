@@ -30,7 +30,7 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
     getrandom::fill(&mut tag).map_err(model::Error::backend)?;
     let attributes = ObjectMeta {
         version: contracts::object_meta::S3_METADATA_VERSION,
-        etag: format!("v1-web-{}", hex::encode(tag)),
+        etag: format!("v1-web-{}", model::hex::encode(&tag)),
         content_type: content_type.into(),
         content_encoding: None,
         metadata: Default::default(),

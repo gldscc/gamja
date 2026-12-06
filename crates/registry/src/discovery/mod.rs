@@ -227,7 +227,8 @@ pub(crate) async fn catalog(gateway: &Gateway, fields: BTreeMap<String, String>)
     let (repositories, next, memory) = gateway
         .work(move |state| {
             let _memory = memory;
-            let mut cursor = last.map(|last| format!("repo/{}", hex::encode(last)));
+            let mut cursor =
+                last.map(|last| format!("repo/{}", model::hex::encode(last.as_bytes())));
             let mut names = Vec::new();
             let mut next = None;
             while names.len() < n {

@@ -13,7 +13,7 @@ use crate::{
     object::{
         ChecksumSelection, reject_unsupported_headers, timestamp, validate_body, validate_metadata,
     },
-    server::{StagedBody, internal, safe_id},
+    server::{StagedBody, safe_id},
 };
 
 pub(super) const MAX_PARTS: usize = 10_000;
@@ -133,7 +133,7 @@ pub(super) fn validate_staged_part(
         return Err(s3s::s3_error!(IncompleteBody));
     }
     validate_body(staged, headers, trailing_headers)?;
-    Ok((hex::encode(staged.md5), staged_checksums(staged)))
+    Ok((model::hex::encode(&staged.md5), staged_checksums(staged)))
 }
 
 pub(super) fn upload_part_output(
@@ -250,7 +250,7 @@ pub(super) fn completion_signature(
 ) -> S3Result<String> {
     let mut digest = Sha256::new();
     feed_completion_signature(parts, request_checksums, |bytes| digest.update(bytes))?;
-    Ok(hex::encode(digest.finalize()))
+    Ok(model::hex::encode(&digest.finalize()))
 }
 
 pub(super) struct CompositeEtag {
@@ -311,11 +311,9 @@ impl CompositeEtag {
             .checked_add(stored.bytes)
             .filter(|total| *total <= self.max_object_bytes)
             .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
-        let md5 = hex::decode(&stored.etag).map_err(internal)?;
-        if md5.len() != 16 {
-            return Err(s3s::s3_error!(InternalError));
-        }
-        self.digest.update(&md5);
+        let md5 = model::hex::decode_array_exact::<16>(&stored.etag, "invalid part etag hex")
+            .map_err(|_| s3s::s3_error!(InternalError))?;
+        self.digest.update(md5);
         self.count += 1;
         Ok(())
     }
@@ -326,7 +324,7 @@ impl CompositeEtag {
         }
         Ok(format!(
             "{}-{}",
-            hex::encode(self.digest.finalize()),
+            model::hex::encode(&self.digest.finalize()),
             self.count
         ))
     }

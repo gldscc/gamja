@@ -32,11 +32,15 @@ pub(crate) struct Tag {
 }
 
 pub(crate) fn mkey(repo: &str, digest: &str) -> String {
-    format!("m/{}/{}", hex::encode(repo), wire::digest_hex(digest))
+    format!(
+        "m/{}/{}",
+        model::hex::encode(repo.as_bytes()),
+        wire::digest_hex(digest)
+    )
 }
 
 pub(crate) fn tprefix(repo: &str) -> String {
-    format!("t/{}/", hex::encode(repo))
+    format!("t/{}/", model::hex::encode(repo.as_bytes()))
 }
 
 pub(crate) fn tkey(repo: &str, tag: &str) -> String {
@@ -44,7 +48,11 @@ pub(crate) fn tkey(repo: &str, tag: &str) -> String {
 }
 
 pub(crate) fn fprefix(repo: &str, subject: &str) -> String {
-    format!("f/{}/{}/", hex::encode(repo), wire::digest_hex(subject))
+    format!(
+        "f/{}/{}/",
+        model::hex::encode(repo.as_bytes()),
+        wire::digest_hex(subject)
+    )
 }
 
 pub(super) fn fkey(repo: &str, subject: &str, digest: &str) -> String {
@@ -52,7 +60,7 @@ pub(super) fn fkey(repo: &str, subject: &str, digest: &str) -> String {
 }
 
 pub(crate) fn revision(raw: &[u8]) -> String {
-    hex::encode(model::ChunkId::from_bytes(raw).0)
+    model::hex::encode(&model::ChunkId::from_bytes(raw).0)
 }
 
 pub(crate) fn by_digest(state: &State, repo: &str, digest: &str) -> Result<Record> {

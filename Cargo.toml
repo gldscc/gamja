@@ -63,7 +63,6 @@ ed25519-dalek = { version = "3", default-features = false }
 fastcdc = "5.0.0"
 futures-util = "0.3"
 getrandom = "0.4"
-hex = "0.4"
 hmac = "0.13"
 http = "1"
 http-body-util = "0.1.3"

@@ -176,7 +176,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     let fobj = p.tenant_protocol_objects("fault-blobs").unwrap();
     let fk = format!(
         "r/{}/blobs/{}",
-        hex::encode("faults"),
+        model::hex::encode(b"faults"),
         &digest(&fault_body)[7..]
     );
     let obj = fobj.head_object(DATASET, &fk).unwrap();

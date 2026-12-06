@@ -83,7 +83,7 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
     assert!(p1_xml.contains("<CopyPartResult"), "{p1_xml}");
     assert!(p1_xml.contains("<LastModified>"), "{p1_xml}");
     let p1_etag = p1.tag("ETag");
-    let expected_p1_md5 = hex::encode(Md5::digest(&source[..part1_len]));
+    let expected_p1_md5 = model::hex::encode(&Md5::digest(&source[..part1_len]));
     assert_eq!(p1_etag, format!("\"{expected_p1_md5}\""));
 
     // Idempotent retry of Part 1 returns identical ETag.
@@ -121,7 +121,7 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
         .await;
     assert_eq!(p2.status, 200, "{}", p2.text());
     let p2_etag = p2.tag("ETag");
-    let expected_p2_md5 = hex::encode(Md5::digest(&source[p2_start..=p2_end]));
+    let expected_p2_md5 = model::hex::encode(&Md5::digest(&source[p2_start..=p2_end]));
     assert_eq!(p2_etag, format!("\"{expected_p2_md5}\""));
 
     // Part 3: final small part copied from remaining tail slice, then overwritten with tail.bin.
@@ -152,7 +152,7 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
         .await;
     assert_eq!(p3.status, 200, "{}", p3.text());
     let p3_etag = p3.tag("ETag");
-    let expected_p3_md5 = hex::encode(Md5::digest(&tail));
+    let expected_p3_md5 = model::hex::encode(&Md5::digest(&tail));
     assert_eq!(p3_etag, format!("\"{expected_p3_md5}\""));
 
     // Complete multipart upload and verify final object byte-for-byte.

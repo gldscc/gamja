@@ -12,73 +12,60 @@ pub(crate) type ColdCacheKey = (TableId, u32, PostingListId, u64);
 const COLD_CACHE_SHARDS: usize = 16;
 const MIN_BYTES_PER_COLD_SHARD: usize = 4096;
 
-struct ColdCache<V> {
-    inner: ShardedWeightedClockCache<ColdCacheKey, V>,
+fn new_cold_cache<V>(max_bytes: usize) -> ShardedWeightedClockCache<ColdCacheKey, V> {
+    ShardedWeightedClockCache::with_shards_and_min(
+        max_bytes,
+        COLD_CACHE_SHARDS,
+        MIN_BYTES_PER_COLD_SHARD,
+    )
 }
 
-impl<V: Clone> ColdCache<V> {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: ShardedWeightedClockCache::with_shards_and_min(
-                max_bytes,
-                COLD_CACHE_SHARDS,
-                MIN_BYTES_PER_COLD_SHARD,
-            ),
-        }
-    }
+fn invalidate_cold_index<V>(
+    cache: &ShardedWeightedClockCache<ColdCacheKey, V>,
+    table_id: TableId,
+    idx_id: u32,
+) {
+    cache.retain(|&(tid, vid, _, _), _| !(tid == table_id && vid == idx_id));
+}
 
-    fn get(&self, key: &ColdCacheKey) -> Option<V> {
-        self.inner.get(key)
-    }
-
-    fn insert(&self, key: ColdCacheKey, value: V, approx_bytes: usize) {
-        self.inner.insert(key, value, approx_bytes);
-    }
-
-    fn invalidate_index(&self, table_id: TableId, idx_id: u32) {
-        self.inner
-            .retain(|&(tid, vid, _, _), _| !(tid == table_id && vid == idx_id));
-    }
-
-    fn invalidate_table(&self, table_id: TableId) {
-        self.inner.retain(|&(tid, _, _, _), _| tid != table_id);
-    }
+fn invalidate_cold_table<V>(cache: &ShardedWeightedClockCache<ColdCacheKey, V>, table_id: TableId) {
+    cache.retain(|&(tid, _, _, _), _| tid != table_id);
 }
 
 /// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 posting lists.
 pub struct ColdPostingCache {
-    state: ColdCache<Arc<PostingList>>,
+    inner: ShardedWeightedClockCache<ColdCacheKey, Arc<PostingList>>,
 }
 
 impl ColdPostingCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: ColdCache::new(max_bytes),
+            inner: new_cold_cache(max_bytes),
         }
     }
 
     pub fn get(&self, key: &ColdCacheKey) -> Option<Arc<PostingList>> {
-        self.state.get(key)
+        self.inner.get(key)
     }
 
     pub fn insert(&self, key: ColdCacheKey, list: Arc<PostingList>, approx_bytes: usize) {
-        self.state.insert(key, list, approx_bytes);
+        self.inner.insert(key, list, approx_bytes);
     }
 
     pub fn invalidate_index(&self, table_id: TableId, vidx_id: u32) {
-        self.state.invalidate_index(table_id, vidx_id);
+        invalidate_cold_index(&self.inner, table_id, vidx_id);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.state.invalidate_table(table_id);
+        invalidate_cold_table(&self.inner, table_id);
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.state.inner.used_bytes()
+        self.inner.used_bytes()
     }
 
     pub fn cached_count(&self) -> usize {
-        self.state.inner.len()
+        self.inner.len()
     }
 }
 
@@ -86,30 +73,30 @@ pub(crate) type CachedSparseBucket = Arc<BTreeMap<u32, Arc<SparsePostingList>>>;
 
 /// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 sharded sparse posting buckets.
 pub(crate) struct ColdSparseCache {
-    state: ColdCache<CachedSparseBucket>,
+    inner: ShardedWeightedClockCache<ColdCacheKey, CachedSparseBucket>,
 }
 
 impl ColdSparseCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: ColdCache::new(max_bytes),
+            inner: new_cold_cache(max_bytes),
         }
     }
 
     pub fn get(&self, key: &ColdCacheKey) -> Option<CachedSparseBucket> {
-        self.state.get(key)
+        self.inner.get(key)
     }
 
     pub fn insert(&self, key: ColdCacheKey, bucket: CachedSparseBucket, approx_bytes: usize) {
-        self.state.insert(key, bucket, approx_bytes);
+        self.inner.insert(key, bucket, approx_bytes);
     }
 
     pub fn invalidate_index(&self, table_id: TableId, sidx_id: u32) {
-        self.state.invalidate_index(table_id, sidx_id);
+        invalidate_cold_index(&self.inner, table_id, sidx_id);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.state.invalidate_table(table_id);
+        invalidate_cold_table(&self.inner, table_id);
     }
 }
 
@@ -230,20 +217,17 @@ mod tests {
         let budget = COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
         let (sp_c, ss_c) = (ColdPostingCache::new(budget), ColdSparseCache::new(budget));
         assert_eq!(
-            (
-                sp_c.state.inner.shard_count(),
-                ss_c.state.inner.shard_count()
-            ),
+            (sp_c.inner.shard_count(), ss_c.inner.shard_count()),
             (COLD_CACHE_SHARDS, COLD_CACHE_SHARDS)
         );
         for lid in 0..256u32 {
             sp_c.insert((TableId(9), 1, lid, 1), dummy_pl(lid), 1536);
             ss_c.insert((TableId(9), 2, lid, 1), dummy_sb(lid), 1536);
         }
-        assert!(sp_c.cached_bytes() <= budget && ss_c.state.inner.used_bytes() <= budget);
+        assert!(sp_c.cached_bytes() <= budget && ss_c.inner.used_bytes() <= budget);
         for idx in 0..COLD_CACHE_SHARDS {
-            assert!(sp_c.state.inner.shard_used_bytes(idx).unwrap() <= MIN_BYTES_PER_COLD_SHARD);
-            assert!(sp_c.state.inner.shard_len(idx).unwrap() > 0);
+            assert!(sp_c.inner.shard_used_bytes(idx).unwrap() <= MIN_BYTES_PER_COLD_SHARD);
+            assert!(sp_c.inner.shard_len(idx).unwrap() > 0);
         }
         sp_c.invalidate_index(TableId(9), 1);
         ss_c.invalidate_table(TableId(9));
@@ -251,7 +235,7 @@ mod tests {
             (
                 sp_c.cached_bytes(),
                 sp_c.cached_count(),
-                ss_c.state.inner.used_bytes()
+                ss_c.inner.used_bytes()
             ),
             (0, 0, 0)
         );

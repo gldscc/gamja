@@ -336,7 +336,7 @@ fn cursor_paging_readdir_and_readdir_names_avoid_full_readdir() {
         (0, 3)
     );
 
-    files.cursor_cache.as_ref().unwrap().lock().clear();
+    files.cursor_cache.as_ref().unwrap().clear();
     let cold = files.readdir(ROOT_INODE, 4, 3).unwrap();
     assert!(cold.eof);
     assert_eq!(

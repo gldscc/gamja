@@ -231,7 +231,7 @@ fn hash_staged_body(staged: &mut StagedBody) -> S3Result<(String, BTreeMap<Strin
     staged.md5 = md5.finalize().into();
     staged.sha256 = sha256.finalize().into();
     staged.crc32 = crc32.finalize();
-    Ok((hex::encode(staged.md5), staged_checksums(staged)))
+    Ok((model::hex::encode(&staged.md5), staged_checksums(staged)))
 }
 
 fn copy_part_output(
@@ -333,7 +333,7 @@ mod tests {
         // 1. Empty backing
         let mut empty = StagedBody::empty(quota.clone());
         let (etag, checksums) = hash_staged_body(&mut empty).unwrap();
-        assert_eq!(etag, hex::encode(Md5::digest(b"")));
+        assert_eq!(etag, model::hex::encode(&Md5::digest(b"")));
         assert_eq!(
             checksums.get("sha256").map(String::as_str),
             Some(
@@ -366,7 +366,7 @@ mod tests {
         buffered.set_buffered(buf);
 
         let (buf_etag, buf_checksums) = hash_staged_body(&mut buffered).unwrap();
-        let expected_etag = hex::encode(Md5::digest(payload));
+        let expected_etag = model::hex::encode(&Md5::digest(payload));
         assert_eq!(buf_etag, expected_etag);
         assert_eq!(
             buf_checksums.get("sha256").map(String::as_str),

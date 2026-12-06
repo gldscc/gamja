@@ -49,7 +49,8 @@ pub(super) fn publish(
             };
             let result = each_part(&producer_state, &producer_value, &mut copy);
             let mismatch = result.is_ok()
-                && format!("sha256:{}", hex::encode(copy.hash.finalize())) != expected_digest;
+                && format!("sha256:{}", model::hex::encode(&copy.hash.finalize()))
+                    != expected_digest;
             (
                 result.map_err(|_| std::io::Error::other("registry part read failed")),
                 mismatch,

@@ -20,6 +20,50 @@ use tokio::{
 
 /// Maximum JSON request body accepted by `/v1/ctrl/*` controller API routes (256 KiB).
 const MAX_CONTROLLER_JSON_BODY: usize = 256 * 1024;
+/// Maximum unread request body bytes drained on pre-body HTTP rejections to prevent loopback RSTs.
+const PRE_BODY_DRAIN_MAX_BYTES: usize = 4096;
+const PRE_BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Drain small unread HTTP/1.1 request bodies (<= 4 KiB) before returning an early rejection so
+/// loopback clients read the `401`/`403` status cleanly instead of hitting TCP `ECONNRESET`; set
+/// `Connection: close` when the body is larger or times out so DoS bounds stay strict.
+pub(super) async fn reject_pre_body(
+    mut body: InboundBody,
+    mut resp: Response<ResponseBody>,
+) -> Response<ResponseBody> {
+    if !matches!(body, InboundBody::Hyper(_)) || body.is_end_stream() {
+        return resp;
+    }
+    if body
+        .size_hint_upper()
+        .is_some_and(|n| n > PRE_BODY_DRAIN_MAX_BYTES as u64)
+    {
+        resp.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+        return resp;
+    }
+    let deadline = tokio::time::Instant::now() + PRE_BODY_DRAIN_TIMEOUT;
+    let mut drained = 0usize;
+    loop {
+        match tokio::time::timeout_at(deadline, body.next_chunk()).await {
+            Ok(None) => return resp,
+            Ok(Some(Ok(chunk))) => {
+                drained = drained.saturating_add(chunk.len());
+                if drained > PRE_BODY_DRAIN_MAX_BYTES {
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) | Err(_) => break,
+        }
+    }
+    resp.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    resp
+}
 
 pub(crate) struct RpcRequest {
     pub(crate) path: String,
@@ -84,10 +128,18 @@ pub(in crate::server) async fn serve_http_connection(
         let state = state.clone();
         async move {
             if request.method() != Method::POST {
-                return Ok::<_, Infallible>(response(
-                    405,
-                    wire::error_response(&Error::InvalidArgument("RPC requires POST".into())),
-                ));
+                return Ok::<_, Infallible>(
+                    reject_pre_body(
+                        InboundBody::Hyper(request.into_body()),
+                        response(
+                            405,
+                            wire::error_response(&Error::InvalidArgument(
+                                "RPC requires POST".into(),
+                            )),
+                        ),
+                    )
+                    .await,
+                );
             }
             let (parts, body) = request.into_parts();
             let rpc_req = RpcRequest {
@@ -202,19 +254,28 @@ pub(super) async fn dispatch_controller_json(
             media.eq_ignore_ascii_case("application/json")
         });
     if !content_type_ok {
-        return status_error_response(400, "controller API requires application/json content type");
+        return reject_pre_body(
+            body,
+            status_error_response(400, "controller API requires application/json content type"),
+        )
+        .await;
     }
 
     let (peer, fingerprint) = extract_peer_identity(peer);
     if state.config.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
         let Some(ref principal) = peer else {
-            return status_error_response(401, "mTLS SPIFFE peer certificate required");
+            return reject_pre_body(
+                body,
+                status_error_response(401, "mTLS SPIFFE peer certificate required"),
+            )
+            .await;
         };
         if path.starts_with("/v1/ctrl/consensus/") && principal.role != pki::PeerRole::Controller {
-            return status_error_response(
-                403,
-                "controller consensus requires PeerRole::Controller",
-            );
+            return reject_pre_body(
+                body,
+                status_error_response(403, "controller consensus requires PeerRole::Controller"),
+            )
+            .await;
         }
     }
 

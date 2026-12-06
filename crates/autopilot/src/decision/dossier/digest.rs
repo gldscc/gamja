@@ -27,7 +27,7 @@ pub(super) fn compute_evidence_hash(dossier: &Tier2EvidenceDossier) -> String {
     let mut canonical = dossier.clone();
     canonical.evidence_hash.clear();
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
-    hex::encode(blake3::hash(&bytes).as_bytes())
+    model::hex::encode(blake3::hash(&bytes).as_bytes())
 }
 
 pub(super) fn verify_evidence_hash(dossier: &Tier2EvidenceDossier) -> bool {
