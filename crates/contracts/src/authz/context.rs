@@ -1,0 +1,453 @@
+//! Clock-injected [`RequestContext`], decision types, and indexed [`EffectiveSet`].
+
+use super::{
+    condition::ConditionKey,
+    policy::{CompiledActionPattern, CompiledPolicy, PolicyKind},
+    principal::Principal,
+};
+use model::{Error, Result, time::format_rfc3339_utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    sync::Arc,
+};
+
+/// Maximum number of policy documents permitted in a single [`EffectiveSet`].
+pub const MAX_EFFECTIVE_DOCS: usize = 64;
+/// Maximum total compiled statements permitted across an [`EffectiveSet`].
+pub const MAX_EFFECTIVE_STATEMENTS: usize = 4_096;
+
+/// Canonical authorization failure reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenyReason {
+    Credential,
+    Quarantine,
+    Staleness,
+    ExplicitDeny,
+    ImplicitDeny,
+    AuthoringBoundary,
+    PermissionBoundary,
+    SessionPolicy,
+}
+
+/// Final authorization decision returned by [`super::eval::evaluate`] and [`super::eval::evaluate_trust_policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny(DenyReason),
+}
+
+impl Decision {
+    pub const fn is_allow(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Pure, clock-injected authorization request context (never calls `SystemTime::now()`).
+#[derive(Clone, Debug)]
+pub struct RequestContext<'a> {
+    pub principal: &'a Principal,
+    pub action: &'a str,
+    pub resource: &'a str,
+    pub now_secs: u64,
+    pub source_ip: Option<IpAddr>,
+    pub secure_transport: Option<bool>,
+    pub request_tags: &'a BTreeMap<String, String>,
+    pub resource_tags: &'a BTreeMap<String, String>,
+    pub existing_object_tags: &'a BTreeMap<String, String>,
+    pub s3_prefix: Option<&'a str>,
+    pub s3_delimiter: Option<&'a str>,
+    pub s3_max_keys: Option<u64>,
+    pub leading_keys: &'a [String],
+    pub external_id: Option<&'a str>,
+    pub target_role_name: Option<&'a str>,
+    pub allow_console_admin: Option<bool>,
+}
+
+static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
+
+impl<'a> RequestContext<'a> {
+    pub fn new(
+        principal: &'a Principal,
+        action: &'a str,
+        resource: &'a str,
+        now_secs: u64,
+    ) -> Self {
+        Self {
+            principal,
+            action,
+            resource,
+            now_secs,
+            source_ip: None,
+            secure_transport: None,
+            request_tags: &EMPTY_MAP,
+            resource_tags: &EMPTY_MAP,
+            existing_object_tags: &EMPTY_MAP,
+            s3_prefix: None,
+            s3_delimiter: None,
+            s3_max_keys: None,
+            leading_keys: &[],
+            external_id: None,
+            target_role_name: None,
+            allow_console_admin: None,
+        }
+    }
+
+    pub fn with_source_ip(mut self, ip: Option<IpAddr>) -> Self {
+        self.source_ip = ip;
+        self
+    }
+
+    pub fn with_secure_transport(mut self, secure: Option<bool>) -> Self {
+        self.secure_transport = secure;
+        self
+    }
+
+    pub fn with_request_tags(mut self, tags: &'a BTreeMap<String, String>) -> Self {
+        self.request_tags = tags;
+        self
+    }
+
+    pub fn with_resource_tags(mut self, tags: &'a BTreeMap<String, String>) -> Self {
+        self.resource_tags = tags;
+        self
+    }
+
+    pub fn with_existing_object_tags(mut self, tags: &'a BTreeMap<String, String>) -> Self {
+        self.existing_object_tags = tags;
+        self
+    }
+
+    pub fn with_s3_list(
+        mut self,
+        prefix: Option<&'a str>,
+        delimiter: Option<&'a str>,
+        max_keys: Option<u64>,
+    ) -> Self {
+        self.s3_prefix = prefix;
+        self.s3_delimiter = delimiter;
+        self.s3_max_keys = max_keys;
+        self
+    }
+
+    pub fn with_leading_keys(mut self, keys: &'a [String]) -> Self {
+        self.leading_keys = keys;
+        self
+    }
+
+    pub fn with_external_id(mut self, external_id: Option<&'a str>) -> Self {
+        self.external_id = external_id;
+        self
+    }
+
+    pub fn with_target_role_name(mut self, role_name: Option<&'a str>) -> Self {
+        self.target_role_name = role_name;
+        self
+    }
+
+    pub fn with_allow_console_admin(mut self, allow: Option<bool>) -> Self {
+        self.allow_console_admin = allow;
+        self
+    }
+
+    pub(super) fn resolve_condition_key(&self, key: &ConditionKey) -> Vec<Cow<'_, str>> {
+        match key {
+            ConditionKey::AwsSourceIp => self
+                .source_ip
+                .map(|ip| vec![Cow::Owned(ip.to_string())])
+                .unwrap_or_default(),
+            ConditionKey::AwsSecureTransport => self
+                .secure_transport
+                .map(|b| vec![Cow::Borrowed(if b { "true" } else { "false" })])
+                .unwrap_or_default(),
+            ConditionKey::AwsCurrentTime => {
+                vec![Cow::Owned(format_rfc3339_utc(self.now_secs))]
+            }
+            ConditionKey::AwsEpochTime => vec![Cow::Owned(self.now_secs.to_string())],
+            ConditionKey::AwsPrincipalArn => vec![Cow::Borrowed(self.principal.arn())],
+            ConditionKey::AwsPrincipalTag(k) => self
+                .principal
+                .tags()
+                .get(k)
+                .map(|v| vec![Cow::Borrowed(v.as_str())])
+                .unwrap_or_default(),
+            ConditionKey::AwsRequestTag(k) => self
+                .request_tags
+                .get(k)
+                .map(|v| vec![Cow::Borrowed(v.as_str())])
+                .unwrap_or_default(),
+            ConditionKey::AwsTagKeys => self
+                .request_tags
+                .keys()
+                .map(|k| Cow::Borrowed(k.as_str()))
+                .collect(),
+            ConditionKey::AwsResourceTag(k) => self
+                .resource_tags
+                .get(k)
+                .map(|v| vec![Cow::Borrowed(v.as_str())])
+                .unwrap_or_default(),
+            ConditionKey::S3ExistingObjectTag(k) => self
+                .existing_object_tags
+                .get(k)
+                .map(|v| vec![Cow::Borrowed(v.as_str())])
+                .unwrap_or_default(),
+            ConditionKey::AwsUserId => vec![Cow::Borrowed(self.principal.userid())],
+            ConditionKey::GamjaNamespace => vec![Cow::Borrowed(self.principal.namespace())],
+            ConditionKey::GamjaIssuer => self
+                .principal
+                .issuer()
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::GamjaSub => self
+                .principal
+                .sub()
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::GamjaAud => self
+                .principal
+                .aud()
+                .iter()
+                .map(|v| Cow::Borrowed(v.as_str()))
+                .collect(),
+            ConditionKey::GamjaClaim(k) => self
+                .principal
+                .claims()
+                .get(k)
+                .map(|vals| vals.iter().map(|v| Cow::Borrowed(v.as_str())).collect())
+                .unwrap_or_default(),
+            ConditionKey::GamjaTargetRoleName => self
+                .target_role_name
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::GamjaAuthMethod => {
+                vec![Cow::Borrowed(self.principal.auth_method().as_str())]
+            }
+            ConditionKey::GamjaAllowConsoleAdmin => self
+                .allow_console_admin
+                .map(|b| vec![Cow::Borrowed(if b { "true" } else { "false" })])
+                .unwrap_or_default(),
+            ConditionKey::S3Prefix => self
+                .s3_prefix
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::S3Delimiter => self
+                .s3_delimiter
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::S3MaxKeys => self
+                .s3_max_keys
+                .map(|n| vec![Cow::Owned(n.to_string())])
+                .unwrap_or_default(),
+            ConditionKey::DynamoDbLeadingKeys => self
+                .leading_keys
+                .iter()
+                .map(|k| Cow::Borrowed(k.as_str()))
+                .collect(),
+            ConditionKey::StsExternalId => self
+                .external_id
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::StsRoleSessionName => self
+                .principal
+                .role_session_name()
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::StsSourceIdentity => self
+                .principal
+                .source_identity()
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::OidcIssuerSub(hp) => {
+                if issuer_matches_host_path(self.principal.issuer(), hp) {
+                    self.principal
+                        .sub()
+                        .map(|v| vec![Cow::Borrowed(v)])
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            }
+            ConditionKey::OidcIssuerAud(hp) => {
+                if issuer_matches_host_path(self.principal.issuer(), hp) {
+                    self.principal
+                        .aud()
+                        .iter()
+                        .map(|v| Cow::Borrowed(v.as_str()))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+}
+
+fn issuer_matches_host_path(issuer: Option<&str>, expected_host_path: &str) -> bool {
+    let Some(raw) = issuer else {
+        return false;
+    };
+    let stripped = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    stripped.eq_ignore_ascii_case(expected_host_path.trim_end_matches('/'))
+}
+
+/// Attached compiled policy document with authoring namespace provenance.
+#[derive(Clone, Debug)]
+pub struct AuthzDoc {
+    pub doc_id: String,
+    pub authoring_namespace: String,
+    pub kind: PolicyKind,
+    pub policy: Arc<CompiledPolicy>,
+}
+
+/// Per-document action prefix index enabling O(matching) statement lookup.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ActionIndex {
+    exact: BTreeMap<String, Vec<usize>>,
+    service_wildcards: BTreeMap<String, Vec<usize>>,
+    fallback: Vec<usize>,
+}
+
+impl ActionIndex {
+    fn build(policy: &CompiledPolicy) -> Self {
+        let mut idx = Self::default();
+        for (i, stmt) in policy.statements.iter().enumerate() {
+            if stmt.negated_actions {
+                idx.fallback.push(i);
+                continue;
+            }
+            let mut added_fallback = false;
+            for pat in &stmt.actions {
+                match pat {
+                    CompiledActionPattern::Exact(act) => {
+                        idx.exact.entry(act.clone()).or_default().push(i);
+                    }
+                    CompiledActionPattern::ServiceWildcard(svc) => {
+                        idx.service_wildcards
+                            .entry(svc.clone())
+                            .or_default()
+                            .push(i);
+                    }
+                    CompiledActionPattern::Any | CompiledActionPattern::Glob(_) => {
+                        if !added_fallback {
+                            idx.fallback.push(i);
+                            added_fallback = true;
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    pub(super) fn candidates(&self, action_lower: &str) -> Vec<usize> {
+        let mut indices = BTreeSet::new();
+        if let Some(exact) = self.exact.get(action_lower) {
+            indices.extend(exact.iter().copied());
+        }
+        if let Some((svc, _)) = action_lower.split_once(':')
+            && let Some(svc_list) = self.service_wildcards.get(svc)
+        {
+            indices.extend(svc_list.iter().copied());
+        }
+        indices.extend(self.fallback.iter().copied());
+        indices.into_iter().collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IndexedDoc {
+    pub(super) doc: AuthzDoc,
+    pub(super) index: ActionIndex,
+}
+
+/// Input bundle used to construct a validated [`EffectiveSet`].
+#[derive(Clone, Debug, Default)]
+pub struct EffectiveSetInput {
+    pub identity_docs: Vec<AuthzDoc>,
+    pub namespace_boundaries: BTreeMap<String, AuthzDoc>,
+    pub permission_boundary: Option<AuthzDoc>,
+    pub session_policy: Option<AuthzDoc>,
+    pub resource_policy: Option<AuthzDoc>,
+}
+
+/// Bounded (`<= 64` docs / `<= 4096` stmts) pre-indexed policy set ready for hot-path evaluation.
+#[derive(Clone, Debug)]
+pub struct EffectiveSet {
+    pub(super) identity_docs: Vec<IndexedDoc>,
+    pub(super) namespace_boundaries: BTreeMap<String, IndexedDoc>,
+    pub(super) permission_boundary: Option<IndexedDoc>,
+    pub(super) session_policy: Option<IndexedDoc>,
+    pub(super) resource_policy: Option<IndexedDoc>,
+    total_docs: usize,
+    total_statements: usize,
+}
+
+impl EffectiveSet {
+    /// Build and validate a bounded [`EffectiveSet`] with per-action prefix indices.
+    pub fn build(input: EffectiveSetInput) -> Result<Self> {
+        let mut total_docs = 0usize;
+        let mut total_statements = 0usize;
+        let mut count_and_index = |doc: AuthzDoc| -> Result<IndexedDoc> {
+            total_docs += 1;
+            total_statements += doc.policy.statements.len();
+            if total_docs > MAX_EFFECTIVE_DOCS {
+                return Err(Error::InvalidArgument(
+                    "effective policy set exceeds 64 documents".into(),
+                ));
+            }
+            if total_statements > MAX_EFFECTIVE_STATEMENTS {
+                return Err(Error::InvalidArgument(
+                    "effective policy set exceeds 4096 compiled statements".into(),
+                ));
+            }
+            let index = ActionIndex::build(&doc.policy);
+            Ok(IndexedDoc { doc, index })
+        };
+
+        let mut identity_docs = Vec::with_capacity(input.identity_docs.len());
+        for doc in input.identity_docs {
+            identity_docs.push(count_and_index(doc)?);
+        }
+
+        let mut namespace_boundaries = BTreeMap::new();
+        for (ns, doc) in input.namespace_boundaries {
+            namespace_boundaries.insert(ns, count_and_index(doc)?);
+        }
+
+        let permission_boundary = input
+            .permission_boundary
+            .map(&mut count_and_index)
+            .transpose()?;
+        let session_policy = input.session_policy.map(&mut count_and_index).transpose()?;
+        let resource_policy = input
+            .resource_policy
+            .map(&mut count_and_index)
+            .transpose()?;
+
+        Ok(Self {
+            identity_docs,
+            namespace_boundaries,
+            permission_boundary,
+            session_policy,
+            resource_policy,
+            total_docs,
+            total_statements,
+        })
+    }
+
+    pub fn total_docs(&self) -> usize {
+        self.total_docs
+    }
+
+    pub fn total_statements(&self) -> usize {
+        self.total_statements
+    }
+}

@@ -1,0 +1,58 @@
+//! Pure, role-only IAM authorization contracts, compiler, and monomorphized evaluator.
+//!
+//! Pure role-centric external-IdP model: zero `Group`, `ClaimBinding`, or `User` policy entities.
+//! Depends only on `model` (wall clock is injected via [`RequestContext`]).
+
+pub mod arn;
+pub mod builtin;
+pub mod compile;
+pub mod condition;
+pub mod condition_eval;
+pub mod context;
+pub mod eval;
+pub mod policy;
+pub mod principal;
+pub mod quota;
+pub mod trace;
+pub mod vars;
+
+#[cfg(test)]
+mod tests;
+
+pub use arn::{
+    AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, canonical_role_key, format_assumed_role_user_arn,
+    match_arn, normalize_account_to_namespace, parse_arn,
+};
+#[cfg(feature = "control")]
+pub use builtin::peer_policy;
+pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
+pub use compile::{compile_policy, lint_policy};
+pub use condition::{
+    BaseOp, CidrBlock, CompiledCondition, CompiledConditionValue, ConditionKey, ConditionOp,
+    ContextNeeds, SetQualifier,
+};
+pub use context::{
+    AuthzDoc, Decision, DenyReason, EffectiveSet, EffectiveSetInput, MAX_EFFECTIVE_DOCS,
+    MAX_EFFECTIVE_STATEMENTS, RequestContext,
+};
+pub use eval::{evaluate, evaluate_trust_policy, needs};
+pub use policy::{
+    CompiledActionPattern, CompiledPolicy, CompiledStatement, Effect, LintIssue, LintReport,
+    LintSeverity, POLICY_VERSION, PolicyBounds, PolicyKind, PrincipalMatcher,
+};
+pub use principal::{
+    AuthMethod, AuthenticatedPrincipalSpec, MAX_CLAIM_VALUES_PER_KEY, MAX_PRINCIPAL_CLAIMS,
+    MAX_PRINCIPAL_TAGS, Principal, PrincipalKind,
+};
+pub use quota::{
+    AuthzQuotas, DEFAULT_MAX_NAMESPACES, DEFAULT_MAX_POLICIES_PER_NAMESPACE,
+    DEFAULT_MAX_ROLES_PER_NAMESPACE, MAX_AUTHZ_LIST_PAGE_SIZE, validate_namespace,
+    validate_policy_name, validate_role_name,
+};
+pub use trace::{
+    EvalStage, MAX_TRACE_ENTRIES, NoTrace, Recorder, StageOutcome, StatementTraceEvent, TraceEntry,
+    Tracer,
+};
+pub use vars::{
+    MAX_EXPANSIONS_PER_STMT, MAX_VARS_PER_STRING, TemplateContext, VarRef, VarTemplate,
+};
