@@ -49,14 +49,6 @@ pub fn validate_non_empty_len(value: &str, max_bytes: usize, err: &'static str) 
     Ok(())
 }
 
-/// Validate that `value` has byte length `<= max_bytes` (empty values allowed).
-pub fn validate_max_len(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    if value.len() > max_bytes {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
-}
-
 /// Validate that `value` has byte length `<= max_bytes` and contains no Unicode control characters.
 pub fn validate_no_control_chars(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.len() > max_bytes || value.chars().any(char::is_control) {
@@ -188,18 +180,6 @@ pub fn validate_bucket_label(bucket: &str, err: &'static str) -> Result<()> {
 /// Validate a canonical S3-compatible bucket name (`1..=63` ASCII `[a-z0-9.-]`).
 pub fn validate_bucket_name(bucket: &str) -> Result<()> {
     validate_bucket_label(bucket, "invalid bucket name")
-}
-
-/// Validate a source bucket identifier (`1..=max_bytes`, no `'/'`, no control characters).
-pub fn validate_source_bucket(bucket: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    if bucket.is_empty()
-        || bucket.len() > max_bytes
-        || bucket.contains('/')
-        || bucket.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
 }
 
 /// Validate an OCI repository name (`1..=255` ASCII `[a-z0-9._-/]`, no leading/trailing/empty
@@ -345,10 +325,6 @@ mod tests {
         assert!(validate_non_empty_len("a", 4, "bad").is_ok());
         assert!(validate_non_empty_len("", 4, "bad").is_err());
         assert!(validate_non_empty_len("abcde", 4, "bad").is_err());
-
-        assert!(validate_max_len("", 4, "bad").is_ok());
-        assert!(validate_max_len("abcd", 4, "bad").is_ok());
-        assert!(validate_max_len("abcde", 4, "bad").is_err());
     }
 
     #[test]
@@ -398,10 +374,6 @@ mod tests {
         assert!(validate_bucket_label("", "bad").is_err());
         assert!(validate_bucket_label("UpperCase", "bad").is_err());
         assert!(validate_bucket_label(&"b".repeat(64), "bad").is_err());
-
-        assert!(validate_source_bucket("knowledge-base", 256, "bad").is_ok());
-        assert!(validate_source_bucket("bad/bucket", 256, "bad").is_err());
-        assert!(validate_source_bucket("bad\tname", 256, "bad").is_err());
 
         assert!(oci_repo("team/app_v1.2-rc").is_ok());
         assert!(oci_repo("/leading").is_err());

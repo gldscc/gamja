@@ -28,16 +28,6 @@ pub struct ReadTransaction {
 pub(crate) struct ReadContext {
     pub snapshot: volume::Snapshot,
     pub namespace: Vec<u8>,
-    pub write_epoch: u64,
-}
-
-/// The base of a typed native read and the memory charged for its retained result.
-pub struct NativeReadStamp<'db> {
-    database: &'db Database,
-    generation: u64,
-    root: Option<volume::Address>,
-    write_epoch: u64,
-    _memory: volume::budget::MemoryLease,
 }
 
 pub struct WriteTransaction<'db> {
@@ -76,7 +66,6 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: encoding::namespace(namespace)?,
-                write_epoch: 0,
             }),
         })
     }
@@ -92,38 +81,15 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: self.namespace.clone(),
-                write_epoch: self.write_epoch.load(Ordering::Acquire),
             }),
         })
     }
 
-    /// Retain the base identity and budget for a prepared value without retaining its read view.
-    pub fn native_read_stamp(
-        &self,
-        read: &ReadTransaction,
-        retained_bytes: usize,
-    ) -> Option<NativeReadStamp<'_>> {
-        if !read.context.snapshot.belongs_to(&self.store)
-            || read.context.namespace != self.namespace
-        {
-            return None;
-        }
-        Some(NativeReadStamp {
-            database: self,
-            generation: read.context.snapshot.generation(),
-            root: read.context.snapshot.root(),
-            write_epoch: read.context.write_epoch,
-            _memory: read.context.snapshot.reserve_memory(retained_bytes).ok()?,
-        })
-    }
-
     pub fn begin_read(&self) -> Result<ReadTransaction> {
-        let write_epoch = self.write_epoch.load(Ordering::Acquire);
         Ok(ReadTransaction {
             context: Arc::new(ReadContext {
                 snapshot: self.store.snapshot()?,
                 namespace: self.namespace.clone(),
-                write_epoch,
             }),
         })
     }
@@ -237,28 +203,6 @@ impl<'db> WriteTransaction<'db> {
         let result = operation(transaction);
         callback.armed = result.is_err();
         result
-    }
-
-    /// Reuse a prepared read only while this namespace still sees that immutable base.
-    pub fn can_reuse_native_read(&self, stamp: &NativeReadStamp<'_>) -> bool {
-        let (Ok(backend), Ok(tables)) = (
-            self.writer.backend.try_borrow(),
-            self.writer.tables.try_borrow(),
-        ) else {
-            return false;
-        };
-        if self.writer.namespace != stamp.database.namespace
-            || stamp.database.write_epoch.load(Ordering::Acquire) != stamp.write_epoch
-            || tables.iter().any(|table| table.dirty)
-        {
-            return false;
-        }
-        backend.can_reuse_snapshot(
-            &stamp.database.store,
-            stamp.generation,
-            stamp.root,
-            &stamp.database.namespace,
-        )
     }
 
     pub fn open_table<K: Key + 'static, V: Value + 'static>(

@@ -10,11 +10,9 @@ mod types;
 use crate::wire::*;
 use contracts::StateStore;
 use control::{Control, random, validate_limits};
-pub use control::{copy_cold_identity, frozen_handoff, pending_handoff};
 pub use handoff::HandoffToken;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -69,22 +67,6 @@ pub struct State {
 }
 
 impl State {
-    pub fn load(
-        path: &Path,
-        export: [u8; 16],
-        max_clients: usize,
-        max_states: usize,
-        lease: Duration,
-    ) -> Result<Self> {
-        Self::boot(
-            persistence::Persistence::files(path)?,
-            export,
-            max_clients,
-            max_states,
-            lease,
-        )
-    }
-
     pub fn load_store(
         store: Arc<dyn StateStore>,
         export: [u8; 16],

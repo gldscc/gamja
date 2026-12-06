@@ -71,8 +71,10 @@ impl FileSystem for Backend {
     }
 }
 
-fn state(path: &Path) -> State {
-    State::load(path, [7; 16], 16, 32, Duration::from_secs(60)).unwrap()
+use crate::server::pair::tests::support::MemoryStateStore;
+
+fn state(store: Arc<dyn StateStore>) -> State {
+    State::load_store(store, [7; 16], 16, 32, Duration::from_secs(60)).unwrap()
 }
 fn add_client(s: &mut State, fs: &Backend, name: &[u8], verf: u8) -> u64 {
     let (id, c) = s.set_client(name, [verf; 8], 501).unwrap();
@@ -105,8 +107,8 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
 
     let mut scans = Vec::new();
     for scheduled in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (fs, mut s) = (Backend::default(), state(dir.path()));
+        let store = Arc::new(MemoryStateStore::default());
+        let (fs, mut s) = (Backend::default(), state(store.clone()));
         let owner = key(add_client(&mut s, &fs, b"client", 1), 0);
         s.owners.insert(owner.clone(), Owner::default());
         s.opens.insert(10, mk_open(1, owner, 1));
@@ -115,7 +117,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
             gid: 501,
             groups: vec![],
         };
-        let mut cfg = Config::new(dir.path());
+        let mut cfg = Config::with_state_store(store);
         cfg.lease = s.lease;
         let mut h = Encoder::default();
         h.u64(1);
@@ -149,8 +151,8 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     assert_eq!(scans, [64, 1]);
 
     // Hot renewals skip scans; freeze/cancel/restore invalidate advisory hint; grace & failed close retry.
-    let dir = tempfile::tempdir().unwrap();
-    let (fs, mut s) = (Backend::default(), state(dir.path()));
+    let store = Arc::new(MemoryStateStore::default());
+    let (fs, mut s) = (Backend::default(), state(store.clone()));
     let id = add_client(&mut s, &fs, b"client", 1);
     s.expire_if_due(&fs).unwrap();
     let (h0, t0) = (s.next_expiry.unwrap(), s.clients[&id].touched);
@@ -168,7 +170,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
         (renewed, renewed.checked_add(s.lease))
     );
 
-    let mut cfg = Config::new(dir.path());
+    let mut cfg = Config::with_state_store(store.clone());
     (cfg.lease, cfg.max_clients, cfg.max_states) = (s.lease, s.max_clients, s.max_states);
     let rlog = || crate::replay_log::ReplayLog::new(cfg.max_replay_bytes);
     let t1 = s.freeze_snapshot(&rlog(), &cfg).unwrap();
@@ -180,7 +182,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     drop(s);
 
     let (mut rest, _) = State::restore(
-        persistence::Persistence::files(dir.path()).unwrap(),
+        persistence::Persistence::native(store, [7; 16]),
         &fs,
         &cfg,
         &t2,
@@ -226,8 +228,10 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
 #[test]
 fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
     // 1. Sequenced close invalidates expiry gate, reaps inactive lock owner, preserves close replay.
-    let dir = tempfile::tempdir().unwrap();
-    let (fs, mut s) = (Backend::default(), state(dir.path()));
+    let (fs, mut s) = (
+        Backend::default(),
+        state(Arc::new(MemoryStateStore::default())),
+    );
     let id = add_client(&mut s, &fs, b"client", 1);
     let (oo, lo) = (key(id, 0), key(id, 1));
     let old = Instant::now() - s.lease - Duration::from_secs(1);
@@ -285,8 +289,8 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
     );
 
     // 2. Write pins protect active writers, block freeze with DELAY, scale >4 clients, and restore deadlines.
-    let dir = tempfile::tempdir().unwrap();
-    let (fs, mut s) = (Backend::default(), state(dir.path()));
+    let store = Arc::new(MemoryStateStore::default());
+    let (fs, mut s) = (Backend::default(), state(store.clone()));
     let (mut cids, mut sids) = (Vec::new(), Vec::new());
     for i in 0..8u8 {
         let cid = add_client(&mut s, &fs, format!("writer-{i}").as_bytes(), i + 1);
@@ -330,7 +334,7 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
             && fs.close_attempts.load(Ordering::Relaxed) == 1
     );
 
-    let cfg = crate::server::Config::new(dir.path());
+    let cfg = crate::server::Config::with_state_store(store);
     assert_eq!(
         s.freeze_snapshot(
             &crate::replay_log::ReplayLog::new(cfg.max_replay_bytes),

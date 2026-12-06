@@ -1,15 +1,13 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr},
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 #[derive(Clone)]
 pub struct Config {
-    pub state_directory: PathBuf,
-    pub state_store: Option<Arc<dyn contracts::StateStore>>,
+    pub state_store: Arc<dyn contracts::StateStore>,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
     /// AUTH_SYS has no cryptographic authentication; only these exact peer IPs or CIDRs are exported.
     pub allowed_peers: Vec<IpAddr>,
@@ -31,11 +29,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("state_directory", &self.state_directory)
-            .field(
-                "state_store",
-                &self.state_store.as_ref().map(|_| "configured"),
-            )
+            .field("state_store", &"configured")
             .field("allowed_peers", &self.allowed_peers)
             .field("allowed_peer_cidrs", &self.allowed_peer_cidrs)
             .field("root_squash", &self.root_squash)
@@ -54,10 +48,9 @@ impl std::fmt::Debug for Config {
     }
 }
 impl Config {
-    pub fn new(state_directory: impl Into<PathBuf>) -> Self {
+    pub fn with_state_store(store: Arc<dyn contracts::StateStore>) -> Self {
         Self {
-            state_directory: state_directory.into(),
-            state_store: None,
+            state_store: store,
             node_credits: None,
             allowed_peers: vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -77,11 +70,6 @@ impl Config {
             lease: Duration::from_secs(90),
             connection_timeout: Duration::from_secs(30),
         }
-    }
-    pub fn with_state_store(store: Arc<dyn contracts::StateStore>) -> Self {
-        let mut config = Self::new(PathBuf::new());
-        config.state_store = Some(store);
-        config
     }
     pub(crate) fn policy_digest(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();

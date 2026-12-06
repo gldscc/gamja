@@ -13,7 +13,6 @@
 //!   file replacement, and atomic multi-inode write groups.
 //!
 //! Together with [`super::FilesPropertyPort`] and [`super::FilesTreePort`], these compose into:
-//! - [`FilesReadOnlyPort`]: read-only inspection, listing, and byte reads.
 //! - [`SegregatedFilesPort`]: full 7-capability segregated filesystem port.
 //!
 //! Every existing [`super::FilesMetaPort`] / [`super::FilesIoPort`] / [`super::FilesPort`]
@@ -203,12 +202,6 @@ pub trait FilesWriteIoPort: Send + Sync {
         Self::write_group(self, &owned)
     }
 }
-
-/// Composite read-only filesystem capability combining [`FilesNamespaceReadPort`] and
-/// [`FilesReadIoPort`] via a blanket implementation.
-pub trait FilesReadOnlyPort: FilesNamespaceReadPort + FilesReadIoPort {}
-
-impl<T: FilesNamespaceReadPort + FilesReadIoPort + ?Sized> FilesReadOnlyPort for T {}
 
 /// Full 7-capability segregated filesystem port.
 ///

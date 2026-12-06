@@ -13,7 +13,10 @@ pub use config::Config;
 use worker::{connection, process};
 use worker::{send_pair, send_record};
 mod operations;
+#[cfg(not(test))]
 mod pair;
+#[cfg(test)]
+pub(crate) mod pair;
 mod reads;
 mod replay;
 pub use pair::PairStats;
@@ -245,7 +248,7 @@ impl Server {
         bytes: &[u8],
     ) -> io::Result<()> {
         config.validate()?;
-        let persistence = persistence(config, token.export)?;
+        let persistence = persistence(config, token.export);
         State::import(persistence, token.export, config, token, bytes).map_err(io::Error::other)
     }
     fn bind_inner(
@@ -262,30 +265,20 @@ impl Server {
         listener.set_nonblocking(true)?;
         let (state, replays) = if let Some(token) = token {
             State::restore(
-                persistence(&config, filesystem.export_id())?,
+                persistence(&config, filesystem.export_id()),
                 filesystem.as_ref(),
                 &config,
                 &token,
             )
             .map_err(io::Error::other)?
         } else {
-            let state = if let Some(store) = &config.state_store {
-                State::load_store(
-                    store.clone(),
-                    filesystem.export_id(),
-                    config.max_clients,
-                    config.max_states,
-                    config.lease,
-                )
-            } else {
-                State::load(
-                    &config.state_directory,
-                    filesystem.export_id(),
-                    config.max_clients,
-                    config.max_states,
-                    config.lease,
-                )
-            }
+            let state = State::load_store(
+                config.state_store.clone(),
+                filesystem.export_id(),
+                config.max_clients,
+                config.max_states,
+                config.lease,
+            )
             .map_err(io::Error::other)?;
             (state, ReplayLog::new(config.max_replay_bytes))
         };
@@ -468,19 +461,8 @@ impl Drop for RunningServer {
     }
 }
 
-fn persistence(
-    config: &Config,
-    export: [u8; 16],
-) -> io::Result<crate::state::persistence::Persistence> {
-    if let Some(store) = &config.state_store {
-        Ok(crate::state::persistence::Persistence::native(
-            store.clone(),
-            export,
-        ))
-    } else {
-        crate::state::persistence::Persistence::files(&config.state_directory)
-            .map_err(io::Error::other)
-    }
+fn persistence(config: &Config, export: [u8; 16]) -> crate::state::persistence::Persistence {
+    crate::state::persistence::Persistence::native(config.state_store.clone(), export)
 }
 
 #[cfg(test)]

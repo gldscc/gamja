@@ -50,9 +50,9 @@ pub use dto::{
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
     MAX_BATCH_WRITE_ITEMS, MAX_CDC_POLL_LIMIT, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
     MAX_VECTOR_NPROBE, MAX_VECTOR_OVERSAMPLE, MAX_VECTOR_TOP_K, PollCdcReq, PollCdcResp,
-    PrepareTransactReq, PrepareTransactResp, TableBranchContext, TableBranchRequest,
-    TableMetricsSnapshot, TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, VectorQueryReq, VectorQueryResp, VectorSearchHit,
+    PrepareTransactReq, PrepareTransactResp, TableBranchContext, TableMetricsSnapshot,
+    TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
 pub use dto_hybrid::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,

@@ -553,10 +553,3 @@ pub fn peer_policy_for_role_name(role: &str) -> Option<Arc<CompiledPolicy>> {
         .find(|(r, _)| *r == role)
         .map(|(_, pol)| Arc::clone(pol))
 }
-
-/// Look up the compiled built-in policy for a [`crate::controller::PeerRole`].
-#[cfg(feature = "control")]
-pub fn peer_policy(role: crate::controller::PeerRole) -> Arc<CompiledPolicy> {
-    peer_policy_for_role_name(role.as_str())
-        .unwrap_or_else(|| panic!("missing builtin peer policy for {}", role.as_str()))
-}

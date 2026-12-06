@@ -1,95 +1,13 @@
 use crate::support::*;
 use contracts::files::FileKind;
-use contracts::state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BYTES, MAX_STATE_MUTATIONS};
-use contracts::{StateCondition, StateMutation, StatePage, StateStore};
-use model::{Error, Result};
+use contracts::state::MAX_STATE_BYTES;
 use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-
-#[derive(Default)]
-struct MemoryStore {
-    values: Mutex<BTreeMap<String, Vec<u8>>>,
-    fail_after_apply: AtomicBool,
-}
-impl StateStore for MemoryStore {
-    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self.values.lock().unwrap().get(k).cloned().map(Into::into))
-    }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        if b.len() > MAX_STATE_BYTES {
-            return Err(Error::ResourceExhausted("large".into()));
-        }
-        self.values.lock().unwrap().insert(k.into(), b.into());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.values.lock().unwrap().remove(k);
-        Ok(())
-    }
-    fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        if lim == 0 || lim > 128 {
-            return Err(Error::InvalidArgument("limit".into()));
-        }
-        let mut keys: Vec<_> = self
-            .values
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(p) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim + 1)
-            .cloned()
-            .collect();
-        let next_cursor = (keys.len() > lim).then(|| {
-            keys.pop();
-            keys.last().unwrap().clone()
-        });
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        if changes.is_empty()
-            || changes.len() > MAX_STATE_MUTATIONS
-            || changes.iter().any(|c| {
-                c.value
-                    .as_ref()
-                    .is_some_and(|v| v.len() > MAX_ATOMIC_STATE_BYTES)
-            })
-        {
-            return Err(Error::InvalidArgument("bad batch".into()));
-        }
-        let mut vals = self.values.lock().unwrap();
-        for c in changes {
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => !vals.contains_key(&c.key),
-                StateCondition::Revision(r) => vals
-                    .get(&c.key)
-                    .is_some_and(|v| model::ChunkId::from_bytes(v) == r),
-            };
-            if !ok {
-                return Err(Error::Conflict("changed".into()));
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => vals.insert(c.key.clone(), v.clone()),
-                None => vals.remove(&c.key),
-            };
-        }
-        if self.fail_after_apply.swap(false, Ordering::SeqCst) {
-            return Err(Error::OutcomeUnknown("lost reply".into()));
-        }
-        Ok(())
-    }
-}
 
 fn fs_with_file() -> Arc<MemoryFs> {
     let fs = Arc::new(MemoryFs::new());
@@ -106,14 +24,11 @@ fn bind_handoff(fs: Arc<MemoryFs>, cfg: Config, tok: HandoffToken) -> nfs::Runni
 
 #[test]
 fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_reply() {
-    let root_dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemoryStateStore::default());
     let fs = fs_with_file();
     fs.create(1, "victim", FileKind::File, &Default::default(), None)
         .unwrap();
-    let forbidden = root_dir.path().join("must-not-be-created");
-    let mut cfg = Config::with_state_store(store);
-    cfg.state_directory = forbidden.clone();
+    let cfg = Config::with_state_store(store);
     let old = start_srv(fs.clone(), cfg.clone());
     let mut a = Client::connect(old.local_addr());
     let (rh, aid) = (a.root(), a.identity(b"persistent-a"));
@@ -150,7 +65,7 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
     let tok = old.freeze(Duration::from_secs(2)).unwrap();
     assert!(old.is_paused() && old.freeze(Duration::from_secs(2)).unwrap() == tok);
     assert_eq!(HandoffToken::decode(&tok.encode()).unwrap(), tok);
-    assert!(old.export_handoff(&tok).unwrap().len() < MAX_STATE_BYTES && !forbidden.exists());
+    assert!(old.export_handoff(&tok).unwrap().len() < MAX_STATE_BYTES);
     assert_eq!(a.fh(&file, op_read(open, 0, 10)).status, wire::DELAY);
     drop(a);
     old.shutdown().unwrap();
@@ -194,13 +109,13 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
     assert_eq!(a.fh(&file, op_close(3, open)).status, 0);
     drop((a, b));
     new.shutdown().unwrap();
-    assert!(fs.opens(2) == 0 && !forbidden.exists());
+    assert_eq!(fs.opens(2), 0);
 }
 
 #[test]
 fn successor_cas_consumption_prevents_old_owner_from_resuming() {
     let fs = fs_with_file();
-    let cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    let cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     let (root, id) = (c.root(), c.identity(b"same-process-control-test"));
@@ -229,7 +144,7 @@ fn successor_cas_consumption_prevents_old_owner_from_resuming() {
 #[test]
 fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
     let fs = fs_with_file();
-    let cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    let cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     let (root, id) = (c.root(), c.identity(b"crash-client"));
@@ -256,7 +171,7 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
 
     // Planned restore does not extend an already expired lease.
     let fs = fs_with_file();
-    let mut cfg = Config::with_state_store(Arc::new(MemoryStore::default()));
+    let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
     cfg.lease = Duration::from_millis(80);
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
@@ -280,7 +195,7 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
 
 #[test]
 fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemoryStateStore::default());
     let fs = fs_with_file();
     let srv = Arc::new(start_srv(
         fs.clone(),
@@ -342,7 +257,7 @@ fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
     assert_eq!(fs.opens(2), 0);
 
     // Import rejects corrupt digest, malformed count, truncated snapshot, and incompatible config.
-    let target = Arc::new(MemoryStore::default());
+    let target = Arc::new(MemoryStateStore::default());
     let cfg = Config::with_state_store(target.clone());
     let mut bad = snap.to_vec();
     *bad.last_mut().unwrap() ^= 1;

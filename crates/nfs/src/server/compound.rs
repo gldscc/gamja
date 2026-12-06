@@ -428,8 +428,9 @@ mod tests {
             gid: 0,
             groups: vec![],
         };
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(dir.path().join("state"));
+        let mut cfg = Config::with_state_store(Arc::new(
+            crate::server::pair::tests::support::MemoryStateStore::default(),
+        ));
         cfg.read_only = false;
 
         for ops in [
@@ -685,7 +686,6 @@ mod tests {
 
     #[test]
     fn concurrent_metadata_executes_without_replays_or_state_locks_and_respects_pause() {
-        let dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(MemoryFs::new());
         let file = fs
             .create(
@@ -700,7 +700,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut cfg = Config::new(dir.path().join("state"));
+        let mut cfg = Config::with_state_store(Arc::new(
+            crate::server::pair::tests::support::MemoryStateStore::default(),
+        ));
         cfg.allowed_peers = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
         let srv = Server::bind("127.0.0.1:0", fs.clone(), cfg)
             .unwrap()
