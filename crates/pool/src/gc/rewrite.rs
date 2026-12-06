@@ -17,7 +17,6 @@ pub(super) fn run(
     source: &Snapshot,
     marks: &mark::Marks,
     group: &mut Group,
-    candidate: Option<volume::Address>,
     stats: &mut Stats,
     pruned_extents: &mut Vec<contracts::slab::ExtentPtr>,
 ) -> Result<Tree> {
@@ -29,37 +28,15 @@ pub(super) fn run(
     let mut right: Option<Entry> = None;
     let mut left_done = false;
     let mut right_done = false;
-    let mut cursor = if source.get(trace::CURSOR)?.is_none() {
-        candidate.map(|address| (trace::CURSOR.to_vec(), address.encode().to_vec()))
-    } else {
-        None
-    };
     let mut builder = BulkBuilder::new();
     loop {
         if left.is_none() && !left_done {
-            left = next_kept(
-                &mut rows,
-                source,
-                &mut marks,
-                group,
-                candidate,
-                stats,
-                pruned_extents,
-            )?;
+            left = next_kept(&mut rows, source, &mut marks, group, stats, pruned_extents)?;
             left_done = left.is_none();
         }
         if right.is_none() && !right_done {
             right = next_retired(&mut stages, &stage_prefix, source, &mut marks, stats)?;
             right_done = right.is_none();
-        }
-        if cursor.as_ref().is_some_and(|entry| {
-            left.as_ref().is_none_or(|left| entry.0 < left.0)
-                && right.as_ref().is_none_or(|right| entry.0 < right.0)
-        }) && let Some(row) = cursor.take()
-        {
-            builder.push(group, &row.0, &row.1)?;
-            stats.record_output_row()?;
-            continue;
         }
         let row = match (&left, &right) {
             (None, None) => break,
@@ -112,16 +89,10 @@ fn next_kept(
     source: &Snapshot,
     marks: &mut impl MarkRead,
     _group: &mut Group,
-    candidate: Option<volume::Address>,
     stats: &mut Stats,
     pruned_extents: &mut Vec<contracts::slab::ExtentPtr>,
 ) -> Result<Option<Entry>> {
     while let Some(row) = rows.next_row()? {
-        if row.key() == trace::CURSOR
-            && let Some(address) = candidate
-        {
-            return Ok(Some((row.key().to_vec(), address.encode().to_vec())));
-        }
         let Some(kind) = row
             .key()
             .strip_prefix(native::PREFIX)

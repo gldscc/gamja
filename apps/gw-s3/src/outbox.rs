@@ -321,8 +321,9 @@ struct DrainCtx {
 }
 
 async fn run_outbox_drain(mut ctx: DrainCtx) {
+    let mut batch = Vec::with_capacity(64);
     loop {
-        let item = tokio::select! {
+        tokio::select! {
             biased;
             _ = ctx.stop_rx.changed() => {
                 if *ctx.stop_rx.borrow() {
@@ -332,17 +333,17 @@ async fn run_outbox_drain(mut ctx: DrainCtx) {
                     }
                     return;
                 }
-                continue;
             }
-            maybe = ctx.rx.recv() => match maybe {
-                Some(item) => {
-                    ctx.queue_len.fetch_sub(1, Ordering::Relaxed);
-                    item
+            n = ctx.rx.recv_many(&mut batch, 64) => {
+                if n == 0 {
+                    return;
                 }
-                None => return,
+                ctx.queue_len.fetch_sub(n, Ordering::Relaxed);
+                for item in batch.drain(..) {
+                    dispatch_one(&ctx, item).await;
+                }
             }
-        };
-        dispatch_one(&ctx, item).await;
+        }
     }
 }
 

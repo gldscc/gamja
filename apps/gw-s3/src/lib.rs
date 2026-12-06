@@ -82,6 +82,16 @@ impl AsyncGateway for S3GatewayNode {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+#[path = "../tests/suite/mod.rs"]
+mod integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -12,13 +12,13 @@ use model::{
 use volume::{Store, Transaction, budget::MemoryLease};
 
 pub(crate) fn write_manifest(
-    tx: &mut Transaction<'_>,
+    tx: &mut dyn kv::RawKv,
     dataset: DatasetId,
     operation: OperationId,
     mut offset: u64,
     ptrs: &[ExtentPtr],
 ) -> Result<()> {
-    let store_generation = tx.generation().saturating_add(1);
+    let store_generation = tx.store_generation().max(1);
     for ptr_group in ptrs.chunks(MAX_BLOCK_CHUNKS) {
         tx.put(
             &keys::manifest_key(dataset, operation, offset),
@@ -49,7 +49,7 @@ enum PendingPut<'a> {
 }
 
 pub(crate) fn materialize_and_store_extents(
-    tx: &Transaction<'_>,
+    journal_tx: Option<&Transaction<'_>>,
     blob: &NativeBlob,
     sources: &[&[Chunk]],
 ) -> Result<Vec<Vec<ExtentPtr>>> {
@@ -86,6 +86,12 @@ pub(crate) fn materialize_and_store_extents(
                         sketch,
                     });
                 } else if let Some(frame) = chunk.journal {
+                    let tx = journal_tx.ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "approved journal frame materialization requires CoW transaction"
+                                .into(),
+                        )
+                    })?;
                     let raw = read_journal_frame_raw(tx, blob.store(), chunk, &frame)?;
                     let sketch = GearTable::DEFAULT.sketch(&raw);
                     pending_puts.push(PendingPut::Owned {

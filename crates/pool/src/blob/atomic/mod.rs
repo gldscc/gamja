@@ -360,7 +360,15 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &EncodedBlob,
     ) -> Result<PreparedReceipt> {
-        let mut receipts = self.prepare_many_encoded_in(tx, &[encoded])?;
+        self.prepare_encoded_kv(tx, encoded)
+    }
+
+    pub fn prepare_encoded_kv(
+        &self,
+        tx: &mut dyn kv::RawKv,
+        encoded: &EncodedBlob,
+    ) -> Result<PreparedReceipt> {
+        let mut receipts = self.prepare_encoded_batch(BatchTx::Kv(tx), &[encoded], None)?;
         Ok(receipts.remove(0))
     }
 
@@ -374,7 +382,7 @@ impl NativeBlob {
     }
 
     pub(crate) fn check_named_operation(
-        tx: &mut Transaction<'_>,
+        tx: &mut dyn kv::RawKv,
         dataset: model::DatasetId,
         operation: model::OperationId,
     ) -> Result<()> {
@@ -399,7 +407,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, names)
+        self.prepare_encoded_batch(BatchTx::Native(tx), encoded, names)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -408,18 +416,20 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, Some(names))
+        self.prepare_encoded_batch(BatchTx::Native(tx), encoded, Some(names))
     }
 
-    fn prepare_encoded_batch_in(
+    fn prepare_encoded_batch(
         &self,
-        tx: &mut Transaction<'_>,
+        mut batch_tx: BatchTx<'_, '_>,
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
-        if tx.id() != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != tx.id()) {
+        let store_id = batch_tx.as_kv().store_id();
+        if store_id != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != store_id)
+        {
             return Err(Error::InvalidArgument(
                 "encoded data and transaction belong to different native pools".into(),
             ));
@@ -442,7 +452,7 @@ impl NativeBlob {
             ));
         }
         let mut next = if names.is_none() {
-            super::identity::counter(tx)?
+            super::identity::counter(batch_tx.as_kv())?
         } else {
             0
         };
@@ -457,22 +467,28 @@ impl NativeBlob {
                         "journal Blob operation identity is occupied".into(),
                     ));
                 }
-                Self::check_named_operation(tx, blob.dataset, operation)?;
+                Self::check_named_operation(batch_tx.as_kv(), blob.dataset, operation)?;
                 operations.push(operation);
             }
         } else {
             for blob in encoded {
-                operations.push(super::identity::choose(tx, blob.dataset, &mut next)?);
+                operations.push(super::identity::choose(
+                    batch_tx.as_kv(),
+                    blob.dataset,
+                    &mut next,
+                )?);
             }
         }
         let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
-        let stored_ptrs = materialize_and_store_extents(tx, self, &sources)?;
+        let stored_ptrs = materialize_and_store_extents(batch_tx.as_native(), self, &sources)?;
+        let tx = batch_tx.as_kv();
         let write_result = (|| -> Result<Vec<PreparedReceipt>> {
             let mut receipts = Vec::with_capacity(encoded.len());
             for ((blob, operation), ptrs) in encoded.iter().zip(operations).zip(&stored_ptrs) {
                 write_manifest(tx, blob.dataset, operation, 0, ptrs)?;
                 let stage = Stage {
                     kind: StageKind::Committed,
+                    merkle_digest: false,
                     epoch: 1,
                     logical: blob.logical,
                     chunks: blob.chunks.len() as u64,
@@ -493,6 +509,27 @@ impl NativeBlob {
             }
         }
         write_result
+    }
+}
+
+enum BatchTx<'a, 't> {
+    Kv(&'a mut dyn kv::RawKv),
+    Native(&'a mut Transaction<'t>),
+}
+
+impl<'a, 't> BatchTx<'a, 't> {
+    fn as_kv(&mut self) -> &mut dyn kv::RawKv {
+        match self {
+            Self::Kv(kv) => *kv,
+            Self::Native(tx) => *tx,
+        }
+    }
+
+    fn as_native(&self) -> Option<&Transaction<'t>> {
+        match self {
+            Self::Kv(_) => None,
+            Self::Native(tx) => Some(&**tx),
+        }
     }
 }
 

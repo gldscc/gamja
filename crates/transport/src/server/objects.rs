@@ -94,6 +94,52 @@ pub(super) async fn clone_op(
                     .clone_object(domain, &source, &target, condition, &metadata)?;
                 result.publication_result(&cloned)?;
             }
+            2 => {
+                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
+                let count = usize::from(d.u16()?);
+                if count == 0 || count > 10_000 {
+                    return Err(Error::InvalidArgument(
+                        "invalid compose source count".into(),
+                    ));
+                }
+                let mut sources = Vec::with_capacity(count);
+                for _ in 0..count {
+                    sources.push(d.publication_result()?);
+                }
+                let target = d.string()?;
+                let condition = d.condition()?;
+                let metadata = d.metadata()?;
+                d.finish()?;
+                let composed = service
+                    .cloning()
+                    .ok_or(Error::InvalidArgument(
+                        "owner has no object cloning capability".into(),
+                    ))?
+                    .compose_objects(domain, &sources, &target, condition, &metadata)?;
+                result.publication_result(&composed)?;
+            }
+            3 => {
+                let req = d.publication_request()?;
+                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
+                let count = usize::from(d.u16()?);
+                if count == 0 || count > 10_000 {
+                    return Err(Error::InvalidArgument(
+                        "invalid compose source count".into(),
+                    ));
+                }
+                let mut sources = Vec::with_capacity(count);
+                for _ in 0..count {
+                    sources.push(d.publication_result()?);
+                }
+                d.finish()?;
+                let published = service
+                    .publication()
+                    .ok_or(Error::InvalidArgument(
+                        "owner has no durable publication capability".into(),
+                    ))?
+                    .put_composed_once(&req, domain, &sources)?;
+                result.publication_result(&published)?;
+            }
             _ => {
                 return Err(Error::InvalidArgument(
                     "unknown object clone sub-operation".into(),

@@ -262,3 +262,55 @@ async fn verified_clone_zero_redownload_and_version_tamper_fallback() {
     assert_eq!(srv.del(&path(&loc)).await.status, 204);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn multi_chunk_patch_compose_reads_zero_payload_bytes_and_rejects_bad_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("compose.img");
+    let p = pool(&img);
+    let (srv, _objs, _recs, ctr) = start_clone(&p, false).await;
+
+    let chunk1 = pattern(70 * 1024, 11);
+    let chunk2 = pattern(55 * 1024, 29);
+    let mut full = chunk1.clone();
+    full.extend_from_slice(&chunk2);
+    let full_digest = digest(&full);
+
+    // 1. Mismatched digest on multi-chunk PATCH upload fails closed with 0 clones and 0 get_range reads.
+    let bad_loc = srv.begin("compose-bad").await;
+    let r1 = format!("0-{}", chunk1.len() - 1);
+    let r2 = format!("{}-{}", chunk1.len(), full.len() - 1);
+    assert_eq!(srv.patch(&bad_loc, &chunk1, Some(&r1)).await.status, 202);
+    assert_eq!(srv.patch(&bad_loc, &chunk2, Some(&r2)).await.status, 202);
+    let bad = srv
+        .put(&param(&bad_loc, "digest", &digest(b"wrong")), &[])
+        .await;
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.error_code(), "DIGEST_INVALID");
+    assert_eq!(
+        (
+            ctr.clones.load(Ordering::Relaxed),
+            ctr.read_calls.load(Ordering::Relaxed),
+            ctr.reads.load(Ordering::Relaxed),
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(srv.del(&path(&bad_loc)).await.status, 204);
+
+    // 2. Valid multi-chunk PATCH upload composes manifest with 0 get_range reads and exact GET bytes.
+    let loc = srv.begin("compose-ok").await;
+    assert_eq!(srv.patch(&loc, &chunk1, Some(&r1)).await.status, 202);
+    assert_eq!(srv.patch(&loc, &chunk2, Some(&r2)).await.status, 202);
+    let res = srv.put(&param(&loc, "digest", &full_digest), &[]).await;
+    assert_eq!(res.status, 201);
+    assert_eq!(
+        (
+            ctr.clones.load(Ordering::Relaxed),
+            ctr.read_calls.load(Ordering::Relaxed),
+            ctr.reads.load(Ordering::Relaxed),
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(srv.get(&path(&res.location())).await.body, full);
+    srv.stop().await;
+}

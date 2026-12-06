@@ -20,14 +20,29 @@ impl From<OperationId> for ManifestId {
     }
 }
 
+pub(crate) const STAGE_FLAG_MERKLE_DIGEST: u8 = 0x80;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Stage {
     pub kind: StageKind,
+    pub merkle_digest: bool,
     pub epoch: u64,
     pub logical: u64,
     pub chunks: u64,
     pub hash: ChunkId,
     pub shared: Option<ManifestId>,
+}
+
+/// Deterministic domain-separated BLAKE3 Merkle digest over verified `(content_id, raw_len)`
+/// chunks for zero-read multi-part composed manifests (`SF-51` / `SF-64`).
+pub(crate) fn merkle_digest_for_chunks(ptrs: impl IntoIterator<Item = (ChunkId, u32)>) -> ChunkId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"gamja/blob/merkle-manifest/v1\0");
+    for (id, raw_len) in ptrs {
+        hasher.update(&id.0);
+        hasher.update(&raw_len.to_be_bytes());
+    }
+    ChunkId(*hasher.finalize().as_bytes())
 }
 
 impl Stage {
@@ -36,6 +51,7 @@ impl Stage {
     pub fn pending(epoch: u64) -> Self {
         Self {
             kind: StageKind::Pending,
+            merkle_digest: false,
             epoch,
             logical: 0,
             chunks: 0,
@@ -51,12 +67,18 @@ impl Stage {
     pub fn encode(&self) -> [u8; Self::ENCODED_BYTES] {
         let mut b = [0u8; Self::ENCODED_BYTES];
         b[..4].copy_from_slice(model::binary::Magic::PoolBlobStageV2.as_bytes());
-        b[4] = match self.kind {
+        let kind = match self.kind {
             StageKind::Pending => 0,
             StageKind::Prepared => 1,
             StageKind::Committed => 2,
             StageKind::Aborted => 3,
         };
+        b[4] = kind
+            | if self.merkle_digest {
+                STAGE_FLAG_MERKLE_DIGEST
+            } else {
+                0
+            };
         b[5..13].copy_from_slice(&self.epoch.to_be_bytes());
         b[13..21].copy_from_slice(&self.logical.to_be_bytes());
         b[21..29].copy_from_slice(&self.chunks.to_be_bytes());
@@ -73,7 +95,8 @@ impl Stage {
         {
             return Err(Error::corruption("invalid native stage format"));
         }
-        let kind = match b[4] {
+        let merkle_digest = (b[4] & STAGE_FLAG_MERKLE_DIGEST) != 0;
+        let kind = match b[4] & !STAGE_FLAG_MERKLE_DIGEST {
             0 => StageKind::Pending,
             1 => StageKind::Prepared,
             2 => StageKind::Committed,
@@ -83,14 +106,17 @@ impl Stage {
         let shared_raw = model::binary::read_u128_be(&b[61..])?;
         let stage = Self {
             kind,
+            merkle_digest,
             epoch: model::binary::read_u64_be(&b[5..13])?,
             logical: model::binary::read_u64_be(&b[13..21])?,
             chunks: model::binary::read_u64_be(&b[21..29])?,
             hash: ChunkId(model::binary::read_bytes::<32>(&b[29..61])?),
             shared: (shared_raw != 0).then_some(ManifestId(shared_raw)),
         };
-        if stage.shared.is_some() && kind == StageKind::Pending {
-            return Err(Error::corruption("shared native stage cannot be pending"));
+        if (stage.shared.is_some() || stage.merkle_digest) && kind == StageKind::Pending {
+            return Err(Error::corruption(
+                "shared or merkle native stage cannot be pending",
+            ));
         }
         if stage.epoch == 0
             || (stage.logical == 0) != (stage.chunks == 0)

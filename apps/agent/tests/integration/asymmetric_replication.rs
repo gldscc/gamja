@@ -762,11 +762,8 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             if i == 0 {
                 f.config.replication.as_mut().unwrap().peers[2].quorum = false;
                 f.config.network.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-                (
-                    f.config.datasets.buckets_enabled,
-                    f.config.datasets.buckets,
-                    f.config.storage.small_object_threshold_bytes,
-                ) = (true, BTreeMap::from([("archive".into(), 10)]), 0);
+                (f.config.datasets.buckets_enabled, f.config.datasets.buckets) =
+                    (true, BTreeMap::from([("archive".into(), 10)]));
             }
             f
         })

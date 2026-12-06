@@ -153,6 +153,8 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
         let objects = pool.user_objects();
         objects.put_object_bytes(BUCKET, "live/a", &live_a, ObjectCondition::Missing, b"a")?;
         objects.put_object_bytes(BUCKET, "live/b", &live_b, ObjectCondition::Missing, b"b")?;
+        drop(objects);
+        pool.drain(Duration::from_secs(2))?;
     }
 
     // Deterministically consume segment capacity down to the strict 2-segment reserve floor.
@@ -440,7 +442,9 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
                 tx.abort()?;
             }
 
-            let res = objects.put_object_bytes(BUCKET, "alpha", &v2, ObjectCondition::Any, b"v2");
+            let res = objects
+                .put_object_bytes(BUCKET, "alpha", &v2, ObjectCondition::Any, b"v2")
+                .and_then(|_| pool.raw_store().flush_delta_overlay());
             assert!(res.is_err(), "expected I/O fault failure for {label}");
             assert!(
                 pool.raw_store().is_fenced(),

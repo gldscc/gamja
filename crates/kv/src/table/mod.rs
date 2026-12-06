@@ -7,6 +7,7 @@ use std::{borrow::Borrow, marker::PhantomData, ops::RangeBounds, sync::Arc};
 
 pub struct ReadOnlyTable<K: Key + 'static, V: Value + 'static> {
     context: Arc<ReadContext>,
+    registry_key: Arc<Vec<u8>>,
     prefix: Arc<volume::Value>,
     registry: Registry,
     _types: PhantomData<(K, V)>,
@@ -21,11 +22,13 @@ pub struct Table<'table, 'db, K: Key + 'static, V: Value + 'static> {
 impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
     pub(crate) fn raw(
         context: Arc<ReadContext>,
+        registry_key: Arc<Vec<u8>>,
         prefix: Arc<volume::Value>,
         registry: Registry,
     ) -> Self {
         Self {
             context,
+            registry_key,
             prefix,
             registry,
             _types: PhantomData,
@@ -43,7 +46,12 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
     }
 
     pub fn len(&self) -> Result<u64> {
-        Ok(self.registry.rows)
+        let raw = self
+            .context
+            .snapshot
+            .get(&self.registry_key)?
+            .ok_or_else(|| Error::corruption("native table does not exist"))?;
+        Ok(Registry::decode(raw.as_slice())?.rows)
     }
 
     pub fn is_empty(&self) -> Result<bool> {

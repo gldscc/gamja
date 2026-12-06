@@ -116,7 +116,8 @@ impl NativeBlob {
             return Ok(());
         }
         let whole = offset == 0 && end == receipt.logical_bytes;
-        let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
+        let mut digest =
+            whole.then(|| WholeDigest::new_mode(cursor.expected_chunks, cursor.merkle_digest));
         let mut position = offset;
         while position < end {
             let window = collect_extent_window(

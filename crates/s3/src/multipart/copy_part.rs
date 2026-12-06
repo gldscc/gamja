@@ -1,10 +1,8 @@
 //! S3 `UploadPartCopy` (`PUT /{bucket}/{key}?partNumber=N&uploadId=ID` + `x-amz-copy-source`).
 
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 
-use md5::{Digest as _, Md5};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
-use sha2::Sha256;
 
 use super::common::{MAX_PART_NUMBER, staged_checksums};
 use super::part::{PartCommit, commit_part_blocking, recover_before_stage};
@@ -12,7 +10,7 @@ use crate::{
     Gateway,
     authentication::authorize,
     object::{ObjectCondition, now, reject_unsupported_headers, timestamp, validate_copy_source},
-    server::{StagedBody, internal, safe_id},
+    server::safe_id,
 };
 
 struct ValidatedCopyRequest {
@@ -56,13 +54,8 @@ pub(crate) async fn copy_part(
     )
     .await?;
     let staged = gateway.download_staged(object, start, length).await?;
-    let (staged, etag, checksums) = gateway
-        .blocking(move || {
-            let mut staged = staged;
-            let (etag, checksums) = hash_staged_body(&mut staged)?;
-            Ok((staged, etag, checksums))
-        })
-        .await?;
+    let etag = model::hex::encode(&staged.md5);
+    let checksums = staged_checksums(&staged);
     let response_etag = etag.clone();
     let response_checksums = checksums.clone();
     let id = req.input.upload_id;
@@ -193,47 +186,6 @@ fn resolve_copy_range(
     Ok((start, length))
 }
 
-fn hash_staged_body(staged: &mut StagedBody) -> S3Result<(String, BTreeMap<String, String>)> {
-    let mut md5 = Md5::new();
-    let mut sha256 = Sha256::new();
-    let mut crc32 = crc32fast::Hasher::new();
-    let mut total = 0u64;
-    if let Some(buffer) = staged.take_buffered() {
-        let slice = buffer.as_slice();
-        md5.update(slice);
-        sha256.update(slice);
-        crc32.update(slice);
-        total = slice.len() as u64;
-        staged.set_buffered(buffer);
-    } else {
-        let mut reader = staged.reader()?;
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let read = reader.read(&mut chunk).map_err(internal)?;
-            if read == 0 {
-                break;
-            }
-            let slice = &chunk[..read];
-            md5.update(slice);
-            sha256.update(slice);
-            crc32.update(slice);
-            total = total
-                .checked_add(read as u64)
-                .ok_or_else(|| s3s::s3_error!(InternalError))?;
-        }
-    }
-    if total != staged.bytes {
-        return Err(s3s::s3_error!(
-            InternalError,
-            "Staged copy part length mismatch"
-        ));
-    }
-    staged.md5 = md5.finalize().into();
-    staged.sha256 = sha256.finalize().into();
-    staged.crc32 = crc32.finalize();
-    Ok((model::hex::encode(&staged.md5), staged_checksums(staged)))
-}
-
 fn copy_part_output(
     etag: String,
     modified: u64,
@@ -256,13 +208,14 @@ fn copy_part_output(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::sync::Arc;
 
     use base64::Engine;
+    use md5::{Digest as _, Md5};
+    use sha2::Sha256;
 
     use super::*;
-    use crate::server::{Config, staging};
+    use crate::server::Config;
 
     #[test]
     fn parse_and_resolve_copy_source_range_edge_cases() {
@@ -326,16 +279,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hash_staged_body_matches_across_empty_buffered_and_spill_backings() {
-        let quota = Arc::new(staging::Quota::with_used(0, 1024 * 1024).unwrap());
+    #[tokio::test]
+    async fn download_staged_hashes_inline_across_empty_buffered_and_spill_backings() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = crate::test_support::in_memory_persistent_state();
+        let storage = persistent.parts.clone();
+        let mut cfg = Config::new(dir.path().to_owned(), persistent);
+        cfg.security
+            .buckets
+            .insert("bucket".into(), model::DatasetId(1));
+        cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+            "key", "secret",
+        ));
+        cfg.admission.memory_reserve = Some(Arc::new(|_| Ok(Box::new(()))));
+        let gw_buffered = Gateway::build(storage.clone(), cfg, false).unwrap();
 
-        // 1. Empty backing
-        let mut empty = StagedBody::empty(quota.clone());
-        let (etag, checksums) = hash_staged_body(&mut empty).unwrap();
-        assert_eq!(etag, model::hex::encode(&Md5::digest(b"")));
+        let empty_obj = storage
+            .put_object(
+                model::DatasetId(1),
+                "empty",
+                &mut std::io::Cursor::new(b""),
+                model::ObjectCondition::Any,
+                &[],
+            )
+            .unwrap();
+        let empty = gw_buffered.download_staged(empty_obj, 0, 0).await.unwrap();
         assert_eq!(
-            checksums.get("sha256").map(String::as_str),
+            model::hex::encode(&empty.md5),
+            model::hex::encode(&Md5::digest(b""))
+        );
+        let empty_checksums = staged_checksums(&empty);
+        assert_eq!(
+            empty_checksums.get("sha256").map(String::as_str),
             Some(
                 base64::engine::general_purpose::STANDARD
                     .encode(Sha256::digest(b""))
@@ -343,7 +318,7 @@ mod tests {
             )
         );
         assert_eq!(
-            checksums.get("crc32").map(String::as_str),
+            empty_checksums.get("crc32").map(String::as_str),
             Some(
                 base64::engine::general_purpose::STANDARD
                     .encode(0u32.to_be_bytes())
@@ -351,23 +326,25 @@ mod tests {
             )
         );
 
-        // 2. Buffered backing (PutBuffer)
         let payload = b"gamja-upload-part-copy-buffered-and-spill-check";
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(
-            dir.path().to_owned(),
-            crate::test_support::in_memory_persistent_state(),
+        let payload_obj = storage
+            .put_object(
+                model::DatasetId(1),
+                "payload",
+                &mut std::io::Cursor::new(payload),
+                model::ObjectCondition::Any,
+                &[],
+            )
+            .unwrap();
+        let mut buffered = gw_buffered
+            .download_staged(payload_obj.clone(), 0, payload.len() as u64)
+            .await
+            .unwrap();
+        let buf_checksums = staged_checksums(&buffered);
+        assert_eq!(
+            model::hex::encode(&buffered.md5),
+            model::hex::encode(&Md5::digest(payload))
         );
-        cfg.admission.memory_reserve = Some(Arc::new(|_| Ok(Box::new(()))));
-        let mut buf = staging::reserve_buffered(&cfg, payload.len(), false).unwrap();
-        buf.data.extend_from_slice(payload);
-        let mut buffered = StagedBody::empty(quota.clone());
-        buffered.reserve_output(payload.len() as u64).unwrap();
-        buffered.set_buffered(buf);
-
-        let (buf_etag, buf_checksums) = hash_staged_body(&mut buffered).unwrap();
-        let expected_etag = model::hex::encode(&Md5::digest(payload));
-        assert_eq!(buf_etag, expected_etag);
         assert_eq!(
             buf_checksums.get("sha256").map(String::as_str),
             Some(
@@ -376,18 +353,32 @@ mod tests {
                     .as_str()
             )
         );
-        // Ensure buffer was restored into StagedBody for subsequent persistence.
-        let restored = buffered.take_buffered().expect("buffer restored");
+        let restored = buffered.take_buffered().expect("buffer present");
         assert_eq!(restored.as_slice(), payload);
 
-        // 3. Spill-file backing
-        let mut spill = StagedBody::new_spill(dir.path(), quota).unwrap();
-        spill.reserve_output(payload.len() as u64).unwrap();
-        spill.spill_file_mut().unwrap().write_all(payload).unwrap();
-        spill.spill_file_mut().unwrap().flush().unwrap();
-        let (spill_etag, spill_checksums) = hash_staged_body(&mut spill).unwrap();
-        assert_eq!(spill_etag, buf_etag);
-        assert_eq!(spill_checksums, buf_checksums);
+        // Force spill backing by rejecting buffered memory reservation.
+        let spill_dir = tempfile::tempdir().unwrap();
+        let mut spill_cfg = Config::new(
+            spill_dir.path().to_owned(),
+            crate::test_support::in_memory_persistent_state(),
+        );
+        spill_cfg
+            .security
+            .buckets
+            .insert("bucket".into(), model::DatasetId(1));
+        spill_cfg.security.credential_provider = Some(
+            crate::test_support::AllowAllTestProvider::arc("key", "secret"),
+        );
+        spill_cfg.admission.memory_reserve = Some(Arc::new(|_| {
+            Err(model::Error::ResourceExhausted("force spill".into()))
+        }));
+        let gw_spill = Gateway::build(storage, spill_cfg, false).unwrap();
+        let spill = gw_spill
+            .download_staged(payload_obj, 0, payload.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(spill.md5, Md5::digest(payload).as_slice());
+        assert_eq!(staged_checksums(&spill), buf_checksums);
     }
 
     #[tokio::test]

@@ -15,7 +15,6 @@ pub const WORM_PIN_PREFIX: &[u8] = b"\x82worm_pin/";
 pub const WORM_RCPT_PREFIX: &[u8] = b"\x82worm_rcpt/";
 pub(super) const WORM_SNAP_PREFIX: &[u8] = b"\x82worm_snap/";
 pub(super) const WORM_OBJ_PREFIX: &[u8] = b"\x82worm_obj/";
-pub(super) const WORM_BLK_PREFIX: &[u8] = b"\x82worm_blk/";
 
 /// Return the highest `base_generation` pinned by any active WORM lock (`\x82worm_pin/`).
 ///
@@ -166,20 +165,6 @@ pub(super) fn worm_obj_key(lock_id: &str, idx: u64) -> Vec<u8> {
     key
 }
 
-pub(super) fn worm_blk_prefix(lock_id: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(WORM_BLK_PREFIX.len() + lock_id.len() + 1);
-    key.extend_from_slice(WORM_BLK_PREFIX);
-    key.extend_from_slice(lock_id.as_bytes());
-    key.push(0);
-    key
-}
-
-pub(super) fn worm_blk_key(lock_id: &str, blake3_hex: &str) -> Vec<u8> {
-    let mut key = worm_blk_prefix(lock_id);
-    key.extend_from_slice(blake3_hex.as_bytes());
-    key
-}
-
 pub(super) fn encode_receipt(receipt: &PreparedReceipt) -> [u8; 64] {
     let mut buf = [0u8; 64];
     buf[..8].copy_from_slice(&receipt.dataset_id.0.to_be_bytes());
@@ -189,7 +174,7 @@ pub(super) fn encode_receipt(receipt: &PreparedReceipt) -> [u8; 64] {
     buf
 }
 
-fn decode_receipt(bytes: &[u8]) -> Result<PreparedReceipt> {
+pub(super) fn decode_receipt(bytes: &[u8]) -> Result<PreparedReceipt> {
     if bytes.len() != 64 {
         return Err(Error::Corruption("invalid WORM receipt payload".into()));
     }

@@ -99,6 +99,14 @@ impl ObjectCloning for PooledObjectClient {
             condition: ObjectCondition,
             application_metadata: &[u8],
         ) -> Result<ObjectInfo>;
+        fn compose_objects(
+            &self,
+            domain: [u8; 16],
+            sources: &[ObjectInfo],
+            target: &str,
+            condition: ObjectCondition,
+            application_metadata: &[u8],
+        ) -> Result<ObjectInfo>;
     }
 }
 
@@ -109,6 +117,12 @@ impl ObjectPublication for PooledObjectClient {
             &self,
             request: &PublicationRequest,
             input: &mut dyn Read,
+        ) -> Result<ObjectInfo>;
+        fn put_composed_once(
+            &self,
+            request: &PublicationRequest,
+            domain: [u8; 16],
+            sources: &[ObjectInfo],
         ) -> Result<ObjectInfo>;
     }
 }

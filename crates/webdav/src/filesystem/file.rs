@@ -47,6 +47,8 @@ pub(super) struct File {
     reader: Option<Arc<dyn auth::user::storage::Reader>>,
     permit: Option<Arc<OwnedSemaphorePermit>>,
     memory: Memory,
+    prefetch: Bytes,
+    prefetch_offset: u64,
     sender: Option<mpsc::Sender<Frame>>,
     result: Option<oneshot::Receiver<Result<Node>>>,
     expected: Option<u64>,
@@ -74,7 +76,8 @@ impl Drop for File {
         }
     }
 }
-const TRANSFER_RESERVE_BYTES: usize = 256 * 1024 + 8192;
+const READ_PREFETCH_BYTES: usize = 512 * 1024;
+const TRANSFER_RESERVE_BYTES: usize = READ_PREFETCH_BYTES + 8192;
 
 pub(super) async fn open(fs: &Files, path: String, o: OpenOptions) -> FsResult<Box<dyn DavFile>> {
     let (previous, node) = validate_open_and_load_node(fs, &path, &o).await?;
@@ -161,6 +164,8 @@ async fn open_lock_null(
         reader: None,
         permit: None,
         memory: Arc::new(Mutex::new(None)),
+        prefetch: Bytes::new(),
+        prefetch_offset: 0,
         sender: None,
         result: None,
         expected: None,
@@ -235,6 +240,8 @@ fn open_write_stream(
         reader: None,
         permit: None,
         memory,
+        prefetch: Bytes::new(),
+        prefetch_offset: 0,
         sender: Some(sender),
         result: Some(result),
         expected: o.size,
@@ -270,6 +277,8 @@ async fn open_read_handle(
         reader: Some(Arc::from(reader)),
         permit: Some(Arc::new(permit)),
         memory,
+        prefetch: Bytes::new(),
+        prefetch_offset: 0,
         sender: None,
         result: None,
         expected: None,
@@ -308,14 +317,17 @@ impl DavFile for File {
                 return Err(FsError::TooLarge);
             }
             let sender = self.sender.as_ref().ok_or(FsError::Forbidden)?.clone();
-            for chunk in bytes.chunks(64 * 1024) {
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let end = (pos + 64 * 1024).min(bytes.len());
                 if sender
-                    .send(Frame::Data(Bytes::copy_from_slice(chunk)))
+                    .send(Frame::Data(bytes.slice(pos..end)))
                     .await
                     .is_err()
                 {
                     return Err(self.stopped().await);
                 }
+                pos = end;
             }
             Ok(())
         })
@@ -332,25 +344,35 @@ impl DavFile for File {
     }
     fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
         Box::pin(async move {
-            let count = count
-                .min(64 * 1024)
-                .min(self.node.size.saturating_sub(self.offset) as usize);
+            let remaining = self.node.size.saturating_sub(self.offset) as usize;
+            let count = count.min(READ_PREFETCH_BYTES).min(remaining);
             if count == 0 {
                 return Ok(Bytes::new());
             }
+            let buf_end = self
+                .prefetch_offset
+                .saturating_add(self.prefetch.len() as u64);
+            if self.offset >= self.prefetch_offset && self.offset < buf_end {
+                let rel = (self.offset - self.prefetch_offset) as usize;
+                let take = count.min(self.prefetch.len() - rel);
+                let out = self.prefetch.slice(rel..rel + take);
+                self.offset += take as u64;
+                return Ok(out);
+            }
             let reader = self.reader.as_ref().ok_or(FsError::Forbidden)?.clone();
             let offset = self.offset;
+            let fetch_len = count.max(READ_PREFETCH_BYTES).min(remaining);
             let binding = self.scope.binding().clone();
             let memory = self.memory.clone();
             let permit = self.permit.clone();
-            let bytes = self
+            let fetched = self
                 .scope
                 .state()
                 .work(move || {
                     let _binding = binding;
                     let _memory = memory;
                     let _permit = permit;
-                    let mut bytes = vec![0; count];
+                    let mut bytes = vec![0; fetch_len];
                     let n = reader.read_at(offset, &mut bytes)?;
                     bytes.truncate(n);
                     drop(reader);
@@ -358,8 +380,12 @@ impl DavFile for File {
                 })
                 .await
                 .map_err(|e| error(&self.scope, e))?;
-            self.offset += bytes.len() as u64;
-            Ok(bytes)
+            let take = count.min(fetched.len());
+            let out = fetched.slice(..take);
+            self.prefetch_offset = offset;
+            self.prefetch = fetched;
+            self.offset += out.len() as u64;
+            Ok(out)
         })
     }
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
@@ -702,6 +728,8 @@ mod tests {
             memory: Arc::new(Mutex::new(Some(Box::new(OrderGuard(
                 storage.drop_events.clone(),
             ))))),
+            prefetch: Bytes::new(),
+            prefetch_offset: 0,
             sender: None,
             result: None,
             expected: None,

@@ -17,6 +17,7 @@ pub(crate) struct StagedObject {
     pub intent_bytes: Vec<u8>,
     pub sha256: String,
     pub object_version: String,
+    pub cumulative_sha256: Option<(u64, crate::upload::Sha256Checkpoint)>,
 }
 
 struct PendingStage {
@@ -48,6 +49,7 @@ impl StagedBody {
         mut body: Incoming,
         limit: u64,
         durable_bytes: u64,
+        sha256_state: Option<crate::upload::Sha256Checkpoint>,
     ) -> Result<Self> {
         let state = gateway.state.clone();
         let chunk_size = state.config.stream_buffer_bytes;
@@ -121,7 +123,8 @@ impl StagedBody {
             }
 
             if active.is_none() {
-                let stream = ActiveStream::start(gateway, id, expires).await?;
+                let stream =
+                    ActiveStream::start(gateway, id, expires, sha256_state.clone()).await?;
                 let buffered = Bytes::from(std::mem::take(&mut inline));
                 if !buffered.is_empty() && !stream.send_chunked(buffered, chunk_size).await {
                     return Err(stream.fail_after_early_exit(gateway).await);
@@ -218,26 +221,50 @@ struct StreamReader {
     current: Bytes,
     done: bool,
     hash: sha2::Sha256,
+    cumulative_start: Option<u64>,
+    cumulative_hash: Option<sha2::Sha256>,
     bytes_read: u64,
 }
 
 impl StreamReader {
-    fn new(rx: mpsc::Receiver<StreamMsg>) -> Self {
+    fn new(
+        rx: mpsc::Receiver<StreamMsg>,
+        checkpoint: Option<crate::upload::Sha256Checkpoint>,
+    ) -> Self {
         use sha2::Digest;
+        let (cumulative_start, cumulative_hash) = match checkpoint {
+            Some(cp) => match cp.to_hasher() {
+                Some(h) => (Some(cp.total_bytes), Some(h)),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
         Self {
             rx,
             current: Bytes::new(),
             done: false,
             hash: sha2::Sha256::new(),
+            cumulative_start,
+            cumulative_hash,
             bytes_read: 0,
         }
     }
 
-    fn finish_hash(self) -> (String, u64) {
+    fn finish_hash(self) -> (String, u64, Option<(u64, crate::upload::Sha256Checkpoint)>) {
         use sha2::Digest;
+        let cumulative = match (self.cumulative_start, self.cumulative_hash) {
+            (Some(start), Some(hash)) => start.checked_add(self.bytes_read).map(|total| {
+                (
+                    start,
+                    crate::upload::Sha256Checkpoint::from_hasher(total, &hash),
+                )
+            }),
+            _ => None,
+        };
         (
             format!("sha256:{}", model::hex::encode(&self.hash.finalize())),
             self.bytes_read,
+            cumulative,
         )
     }
 }
@@ -274,7 +301,11 @@ impl io::Read for StreamReader {
         let take = out.len().min(self.current.len());
         out[..take].copy_from_slice(&self.current[..take]);
         use sha2::Digest;
-        self.hash.update(&out[..take]);
+        let slice = &out[..take];
+        self.hash.update(slice);
+        if let Some(cum) = &mut self.cumulative_hash {
+            cum.update(slice);
+        }
         self.bytes_read = self.bytes_read.saturating_add(take as u64);
         let _ = self.current.split_to(take);
         Ok(take)
@@ -285,6 +316,7 @@ struct StagedPutResult {
     info: model::ObjectInfo,
     sha256: String,
     bytes_read: u64,
+    cumulative_sha256: Option<(u64, crate::upload::Sha256Checkpoint)>,
 }
 
 struct ActiveStream {
@@ -294,7 +326,12 @@ struct ActiveStream {
 }
 
 impl ActiveStream {
-    async fn start(gateway: &Gateway, id: &str, expires: u64) -> Result<Self> {
+    async fn start(
+        gateway: &Gateway,
+        id: &str,
+        expires: u64,
+        sha256_state: Option<crate::upload::Sha256Checkpoint>,
+    ) -> Result<Self> {
         let state = gateway.state.clone();
         let nonce = wire::id()?;
         let object_key = format!("upload-data/{id}/{nonce}");
@@ -363,7 +400,7 @@ impl ActiveStream {
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _memory = memory;
-            let mut reader = StreamReader::new(rx);
+            let mut reader = StreamReader::new(rx, sha256_state);
             let info = objects.put_object(
                 dataset,
                 &object_key,
@@ -371,11 +408,12 @@ impl ActiveStream {
                 ObjectCondition::Missing,
                 &[],
             )?;
-            let (sha256, bytes_read) = reader.finish_hash();
+            let (sha256, bytes_read, cumulative_sha256) = reader.finish_hash();
             Ok(StagedPutResult {
                 info,
                 sha256,
                 bytes_read,
+                cumulative_sha256,
             })
         });
 
@@ -449,6 +487,7 @@ impl ActiveStream {
                     intent_bytes: self.pending.intent_bytes,
                     sha256: result.sha256,
                     object_version: model::hex::encode(&result.info.version.0),
+                    cumulative_sha256: result.cumulative_sha256,
                 })
             }
             Ok(Ok(_)) => {

@@ -382,7 +382,7 @@ mod tests {
         );
     }
 
-    /// Branch-scoped errors map exactly like the direct path, for current and legacy senders.
+    /// Branch-scoped errors map exactly like the direct path.
     #[test]
     fn branch_rpc_errors_map_like_direct_errors() {
         use contracts::table::{BranchRpcError, ConditionCheck, TableConflict};
@@ -397,24 +397,12 @@ mod tests {
         ];
         for err in direct {
             let wire = BranchRpcError::from_model(&err);
-            let legacy = BranchRpcError {
-                kind: wire.kind.clone(),
-                message: err.to_string(),
-                message_is_detail: false,
-            };
             let expected = DynamoErrorMapper::from_model_error(err.duplicate());
             assert_eq!(
                 DynamoErrorMapper::from_model_error(wire.into_model()),
                 expected,
                 "{err:?}"
             );
-            if err.message().is_some() {
-                assert_eq!(
-                    DynamoErrorMapper::from_model_error(legacy.into_model()),
-                    expected,
-                    "{err:?}"
-                );
-            }
         }
     }
 }

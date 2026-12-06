@@ -288,3 +288,40 @@ fn concurrent_write_conflict_owned_read_and_idempotent_publication_reopen() {
         ));
     }
 }
+
+#[test]
+fn list_objects_after_inside_leaf_directory_without_subdirs_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = create_fs(dir.path());
+    let objs = FileObjects::new(fs).unwrap();
+
+    for i in 0..12usize {
+        let key = format!("a/leaf/item-{i:02}");
+        put_any(&objs, &key, format!("body-{i}").as_bytes(), b"");
+    }
+
+    let first_page = objs
+        .list_objects(DATASET, "a/leaf/", Some("a/leaf/item-04"), 4)
+        .unwrap();
+    let first_keys: Vec<&str> = first_page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(
+        first_keys,
+        vec![
+            "a/leaf/item-05",
+            "a/leaf/item-06",
+            "a/leaf/item-07",
+            "a/leaf/item-08",
+        ]
+    );
+    assert_eq!(first_page.next_cursor.as_deref(), Some("a/leaf/item-08"));
+
+    let tail_page = objs
+        .list_objects(DATASET, "a/leaf/", first_page.next_cursor.as_deref(), 10)
+        .unwrap();
+    let tail_keys: Vec<&str> = tail_page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(
+        tail_keys,
+        vec!["a/leaf/item-09", "a/leaf/item-10", "a/leaf/item-11"]
+    );
+    assert!(tail_page.next_cursor.is_none());
+}

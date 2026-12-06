@@ -58,9 +58,19 @@ pub(crate) fn finish(
             digest.as_bytes(),
         )?
     } else {
-        match copy::publish(state, &value, repo, digest)? {
-            Some(object) => object,
-            None => return Err(digest_failure(state, &mut value, &raw)?),
+        let composed = match copy::try_compose(state, &value, repo, digest) {
+            Err(error) if error.code == "DIGEST_INVALID" => {
+                return Err(digest_failure(state, &mut value, &raw)?);
+            }
+            result => result?,
+        };
+        if let Some(object) = composed {
+            object
+        } else {
+            match copy::publish(state, &value, repo, digest)? {
+                Some(object) => object,
+                None => return Err(digest_failure(state, &mut value, &raw)?),
+            }
         }
     };
     if object.size != value.bytes {

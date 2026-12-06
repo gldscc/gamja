@@ -1,27 +1,23 @@
 //! Bounded embedded publication for ordinary small objects.
 mod clone;
 pub(crate) mod journal;
-mod publication;
 use crate::{
     Objects,
     blob::{EncodedBlob, NativeBlob},
 };
 use contracts::{ObjectPublication, ObjectService, OperationAllocator};
-use metadata::{MetadataStore, NativeCommit, NativeObjectTarget};
+use metadata::{MetadataStore, NativeCommit};
 use model::*;
-use publication::{Publication, Publications};
 use std::{
     io::{Cursor, Read, Write},
     sync::Arc,
 };
-pub const DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES: usize = crate::blob::MAX_SMALL_BYTES;
 const RETRIES: usize = 8;
 pub(crate) struct SmallObjects {
     inner: Arc<Objects>,
     metadata: Arc<MetadataStore>,
     blob: Arc<NativeBlob>,
     threshold: usize,
-    publications: Option<Publications>,
 }
 impl SmallObjects {
     pub(crate) fn new(
@@ -29,14 +25,12 @@ impl SmallObjects {
         metadata: Arc<MetadataStore>,
         blob: Arc<NativeBlob>,
         threshold: usize,
-        share_publications: bool,
     ) -> Self {
         Self {
             inner,
             metadata,
             blob,
             threshold,
-            publications: share_publications.then(Publications::default),
         }
     }
     fn conditional(&self, dataset: DatasetId, key: &str, condition: ObjectCondition) -> Result<()> {
@@ -86,11 +80,6 @@ impl SmallObjects {
         metadata: &[u8],
         encode: impl Fn() -> Result<EncodedBlob>,
     ) -> Result<ObjectInfo> {
-        let _active = self
-            .publications
-            .as_ref()
-            .filter(|_| condition == ObjectCondition::Any)
-            .map(Publications::enter);
         self.small_put(dataset, key, condition, metadata, encode)
     }
 
@@ -103,24 +92,7 @@ impl SmallObjects {
         encode: impl Fn() -> Result<EncodedBlob>,
     ) -> Result<ObjectInfo> {
         for attempt in 0..RETRIES {
-            let encoded = encode()?;
-            let mut encoded = if attempt == 0
-                && condition == ObjectCondition::Any
-                && let Some(publications) = &self.publications
-            {
-                let target = NativeObjectTarget {
-                    dataset,
-                    key,
-                    condition,
-                    metadata,
-                };
-                match publications.publish(self, target, encoded) {
-                    Publication::Done(result) => return result,
-                    Publication::Single(encoded) => encoded,
-                }
-            } else {
-                encoded
-            };
+            let mut encoded = encode()?;
             let guard = match self.blob.materialize_encoded(&mut encoded) {
                 Ok(guard) => guard,
                 Err(Error::Conflict(_)) if attempt + 1 < RETRIES => continue,
@@ -136,7 +108,7 @@ impl SmallObjects {
                 |tx| {
                     prepared = true;
                     let receipt =
-                        tx.with_native(|raw| self.blob.prepare_encoded_in(raw, &encoded))?;
+                        tx.with_raw_kv(|raw| self.blob.prepare_encoded_kv(raw, &encoded))?;
                     verify_receipt(&encoded, &receipt)?;
                     Ok(receipt)
                 },
@@ -150,6 +122,10 @@ impl SmallObjects {
                     drop(guard);
                     drop(encoded);
                     self.blob.allocate_operation(dataset)?;
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    guard.disarm();
+                    return Err(error);
                 }
                 Err(Error::Conflict(_)) if prepared => continue,
                 Err(error) => return Err(error),
@@ -243,7 +219,7 @@ impl ObjectService for SmallObjects {
         Some(self)
     }
     fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.inner.publication()
+        Some(self)
     }
     fn head_object(&self, d: DatasetId, k: &str) -> Result<ObjectInfo> {
         self.inner.head_object(d, k)
@@ -281,18 +257,12 @@ impl ObjectService for SmallObjects {
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
         self.check_put(d, k, condition, metadata)?;
-        let active = self
-            .publications
-            .as_ref()
-            .filter(|_| condition == ObjectCondition::Any)
-            .map(Publications::enter);
         let (prefix, _memory) = read_bounded_prefix(input, self.threshold, self.blob.store())?;
         if prefix.len() <= self.threshold {
             self.small_put(d, k, condition, metadata, || {
                 self.blob.encode_small(d, &prefix)
             })
         } else {
-            drop(active);
             self.blob.refresh_slab_capacity();
             self.inner.put_object(
                 d,

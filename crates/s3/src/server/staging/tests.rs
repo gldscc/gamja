@@ -434,13 +434,16 @@ async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
     assert_eq!(empty_copy.bytes, 0);
     drop(empty_copy);
 
-    // Bounded non-empty copy stages in memory under memory_reserve with zero temp files.
+    // Bounded non-empty copy stages in memory under memory_reserve with inline hashes and zero temp files.
     let mut copy = gw
         .download_staged(stub_object(source.len() as u64), 0, source.len() as u64)
         .await
         .unwrap();
     assert_eq!(temp_file_count(dir.path()), 0);
     assert_eq!(used.load(Ordering::Acquire), source.len() as u64);
+    assert_eq!(copy.md5, <[u8; 16]>::from(md5::Md5::digest(&source)));
+    assert_eq!(copy.sha256, <[u8; 32]>::from(sha2::Sha256::digest(&source)));
+    assert_eq!(copy.crc32, crc32fast::hash(&source));
     let buf = copy.take_buffered().expect("expected buffered copy");
     assert_eq!(buf.as_slice(), source.as_slice());
     drop(buf);

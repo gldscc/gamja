@@ -17,28 +17,10 @@ use std::{
 };
 
 impl Runtime {
-    /// Ordinary user PUTs up to 1 MiB route through the shared approval journal by default.
+    /// Ordinary user PUTs up to 1 MiB route through the shared approval journal.
     pub fn user_objects(self: &Arc<Self>) -> Arc<dyn ObjectService> {
-        self.user_service(crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES)
-    }
-
-    /// Embedded threshold: 0 routes all PUTs through the barriered streaming path; at most 1 MiB.
-    pub fn user_objects_with_threshold(
-        self: &Arc<Self>,
-        threshold: usize,
-    ) -> Result<Arc<dyn ObjectService>> {
-        if threshold > crate::blob::MAX_SMALL_BYTES {
-            return Err(Error::InvalidArgument(
-                "small-object threshold exceeds native 1 MiB encoding bound".into(),
-            ));
-        }
-        Ok(self.user_service(threshold))
-    }
-
-    fn user_service(self: &Arc<Self>, threshold: usize) -> Arc<dyn ObjectService> {
         let service: Arc<dyn ObjectService> = Arc::new(SharedObjects {
             runtime: self.clone(),
-            threshold,
         });
         Arc::new(crate::protocol::UserObjects(service))
     }
@@ -46,7 +28,6 @@ impl Runtime {
 
 struct SharedObjects {
     runtime: Arc<Runtime>,
-    threshold: usize,
 }
 
 impl SharedObjects {
@@ -198,7 +179,7 @@ impl ObjectService for SharedObjects {
         bytes: usize,
     ) -> Result<Option<PutPreparation>> {
         self.runtime.require_healthy()?;
-        if self.threshold == 0 || bytes == 0 || bytes > self.threshold {
+        if bytes == 0 || bytes > crate::blob::MAX_SMALL_BYTES {
             return Ok(None);
         }
         let memory = match self.runtime.bound.pool.store.reserve_memory(bytes) {
@@ -225,15 +206,12 @@ impl ObjectService for SharedObjects {
     ) -> Result<ObjectInfo> {
         self.runtime.require_healthy()?;
         self.check_put(dataset, key, condition, metadata)?;
-        if self.threshold == 0 {
-            return self.put_streaming(dataset, key, input, condition, metadata);
-        }
         let (prefix, _memory) = crate::objects::read_bounded_prefix(
             input,
-            self.threshold,
+            crate::blob::MAX_SMALL_BYTES,
             &self.runtime.bound.pool.store,
         )?;
-        if prefix.len() <= self.threshold {
+        if prefix.len() <= crate::blob::MAX_SMALL_BYTES {
             self.put_approved(dataset, key, Bytes::from(prefix), condition, metadata)
         } else {
             self.put_streaming(
@@ -256,7 +234,7 @@ impl ObjectService for SharedObjects {
     ) -> Result<ObjectInfo> {
         self.runtime.require_healthy()?;
         self.check_put(dataset, key, condition, metadata)?;
-        if self.threshold == 0 || bytes.len() > self.threshold {
+        if bytes.len() > crate::blob::MAX_SMALL_BYTES {
             return self.put_streaming(dataset, key, &mut bytes, condition, metadata);
         }
         let _memory = self.runtime.bound.pool.store.reserve_memory(bytes.len())?;
@@ -274,8 +252,7 @@ impl ObjectService for SharedObjects {
     ) -> Result<ObjectInfo> {
         self.runtime.require_healthy()?;
         let source = input.as_slice();
-        let owned = self.threshold != 0
-            && source.len() <= self.threshold
+        let owned = source.len() <= crate::blob::MAX_SMALL_BYTES
             && input
                 .reservation::<volume::budget::MemoryLease>()
                 .is_some_and(|lease| {
@@ -411,6 +388,33 @@ impl ObjectPublication for SharedObjects {
             },
         )
     }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        self.runtime.require_healthy()?;
+        let footprint = self
+            .runtime
+            .object_footprint(request.dataset_id, &request.key)?;
+        let _barrier = self.runtime.enter_barrier(footprint)?;
+        self.runtime.settle_pending(|| {
+            self.runtime
+                .bound
+                .shared
+                .objects
+                .has_pending_key(request.dataset_id, &request.key)
+        })?;
+        let publisher = crate::objects::SmallObjects::new(
+            self.runtime.bound.pool.objects.clone(),
+            self.runtime.bound.pool.metadata.clone(),
+            self.runtime.bound.pool.blob.clone(),
+            crate::blob::MAX_SMALL_BYTES,
+        );
+        publisher.put_composed_once(request, domain, sources)
+    }
 }
 
 impl ObjectCloning for SharedObjects {
@@ -419,7 +423,7 @@ impl ObjectCloning for SharedObjects {
     }
 
     fn max_bytes(&self) -> u64 {
-        crate::blob::MAX_SMALL_BYTES as u64
+        u64::MAX
     }
 
     fn clone_object(
@@ -446,9 +450,38 @@ impl ObjectCloning for SharedObjects {
             self.runtime.bound.pool.metadata.clone(),
             self.runtime.bound.pool.blob.clone(),
             crate::blob::MAX_SMALL_BYTES,
-            false,
         );
         cloner.clone_object(domain, source, target, condition, metadata)
+    }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let first = sources.first().ok_or_else(|| {
+            Error::InvalidArgument("native compose requires at least one source".into())
+        })?;
+        self.runtime.require_healthy()?;
+        let footprint = self.runtime.object_footprint(first.dataset_id, target)?;
+        let _barrier = self.runtime.enter_barrier(footprint)?;
+        self.runtime.settle_pending(|| {
+            self.runtime
+                .bound
+                .shared
+                .objects
+                .has_pending_key(first.dataset_id, target)
+        })?;
+        let cloner = crate::objects::SmallObjects::new(
+            self.runtime.bound.pool.objects.clone(),
+            self.runtime.bound.pool.metadata.clone(),
+            self.runtime.bound.pool.blob.clone(),
+            crate::blob::MAX_SMALL_BYTES,
+        );
+        cloner.compose_objects(domain, sources, target, condition, metadata)
     }
 }
 

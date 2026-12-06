@@ -282,14 +282,6 @@ pub(crate) fn manifest(dataset: model::DatasetId, manifest: super::native::Manif
     key
 }
 
-pub(crate) fn chunk(dataset: model::DatasetId, handle: u64) -> Key {
-    let mut key = [0; 25];
-    key[0] = 2;
-    key[1..9].copy_from_slice(&dataset.0.to_be_bytes());
-    key[9..17].copy_from_slice(&handle.to_be_bytes());
-    key
-}
-
 pub(crate) fn segment(address: volume::Address) -> Key {
     let mut key = [0; 25];
     key[0] = 3;

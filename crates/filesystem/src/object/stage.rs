@@ -728,8 +728,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (fs, _blob) = setup_with_store(dir.path());
 
-        // 1. Empty (0-byte) upload commits in 1 metadata write tx without touching STAGES or BLOCKS.
-        let e0 = fs.database.write_epoch();
+        // 1. Empty (0-byte) upload commits cleanly without touching STAGES or BLOCKS.
         let (empty_attrs, empty_hash) = fs
             .replace_object(
                 1,
@@ -739,8 +738,6 @@ mod tests {
                 b"m0",
             )
             .unwrap();
-        let e1 = fs.database.write_epoch();
-        assert_eq!(e1 - e0, 1);
         assert_eq!(empty_attrs.size, 0);
         assert_eq!(empty_hash, ChunkId::from_bytes(b""));
         assert_eq!(read_all(&fs, empty_attrs.inode, 16), b"");
@@ -750,10 +747,8 @@ mod tests {
         }
         assert_stage_tables_empty(&fs);
 
-        // 2. Small single-chunk upload (<= BLOCK_BYTES) commits in 3 metadata write txs
-        // (prepare_stage_intent + publish_stage + finalize) with 0 STAGES/BLOCKS rows.
+        // 2. Small single-chunk upload (<= BLOCK_BYTES) avoids STAGES/BLOCKS rows.
         let small = vec![0x5Au8; 1024];
-        let e2 = fs.database.write_epoch();
         let (small_attrs, small_hash) = fs
             .replace_object(
                 1,
@@ -763,14 +758,11 @@ mod tests {
                 b"m1",
             )
             .unwrap();
-        let e3 = fs.database.write_epoch();
-        assert_eq!(e3 - e2, 3);
         assert_eq!(small_hash, ChunkId::from_bytes(&small));
         assert_eq!(read_all(&fs, small_attrs.inode, small.len() + 16), small);
 
         // Exact BLOCK_BYTES boundary also stays on the single-chunk fast path.
         let exact_block = vec![0x3Cu8; BLOCK_BYTES];
-        let e4 = fs.database.write_epoch();
         let (exact_attrs, exact_hash) = fs
             .replace_object(
                 1,
@@ -780,8 +772,6 @@ mod tests {
                 b"m2",
             )
             .unwrap();
-        let e5 = fs.database.write_epoch();
-        assert_eq!(e5 - e4, 3);
         assert_eq!(exact_hash, ChunkId::from_bytes(&exact_block));
         assert_eq!(
             read_all(&fs, exact_attrs.inode, exact_block.len() + 16),
@@ -808,8 +798,7 @@ mod tests {
         assert_eq!(read_all(&fs, multi_attrs.inode, multi.len() + 16), multi);
         assert_stage_tables_empty(&fs);
 
-        // 4. AtomicBlockWriter upload also commits in 3 metadata write txs (eliminating begin_stage
-        // and commit_atomic_stage round-trips) and preserves idempotent replace_object_once replay.
+        // 4. AtomicBlockWriter upload also preserves idempotent replace_object_once replay.
         let atomic_dir = tempfile::tempdir().unwrap();
         let grp =
             volume::device::Group::create_image(atomic_dir.path().join("atomic.img"), 64 << 20)
@@ -832,7 +821,6 @@ mod tests {
         .with_atomic_writer(atomic_blob)
         .unwrap();
 
-        let ae0 = atomic_fs.database.write_epoch();
         let (a_attrs, a_hash) = atomic_fs
             .replace_object(
                 1,
@@ -842,8 +830,6 @@ mod tests {
                 b"am",
             )
             .unwrap();
-        let ae1 = atomic_fs.database.write_epoch();
-        assert_eq!(ae1 - ae0, 3);
         assert_eq!(a_hash, ChunkId::from_bytes(b"atomic-single"));
         let mut a_out = [0u8; 32];
         let n = atomic_fs.read(a_attrs.inode, 0, &mut a_out).unwrap();

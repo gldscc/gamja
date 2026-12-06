@@ -42,7 +42,6 @@ fn start_agent(devices: Vec<PathBuf>, join_candidates: Vec<PathBuf>) -> Result<A
     cfg.datasets.join_candidates = join_candidates;
     cfg.datasets.buckets_enabled = true;
     cfg.datasets.buckets = BTreeMap::from([("archive".into(), 10)]);
-    cfg.storage.small_object_threshold_bytes = 0;
     AgentNode::start(cfg)
 }
 
@@ -136,7 +135,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
             k.extend_from_slice(format!("agent-evac/{idx:02}").as_bytes());
             for chunk in payload.chunks(512 * 1024) {
-                store1.transaction(|tx| {
+                store1.transaction_wait(std::time::Duration::from_secs(2), |tx| {
                     let addr = tx.append_bytes(chunk)?;
                     let ext = volume::extent::ExtentRef {
                         address: addr,

@@ -13,15 +13,20 @@ pub use schedule::{
 };
 pub use worm::{
     RestoredWormSnapshot, SealWormSnapshotReq, WORM_PIN_PREFIX, WORM_RCPT_PREFIX, WormLockStore,
-    is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts, worm_pin_count,
+    WormObjectInput, is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts,
+    worm_pin_count,
 };
 
-use model::{Error, Result};
+use model::{
+    Error, Result,
+    crypto::ct_eq,
+    fs::{atomic_write, ensure_dir},
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -88,7 +93,7 @@ impl BackupManifest {
         canonical.manifest_checksum_hex.clear();
         let bytes = serde_json::to_vec(&canonical)
             .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        Ok(model::hex::encode(blake3::hash(&bytes).as_bytes()))
     }
 
     fn seal(&mut self) -> Result<()> {
@@ -103,7 +108,7 @@ impl BackupManifest {
             ));
         }
         let expected = self.compute_checksum()?;
-        if self.manifest_checksum_hex != expected {
+        if !ct_eq(self.manifest_checksum_hex.as_bytes(), expected.as_bytes()) {
             return Err(Error::Corruption(
                 "backup manifest checksum mismatch".into(),
             ));
@@ -132,6 +137,7 @@ pub struct RestoredObject {
     pub key: String,
     pub generation: u64,
     pub payload: Vec<u8>,
+    pub application_metadata: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +147,39 @@ pub struct RestoredSnapshot {
     pub objects: Vec<RestoredObject>,
 }
 
-pub(super) type VerifiedSnapshotChain = Vec<(BackupManifest, BTreeMap<String, Vec<u8>>)>;
+struct BundleWriter {
+    writer: BufWriter<File>,
+    hasher: blake3::Hasher,
+}
+
+impl BundleWriter {
+    fn create(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self {
+            writer: BufWriter::new(file),
+            hasher: blake3::Hasher::new(),
+        })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.write_all(bytes)?;
+        self.hasher.update(bytes);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<String> {
+        let file = self
+            .writer
+            .into_inner()
+            .map_err(|err| Error::from(err.into_error()))?;
+        file.sync_data()?;
+        Ok(model::hex::encode(self.hasher.finalize().as_bytes()))
+    }
+}
 
 /// Content-addressed BLAKE3-chunked incremental backup & PITR restore engine.
 pub struct IncrementalBackupEngine {
@@ -157,7 +195,10 @@ impl IncrementalBackupEngine {
             ));
         }
         let root_dir = root_dir.as_ref().to_path_buf();
-        fs::create_dir_all(root_dir.join("snapshots"))?;
+        ensure_dir(
+            &root_dir.join("snapshots"),
+            "backup root must be a directory",
+        )?;
         Ok(Self {
             root_dir,
             block_size,
@@ -194,7 +235,7 @@ impl IncrementalBackupEngine {
             ));
         }
 
-        let mut known_base_chunks = HashSet::new();
+        let mut known_base_chunks = HashSet::<[u8; 32]>::new();
         if let Some(base_id) = base_snapshot_id {
             validate_snapshot_id(base_id)?;
             if base_id == snapshot_id {
@@ -202,10 +243,10 @@ impl IncrementalBackupEngine {
                     "base_snapshot_id cannot equal snapshot_id".into(),
                 ));
             }
-            let chain = self.load_verified_chain(base_id)?;
-            for (manifest, _) in chain {
+            let chain = self.load_verified_manifest_chain(base_id)?;
+            for manifest in chain {
                 for chunk in manifest.bundled_chunks {
-                    known_base_chunks.insert(chunk.blake3_hex);
+                    known_base_chunks.insert(decode_hash_hex(&chunk.blake3_hex, "backup chunk")?);
                 }
             }
         }
@@ -231,7 +272,7 @@ impl IncrementalBackupEngine {
         if tmp_dir.exists() {
             fs::remove_dir_all(&tmp_dir)?;
         }
-        fs::create_dir_all(&tmp_dir)?;
+        ensure_dir(&tmp_dir, "backup staging path must be a directory")?;
 
         let result = self.write_backup_dir(
             &tmp_dir,
@@ -260,19 +301,14 @@ impl IncrementalBackupEngine {
         base_snapshot_id: Option<&str>,
         created_at_ms: u64,
         sorted_objects: &[&BackupObjectInput],
-        known_base_chunks: &HashSet<String>,
+        known_base_chunks: &HashSet<[u8; 32]>,
     ) -> Result<BackupManifest> {
         let bundle_path = dir.join("chunks.bundle");
-        let mut bundle = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&bundle_path)?;
+        let mut bundle = BundleWriter::create(&bundle_path)?;
         bundle.write_all(BUNDLE_MAGIC)?;
         let mut bundle_offset = BUNDLE_MAGIC.len() as u64;
 
-        let mut new_chunks_seen = HashSet::new();
+        let mut new_chunks_seen = HashSet::<[u8; 32]>::new();
         let mut bundled_chunks = Vec::new();
         let mut object_entries = Vec::with_capacity(sorted_objects.len());
         let mut inherited_chunk_count = 0u64;
@@ -285,23 +321,24 @@ impl IncrementalBackupEngine {
             let mut offset = 0u64;
             for block in obj.payload.chunks(self.block_size) {
                 let hash = blake3::hash(block);
-                let hex = hash.to_hex().to_string();
+                let hash_bytes = *hash.as_bytes();
+                let hash_hex = model::hex::encode(&hash_bytes);
                 let len = model::binary::checked_u32_len(block.len(), "backup chunk")?;
                 extents.push(BlockExtent {
                     offset,
                     len,
-                    blake3_hex: hex.clone(),
+                    blake3_hex: hash_hex.clone(),
                 });
                 offset += u64::from(len);
 
-                if known_base_chunks.contains(&hex) {
+                if known_base_chunks.contains(&hash_bytes) {
                     inherited_chunk_count += 1;
-                } else if new_chunks_seen.insert(hex.clone()) {
-                    bundle.write_all(hash.as_bytes())?;
+                } else if new_chunks_seen.insert(hash_bytes) {
+                    bundle.write_all(&hash_bytes)?;
                     bundle.write_all(&len.to_le_bytes())?;
                     bundle.write_all(block)?;
                     bundled_chunks.push(BackupChunkMeta {
-                        blake3_hex: hex,
+                        blake3_hex: hash_hex,
                         len,
                         bundle_offset,
                     });
@@ -315,12 +352,11 @@ impl IncrementalBackupEngine {
                 key: obj.key.clone(),
                 generation: obj.generation,
                 total_bytes: obj.payload.len() as u64,
-                content_blake3_hex: content_hash.to_hex().to_string(),
+                content_blake3_hex: model::hex::encode(content_hash.as_bytes()),
                 extents,
             });
         }
-        bundle.sync_data()?;
-        let bundle_blake3_hex = hash_file_blake3(&bundle_path)?;
+        let bundle_blake3_hex = bundle.finish()?;
 
         let mut manifest = BackupManifest {
             version: 1,
@@ -340,16 +376,7 @@ impl IncrementalBackupEngine {
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
-        let manifest_path = dir.join("manifest.json");
-        let mut mf = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&manifest_path)?;
-        mf.write_all(&manifest_bytes)?;
-        mf.sync_data()?;
-        drop(mf);
-        model::fs::sync_dir(dir)?;
+        atomic_write(&dir.join("manifest.json"), &manifest_bytes, None)?;
         Ok(manifest)
     }
 
@@ -367,19 +394,29 @@ impl IncrementalBackupEngine {
             PitrTarget::TimestampMs(ts) => self.resolve_snapshot_at_or_before(ts)?,
         };
 
-        let chain = self.load_verified_chain(&target_id)?;
-        let target_manifest = &chain.last().ok_or(Error::NotFound)?.0;
+        let chain = self.load_verified_manifest_chain(&target_id)?;
+        let target_manifest = chain.last().ok_or(Error::NotFound)?;
 
-        let mut chunk_data = HashMap::<String, &[u8]>::new();
-        for (_, chunks) in &chain {
-            for (hex, bytes) in chunks {
-                chunk_data.insert(hex.clone(), bytes.as_slice());
+        let mut bundle_files = Vec::with_capacity(chain.len());
+        let mut chunk_locations = HashMap::<[u8; 32], (usize, u32, u64)>::new();
+        for (snap_idx, manifest) in chain.iter().enumerate() {
+            let bundle_path = self
+                .snapshot_dir(&manifest.snapshot_id)
+                .join("chunks.bundle");
+            let file = verify::open_verified_bundle(&bundle_path, manifest)?;
+            bundle_files.push(file);
+            for meta in &manifest.bundled_chunks {
+                let hash = decode_hash_hex(&meta.blake3_hex, "backup chunk")?;
+                chunk_locations.insert(hash, (snap_idx, meta.len, meta.bundle_offset));
             }
         }
 
         let mut restored_objects = Vec::with_capacity(target_manifest.objects.len());
         for obj in &target_manifest.objects {
-            let mut buf = Vec::with_capacity(obj.total_bytes as usize);
+            let total_bytes = usize::try_from(obj.total_bytes).map_err(|_| {
+                Error::InvalidArgument("restored object size exceeds address space".into())
+            })?;
+            let mut buf = Vec::with_capacity(total_bytes);
             let mut expected_offset = 0u64;
             for ext in &obj.extents {
                 if ext.offset != expected_offset {
@@ -387,21 +424,31 @@ impl IncrementalBackupEngine {
                         format!("non-contiguous extent offset in '{}'", obj.key).into(),
                     ));
                 }
-                let chunk = chunk_data.get(&ext.blake3_hex).ok_or_else(|| {
-                    Error::Corruption(
-                        format!(
-                            "missing verified chunk {} for '{}'",
-                            ext.blake3_hex, obj.key
+                let ext_hash = decode_hash_hex(&ext.blake3_hex, "backup extent")?;
+                let &(snap_idx, meta_len, bundle_offset) =
+                    chunk_locations.get(&ext_hash).ok_or_else(|| {
+                        Error::Corruption(
+                            format!(
+                                "missing verified chunk {} for '{}'",
+                                ext.blake3_hex, obj.key
+                            )
+                            .into(),
                         )
-                        .into(),
-                    )
-                })?;
-                if chunk.len() != ext.len as usize {
+                    })?;
+                if meta_len != ext.len {
                     return Err(Error::Corruption(
                         format!("chunk length mismatch for '{}'", obj.key).into(),
                     ));
                 }
-                buf.extend_from_slice(chunk);
+                let start = buf.len();
+                buf.resize(start + ext.len as usize, 0);
+                verify::read_and_verify_chunk_at(
+                    &bundle_files[snap_idx],
+                    &ext_hash,
+                    ext.len,
+                    bundle_offset,
+                    &mut buf[start..],
+                )?;
                 expected_offset += u64::from(ext.len);
             }
             if buf.len() as u64 != obj.total_bytes {
@@ -409,8 +456,8 @@ impl IncrementalBackupEngine {
                     format!("restored object '{}' byte length mismatch", obj.key).into(),
                 ));
             }
-            let actual_hash = blake3::hash(&buf).to_hex().to_string();
-            if actual_hash != obj.content_blake3_hex {
+            let expected_content = decode_hash_hex(&obj.content_blake3_hex, "object content")?;
+            if !ct_eq(blake3::hash(&buf).as_bytes(), &expected_content) {
                 return Err(Error::Corruption(
                     format!("restored object '{}' content BLAKE3 mismatch", obj.key).into(),
                 ));
@@ -420,6 +467,7 @@ impl IncrementalBackupEngine {
                 key: obj.key.clone(),
                 generation: obj.generation,
                 payload: buf,
+                application_metadata: Vec::new(),
             });
         }
 
@@ -431,7 +479,12 @@ impl IncrementalBackupEngine {
     }
 }
 
-pub(super) fn hash_file_blake3(path: &Path) -> Result<String> {
+pub(super) fn decode_hash_hex(hex_str: &str, label: &'static str) -> Result<[u8; 32]> {
+    model::hex::decode_array_lower::<32>(hex_str, label)
+        .map_err(|_| Error::Corruption(format!("invalid {label} blake3 hex").into()))
+}
+
+pub(super) fn hash_file_blake3(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
@@ -442,7 +495,7 @@ pub(super) fn hash_file_blake3(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(*hasher.finalize().as_bytes())
 }
 
 pub(super) fn validate_snapshot_id(id: &str) -> Result<()> {

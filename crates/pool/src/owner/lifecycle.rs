@@ -212,20 +212,14 @@ impl Pool {
             Arc::clone(&system_metadata),
             Arc::clone(&blob),
         ));
-        let default_user_objects = Self::build_user_service(
-            &objects,
-            &metadata,
-            &blob,
-            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES,
-        );
-        let zero_threshold_user_objects = Self::build_user_service(&objects, &metadata, &blob, 0);
+        let default_user_objects =
+            Self::build_user_service(&objects, &metadata, &blob, crate::blob::MAX_SMALL_BYTES);
         let protocol_service: Arc<dyn contracts::ObjectService> =
             Arc::new(crate::objects::SmallObjects::new(
                 Arc::clone(&system_objects),
                 system_metadata,
                 Arc::clone(&blob),
                 64 * 1024,
-                false,
             ));
         Self {
             store,
@@ -234,7 +228,6 @@ impl Pool {
             objects,
             system_objects,
             default_user_objects,
-            zero_threshold_user_objects,
             protocol_service,
             files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             files_approval: CachePadded::new(ArcSwapOption::empty()),

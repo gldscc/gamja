@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{
-    AgentSnapshotRuntime, ScheduleEvalContext,
-    exec::{DEFAULT_CAPTURE_LIMITS, SnapshotCaptureLimits},
-};
+use super::{AgentSnapshotRuntime, exec::SnapshotCaptureLimits};
 use crate::{
     catalog::{Catalog, StateUploadActivity},
     lifecycle::dataset::{ResolvedDataset, scheduled_principal_id, scheduled_snapshot_id},
@@ -111,13 +108,13 @@ fn snapshot_within_and_at_exact_limits_seals_completely_and_succeeds() -> Result
     // Force multi-page pagination (page_limit=2) right across the exact 3-object boundary.
     let limits = SnapshotCaptureLimits {
         max_objects: 3,
-        max_bytes: 30,
         page_limit: 2,
     };
 
+    let worm = pool::WormLockStore::new(Arc::clone(&h.storage));
     let collected = h
         .runtime
-        .collect_dataset_objects_with_limits(ds.dataset_id, limits)?;
+        .collect_dataset_objects_with_limits(&worm, ds.dataset_id, limits)?;
     assert_eq!(collected.len(), 3);
     assert!(collected.iter().all(|o| !o.key.starts_with("_gamja_ops/")));
 
@@ -136,66 +133,9 @@ fn snapshot_within_and_at_exact_limits_seals_completely_and_succeeds() -> Result
     let locks = h.runtime.list_schedule_snapshots("hourly-analytics")?;
     assert_eq!(locks.len(), 1);
     let worm = WormLockStore::new(Arc::clone(&h.storage));
-    let restored = worm.restore_from_worm_lock(&locks[0].lock_id)?;
+    let restored = worm.restore_into_object_service(&locks[0].lock_id, h.objects.as_ref())?;
     assert_eq!(restored.verified_objects, 3);
     assert_eq!(restored.verified_bytes, 30);
-    Ok(())
-}
-
-#[test]
-fn snapshot_exceeding_max_bytes_fails_closed_with_zero_worm_seals() -> Result<()> {
-    let h = TestHarness::open("exceed-bytes")?;
-    let big = h.create_bucket("big")?;
-    let small = h.create_bucket("small")?;
-
-    // `big` has 31 bytes (exceeds max_bytes = 30), `small` has 8 bytes (within limit).
-    h.put_obj(big.dataset_id, "part-1.bin", &[b'1'; 15])?;
-    h.put_obj(big.dataset_id, "part-2.bin", &[b'2'; 16])?;
-    h.put_obj(small.dataset_id, "ok.bin", b"healthy!")?;
-
-    let limits = SnapshotCaptureLimits {
-        max_objects: DEFAULT_CAPTURE_LIMITS.max_objects,
-        max_bytes: 30,
-        page_limit: 2,
-    };
-
-    let big_sched = test_schedule("snap-big", "big");
-    let worm = WormLockStore::new(Arc::clone(&h.storage));
-    let principal = scheduled_principal_id(&big_sched.schedule_id);
-    let snap_id = scheduled_snapshot_id(&big_sched.schedule_id, 1);
-    let ctx = ScheduleEvalContext {
-        worm: &worm,
-        schedule: &big_sched,
-        target: &big,
-        is_wildcard: false,
-        existing_locks: &[],
-        now_ms: 60_000,
-    };
-
-    let err = h
-        .runtime
-        .create_scheduled_snapshot_with_limits(&ctx, &snap_id, &principal, limits)
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::ResourceExhausted(ref msg) if msg.contains("MAX_SNAPSHOT_BYTES")),
-        "expected ResourceExhausted mentioning MAX_SNAPSHOT_BYTES, got {err:?}"
-    );
-    assert!(
-        worm.list_worm_locks()?.is_empty(),
-        "failed snapshot must create zero WORM snapshot seals"
-    );
-
-    // Tick with both `big` and `small`: `big` fails closed without sealing; `small` still succeeds.
-    let small_sched = test_schedule("snap-small", "small");
-    h.runtime.sync_schedules(&[big_sched, small_sched])?;
-    let report = h.runtime.tick_at_with_limits(60_000, None, limits)?;
-    assert_eq!(report.schedules_evaluated, 2);
-    assert_eq!(report.snapshots_failed, 1);
-    assert_eq!(report.snapshots_created, 1);
-    assert_eq!(h.runtime.stats().snapshots_failed_total, 1);
-    assert_eq!(h.runtime.stats().snapshots_created_total, 1);
-    assert!(h.runtime.list_schedule_snapshots("snap-big")?.is_empty());
-    assert_eq!(h.runtime.list_schedule_snapshots("snap-small")?.len(), 1);
     Ok(())
 }
 
@@ -213,7 +153,7 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     let worm = WormLockStore::new(Arc::clone(&h.storage));
     let principal = scheduled_principal_id(&sched.schedule_id);
     let snap_id = scheduled_snapshot_id(&sched.schedule_id, 1);
-    let ctx = ScheduleEvalContext {
+    let ctx = super::ScheduleEvalContext {
         worm: &worm,
         schedule: &sched,
         target: &ds,
@@ -225,7 +165,6 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     // Case 1: Page boundary aligns exactly with max_objects=3, so 4th object is on page 2.
     let multi_page_limits = SnapshotCaptureLimits {
         max_objects: 3,
-        max_bytes: DEFAULT_CAPTURE_LIMITS.max_bytes,
         page_limit: 3,
     };
     let err = h
@@ -245,7 +184,6 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     // records `snapshots_failed == 1` and leaves zero WORM snapshot seals.
     let single_page_limits = SnapshotCaptureLimits {
         max_objects: 3,
-        max_bytes: DEFAULT_CAPTURE_LIMITS.max_bytes,
         page_limit: 128,
     };
     h.runtime.sync_schedules(&[sched])?;

@@ -6,13 +6,13 @@ use model::*;
 
 pub(crate) const PUBLICATIONS: kv::TableDefinition<&[u8], &[u8]> =
     kv::TableDefinition::new("object_publications");
-fn key(request: &PublicationRequest) -> [u8; 40] {
+pub(crate) fn key(request: &PublicationRequest) -> [u8; 40] {
     let mut key = [0; 40];
     key[..8].copy_from_slice(&request.dataset_id.0.to_be_bytes());
     key[8..].copy_from_slice(&request.request_id.0);
     key
 }
-fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
+pub(crate) fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
     if bytes.len() != 49 || bytes[0] != 1 {
         return Err(Error::corruption("invalid publication mapping"));
     }
@@ -23,7 +23,7 @@ fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
     }
     Ok(OperationId(binary::read_u128_be(&bytes[33..])?))
 }
-fn pending_in(
+pub(crate) fn pending_in(
     tx: &WriteTransaction<'_>,
     request: &PublicationRequest,
     fingerprint: ChunkId,
@@ -88,12 +88,12 @@ impl NamespacePublication for MetadataStore {
     fn reserve_publication(&self, request: &PublicationRequest) -> Result<UploadRequest> {
         let fingerprint = request.fingerprint()?;
         let operation = self.allocate_operation(request.dataset_id)?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_write_for(request.dataset_id.0)?;
         if let Some(existing) = pending_in(&tx, request, fingerprint)? {
             if matches!(existing.outcome, Outcome::Aborted) {
                 return Err(Error::conflict("publication operation was aborted"));
             }
-            crate::outbox::admit_upload(&tx, &existing.request)?;
+            crate::outbox::admit_upload(&self.outbox_len, &tx, &existing.request)?;
             return Ok(existing.request);
         }
         let objects = tx.open_table(OBJECTS)?;
@@ -125,7 +125,7 @@ impl NamespacePublication for MetadataStore {
             operation_id: operation,
             expected_generation: current.map_or(0, |object| object.generation),
         };
-        crate::outbox::admit_upload(&tx, &upload)?;
+        crate::outbox::admit_upload(&self.outbox_len, &tx, &upload)?;
         upload
             .expected_generation
             .checked_add(1)
@@ -151,15 +151,17 @@ impl NamespacePublication for MetadataStore {
         receipt: &PreparedReceipt,
     ) -> Result<CommittedObject> {
         let fingerprint = request.fingerprint()?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_write_for(request.dataset_id.0)?;
         let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
         record.check_request(upload)?;
-        drop(tx);
-        self.commit_object_record(
+        let committed = self.commit_object_record_in(
+            &tx,
             upload,
             receipt,
             request.condition,
             &request.application_metadata,
-        )
+        )?;
+        tx.commit()?;
+        Ok(committed)
     }
 }

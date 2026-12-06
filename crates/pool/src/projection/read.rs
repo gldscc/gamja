@@ -175,10 +175,10 @@ pub(super) fn read_spans_frames(
 }
 
 fn write_zeros(output: &mut dyn Write, mut remaining: u64) -> Result<()> {
-    let zeros = [0u8; ZERO_BUF_BYTES];
+    static ZEROS: [u8; ZERO_BUF_BYTES] = [0u8; ZERO_BUF_BYTES];
     while remaining > 0 {
         let chunk = remaining.min(ZERO_BUF_BYTES as u64) as usize;
-        output.write_all(&zeros[..chunk])?;
+        output.write_all(&ZEROS[..chunk])?;
         remaining -= chunk as u64;
     }
     Ok(())

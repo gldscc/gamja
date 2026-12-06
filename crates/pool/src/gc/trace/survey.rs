@@ -1,7 +1,5 @@
 use super::super::*;
 
-pub(crate) const CURSOR: &[u8] = b"\x80pool/gc/relocation-cursor";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SurveyMode {
     StrictOffline,
@@ -13,7 +11,6 @@ pub(crate) struct Survey {
     pub rows: u64,
     pub stages: u64,
     pub shared_manifests: u64,
-    pub locators: u64,
     pub block_references: u64,
     pub extent_refs: u64,
     pub branch_pins: u64,
@@ -23,10 +20,8 @@ pub(crate) struct Survey {
 
 impl Survey {
     pub(crate) fn mark_bound(&self, slack: u64) -> Result<u64> {
-        self.locators
-            .checked_mul(4)
-            .and_then(|c| c.checked_add(self.stages))
-            .and_then(|c| c.checked_add(self.shared_manifests))
+        self.stages
+            .checked_add(self.shared_manifests)
             .and_then(|c| c.checked_add(self.block_references))
             .and_then(|c| c.checked_add(self.extent_refs.saturating_mul(2)))
             .and_then(|c| c.checked_add(self.branch_pins))
@@ -87,11 +82,6 @@ pub(crate) fn survey_snapshot(
             verify_retired_row(source, row.key(), row.value())?;
         }
     }
-    if strict && source.get(CURSOR)?.is_none() {
-        survey
-            .estimate
-            .add(CURSOR.len(), volume::Address::ENCODED_BYTES)?;
-    }
     Ok(survey)
 }
 
@@ -127,12 +117,9 @@ fn survey_native_row(
         }
         native::MANIFEST if strict => {
             native::decode_manifest_key(key)?;
-            let block = native::Block::decode(value)?;
-            add(&mut survey.locators, block.ptrs.len() as u64)?;
+            native::Block::decode(value)?;
         }
-        native::MANIFEST => {
-            add(&mut survey.locators, 16)?;
-        }
+        native::MANIFEST => {}
         b'v' if strict => {
             if key.len() != native::PREFIX.len() + 1 || value != native::SCHEMA {
                 return Err(Error::corruption("invalid native Blob schema"));

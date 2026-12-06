@@ -5,10 +5,14 @@
 //! - running quarantine sync alongside an injected revocation-epoch sync hook so transient
 //!   quarantine load failures never short-circuit revocation-epoch invalidation.
 
-use contracts::security_shield::QuarantinedPrincipal;
+use contracts::{StateStore, security_shield::QuarantinedPrincipal, state};
 use model::Result;
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use transport::AgentPool;
@@ -80,6 +84,36 @@ impl Default for SecuritySyncTracker {
     fn default() -> Self {
         Self::with_default_staleness(model::time::now_ms())
     }
+}
+
+/// Shared pooled security state stores resolved from [`AgentPool`] for `auth::Authority` (`#273`).
+pub struct GatewaySecurityStates {
+    pub identity_state: Arc<dyn StateStore>,
+    pub authz_state: Arc<dyn StateStore>,
+    pub authz_resource_state: Arc<dyn StateStore>,
+}
+
+/// Open the canonical identity, authz, and authz-resource pooled [`StateStore`] handles
+/// alongside a [`SecuritySyncTracker`] configured with `security_max_staleness_secs` (`#273`).
+pub async fn open_gateway_authority<T, Fut>(
+    pool: &AgentPool,
+    security_max_staleness_secs: u64,
+    init: impl FnOnce(GatewaySecurityStates) -> Fut,
+) -> Result<(T, Arc<SecuritySyncTracker>)>
+where
+    Fut: Future<Output = Result<T>>,
+{
+    let states = GatewaySecurityStates {
+        identity_state: Arc::new(pool.pooled_state(state::IDENTITY_STATE_NS)?),
+        authz_state: Arc::new(pool.pooled_state(state::AUTHZ_STATE_NS)?),
+        authz_resource_state: Arc::new(pool.pooled_state(state::AUTHZ_RESOURCE_STATE_NS)?),
+    };
+    let authority = init(states).await?;
+    let sync_tracker = Arc::new(SecuritySyncTracker::new(
+        model::time::now_ms(),
+        security_max_staleness_secs.saturating_mul(1_000),
+    ));
+    Ok((authority, sync_tracker))
 }
 
 fn sync_quarantine_records(

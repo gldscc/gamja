@@ -118,7 +118,7 @@ impl BranchObjectRouter {
 }
 
 impl ObjectService for BranchObjectRouter {
-    contracts::delegate_object_service!(self => self.inner; publication);
+    contracts::delegate_object_service!(self => self.inner; cloning, publication);
     contracts::delegate_object_service!(
         self, key => when !key.starts_with(BRANCH_ENVELOPE_PREFIX) => self.inner;
         verified_frames,

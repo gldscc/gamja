@@ -141,11 +141,19 @@ async fn append_or_finish(
     let plan = preflight::Plan::new(&gateway.state.config, &headers, &fields, &body, closing)?;
     let check = plan.clone();
     let lookup = (repo.clone(), id.clone(), owner.clone());
-    let (limit, expires, durable_bytes) = gateway
+    let (limit, expires, durable_bytes, sha256_state) = gateway
         .work(move |state| check.check(&state, &lookup.0, &lookup.1, &lookup.2))
         .await?;
-    let mut staged =
-        spool::StagedBody::receive(gateway, &id, expires, body, limit, durable_bytes).await?;
+    let mut staged = spool::StagedBody::receive(
+        gateway,
+        &id,
+        expires,
+        body,
+        limit,
+        durable_bytes,
+        sha256_state,
+    )
+    .await?;
     let value = gateway
         .work(move |state| {
             let _guard = state.lock_upload(&id);

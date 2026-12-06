@@ -121,8 +121,7 @@ impl Catalog {
         let records = pool.protocol_records("containers")?;
         let is_follower = pool.runtime().is_follower();
         let control = load_or_init_control(records.as_ref(), config, is_follower)?;
-        let objects =
-            pool.user_objects_with_threshold(config.storage.small_object_threshold_bytes)?;
+        let objects = pool.user_objects();
         let this = Arc::new(Self {
             pool,
             records,

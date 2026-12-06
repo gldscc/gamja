@@ -14,6 +14,51 @@ pub mod supervisor;
 #[cfg(test)]
 mod tests;
 
+use model::{Error, Result};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Shared bounded memory charge callback returning an RAII lease released on drop (`#274`).
+pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
+
+struct GatewayMemoryCharge {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for GatewayMemoryCharge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Construct a lock-free atomic CAS memory reservation limiter capped at `limit_bytes` (`#274`).
+pub fn bounded_memory_reserve(limit_bytes: usize) -> Arc<MemoryReserve> {
+    let used = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |bytes: usize| {
+        let mut cur = used.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .checked_add(bytes)
+                .filter(|&n| n <= limit_bytes)
+                .ok_or_else(|| {
+                    Error::ResourceExhausted("gateway staging memory reserve exhausted".into())
+                })?;
+            match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Ok(Box::new(GatewayMemoryCharge {
+                        used: Arc::clone(&used),
+                        bytes,
+                    }) as Box<dyn Send>);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    })
+}
+
 pub use cli::{CliSpec, run_cli, run_daemon};
 pub use config::{
     BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, GatewayConfig,
@@ -31,8 +76,9 @@ pub use defaults::{
     split_csv_entries,
 };
 pub use lifecycle::{
-    bootstrap_gateway_async, bootstrap_gateway_sync, capture_error, remaining_drain, shutdown_all,
-    shutdown_runtime_async, start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_async, bootstrap_gateway_sync, capture_error,
+    drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,
+    start_gateway_metrics,
 };
 pub use runtime::{
     AsyncGateway, GatewayRuntime, SyncGateway, default_io_worker_threads, listener_exit_future,
@@ -40,8 +86,8 @@ pub use runtime::{
     serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,
 };
 pub use security::{
-    DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker, sync_security_state,
-    sync_security_state_tracked,
+    DEFAULT_SECURITY_SYNC_INTERVAL, GatewaySecurityStates, SecuritySyncStatus, SecuritySyncTracker,
+    open_gateway_authority, sync_security_state, sync_security_state_tracked,
 };
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,

@@ -724,7 +724,6 @@ fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> 
 struct SnapshotClassifications {
     marked_operations: u64,
     marked_shared_manifests: u64,
-    marked_chunks: u64,
     has_block_pins: bool,
     stages: Vec<(Vec<u8>, bool, bool)>,
     shared_manifests: Vec<(Vec<u8>, bool)>,
@@ -788,7 +787,6 @@ fn classify_snapshot(
     Ok(SnapshotClassifications {
         marked_operations: mark_stats.marked_operations,
         marked_shared_manifests: mark_stats.marked_shared_manifests,
-        marked_chunks: mark_stats.marked_chunks,
         has_block_pins,
         stages,
         shared_manifests,
@@ -947,6 +945,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
             &mut marks,
             trace::TracePolicy {
                 has_block_references: survey.block_references != 0,
+                verify_manifests: false,
                 check: &|| Ok(()),
             },
             &mut stats,
@@ -981,6 +980,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
                 &mut offline_marks,
                 trace::TracePolicy {
                     has_block_references: survey.block_references != 0,
+                    verify_manifests: true,
                     check: &|| Ok(()),
                 },
                 &mut stats,

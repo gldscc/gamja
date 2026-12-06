@@ -275,7 +275,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     )?;
     assert_eq!(read_object(objects.as_ref(), &big), big_body);
 
-    let streaming_only = runtime.user_objects_with_threshold(0)?;
+    let streaming_only = runtime.user_objects();
     let s0 = streaming_only.put_object_bytes(
         BUCKET,
         "stream0",
@@ -283,6 +283,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         ObjectCondition::Missing,
         &[],
     )?;
+    runtime.checkpoint(64)?;
     assert!(streaming_only.verified_frames(&s0).is_some());
 
     let pending_pub =

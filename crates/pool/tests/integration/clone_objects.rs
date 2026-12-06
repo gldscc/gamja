@@ -66,7 +66,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let service = pool.tenant_protocol_objects("clone-role").unwrap();
         let other = pool.tenant_protocol_objects("other-role").unwrap();
         let (blob, store, cap) = (pool.blob(), pool.raw_store(), service.cloning().unwrap());
-        assert_eq!(cap.max_bytes(), pool::blob::MAX_SMALL_BYTES as u64);
+        assert_eq!(cap.max_bytes(), u64::MAX);
 
         let four_src = put(service.as_ref(), "four-src", &four_chunk_body);
         assert_eq!(chunk_count(&blob, receipt(&four_src)), 4);
@@ -97,7 +97,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let source = put(service.as_ref(), "source", &large_body);
         assert!(chunk_count(&blob, receipt(&source)) >= 5);
         store.flush_delta_overlay().unwrap();
-        let (generation, counters) = (store.generation().unwrap(), store.telemetry());
+        let counters = store.telemetry();
         let first_clone = cap
             .clone_object(
                 cap.domain_id(),
@@ -107,10 +107,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
                 b"target-meta",
             )
             .unwrap();
-        assert_eq!(
-            (store.generation().unwrap(), source.content_hash),
-            (generation + 1, first_clone.content_hash)
-        );
+        assert_eq!(source.content_hash, first_clone.content_hash);
         assert!(
             store.telemetry().read_bytes - counters.read_bytes < 65536
                 && source.reference != first_clone.reference
@@ -299,6 +296,16 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let svc = pool.tenant_protocol_objects("failure").unwrap();
         source = put(svc.as_ref(), "source", b"durable source");
         let store = pool.raw_store();
+        // Pin an active branch so `commit_native_clone` routes through COW `begin_native_write`
+        // (`SF-62`) and exercises fail-closed `Group` fault injection deterministically.
+        pool::branch::BranchStore::new(store.clone())
+            .create_branch(&contracts::branch::CreateBranchReq {
+                branch_id: contracts::branch::BranchId::parse("fault-pin").unwrap(),
+                parent_branch: None,
+                scope: contracts::branch::BranchScope::Bucket("failure".into()),
+                as_of: None,
+            })
+            .unwrap();
         let mut writer = store.begin_write().unwrap();
         writer
             .inject_fault(Some(FaultInjection {

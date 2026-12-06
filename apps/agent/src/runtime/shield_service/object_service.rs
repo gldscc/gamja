@@ -256,6 +256,7 @@ impl ObjectCloning for ShieldObjectService {
     contracts::delegate_object_cloning!(
         self => guard self.check_write() => self.inner, "object cloning unavailable".into();
         clone_object,
+        compose_objects,
     );
 }
 
@@ -285,6 +286,19 @@ impl ObjectPublication for ShieldObjectService {
             request.condition != ObjectCondition::Missing,
         );
         Ok(info)
+    }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let _principal = self.check_write()?;
+        let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
+            "publication service unavailable".into(),
+        ))?;
+        pub_svc.put_composed_once(request, domain, sources)
     }
 }
 

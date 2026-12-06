@@ -248,10 +248,28 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             )
             .unwrap();
         assert_eq!(pool.blob().stats().unwrap().unique_chunks, unique);
+        let dedup = objects.head_object(DatasetId(1), "dedup-after-gc").unwrap();
+        assert_eq!(body(&pool, &dedup), live_bytes);
         drop((fs, objects));
         pool.drain(Duration::from_secs(2)).unwrap();
+        let after_fs_reconcile = collect(&pool, Options::default()).unwrap();
+        // Opening `DatasetId(2)` at line 225 reconciled `stages[999]` (`detached_receipt`),
+        // retiring that single orphan manifest block while keeping `"dedup-after-gc"` live.
         assert_eq!(
-            collect(&pool, Options::default()).unwrap().pruned_locators,
+            (
+                after_fs_reconcile.retired_operations,
+                after_fs_reconcile.pruned_manifest_blocks
+            ),
+            (1, 1)
+        );
+        drop(pool);
+        let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+        assert_eq!(body(&reopened, &dedup), live_bytes);
+        reopened.drain(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            collect(&reopened, Options::default())
+                .unwrap()
+                .pruned_manifest_blocks,
             0
         );
     }
@@ -465,15 +483,16 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         );
     }
 
-    for (idx, (cap, opts)) in [
+    for (idx, (cap, extra_objects, opts)) in [
         (
             384 << 20,
+            130usize,
             Options {
                 max_mark_pages: 1,
                 ..Options::default()
             },
         ),
-        (64 << 20, Options::default()),
+        (64 << 20, 0usize, Options::default()),
     ]
     .into_iter()
     .enumerate()
@@ -488,6 +507,17 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         let input = bytes(2_000_000, 70);
         {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+            for i in 0..extra_objects {
+                pool.user_objects()
+                    .put_object_bytes(
+                        DatasetId(1),
+                        &format!("pad-{i:03}"),
+                        &[i as u8; 16],
+                        ObjectCondition::Missing,
+                        &[],
+                    )
+                    .unwrap();
+            }
             pool.user_objects()
                 .put_object(
                     DatasetId(1),
@@ -732,7 +762,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 Some(50),
             )
             .unwrap();
-        assert!(!dry.ran && dry.detail.contains("candidates=0"));
+        assert!(!dry.ran && dry.detail.starts_with("dry_run:"));
         let r_normal = engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(50))
             .unwrap();

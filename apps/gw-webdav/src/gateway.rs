@@ -5,8 +5,8 @@ use crate::{
 };
 use contracts::files::FilesPort;
 use gateway_kit::{
-    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
-    start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    remaining_drain, start_gateway_metrics,
 };
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -14,11 +14,8 @@ use model::{DatasetId, Error, Result};
 use std::{
     convert::Infallible,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -56,10 +53,6 @@ impl WebdavGatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
         let locks = Arc::new(pool.pooled_state("webdav-locks")?);
-        let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
-        let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
-        let authz_resource_state =
-            Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
 
         let pool_for_files = pool.clone();
         let remote_storage = Arc::new(RemoteFilesStorage::new(
@@ -85,19 +78,18 @@ impl WebdavGatewayNode {
         auth_cfg.ports.containers = Some(catalog);
         auth_cfg.ports.user_files = Some(remote_storage);
         auth_cfg.ports.webdav = Some(Arc::clone(&dav_gateway) as _);
-        auth_cfg.ports.authz_state = Some(authz_state);
-        auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-
-        let authority = auth::Authority::new(identity_state, auth_cfg).await?;
-        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
-            model::time::now_ms(),
-            config
-                .authz
-                .security_max_staleness_secs
-                .saturating_mul(1_000),
-        ));
+        let (authority, sync_tracker) = open_gateway_authority(
+            &pool,
+            config.authz.security_max_staleness_secs,
+            |states| async move {
+                auth_cfg.ports.authz_state = Some(states.authz_state);
+                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
+                auth::Authority::new(states.identity_state, auth_cfg).await
+            },
+        )
+        .await?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(
             Arc::clone(&authority),
             dav_gateway,
@@ -183,49 +175,26 @@ impl WebdavGatewayNode {
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
     pub async fn shutdown(mut self) -> Result<()> {
-        let deadline = Instant::now() + self.drain_timeout;
-        let mut failure = None;
-
-        self.ready.store(false, Ordering::Release);
-        if let Some(metrics) = &self.metrics {
-            metrics.set_ready(false);
-        }
-        let _ = self.stop.send(true);
-        if let Some(mut sync_task) = self.sync_task.take()
-            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
-                .await
-                .is_err()
-        {
-            sync_task.abort();
-            let _ = sync_task.await;
-        }
-        if let Some(mut http_task) = self.http_task.take() {
-            match tokio::time::timeout(remaining_drain(deadline), &mut http_task).await {
-                Ok(Ok(res)) => capture_error(&mut failure, res),
-                Ok(Err(_)) => capture_error(
-                    &mut failure,
-                    Err(Error::ResourceExhausted(
-                        "WebDAV HTTP listener panicked".into(),
-                    )),
-                ),
-                Err(_) => {
-                    http_task.abort();
-                    let _ = http_task.await;
-                    capture_error(
-                        &mut failure,
-                        Err(Error::ResourceExhausted(
-                            "WebDAV HTTP listener exceeded drain deadline".into(),
-                        )),
-                    );
+        let auth = self.authority.take();
+        drain_async_gateway(
+            GatewayDrainSpec {
+                drain_timeout: self.drain_timeout,
+                ready: self.ready,
+                metrics: self.metrics.take(),
+                stop: self.stop,
+                sync_task: self.sync_task.take(),
+                listener_task: self.http_task.take(),
+                listener_label: "WebDAV HTTP listener",
+                bootstrap: self.bootstrap.take(),
+            },
+            |deadline| async move {
+                if let Some(auth) = auth {
+                    auth.quiesce(remaining_drain(deadline)).await?;
                 }
-            }
-        }
-        if let Some(auth) = self.authority.take() {
-            capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
-            drop(auth);
-        }
-        shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
-        failure.map_or(Ok(()), Err)
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
@@ -310,7 +279,11 @@ mod tests {
     use model::Error;
     use std::{
         collections::BTreeMap,
-        sync::{Mutex, atomic::AtomicBool},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Instant,
     };
     use transport::{
         AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, StateServices,

@@ -373,6 +373,36 @@ impl ObjectCloning for ObjectClient {
             .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
         verify(object, source.dataset_id, target)
     }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let first = sources.first().ok_or_else(|| {
+            Error::InvalidArgument("native compose requires at least one source".into())
+        })?;
+        let mut e = Encoder::request(wire::CLONE_OBJECT);
+        e.u8(2);
+        e.fixed(&domain);
+        e.u16(model::binary::checked_u16_len(
+            sources.len(),
+            "compose source count",
+        )?);
+        for source in sources {
+            e.publication_result(source)?;
+        }
+        e.string(target)?;
+        e.condition(condition);
+        e.metadata(application_metadata)?;
+        let object = self
+            .connection
+            .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
+        verify(object, first.dataset_id, target)
+    }
 }
 
 impl ObjectPublication for ObjectClient {
@@ -402,6 +432,29 @@ impl ObjectPublication for ObjectClient {
             &request.key,
             UploadInput::Stream(input),
         )
+    }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let mut e = Encoder::request(wire::CLONE_OBJECT);
+        e.u8(3);
+        e.publication_request(request)?;
+        e.fixed(&domain);
+        e.u16(model::binary::checked_u16_len(
+            sources.len(),
+            "compose source count",
+        )?);
+        for source in sources {
+            e.publication_result(source)?;
+        }
+        let object = self
+            .connection
+            .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
+        verify(object, request.dataset_id, &request.key)
     }
 }
 

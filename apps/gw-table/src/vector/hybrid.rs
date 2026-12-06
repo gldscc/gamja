@@ -94,7 +94,7 @@ pub fn handle_target_multivec_search(
     )
 }
 
-struct HybridPlan;
+pub(crate) struct HybridPlan;
 
 impl QueryPlan for HybridPlan {
     type Req = HybridQueryReq;
@@ -311,23 +311,6 @@ impl QueryPlan for MultiVecPlan {
     ) -> Value {
         encode_multivec_resp_with_pushdown(resp, schema, pascal_case, Some(pushdown))
     }
-}
-
-#[cfg(test)]
-pub(crate) fn execute_hybrid_query_with_stats(
-    req: &HybridQueryReq,
-    pk_hint: Option<&AttributeValue>,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<(HybridQueryResp, PushdownStats), DynamoError> {
-    VectorSearchPipeline::<HybridPlan>::execute_with_stats(
-        req,
-        pk_hint,
-        schema,
-        executor,
-        vector_backend,
-    )
 }
 
 #[cfg(test)]
@@ -572,9 +555,14 @@ mod tests {
             explain: true,
         };
 
-        let (resp, _stats) =
-            execute_hybrid_query_with_stats(&req, None, &harness.schema, &harness, &harness)
-                .unwrap();
+        let (resp, _stats) = VectorSearchPipeline::<HybridPlan>::execute_with_stats(
+            &req,
+            None,
+            &harness.schema,
+            &harness,
+            &harness,
+        )
+        .unwrap();
         let pks: Vec<&str> = resp
             .items
             .iter()

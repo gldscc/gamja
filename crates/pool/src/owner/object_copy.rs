@@ -119,6 +119,10 @@ impl OfflinePool {
         let src_slab = self
             .control_image_sidecar_path(".slab", "object owner copy requires regular image")
             .ok();
+        let src_wal = self
+            .control_image_sidecar_path(".overlay.wal", "object owner copy requires regular image")
+            .ok();
+        let staged_wal = destination.path.join(".pool.stage.overlay.wal");
         let limits = self.store.limits().clone();
         let mut instance = [0; 16];
         getrandom::fill(&mut instance).map_err(Error::backend)?;
@@ -137,6 +141,12 @@ impl OfflinePool {
                 copier.copy(input, &mut new_file(&staged)?, metadata.len())
             })?;
             copy_settled_approval(&src_anchor, &dst_anchor, binding, &mut copier)?;
+            if let Some(src_wal) = &src_wal
+                && src_wal.is_file()
+            {
+                let len = fs::metadata(src_wal)?.len();
+                copier.copy(&mut File::open(src_wal)?, &mut new_file(&staged_wal)?, len)?;
+            }
             if let Some(src_slab) = &src_slab
                 && src_slab.is_dir()
             {
@@ -157,11 +167,15 @@ impl OfflinePool {
                     "copied object owner identity differs".into(),
                 ));
             }
+            store.flush_delta_overlay()?;
             store.transaction(|tx| tx.put(STORE_INSTANCE_KEY, &instance))?;
         }
         {
             let copied = Self::open_for_object_owner_copy(paths, Some(&dst_anchor), limits)?;
             validate(&copied)?;
+        }
+        if staged_wal.exists() {
+            fs::remove_file(&staged_wal)?;
         }
         let final_image = destination.path.join("pool.img");
         File::open(&staged)?.sync_all()?;

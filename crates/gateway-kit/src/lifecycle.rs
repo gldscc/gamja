@@ -117,3 +117,66 @@ pub async fn shutdown_runtime_async(
         capture_error(failure, res);
     }
 }
+
+/// Shared handle bundle for graceful SIGTERM drain across stateless async gateways (`#272`).
+pub struct GatewayDrainSpec {
+    pub drain_timeout: Duration,
+    pub ready: Arc<AtomicBool>,
+    pub metrics: Option<MetricsServerHandle>,
+    pub stop: tokio::sync::watch::Sender<bool>,
+    pub sync_task: Option<tokio::task::JoinHandle<()>>,
+    pub listener_task: Option<tokio::task::JoinHandle<Result<()>>>,
+    pub listener_label: &'static str,
+    pub bootstrap: Option<BootstrapHandle>,
+}
+
+/// Canonical SIGTERM drain harness shared across stateless HTTP gateways (`#272`):
+/// marks readiness false, signals stop, drains background sync and listener tasks within
+/// `drain_timeout`, invokes protocol-specific quiesce hooks, and shuts down runtime/metrics.
+pub async fn drain_async_gateway<Q, QFut>(mut spec: GatewayDrainSpec, quiesce: Q) -> Result<()>
+where
+    Q: FnOnce(Instant) -> QFut,
+    QFut: std::future::Future<Output = Result<()>>,
+{
+    let deadline = Instant::now() + spec.drain_timeout;
+    let mut failure = None;
+
+    spec.ready.store(false, Ordering::Release);
+    if let Some(metrics) = &spec.metrics {
+        metrics.set_ready(false);
+    }
+    let _ = spec.stop.send(true);
+    if let Some(mut sync_task) = spec.sync_task.take()
+        && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
+            .await
+            .is_err()
+    {
+        sync_task.abort();
+        let _ = sync_task.await;
+    }
+
+    if let Some(mut task) = spec.listener_task.take() {
+        match tokio::time::timeout(remaining_drain(deadline), &mut task).await {
+            Ok(Ok(res)) => capture_error(&mut failure, res),
+            Ok(Err(_)) => capture_error(
+                &mut failure,
+                Err(Error::ResourceExhausted(
+                    format!("{} task panicked", spec.listener_label).into(),
+                )),
+            ),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                capture_error(
+                    &mut failure,
+                    Err(Error::ResourceExhausted(
+                        format!("{} exceeded drain deadline", spec.listener_label).into(),
+                    )),
+                );
+            }
+        }
+    }
+    capture_error(&mut failure, quiesce(deadline).await);
+    shutdown_runtime_async(spec.bootstrap.take(), spec.metrics.take(), &mut failure).await;
+    failure.map_or(Ok(()), Err)
+}

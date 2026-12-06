@@ -10,10 +10,6 @@ use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-const fn default_small_threshold() -> usize {
-    pool::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES
-}
-
 const fn default_one_shard() -> usize {
     1
 }
@@ -36,8 +32,6 @@ pub struct MicroStoreDiskSettings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageSettings {
-    #[serde(default = "default_small_threshold")]
-    pub small_object_threshold_bytes: usize,
     #[serde(default)]
     pub coordinated_io: bool,
     #[serde(default)]
@@ -77,7 +71,6 @@ pub struct StorageSettings {
 impl Default for StorageSettings {
     fn default() -> Self {
         Self {
-            small_object_threshold_bytes: default_small_threshold(),
             coordinated_io: false,
             journal_wait_ms: 0,
             media_class: MediaClass::default(),

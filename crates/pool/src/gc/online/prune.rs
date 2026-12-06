@@ -1,9 +1,6 @@
 //! Dead-metadata pruning with `O(delta)` resurrection detection and exact-generation CAS.
 
-use super::{
-    MAX_CHECKPOINT_SETTLE_ROUNDS, MAX_PRUNE_CAS_RETRIES, compact::TokenBucket,
-    engine::OnlineGcEngine,
-};
+use super::{MAX_CHECKPOINT_SETTLE_ROUNDS, MAX_PRUNE_CAS_RETRIES, engine::OnlineGcEngine};
 use crate::gc::{
     Stats,
     mark::OnlineMarks,
@@ -11,8 +8,8 @@ use crate::gc::{
     prune::{is_dead_committed_stage, retired_record, shared_manifest_is_live},
 };
 use model::{DatasetId, Error, OperationId, Result};
-use std::{collections::BTreeSet, time::Instant};
-use volume::{SegmentRef, Snapshot};
+use std::collections::BTreeSet;
+use volume::Snapshot;
 
 #[derive(Default)]
 pub(super) struct PruneStats {
@@ -39,9 +36,6 @@ pub(super) fn prune_dead_metadata(
     engine: &OnlineGcEngine,
     snap_mark: &Snapshot,
     marks: &mut OnlineMarks,
-    _candidate_set: &BTreeSet<SegmentRef>,
-    _bucket: &mut TokenBucket,
-    _deadline: Instant,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PruneStats> {
     let mut stats = PruneStats::default();
@@ -106,90 +100,135 @@ fn retire_dead_stage_batch(
     batch: &[(DatasetId, OperationId, native::Stage)],
     stats: &mut PruneStats,
 ) -> Result<()> {
-    for _ in 0..MAX_PRUNE_CAS_RETRIES {
-        let snap_check = engine.store.snapshot()?;
-        let g_check = snap_check.generation();
-        let resurrected_ops = collect_resurrected_operations(snap_mark, &snap_check, batch)?;
-        let mut ops_to_retire = Vec::new();
-        let mut keys_to_delete = Vec::new();
-        let mut released_extents = Vec::new();
-        for (dataset, op, stage) in batch {
-            if resurrected_ops.contains(&(*dataset, *op)) {
-                stats.cas_skipped += 1;
-                continue;
-            }
-            let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
-            ops_to_retire.push((*dataset, *op, ret_key, ret_val));
-            let body = stage.manifest_id(*op);
-            let body_still_live = if stage.shared.is_some() {
-                shared_manifest_is_live(marks, *dataset, body)?
-                    || resurrected_ops.contains(&(*dataset, OperationId(body.0)))
-            } else {
-                false
-            };
-            if !body_still_live {
-                if stage.shared.is_some() {
-                    keys_to_delete.push(DeleteTarget::SharedManifest(
-                        native::shared_manifest(*dataset, body).to_vec(),
-                    ));
+    let mut remaining: Vec<(DatasetId, OperationId, native::Stage)> = batch.to_vec();
+    let max_ops = (engine.store.limits().max_write_operations / 2).max(2);
+
+    while !remaining.is_empty() {
+        let mut committed = false;
+        let mut next_remaining_start = 0usize;
+
+        for _ in 0..MAX_PRUNE_CAS_RETRIES {
+            let snap_check = engine.store.snapshot()?;
+            let g_check = snap_check.generation();
+            let resurrected_ops =
+                collect_resurrected_operations(snap_mark, &snap_check, &remaining)?;
+            let mut ops_to_retire = Vec::new();
+            let mut keys_to_delete = Vec::new();
+            let mut released_extents = Vec::new();
+            let mut done_through = 0usize;
+
+            for (idx, (dataset, op, stage)) in remaining.iter().enumerate() {
+                if resurrected_ops.contains(&(*dataset, *op)) {
+                    stats.cas_skipped += 1;
+                    done_through = idx + 1;
+                    continue;
                 }
+                if keys_to_delete.len() + ops_to_retire.len() >= max_ops {
+                    break;
+                }
+                let body = stage.manifest_id(*op);
+                let body_still_live = if stage.shared.is_some() {
+                    shared_manifest_is_live(marks, *dataset, body)?
+                        || resurrected_ops.contains(&(*dataset, OperationId(body.0)))
+                } else {
+                    false
+                };
+                if body_still_live {
+                    let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
+                    ops_to_retire.push((*dataset, *op, ret_key, ret_val));
+                    done_through = idx + 1;
+                    continue;
+                }
+
                 let prefix = native::manifest_prefix(*dataset, body);
                 let mut export = snap_check.try_clone()?.export(Some(&prefix))?;
+                let mut body_complete = true;
+                let reserve_for_final = 1 + usize::from(stage.shared.is_some());
                 while let Some(row) = export.next_row()? {
                     if !row.key().starts_with(&prefix) {
+                        break;
+                    }
+                    if keys_to_delete.len() + ops_to_retire.len() + 1 + reserve_for_final > max_ops
+                        && !keys_to_delete.is_empty()
+                    {
+                        body_complete = false;
                         break;
                     }
                     let block = native::Block::decode(row.value())?;
                     released_extents.extend(block.ptrs);
                     keys_to_delete.push(DeleteTarget::ManifestBlock(row.key().to_vec()));
-                    if keys_to_delete.len() + ops_to_retire.len()
-                        >= engine.store.limits().max_write_operations / 2
-                    {
-                        break;
+                }
+                drop(export);
+
+                if body_complete {
+                    if stage.shared.is_some() {
+                        keys_to_delete.push(DeleteTarget::SharedManifest(
+                            native::shared_manifest(*dataset, body).to_vec(),
+                        ));
                     }
+                    let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
+                    ops_to_retire.push((*dataset, *op, ret_key, ret_val));
+                    done_through = idx + 1;
+                } else {
+                    // Partial manifest batch: leave `retired_key` and `SharedManifest` intact
+                    // until the final `ManifestBlock` batch deletes the remaining blocks.
+                    break;
                 }
             }
+            drop(snap_check);
+
+            if ops_to_retire.is_empty() && keys_to_delete.is_empty() {
+                next_remaining_start = done_through;
+                committed = true;
+                break;
+            }
+            let mut tx = engine
+                .store
+                .begin_write_wait(engine.config.tx_wait_timeout)?;
+            if tx.generation() != g_check {
+                tx.abort()?;
+                continue;
+            }
+            let mut retired_here = 0usize;
+            for (dataset, op, ret_key, ret_val) in &ops_to_retire {
+                let stage_key = native::stage(*dataset, *op);
+                if tx.get(&stage_key)?.is_some() {
+                    tx.put(ret_key, ret_val)?;
+                    retired_here += 1;
+                }
+            }
+            for target in &keys_to_delete {
+                tx.delete(target.key())?;
+            }
+            tx.commit()?;
+            if let Some(blob) = &engine.blob {
+                for ptr in &released_extents {
+                    let _ = blob.slab().release_extent(ptr);
+                }
+            }
+            stats
+                .gc
+                .record_released_slab_extents(released_extents.len() as u64)?;
+            for _ in 0..retired_here {
+                stats.gc.record_retired_operation()?;
+            }
+            for target in &keys_to_delete {
+                match target {
+                    DeleteTarget::SharedManifest(_) => stats.gc.record_pruned_shared_manifest()?,
+                    DeleteTarget::ManifestBlock(_) => stats.gc.record_pruned_manifest_block()?,
+                }
+            }
+            next_remaining_start = done_through;
+            committed = true;
+            break;
         }
-        drop(snap_check);
-        if ops_to_retire.is_empty() && keys_to_delete.is_empty() {
+
+        if !committed {
+            stats.cas_skipped += remaining.len() as u64;
             return Ok(());
         }
-        let mut tx = engine
-            .store
-            .begin_write_wait(engine.config.tx_wait_timeout)?;
-        if tx.generation() != g_check {
-            tx.abort()?;
-            continue;
-        }
-        let mut retired_here = 0usize;
-        for (dataset, op, ret_key, ret_val) in &ops_to_retire {
-            let stage_key = native::stage(*dataset, *op);
-            if tx.get(&stage_key)?.is_some() {
-                tx.put(ret_key, ret_val)?;
-                retired_here += 1;
-            }
-        }
-        for target in &keys_to_delete {
-            tx.delete(target.key())?;
-        }
-        tx.commit()?;
-        if let Some(blob) = &engine.blob {
-            for ptr in &released_extents {
-                let _ = blob.slab().release_extent(ptr);
-            }
-        }
-        for _ in 0..retired_here {
-            stats.gc.record_retired_operation()?;
-        }
-        for target in &keys_to_delete {
-            match target {
-                DeleteTarget::SharedManifest(_) => stats.gc.record_pruned_shared_manifest()?,
-                DeleteTarget::ManifestBlock(_) => stats.gc.record_pruned_manifest_block()?,
-            }
-        }
-        return Ok(());
+        remaining.drain(..next_remaining_start);
     }
-    stats.cas_skipped += batch.len() as u64;
     Ok(())
 }
 

@@ -250,4 +250,24 @@ impl ObjectPublication for BranchingObjectService {
         info.key = request.key.clone();
         Ok(info)
     }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
+            "publication service unavailable".into(),
+        ))?;
+        let Some(sel) = active_selector() else {
+            return pub_svc.put_composed_once(request, domain, sources);
+        };
+        reject_if_as_of(&sel)?;
+        let mut encoded = request.clone();
+        encoded.key = sel.encode_envelope(&request.key)?;
+        let mut info = pub_svc.put_composed_once(&encoded, domain, sources)?;
+        info.key = request.key.clone();
+        Ok(info)
+    }
 }

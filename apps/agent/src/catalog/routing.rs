@@ -1,6 +1,6 @@
 use super::{AdmissionLease, Catalog};
 use contracts::{
-    ObjectPublication, ObjectService,
+    ObjectCloning, ObjectPublication, ObjectService,
     frames::{FrameSink, VerifiedFrameSource},
     puts::{BufferedPutGuard, PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedPut},
     shard::{ReadBody, ReadReply, ReadRequest, open_local},
@@ -27,6 +27,7 @@ impl UserObjectRouter {
 
 impl ObjectService for UserObjectRouter {
     contracts::delegate_object_service!(self => always_self; verified_frames, publication);
+    contracts::delegate_object_service!(self => self.ordinary; cloning_as_self);
     contracts::delegate_object_service!(
         self, dataset => self.route(dataset);
         open_read,
@@ -39,6 +40,15 @@ impl ObjectService for UserObjectRouter {
         delete_object,
         list_objects,
         rename_object,
+    );
+}
+
+impl ObjectCloning for UserObjectRouter {
+    contracts::delegate_object_cloning!(self => self.ordinary; domain_id, max_bytes);
+    contracts::delegate_object_cloning!(
+        self, dataset => self.route(dataset), "cloning unavailable".into();
+        clone_object,
+        compose_objects,
     );
 }
 
@@ -131,6 +141,7 @@ impl AdmittedObjects {
 
 impl ObjectService for AdmittedObjects {
     contracts::delegate_object_service!(self => always_self; verified_frames, publication);
+    contracts::delegate_object_service!(self => self.inner; cloning_as_self);
     contracts::delegate_object_service!(
         self, dataset => enter self.enter_route(dataset);
         head_object,
@@ -194,6 +205,15 @@ impl ObjectService for AdmittedObjects {
     }
 }
 
+impl ObjectCloning for AdmittedObjects {
+    contracts::delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
+    contracts::delegate_object_cloning!(
+        self, dataset => enter self.enter_route(dataset), "cloning unavailable".into();
+        clone_object,
+        compose_objects,
+    );
+}
+
 impl ObjectPublication for AdmittedObjects {
     contracts::delegate_object_publication!(
         self, dataset => enter self.enter_route(dataset), "publication unavailable".into();
@@ -202,6 +222,7 @@ impl ObjectPublication for AdmittedObjects {
     contracts::delegate_object_publication!(
         self, dataset, key => enter self.enter_route(dataset), check self.check_key(dataset, key), "publication unavailable".into();
         put_object_once,
+        put_composed_once,
     );
 }
 

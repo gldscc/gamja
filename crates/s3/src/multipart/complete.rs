@@ -172,12 +172,20 @@ fn resume_completing(
     // Query before constructing/reading parts: acknowledged results outlive part cleanup and current namespace contents.
     let object = match receiver.lookup_publication(&request).map_err(error)? {
         Some(object) => object,
-        None => receiver
-            .put_object_once(
-                &request,
-                &mut PartsReader::new(state.clone(), id.to_owned(), upload.value.dataset, parts),
-            )
-            .map_err(error)?,
+        None => match try_compose_parts(state, &upload.value, id, &parts, &request, receiver) {
+            Some(result) => result?,
+            None => receiver
+                .put_object_once(
+                    &request,
+                    &mut PartsReader::new(
+                        state.clone(),
+                        id.to_owned(),
+                        upload.value.dataset,
+                        parts,
+                    ),
+                )
+                .map_err(error)?,
+        },
     };
     upload.value.session.metadata = read_meta(&object)?;
     finish(state, upload, signature, object.generation)?;
@@ -282,18 +290,96 @@ fn commit_and_publish(
         .storage
         .publication()
         .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
-    let object = receiver
-        .put_object_once(
-            &request,
-            &mut PartsReader::new(state.clone(), ctx.id, upload.value.dataset, ctx.parts),
-        )
-        .map_err(error)?;
+    let object = match try_compose_parts(
+        state,
+        &upload.value,
+        &ctx.id,
+        &ctx.parts,
+        &request,
+        receiver,
+    ) {
+        Some(result) => result?,
+        None => receiver
+            .put_object_once(
+                &request,
+                &mut PartsReader::new(state.clone(), ctx.id, upload.value.dataset, ctx.parts),
+            )
+            .map_err(error)?,
+    };
     upload.value.session.metadata = read_meta(&object)?;
     finish(state, upload, ctx.signature, object.generation)?;
     Ok((
         upload.value.session.metadata.etag.clone(),
         std::mem::take(&mut upload.value.session.metadata.checksums),
     ))
+}
+
+fn try_compose_parts(
+    state: &crate::server::State,
+    upload: &Upload,
+    id: &str,
+    parts: &[CompletedPart],
+    request: &model::PublicationRequest,
+    receiver: &dyn contracts::ObjectPublication,
+) -> Option<S3Result<model::ObjectInfo>> {
+    if upload.session.checksum_algorithm.is_some() || !upload.session.metadata.checksums.is_empty()
+    {
+        return None;
+    }
+    let parts_svc = state.config.multipart.persistent_state.parts.as_ref();
+    let (Some(storage_clone), Some(parts_clone)) = (state.storage.cloning(), parts_svc.cloning())
+    else {
+        return None;
+    };
+    let domain = storage_clone.domain_id();
+    if domain == [0; 16] || domain != parts_clone.domain_id() {
+        return None;
+    }
+    let mut sources = Vec::with_capacity(parts.len());
+    let mut total_bytes = 0u64;
+    for selected in parts {
+        let Some(number) = selected.part_number else {
+            return Some(Err(s3s::s3_error!(InvalidPart)));
+        };
+        let record = match load_part(state, upload, number) {
+            Ok(Some(r)) => r.value,
+            Ok(None) => return Some(Err(s3s::s3_error!(InvalidPart))),
+            Err(e) => return Some(Err(e)),
+        };
+        if record.dataset != upload.dataset
+            || record.part.number != number
+            || record.part.version != 1
+            || record.part.bytes > state.config.limits.max_object_bytes
+            || selected.e_tag.as_ref().and_then(ETag::as_strong) != Some(record.part.etag.as_str())
+        {
+            return Some(Err(s3s::s3_error!(InvalidPart)));
+        }
+        if let Err(e) = crate::server::safe_id(&record.part.data) {
+            return Some(Err(e));
+        }
+        let object = match parts_svc.head_object(
+            model::DatasetId(record.dataset),
+            &data_key(id, &record.part.data),
+        ) {
+            Ok(o) => o,
+            Err(e) => return Some(Err(error(e))),
+        };
+        if object.size != record.part.bytes
+            || !matches!(object.reference, model::ObjectReference::Blob(_))
+        {
+            return None;
+        }
+        total_bytes = total_bytes.saturating_add(object.size);
+        sources.push(object);
+    }
+    if sources.is_empty() || total_bytes > storage_clone.max_bytes() {
+        return None;
+    }
+    Some(
+        receiver
+            .put_composed_once(request, domain, &sources)
+            .map_err(error),
+    )
 }
 
 fn finish(
@@ -384,7 +470,7 @@ mod tests {
 
     use base64::Engine;
     use bytes::Bytes;
-    use contracts::{ObjectPublication, ObjectService};
+    use contracts::{ObjectCloning, ObjectPublication, ObjectService};
     use md5::{Digest as _, Md5};
     use model::{
         ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
@@ -405,17 +491,23 @@ mod tests {
 
     #[derive(Default)]
     struct CountingObjectStore {
-        objects: Mutex<ObjectMap>,
+        objects: Arc<Mutex<ObjectMap>>,
         publications: Mutex<PublicationMap>,
+        compose_parts: Mutex<Option<Arc<Mutex<ObjectMap>>>>,
         next_op: AtomicU64,
         get_range_calls: AtomicUsize,
         get_range_bytes: AtomicU64,
+        compose_calls: AtomicUsize,
     }
 
     impl CountingObjectStore {
         fn reset_read_counts(&self) {
             self.get_range_calls.store(0, Ordering::SeqCst);
             self.get_range_bytes.store(0, Ordering::SeqCst);
+        }
+
+        fn enable_compose_from(&self, parts: &Self) {
+            *self.compose_parts.lock() = Some(Arc::clone(&parts.objects));
         }
 
         fn insert_object(
@@ -462,7 +554,55 @@ mod tests {
         }
     }
 
+    impl ObjectCloning for CountingObjectStore {
+        fn domain_id(&self) -> [u8; 16] {
+            [7; 16]
+        }
+
+        fn max_bytes(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn clone_object(
+            &self,
+            _domain: [u8; 16],
+            _source: &ObjectInfo,
+            _target: &str,
+            _condition: ObjectCondition,
+            _metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::InvalidArgument("clone_object unused in test".into()))
+        }
+
+        fn compose_objects(
+            &self,
+            _domain: [u8; 16],
+            sources: &[ObjectInfo],
+            target: &str,
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            self.compose_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.compose_parts.lock();
+            let parts_map = guard.as_ref().expect("compose source map").lock();
+            let mut combined = Vec::new();
+            for src in sources {
+                let (_, bytes) = parts_map
+                    .get(&(src.dataset_id.0, src.key.clone()))
+                    .ok_or(Error::NotFound)?;
+                combined.extend_from_slice(bytes);
+            }
+            let dataset = sources[0].dataset_id;
+            let mut cursor = std::io::Cursor::new(combined);
+            self.insert_object(dataset, target, &mut cursor, condition, metadata)
+        }
+    }
+
     impl ObjectService for CountingObjectStore {
+        fn cloning(&self) -> Option<&dyn ObjectCloning> {
+            self.compose_parts.lock().is_some().then_some(self)
+        }
+
         fn publication(&self) -> Option<&dyn ObjectPublication> {
             Some(self)
         }
@@ -596,6 +736,30 @@ mod tests {
                 request.dataset_id,
                 &request.key,
                 input,
+                request.condition,
+                &request.application_metadata,
+            )?;
+            self.publications.lock().insert(
+                (request.dataset_id.0, request.request_id.0),
+                (request.signature, info.clone()),
+            );
+            Ok(info)
+        }
+
+        fn put_composed_once(
+            &self,
+            request: &PublicationRequest,
+            domain: [u8; 16],
+            sources: &[ObjectInfo],
+        ) -> Result<ObjectInfo> {
+            if let Some(existing) = self.lookup_publication(request)? {
+                return Ok(existing);
+            }
+            let info = <Self as ObjectCloning>::compose_objects(
+                self,
+                domain,
+                sources,
+                &request.key,
                 request.condition,
                 &request.application_metadata,
             )?;
@@ -912,5 +1076,90 @@ mod tests {
                 Err(Error::NotFound)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn complete_multi_part_compose_reads_zero_part_bytes_and_concatenates_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(CountingObjectStore::default());
+        let parts = Arc::new(CountingObjectStore::default());
+        storage.enable_compose_from(&parts);
+        parts.enable_compose_from(&parts);
+        let gateway = build_test_gateway(dir.path(), storage.clone(), parts.clone());
+
+        let created = multipart::create(
+            &gateway,
+            s3_req(
+                CreateMultipartUploadInput {
+                    bucket: "bucket".into(),
+                    key: "composed-multi".into(),
+                    ..Default::default()
+                },
+                http::HeaderMap::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        let upload_id = created.output.upload_id.unwrap();
+
+        let part1 = vec![0x1au8; 5 * 1024 * 1024];
+        let part2 = vec![0x2bu8; 32 * 1024 + 123];
+        let mut completed_parts = Vec::with_capacity(2);
+        for (idx, body) in [&part1, &part2].into_iter().enumerate() {
+            let number = (idx + 1) as i32;
+            let uploaded = multipart::upload(
+                &gateway,
+                s3_req(
+                    UploadPartInput {
+                        bucket: "bucket".into(),
+                        key: "composed-multi".into(),
+                        upload_id: upload_id.clone(),
+                        part_number: number,
+                        content_length: Some(body.len() as i64),
+                        body: Some(StreamingBlob::from_bytes(Bytes::copy_from_slice(body))),
+                        ..Default::default()
+                    },
+                    http::HeaderMap::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            completed_parts.push(CompletedPart {
+                part_number: Some(number),
+                e_tag: uploaded.output.e_tag,
+                ..Default::default()
+            });
+        }
+        parts.reset_read_counts();
+
+        let resp = multipart::complete(
+            &gateway,
+            s3_req(
+                CompleteMultipartUploadInput {
+                    bucket: "bucket".into(),
+                    key: "composed-multi".into(),
+                    upload_id,
+                    multipart_upload: Some(CompletedMultipartUpload {
+                        parts: Some(completed_parts),
+                    }),
+                    ..Default::default()
+                },
+                http::HeaderMap::new(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(parts.get_range_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(parts.get_range_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(storage.compose_calls.load(Ordering::SeqCst), 1);
+        assert!(resp.output.e_tag.is_some());
+
+        let info = storage.head_object(DatasetId(1), "composed-multi").unwrap();
+        let mut got = Vec::new();
+        storage.get_range(&info, 0, info.size, &mut got).unwrap();
+        let mut expected = part1;
+        expected.extend_from_slice(&part2);
+        assert_eq!(got, expected);
     }
 }

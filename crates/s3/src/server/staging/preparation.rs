@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use contracts::puts::PreparingPut;
 use s3s::{S3Result, s3_error};
-use std::time::{Duration, Instant};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 // The HTTP/1 transport normally delivers frames within this bound. One
@@ -11,11 +10,9 @@ use tokio::{sync::mpsc, task::JoinHandle};
 pub(super) const FRAME_BYTES: usize = 64 * 1024;
 pub(super) const QUEUE_BYTES: usize = 2 * FRAME_BYTES;
 
-type Prepared = (Box<dyn PreparingPut>, Duration);
-
 struct Task {
     sender: Option<mpsc::Sender<Bytes>>,
-    result: JoinHandle<S3Result<Prepared>>,
+    result: JoinHandle<S3Result<Box<dyn PreparingPut>>>,
 }
 
 impl Drop for Task {
@@ -27,25 +24,17 @@ impl Drop for Task {
 pub(super) struct Preparation {
     inline: Option<Box<dyn PreparingPut>>,
     task: Option<Task>,
+    #[cfg(test)]
     used_task: bool,
-    trace: bool,
-    service: Duration,
-    wait: Duration,
 }
 
 impl Preparation {
-    pub(super) fn new(
-        mut input: Box<dyn PreparingPut>,
-        charge: Option<Box<dyn Send>>,
-        trace: bool,
-    ) -> Self {
+    pub(super) fn new(mut input: Box<dyn PreparingPut>, charge: Option<Box<dyn Send>>) -> Self {
         let mut preparation = Self {
             inline: None,
             task: None,
+            #[cfg(test)]
             used_task: false,
-            trace,
-            service: Duration::ZERO,
-            wait: Duration::ZERO,
         };
         if let Some(charge) = charge {
             let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
@@ -54,17 +43,19 @@ impl Preparation {
                 // The task retains the charge even if the HTTP body is canceled.
                 let _charge = charge;
                 let _request = request;
-                let mut service = Duration::ZERO;
                 while let Some(frame) = receiver.recv().await {
-                    service += feed(&mut *input, &frame, trace)?;
+                    input.feed(&frame).map_err(crate::object::storage_error)?;
                 }
-                Ok((input, service))
+                Ok(input)
             });
             preparation.task = Some(Task {
                 sender: Some(sender),
                 result,
             });
-            preparation.used_task = true;
+            #[cfg(test)]
+            {
+                preparation.used_task = true;
+            }
         } else {
             preparation.inline = Some(input);
         }
@@ -78,64 +69,45 @@ impl Preparation {
         Ok(())
     }
 
-    pub(super) async fn feed(&mut self, bytes: &Bytes) -> S3Result<Duration> {
+    pub(super) async fn feed(&mut self, bytes: &Bytes) -> S3Result<()> {
         if let Some(task) = &self.task {
-            let began = self.trace.then(Instant::now);
             let sender = task
                 .sender
                 .as_ref()
                 .ok_or_else(|| s3_error!(InternalError, "PUT preparation sender missing"))?;
-            let sent = sender.send(bytes.clone()).await;
-            let elapsed = began.map_or(Duration::ZERO, |began| began.elapsed());
-            self.wait += elapsed;
-            if sent.is_err() {
+            if sender.send(bytes.clone()).await.is_err() {
                 self.finish_task().await?;
                 return Err(s3_error!(
                     InternalError,
                     "PUT preparation stopped before EOF"
                 ));
             }
-            return Ok(elapsed);
+            return Ok(());
         }
         let inline = self
             .inline
             .as_deref_mut()
             .ok_or_else(|| s3_error!(InternalError, "inline PUT preparation missing"))?;
-        let elapsed = feed(inline, bytes, self.trace)?;
-        self.service += elapsed;
-        Ok(elapsed)
+        inline.feed(bytes).map_err(crate::object::storage_error)
     }
 
     async fn finish_task(&mut self) -> S3Result<()> {
         if let Some(mut task) = self.task.take() {
             drop(task.sender.take());
-            let began = self.trace.then(Instant::now);
-            let (input, service) = (&mut task.result)
+            let input = (&mut task.result)
                 .await
                 .map_err(|_| s3_error!(InternalError))??;
-            if let Some(began) = began {
-                self.wait += began.elapsed();
-            }
-            self.service += service;
             self.inline = Some(input);
         }
         Ok(())
     }
 
-    pub(super) async fn finish(mut self) -> S3Result<(Prepared, Duration, bool)> {
+    pub(super) async fn finish(mut self) -> S3Result<Box<dyn PreparingPut>> {
         self.finish_task().await?;
-        let inline = self
-            .inline
+        self.inline
             .take()
-            .ok_or_else(|| s3_error!(InternalError, "finished PUT preparation missing"))?;
-        Ok(((inline, self.service), self.wait, self.used_task))
+            .ok_or_else(|| s3_error!(InternalError, "finished PUT preparation missing"))
     }
-}
-
-fn feed(input: &mut dyn PreparingPut, bytes: &[u8], trace: bool) -> S3Result<Duration> {
-    let start = trace.then(Instant::now);
-    input.feed(bytes).map_err(crate::object::storage_error)?;
-    Ok(start.map_or(Duration::ZERO, |start| start.elapsed()))
 }
 
 #[cfg(test)]
@@ -168,7 +140,7 @@ mod tests {
     async fn preparation_preserves_order_on_inline_fallback_and_releases_charge_on_cancel()
     -> S3Result<()> {
         let got = Arc::new(Mutex::new(Vec::new()));
-        let mut p = Preparation::new(Box::new(Input(got.clone())), Some(Box::new(())), false);
+        let mut p = Preparation::new(Box::new(Input(got.clone())), Some(Box::new(())));
         p.feed(&Bytes::from_static(b"first")).await?;
         assert_eq!(
             p.task.as_ref().unwrap().sender.as_ref().unwrap().capacity(),
@@ -178,7 +150,8 @@ mod tests {
         let large = Bytes::from(vec![3; FRAME_BYTES + 1]);
         p.handle_size(large.len()).await?;
         p.feed(&large).await?;
-        assert!(p.finish().await?.2);
+        assert!(p.used_task);
+        p.finish().await?;
         {
             let data = got.lock();
             assert_eq!(
@@ -197,7 +170,6 @@ mod tests {
         let mut p = Preparation::new(
             Box::new(Input(Arc::default())),
             Some(Box::new(Charge(released.clone()))),
-            false,
         );
         p.feed(&Bytes::from_static(b"unverified")).await?;
         assert!(!released.load(Ordering::Acquire));

@@ -284,6 +284,30 @@ impl ObjectCloning for QuotaObjectService {
             cloner.clone_object(domain, source, target, condition, application_metadata)
         })
     }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let first = sources.first().ok_or_else(|| {
+            Error::InvalidArgument("native compose requires at least one source".into())
+        })?;
+        let total_size = sources
+            .iter()
+            .try_fold(0u64, |sum, source| sum.checked_add(source.size))
+            .ok_or_else(|| Error::InvalidArgument("composed object size overflow".into()))?;
+        let cloner = self
+            .inner
+            .cloning()
+            .ok_or_else(|| Error::InvalidArgument("object cloning unavailable".into()))?;
+        self.admit_buffered_and_commit(first.dataset_id, target, total_size, condition, || {
+            cloner.compose_objects(domain, sources, target, condition, application_metadata)
+        })
+    }
 }
 
 impl ObjectPublication for QuotaObjectService {
@@ -291,6 +315,32 @@ impl ObjectPublication for QuotaObjectService {
         self => self.inner, "publication service unavailable".into();
         lookup_publication,
     );
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let pub_svc = self
+            .inner
+            .publication()
+            .ok_or_else(|| Error::InvalidArgument("publication service unavailable".into()))?;
+        if let Some(existing) = pub_svc.lookup_publication(request)? {
+            return Ok(existing);
+        }
+        let total_size = sources
+            .iter()
+            .try_fold(0u64, |sum, source| sum.checked_add(source.size))
+            .ok_or_else(|| Error::InvalidArgument("composed object size overflow".into()))?;
+        self.admit_buffered_and_commit(
+            request.dataset_id,
+            &request.key,
+            total_size,
+            request.condition,
+            || pub_svc.put_composed_once(request, domain, sources),
+        )
+    }
 
     fn put_object_once(
         &self,
@@ -381,6 +431,7 @@ mod tests {
             None,
             volume::Limits::default(),
         )?);
+        let _approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
         let uploads = StateUploadActivity::open(owner.as_ref())?;
         let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
         cfg.datasets.buckets_enabled = true;
@@ -422,7 +473,7 @@ mod tests {
             },
         ])?;
 
-        let raw_objects = owner.user_objects_with_threshold(1024)?;
+        let raw_objects = owner.user_objects();
         let svc: Arc<dyn ObjectService> = quota.wrap_objects(raw_objects);
 
         // Over-quota staged prepare_put rejected upfront before feeding any body bytes.

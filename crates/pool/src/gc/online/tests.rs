@@ -1,4 +1,5 @@
-use super::{compact::TokenBucket, *};
+use super::*;
+use model::BandwidthBucket as TokenBucket;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -65,5 +66,86 @@ fn token_bucket_enforces_bandwidth_ceiling_and_respects_stop() -> Result<()> {
         bucket.acquire(4096, deadline, &stop),
         Err(Error::ResourceExhausted(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_extents() -> Result<()>
+{
+    use crate::{Pool, blob::keys as blob_keys};
+    use contracts::slab::SlabCodec;
+    use model::{DatasetId, OperationId};
+    use volume::Limits;
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("sf34-partial-manifest.img");
+    let limits = Limits {
+        max_write_operations: 20,
+        ..Limits::default()
+    };
+    let pool = Pool::create_image(&img, 128 << 20, limits)?;
+    let blob = pool.blob();
+    let ds = DatasetId(1);
+
+    // Stage and commit a dead 12-block manifest (> max_write_operations / 2 = 10) directly
+    // so `retire_dead_stage_batch` must split deletion across multiple micro-batches.
+    let mut synthetic_ptrs = Vec::new();
+    for i in 0..192u16 {
+        let mut data = vec![((i % 250) + 1) as u8; 512];
+        data[..2].copy_from_slice(&i.to_le_bytes());
+        let ptr = blob.slab().put_chunk(&data)?;
+        assert_ne!(ptr.codec, SlabCodec::Zero);
+        synthetic_ptrs.push(ptr);
+    }
+    let op = OperationId(99_001);
+    let stage = crate::blob::format::Stage {
+        kind: crate::blob::format::StageKind::Committed,
+        merkle_digest: false,
+        epoch: 1,
+        logical: (synthetic_ptrs.len() * 512) as u64,
+        chunks: synthetic_ptrs.len() as u64,
+        hash: model::ChunkId([0x55; 32]),
+        shared: Some(op.into()),
+    };
+    pool.raw_store().transaction(|tx| {
+        tx.put(&blob_keys::stage(ds, op), &stage.encode())?;
+        tx.put(
+            &blob_keys::shared_manifest(ds, op.into()),
+            &crate::blob::format::SharedManifest::from_stage(&stage).encode(),
+        )
+    })?;
+    let mut offset = 0u64;
+    for slice in synthetic_ptrs.chunks(crate::blob::format::MAX_BLOCK_CHUNKS) {
+        pool.raw_store().transaction(|tx| {
+            let gen_num = tx.generation();
+            let encoded = crate::blob::format::Block::encode_extents(gen_num, slice)?;
+            tx.put(&blob_keys::manifest(ds, op, offset), &encoded)
+        })?;
+        offset += slice.iter().map(|p| u64::from(p.raw_len)).sum::<u64>();
+    }
+
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let report = engine.run_once(contracts::agent::OnlineGcRequest {
+        dry_run: false,
+        mark_timeout_ms: 10_000,
+    })?;
+    assert!(report.ran);
+
+    // Every dead manifest block and shared manifest header must be gone (0 orphan leaks!).
+    let snap_after = pool.raw_store().snapshot()?;
+    let m_prefix = blob_keys::kind_prefix(blob_keys::MANIFEST);
+    let scan_m = snap_after.scan_prefix(&m_prefix, None, 16)?;
+    assert!(
+        scan_m.entries.is_empty(),
+        "expected 0 leaked ManifestBlock rows after multi-batch prune, found {}",
+        scan_m.entries.len()
+    );
+    let s_prefix = blob_keys::kind_prefix(blob_keys::SHARED_MANIFEST);
+    let scan_s = snap_after.scan_prefix(&s_prefix, None, 16)?;
+    assert!(
+        scan_s.entries.is_empty(),
+        "expected 0 leaked SharedManifest rows"
+    );
+    assert_eq!(blob.stats()?.unique_chunks, 0);
     Ok(())
 }

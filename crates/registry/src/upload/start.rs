@@ -38,6 +38,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
             expires: storage::now() + state.config.upload_ttl.as_secs(),
             digest: None,
             cleanup: 0,
+            sha256_state: Some(Sha256Checkpoint::new()),
         };
         counters.uploads += 1;
         let changes = [

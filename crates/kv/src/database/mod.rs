@@ -1,17 +1,30 @@
-use crate::{Key, Result, TableDefinition, Value, encoding};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-use volume::budget::WriteCost;
+use crate::{Result, encoding, encoding::Registry};
+use model::CachePadded;
+use std::{collections::HashMap, sync::Arc};
+
+pub(crate) const WRITE_SHARDS: usize = 64;
+
+pub(crate) struct CachedTable {
+    pub(crate) registry_key: Arc<Vec<u8>>,
+    pub(crate) prefix: Arc<Vec<u8>>,
+    pub(crate) schema: Registry,
+    pub(crate) verified_cow_gen: u64,
+}
 
 pub struct Database {
     pub(crate) store: Arc<volume::Store>,
     pub(crate) namespace: Vec<u8>,
-    // Deliberate fail-closed panic fence for per-Database write serialization.
+    // Deliberate fail-closed panic fences for exclusive CoW vs sharded WAL serialization.
     #[allow(clippy::disallowed_types)]
-    pub(crate) write_lock: Arc<std::sync::Mutex<()>>,
-    pub(crate) write_epoch: Arc<AtomicU64>,
+    // Deliberate fail-closed std::sync lock fence for exclusive CoW.
+    pub(crate) exclusive_lock: Arc<std::sync::RwLock<()>>,
+    #[allow(clippy::disallowed_types)] // Per-shard write locks inside fail-closed WAL fence.
+    pub(crate) write_shards: Arc<[CachePadded<std::sync::Mutex<()>>; WRITE_SHARDS]>,
+    #[allow(clippy::disallowed_types)] // Serializes registry metadata table commits fail-closed.
+    pub(crate) registry_commit_lock: Arc<std::sync::Mutex<()>>,
+    #[allow(clippy::disallowed_types)]
+    // Bounded cache of verified table schemas keyed by table name.
+    pub(crate) table_schemas: Arc<std::sync::RwLock<HashMap<String, CachedTable>>>,
 }
 
 impl Database {
@@ -20,76 +33,25 @@ impl Database {
         crate::encoding::namespace(namespace)
     }
 
-    /// Budget for one lookup from a typed write transaction and its first table open.
-    pub fn native_lookup_cost<K: Key + 'static, V: Value + 'static>(
-        &self,
-        table: TableDefinition<'_, K, V>,
-        key_bytes: usize,
-    ) -> Result<(WriteCost, WriteCost)> {
-        let (registry, registry_value, key) = self.native_key_sizes(table, key_bytes)?;
-        Ok((
-            WriteCost {
-                operations: 2,
-                bytes: 2 * registry + registry_value,
-            },
-            WriteCost {
-                operations: 1,
-                bytes: key,
-            },
-        ))
-    }
-
-    /// Upper bound for one explicit lookup followed by a raw table insert.
-    /// The registry allowance is charged once per table in a transaction.
-    pub fn native_checked_insert_cost<K: Key + 'static, V: Value + 'static>(
-        &self,
-        table: TableDefinition<'_, K, V>,
-        key_bytes: usize,
-        value_bytes: usize,
-    ) -> Result<(WriteCost, WriteCost)> {
-        let (registry, registry_value, key) = self.native_key_sizes(table, key_bytes)?;
-        // One registry lookup, possibly a creation write, and the final row count.
-        let registry = WriteCost {
-            operations: 3,
-            bytes: 3 * registry + 2 * registry_value,
-        };
-        // The caller reads the row once, then insert reads its previous value and writes.
-        let row = WriteCost {
-            operations: 3,
-            bytes: 3 * key + value_bytes,
-        };
-        Ok((registry, row))
-    }
-
-    fn native_key_sizes<K: Key + 'static, V: Value + 'static>(
-        &self,
-        table: TableDefinition<'_, K, V>,
-        key_bytes: usize,
-    ) -> Result<(usize, usize, usize)> {
-        let name = table.name();
-        let registry = encoding::table_prefix(&self.namespace, name, true)?.len();
-        let registry_value = encoding::Registry::new::<K, V>()?.encode()?.len();
-        let key = encoding::table_prefix(&self.namespace, name, false)?.len() + key_bytes;
-        Ok((registry, registry_value, key))
-    }
-
     pub fn raw_store(&self) -> Arc<volume::Store> {
         self.store.clone()
-    }
-
-    /// Monotonic count of committed write transactions on this `Database`.
-    pub fn write_epoch(&self) -> u64 {
-        self.write_epoch.load(Ordering::Acquire)
     }
 
     pub fn raw(store: Arc<volume::Store>, namespace: &[u8]) -> Result<Self> {
         Ok(Self {
             store,
             namespace: encoding::namespace(namespace)?,
-            // Deliberate fail-closed panic fence for per-Database write serialization.
-            #[allow(clippy::disallowed_types)]
-            write_lock: Arc::new(std::sync::Mutex::new(())),
-            write_epoch: Arc::new(AtomicU64::new(0)),
+            // Deliberate fail-closed panic fences matching `Database` write serialization.
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed std::sync lock fence for exclusive CoW.
+            exclusive_lock: Arc::new(std::sync::RwLock::new(())),
+            #[allow(clippy::disallowed_types)] // Per-shard write locks inside fail-closed WAL fence.
+            write_shards: Arc::new(std::array::from_fn(|_| {
+                CachePadded::new(std::sync::Mutex::new(()))
+            })),
+            #[allow(clippy::disallowed_types)] // Serializes registry metadata table commits fail-closed.
+            registry_commit_lock: Arc::new(std::sync::Mutex::new(())),
+            #[allow(clippy::disallowed_types)] // Bounded cache of verified table schemas keyed by table name.
+            table_schemas: Arc::new(std::sync::RwLock::new(HashMap::new())),
         })
     }
 }

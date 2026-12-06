@@ -104,7 +104,6 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "smallObjectThresholdBytes": { "type": "integer", "minimum": 0, "maximum": 1048576 },
             "coordinatedIo": { "type": "boolean" },
             "journalWaitMs": { "type": "integer", "minimum": 0, "maximum": 2000 }
           }

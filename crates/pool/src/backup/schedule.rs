@@ -49,7 +49,6 @@ impl SnapshotSchedulePolicy {
 pub struct ScheduleEvaluation {
     pub due: bool,
     pub next_due_at_ms: u64,
-    pub overdue_ms: u64,
     pub retain_ids: Vec<String>,
     pub prune_ids: Vec<String>,
 }
@@ -129,16 +128,10 @@ impl SnapshotScheduleEvaluator {
             .map(|s| s.created_at_ms)
             .max();
         let (due, next_due_at_ms) = Self::is_due(policy, last_ts, now_ms)?;
-        let overdue_ms = if due {
-            now_ms.saturating_sub(next_due_at_ms)
-        } else {
-            0
-        };
         let (retain_ids, prune_ids) = Self::plan_retention(policy, snapshots, now_ms)?;
         Ok(ScheduleEvaluation {
             due,
             next_due_at_ms,
-            overdue_ms,
             retain_ids,
             prune_ids,
         })

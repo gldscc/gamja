@@ -16,14 +16,16 @@ pub(super) struct DryRunParams<'a> {
     pub(super) tier: AdaptiveThresholdTier,
     pub(super) disk_usage_pct: u8,
     pub(super) threshold_pct: u8,
-    pub(super) candidate_count: usize,
 }
 
 #[derive(Default)]
 pub(super) struct CompactionSummary {
     pub(super) compacted_chunks: u64,
     pub(super) compacted_bytes: u64,
-    pub(super) pruned_locators: u64,
+    pub(super) relocated_extents: u64,
+    pub(super) slab_reclaimed_bytes: u64,
+    pub(super) pruned_manifest_blocks: u64,
+    pub(super) released_slab_extents: u64,
     pub(super) cas_skipped: u64,
 }
 

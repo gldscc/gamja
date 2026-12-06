@@ -12,18 +12,15 @@ use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
 use gateway_kit::{
-    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
-    start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    remaining_drain, start_gateway_metrics,
 };
-use model::{Error, Result};
+use model::Result;
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -61,23 +58,19 @@ impl TableGatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let controller = bootstrap_handle.controller().cloned();
 
-        let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
-        let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
-        let authz_resource_state =
-            Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
         let mut auth_cfg = config.auth.to_auth_config()?;
-        auth_cfg.ports.authz_state = Some(authz_state);
-        auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let authority = auth::Authority::new(identity_state, auth_cfg).await?;
-        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
-            model::time::now_ms(),
-            config
-                .authz
-                .security_max_staleness_secs
-                .saturating_mul(1_000),
-        ));
+        let (authority, sync_tracker) = open_gateway_authority(
+            &pool,
+            config.authz.security_max_staleness_secs,
+            |states| async move {
+                auth_cfg.ports.authz_state = Some(states.authz_state);
+                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
+                auth::Authority::new(states.identity_state, auth_cfg).await
+            },
+        )
+        .await?;
 
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(
             pool.clone(),
@@ -207,49 +200,25 @@ impl TableGatewayNode {
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
-        let deadline = Instant::now() + self.drain_timeout;
-        let mut failure = None;
-
-        self.ready.store(false, Ordering::Release);
-        if let Some(metrics) = &self.metrics {
-            metrics.set_ready(false);
-        }
-        let _ = self.stop.send(true);
-        if let Some(mut sync_task) = self.sync_task.take()
-            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
-                .await
-                .is_err()
-        {
-            sync_task.abort();
-            let _ = sync_task.await;
-        }
-
-        if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(remaining_drain(deadline), &mut task).await {
-                Ok(Ok(res)) => capture_error(&mut failure, res),
-                Ok(Err(_)) => capture_error(
-                    &mut failure,
-                    Err(Error::ResourceExhausted(
-                        "Table HTTP listener task panicked".into(),
-                    )),
-                ),
-                Err(_) => {
-                    task.abort();
-                    let _ = task.await;
-                    capture_error(
-                        &mut failure,
-                        Err(Error::ResourceExhausted(
-                            "Table HTTP listener exceeded drain deadline".into(),
-                        )),
-                    );
+        let auth = self.authority.take();
+        drain_async_gateway(
+            GatewayDrainSpec {
+                drain_timeout: self.drain_timeout,
+                ready: self.ready,
+                metrics: self.metrics.take(),
+                stop: self.stop,
+                sync_task: self.sync_task.take(),
+                listener_task: self.task.take(),
+                listener_label: "Table HTTP listener",
+                bootstrap: self.bootstrap.take(),
+            },
+            |deadline| async move {
+                if let Some(auth) = auth {
+                    auth.quiesce(remaining_drain(deadline)).await?;
                 }
-            }
-        }
-        if let Some(auth) = self.authority.take() {
-            capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
-            drop(auth);
-        }
-        shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
-        failure.map_or(Ok(()), Err)
+                Ok(())
+            },
+        )
+        .await
     }
 }

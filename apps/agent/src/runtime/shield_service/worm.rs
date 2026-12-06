@@ -6,18 +6,18 @@ use contracts::{
     MAX_OBJECT_BATCH,
     security_shield::{MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, validate_path_safe_id},
 };
-use model::{Error, ObjectReference, PreparedReceipt, Result, time::now_ms};
+use model::{Error, Result, time::now_ms};
 use pool::{
-    BackupObjectInput, SealWormSnapshotReq, WormLockStore, quota_ilm::is_internal_system_key,
+    SealWormSnapshotReq, WormLockStore, WormObjectInput, quota_ilm::is_internal_system_key,
 };
 use transport::{RestoreWormRequest, SealWormRequest};
 
-const MAX_WORM_SEAL_OBJECTS: usize = 4096;
-const MAX_WORM_SEAL_BYTES: u64 = 32 * 1024 * 1024;
-
 impl ShieldStateHandler {
     fn worm_store(&self) -> WormLockStore {
-        WormLockStore::new(self.runtime.blob().store().clone())
+        WormLockStore::with_slab(
+            self.runtime.blob().store().clone(),
+            std::sync::Arc::clone(self.runtime.blob().slab()),
+        )
     }
 
     pub(super) fn handle_worm_seal(&self, bytes: &[u8]) -> Result<()> {
@@ -45,7 +45,8 @@ impl ShieldStateHandler {
             .sealed_by
             .clone()
             .unwrap_or_else(|| DEFAULT_AGENT_PRINCIPAL.to_owned());
-        let (objects, pinned_receipts) = self.collect_scope_objects(&req.target.scope)?;
+        let (objects, pinned_receipts) =
+            self.collect_scope_objects(&self.worm_store(), &req.target.scope)?;
         let seal_req = SealWormSnapshotReq {
             lock_id,
             target: req.target,
@@ -87,8 +88,9 @@ impl ShieldStateHandler {
 
     fn collect_scope_objects(
         &self,
+        worm: &WormLockStore,
         scope: &str,
-    ) -> Result<(Vec<BackupObjectInput>, Vec<PreparedReceipt>)> {
+    ) -> Result<(Vec<WormObjectInput>, Vec<model::PreparedReceipt>)> {
         let Some(objects_svc) = self.runtime.objects() else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -97,9 +99,9 @@ impl ShieldStateHandler {
         if targets.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
+        let snap = worm.snapshot()?;
         let mut objects = Vec::new();
         let mut pinned_receipts = Vec::new();
-        let mut total_bytes = 0u64;
 
         for target in targets {
             let mut after: Option<String> = None;
@@ -121,28 +123,11 @@ impl ShieldStateHandler {
                     if is_internal_system_key(obj.key.as_bytes()) {
                         continue;
                     }
-                    if let ObjectReference::Blob(ref receipt) = obj.reference {
+                    let captured = worm.capture_object_input(&snap, objects_svc.as_ref(), obj)?;
+                    if let Some(ref receipt) = captured.receipt {
                         pinned_receipts.push(receipt.clone());
                     }
-                    if objects.len() >= MAX_WORM_SEAL_OBJECTS
-                        || total_bytes.saturating_add(obj.size) > MAX_WORM_SEAL_BYTES
-                    {
-                        continue;
-                    }
-                    let mut payload = Vec::with_capacity(obj.size as usize);
-                    match objects_svc.get_range(obj, 0, obj.size, &mut payload) {
-                        Ok(()) => {
-                            total_bytes = total_bytes.saturating_add(payload.len() as u64);
-                            objects.push(BackupObjectInput {
-                                dataset_id: obj.dataset_id.0,
-                                key: obj.key.clone(),
-                                generation: obj.generation,
-                                payload,
-                            });
-                        }
-                        Err(Error::NotFound) => continue,
-                        Err(err) => return Err(err),
-                    }
+                    objects.push(captured);
                 }
                 after = page.next_cursor;
                 if after.is_none() {

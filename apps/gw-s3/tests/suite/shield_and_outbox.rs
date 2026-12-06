@@ -1,4 +1,5 @@
 use super::*;
+use crate::outbox::{EVENT_OBJECT_DELETE, EVENT_OBJECT_PUT};
 use contracts::{
     auto_rag::{AutoRagEventKind, AutoRagObjectEvent},
     events::EventSeverity,
@@ -6,7 +7,6 @@ use contracts::{
         QuarantinedPrincipal, RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldPolicy,
     },
 };
-use gamja_gw_s3::outbox::{EVENT_OBJECT_DELETE, EVENT_OBJECT_PUT};
 use std::time::Instant;
 
 fn rnd(len: usize, mut s: u64) -> Vec<u8> {

@@ -107,7 +107,7 @@ pub fn handle_target_compact_vectors(
     }))
 }
 
-struct DensePlan;
+pub(crate) struct DensePlan;
 
 impl QueryPlan for DensePlan {
     type Req = VectorQueryReq;
@@ -221,22 +221,6 @@ impl QueryPlan for DensePlan {
             })
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn execute_vector_query_with_stats(
-    req: &VectorQueryReq,
-    schema: &TableSchema,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-) -> Result<(VectorQueryResp, PushdownStats), DynamoError> {
-    VectorSearchPipeline::<DensePlan>::execute_with_stats(
-        req,
-        req.partition_key.as_ref(),
-        schema,
-        executor,
-        vector_backend,
-    )
 }
 
 fn merge_partition_vector_hits(

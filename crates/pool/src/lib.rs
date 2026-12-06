@@ -68,8 +68,7 @@ pub trait PoolStorageAccess: Send + Sync {
         op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> model::Result<()>,
     ) -> model::Result<()>;
 
-    /// Borrow the underlying `volume::Store` handle when a collaborator such as
-    /// [`replication::ErasureReader`] requires direct store access.
+    /// Borrow the underlying `volume::Store` handle when a collaborator requires direct store access.
     fn raw_volume_store(&self) -> Arc<volume::Store>;
 
     /// Bounded batch size for background checkpoint and rollup write transactions.
@@ -207,10 +206,9 @@ pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
     RestoredObject, RestoredSnapshot, RestoredWormSnapshot, ScheduleEvaluation,
     SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
-    WormLockStore,
+    WormLockStore, WormObjectInput,
 };
 pub use microstore::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard};
-pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
 pub use objects::journal::approval as object_approval;
 pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;

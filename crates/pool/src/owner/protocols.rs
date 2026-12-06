@@ -20,31 +20,9 @@ impl Pool {
         crate::block::NativeBlockShard::new(Arc::clone(&self.store), shard)
     }
 
-    /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication by default.
+    /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
         Arc::clone(&self.default_user_objects)
-    }
-
-    /// Embedded-only threshold: 0 keeps the generic durable streaming path; at most 1 MiB.
-    pub fn user_objects_with_threshold(
-        &self,
-        threshold: usize,
-    ) -> Result<Arc<dyn contracts::ObjectService>> {
-        match threshold {
-            0 => Ok(Arc::clone(&self.zero_threshold_user_objects)),
-            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES => {
-                Ok(Arc::clone(&self.default_user_objects))
-            }
-            _ if threshold > crate::blob::MAX_SMALL_BYTES => Err(Error::InvalidArgument(
-                "small-object threshold exceeds native 1 MiB encoding bound".into(),
-            )),
-            _ => Ok(Self::build_user_service(
-                &self.objects,
-                &self.metadata,
-                &self.blob,
-                threshold,
-            )),
-        }
     }
 
     pub(super) fn build_user_service(
@@ -53,17 +31,13 @@ impl Pool {
         blob: &Arc<NativeBlob>,
         threshold: usize,
     ) -> Arc<dyn contracts::ObjectService> {
-        let service: Arc<dyn contracts::ObjectService> = if threshold == 0 {
-            Arc::clone(objects) as Arc<dyn contracts::ObjectService>
-        } else {
+        let service: Arc<dyn contracts::ObjectService> =
             Arc::new(crate::objects::SmallObjects::new(
                 Arc::clone(objects),
                 Arc::clone(metadata),
                 Arc::clone(blob),
                 threshold,
-                true,
-            ))
-        };
+            ));
         Arc::new(crate::protocol::UserObjects(service))
     }
 
@@ -110,7 +84,10 @@ impl Pool {
     }
 
     pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {
-        crate::backup::WormLockStore::new(Arc::clone(&self.store))
+        crate::backup::WormLockStore::with_slab(
+            Arc::clone(&self.store),
+            Arc::clone(self.blob.slab()),
+        )
     }
 
     /// Read the registration without opening or initializing a Files dataset.

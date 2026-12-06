@@ -85,10 +85,6 @@ impl Owner {
         self.0.user_objects()
     }
 
-    pub fn user_objects_with_threshold(&self, threshold: usize) -> Result<Arc<dyn ObjectService>> {
-        self.0.user_objects_with_threshold(threshold)
-    }
-
     pub fn protocol_objects(&self, scope: &str) -> Result<Arc<dyn ObjectService>> {
         self.pool().protocol_objects(scope)
     }

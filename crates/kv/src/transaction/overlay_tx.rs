@@ -44,7 +44,9 @@ impl ScanBatch {
 
 /// Bounded local write overlay committed atomically via `OverlayWriteGuard::commit_kv_ops`.
 pub(crate) struct OverlayWriter<'db> {
-    snapshot: Snapshot,
+    snapshot: Option<Snapshot>,
+    store_id: [u8; 16],
+    snapshot_generation: u64,
     overlay_guard: OverlayWriteGuard<'db>,
     staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     operations: usize,
@@ -59,8 +61,12 @@ impl<'db> OverlayWriter<'db> {
         let limits = store.limits();
         let write_limit = limits.write_limit();
         let max_result_bytes = limits.max_result_bytes;
+        let store_id = snapshot.id();
+        let snapshot_generation = snapshot.generation();
         Self {
-            snapshot,
+            snapshot: Some(snapshot),
+            store_id,
+            snapshot_generation,
             overlay_guard,
             staged: BTreeMap::new(),
             operations: 0,
@@ -69,6 +75,26 @@ impl<'db> OverlayWriter<'db> {
             max_result_bytes,
             failed: false,
         }
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.store_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    /// Drop the pinned `Snapshot` read view before committing WAL operations or refreshing
+    /// registry metadata under `registry_commit_lock` so single-view stores never double-count.
+    pub fn release_snapshot(&mut self) {
+        self.snapshot.take();
+    }
+
+    fn snapshot_ref(&self) -> Result<&Snapshot> {
+        self.snapshot
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("overlay read view already released".into()))
     }
 
     pub fn write_cost(&self) -> WriteCost {
@@ -83,7 +109,7 @@ impl<'db> OverlayWriter<'db> {
     }
 
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
-        self.snapshot.retain_bytes(bytes)
+        self.snapshot_ref()?.retain_bytes(bytes)
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
@@ -91,10 +117,11 @@ impl<'db> OverlayWriter<'db> {
             if key.len() > tree::MAX_KEY_BYTES {
                 return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
             }
+            let snap = writer.snapshot_ref()?;
             match writer.staged.get(key) {
-                Some(Some(value)) => Ok(Some(writer.snapshot.retain_bytes(value)?)),
+                Some(Some(value)) => Ok(Some(snap.retain_bytes(value)?)),
                 Some(None) => Ok(None),
-                None => writer.snapshot.get(key),
+                None => snap.get(key),
             }
         })
     }
@@ -122,10 +149,11 @@ impl<'db> OverlayWriter<'db> {
     pub fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
         self.run(cursor.len(), |writer| {
             if writer.staged.is_empty() {
+                let snap = writer.snapshot_ref()?;
                 let scan = if reverse {
-                    writer.snapshot.scan_reverse(Some(cursor), limit)?
+                    snap.scan_reverse(Some(cursor), limit)?
                 } else {
-                    writer.snapshot.scan(Some(cursor), limit)?
+                    snap.scan(Some(cursor), limit)?
                 };
                 return Ok(ScanBatch::Volume(Arc::new(scan)));
             }
@@ -205,9 +233,9 @@ impl<'db> OverlayWriter<'db> {
                 "invalid overlay scan bound/limit".into(),
             ));
         }
+        let snap = self.snapshot_ref()?;
         let mut staged_iter = StagedLiveIter::new(&self.staged, cursor, reverse);
-        let mut snap_cursor =
-            SnapshotCursor::new(&self.snapshot, &self.staged, cursor, reverse, limit);
+        let mut snap_cursor = SnapshotCursor::new(snap, &self.staged, cursor, reverse, limit);
         let mut staged_next = staged_iter.next();
         let mut snap_next = snap_cursor.next_entry()?;
         let mut entries = Vec::with_capacity(limit);
@@ -256,7 +284,7 @@ impl<'db> OverlayWriter<'db> {
 
         let has_more = entries.len() == limit && (staged_next.is_some() || snap_next.is_some());
         let lease = self
-            .snapshot
+            .snapshot_ref()?
             .reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
         Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
             entries,

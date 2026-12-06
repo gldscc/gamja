@@ -1,39 +1,8 @@
-//! Phase 1 online candidate segment selection and Phase 3 reachability verification.
+//! Phase 3 closed-segment reachability verification.
 
-use crate::gc::{mark::OnlineMarks, trace::max_pinned_generation};
+use crate::gc::trace::max_pinned_generation;
 use model::Result;
 use volume::{SegmentRef, Snapshot, tree::Tree};
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct CandidateSegment {
-    pub(super) segment: SegmentRef,
-}
-
-pub(super) struct CandidateSelectRequest<'a> {
-    pub(super) threshold_pct: u8,
-    pub(super) limit: usize,
-    pub(super) check: &'a dyn Fn() -> Result<()>,
-}
-
-/// Select up to `limit` closed payload segments strictly below `threshold_pct` live ratio,
-/// ranked lowest live ratio first in bounded `O(limit)` memory.
-pub(super) fn select_candidates(
-    source: &Snapshot,
-    _marks: &mut OnlineMarks,
-    req: CandidateSelectRequest<'_>,
-) -> Result<Vec<CandidateSegment>> {
-    let CandidateSelectRequest {
-        threshold_pct,
-        limit,
-        check,
-    } = req;
-    check()?;
-    if threshold_pct == 0 || limit == 0 {
-        return Ok(Vec::new());
-    }
-    let _ = max_pinned_generation(source)?;
-    Ok(Vec::new())
-}
 
 /// Verify remaining closed segments against a fresh snapshot before Phase 3 retirement.
 pub(super) fn find_unreachable_segments(

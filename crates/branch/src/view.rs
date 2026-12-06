@@ -350,12 +350,29 @@ impl<'a> BranchView<'a> {
         )?))
     }
 
+    /// Point lookup across ancestor overlays, falling back to `as_of_gen`.
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        match self {
+            Self::MainFast(snap) => Ok(snap.get(key)?.map(Bytes::from_owner)),
+            Self::Overlay(view) => view.get_bytes(key),
+        }
+    }
+
+    /// Zero-copy point lookup passing the resolved value slice directly to `visit`.
+    pub fn get_with<T>(
+        &self,
+        key: &[u8],
+        visit: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self {
+            Self::MainFast(snap) => snap.get_with(key, visit),
+            Self::Overlay(view) => view.get_with(key, visit),
+        }
+    }
+
     /// Point lookup across fast path or branch overlay + time-travel base.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self {
-            Self::MainFast(snap) => snap.get_with(key, |bytes| Ok(bytes.to_vec())),
-            Self::Overlay(view) => view.get(key),
-        }
+        Ok(self.get_bytes(key)?.map(|b| b.to_vec()))
     }
 
     /// Prefix scan across fast path or merged branch overlay + time-travel base.
@@ -433,13 +450,28 @@ impl OverlayView {
         &self.resolved.chain
     }
 
+    /// Read `key` through the bounded parent overlay chain as zero-copy [`Bytes`].
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let snap = self.store.snapshot()?;
+        self.resolved
+            .get_key_with_base(&snap, self.base_snapshot.as_deref(), key)
+    }
+
+    /// Zero-copy point lookup passing the resolved value slice directly to `visit`.
+    pub fn get_with<T>(
+        &self,
+        key: &[u8],
+        visit: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self.get_bytes(key)? {
+            Some(bytes) => Ok(Some(visit(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Read `key` through the bounded parent overlay chain, falling back to `as_of_generation`.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let snap = self.store.snapshot()?;
-        Ok(self
-            .resolved
-            .get_key_with_base(&snap, self.base_snapshot.as_deref(), key)?
-            .map(|b| b.to_vec()))
+        Ok(self.get_bytes(key)?.map(|b| b.to_vec()))
     }
 
     /// Merged prefix scan combining parent overlay chain + historical/base snapshot.

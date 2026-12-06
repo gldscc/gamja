@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 //! Sealed magic-prefixed binary codecs (`WML1`, `WMS1`, `WMO1`), validation,
-//! and BLAKE3 verification helpers for immutable WORM snapshots.
+//! and zero-copy `ExtentPtr` manifest encoding for immutable WORM snapshots.
 
 mod decode;
 mod encode;
 
 pub(super) use decode::{
-    decode_worm_lock, decode_worm_object_entry, decode_worm_snapshot_header,
-    verify_and_assemble_object,
+    assemble_and_verify_payload, decode_worm_lock, decode_worm_object_entry,
+    decode_worm_snapshot_header, resolve_entry_extents,
 };
 pub(super) use encode::{
     append_manifest_and_pin_writes, build_and_validate_lock_record, encode_worm_lock,
@@ -16,22 +16,22 @@ pub(super) use encode::{
 #[cfg(test)]
 use encode::{encode_worm_object_entry, encode_worm_snapshot_header};
 
-use model::binary::Magic;
+use contracts::slab::ExtentPtr;
+use model::{PreparedReceipt, binary::Magic};
 
-pub(super) const WORM_BLOCK_BYTES: usize = 32 * 1024;
 pub(super) const WORM_LOCK_MAGIC: &[u8; 4] = &Magic::PoolWormLock.as_4();
 pub(super) const WORM_LOCK_VERSION: u16 = 1;
 pub(super) const WORM_SNAP_MAGIC: &[u8; 4] = &Magic::PoolWormSnapshot.as_4();
 pub(super) const WORM_SNAP_VERSION: u16 = 1;
 pub(super) const WORM_OBJ_MAGIC: &[u8; 4] = &Magic::PoolWormObject.as_4();
-pub(super) const WORM_OBJ_VERSION: u16 = 1;
+pub(super) const WORM_OBJ_VERSION: u16 = 2;
 
 const MAX_WORM_LOCK_BYTES: usize = 16 * 1024;
 const MAX_WORM_SNAP_HEADER_BYTES: usize = 4 * 1024;
 const MAX_WORM_OBJ_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORM_BRANCH_ID_BYTES: usize = 256;
 const MAX_WORM_OBJECT_KEY_BYTES: usize = 4096;
-const MAX_WORM_OBJECT_EXTENTS: usize = 65_536;
+pub(super) const MAX_INLINE_WORM_EXTENTS: usize = 16_384;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WormSnapshotHeader {
@@ -44,20 +44,33 @@ pub(super) struct WormSnapshotHeader {
 
 impl WormSnapshotHeader {
     pub(super) fn manifest_blake3_hex(&self) -> String {
-        blake3::Hash::from_bytes(self.manifest_blake3)
-            .to_hex()
-            .to_string()
+        model::hex::encode(&self.manifest_blake3)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WormObjectEntry {
+    pub(super) dataset_id: u64,
+    pub(super) key: String,
+    pub(super) generation: u64,
+    pub(super) total_bytes: u64,
+    pub(super) content_blake3: [u8; 32],
+    pub(super) receipt: Option<PreparedReceipt>,
+    pub(super) application_metadata: Vec<u8>,
+    pub(super) extents_via_receipt: bool,
+    pub(super) extents: Vec<ExtentPtr>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{BackupObjectEntry, BlockExtent};
-    use contracts::security_shield::{WormLockRecord, WormLockTarget};
+    use contracts::{
+        security_shield::{WormLockRecord, WormLockTarget},
+        slab::{ContentId, SlabCodec, SlabId},
+    };
     use model::{
-        Error, Result,
-        binary::{BLAKE3_TRAILER_LEN, BinaryWriter, Endian, seal_blake3_frame},
+        ChunkId, DatasetId, Error, OperationId, Result,
+        binary::{BLAKE3_TRAILER_LEN, seal_blake3_frame},
     };
 
     fn sample_lock(branch_id: Option<&str>) -> WormLockRecord {
@@ -123,54 +136,45 @@ mod tests {
             Err(Error::Corruption(_))
         ));
 
-        let content_digest = blake3::hash(b"object-body");
-        let blk0_digest = blake3::hash(b"blk-0");
-        let blk1_digest = blake3::hash(b"blk-1");
-        let entry = BackupObjectEntry {
+        let content_digest = *blake3::hash(b"object-body").as_bytes();
+        let receipt = PreparedReceipt {
+            dataset_id: DatasetId(7),
+            operation_id: OperationId(55),
+            content_hash: ChunkId(content_digest),
+            logical_bytes: 65_536,
+        };
+        let entry = WormObjectEntry {
             dataset_id: 7,
             key: "ledger/2026.csv".into(),
             generation: 11,
             total_bytes: 65_536,
-            content_blake3_hex: content_digest.to_hex().to_string(),
+            content_blake3: content_digest,
+            receipt: Some(receipt),
+            application_metadata: b"content-type:text/csv".to_vec(),
+            extents_via_receipt: false,
             extents: vec![
-                BlockExtent {
-                    offset: 0,
-                    len: 32_768,
-                    blake3_hex: blk0_digest.to_hex().to_string(),
+                ExtentPtr {
+                    content_id: ContentId(*blake3::hash(b"blk-0").as_bytes()),
+                    slab_id: SlabId(1),
+                    byte_offset: 0,
+                    stored_len: 16_384,
+                    raw_len: 32_768,
+                    codec: SlabCodec::Zstd,
+                    delta_base: None,
                 },
-                BlockExtent {
-                    offset: 32_768,
-                    len: 32_768,
-                    blake3_hex: blk1_digest.to_hex().to_string(),
+                ExtentPtr {
+                    content_id: ContentId(*blake3::hash(b"blk-1").as_bytes()),
+                    slab_id: SlabId(1),
+                    byte_offset: 16_384,
+                    stored_len: 16_384,
+                    raw_len: 32_768,
+                    codec: SlabCodec::Zstd,
+                    delta_base: None,
                 },
             ],
         };
         let obj_bytes = encode_worm_object_entry(&entry)?;
         assert_eq!(&obj_bytes[..4], WORM_OBJ_MAGIC);
-        // Verify exact Stage 3 WMO1 binary wire layout (magic + v1 + raw 32-byte digests + trailer).
-        let mut expected_body = BinaryWriter::with_capacity(160);
-        expected_body.write_u16_le(WORM_OBJ_VERSION);
-        expected_body.write_u64_le(7);
-        expected_body.write_str_u16(
-            "ledger/2026.csv",
-            MAX_WORM_OBJECT_KEY_BYTES,
-            "key",
-            Endian::Little,
-        )?;
-        expected_body.write_u64_le(11);
-        expected_body.write_u64_le(65_536);
-        expected_body.write_bytes(content_digest.as_bytes());
-        expected_body.write_u32_le(2);
-        expected_body.write_u64_le(0);
-        expected_body.write_u32_le(32_768);
-        expected_body.write_bytes(blk0_digest.as_bytes());
-        expected_body.write_u64_le(32_768);
-        expected_body.write_u32_le(32_768);
-        expected_body.write_bytes(blk1_digest.as_bytes());
-        assert_eq!(
-            obj_bytes,
-            seal_blake3_frame(WORM_OBJ_MAGIC, &expected_body.into_bytes())
-        );
         model::binary::assert_sealed_codec_contract(
             &entry,
             Magic::PoolWormObject,
