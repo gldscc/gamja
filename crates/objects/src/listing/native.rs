@@ -192,7 +192,18 @@ fn open_frame<M: NamespacePort, B: BlobPort>(
         exhausted: false,
     };
     // Inclusive raw seek would skip directories whose short name is below the
-    // bound but whose virtual name plus slash is above it.
+    // bound but whose virtual name plus slash is above it. Skip char probes when
+    // the directory inode tracks zero child subdirectories (`SF-87`).
+    let has_probes = start
+        .char_indices()
+        .skip(1)
+        .any(|(end, next)| next < '/' && valid_name(&start[..end]));
+    if !has_probes {
+        return Ok(Some(frame));
+    }
+    if view.node(inode).map_err(object_error)?.subdir_count() == 0 {
+        return Ok(Some(frame));
+    }
     for (end, next) in start.char_indices().skip(1) {
         let name = &start[..end];
         if next >= '/' || !valid_name(name) {

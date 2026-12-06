@@ -38,12 +38,12 @@ pub struct Stats {
     pub output_rows: u64,
     pub marked_operations: u64,
     pub marked_shared_manifests: u64,
-    pub marked_chunks: u64,
     pub scratch_pages: u64,
     pub pruned_manifest_blocks: u64,
     pub pruned_shared_manifests: u64,
-    pub pruned_locators: u64,
-    pub pruned_hash_entries: u64,
+    pub released_slab_extents: u64,
+    pub relocated_slab_extents: u64,
+    pub reclaimed_slab_bytes: u64,
     pub retired_operations: u64,
     pub copied_chunks: u64,
     pub copied_bytes: u64,
@@ -60,10 +60,6 @@ impl Stats {
         add(&mut self.marked_shared_manifests, 1)
     }
 
-    pub(super) fn record_marked_chunk(&mut self) -> Result<()> {
-        add(&mut self.marked_chunks, 1)
-    }
-
     pub(super) fn record_retired_operation(&mut self) -> Result<()> {
         add(&mut self.retired_operations, 1)
     }
@@ -74,6 +70,10 @@ impl Stats {
 
     pub(super) fn record_pruned_manifest_block(&mut self) -> Result<()> {
         add(&mut self.pruned_manifest_blocks, 1)
+    }
+
+    pub(super) fn record_released_slab_extents(&mut self, count: u64) -> Result<()> {
+        add(&mut self.released_slab_extents, count)
     }
 
     pub(super) fn record_output_row(&mut self) -> Result<()> {
@@ -238,41 +238,20 @@ fn collect_marked(
                 &mut offline_marks,
                 trace::TracePolicy {
                     has_block_references: survey.block_references != 0,
+                    verify_manifests: true,
                     check: &|| Ok(()),
                 },
                 &mut stats,
             )?
         };
-        let relocation = {
-            let mut ro_marks = mark::ReadOnlyMarks(&marks);
-            trace::candidate(
-                &source,
-                &mut ro_marks,
-                options.relocate_below_percent,
-                trace_outcome.has_block_pins,
-            )?
-        };
-        let copy_bound = relocation.as_ref().map_or(0, |plan| plan.copy_bound);
-        let candidate = relocation.map(|plan| plan.address);
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
         session.group().seal_metadata_segments()?;
-        if let Some(candidate) = candidate
-            && !volume::journal::is_segment_address(candidate)
-        {
-            session.group().retire_data_segment(candidate)?;
-        }
         let available = session
             .group()
             .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
-        let data_segments =
-            copy_bound.div_ceil(SEGMENT_BYTES - PAGE_BYTES as u64 - model::cdc::MAX_BYTES as u64);
-        if available
-            < metadata_segments
-                .checked_add(data_segments)
-                .ok_or(Error::InvalidArgument("GC space bound overflow".into()))?
-        {
+        if available < metadata_segments {
             return Err(Error::ResourceExhausted(
-                "insufficient empty extents for GC relocation and root rewrite".into(),
+                "insufficient empty extents for GC root rewrite".into(),
             ));
         }
         let mut pruned_extents = Vec::new();
@@ -280,7 +259,6 @@ fn collect_marked(
             &source,
             &marks,
             session.group(),
-            candidate,
             &mut stats,
             &mut pruned_extents,
         )?;
@@ -290,14 +268,21 @@ fn collect_marked(
         for ptr in &pruned_extents {
             let _ = pool.blob().slab().release_extent(ptr);
         }
+        stats.record_released_slab_extents(pruned_extents.len() as u64)?;
+        let slab_compact = pool.blob().slab().compact_eligible_slabs()?;
+        add(
+            &mut stats.relocated_slab_extents,
+            slab_compact.relocated_extents as u64,
+        )?;
+        add(
+            &mut stats.reclaimed_slab_bytes,
+            slab_compact.reclaimed_bytes,
+        )?;
         stats.reclaimed_journal_segments = reclaim(session, &mut |address| {
             if trace_outcome.has_block_pins
                 && marks.get(&mark::pinned_block_segment(address))?.is_some()
             {
                 return Ok(true);
-            }
-            if candidate.is_some_and(|chosen| trace::same_segment(chosen, address)) {
-                return Ok(false);
             }
             Ok(marks.get(&mark::segment(address))?.is_some())
         })?;

@@ -32,6 +32,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         None,
         volume::Limits::default(),
     )?);
+    let _approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
     let uploads = StateUploadActivity::open(owner.as_ref())?;
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
@@ -46,7 +47,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     })?;
     let ds = DatasetId(bucket.dataset);
 
-    let user_objects = owner.user_objects_with_threshold(0)?;
+    let user_objects = owner.user_objects();
     let shield = Arc::new(AgentShieldRuntime::new(
         "agent-worm-test",
         owner.pool().blob(),
@@ -70,6 +71,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         ObjectCondition::Missing,
         b"application/json",
     )?;
+    owner.runtime().checkpoint(64)?;
 
     let branches = BranchStore::new(owner.raw_store());
     let branch_id = BranchId::parse("exp/protected")?;
@@ -168,28 +170,41 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     };
     client.save(WORM_RESTORE_KEY, &serde_json::to_vec(&restore_req).unwrap())?;
 
-    for (key, expected) in [
-        ("ledger.csv", &clean_ledger),
-        ("report.json", &clean_report),
+    for (key, expected, expected_meta) in [
+        ("ledger.csv", &clean_ledger, b"text/csv".as_slice()),
+        ("report.json", &clean_report, b"application/json".as_slice()),
     ] {
         let info = user_objects.head_object(ds, key)?;
+        assert_eq!(
+            info.application_metadata.as_slice(),
+            expected_meta,
+            "restored application_metadata mismatch for {key}"
+        );
         let mut got = Vec::new();
         user_objects.get_range(&info, 0, info.size, &mut got)?;
         assert_eq!(&got, expected, "restored bytes mismatch for {key}");
     }
 
-    // 5. Tampering with a stored WORM block must fail restore with Corruption.
-    let blk_prefix = b"\x82worm_blk/worm-finance-1\0";
+    // 5. Zero worm_blk/ rows may exist; tampering with a stored WORM object entry must fail restore with Corruption.
+    assert!(
+        owner
+            .raw_store()
+            .snapshot()?
+            .scan_prefix(b"\x82worm_blk/", None, 4)?
+            .entries
+            .is_empty()
+    );
+    let obj_prefix = b"\x82worm_obj/worm-finance-1\0";
     let page = owner
         .raw_store()
         .snapshot()?
-        .scan_prefix(blk_prefix, None, 1)?;
-    let (blk_key, mut blk_val) = page.entries.first().cloned().expect("worm block");
-    blk_val[0] ^= 0xFF;
+        .scan_prefix(obj_prefix, None, 1)?;
+    let (obj_key, mut obj_val) = page.entries.first().cloned().expect("worm object entry");
+    obj_val[0] ^= 0xFF;
     owner
         .raw_store()
         .transaction_wait(std::time::Duration::from_secs(2), |tx| {
-            tx.put(&blk_key, &blk_val)
+            tx.put(&obj_key, &obj_val)
         })?;
     assert!(matches!(
         client.save(WORM_RESTORE_KEY, &serde_json::to_vec(&restore_req).unwrap()),

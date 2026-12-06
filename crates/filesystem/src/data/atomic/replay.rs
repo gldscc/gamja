@@ -73,40 +73,62 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 partial += 1;
             }
         }
-        let db = &self.database;
+        let ns_len = kv::Database::native_namespace_prefix(b"filesystem")
+            .map_err(backend)?
+            .len();
         let inode_key = size_of::<u64>();
-        let (nodes, node) = db
-            .native_checked_insert_cost(NODES, inode_key, MAX_NODE_BYTES)
-            .map_err(backend)?;
-        let (system, epoch) = db
-            .native_checked_insert_cost(SYSTEM, "live_epoch".len(), size_of::<u64>())
-            .map_err(backend)?;
-        let (blocks, block) = db
-            .native_checked_insert_cost(BLOCKS, block_key(0, 0).len(), RECEIPT_BYTES)
-            .map_err(backend)?;
-        let (_, block_read) = db
-            .native_lookup_cost(BLOCKS, block_key(0, 0).len())
-            .map_err(backend)?;
-        let (stages, stage) = db.native_lookup_cost(STAGES, inode_key).map_err(backend)?;
-        let (truncates, truncate) = db
-            .native_lookup_cost(TRUNCATES, inode_key)
-            .map_err(backend)?;
-        let (owners, owner) = db
-            .native_lookup_cost(TREE_OWNERS, inode_key)
-            .map_err(backend)?;
-        let (tree_stages, tree_stage) = db
-            .native_lookup_cost(TREE_STAGES, inode_key)
-            .map_err(backend)?;
-        let mut cost = nodes + system + blocks + stages + truncates + owners + tree_stages + epoch;
-        // Visibility checks look at both inode and parent owners and may open a tree stage.
-        cost = cost + node + stage + truncate + owner + owner + tree_stage;
-        for _ in 0..fragments {
-            cost = cost + block;
-        }
-        for _ in 0..partial {
-            cost = cost + block_read;
-        }
-        Ok((cost.operations, cost.bytes))
+        let reg_val = 48usize;
+        let checked_insert = |table_name: &str, key_bytes: usize, val_bytes: usize| {
+            let reg_prefix = ns_len + 1 + table_name.len();
+            let key_len = reg_prefix + key_bytes;
+            let reg = (3usize, 3 * reg_prefix + 2 * reg_val);
+            let row = (3usize, 3 * key_len + val_bytes);
+            (reg, row)
+        };
+        let lookup = |table_name: &str, key_bytes: usize| {
+            let reg_prefix = ns_len + 1 + table_name.len();
+            let key_len = reg_prefix + key_bytes;
+            let reg = (2usize, 2 * reg_prefix + reg_val);
+            let row = (1usize, key_len);
+            (reg, row)
+        };
+        let (nodes, node) = checked_insert(NODES.name(), inode_key, MAX_NODE_BYTES);
+        let (system, epoch) = checked_insert(SYSTEM.name(), "live_epoch".len(), size_of::<u64>());
+        let (blocks, block) = checked_insert(BLOCKS.name(), block_key(0, 0).len(), RECEIPT_BYTES);
+        let (_, block_read) = lookup(BLOCKS.name(), block_key(0, 0).len());
+        let (stages, stage) = lookup(STAGES.name(), inode_key);
+        let (truncates, truncate) = lookup(TRUNCATES.name(), inode_key);
+        let (owners, owner) = lookup(TREE_OWNERS.name(), inode_key);
+        let (tree_stages, tree_stage) = lookup(TREE_STAGES.name(), inode_key);
+        let mut ops = nodes.0
+            + system.0
+            + blocks.0
+            + stages.0
+            + truncates.0
+            + owners.0
+            + tree_stages.0
+            + epoch.0
+            + node.0
+            + stage.0
+            + truncate.0
+            + owner.0 * 2
+            + tree_stage.0;
+        let mut bytes = nodes.1
+            + system.1
+            + blocks.1
+            + stages.1
+            + truncates.1
+            + owners.1
+            + tree_stages.1
+            + epoch.1
+            + node.1
+            + stage.1
+            + truncate.1
+            + owner.1 * 2
+            + tree_stage.1;
+        ops += fragments * block.0 + partial * block_read.0;
+        bytes += fragments * block.1 + partial * block_read.1;
+        Ok((ops, bytes))
     }
 }
 

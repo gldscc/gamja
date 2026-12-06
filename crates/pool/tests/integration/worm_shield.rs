@@ -7,7 +7,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectReference};
 use pool::{
-    BackupObjectInput, Pool, SealWormSnapshotReq, ShieldDetector,
+    Pool, SealWormSnapshotReq, ShieldDetector, WormObjectInput,
     branch::BranchStore,
     gc::{
         Options as GcOptions, collect,
@@ -27,7 +27,7 @@ fn seal_req(
     retain_secs: u64,
     reason: &str,
     principal_id: &str,
-    objects: Vec<BackupObjectInput>,
+    objects: Vec<WormObjectInput>,
     pinned_receipts: Vec<model::PreparedReceipt>,
 ) -> SealWormSnapshotReq {
     SealWormSnapshotReq {
@@ -74,18 +74,20 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         let worm = pool.worm_lock_store();
         let base_gen = worm.capture_baseline_snapshot().unwrap();
         let objs = vec![
-            BackupObjectInput {
-                dataset_id: 1,
-                key: "ledger/2026.csv".into(),
-                generation: 1,
-                payload: clean_a.clone(),
-            },
-            BackupObjectInput {
-                dataset_id: 1,
-                key: "ledger/archive.bin".into(),
-                generation: 2,
-                payload: clean_b.clone(),
-            },
+            WormObjectInput::inline(
+                1,
+                "ledger/2026.csv",
+                1,
+                clean_a.clone(),
+                b"text/csv".to_vec(),
+            ),
+            WormObjectInput::inline(
+                1,
+                "ledger/archive.bin",
+                2,
+                clean_b.clone(),
+                b"application/octet-stream".to_vec(),
+            ),
         ];
         let lock = worm
             .seal_worm_snapshot(&seal_req(
@@ -162,12 +164,18 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
     assert_eq!(&lock_raw.as_slice()[..4], b"WML1");
     let snap_hdr_raw = snap.get(b"\x82worm_snap/worm-inc-1").unwrap().unwrap();
     assert_eq!(&snap_hdr_raw.as_slice()[..4], b"WMS1");
-    let (blk_key, mut blk_val) =
-        snap.scan_prefix(b"\x82worm_blk/", None, 4).unwrap().entries[0].clone();
+    assert!(
+        snap.scan_prefix(b"\x82worm_blk/", None, 4)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let (obj_key, mut obj_val) =
+        snap.scan_prefix(b"\x82worm_obj/", None, 4).unwrap().entries[0].clone();
     drop(snap);
-    blk_val[0] ^= 0xFF;
+    obj_val[0] ^= 0xFF;
     pool.raw_store()
-        .transaction(|tx| tx.put(&blk_key, &blk_val))
+        .transaction(|tx| tx.put(&obj_key, &obj_val))
         .unwrap();
     assert!(matches!(
         worm.restore_from_worm_lock("worm-inc-1"),
@@ -240,12 +248,13 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         60,
         "worm gc pin test",
         "user:mallory",
-        vec![BackupObjectInput {
-            dataset_id: 1,
-            key: "critical/db.sqlite".into(),
-            generation: obj_info.generation,
-            payload: clean_payload.clone(),
-        }],
+        vec![WormObjectInput::inline(
+            1,
+            "critical/db.sqlite",
+            obj_info.generation,
+            clean_payload.clone(),
+            b"clean".to_vec(),
+        )],
         vec![clean_receipt.clone()],
     ))
     .unwrap();
@@ -354,11 +363,8 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
     let pre_gen = worm.capture_baseline_snapshot().unwrap();
     let baseline: Vec<_> = clean_files
         .iter()
-        .map(|(k, v)| BackupObjectInput {
-            dataset_id: 1,
-            key: k.clone(),
-            generation: pre_gen,
-            payload: v.clone(),
+        .map(|(k, v)| {
+            WormObjectInput::inline(1, k.clone(), pre_gen, v.clone(), b"text/csv".to_vec())
         })
         .collect();
     let detector = ShieldDetector::new(shield_policy(vec![], vec![])).unwrap();
@@ -458,11 +464,8 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
     let pre_gen = worm.capture_baseline_snapshot().unwrap();
     let baseline: Vec<_> = clean_files
         .iter()
-        .map(|(k, v)| BackupObjectInput {
-            dataset_id: 1,
-            key: k.clone(),
-            generation: pre_gen,
-            payload: v.clone(),
+        .map(|(k, v)| {
+            WormObjectInput::inline(1, k.clone(), pre_gen, v.clone(), b"text/csv".to_vec())
         })
         .collect();
     let detector = ShieldDetector::new(shield_policy(
@@ -595,12 +598,8 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
         clean_files.len()
     );
     for (key, expected) in &clean_files {
-        assert_eq!(
-            &read_object(
-                objects.as_ref(),
-                &objects.head_object(DatasetId(1), key).unwrap()
-            ),
-            expected
-        );
+        let head = objects.head_object(DatasetId(1), key).unwrap();
+        assert_eq!(head.application_metadata, b"text/csv");
+        assert_eq!(&read_object(objects.as_ref(), &head), expected);
     }
 }

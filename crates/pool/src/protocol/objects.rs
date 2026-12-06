@@ -41,6 +41,7 @@ impl ObjectCloning for UserObjects {
     contracts::delegate_object_cloning!(
         self, dataset => guard user(dataset) => self.0, "clone receiver unavailable".into();
         clone_object,
+        compose_objects,
     );
 }
 impl ObjectPublication for UserObjects {
@@ -220,6 +221,39 @@ impl ObjectCloning for ScopedObjects {
             .clone_object(domain, &source, &self.key(target)?, condition, metadata)?;
         self.descriptor(object)
     }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let first = sources.first().ok_or_else(|| {
+            Error::InvalidArgument("native compose requires at least one source".into())
+        })?;
+        self.dataset(first.dataset_id)?;
+        let mut scoped_sources = Vec::with_capacity(sources.len());
+        for source in sources {
+            self.dataset(source.dataset_id)?;
+            let mut copy = source.clone();
+            copy.key = self.key(&source.key)?;
+            scoped_sources.push(copy);
+        }
+        let object = self
+            .inner
+            .cloning()
+            .ok_or(Error::InvalidArgument("clone receiver unavailable".into()))?
+            .compose_objects(
+                domain,
+                &scoped_sources,
+                &self.key(target)?,
+                condition,
+                metadata,
+            )?;
+        self.descriptor(object)
+    }
 }
 impl ObjectPublication for ScopedObjects {
     fn lookup_publication(&self, r: &PublicationRequest) -> Result<Option<ObjectInfo>> {
@@ -242,6 +276,29 @@ impl ObjectPublication for ScopedObjects {
                     "publication receiver unavailable".into(),
                 ))?
                 .put_object_once(&request, input)?,
+        )
+    }
+    fn put_composed_once(
+        &self,
+        r: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let request = self.publication_request(r)?;
+        for source in sources {
+            if source.dataset_id != r.dataset_id {
+                return Err(Error::InvalidArgument(
+                    "composed publication sources must match request dataset".into(),
+                ));
+            }
+        }
+        self.descriptor(
+            self.inner
+                .publication()
+                .ok_or(Error::InvalidArgument(
+                    "publication receiver unavailable".into(),
+                ))?
+                .put_composed_once(&request, domain, sources)?,
         )
     }
 }

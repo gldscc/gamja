@@ -254,20 +254,6 @@ impl TableGatewayConfig {
         }
     }
 
-    /// Apply a cohesive [`TableThroughputLimits`] block.
-    #[cfg(test)]
-    pub const fn with_throughput_limits(mut self, limits: TableThroughputLimits) -> Self {
-        self.max_connections = limits.max_connections;
-        self.max_active_requests = limits.max_active_requests;
-        self.max_body_bytes = limits.max_body_bytes;
-        self.request_timeout_seconds = limits.request_timeout_seconds;
-        self.default_rcu = limits.default_rcu;
-        self.default_wcu = limits.default_wcu;
-        self.burst_seconds = limits.burst_seconds;
-        self.directory_cache_capacity = limits.directory_cache_capacity;
-        self
-    }
-
     fn base_mut(&mut self) -> BaseViewMut<'_> {
         BaseViewMut {
             bind: &mut self.bind,
@@ -402,7 +388,12 @@ mod tests {
             default_wcu: 50,
             ..TableThroughputLimits::default()
         };
-        let cfg = TableGatewayConfig::default().with_throughput_limits(custom);
+        let cfg = TableGatewayConfig {
+            max_connections: custom.max_connections,
+            default_rcu: custom.default_rcu,
+            default_wcu: custom.default_wcu,
+            ..TableGatewayConfig::default()
+        };
         assert_eq!(cfg.throughput_limits(), custom);
         cfg.validate().unwrap();
 

@@ -2,29 +2,32 @@
 //! Binary encoding, lock-record validation, and snapshot write assembly for WORM backups.
 
 use super::{
-    MAX_WORM_BRANCH_ID_BYTES, MAX_WORM_LOCK_BYTES, MAX_WORM_OBJ_ENTRY_BYTES,
-    MAX_WORM_OBJECT_EXTENTS, MAX_WORM_OBJECT_KEY_BYTES, MAX_WORM_SNAP_HEADER_BYTES,
-    WORM_BLOCK_BYTES, WORM_LOCK_MAGIC, WORM_LOCK_VERSION, WORM_OBJ_MAGIC, WORM_OBJ_VERSION,
-    WORM_SNAP_MAGIC, WORM_SNAP_VERSION, WormSnapshotHeader,
+    MAX_INLINE_WORM_EXTENTS, MAX_WORM_BRANCH_ID_BYTES, MAX_WORM_LOCK_BYTES,
+    MAX_WORM_OBJ_ENTRY_BYTES, MAX_WORM_OBJECT_KEY_BYTES, MAX_WORM_SNAP_HEADER_BYTES,
+    WORM_LOCK_MAGIC, WORM_LOCK_VERSION, WORM_OBJ_MAGIC, WORM_OBJ_VERSION, WORM_SNAP_MAGIC,
+    WORM_SNAP_VERSION, WormObjectEntry, WormSnapshotHeader,
 };
-use crate::backup::{
-    BackupObjectEntry, BackupObjectInput, BlockExtent, validate_snapshot_id,
-    worm::{
-        SealWormSnapshotReq,
-        roots::{worm_blk_key, worm_obj_key, worm_pin_key, worm_snap_key},
+use crate::{
+    backup::{
+        validate_snapshot_id,
+        worm::{
+            SealWormSnapshotReq, WormObjectInput,
+            roots::{encode_receipt, worm_obj_key, worm_pin_key, worm_snap_key},
+        },
     },
+    blob::{format as blob_format, keys as blob_keys},
 };
-use contracts::security_shield::{MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord};
+use contracts::{
+    security_shield::{MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord},
+    slab::{ExtentPtr, SlabPort},
+};
 use model::{
-    Error, Result,
+    Error, MAX_META_BYTES, PreparedReceipt, Result,
     binary::{BinaryWriter, Encode, Endian, encode_sealed_frame, seal_versioned_frame},
+    cdc::{FastCdcParams, SuperFeatureSketch, slice_with_super_features},
+    validate_meta,
 };
-use std::collections::BTreeSet;
-
-fn parse_blake3_hex(hex: &str, label: &'static str) -> Result<[u8; 32]> {
-    let hash = blake3::Hash::from_hex(hex).map_err(|_| Error::InvalidArgument(label.into()))?;
-    Ok(*hash.as_bytes())
-}
+use volume::Snapshot;
 
 impl Encode for WormSnapshotHeader {
     fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
@@ -47,8 +50,9 @@ impl Encode for WormSnapshotHeader {
     }
 }
 
-impl Encode for BackupObjectEntry {
+impl Encode for WormObjectEntry {
     fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
+        validate_meta(&self.application_metadata)?;
         w.write_u64_le(self.dataset_id);
         w.write_str_u16(
             &self.key,
@@ -58,23 +62,35 @@ impl Encode for BackupObjectEntry {
         )?;
         w.write_u64_le(self.generation);
         w.write_u64_le(self.total_bytes);
-        w.write_bytes(&parse_blake3_hex(
-            &self.content_blake3_hex,
-            "invalid worm object content_blake3_hex",
-        )?);
+        w.write_bytes(&self.content_blake3);
+        match &self.receipt {
+            Some(rcpt) => {
+                w.write_u8(1);
+                w.write_bytes(&encode_receipt(rcpt));
+            }
+            None => w.write_u8(0),
+        }
+        w.write_len_u32(
+            self.application_metadata.len(),
+            MAX_META_BYTES,
+            "worm application_metadata",
+            Endian::Little,
+        )?;
+        w.write_bytes(&self.application_metadata);
+        w.write_u8(u8::from(self.extents_via_receipt));
         w.write_len_u32(
             self.extents.len(),
-            MAX_WORM_OBJECT_EXTENTS,
+            MAX_INLINE_WORM_EXTENTS,
             "worm extents",
             Endian::Little,
         )?;
-        for ext in &self.extents {
-            w.write_u64_le(ext.offset);
-            w.write_u32_le(ext.len);
-            w.write_bytes(&parse_blake3_hex(
-                &ext.blake3_hex,
-                "invalid worm extent blake3_hex",
-            )?);
+        for ptr in &self.extents {
+            ptr.validate()?;
+            let mut ptr_buf = Vec::with_capacity(64);
+            let len = ptr.encode_into(&mut ptr_buf)?;
+            let len_u16 = model::binary::checked_u16_len(len, "worm extent_ptr")?;
+            w.write_u16_le(len_u16);
+            w.write_bytes(&ptr_buf);
         }
         Ok(())
     }
@@ -173,9 +189,12 @@ pub(in crate::backup::worm) fn encode_worm_snapshot_header(
 }
 
 pub(in crate::backup::worm) fn encode_worm_object_entry(
-    entry: &BackupObjectEntry,
+    entry: &WormObjectEntry,
 ) -> Result<Vec<u8>> {
-    let hint = 62 + entry.key.len() + entry.extents.len().saturating_mul(44);
+    let hint = 160
+        + entry.key.len()
+        + entry.application_metadata.len()
+        + entry.extents.len().saturating_mul(66);
     let frame = encode_sealed_frame(
         WORM_OBJ_MAGIC,
         WORM_OBJ_VERSION,
@@ -218,9 +237,9 @@ pub(in crate::backup::worm) fn build_and_validate_lock_record(
 }
 
 pub(in crate::backup::worm) fn sort_and_validate_objects(
-    objects: &[BackupObjectInput],
-) -> Result<Vec<&BackupObjectInput>> {
-    let mut sorted: Vec<&BackupObjectInput> = objects.iter().collect();
+    objects: &[WormObjectInput],
+) -> Result<Vec<&WormObjectInput>> {
+    let mut sorted: Vec<&WormObjectInput> = objects.iter().collect();
     sorted.sort_by(|a, b| {
         a.dataset_id
             .cmp(&b.dataset_id)
@@ -237,39 +256,77 @@ pub(in crate::backup::worm) fn sort_and_validate_objects(
 }
 
 pub(in crate::backup::worm) fn encode_worm_objects(
+    snap: &Snapshot,
     lock_id: &str,
-    sorted_objects: &[&BackupObjectInput],
+    slab: Option<&dyn SlabPort>,
+    sorted_objects: &[&WormObjectInput],
     kv_writes: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    pinned_receipts: &mut Vec<PreparedReceipt>,
+    staged_extents: &mut Vec<ExtentPtr>,
 ) -> Result<(u64, u64, [u8; 32])> {
-    let mut seen_blocks: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut total_bytes = 0u64;
     let mut manifest_hasher = blake3::Hasher::new();
 
     for (idx, obj) in sorted_objects.iter().enumerate() {
-        let content_blake3_hex = blake3::hash(&obj.payload).to_hex().to_string();
-        let mut extents = Vec::new();
-        let mut offset = 0u64;
-        for block in obj.payload.chunks(WORM_BLOCK_BYTES) {
-            let digest = blake3::hash(block);
-            let hash_bytes = *digest.as_bytes();
-            let hex = digest.to_hex().to_string();
-            let len = model::binary::checked_u32_len(block.len(), "WORM backup block")?;
-            if seen_blocks.insert(hash_bytes) {
-                kv_writes.push((worm_blk_key(lock_id, &hex), block.to_vec()));
-            }
-            extents.push(BlockExtent {
-                offset,
-                len,
-                blake3_hex: hex,
-            });
-            offset += u64::from(len);
-        }
-        let entry = BackupObjectEntry {
+        validate_meta(&obj.application_metadata)?;
+        let (content_blake3, receipt, extents_via_receipt, extents) =
+            if let Some(rcpt) = &obj.receipt {
+                if rcpt.dataset_id.0 != obj.dataset_id || rcpt.logical_bytes != obj.size {
+                    return Err(Error::InvalidArgument(
+                        "WORM object receipt dimensions mismatch".into(),
+                    ));
+                }
+                pinned_receipts.push(rcpt.clone());
+                let (via_receipt, extents) = collect_receipt_extents(snap, rcpt)?;
+                let digest = obj.content_hash.map_or(rcpt.content_hash.0, |c| c.0);
+                (digest, Some(rcpt.clone()), via_receipt, extents)
+            } else if let Some(payload) = &obj.inline_payload {
+                if payload.len() as u64 != obj.size {
+                    return Err(Error::InvalidArgument(
+                        "WORM inline payload length mismatch".into(),
+                    ));
+                }
+                let digest = obj
+                    .content_hash
+                    .map_or_else(|| *blake3::hash(payload).as_bytes(), |c| c.0);
+                if payload.is_empty() {
+                    (digest, None, false, Vec::new())
+                } else {
+                    let Some(slab) = slab else {
+                        return Err(Error::InvalidArgument(
+                            "WORM inline payload sealing requires SlabPort".into(),
+                        ));
+                    };
+                    let mut slices: Vec<(&[u8], SuperFeatureSketch)> = Vec::new();
+                    slice_with_super_features(payload, FastCdcParams::DEFAULT, |chunk, sketch| {
+                        slices.push((chunk, sketch));
+                        Ok(())
+                    })?;
+                    let ptrs = slab.put_chunks(&slices)?;
+                    staged_extents.extend_from_slice(&ptrs);
+                    (digest, None, false, ptrs)
+                }
+            } else {
+                if obj.size != 0 {
+                    return Err(Error::InvalidArgument(
+                        "non-empty WORM object requires PreparedReceipt or inline payload".into(),
+                    ));
+                }
+                let digest = obj
+                    .content_hash
+                    .map_or_else(|| *blake3::hash(b"").as_bytes(), |c| c.0);
+                (digest, None, false, Vec::new())
+            };
+
+        let entry = WormObjectEntry {
             dataset_id: obj.dataset_id,
             key: obj.key.clone(),
             generation: obj.generation,
-            total_bytes: obj.payload.len() as u64,
-            content_blake3_hex,
+            total_bytes: obj.size,
+            content_blake3,
+            receipt,
+            application_metadata: obj.application_metadata.clone(),
+            extents_via_receipt,
             extents,
         };
         let encoded_entry = encode_worm_object_entry(&entry)?;
@@ -284,6 +341,51 @@ pub(in crate::backup::worm) fn encode_worm_objects(
         total_bytes,
         *manifest_hasher.finalize().as_bytes(),
     ))
+}
+
+fn collect_receipt_extents(
+    snap: &Snapshot,
+    rcpt: &PreparedReceipt,
+) -> Result<(bool, Vec<ExtentPtr>)> {
+    if rcpt.logical_bytes == 0 {
+        return Ok((false, Vec::new()));
+    }
+    let stage_bytes = snap
+        .get(&blob_keys::stage(rcpt.dataset_id, rcpt.operation_id))?
+        .ok_or_else(|| Error::Corruption("WORM pinned receipt missing native blob stage".into()))?;
+    let stage = blob_format::Stage::decode(&stage_bytes)?;
+    let body = stage.manifest_id(rcpt.operation_id);
+    if stage.chunks as usize > MAX_INLINE_WORM_EXTENTS {
+        return Ok((true, Vec::new()));
+    }
+    let prefix = blob_keys::manifest_prefix(rcpt.dataset_id, body);
+    let mut rows = snap.try_clone()?.export(Some(&prefix))?;
+    let mut ptrs = Vec::with_capacity(stage.chunks as usize);
+    let mut expected_offset = 0u64;
+    while let Some(row) = rows.next_row()? {
+        if !row.key().starts_with(&prefix) {
+            break;
+        }
+        if blob_keys::offset(row.key(), &prefix)? != expected_offset {
+            return Err(Error::Corruption(
+                "WORM manifest block continuity mismatch".into(),
+            ));
+        }
+        let block = blob_format::Block::decode(row.value())?;
+        for ptr in block.ptrs {
+            ptr.validate()?;
+            expected_offset = expected_offset
+                .checked_add(u64::from(ptr.raw_len))
+                .ok_or_else(|| Error::Corruption("WORM manifest offset overflow".into()))?;
+            ptrs.push(ptr);
+        }
+    }
+    if expected_offset != rcpt.logical_bytes || ptrs.len() as u64 != stage.chunks {
+        return Err(Error::Corruption(
+            "WORM manifest bytes differ from pinned receipt".into(),
+        ));
+    }
+    Ok((false, ptrs))
 }
 
 pub(in crate::backup::worm) fn append_manifest_and_pin_writes(

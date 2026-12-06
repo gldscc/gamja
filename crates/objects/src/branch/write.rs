@@ -6,7 +6,7 @@ use contracts::branch::{BranchId, BranchSelector};
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
 use std::io::Read;
 
-fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
+pub(super) fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
     if sel.as_of_ms.is_some() {
         return Err(Error::InvalidArgument(
             "cannot mutate historical as_of branch view".into(),

@@ -235,12 +235,14 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
         headers: &hdrs,
         body: b,
     };
+    let default_ctx = crate::auth_sigv4::TableAuthContext::default();
     assert_eq!(
-        ver.verify_and_authorize_at(
+        ver.verify_and_authorize_ctx_at(
             mk_r(body),
             "dynamodb:PutItem",
             Some("protected_1"),
             true,
+            &default_ctx,
             now
         )
         .await
@@ -261,10 +263,17 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
         ),
     ] {
         assert_eq!(
-            ver.verify_and_authorize_at(mk_r(b), act, Some("protected_1"), true, now)
-                .await
-                .unwrap_err()
-                .code,
+            ver.verify_and_authorize_ctx_at(
+                mk_r(b),
+                act,
+                Some("protected_1"),
+                true,
+                &default_ctx,
+                now
+            )
+            .await
+            .unwrap_err()
+            .code,
             code
         );
     }

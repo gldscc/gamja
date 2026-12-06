@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_types)]
 use super::*;
-use auth::user::storage::{Binding, Directory, MoveOutcome, Node, Share, Storage};
+use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{StateCondition, StateMutation, StatePage};
 use std::{
     collections::BTreeMap,
@@ -157,12 +157,7 @@ fn gw(r: &Arc<Records>) -> Gateway {
     Gateway::new(Arc::new(Unused), r.clone(), Config::default()).unwrap()
 }
 fn bound(g: &Gateway, owner: &str, id: &str) -> Locks {
-    let mut s = request::test_scope(g.0.clone(), owner);
-    Arc::get_mut(&mut s).unwrap().set_binding(Arc::new(Binding {
-        id: id.into(),
-        lease: Arc::new(()),
-    }));
-    Locks::new(s)
+    Locks::new(request::test_scope_with_binding(g.0.clone(), owner, id))
 }
 async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -> DavLock {
     l.lock(

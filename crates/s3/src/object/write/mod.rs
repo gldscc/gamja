@@ -30,7 +30,6 @@ pub(crate) async fn put(
     let expected = gateway
         .check_write_condition(dataset, &req.input.key, &write_cond)
         .await?;
-    let receiving = super::put_trace().then(std::time::Instant::now);
     let trace = crate::server::request_trace();
     let staged = gateway
         .receive_put(
@@ -51,17 +50,6 @@ pub(crate) async fn put(
     validate_body(&staged, &req.headers, req.trailing_headers)?;
     if let Some(trace) = &trace {
         trace.mark(model::io::trace::Stage::BodyReady);
-    }
-    if let Some(receiving) = receiving {
-        model::log::info(
-            "s3_wire",
-            "receive",
-            &[
-                model::log::Field::u64("request", trace.as_ref().map_or(0, |trace| trace.id())),
-                model::log::Field::u64("bytes", staged.bytes),
-                model::log::Field::u128("receive_body_us", receiving.elapsed().as_micros()),
-            ],
-        );
     }
     let etag = model::hex::encode(&staged.md5);
     let checksum_crc32 =

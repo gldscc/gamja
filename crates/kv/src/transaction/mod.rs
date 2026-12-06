@@ -3,18 +3,21 @@ mod overlay_tx;
 
 use crate::{
     Database, Error, Key, Result, TableDefinition, Value,
+    database::{CachedTable, WRITE_SHARDS},
     encoding::{self, Registry},
     table::{ReadOnlyTable, Table},
 };
-use backend::{KvWriteOps, WriterBackend};
+pub use backend::RawKv;
+pub(crate) use backend::Source;
+#[cfg(test)]
+pub(crate) use backend::source_scan_calls;
+use backend::{CallbackGuard, KvWriteOps, WriterBackend};
 use overlay_tx::OverlayWriter;
 pub(crate) use overlay_tx::ScanBatch;
 use std::{
     cell::{Cell, RefCell, RefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::HashMap,
+    sync::Arc,
     time::Duration,
 };
 use volume::budget::WriteCost;
@@ -28,6 +31,8 @@ pub struct ReadTransaction {
 pub(crate) struct ReadContext {
     pub snapshot: volume::Snapshot,
     pub namespace: Vec<u8>,
+    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
+    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
 }
 
 pub struct WriteTransaction<'db> {
@@ -36,22 +41,49 @@ pub struct WriteTransaction<'db> {
 
 pub(crate) struct RawWriter<'db> {
     pub backend: RefCell<WriterBackend<'db>>,
+    store: Option<&'db volume::Store>,
     pub namespace: Vec<u8>,
     pub tables: RefCell<Vec<TableState>>,
     pub failed: Cell<bool>,
-    write_epoch: Arc<AtomicU64>,
-    // Drop the writer backend before releasing the per-Database write lock.
+    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
+    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
+    #[allow(clippy::disallowed_types)] // Serializes registry commits fail-closed across writers.
+    registry_commit_lock: Option<Arc<std::sync::Mutex<()>>>,
+    sharded: bool,
+    // Drop the writer backend and guards before releasing exclusive/shard write locks.
     #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence matching `Database::write_lock`.
-    _write_guard: Option<std::sync::MutexGuard<'db, ()>>,
+    _shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
+    #[allow(clippy::disallowed_types)] // Held across transaction lifetime until backend drops.
+    _shared_guard: Option<std::sync::RwLockReadGuard<'db, ()>>,
+    #[allow(clippy::disallowed_types)] // Held across exclusive CoW transaction until drop.
+    _exclusive_guard: Option<std::sync::RwLockWriteGuard<'db, ()>>,
+}
+
+struct WriterParts<'db> {
+    backend: WriterBackend<'db>,
+    store: Option<&'db volume::Store>,
+    namespace: Vec<u8>,
+    #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
+    table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
+    #[allow(clippy::disallowed_types)] // Serializes registry commits fail-closed across writers.
+    registry_commit_lock: Option<Arc<std::sync::Mutex<()>>>,
+    sharded: bool,
+    #[allow(clippy::disallowed_types)] // Shard write lock guard transferred to RawWriter.
+    shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
+    #[allow(clippy::disallowed_types)] // Shared CoW lock guard transferred to RawWriter.
+    shared_guard: Option<std::sync::RwLockReadGuard<'db, ()>>,
+    #[allow(clippy::disallowed_types)] // Exclusive CoW lock guard transferred to RawWriter.
+    exclusive_guard: Option<std::sync::RwLockWriteGuard<'db, ()>>,
 }
 
 pub(crate) struct TableState {
     pub name: String,
     pub prefix: Vec<u8>,
     pub registry_key: Vec<u8>,
+    pub initial_rows: u64,
     pub registry: Registry,
     pub dirty: bool,
+    pub created: bool,
     pub opened: bool,
 }
 
@@ -66,6 +98,7 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: encoding::namespace(namespace)?,
+                table_schemas: None,
             }),
         })
     }
@@ -81,6 +114,7 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot,
                 namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
             }),
         })
     }
@@ -90,26 +124,61 @@ impl Database {
             context: Arc::new(ReadContext {
                 snapshot: self.store.snapshot()?,
                 namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
             }),
+        })
+    }
+
+    /// Begin a sharded WAL-backed KV write transaction (`Store::commit_kv_ops` on commit).
+    /// Disjoint `shard_key` values run concurrently over `OverlayWal` without global contention.
+    pub fn begin_write_for(&self, shard_key: u64) -> Result<WriteTransaction<'_>> {
+        let shared_guard = self
+            .exclusive_lock
+            .read()
+            .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
+        let shard_idx = (shard_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) % WRITE_SHARDS;
+        let shard_guard = self.write_shards[shard_idx]
+            .lock()
+            .map_err(|_| Error::Conflict("native database shard write lock poisoned".into()))?;
+        let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
+        let snapshot = self.store.snapshot()?;
+        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard);
+        Ok(WriteTransaction {
+            writer: Box::new(RawWriter::new(WriterParts {
+                backend: WriterBackend::Overlay(overlay),
+                store: Some(&self.store),
+                namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
+                registry_commit_lock: Some(self.registry_commit_lock.clone()),
+                sharded: true,
+                shard_guard: Some(shard_guard),
+                shared_guard: Some(shared_guard),
+                exclusive_guard: None,
+            })),
         })
     }
 
     /// Begin a WAL-backed KV write transaction (`Store::commit_kv_ops` on commit).
     pub fn begin_write(&self) -> Result<WriteTransaction<'_>> {
         let guard = self
-            .write_lock
-            .lock()
+            .exclusive_lock
+            .write()
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
         let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard);
         Ok(WriteTransaction {
-            writer: Box::new(RawWriter::new(
-                WriterBackend::Overlay(overlay),
-                self.namespace.clone(),
-                self.write_epoch.clone(),
-                Some(guard),
-            )),
+            writer: Box::new(RawWriter::new(WriterParts {
+                backend: WriterBackend::Overlay(overlay),
+                store: Some(&self.store),
+                namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
+                registry_commit_lock: Some(self.registry_commit_lock.clone()),
+                sharded: false,
+                shard_guard: None,
+                shared_guard: None,
+                exclusive_guard: Some(guard),
+            })),
         })
     }
 
@@ -117,17 +186,22 @@ impl Database {
     /// (`with_native`, `into_staged_native`, `native_commit_budget`).
     pub fn begin_native_write(&self) -> Result<WriteTransaction<'_>> {
         let guard = self
-            .write_lock
-            .lock()
+            .exclusive_lock
+            .write()
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
         let tx = self.store.begin_write_wait(NATIVE_WRITE_WAIT)?;
         Ok(WriteTransaction {
-            writer: Box::new(RawWriter::new(
-                WriterBackend::Native(tx),
-                self.namespace.clone(),
-                self.write_epoch.clone(),
-                Some(guard),
-            )),
+            writer: Box::new(RawWriter::new(WriterParts {
+                backend: WriterBackend::Native(tx),
+                store: Some(&self.store),
+                namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
+                registry_commit_lock: Some(self.registry_commit_lock.clone()),
+                sharded: false,
+                shard_guard: None,
+                shared_guard: None,
+                exclusive_guard: Some(guard),
+            })),
         })
     }
 
@@ -142,12 +216,17 @@ impl Database {
             ));
         }
         Ok(WriteTransaction {
-            writer: Box::new(RawWriter::new(
-                WriterBackend::Native(tx),
-                self.namespace.clone(),
-                self.write_epoch.clone(),
-                None,
-            )),
+            writer: Box::new(RawWriter::new(WriterParts {
+                backend: WriterBackend::Native(tx),
+                store: None,
+                namespace: self.namespace.clone(),
+                table_schemas: Some(self.table_schemas.clone()),
+                registry_commit_lock: None,
+                sharded: false,
+                shard_guard: None,
+                shared_guard: None,
+                exclusive_guard: None,
+            })),
         })
     }
 }
@@ -168,8 +247,26 @@ impl ReadTransaction {
         &self,
         definition: TableDefinition<'_, K, V>,
     ) -> Result<ReadOnlyTable<K, V>> {
-        let registry_key =
-            encoding::table_prefix(&self.context.namespace, definition.name(), true)?;
+        let cow_gen = self.context.snapshot.generation();
+        if let Some(schemas) = &self.context.table_schemas
+            && let Ok(guard) = schemas.read()
+            && let Some(cached) = guard.get(definition.name())
+            && cached.verified_cow_gen == cow_gen
+        {
+            cached.schema.verify::<K, V>()?;
+            let prefix = Arc::new(self.context.snapshot.retain_bytes(&cached.prefix)?);
+            return Ok(ReadOnlyTable::raw(
+                self.context.clone(),
+                Arc::clone(&cached.registry_key),
+                prefix,
+                cached.schema.clone(),
+            ));
+        }
+        let registry_key = Arc::new(encoding::table_prefix(
+            &self.context.namespace,
+            definition.name(),
+            true,
+        )?);
         let registry = self
             .context
             .snapshot
@@ -177,13 +274,44 @@ impl ReadTransaction {
             .ok_or_else(|| Error::corruption("native table does not exist"))?;
         let registry = Registry::decode(registry.as_slice())?;
         registry.verify::<K, V>()?;
-        let prefix = encoding::table_prefix(&self.context.namespace, definition.name(), false)?;
-        let prefix = Arc::new(self.context.snapshot.retain_bytes(&prefix)?);
-        Ok(ReadOnlyTable::raw(self.context.clone(), prefix, registry))
+        let raw_prefix = encoding::table_prefix(&self.context.namespace, definition.name(), false)?;
+        let prefix = Arc::new(self.context.snapshot.retain_bytes(&raw_prefix)?);
+        if let Some(schemas) = &self.context.table_schemas
+            && let Ok(mut guard) = schemas.write()
+        {
+            guard.insert(
+                definition.name().to_owned(),
+                CachedTable {
+                    registry_key: Arc::clone(&registry_key),
+                    prefix: Arc::new(raw_prefix),
+                    schema: registry.clone(),
+                    verified_cow_gen: cow_gen,
+                },
+            );
+        }
+        Ok(ReadOnlyTable::raw(
+            self.context.clone(),
+            registry_key,
+            prefix,
+            registry,
+        ))
     }
 }
 
 impl<'db> WriteTransaction<'db> {
+    /// Execute a raw KV mutation callback over either `OverlayWriter` (`begin_write` /
+    /// `begin_write_for`) or `volume::Transaction` (`begin_native_write`).
+    pub fn with_raw_kv<T>(&self, operation: impl FnOnce(&mut dyn RawKv) -> Result<T>) -> Result<T> {
+        let mut backend = self.writer.transaction_ref()?;
+        let mut callback = CallbackGuard {
+            failed: &self.writer.failed,
+            armed: true,
+        };
+        let result = operation(backend.as_raw_kv_mut());
+        callback.armed = result.is_err();
+        result
+    }
+
     /// Trusted native-pool participants only. Do not mutate this facade's table keys
     /// directly or wait for client input; table registry row counts are maintained here.
     pub fn with_native<T>(
@@ -245,39 +373,24 @@ impl<'db> WriteTransaction<'db> {
     }
 }
 
-struct CallbackGuard<'a> {
-    failed: &'a Cell<bool>,
-    armed: bool,
-}
-
-impl Drop for CallbackGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.failed.set(true);
-        }
-    }
-}
-
 impl<'db> RawWriter<'db> {
-    #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence matching `Database::write_lock`.
-    fn new(
-        backend: WriterBackend<'db>,
-        namespace: Vec<u8>,
-        write_epoch: Arc<AtomicU64>,
-        write_guard: Option<std::sync::MutexGuard<'db, ()>>,
-    ) -> Self {
+    fn new(parts: WriterParts<'db>) -> Self {
         Self {
-            backend: RefCell::new(backend),
-            namespace,
+            backend: RefCell::new(parts.backend),
+            store: parts.store,
+            namespace: parts.namespace,
             tables: RefCell::new(Vec::new()),
             failed: Cell::new(false),
-            write_epoch,
-            _write_guard: write_guard,
+            table_schemas: parts.table_schemas,
+            registry_commit_lock: parts.registry_commit_lock,
+            sharded: parts.sharded,
+            _shard_guard: parts.shard_guard,
+            _shared_guard: parts.shared_guard,
+            _exclusive_guard: parts.exclusive_guard,
         }
     }
 
-    fn stage_dirty_registries(backend: &mut dyn KvWriteOps, tables: Vec<TableState>) -> Result<()> {
+    fn stage_dirty_registries(backend: &mut dyn KvWriteOps, tables: &[TableState]) -> Result<()> {
         for state in tables {
             if state.dirty {
                 let encoded = state.registry.encode()?;
@@ -290,23 +403,75 @@ impl<'db> RawWriter<'db> {
     fn commit(self) -> Result<()> {
         let Self {
             backend,
+            store,
             tables,
             failed,
-            write_epoch,
-            _write_guard,
+            table_schemas,
+            registry_commit_lock,
+            sharded,
+            _shard_guard,
+            _shared_guard,
+            _exclusive_guard,
             ..
         } = self;
         let mut backend = backend.into_inner();
-        let tables = tables.into_inner();
+        let mut tables = tables.into_inner();
         if failed.get() {
             return backend.abort_failed();
         }
-        Self::stage_dirty_registries(&mut *backend, tables)?;
-        let committed = backend.commit_backend()?;
-        if committed {
-            write_epoch.fetch_add(1, Ordering::AcqRel);
+        let has_dirty = tables.iter().any(|state| state.dirty || state.created);
+        let _reg_guard = if sharded && has_dirty {
+            Some(
+                registry_commit_lock
+                    .as_ref()
+                    .map(|lock| lock.lock())
+                    .transpose()
+                    .map_err(|_| {
+                        Error::Conflict("native database registry lock poisoned".into())
+                    })?,
+            )
+        } else {
+            None
+        };
+        if _reg_guard.is_some() {
+            backend.release_overlay_read_view();
+            let store = store.ok_or_else(|| {
+                Error::Conflict("sharded native writer missing backing store".into())
+            })?;
+            for state in &mut tables {
+                if state.dirty && !state.created {
+                    let live_raw = store
+                        .get(&state.registry_key)?
+                        .ok_or_else(|| Error::corruption("native table registry missing"))?;
+                    let live_registry = Registry::decode(live_raw.as_slice())?;
+                    let delta = state.registry.rows as i128 - state.initial_rows as i128;
+                    let next_rows = live_registry.rows as i128 + delta;
+                    if next_rows < 0 || next_rows > u64::MAX as i128 {
+                        return Err(Error::corruption("native row count overflow"));
+                    }
+                    state.registry.rows = next_rows as u64;
+                }
+            }
         }
-        drop(_write_guard);
+        Self::stage_dirty_registries(&mut *backend, &tables)?;
+        let cow_gen = backend.commit_backend()?;
+        if let Some(schemas) = &table_schemas
+            && !tables.is_empty()
+            && let Ok(mut guard) = schemas.write()
+        {
+            for state in tables {
+                guard.entry(state.name).or_insert_with(|| CachedTable {
+                    registry_key: Arc::new(state.registry_key),
+                    prefix: Arc::new(state.prefix),
+                    schema: state.registry,
+                    verified_cow_gen: cow_gen,
+                });
+            }
+        }
+        drop(_reg_guard);
+        drop(_shard_guard);
+        drop(_shared_guard);
+        drop(_exclusive_guard);
         Ok(())
     }
 
@@ -321,7 +486,8 @@ impl<'db> RawWriter<'db> {
             transaction.abort()?;
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
-        Self::stage_dirty_registries(&mut transaction, self.tables.into_inner())?;
+        let tables = self.tables.into_inner();
+        Self::stage_dirty_registries(&mut transaction, &tables)?;
         Ok(transaction)
     }
 
@@ -358,76 +524,52 @@ impl<'db> RawWriter<'db> {
                 "native transaction table limit reached".into(),
             ));
         }
-        let registry_key = encoding::table_prefix(&self.namespace, name, true)?;
-        let prefix = encoding::table_prefix(&self.namespace, name, false)?;
         let mut backend = self.transaction_ref()?;
+        let cached_paths = if let Some(schemas) = &self.table_schemas
+            && let Ok(guard) = schemas.read()
+        {
+            guard
+                .get(name)
+                .map(|c| {
+                    c.schema.verify::<K, V>()?;
+                    Ok::<_, Error>(((*c.registry_key).clone(), (*c.prefix).clone()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let (registry_key, prefix, already_verified) = match cached_paths {
+            Some((rk, p)) => (rk, p, true),
+            None => (
+                encoding::table_prefix(&self.namespace, name, true)?,
+                encoding::table_prefix(&self.namespace, name, false)?,
+                false,
+            ),
+        };
         let existing = backend.get(&registry_key)?;
-        let registry = if let Some(value) = existing {
+        let (registry, created) = if let Some(value) = existing {
             let registry = Registry::decode(value.as_slice())?;
-            registry.verify::<K, V>()?;
-            registry
+            if !already_verified {
+                registry.verify::<K, V>()?;
+            }
+            (registry, false)
         } else {
             let registry = Registry::new::<K, V>()?;
             let encoded = registry.encode()?;
             backend.put(&registry_key, &encoded)?;
-            registry
+            (registry, true)
         };
         let index = tables.len();
         tables.push(TableState {
             name: name.to_owned(),
             prefix,
             registry_key,
+            initial_rows: registry.rows,
             registry,
             dirty: false,
+            created,
             opened: true,
         });
         Ok(index)
-    }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static SOURCE_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn source_scan_calls() -> usize {
-    SOURCE_SCAN_CALLS.with(std::cell::Cell::get)
-}
-
-pub(crate) enum Source<'table, 'db> {
-    Read(Arc<ReadContext>),
-    Write(&'table RawWriter<'db>),
-}
-
-impl Source<'_, '_> {
-    pub fn get(&self, key: &[u8]) -> Result<Option<volume::Value>> {
-        match self {
-            Self::Read(context) => context.snapshot.get(key),
-            Self::Write(writer) => writer.transaction_ref()?.get(key),
-        }
-    }
-
-    pub fn scan(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
-        #[cfg(test)]
-        SOURCE_SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
-        match self {
-            Self::Read(context) => {
-                let scan = if reverse {
-                    context.snapshot.scan_reverse(Some(cursor), limit)?
-                } else {
-                    context.snapshot.scan(Some(cursor), limit)?
-                };
-                Ok(ScanBatch::Volume(Arc::new(scan)))
-            }
-            Self::Write(writer) => writer.transaction_ref()?.scan(cursor, reverse, limit),
-        }
-    }
-
-    pub fn retain(&self, bytes: &[u8]) -> Result<volume::Value> {
-        match self {
-            Self::Read(context) => context.snapshot.retain_bytes(bytes),
-            Self::Write(writer) => writer.transaction_ref()?.retain_bytes(bytes),
-        }
     }
 }

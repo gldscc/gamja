@@ -7,6 +7,7 @@ pub(crate) use decode::*;
 pub(crate) use key::*;
 pub(crate) use record::*;
 pub(crate) const SYSTEM: TableDefinition<&str, u64> = TableDefinition::new("system");
+pub(crate) const OP_COUNTERS: TableDefinition<u64, &[u8]> = TableDefinition::new("op_counters");
 pub(crate) const OPERATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("operations");
 pub(crate) const OBJECTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("objects");
 pub const SCHEMA_VERSION: u64 = 2;

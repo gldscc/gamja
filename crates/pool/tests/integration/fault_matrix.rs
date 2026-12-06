@@ -440,7 +440,9 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
                 tx.abort()?;
             }
 
-            let res = objects.put_object_bytes(BUCKET, "alpha", &v2, ObjectCondition::Any, b"v2");
+            let res = objects
+                .put_object_bytes(BUCKET, "alpha", &v2, ObjectCondition::Any, b"v2")
+                .and_then(|_| pool.raw_store().flush_delta_overlay());
             assert!(res.is_err(), "expected I/O fault failure for {label}");
             assert!(
                 pool.raw_store().is_fenced(),

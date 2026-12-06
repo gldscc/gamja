@@ -24,6 +24,14 @@ impl NativeListingNode<'_> {
         self.node.attrs.kind
     }
 
+    pub fn subdir_count(&self) -> u64 {
+        if self.node.attrs.kind == FileKind::Directory {
+            u64::from(self.node.attrs.nlink.saturating_sub(2))
+        } else {
+            0
+        }
+    }
+
     pub fn metadata(self) -> Result<(FileAttributes, Option<ChunkId>, Vec<u8>)> {
         if self.node.attrs.kind != FileKind::File {
             return Err(Error::NotFound);

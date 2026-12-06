@@ -10,7 +10,7 @@ use crate::{
         MapCluster, TestTablePort, http_post_json, impl_table_port, make_schema, split_dir,
         start_gateway,
     },
-    vector::{http::execute_vector_query_with_stats, hybrid::execute_hybrid_query_with_stats},
+    vector::{http::DensePlan, hybrid::HybridPlan, pipeline::VectorSearchPipeline},
 };
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, CompactVectorsReq,
@@ -387,9 +387,14 @@ async fn http_hybrid_multivec_rbac_and_non_hydrated_pushdown() {
         include_item: true,
         explain: true,
     };
-    let (hresp, hs) =
-        execute_hybrid_query_with_stats(&hreq, None, &schema, cluster.as_ref(), cluster.as_ref())
-            .unwrap();
+    let (hresp, hs) = VectorSearchPipeline::<HybridPlan>::execute_with_stats(
+        &hreq,
+        None,
+        &schema,
+        cluster.as_ref(),
+        cluster.as_ref(),
+    )
+    .unwrap();
     assert_eq!(
         (
             hs.pushdown_partitions,
@@ -409,7 +414,7 @@ async fn http_hybrid_multivec_rbac_and_non_hydrated_pushdown() {
     );
     assert!(hresp.items.iter().all(|h| h.item.is_some()));
 
-    let (_, fs) = execute_hybrid_query_with_stats(
+    let (_, fs) = VectorSearchPipeline::<HybridPlan>::execute_with_stats(
         &hreq,
         Some(&AttributeValue::S("alpha".into())),
         &schema,
@@ -455,9 +460,14 @@ async fn http_hybrid_multivec_rbac_and_non_hydrated_pushdown() {
         include_vector: false,
         include_item: true,
     };
-    let (vr, vs) =
-        execute_vector_query_with_stats(&vreq, &schema, cluster.as_ref(), cluster.as_ref())
-            .unwrap();
+    let (vr, vs) = VectorSearchPipeline::<DensePlan>::execute_with_stats(
+        &vreq,
+        vreq.partition_key.as_ref(),
+        &schema,
+        cluster.as_ref(),
+        cluster.as_ref(),
+    )
+    .unwrap();
     assert_eq!(
         (
             vs.pushdown_partitions,

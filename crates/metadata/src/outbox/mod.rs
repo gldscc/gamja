@@ -6,22 +6,27 @@ use model::*;
 use std::ops::Bound;
 pub(crate) const OUTBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("decision_outbox");
 
-pub(crate) fn verify_schema(tx: &ReadTransaction) -> Result<()> {
+pub(crate) fn verify_schema(tx: &ReadTransaction) -> Result<u64> {
     let system = tx.open_table(SYSTEM)?;
     match system.get("decision_outbox_version")?.map(|v| v.value()) {
         None => Err(Error::corruption("missing metadata decision outbox")),
         Some(1) => {
             let table = tx.open_table(OUTBOX)?;
-            if table.len()? > MAX_DECISION_OUTBOX as u64 {
+            let len = table.len()?;
+            if len > MAX_DECISION_OUTBOX as u64 {
                 return Err(Error::corruption("decision outbox exceeds capacity"));
             }
-            Ok(())
+            Ok(len)
         }
         Some(_) => Err(Error::corruption("unsupported decision outbox feature")),
     }
 }
 /// Stop new preparations before consuming a client stream while notification capacity is exhausted.
-pub(crate) fn admit_upload(tx: &WriteTransaction<'_>, request: &UploadRequest) -> Result<()> {
+pub(crate) fn admit_upload(
+    outbox_len: &std::sync::atomic::AtomicU64,
+    tx: &WriteTransaction<'_>,
+    request: &UploadRequest,
+) -> Result<()> {
     let table = tx.open_table(OUTBOX)?;
     let key = operation_key(request.dataset_id, request.operation_id);
     if let Some(value) = table.get(key.as_slice())? {
@@ -30,14 +35,20 @@ pub(crate) fn admit_upload(tx: &WriteTransaction<'_>, request: &UploadRequest) -
         }
         return Ok(());
     }
-    if table.len()? >= MAX_DECISION_OUTBOX as u64 {
+    let observed = table.len()?;
+    outbox_len.store(observed, std::sync::atomic::Ordering::Release);
+    if observed >= MAX_DECISION_OUTBOX as u64 {
         return Err(Error::ResourceExhausted(
             "terminal decision outbox is full".into(),
         ));
     }
     Ok(())
 }
-pub(crate) fn enqueue(tx: &WriteTransaction<'_>, record: &OperationRecord) -> Result<()> {
+pub(crate) fn enqueue(
+    outbox_len: &std::sync::atomic::AtomicU64,
+    tx: &WriteTransaction<'_>,
+    record: &OperationRecord,
+) -> Result<()> {
     if matches!(record.outcome, Outcome::Pending) {
         return Err(Error::corruption("cannot enqueue pending decision"));
     }
@@ -49,12 +60,18 @@ pub(crate) fn enqueue(tx: &WriteTransaction<'_>, record: &OperationRecord) -> Re
         }
         return Ok(());
     }
-    if table.len()? >= MAX_DECISION_OUTBOX as u64 {
+    let observed = table.len()?;
+    if observed >= MAX_DECISION_OUTBOX as u64 {
+        outbox_len.store(observed, std::sync::atomic::Ordering::Release);
         return Err(Error::ResourceExhausted(
             "terminal decision outbox is full".into(),
         ));
     }
     table.insert(key.as_slice(), &[1][..])?;
+    outbox_len.store(
+        observed.saturating_add(1),
+        std::sync::atomic::Ordering::Release,
+    );
     Ok(())
 }
 impl DecisionOutbox for MetadataStore {
@@ -128,6 +145,9 @@ impl DecisionOutbox for MetadataStore {
             }
             drop(value);
             queue.remove(key.as_slice())?;
+            let next_len = queue.len()?;
+            self.outbox_len
+                .store(next_len, std::sync::atomic::Ordering::Release);
         }
         tx.commit()
     }

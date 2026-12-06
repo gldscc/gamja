@@ -122,37 +122,63 @@ impl NamespacePort for MetadataStore {
     }
 
     fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId> {
+        const OP_BATCH_SIZE: u128 = 64;
         if let Some(allocator) = &self.allocator {
             return allocator.allocate_operation(dataset);
         }
-        let tx = self.database.begin_write()?;
-        let next;
+        let mut batches = self
+            .op_batches
+            .lock()
+            .map_err(|_| Error::Conflict("operation allocator lock poisoned".into()))?;
+        if let Some(batch) = batches.get_mut(&dataset.0)
+            && batch.next <= batch.end
         {
-            let mut system = tx.open_table(SYSTEM)?;
-            let high_key = format!("operation/{}/high", dataset.0);
-            let low_key = format!("operation/{}/low", dataset.0);
-            let high = system.get(high_key.as_str())?.map_or(0, |v| v.value());
-            let low = system.get(low_key.as_str())?.map_or(0, |v| v.value());
-            let reserved = ((high as u128) << 64) | low as u128;
-            let operations = tx.open_table(OPERATIONS)?;
-            let first = operation_key(dataset, OperationId(0));
-            let last = operation_key(dataset, OperationId(u128::MAX));
-            let existing = operations
-                .range(first.as_slice()..=last.as_slice())?
-                .next_back()
-                .transpose()?
-                .map(|(key, _)| decode_operation_key(key.value()).map(|(_, op)| op.0))
-                .transpose()?
-                .unwrap_or(0);
-            next = reserved
-                .max(existing)
+            let allocated = batch.next;
+            batch.next += 1;
+            return Ok(OperationId(allocated));
+        }
+        let tx = self.database.begin_write_for(dataset.0)?;
+        let batch_start;
+        let batch_end;
+        {
+            let mut counters = tx.open_table(OP_COUNTERS)?;
+            let current = match counters.get(dataset.0)? {
+                Some(bytes) => {
+                    let raw = bytes.value();
+                    if raw.len() != 16 {
+                        return Err(Error::corruption("invalid binary operation counter"));
+                    }
+                    binary::read_u128_be(raw)?
+                }
+                None => {
+                    // One-time upgrade fallback for datasets initialized before OP_COUNTERS existed.
+                    let operations = tx.open_table(OPERATIONS)?;
+                    let first = operation_key(dataset, OperationId(0));
+                    let last = operation_key(dataset, OperationId(u128::MAX));
+                    operations
+                        .range(first.as_slice()..=last.as_slice())?
+                        .next_back()
+                        .transpose()?
+                        .map(|(key, _)| decode_operation_key(key.value()).map(|(_, op)| op.0))
+                        .transpose()?
+                        .unwrap_or(0)
+                }
+            };
+            batch_start = current
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("operation ID space exhausted".into()))?;
-            system.insert(high_key.as_str(), (next >> 64) as u64)?;
-            system.insert(low_key.as_str(), next as u64)?;
+            batch_end = batch_start.saturating_add(OP_BATCH_SIZE - 1);
+            counters.insert(dataset.0, batch_end.to_be_bytes().as_slice())?;
         }
         tx.commit()?;
-        Ok(OperationId(next))
+        batches.insert(
+            dataset.0,
+            crate::database::OpBatch {
+                next: batch_start + 1,
+                end: batch_end,
+            },
+        );
+        Ok(OperationId(batch_start))
     }
 
     fn delete_object(
@@ -162,7 +188,7 @@ impl NamespacePort for MetadataStore {
         condition: ObjectCondition,
     ) -> Result<()> {
         let encoded = object_key(dataset, key)?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_write_for(dataset.0)?;
         {
             let mut objects = tx.open_table(OBJECTS)?;
             let current = objects
@@ -233,7 +259,7 @@ impl NamespacePort for MetadataStore {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         let source_key = object_key(dataset, source)?;
         let destination_key = object_key(dataset, destination)?;
-        let tx = self.database.begin_write()?;
+        let tx = self.database.begin_write_for(dataset.0)?;
         {
             let mut table = tx.open_table(OBJECTS)?;
             let mut record = {

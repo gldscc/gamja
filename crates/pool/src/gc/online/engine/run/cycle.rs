@@ -78,8 +78,7 @@ impl OnlineGcEngine {
             self.update_pressure_state(disk_usage_pct, tier);
         }
         let threshold_pct = tier.live_ratio_threshold_pct();
-        let (mut marks, candidates) =
-            self.run_mark_phase(&snap_mark, g_mark, &active_cursors, threshold_pct, &check)?;
+        let mut marks = self.run_mark_phase(&snap_mark, g_mark, &check)?;
 
         if request.dry_run {
             let report = self.build_dry_run_report(
@@ -91,7 +90,6 @@ impl OnlineGcEngine {
                     tier,
                     disk_usage_pct,
                     threshold_pct,
-                    candidate_count: candidates.len(),
                 },
             )?;
             drop(marks);
@@ -99,9 +97,8 @@ impl OnlineGcEngine {
             return Ok(report);
         }
 
-        // Phase 2: CAS Micro-Batch Compaction + Safe Dead-Metadata Pruning.
-        let compact =
-            self.run_compaction_phase(&snap_mark, &mut marks, &candidates, tier, deadline, &check)?;
+        // Phase 2: Safe Dead-Metadata Pruning + SlabFabric Compaction.
+        let compact = self.run_compaction_phase(&snap_mark, &mut marks, &check)?;
 
         // CRITICAL: Drop `snap_mark` and `marks` BEFORE Phase 3 so our own mark snapshot never
         // pins `min_active_reader_gen` and blocks reclaiming the segments we just retired!
@@ -113,7 +110,9 @@ impl OnlineGcEngine {
         expired_this_run = expired_this_run.saturating_add(reclaim.expired_pins);
         reclaimed_segments_total =
             reclaimed_segments_total.saturating_add(reclaim.reclaimed_segments);
-        reclaimed_bytes_total = reclaimed_bytes_total.saturating_add(reclaim.reclaimed_bytes);
+        reclaimed_bytes_total = reclaimed_bytes_total
+            .saturating_add(reclaim.reclaimed_bytes)
+            .saturating_add(compact.slab_reclaimed_bytes);
 
         if disk_usage_override.is_none() {
             let refreshed = compute_store_disk_usage_pct(&self.store);
@@ -163,11 +162,10 @@ impl OnlineGcEngine {
             retained_segments: retained,
             reclaimed_bytes: 0,
             detail: format!(
-                "dry_run: tier={} usage={}% threshold={}% candidates={}",
+                "dry_run: tier={} usage={}% threshold={}%",
                 params.tier.as_str(),
                 params.disk_usage_pct,
                 params.threshold_pct,
-                params.candidate_count,
             ),
         })
     }
@@ -178,8 +176,13 @@ impl OnlineGcEngine {
             .fetch_add(telemetry.reclaimed_bytes_total, Ordering::Relaxed);
         self.compacted_bytes_total
             .fetch_add(telemetry.compact.compacted_bytes, Ordering::Relaxed);
-        self.compacted_chunks_total
-            .fetch_add(telemetry.compact.compacted_chunks, Ordering::Relaxed);
+        self.compacted_chunks_total.fetch_add(
+            telemetry
+                .compact
+                .compacted_chunks
+                .saturating_add(telemetry.compact.relocated_extents),
+            Ordering::Relaxed,
+        );
 
         let report = OnlineGcReport {
             ran: true,
@@ -188,13 +191,16 @@ impl OnlineGcEngine {
             retained_segments: telemetry.reclaim.retained_segments,
             reclaimed_bytes: telemetry.reclaimed_bytes_total,
             detail: format!(
-                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} pruned_locators={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
+                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} relocated_extents={} slab_reclaimed_bytes={} pruned_manifest_blocks={} released_slab_extents={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
                 telemetry.tier.as_str(),
                 telemetry.disk_usage_pct,
                 telemetry.threshold_pct,
                 telemetry.compact.compacted_chunks,
                 telemetry.compact.compacted_bytes,
-                telemetry.compact.pruned_locators,
+                telemetry.compact.relocated_extents,
+                telemetry.compact.slab_reclaimed_bytes,
+                telemetry.compact.pruned_manifest_blocks,
+                telemetry.compact.released_slab_extents,
                 telemetry.reclaim.newly_retired,
                 telemetry.reclaimed_segments_total,
                 telemetry.reclaimed_bytes_total,

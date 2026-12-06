@@ -68,9 +68,13 @@ pub trait PoolStorageAccess: Send + Sync {
         op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> model::Result<()>,
     ) -> model::Result<()>;
 
-    /// Borrow the underlying `volume::Store` handle when a collaborator such as
-    /// [`replication::ErasureReader`] requires direct store access.
+    /// Borrow the underlying `volume::Store` handle when a collaborator requires direct store access.
     fn raw_volume_store(&self) -> Arc<volume::Store>;
+
+    /// Borrow the underlying `SlabFabric` port when backed by a full [`Pool`].
+    fn slab_port(&self) -> Option<Arc<dyn contracts::slab::SlabPort>> {
+        None
+    }
 
     /// Bounded batch size for background checkpoint and rollup write transactions.
     fn checkpoint_batch_limit(&self) -> usize {
@@ -201,16 +205,19 @@ impl PoolStorageAccess for Pool {
     fn raw_volume_store(&self) -> Arc<volume::Store> {
         self.raw_store()
     }
+
+    fn slab_port(&self) -> Option<Arc<dyn contracts::slab::SlabPort>> {
+        Some(Arc::clone(self.blob.slab()))
+    }
 }
 
 pub use backup::{
     BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
     RestoredObject, RestoredSnapshot, RestoredWormSnapshot, ScheduleEvaluation,
     SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
-    WormLockStore,
+    WormLockStore, WormObjectInput,
 };
 pub use microstore::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard};
-pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
 pub use objects::journal::approval as object_approval;
 pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;

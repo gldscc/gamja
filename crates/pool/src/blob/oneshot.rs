@@ -132,6 +132,7 @@ impl NativeBlob {
         }
         let stage = Stage {
             kind: StageKind::Prepared,
+            merkle_digest: false,
             epoch: 2,
             logical,
             chunks: ptrs.len() as u64,

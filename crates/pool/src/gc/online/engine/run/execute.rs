@@ -1,23 +1,15 @@
-//! Phase 1 mark, Phase 2 compaction/pruning, and Phase 3 epoch-deferred reclamation execution.
+//! Phase 1 mark, Phase 2 pruning/compaction, and Phase 3 epoch-deferred reclamation execution.
 
 use super::{CompactionSummary, ReclaimSummary};
 use crate::gc::{
     Stats,
     mark::{self, OnlineMarks},
-    online::{
-        AdaptiveThresholdTier,
-        compact::{RelocateRequest, TokenBucket, relocate_candidates},
-        engine::OnlineGcEngine,
-        plan::{
-            CandidateSegment, CandidateSelectRequest, find_unreachable_segments, select_candidates,
-        },
-        prune::prune_dead_metadata,
-    },
+    online::{engine::OnlineGcEngine, plan::find_unreachable_segments, prune::prune_dead_metadata},
     trace::{self, SurveyMode, TracePolicy},
 };
 use model::{Error, Result};
-use std::{collections::BTreeSet, sync::atomic::Ordering, time::Instant};
-use volume::{HIGH_PRESSURE_DISK_USAGE_PCT, PAGE_BYTES, SegmentRef, tree::Tree};
+use std::sync::atomic::Ordering;
+use volume::{HIGH_PRESSURE_DISK_USAGE_PCT, tree::Tree};
 
 impl OnlineGcEngine {
     pub(super) fn pre_mark_reclaim(
@@ -48,10 +40,8 @@ impl OnlineGcEngine {
         &self,
         snap_mark: &volume::Snapshot,
         g_mark: u64,
-        _active_cursors: &[SegmentRef],
-        threshold_pct: u8,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(OnlineMarks, Vec<CandidateSegment>)> {
+    ) -> Result<OnlineMarks> {
         let survey = trace::survey_snapshot(snap_mark, SurveyMode::FastOnline, check)?;
         let maximum = survey.mark_bound(128)?;
         let pages = mark::Marks::pages_for(maximum)?;
@@ -87,81 +77,37 @@ impl OnlineGcEngine {
             &mut marks,
             TracePolicy {
                 has_block_references: survey.block_references != 0,
+                verify_manifests: false,
                 check,
             },
             &mut mark_stats,
         )?;
 
-        let candidates = select_candidates(
-            snap_mark,
-            &mut marks,
-            CandidateSelectRequest {
-                threshold_pct,
-                limit: self.config.max_segments_per_run,
-                check,
-            },
-        )?;
-        Ok((marks, candidates))
+        Ok(marks)
     }
 
     pub(super) fn run_compaction_phase(
         &self,
         snap_mark: &volume::Snapshot,
         marks: &mut OnlineMarks,
-        candidates: &[CandidateSegment],
-        tier: AdaptiveThresholdTier,
-        deadline: Instant,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<CompactionSummary> {
-        let mut summary = CompactionSummary::default();
-        let candidate_set: BTreeSet<SegmentRef> = candidates.iter().map(|c| c.segment).collect();
-        let effective_bw = tier.effective_bandwidth_bytes_per_sec(self.config.max_bytes_per_sec);
-        let max_batch_bytes = self
-            .config
-            .max_batch_bytes
-            .min(self.store.limits().max_write_bytes / 4)
-            .min(self.store.limits().max_transfer_bytes)
-            .max(PAGE_BYTES);
-        let burst_bytes = (effective_bw / 4)
-            .max(max_batch_bytes as u64)
-            .min(effective_bw);
-        let mut bucket = TokenBucket::new(effective_bw, burst_bytes);
+        let prune_stats = prune_dead_metadata(self, snap_mark, marks, check)?;
+        let mut summary = CompactionSummary {
+            compacted_chunks: prune_stats.gc.copied_chunks,
+            compacted_bytes: prune_stats.gc.copied_bytes,
+            pruned_manifest_blocks: prune_stats.gc.pruned_manifest_blocks,
+            released_slab_extents: prune_stats.gc.released_slab_extents,
+            cas_skipped: prune_stats.cas_skipped,
+            ..CompactionSummary::default()
+        };
 
-        if !candidate_set.is_empty() {
-            let compact_stats = relocate_candidates(
-                self,
-                snap_mark,
-                marks,
-                &mut bucket,
-                RelocateRequest {
-                    candidate_set: &candidate_set,
-                    max_batch_bytes,
-                    deadline,
-                    check,
-                },
-            )?;
-            summary.compacted_chunks = compact_stats.gc.copied_chunks;
-            summary.compacted_bytes = compact_stats.gc.copied_bytes;
-            summary.cas_skipped = compact_stats.skipped;
+        check()?;
+        if let Some(blob) = &self.blob {
+            let report = blob.slab().compact_eligible_slabs()?;
+            summary.relocated_extents = report.relocated_extents as u64;
+            summary.slab_reclaimed_bytes = report.reclaimed_bytes;
         }
-
-        let prune_stats = prune_dead_metadata(
-            self,
-            snap_mark,
-            marks,
-            &candidate_set,
-            &mut bucket,
-            deadline,
-            check,
-        )?;
-        summary.pruned_locators = prune_stats.gc.pruned_locators;
-        summary.compacted_chunks = summary
-            .compacted_chunks
-            .saturating_add(prune_stats.gc.copied_chunks);
-        summary.compacted_bytes = summary
-            .compacted_bytes
-            .saturating_add(prune_stats.gc.copied_bytes);
-        summary.cas_skipped = summary.cas_skipped.saturating_add(prune_stats.cas_skipped);
         Ok(summary)
     }
 

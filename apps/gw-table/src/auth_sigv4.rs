@@ -74,26 +74,6 @@ impl SigV4Verifier {
         self
     }
 
-    #[cfg(test)]
-    pub async fn verify_and_authorize_at(
-        &self,
-        request: SigV4Request<'_>,
-        action: &str,
-        table_name: Option<&str>,
-        is_write: bool,
-        now_secs: u64,
-    ) -> Result<AuthIdentity, DynamoError> {
-        self.verify_and_authorize_ctx_at(
-            request,
-            action,
-            table_name,
-            is_write,
-            &TableAuthContext::default(),
-            now_secs,
-        )
-        .await
-    }
-
     pub async fn verify_and_authorize_ctx(
         &self,
         request: SigV4Request<'_>,

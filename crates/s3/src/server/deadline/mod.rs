@@ -37,15 +37,9 @@ struct Pending {
 pub(super) struct Token {
     ended: AtomicBool,
     pub(super) at: Instant,
-    permit: Mutex<Option<(tokio::sync::OwnedSemaphorePermit, Option<SlotTiming>)>>,
+    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     io: Mutex<Option<Arc<super::request::RequestIo>>>,
     trace: Option<Arc<Trace>>,
-}
-pub(super) struct SlotTiming {
-    pub admitted: Instant,
-    pub queued: Duration,
-    pub handler: Duration,
-    pub status: u16,
 }
 pub(super) struct ConnectionGuard(Deadlines);
 impl Drop for ConnectionGuard {
@@ -172,22 +166,7 @@ impl Token {
             trace.mark(Stage::ReplySent);
         }
         self.io.lock().take();
-        if let Some((permit, timing)) = self.permit.lock().take() {
-            drop(permit);
-            if let Some(timing) = timing {
-                model::log::info(
-                    "s3_slot",
-                    "released",
-                    &[
-                        model::log::Field::u64("status", u64::from(timing.status)),
-                        model::log::Field::u64("flushed", u64::from(flushed)),
-                        model::log::Field::u128("slot_us", timing.admitted.elapsed().as_micros()),
-                        model::log::Field::u128("admission_us", timing.queued.as_micros()),
-                        model::log::Field::u128("handler_us", timing.handler.as_micros()),
-                    ],
-                );
-            }
-        }
+        drop(self.permit.lock().take());
     }
 }
 pub(super) struct Io {
@@ -247,7 +226,6 @@ impl ResponseBody {
         mut response: http::Response<Body>,
         token: Arc<Token>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
-        timing: Option<SlotTiming>,
     ) -> http::Response<Self> {
         if let Some(trace) = &token.trace {
             trace.set_status(u32::from(response.status().as_u16()));
@@ -256,16 +234,15 @@ impl ResponseBody {
                 response.headers_mut().insert(RESPONSE_ID_HEADER, value);
             }
         }
-        response.map(|inner| Self::new(inner, token, permit, timing))
+        response.map(|inner| Self::new(inner, token, permit))
     }
 
     pub(super) fn new(
         inner: Body,
         token: Arc<Token>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
-        timing: Option<SlotTiming>,
     ) -> Self {
-        *token.permit.lock() = permit.map(|permit| (permit, timing));
+        *token.permit.lock() = permit;
         Self {
             inner: Box::pin(inner),
             token,
@@ -342,7 +319,6 @@ mod tests {
             Body::empty(),
             tok,
             Some(slots.clone().acquire_owned().await.unwrap()),
-            None,
         );
         assert!(body.is_end_stream());
         drop(body);
@@ -357,7 +333,6 @@ mod tests {
             Body::from("pending".to_owned()),
             d.begin(None),
             Some(slots.clone().acquire_owned().await.unwrap()),
-            None,
         );
         drop(guard);
         assert_eq!(slots.available_permits(), 1);

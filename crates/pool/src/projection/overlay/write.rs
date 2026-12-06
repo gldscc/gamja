@@ -278,11 +278,11 @@ fn prepare_and_commit_blob(
     inode_id: u64,
     data: &[u8],
 ) -> Result<PreparedReceipt> {
-    let op_id = allocator.allocate_operation(crate::SYSTEM_DATASET)?;
+    let op_id = allocator.allocate_operation(model::DatasetId::SYSTEM)?;
     let mut cursor = Cursor::new(data);
-    let receipt = blob.prepare(crate::SYSTEM_DATASET, op_id, &mut cursor)?;
+    let receipt = blob.prepare(model::DatasetId::SYSTEM, op_id, &mut cursor)?;
     blob.apply_decision(&OperationDecision::Committed(CommittedObject {
-        dataset_id: crate::SYSTEM_DATASET,
+        dataset_id: model::DatasetId::SYSTEM,
         key: format!("proj/{}/inode/{}", record.projection_id, inode_id),
         generation: 1,
         receipt: receipt.clone(),

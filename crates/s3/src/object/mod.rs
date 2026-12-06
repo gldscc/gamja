@@ -39,8 +39,3 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
     };
     encode_meta(&attributes).map_err(model::Error::backend)
 }
-
-pub(crate) fn put_trace() -> bool {
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("GAMJA_S3_PUT_TRACE").is_some())
-}

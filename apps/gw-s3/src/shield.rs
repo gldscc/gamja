@@ -4,21 +4,12 @@
 use crate::outbox::S3OutboxEmitter;
 use contracts::security_shield::{RansomwareAlertPayload, ShieldPolicy};
 use contracts::shield::{COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compressed_bytes};
-use model::{CachePadded, DatasetId, Result};
-use parking_lot::Mutex;
-use std::{
-    borrow::Borrow,
-    collections::{HashMap, VecDeque},
-    hash::{Hash, Hasher},
-    io::Read,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use model::{DatasetId, Result, cache::ShardedTtlClockCache};
+use std::{io::Read, sync::Arc, time::Duration};
 
 const SAMPLE_BYTES: usize = COMPRESS_SAMPLE_BYTES;
 const WRITER_SHARDS: usize = 16;
 const MAX_WRITER_CACHE: usize = 4096;
-const MAX_WRITERS_PER_SHARD: usize = MAX_WRITER_CACHE / WRITER_SHARDS;
 const WRITER_TTL: Duration = Duration::from_secs(300);
 
 /// Lock-free fixed-size sliding-window ransomware burst detector for `gamja-gw-s3`,
@@ -162,163 +153,9 @@ impl Read for ShieldProbeReader<'_> {
     }
 }
 
-fn writer_shard_index(bucket: &str, key: &str) -> usize {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bucket.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    for &b in key.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (WRITER_SHARDS - 1)
-}
-
-trait WriterKeyRef {
-    fn parts(&self) -> (&str, &str);
-}
-
-impl PartialEq for dyn WriterKeyRef + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.parts() == other.parts()
-    }
-}
-
-impl Eq for dyn WriterKeyRef + '_ {}
-
-impl Hash for dyn WriterKeyRef + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.parts().hash(state);
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct WriterKey(String, String);
-
-impl Hash for WriterKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.parts().hash(state);
-    }
-}
-
-impl WriterKeyRef for WriterKey {
-    fn parts(&self) -> (&str, &str) {
-        (&self.0, &self.1)
-    }
-}
-
-impl<'a> WriterKeyRef for (&'a str, &'a str) {
-    fn parts(&self) -> (&str, &str) {
-        (self.0, self.1)
-    }
-}
-
-impl<'a> Borrow<dyn WriterKeyRef + 'a> for WriterKey {
-    fn borrow(&self) -> &(dyn WriterKeyRef + 'a) {
-        self
-    }
-}
-
-struct WriterEntry {
-    principal: String,
-    recorded_at: Instant,
-    seq: u64,
-}
-
-#[derive(Default)]
-struct WriterShard {
-    entries: HashMap<WriterKey, WriterEntry>,
-    order: VecDeque<(u64, WriterKey)>,
-    next_seq: u64,
-    oldest_recorded_at: Option<Instant>,
-}
-
-impl WriterShard {
-    fn prune_expired(&mut self, now: Instant) {
-        if !self
-            .oldest_recorded_at
-            .is_some_and(|oldest| now.saturating_duration_since(oldest) > WRITER_TTL)
-        {
-            return;
-        }
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) <= WRITER_TTL);
-        self.oldest_recorded_at = self.entries.values().map(|e| e.recorded_at).min();
-        if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
-            self.order
-                .retain(|(seq, k)| self.entries.get(k).is_some_and(|e| e.seq == *seq));
-        } else {
-            while let Some((seq, front_key)) = self.order.front() {
-                if self.entries.get(front_key).is_some_and(|e| e.seq == *seq) {
-                    break;
-                }
-                self.order.pop_front();
-            }
-        }
-    }
-
-    fn record_at(&mut self, bucket: &str, key: &str, principal: &str, now: Instant) {
-        self.prune_expired(now);
-
-        let lookup = (bucket, key);
-        let lookup_ref: &dyn WriterKeyRef = &lookup;
-        if !self.entries.contains_key(lookup_ref) {
-            while self.entries.len() >= MAX_WRITERS_PER_SHARD {
-                let Some((seq, oldest_key)) = self.order.pop_front() else {
-                    break;
-                };
-                if self
-                    .entries
-                    .get(&oldest_key)
-                    .is_some_and(|entry| entry.seq == seq)
-                {
-                    self.entries.remove(&oldest_key);
-                }
-            }
-        }
-
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let composite_key = WriterKey(bucket.to_owned(), key.to_owned());
-        self.entries.insert(
-            composite_key.clone(),
-            WriterEntry {
-                principal: principal.to_owned(),
-                recorded_at: now,
-                seq,
-            },
-        );
-        self.oldest_recorded_at = Some(self.oldest_recorded_at.map_or(now, |o| o.min(now)));
-        self.order.push_back((seq, composite_key));
-        if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
-            self.order
-                .retain(|(s, k)| self.entries.get(k).is_some_and(|e| e.seq == *s));
-        }
-    }
-
-    fn take_at(&mut self, bucket: &str, key: &str, now: Instant) -> Option<String> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let lookup = (bucket, key);
-        let lookup_ref: &dyn WriterKeyRef = &lookup;
-        let entry = self.entries.remove(lookup_ref)?;
-        if self.entries.is_empty() {
-            self.oldest_recorded_at = None;
-        }
-        if now.saturating_duration_since(entry.recorded_at) > WRITER_TTL {
-            return None;
-        }
-        Some(entry.principal)
-    }
-}
-
-/// 16-shard bounded map recording recent authenticated S3 writers (`(bucket, key) -> principal_id`).
+/// 16-shard TTL-bounded map recording recent authenticated S3 writers (`(bucket, key) -> principal_id`).
 pub struct RecentWriterTracker {
-    shards: [CachePadded<Mutex<WriterShard>>; WRITER_SHARDS],
+    cache: ShardedTtlClockCache<(String, String), String>,
 }
 
 impl Default for RecentWriterTracker {
@@ -329,36 +166,30 @@ impl Default for RecentWriterTracker {
 
 impl RecentWriterTracker {
     pub fn new() -> Self {
+        Self::with_ttl(WRITER_TTL)
+    }
+
+    fn with_ttl(ttl: Duration) -> Self {
         Self {
-            shards: std::array::from_fn(|_| CachePadded::new(Mutex::new(WriterShard::default()))),
+            cache: ShardedTtlClockCache::with_shards(MAX_WRITER_CACHE, WRITER_SHARDS, ttl),
         }
     }
 
     pub fn record(&self, bucket: &str, key: &str, principal: &str) {
-        self.record_at(bucket, key, principal, Instant::now());
+        if bucket.is_empty() || key.is_empty() || principal.is_empty() {
+            return;
+        }
+        self.cache
+            .insert((bucket.to_owned(), key.to_owned()), principal.to_owned());
     }
 
     pub fn take_or_fallback(&self, bucket: &str, key: &str) -> String {
         if bucket.is_empty() || key.is_empty() {
             return "s3:anonymous".to_owned();
         }
-        let idx = writer_shard_index(bucket, key);
-        let now = Instant::now();
-        let mut guard = self.shards[idx].lock();
-        if let Some(principal) = guard.take_at(bucket, key, now) {
-            return principal;
-        }
-        "s3:anonymous".to_owned()
-    }
-
-    fn record_at(&self, bucket: &str, key: &str, principal: &str, now: Instant) {
-        if bucket.is_empty() || key.is_empty() || principal.is_empty() {
-            return;
-        }
-        let idx = writer_shard_index(bucket, key);
-        self.shards[idx]
-            .lock()
-            .record_at(bucket, key, principal, now);
+        self.cache
+            .remove(&(bucket.to_owned(), key.to_owned()))
+            .unwrap_or_else(|| "s3:anonymous".to_owned())
     }
 }
 
@@ -459,57 +290,27 @@ struct OutboxRecordRequest<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recent_writer_tracker_shards_prunes_expired_and_evicts_oldest() {
-        assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<WriterShard>>>(),
-            model::CACHE_LINE_ALIGN
-        );
+    #[tokio::test]
+    async fn recent_writer_tracker_shards_prunes_expired_and_evicts_oldest() {
         let t = RecentWriterTracker::new();
-        let mut keys: [Option<String>; WRITER_SHARDS] = std::array::from_fn(|_| None);
-        for n in 0..10_000 {
-            let k = format!("obj-{n}");
-            let s = writer_shard_index("b", &k);
-            if keys[s].is_none() {
-                t.record("b", &k, &format!("u-{s}"));
-                keys[s] = Some(k);
-                if keys.iter().all(Option::is_some) {
-                    break;
-                }
-            }
-        }
-        for (s, k) in keys.iter().enumerate() {
-            let k = k.as_ref().unwrap();
-            assert_eq!(t.take_or_fallback("b", k), format!("u-{s}"));
-            assert_eq!(t.take_or_fallback("b", k), "s3:anonymous");
+        assert_eq!(t.cache.shard_count(), WRITER_SHARDS);
+        assert_eq!(t.cache.capacity(), MAX_WRITER_CACHE);
+        for i in 0..32 {
+            let k = format!("obj-{i}");
+            t.record("b", &k, &format!("u-{i}"));
+            assert_eq!(t.take_or_fallback("b", &k), format!("u-{i}"));
+            assert_eq!(t.take_or_fallback("b", &k), "s3:anonymous");
         }
 
-        let t = RecentWriterTracker::new();
-        let (exp_at, act_at) = (Instant::now(), Instant::now() + WRITER_TTL);
-        let now = act_at + Duration::from_secs(10);
-        let s0: Vec<_> = (0..100_000)
-            .map(|i| format!("h-{i}"))
-            .filter(|k| writer_shard_index("hot", k) == 0)
-            .take(MAX_WRITERS_PER_SHARD + 8)
-            .collect();
-        for (i, k) in s0[..4].iter().enumerate() {
-            t.record_at("hot", k, &format!("e-{i}"), exp_at);
+        let bounded = RecentWriterTracker::with_ttl(Duration::from_secs(60));
+        for i in 0..(MAX_WRITER_CACHE + 64) {
+            bounded.record("hot", &format!("k-{i}"), "alice");
         }
-        for (i, k) in s0[4..MAX_WRITERS_PER_SHARD].iter().enumerate() {
-            t.record_at("hot", k, &format!("a-{i}"), act_at);
-        }
-        t.record_at("hot", &s0[MAX_WRITERS_PER_SHARD], "extra", now);
-        assert_eq!(t.shards[0].lock().entries.len(), MAX_WRITERS_PER_SHARD - 3);
-        for (i, k) in s0[MAX_WRITERS_PER_SHARD + 1..][..6].iter().enumerate() {
-            t.record_at("hot", k, &format!("n-{i}"), now);
-        }
-        assert_eq!(t.shards[0].lock().entries.len(), MAX_WRITERS_PER_SHARD);
-        assert_eq!(t.take_or_fallback("hot", &s0[0]), "s3:anonymous");
-        assert_eq!(
-            t.take_or_fallback("hot", &s0[MAX_WRITERS_PER_SHARD]),
-            "extra"
-        );
-        t.record_at("hot", &s0[0], "stale", exp_at);
-        assert_eq!(t.shards[0].lock().take_at("hot", &s0[0], now), None);
+        assert!(bounded.cache.len() <= MAX_WRITER_CACHE);
+
+        let short_ttl = RecentWriterTracker::with_ttl(Duration::from_millis(20));
+        short_ttl.record("exp", "k-0", "bob");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(short_ttl.take_or_fallback("exp", "k-0"), "s3:anonymous");
     }
 }

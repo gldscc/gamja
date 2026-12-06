@@ -1,28 +1,27 @@
 #![forbid(unsafe_code)]
-//! Scheduled snapshot sealing and bounded dataset object capture for [`AgentSnapshotRuntime`].
+//! Zero-copy scheduled snapshot sealing and metadata capture for [`AgentSnapshotRuntime`].
 
 use super::{AgentSnapshotRuntime, ScheduleEvalContext};
 use crate::lifecycle::dataset::{SCHEDULED_SNAPSHOT_SEALED_BY, bounded_reason, bounded_scope};
 use contracts::security_shield::{WormLockRecord, WormLockTarget};
 use model::{DatasetId, Error, Result};
-use pool::{BackupObjectInput, SealWormSnapshotReq, quota_ilm::is_internal_system_key};
+use pool::{
+    SealWormSnapshotReq, WormLockStore, WormObjectInput, quota_ilm::is_internal_system_key,
+};
 
-/// Bounded per-snapshot object payload capture limits to protect data-plane memory.
-const MAX_SNAPSHOT_OBJECTS: usize = 4096;
-const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+/// Bounded per-snapshot object manifest count limit (zero payload bytes read into RAM).
+const MAX_SNAPSHOT_OBJECTS: usize = 65_536;
 const LIST_PAGE_LIMIT: usize = contracts::MAX_OBJECT_BATCH;
 
 /// Parameterized dataset capture limits so tests can deterministically exercise exact boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SnapshotCaptureLimits {
     pub(super) max_objects: usize,
-    pub(super) max_bytes: u64,
     pub(super) page_limit: usize,
 }
 
 pub(super) const DEFAULT_CAPTURE_LIMITS: SnapshotCaptureLimits = SnapshotCaptureLimits {
     max_objects: MAX_SNAPSHOT_OBJECTS,
-    max_bytes: MAX_SNAPSHOT_BYTES,
     page_limit: LIST_PAGE_LIMIT,
 };
 
@@ -36,16 +35,6 @@ fn exceeds_objects_err(dataset: DatasetId, max_objects: usize) -> Error {
     )
 }
 
-fn exceeds_bytes_err(dataset: DatasetId, max_bytes: u64) -> Error {
-    Error::ResourceExhausted(
-        format!(
-            "scheduled WORM snapshot for dataset {} exceeds MAX_SNAPSHOT_BYTES ({})",
-            dataset.0, max_bytes
-        )
-        .into(),
-    )
-}
-
 impl AgentSnapshotRuntime {
     pub(super) fn create_scheduled_snapshot_with_limits(
         &self,
@@ -54,8 +43,17 @@ impl AgentSnapshotRuntime {
         principal: &str,
         limits: SnapshotCaptureLimits,
     ) -> Result<Option<WormLockRecord>> {
-        let base_generation = ctx.worm.capture_baseline_snapshot()?;
-        let objects = self.collect_dataset_objects_with_limits(ctx.target.dataset_id, limits)?;
+        // Wait for or drive pending shared approval journal checkpoints to native blob stages so
+        // snapshots pin zero-copy receipts; attach SlabPort for inline fallback if contended.
+        let _ = self
+            .pool_runtime
+            .settle_pending(|| Ok(!self.pool_runtime.pending_status()?.is_empty()));
+        let worm = WormLockStore::new(std::sync::Arc::clone(&self.storage)).with_slab(
+            std::sync::Arc::clone(self.pool_runtime.pool().blob().slab()),
+        );
+        let base_generation = worm.capture_baseline_snapshot()?;
+        let objects =
+            self.collect_dataset_objects_with_limits(&worm, ctx.target.dataset_id, limits)?;
         let req = SealWormSnapshotReq {
             lock_id: snap_id.to_owned(),
             target: WormLockTarget {
@@ -74,7 +72,7 @@ impl AgentSnapshotRuntime {
             objects,
             pinned_receipts: Vec::new(),
         };
-        match ctx.worm.seal_worm_snapshot(&req) {
+        match worm.seal_worm_snapshot(&req) {
             Ok(record) => {
                 model::log::info(
                     "gamja-agent",
@@ -97,11 +95,12 @@ impl AgentSnapshotRuntime {
 
     pub(super) fn collect_dataset_objects_with_limits(
         &self,
+        worm: &WormLockStore,
         dataset: DatasetId,
         limits: SnapshotCaptureLimits,
-    ) -> Result<Vec<BackupObjectInput>> {
+    ) -> Result<Vec<WormObjectInput>> {
+        let snap = worm.snapshot()?;
         let mut out = Vec::new();
-        let mut total_bytes = 0u64;
         let mut after: Option<String> = None;
         let page_limit = limits.page_limit.clamp(1, LIST_PAGE_LIMIT);
 
@@ -124,27 +123,7 @@ impl AgentSnapshotRuntime {
                 if out.len() >= limits.max_objects {
                     return Err(exceeds_objects_err(dataset, limits.max_objects));
                 }
-                if total_bytes.saturating_add(obj.size) > limits.max_bytes {
-                    return Err(exceeds_bytes_err(dataset, limits.max_bytes));
-                }
-                let mut payload = Vec::with_capacity(obj.size as usize);
-                match self.objects.get_range(obj, 0, obj.size, &mut payload) {
-                    Ok(()) => {
-                        let actual_len = payload.len() as u64;
-                        if total_bytes.saturating_add(actual_len) > limits.max_bytes {
-                            return Err(exceeds_bytes_err(dataset, limits.max_bytes));
-                        }
-                        total_bytes = total_bytes.saturating_add(actual_len);
-                        out.push(BackupObjectInput {
-                            dataset_id: obj.dataset_id.0,
-                            key: obj.key.clone(),
-                            generation: obj.generation,
-                            payload,
-                        });
-                    }
-                    Err(Error::NotFound) => continue,
-                    Err(err) => return Err(err),
-                }
+                out.push(worm.capture_object_input(&snap, self.objects.as_ref(), obj)?);
             }
             after = page.next_cursor;
             if after.is_none() {

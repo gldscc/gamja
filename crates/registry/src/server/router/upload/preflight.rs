@@ -79,7 +79,7 @@ impl Plan {
         repo: &str,
         id: &str,
         owner: &str,
-    ) -> Result<(u64, u64, u64)> {
+    ) -> Result<(u64, u64, u64, Option<crate::upload::Sha256Checkpoint>)> {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
         let limit = self.check_value(state, &value, self.length)?;
         let (counters, _) = storage::counters(state)?;
@@ -92,7 +92,7 @@ impl Plan {
         }) {
             return Err(Error::busy());
         }
-        Ok((limit, value.expires, counters.bytes))
+        Ok((limit, value.expires, counters.bytes, value.sha256_state))
     }
     pub fn check_value(
         &self,

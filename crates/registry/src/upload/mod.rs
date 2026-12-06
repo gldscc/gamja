@@ -8,7 +8,58 @@ use crate::{
 };
 use model::ObjectCondition;
 use serde::{Deserialize, Serialize};
+use sha2::{
+    Digest,
+    digest::common::hazmat::{SerializableState, SerializedState},
+};
 use std::{io::Write, sync::Arc};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct Sha256Checkpoint {
+    pub total_bytes: u64,
+    pub serialized_hex: String,
+}
+
+impl Sha256Checkpoint {
+    pub fn new() -> Self {
+        let state = sha2::Sha256::new().serialize();
+        Self {
+            total_bytes: 0,
+            serialized_hex: model::hex::encode(state.as_slice()),
+        }
+    }
+
+    pub fn to_hasher(&self) -> Option<sha2::Sha256> {
+        let bytes = model::hex::decode_vec(&self.serialized_hex).ok()?;
+        let mut state = SerializedState::<sha2::Sha256>::default();
+        if bytes.len() != state.len() {
+            return None;
+        }
+        state.as_mut_slice().copy_from_slice(&bytes);
+        sha2::Sha256::deserialize(&state).ok()
+    }
+
+    pub fn from_hasher(total_bytes: u64, hasher: &sha2::Sha256) -> Self {
+        let state = hasher.serialize();
+        Self {
+            total_bytes,
+            serialized_hex: model::hex::encode(state.as_slice()),
+        }
+    }
+
+    pub fn advance(&self, chunk: &[u8]) -> Option<Self> {
+        let mut hasher = self.to_hasher()?;
+        hasher.update(chunk);
+        let next_total = self.total_bytes.checked_add(chunk.len() as u64)?;
+        Some(Self::from_hasher(next_total, &hasher))
+    }
+
+    pub fn finish_digest(&self) -> Option<String> {
+        let hasher = self.to_hasher()?;
+        Some(format!("sha256:{}", model::hex::encode(&hasher.finalize())))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Upload {
     pub id: String,
@@ -20,6 +71,8 @@ pub(crate) struct Upload {
     pub expires: u64,
     pub digest: Option<String>,
     pub cleanup: u32,
+    #[serde(default)]
+    pub sha256_state: Option<Sha256Checkpoint>,
 }
 #[derive(Serialize, Deserialize)]
 struct Part {

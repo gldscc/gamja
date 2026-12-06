@@ -67,6 +67,11 @@ fn append_inline(
     let mut next = value.clone();
     next.bytes += byte_len;
     next.parts += 1;
+    next.sha256_state = value
+        .sha256_state
+        .as_ref()
+        .filter(|cp| cp.total_bytes == value.bytes)
+        .and_then(|cp| cp.advance(bytes));
     if finalizing {
         // The durable part and frozen offset become visible in the same CAS.
         next.phase = "finalizing".into();
@@ -232,6 +237,11 @@ fn append_staged_object(
         let mut next = value.clone();
         next.bytes += staged_bytes;
         next.parts += 1;
+        next.sha256_state = obj
+            .cumulative_sha256
+            .as_ref()
+            .filter(|(before, _)| *before == value.bytes)
+            .map(|(_, cp)| cp.clone());
         if req.finalizing {
             // The durable part, quota charge, and frozen offset become visible in the same CAS.
             next.phase = "finalizing".into();

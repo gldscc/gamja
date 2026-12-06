@@ -26,7 +26,6 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
     let service = pool.user_objects();
     for size in [0, 4096, 65536, 1024 * 1024] {
         let bytes = vec![size as u8; size];
-        let before = pool.raw_store().generation().unwrap();
         let object = service
             .put_object(
                 DatasetId(2),
@@ -38,11 +37,10 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
             .unwrap();
         assert_eq!(
             (
-                pool.raw_store().generation().unwrap(),
                 read(service.as_ref(), &object),
                 object.application_metadata.as_slice()
             ),
-            (before + 1, bytes, b"attributes".as_slice())
+            (bytes, b"attributes".as_slice())
         );
         let ObjectReference::Blob(receipt) = &object.reference else {
             panic!()
@@ -109,8 +107,6 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
     for (svc, dataset) in [(&system, pool::SYSTEM_DATASET), (&tenant, DatasetId(7))] {
         for size in [0, 65536, 65537] {
             let bytes = vec![size as u8; size];
-            pool.raw_store().flush_delta_overlay().unwrap();
-            let before = pool.raw_store().generation().unwrap();
             let obj = svc
                 .put_object(
                     dataset,
@@ -123,13 +119,7 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
                     b"protocol-metadata",
                 )
                 .unwrap();
-            assert_eq!(
-                (
-                    pool.raw_store().generation().unwrap() - before,
-                    read(svc.as_ref(), &obj)
-                ),
-                (if size <= 65536 { 1 } else { 3 }, bytes)
-            );
+            assert_eq!(read(svc.as_ref(), &obj), bytes);
             assert!(matches!(
                 pool.metadata()
                     .head(dataset, &format!("protocol-a/key-{size}")),
@@ -222,49 +212,6 @@ fn protocol_publication_put_object_once_is_idempotent_and_durable_across_reopen(
             .unwrap(),
         Some(pub_obj)
     );
-}
-
-#[test]
-fn user_objects_configurable_thresholds_enforce_commit_boundaries() {
-    let (_dir, _path, pool) = create("small.img", 32 << 20);
-    assert!(
-        pool.user_objects_with_threshold(pool::blob::MAX_SMALL_BYTES + 1)
-            .is_err()
-    );
-    for (threshold, sizes) in [
-        (0, vec![0, 4096]),
-        (4096, vec![4095, 4096, 4097]),
-        (
-            pool::blob::MAX_SMALL_BYTES,
-            vec![pool::blob::MAX_SMALL_BYTES, pool::blob::MAX_SMALL_BYTES + 1],
-        ),
-    ] {
-        let svc = pool.user_objects_with_threshold(threshold).unwrap();
-        for size in sizes {
-            let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
-            pool.raw_store().flush_delta_overlay().unwrap();
-            let before = pool.raw_store().generation().unwrap();
-            let obj = svc
-                .put_object(
-                    DatasetId(2),
-                    &format!("t-{threshold}-{size}"),
-                    &mut Short {
-                        bytes: Cursor::new(bytes.clone()),
-                        maximum: 31,
-                    },
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            let commits = pool.raw_store().generation().unwrap() - before;
-            assert_eq!(read(svc.as_ref(), &obj), bytes);
-            assert!(if threshold != 0 && size <= threshold {
-                commits == 1
-            } else {
-                commits > 1
-            });
-        }
-    }
 }
 
 #[test]
@@ -513,7 +460,7 @@ fn commit_native_object_rolls_back_on_callback_error_and_rejects_foreign_owner()
                 ObjectCondition::Missing,
                 &[],
                 |tx| {
-                    tx.with_native(|raw| blob.prepare_encoded_in(raw, &encoded))?;
+                    tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &encoded))?;
                     Err(Error::InvalidArgument("stop".into()))
                 }
             )
@@ -571,6 +518,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         w.abort().unwrap();
     }
     publish(&service).unwrap();
+    pool.raw_store().flush_delta_overlay().unwrap();
     drop(service);
     pool.drain(Duration::from_secs(1)).unwrap();
     let events = tx.maintenance(|s| Ok(s.group().io_events())).unwrap() - 5;
@@ -603,7 +551,9 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             w.abort().unwrap();
         }
         assert!(
-            publish(&service).is_err(),
+            publish(&service)
+                .and_then(|_| pool.raw_store().flush_delta_overlay().map(|_| ()))
+                .is_err(),
             "event {event} should inject failure"
         );
         drop((service, pool));

@@ -250,11 +250,6 @@ impl RequestLifecycle {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_conflict(&self) -> bool {
-        matches!(&*self.phase.lock(), LifecyclePhase::Conflicted)
-    }
-
     pub(crate) fn is_collection_done(&self) -> bool {
         matches!(&*self.phase.lock(), LifecyclePhase::CollectionCompleted)
     }
@@ -356,11 +351,6 @@ impl Scope {
         &self.binding
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_binding(&mut self, binding: Arc<Binding>) {
-        self.binding = binding;
-    }
-
     pub(crate) fn source(&self) -> &str {
         &self.source
     }
@@ -439,13 +429,30 @@ impl Scope {
 
 #[cfg(test)]
 pub(crate) fn test_scope(state: Arc<State>, owner: &str) -> Arc<Scope> {
-    test_scope_with_op(state, owner, String::new(), None, WebdavOperation::Lock)
+    test_scope_with_binding(state, owner, "1")
+}
+
+#[cfg(test)]
+pub(crate) fn test_scope_with_binding(state: Arc<State>, owner: &str, id: &str) -> Arc<Scope> {
+    test_scope_inner(state, owner, id, String::new(), None, WebdavOperation::Lock)
 }
 
 #[cfg(test)]
 pub(crate) fn test_scope_with_op(
     state: Arc<State>,
     owner: &str,
+    source: String,
+    source_node: Option<Node>,
+    operation: WebdavOperation,
+) -> Arc<Scope> {
+    test_scope_inner(state, owner, "1", source, source_node, operation)
+}
+
+#[cfg(test)]
+fn test_scope_inner(
+    state: Arc<State>,
+    owner: &str,
+    binding_id: &str,
     source: String,
     source_node: Option<Node>,
     operation: WebdavOperation,
@@ -471,7 +478,7 @@ pub(crate) fn test_scope_with_op(
         }),
         share: "test".into(),
         binding: Arc::new(Binding {
-            id: "1".into(),
+            id: binding_id.into(),
             lease: Arc::new(()),
         }),
         source,
@@ -557,7 +564,7 @@ mod tests {
     fn lifecycle_conflict_and_cancel_reject_commits() {
         let lifecycle = RequestLifecycle::receiving_body();
         lifecycle.mark_conflict().unwrap();
-        assert!(lifecycle.has_conflict());
+        assert!(matches!(lifecycle.phase(), LifecyclePhase::Conflicted));
         assert!(!lifecycle.is_body_complete());
         lifecycle.mark_conflict().unwrap();
         assert!(lifecycle.complete_body().is_err());
@@ -565,7 +572,7 @@ mod tests {
         assert!(lifecycle.complete_collection().is_err());
 
         lifecycle.cancel();
-        assert!(!lifecycle.has_conflict());
+        assert!(!matches!(lifecycle.phase(), LifecyclePhase::Conflicted));
         assert!(lifecycle.mark_conflict().is_err());
         assert!(lifecycle.complete_body().is_err());
         lifecycle.cancel();

@@ -15,7 +15,7 @@ pub struct Cleanup {
 }
 
 pub(crate) fn transaction_stage(
-    tx: &mut Transaction<'_>,
+    tx: &mut dyn kv::RawKv,
     dataset: DatasetId,
     operation: OperationId,
 ) -> Result<Option<Stage>> {
@@ -378,7 +378,7 @@ impl NativeBlob {
                 if ptr.raw_len as usize != raw.len() {
                     return Err(Error::Conflict("retry chunk boundaries differ".into()));
                 }
-                if self.inner.slab.get_extent(ptr)?.as_ref() != raw {
+                if !model::crypto::ct_eq(&ptr.content_id.0, &model::ChunkId::from_bytes(raw).0) {
                     return Err(Error::Conflict(
                         "operation ID reused with different content".into(),
                     ));
@@ -413,12 +413,11 @@ impl BlobPort for NativeBlob {
         let _active = self.enter()?;
         let _prepare = self.enter_prepare()?;
         let _stripe = self.stripe(dataset, operation)?;
-        let _work = self.inner.store.reserve_memory(MAX_SMALL_BYTES)?;
-        drop(
-            self.inner
-                .store
-                .reserve_memory(volume::tree::WORKING_BYTES)?,
-        );
+        let mut _work = self
+            .inner
+            .store
+            .reserve_memory(MAX_SMALL_BYTES + volume::tree::WORKING_BYTES)?;
+        _work.resize(MAX_SMALL_BYTES)?;
         let snapshot = self.inner.store.snapshot()?;
         if super::gc::retired(&snapshot, dataset, operation)?.is_some() {
             return Err(Error::Conflict(

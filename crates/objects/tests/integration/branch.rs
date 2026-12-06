@@ -474,3 +474,90 @@ fn branch_envelope_isolation_reopen_time_travel_and_bounded_pagination() {
     assert_eq!((ex.objects.len(), ex.next_cursor.is_none()), (5, true));
     assert_paginated(&branched, "edge/", 5, &feat, &edge);
 }
+
+#[test]
+fn rename_object_branch_is_metadata_only_zero_copy() {
+    struct CountingBlob {
+        inner: TestBlob,
+        prepare_calls: AtomicUsize,
+        read_range_calls: AtomicUsize,
+    }
+    impl BlobPort for CountingBlob {
+        fn prepare(
+            &self,
+            ds: DatasetId,
+            op: OperationId,
+            r: &mut dyn Read,
+        ) -> Result<PreparedReceipt> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.prepare(ds, op, r)
+        }
+        fn read_range(
+            &self,
+            r: &PreparedReceipt,
+            off: u64,
+            len: u64,
+            out: &mut dyn Write,
+        ) -> Result<()> {
+            self.read_range_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_range(r, off, len, out)
+        }
+        fn apply_decision(&self, dec: &OperationDecision) -> Result<()> {
+            self.inner.apply_decision(dec)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("rename_branch.img");
+    let grp = volume::device::Group::create_image(&img, 64 << 20).unwrap();
+    let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+    let mdb = kv::Database::raw(store.clone(), b"metadata").unwrap();
+    let fdb = kv::Database::raw(store.clone(), b"filesystem").unwrap();
+    let meta = Arc::new(MetadataStore::initialize(mdb).unwrap());
+    let blob = Arc::new(CountingBlob {
+        inner: TestBlob(store.clone()),
+        prepare_calls: AtomicUsize::new(0),
+        read_range_calls: AtomicUsize::new(0),
+    });
+    let fs =
+        Arc::new(FileSystem::initialize(fdb, DATASET, Arc::clone(&meta), blob.clone()).unwrap());
+    let bs = Arc::new(BranchStore::new(store));
+    let fo = Arc::new(FileObjects::new(fs).unwrap().with_branch_store(bs.clone()));
+    let branched = BranchedObjectService::new(fo, bs.clone(), blob.clone(), meta);
+
+    let selector = sel("feat/rename", None);
+    let payload = vec![0x7eu8; 160 * 1024];
+    branched
+        .put_object_branch(
+            DATASET,
+            "src/large.bin",
+            &mut Cursor::new(&payload),
+            ObjectCondition::Missing,
+            b"meta-rename",
+            Some(&selector),
+        )
+        .unwrap();
+
+    blob.prepare_calls.store(0, Ordering::SeqCst);
+    blob.read_range_calls.store(0, Ordering::SeqCst);
+
+    branched
+        .rename_object_branch(DATASET, "src/large.bin", "dst/renamed.bin", Some(&selector))
+        .unwrap();
+
+    assert_eq!(blob.prepare_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(blob.read_range_calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        branched.head_object_branch(DATASET, "src/large.bin", Some(&selector)),
+        Err(Error::NotFound)
+    ));
+    let info = branched
+        .head_object_branch(DATASET, "dst/renamed.bin", Some(&selector))
+        .unwrap();
+    assert_eq!(info.application_metadata, b"meta-rename");
+    let mut got = Vec::new();
+    branched
+        .get_range_branch(&info, 0, info.size, &mut got, Some(&selector))
+        .unwrap();
+    assert_eq!(got, payload);
+}

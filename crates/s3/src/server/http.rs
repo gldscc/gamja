@@ -256,7 +256,6 @@ async fn handle_http_request(
                     err.into_http_response(),
                     token,
                     None,
-                    None,
                 ));
             }
         }
@@ -264,16 +263,14 @@ async fn handle_http_request(
         MiddlewareDecision::passthrough()
     };
     let single_put = request.method() == http::Method::PUT && request.uri().query().is_none();
-    let queued = (single_put && crate::object::put_trace()).then(tokio::time::Instant::now);
     let permit =
         match tokio::time::timeout_at(token.at, runtime.requests.clone().acquire_owned()).await {
             Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => permit,
-            Ok(Err(_)) => return Ok(deadline::ResponseBody::wrap(overload(), token, None, None)),
+            Ok(Err(_)) => return Ok(deadline::ResponseBody::wrap(overload(), token, None)),
             _ => {
                 return Ok(deadline::ResponseBody::wrap(
                     timeout_response(),
                     token,
-                    None,
                     None,
                 ));
             }
@@ -300,15 +297,11 @@ async fn handle_http_request(
     .await
     {
         Ok(io) => io,
-        Err(_) => return Ok(deadline::ResponseBody::wrap(overload(), token, None, None)),
+        Err(_) => return Ok(deadline::ResponseBody::wrap(overload(), token, None)),
     };
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
     }
-    let timing = queued.map(|queued| {
-        let admitted = tokio::time::Instant::now();
-        (admitted, admitted - queued)
-    });
     let transport_meta = resolve_transport_meta(
         peer_ip,
         request.headers(),
@@ -341,18 +334,12 @@ async fn handle_http_request(
         Err(_) => Ok(timeout_response()),
     };
     response.map(|mut response| {
-        let timing = timing.map(|(admitted, queued)| deadline::SlotTiming {
-            admitted,
-            queued,
-            handler: admitted.elapsed(),
-            status: response.status().as_u16(),
-        });
         apply_response_headers(
             &mut response,
             response_headers,
             request_deadlines.is_retiring(),
         );
-        deadline::ResponseBody::wrap(response, token, Some(permit), timing)
+        deadline::ResponseBody::wrap(response, token, Some(permit))
     })
 }
 

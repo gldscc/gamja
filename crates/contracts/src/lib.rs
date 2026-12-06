@@ -241,6 +241,19 @@ pub trait ObjectCloning: Send + Sync {
         condition: ObjectCondition,
         application_metadata: &[u8],
     ) -> Result<ObjectInfo>;
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let _ = (domain, sources, target, condition, application_metadata);
+        Err(model::Error::InvalidArgument(
+            "native multi-object compose is unavailable".into(),
+        ))
+    }
 }
 
 /// Optional durable publication receiver. Results survive namespace overwrite/delete; bodies are not pinned.
@@ -253,6 +266,17 @@ pub trait ObjectPublication: Send + Sync {
         request: &model::PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<ObjectInfo>;
+    fn put_composed_once(
+        &self,
+        request: &model::PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let _ = (request, domain, sources);
+        Err(model::Error::InvalidArgument(
+            "durable composed publication is unavailable".into(),
+        ))
+    }
 }
 
 /// Metadata-layer support for idempotent, durable object publication keyed by

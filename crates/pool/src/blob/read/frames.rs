@@ -134,7 +134,8 @@ impl NativeBlob {
             .fetch_add(1, Ordering::Relaxed);
         let _producer = owned::Producer(scope.clone());
         let whole = offset == 0 && end == receipt.logical_bytes;
-        let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
+        let mut digest =
+            whole.then(|| WholeDigest::new_mode(cursor.expected_chunks, cursor.merkle_digest));
         let mut position = offset;
         while position < end {
             let window = collect_extent_window(

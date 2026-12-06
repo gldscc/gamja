@@ -97,6 +97,24 @@ impl ObjectCloning for HookObjects {
         }
         Ok(obj)
     }
+    fn compose_objects(
+        &self,
+        d: [u8; 16],
+        s: &[ObjectInfo],
+        t: &str,
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        let obj = self
+            .inner
+            .cloning()
+            .unwrap()
+            .compose_objects(d, s, t, c, m)?;
+        if let Some(h) = &self.on_clone_after {
+            h()?;
+        }
+        Ok(obj)
+    }
 }
 
 impl ObjectService for HookObjects {

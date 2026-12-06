@@ -4,6 +4,7 @@ use super::mark::{mark_block_pin, mark_extent, mark_operation, mark_root_receipt
 
 pub(crate) struct TracePolicy<'a> {
     pub has_block_references: bool,
+    pub verify_manifests: bool,
     pub check: &'a dyn Fn() -> Result<()>,
 }
 

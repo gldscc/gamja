@@ -8,6 +8,7 @@ use std::sync::Arc;
 fn cached_locator_still_checks_each_manifest_item_length() {
     let direct = Stage {
         kind: StageKind::Committed,
+        merkle_digest: false,
         epoch: 7,
         logical: 100,
         chunks: 5,
@@ -99,11 +100,11 @@ fn cached_locator_still_checks_each_manifest_item_length() {
             .unwrap(),
     )
     .unwrap();
-    stage.logical = 5 * body.len() as u64 - 1;
-    stage.chunks = 5;
+    stage.logical = 4 * body.len() as u64 - 1;
+    stage.chunks = 4;
     stage.hash = ChunkId::from_bytes(&vec![7; stage.logical as usize]);
     let receipt = stage.receipt(dataset, operation).unwrap();
-    let mut corrupt_ptrs = vec![base_ptr; 5];
+    let mut corrupt_ptrs = vec![base_ptr; 4];
     corrupt_ptrs[1].raw_len -= 2;
     store
         .transaction(|tx| {

@@ -551,7 +551,9 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         dry_run: false,
     })?;
     assert!(
-        r1.ran && r1.reclaimed_bytes == 0 && store.queued_pending_free_segments() >= 1,
+        r1.ran
+            && r1.detail.contains("reclaimed_segments=0")
+            && store.queued_pending_free_segments() >= 1,
         "{r1:?}"
     );
     let (c1, p1) = http_get(metrics, "/metrics")?;

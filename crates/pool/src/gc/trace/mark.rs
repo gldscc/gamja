@@ -120,6 +120,9 @@ pub(super) fn mark_operation(
             "live shared Manifest has no independent header",
         ));
     }
+    if !policy.verify_manifests {
+        return Ok(());
+    }
     let prefix = native::manifest_prefix(dataset, body);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
     let mut offset = 0u64;
@@ -135,11 +138,6 @@ pub(super) fn mark_operation(
         let block = native::Block::decode(row.value())?;
         for ptr in &block.ptrs {
             ptr.validate()?;
-            let cid_tag =
-                u64::from_be_bytes(model::binary::read_bytes::<8>(&ptr.content_id.0[..8])?);
-            if marks.insert_mark(&gc_mark::chunk(dataset, cid_tag), 1)? {
-                stats.record_marked_chunk()?;
-            }
             add(&mut offset, u64::from(ptr.raw_len))?;
             add(&mut chunks, 1)?;
         }

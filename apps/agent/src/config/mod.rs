@@ -230,9 +230,7 @@ impl AgentConfig {
         self.ec.validate()?;
         self.lifecycle.validate()?;
         self.storage.validate()?;
-        if self.storage.small_object_threshold_bytes > pool::blob::MAX_SMALL_BYTES
-            || self.storage.journal_wait_ms > 2000
-        {
+        if self.storage.journal_wait_ms > 2000 {
             return Err(Error::InvalidArgument(
                 "invalid gamja-agent worker, drain, heartbeat, or storage settings".into(),
             ));

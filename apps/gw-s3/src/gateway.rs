@@ -1,28 +1,29 @@
 //! Live stateless `gamja-gw-s3` runtime: remote `AgentPool` wiring, `:9000` S3 HTTP, `:9090` probes.
 
+#[cfg(test)]
+use crate::outbox::S3OutboxStatsSnapshot;
 use crate::{
     config::S3GatewayConfig,
     outbox::{
         AUTO_RAG_STATE_NS, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
-        S3OutboxEmitter, S3OutboxStatsSnapshot, StateStoreOutboxSink,
+        S3OutboxEmitter, StateStoreOutboxSink,
     },
     shield::{GatewayShieldDetector, RecentWriterTracker},
     shield_auth::GatewayCredentialProvider,
 };
-use contracts::{ObjectService, events::CloudEvent, security_shield::QuarantinedPrincipal};
+#[cfg(test)]
+use contracts::events::CloudEvent;
+use contracts::{ObjectService, security_shield::QuarantinedPrincipal};
 use gateway_kit::{
-    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
-    start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_async, bounded_memory_reserve, capture_error,
+    drain_async_gateway, open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Result};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -43,7 +44,9 @@ pub struct S3GatewayNode {
     sync_task: Option<JoinHandle<()>>,
     gateway: Option<s3::Gateway>,
     authority: Arc<auth::Authority>,
+    #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
+    #[cfg(test)]
     shield: Arc<GatewayShieldDetector>,
     outbox: Arc<S3OutboxEmitter>,
     metrics: Option<MetricsServerHandle>,
@@ -108,59 +111,8 @@ fn build_object_pipeline(
     })
 }
 
-async fn build_identity_authority(
-    pool: &transport::AgentPool,
-    config: &S3GatewayConfig,
-) -> Result<Arc<auth::Authority>> {
-    let identity_state = Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
-    let authz_state = Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
-    let authz_resource_state =
-        Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
-    let mut auth_cfg = config.access.auth.to_auth_config()?;
-    auth_cfg.ports.authz_state = Some(authz_state);
-    auth_cfg.ports.authz_resource_state = Some(authz_resource_state);
-    auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
-    auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-    auth::Authority::new(identity_state, auth_cfg).await
-}
-
 const COMPONENT: &str = "gamja-gw-s3";
 const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
-
-struct GatewayMemoryCharge {
-    used: Arc<AtomicUsize>,
-    bytes: usize,
-}
-
-impl Drop for GatewayMemoryCharge {
-    fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
-fn bounded_gateway_memory_reserve(limit_bytes: usize) -> Arc<s3::MemoryReserve> {
-    let used = Arc::new(AtomicUsize::new(0));
-    Arc::new(move |bytes: usize| {
-        let mut cur = used.load(Ordering::Acquire);
-        loop {
-            let next = cur
-                .checked_add(bytes)
-                .filter(|&n| n <= limit_bytes)
-                .ok_or_else(|| {
-                    Error::ResourceExhausted("gateway staging memory reserve exhausted".into())
-                })?;
-            match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    return Ok(Box::new(GatewayMemoryCharge {
-                        used: Arc::clone(&used),
-                        bytes,
-                    }) as Box<dyn Send>);
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    })
-}
 
 async fn build_s3_config(
     config: &S3GatewayConfig,
@@ -199,7 +151,7 @@ async fn build_s3_config(
         .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
         .min(MAX_GATEWAY_BUFFER_RESERVE_BYTES);
     if reserve_limit > 0 {
-        s3_cfg.admission.memory_reserve = Some(bounded_gateway_memory_reserve(reserve_limit));
+        s3_cfg.admission.memory_reserve = Some(bounded_memory_reserve(reserve_limit));
     }
     s3_cfg.limits.max_connections = config.limits.stream.max_connections;
     s3_cfg.limits.max_active_requests = config.limits.stream.max_active_requests;
@@ -253,14 +205,19 @@ impl S3GatewayNode {
 
         let pool = bootstrap_handle.agent_pool().clone();
         let pipeline = build_object_pipeline(&pool, &config)?;
-        let authority = build_identity_authority(&pool, &config).await?;
-        let sync_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
-            model::time::now_ms(),
-            config
-                .authz
-                .security_max_staleness_secs
-                .saturating_mul(1_000),
-        ));
+        let mut auth_cfg = config.access.auth.to_auth_config()?;
+        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
+        let (authority, sync_tracker) = open_gateway_authority(
+            &pool,
+            config.authz.security_max_staleness_secs,
+            |states| async move {
+                auth_cfg.ports.authz_state = Some(states.authz_state);
+                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
+                auth::Authority::new(states.identity_state, auth_cfg).await
+            },
+        )
+        .await?;
         let s3_cfg = build_s3_config(
             &config,
             &pipeline,
@@ -321,7 +278,9 @@ impl S3GatewayNode {
             sync_task: Some(sync_task),
             gateway: Some(gateway),
             authority,
+            #[cfg(test)]
             quarantine: pipeline.quarantine,
+            #[cfg(test)]
             shield: pipeline.shield,
             outbox: pipeline.outbox,
             metrics,
@@ -337,53 +296,53 @@ impl S3GatewayNode {
         self.metrics_addr
     }
 
-    pub fn outbox(&self) -> &Arc<S3OutboxEmitter> {
-        &self.outbox
-    }
-
-    pub fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
+    #[cfg(test)]
+    pub(crate) fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
         self.outbox.stats()
     }
 
-    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<CloudEvent> {
+    #[cfg(test)]
+    pub(crate) fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<CloudEvent> {
         self.outbox.subscribe()
     }
 
-    pub fn shield(&self) -> &Arc<GatewayShieldDetector> {
+    #[cfg(test)]
+    pub(crate) fn shield(&self) -> &Arc<GatewayShieldDetector> {
         &self.shield
     }
 
-    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
-        Some(&self.authority)
-    }
-
-    pub fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
         self.quarantine.quarantine(record.clone())?;
         self.authority.quarantine_principal(record)?;
         Ok(())
     }
 
-    pub fn unquarantine_principal(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
+    #[cfg(test)]
+    pub(crate) fn unquarantine_principal(
+        &self,
+        principal_id: &str,
+    ) -> Option<QuarantinedPrincipal> {
         let local = self.quarantine.unquarantine(principal_id);
         let auth = self.authority.unquarantine_principal(principal_id);
         local.or(auth)
     }
 
-    pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
-        apply_quarantine_targets(&self.quarantine, Some(self.authority.as_ref()), records)
-    }
-
-    pub fn is_quarantined(&self, principal_id: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_quarantined(&self, principal_id: &str) -> bool {
         self.quarantine.is_quarantined(principal_id) || self.authority.is_quarantined(principal_id)
     }
 
-    pub fn sync_quarantine_now(&self) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn sync_quarantine_now(&self) -> Result<()> {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
         gateway_kit::security::sync_security_state(
             boot.agent_pool(),
-            |records| self.replace_quarantine_list(records),
+            |records| {
+                apply_quarantine_targets(&self.quarantine, Some(self.authority.as_ref()), records)
+            },
             || Ok(()),
             || Ok(()),
         )
@@ -397,53 +356,32 @@ impl S3GatewayNode {
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce S3 & Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
-        let deadline = Instant::now() + self.drain_timeout;
-        let mut failure = None;
-
-        self.ready.store(false, Ordering::Release);
-        if let Some(metrics) = &self.metrics {
-            metrics.set_ready(false);
-        }
-        let _ = self.stop.send(true);
-        if let Some(mut sync_task) = self.sync_task.take()
-            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
-                .await
-                .is_err()
-        {
-            sync_task.abort();
-            let _ = sync_task.await;
-        }
-
-        if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(remaining_drain(deadline), &mut task).await {
-                Ok(Ok(res)) => capture_error(&mut failure, res),
-                Ok(Err(_)) => capture_error(
-                    &mut failure,
-                    Err(Error::ResourceExhausted("S3 listener task panicked".into())),
-                ),
-                Err(_) => {
-                    task.abort();
-                    let _ = task.await;
-                    capture_error(
-                        &mut failure,
-                        Err(Error::ResourceExhausted(
-                            "S3 listener exceeded drain deadline".into(),
-                        )),
-                    );
+        let gw = self.gateway.take();
+        let auth = self.authority;
+        let outbox = self.outbox;
+        drain_async_gateway(
+            GatewayDrainSpec {
+                drain_timeout: self.drain_timeout,
+                ready: self.ready,
+                metrics: self.metrics.take(),
+                stop: self.stop,
+                sync_task: self.sync_task.take(),
+                listener_task: self.task.take(),
+                listener_label: "S3 listener",
+                bootstrap: self.bootstrap.take(),
+            },
+            |deadline| async move {
+                let mut err = None;
+                if let Some(gw) = gw {
+                    capture_error(&mut err, gw.quiesce(remaining_drain(deadline)).await);
+                    drop(gw);
                 }
-            }
-        }
-        if let Some(gw) = self.gateway.take() {
-            capture_error(&mut failure, gw.quiesce(remaining_drain(deadline)).await);
-            drop(gw);
-        }
-        capture_error(
-            &mut failure,
-            self.authority.quiesce(remaining_drain(deadline)).await,
-        );
-        self.outbox.shutdown(remaining_drain(deadline)).await;
-        shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
-        failure.map_or(Ok(()), Err)
+                capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
+                outbox.shutdown(remaining_drain(deadline)).await;
+                err.map_or(Ok(()), Err)
+            },
+        )
+        .await
     }
 }
 

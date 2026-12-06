@@ -81,7 +81,6 @@ agent:
   # when omitted (`{}`). Set explicit keys (e.g. memory_bytes, cache_bytes) only to override auto-sizing.
   limits: {}
   storageSettings:
-    smallObjectThresholdBytes: 1048576
     coordinatedIo: false
     journalWaitMs: 0
   block:

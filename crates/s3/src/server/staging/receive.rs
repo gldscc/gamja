@@ -119,7 +119,6 @@ impl Gateway {
         &self,
         planned: PlannedBacking,
         known_empty: bool,
-        trace: bool,
     ) -> S3Result<(StagedBody, ReceiveSink)> {
         let multithread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -142,7 +141,7 @@ impl Gateway {
                     StagedBody::empty(self.state.quota.clone()),
                     ReceiveSink::Prepared {
                         expected,
-                        input: preparation::Preparation::new(put, charge, trace),
+                        input: preparation::Preparation::new(put, charge),
                     },
                 )
             }
@@ -180,42 +179,25 @@ impl Gateway {
         expected_len: Option<i64>,
         wire_digest: Option<[u8; 32]>,
     ) -> S3Result<StagedBody> {
-        let trace = crate::object::put_trace();
         let request_trace = crate::server::request_trace();
-        let (digest_activity, mut hashes, md5_batched) =
+        let (_digest_activity, mut hashes, _md5_batched) =
             self.begin_body_hashes(&planned, headers, wire_digest);
         let known_empty = expected_len == Some(0)
             || body
                 .as_ref()
                 .is_none_or(|body| body.remaining_length().exact() == Some(0));
-        let (mut staged, mut sink) = self.open_receive_sink(planned, known_empty, trace).await?;
-        let timers = self
-            .stream_body_chunks(
-                body,
-                &mut sink,
-                &mut staged,
-                &mut hashes,
-                ReceiveStreamCtx {
-                    known_empty,
-                    trace,
-                    request_trace: request_trace.as_ref(),
-                },
-            )
-            .await?;
-        let md5_parallel_bytes = hashes.finish(&mut staged)?;
-        drop(digest_activity);
-        finalize_receive_sink(
-            sink,
+        let (mut staged, mut sink) = self.open_receive_sink(planned, known_empty).await?;
+        self.stream_body_chunks(
+            body,
+            &mut sink,
             &mut staged,
-            ReceiveFinalizeCtx {
-                trace,
-                request_id: request_trace.as_ref().map_or(0, |trace| trace.id()),
-                timers,
-                md5_batched,
-                md5_parallel_bytes,
-            },
+            &mut hashes,
+            known_empty,
+            request_trace.as_ref(),
         )
         .await?;
+        hashes.finish(&mut staged)?;
+        finalize_receive_sink(sink, &mut staged).await?;
         Ok(staged)
     }
 
@@ -248,9 +230,9 @@ impl Gateway {
         sink: &mut ReceiveSink,
         staged: &mut StagedBody,
         hashes: &mut BodyHashes,
-        ctx: ReceiveStreamCtx<'_>,
-    ) -> S3Result<ReceiveTimers> {
-        let mut timers = ReceiveTimers::default();
+        known_empty: bool,
+        request_trace: Option<&std::sync::Arc<model::io::trace::Trace>>,
+    ) -> S3Result<()> {
         let mut ingress = super::super::request::body_ingress();
         let spilling = matches!(sink, ReceiveSink::Spill(_));
         // A spill-file write can outlive a single tokio::fs poll. Keep its original
@@ -265,10 +247,8 @@ impl Gateway {
         };
         if let Some(mut body) = body {
             loop {
-                let started = ctx.trace.then(std::time::Instant::now);
-                let receiving = ctx
-                    .request_trace
-                    .map(|trace| trace.span(model::io::trace::Stage::Receive));
+                let receiving =
+                    request_trace.map(|trace| trace.span(model::io::trace::Stage::Receive));
                 let next = if !spilling && let Some(ingress) = &mut ingress {
                     std::future::poll_fn(|cx| ingress.poll(cx, |cx| body.poll_next_unpin(cx)))
                         .await?
@@ -276,17 +256,13 @@ impl Gateway {
                     body.next().await
                 };
                 drop(receiving);
-                if let Some(started) = started {
-                    timers.socket_wait += started.elapsed();
-                }
                 let Some(chunk) = next else { break };
                 let chunk =
                     chunk.map_err(|_| s3s::s3_error!(InvalidRequest, "Invalid request body"))?;
                 if chunk.is_empty() {
                     continue;
                 }
-                timers.hash_time += self
-                    .process_body_chunk(&chunk, sink, staged, hashes, ctx.known_empty, ctx.trace)
+                self.process_body_chunk(&chunk, sink, staged, hashes, known_empty)
                     .await?;
             }
         }
@@ -294,7 +270,7 @@ impl Gateway {
             // Complete pending writes for the next reader; ObjectService owns durable publication.
             file.flush().await.map_err(internal)?;
         }
-        Ok(timers)
+        Ok(())
     }
 
     async fn process_body_chunk(
@@ -304,8 +280,7 @@ impl Gateway {
         staged: &mut StagedBody,
         hashes: &mut BodyHashes,
         known_empty: bool,
-        trace: bool,
-    ) -> S3Result<std::time::Duration> {
+    ) -> S3Result<()> {
         if known_empty {
             return Err(s3s::s3_error!(IncompleteBody));
         }
@@ -328,53 +303,24 @@ impl Gateway {
         if let ReceiveSink::Prepared { input, .. } = sink {
             input.handle_size(chunk.len()).await?;
         }
-        let started = trace.then(std::time::Instant::now);
-        let mut preparing = std::time::Duration::ZERO;
         hashes
             .update(chunk, &self.state.md5_queue, async {
                 if let ReceiveSink::Prepared { input, .. } = sink {
-                    preparing = input.feed(chunk).await?;
+                    input.feed(chunk).await?;
                 }
                 Ok(())
             })
             .await?;
-        let hash_elapsed = started.map_or(std::time::Duration::ZERO, |s| {
-            s.elapsed().saturating_sub(preparing)
-        });
         match sink {
             ReceiveSink::Buffered(buf) => buf.data.extend_from_slice(chunk),
             ReceiveSink::Spill(file) => file.write_all(chunk).await.map_err(internal)?,
             ReceiveSink::Prepared { .. } | ReceiveSink::Empty => {}
         }
-        Ok(hash_elapsed)
+        Ok(())
     }
 }
 
-struct ReceiveStreamCtx<'a> {
-    known_empty: bool,
-    trace: bool,
-    request_trace: Option<&'a std::sync::Arc<model::io::trace::Trace>>,
-}
-
-#[derive(Default)]
-struct ReceiveTimers {
-    socket_wait: std::time::Duration,
-    hash_time: std::time::Duration,
-}
-
-struct ReceiveFinalizeCtx {
-    trace: bool,
-    request_id: u64,
-    timers: ReceiveTimers,
-    md5_batched: bool,
-    md5_parallel_bytes: usize,
-}
-
-async fn finalize_receive_sink(
-    sink: ReceiveSink,
-    staged: &mut StagedBody,
-    ctx: ReceiveFinalizeCtx,
-) -> S3Result<()> {
+async fn finalize_receive_sink(sink: ReceiveSink, staged: &mut StagedBody) -> S3Result<()> {
     match sink {
         ReceiveSink::Empty | ReceiveSink::Spill(_) => {}
         ReceiveSink::Buffered(buf) => {
@@ -387,24 +333,7 @@ async fn finalize_receive_sink(
             if staged.bytes != expected {
                 return Err(s3s::s3_error!(IncompleteBody));
             }
-            let ((put, service), wait, parallel) = input.finish().await?;
-            if ctx.trace {
-                model::log::info(
-                    "s3_wire",
-                    "prepared",
-                    &[
-                        model::log::Field::u64("request", ctx.request_id),
-                        model::log::Field::u64("bytes", staged.bytes),
-                        model::log::Field::u128("socket_us", ctx.timers.socket_wait.as_micros()),
-                        model::log::Field::u128("prepare_us", service.as_micros()),
-                        model::log::Field::u128("hash_us", ctx.timers.hash_time.as_micros()),
-                        model::log::Field::u128("prepare_queue_us", wait.as_micros()),
-                        model::log::Field::u64("parallel_prepare", u64::from(parallel)),
-                        model::log::Field::u64("md5_batched", u64::from(ctx.md5_batched)),
-                        model::log::Field::usize("md5_parallel_bytes", ctx.md5_parallel_bytes),
-                    ],
-                );
-            }
+            let put = input.finish().await?;
             staged.backing = StagedBacking::Prepared(put);
         }
     }

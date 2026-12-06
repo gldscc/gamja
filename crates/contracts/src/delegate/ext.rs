@@ -60,7 +60,7 @@ macro_rules! delegate_object_cloning {
     };
 
     (@direct $this:ident, $inner:expr, $unavail:expr, all) => {
-        $crate::delegate_object_cloning!($this => $inner, $unavail; domain_id, max_bytes, clone_object);
+        $crate::delegate_object_cloning!($this => $inner, $unavail; domain_id, max_bytes, clone_object, compose_objects);
     };
     (@direct $this:ident, $inner:expr, $_unavail:expr, domain_id) => {
         $crate::delegate_object_cloning!(@meta $this, $inner, domain_id);
@@ -72,6 +72,11 @@ macro_rules! delegate_object_cloning {
         $crate::delegate_object_cloning!(@emit $this, _dataset, target, {
             let target = &($inner);
         }, $unavail, clone_object);
+    };
+    (@direct $this:ident, $inner:expr, $unavail:expr, compose_objects) => {
+        $crate::delegate_object_cloning!(@emit $this, _dataset, target, {
+            let target = &($inner);
+        }, $unavail, compose_objects);
     };
 
     (@meta $this:ident, $inner:expr, domain_id) => {
@@ -105,6 +110,29 @@ macro_rules! delegate_object_cloning {
                 .cloning()
                 .ok_or($crate::delegate::__private::Error::InvalidArgument($unavail))?
                 .clone_object(domain, source, target, condition, application_metadata)
+        }
+    };
+    (@emit $this:ident, $dataset:ident, $target:ident, { $($prep:tt)* }, $unavail:expr, compose_objects) => {
+        fn compose_objects(
+            &$this,
+            domain: [u8; 16],
+            sources: &[$crate::delegate::__private::ObjectInfo],
+            target: &str,
+            condition: $crate::delegate::__private::ObjectCondition,
+            application_metadata: &[u8],
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+            let first = sources.first().ok_or_else(|| {
+                $crate::delegate::__private::Error::InvalidArgument(
+                    "compose requires at least one source object".into(),
+                )
+            })?;
+            let $dataset = first.dataset_id;
+            let _ = $dataset;
+            $($prep)*
+            $target
+                .cloning()
+                .ok_or($crate::delegate::__private::Error::InvalidArgument($unavail))?
+                .compose_objects(domain, sources, target, condition, application_metadata)
         }
     };
 }
@@ -173,6 +201,7 @@ macro_rules! delegate_object_publication {
     (@emit $this:ident, $dataset:ident, $key:ident, $target:ident, { $($prep:tt)* }, $unavail:expr, all) => {
         $crate::delegate_object_publication!(@emit $this, $dataset, $key, $target, { $($prep)* }, $unavail, lookup_publication);
         $crate::delegate_object_publication!(@emit $this, $dataset, $key, $target, { $($prep)* }, $unavail, put_object_once);
+        $crate::delegate_object_publication!(@emit $this, $dataset, $key, $target, { $($prep)* }, $unavail, put_composed_once);
     };
     (@emit $this:ident, $dataset:ident, $key:ident, $target:ident, { $($prep:tt)* }, $unavail:expr, lookup_publication) => {
         fn lookup_publication(
@@ -205,6 +234,23 @@ macro_rules! delegate_object_publication {
                 .publication()
                 .ok_or($crate::delegate::__private::Error::InvalidArgument($unavail))?
                 .put_object_once(request, input)
+        }
+    };
+    (@emit $this:ident, $dataset:ident, $key:ident, $target:ident, { $($prep:tt)* }, $unavail:expr, put_composed_once) => {
+        fn put_composed_once(
+            &$this,
+            request: &$crate::delegate::__private::PublicationRequest,
+            domain: [u8; 16],
+            sources: &[$crate::delegate::__private::ObjectInfo],
+        ) -> $crate::delegate::__private::Result<$crate::delegate::__private::ObjectInfo> {
+            let $dataset = request.dataset_id;
+            let $key: &str = request.key.as_str();
+            let _ = ($dataset, $key);
+            $($prep)*
+            $target
+                .publication()
+                .ok_or($crate::delegate::__private::Error::InvalidArgument($unavail))?
+                .put_composed_once(request, domain, sources)
         }
     };
 }

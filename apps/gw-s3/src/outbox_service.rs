@@ -72,17 +72,13 @@ struct OutboxPreparingPut {
     key: String,
     shield: Option<ShieldOutboxHook>,
     existed_before: bool,
-    probe: ShieldSampleProbe,
+    probe: Option<ShieldSampleProbe>,
 }
 
 impl PreparingPut for OutboxPreparingPut {
     fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        if self
-            .shield
-            .as_ref()
-            .is_some_and(|h| h.detector.is_enabled())
-        {
-            self.probe.observe(bytes);
+        if let Some(probe) = &mut self.probe {
+            probe.observe(bytes);
         }
         self.inner.feed(bytes)
     }
@@ -109,7 +105,9 @@ impl PreparingPut for OutboxPreparingPut {
         Box::pin(async move {
             let info = inner.publish(put, worker).await?;
             emitter.try_emit_put(dataset, &key, &info);
-            if let Some(hook) = shield {
+            if let Some(hook) = shield
+                && let Some(probe) = probe
+            {
                 hook.on_put_probe(&emitter, dataset, &key, &probe, is_overwrite);
             }
             Ok(info)
@@ -138,7 +136,7 @@ impl ObjectService for OutboxObjectService {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let info = if let Some(hook) = &self.shield {
+        let info = if let Some(hook) = self.shield.as_ref().filter(|h| h.detector.is_enabled()) {
             let is_overwrite = self.is_overwrite_before_put(dataset, key, condition);
             let mut reader = ShieldProbeReader::new(input);
             let info = self
@@ -164,14 +162,18 @@ impl ObjectService for OutboxObjectService {
             Some(PutPreparation::Ingest(prep)) => {
                 let existed_before =
                     self.is_overwrite_before_put(dataset, key, ObjectCondition::Any);
+                let enabled = self
+                    .shield
+                    .as_ref()
+                    .is_some_and(|h| h.detector.is_enabled());
                 Ok(Some(PutPreparation::Ingest(Box::new(OutboxPreparingPut {
                     inner: prep,
                     emitter: Arc::clone(&self.emitter),
                     dataset,
                     key: key.to_owned(),
-                    shield: self.shield.clone(),
+                    shield: enabled.then(|| self.shield.clone()).flatten(),
                     existed_before,
-                    probe: ShieldSampleProbe::new(),
+                    probe: enabled.then(ShieldSampleProbe::new),
                 }))))
             }
             Some(PutPreparation::Buffered(_)) | None => Ok(None),
@@ -191,7 +193,7 @@ impl ObjectService for OutboxObjectService {
             .inner
             .put_object_bytes(dataset, key, input, condition, metadata)?;
         self.emitter.try_emit_put(dataset, key, &info);
-        if let Some(hook) = &self.shield {
+        if let Some(hook) = self.shield.as_ref().filter(|h| h.detector.is_enabled()) {
             hook.on_put_slice(&self.emitter, dataset, key, input, is_overwrite);
         }
         Ok(info)
@@ -206,20 +208,22 @@ impl ObjectService for OutboxObjectService {
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
         let is_overwrite = self.is_overwrite_before_put(dataset, key, condition);
-        let mut magic_probe = ShieldSampleProbe::new();
-        if self
+        let enabled = self
             .shield
             .as_ref()
-            .is_some_and(|h| h.detector.is_enabled())
-        {
-            magic_probe.observe(input.as_slice());
+            .is_some_and(|h| h.detector.is_enabled());
+        let mut magic_probe = enabled.then(ShieldSampleProbe::new);
+        if let Some(probe) = &mut magic_probe {
+            probe.observe(input.as_slice());
         }
         let info = self
             .inner
             .put_verified_buffered(dataset, key, input, condition, metadata)?;
         self.emitter.try_emit_put(dataset, key, &info);
-        if let Some(hook) = &self.shield {
-            hook.on_put_probe(&self.emitter, dataset, key, &magic_probe, is_overwrite);
+        if let Some(hook) = self.shield.as_ref().filter(|_| enabled)
+            && let Some(probe) = &magic_probe
+        {
+            hook.on_put_probe(&self.emitter, dataset, key, probe, is_overwrite);
         }
         Ok(info)
     }
@@ -272,6 +276,24 @@ impl ObjectPublication for OutboxObjectService {
         } else {
             pub_svc.put_object_once(request, input)?
         };
+        self.emitter
+            .try_emit_put(request.dataset_id, &request.key, &info);
+        Ok(info)
+    }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        let pub_svc = self
+            .inner
+            .publication()
+            .ok_or(model::Error::InvalidArgument(
+                "publication service unavailable".into(),
+            ))?;
+        let info = pub_svc.put_composed_once(request, domain, sources)?;
         self.emitter
             .try_emit_put(request.dataset_id, &request.key, &info);
         Ok(info)

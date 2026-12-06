@@ -146,13 +146,12 @@ pub(super) fn init_data_services(
 
 fn build_user_object_router(
     owner: &pool::approval::Owner,
-    config: &AgentConfig,
+    _config: &AgentConfig,
     storage: &StoragePlane,
     catalog: &Arc<Catalog>,
     quota: &Arc<AgentQuotaRuntime>,
 ) -> Result<Arc<dyn ObjectService>> {
-    let local_objects =
-        owner.user_objects_with_threshold(config.storage.small_object_threshold_bytes)?;
+    let local_objects = owner.user_objects();
     let shared_root = storage
         .root_files
         .as_ref()

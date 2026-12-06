@@ -60,17 +60,12 @@ pub enum BranchTableRpcReq {
 
 /// Structured wire error preserving [`model::Error`] classification across the state channel.
 ///
-/// `kind` is [`ErrorKind::code`] and `message` the bare detail ([`Error::message`], or the Display
-/// text for kinds without one). Senders older than `message_is_detail` put the Display text (with
-/// its kind prefix) in `message` and spelled `Io` as `"internal"`; [`Self::into_model`] still
-/// decodes that format exactly as before.
+/// `kind` is [`ErrorKind::code`] and `message` is the bare detail ([`Error::message`], or the Display
+/// text for kinds without one).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRpcError {
     pub kind: String,
     pub message: String,
-    /// `true` when `message` is the bare detail; absent (`false`) from older senders.
-    #[serde(default)]
-    pub message_is_detail: bool,
 }
 
 impl BranchRpcError {
@@ -79,32 +74,13 @@ impl BranchRpcError {
         Self {
             kind: err.kind().code().to_owned(),
             message: err.message().map_or_else(|| err.to_string(), str::to_owned),
-            message_is_detail: true,
         }
     }
 
     /// Decode back into the domain error. Unknown kinds decode as [`ErrorKind::Backend`].
     pub fn into_model(self) -> Error {
         let kind = ErrorKind::from_code(&self.kind).unwrap_or(ErrorKind::Backend);
-        let message = if self.message_is_detail {
-            self.message
-        } else {
-            legacy_detail(kind, self.message)
-        };
-        Error::from_kind(kind, message)
-    }
-}
-
-/// Strip the Display prefix (`"conflict: "`, ...) an older sender put in front of the detail.
-fn legacy_detail(kind: ErrorKind, message: String) -> String {
-    let empty = Error::from_kind(kind, "");
-    if empty.message().is_none() {
-        return message;
-    }
-    let prefix = empty.to_string();
-    match message.strip_prefix(prefix.as_str()) {
-        Some(detail) => detail.to_owned(),
-        None => message,
+        Error::from_kind(kind, self.message)
     }
 }
 
@@ -172,48 +148,8 @@ mod tests {
         Ok(())
     }
 
-    /// Payloads from senders that predate `message_is_detail` decode as before.
     #[test]
-    fn legacy_sender_payloads_decode_to_the_same_error() -> model::Result<()> {
-        for (json, expected) in [
-            (
-                r#"{"Err":{"kind":"conflict","message":"conflict: conditional put check failed"}}"#,
-                Error::Conflict("conditional put check failed".into()),
-            ),
-            (
-                r#"{"Err":{"kind":"invalid_argument","message":"invalid argument: bad"}}"#,
-                Error::InvalidArgument("bad".into()),
-            ),
-            (
-                r#"{"Err":{"kind":"not_found","message":"not found"}}"#,
-                Error::NotFound,
-            ),
-            (
-                r#"{"Err":{"kind":"internal","message":"disk gone"}}"#,
-                Error::backend_message("disk gone"),
-            ),
-            (
-                r#"{"Err":{"kind":"some_future_kind","message":"x"}}"#,
-                Error::backend_message("x"),
-            ),
-        ] {
-            let resp: BranchTableRpcResp = serde_json::from_str(json)
-                .map_err(|e| Error::OutcomeUnknown(e.to_string().into()))?;
-            let BranchTableRpcResp::Err(wire) = resp else {
-                return Err(Error::corruption("expected Err"));
-            };
-            assert!(!wire.message_is_detail);
-            let decoded = wire.into_model();
-            assert_eq!(decoded.kind(), expected.kind(), "{json}");
-            assert_eq!(decoded.message(), expected.message(), "{json}");
-            assert_eq!(decoded.to_string(), expected.to_string(), "{json}");
-        }
-        Ok(())
-    }
-
-    /// An old receiver reads `kind`/`message` only; the new field is ignored.
-    #[test]
-    fn new_payload_keeps_the_legacy_fields() -> model::Result<()> {
+    fn canonical_payload_preserves_kind_and_detail() -> model::Result<()> {
         let wire =
             BranchRpcError::from_model(&Error::Conflict("conditional put check failed".into()));
         let value =

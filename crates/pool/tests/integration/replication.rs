@@ -547,15 +547,13 @@ fn tier2_auto_sealer_seals_closed_segment_idempotently_and_skips_insufficient_do
 
     let store = p.rt.pool().raw_store();
     let obj_payload = pattern_bytes(192 * 1024 + 19, 0x3b);
-    p.rt.pool()
-        .user_objects_with_threshold(0)?
-        .put_object_bytes(
-            DatasetId(10),
-            "cold-candidate.bin",
-            &obj_payload,
-            ObjectCondition::Missing,
-            &[],
-        )?;
+    p.rt.pool().user_objects().put_object_bytes(
+        DatasetId(10),
+        "cold-candidate.bin",
+        &obj_payload,
+        ObjectCondition::Missing,
+        &[],
+    )?;
     store.seal_active_data_segments()?;
     let snap = store.snapshot()?;
     let closed = snap.allocated_closed_segments(snap.generation().saturating_add(1))?;

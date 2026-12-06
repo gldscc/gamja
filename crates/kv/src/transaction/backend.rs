@@ -1,21 +1,33 @@
-use super::overlay_tx::{OverlayWriter, ScanBatch};
+use super::{
+    RawWriter, ReadContext,
+    overlay_tx::{OverlayWriter, ScanBatch},
+};
 use crate::{Error, Result};
 use std::{
+    cell::Cell,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
 use volume::budget::WriteCost;
 
-pub(crate) trait KvWriteOps {
+pub trait RawKv {
+    fn store_id(&self) -> [u8; 16];
+    fn store_generation(&self) -> u64;
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>>;
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
-    fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch>;
-    fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value>;
-    fn write_budget(&self) -> (WriteCost, WriteCost);
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
 }
 
-impl KvWriteOps for OverlayWriter<'_> {
+impl RawKv for OverlayWriter<'_> {
+    fn store_id(&self) -> [u8; 16] {
+        self.id()
+    }
+
+    fn store_generation(&self) -> u64 {
+        self.generation()
+    }
+
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
         OverlayWriter::get(self, key)
     }
@@ -28,6 +40,47 @@ impl KvWriteOps for OverlayWriter<'_> {
         OverlayWriter::delete(self, key)
     }
 
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let batch = OverlayWriter::scan(self, after.unwrap_or(&[]), false, limit)?;
+        Ok(batch.entries().to_vec())
+    }
+}
+
+impl RawKv for volume::Transaction<'_> {
+    fn store_id(&self) -> [u8; 16] {
+        self.id()
+    }
+
+    fn store_generation(&self) -> u64 {
+        self.generation()
+    }
+
+    fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
+        volume::Transaction::get(self, key)
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        volume::Transaction::put(self, key, value)
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        volume::Transaction::delete(self, key)
+    }
+
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(volume::Transaction::scan(self, after, limit)?
+            .entries
+            .clone())
+    }
+}
+
+pub(crate) trait KvWriteOps: RawKv {
+    fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch>;
+    fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value>;
+    fn write_budget(&self) -> (WriteCost, WriteCost);
+}
+
+impl KvWriteOps for OverlayWriter<'_> {
     fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
         OverlayWriter::scan(self, cursor, reverse, limit)
     }
@@ -42,18 +95,6 @@ impl KvWriteOps for OverlayWriter<'_> {
 }
 
 impl KvWriteOps for volume::Transaction<'_> {
-    fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
-        volume::Transaction::get(self, key)
-    }
-
-    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        volume::Transaction::put(self, key, value)
-    }
-
-    fn delete(&mut self, key: &[u8]) -> Result<()> {
-        volume::Transaction::delete(self, key)
-    }
-
     fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
         let scan = if reverse {
             volume::Transaction::scan_reverse(self, Some(cursor), limit)?
@@ -98,6 +139,13 @@ impl<'db> DerefMut for WriterBackend<'db> {
 }
 
 impl WriterBackend<'_> {
+    pub(super) fn as_raw_kv_mut(&mut self) -> &mut dyn RawKv {
+        match self {
+            Self::Overlay(overlay) => overlay,
+            Self::Native(tx) => tx,
+        }
+    }
+
     pub(super) fn abort_failed(self) -> Result<()> {
         if let Self::Native(transaction) = self {
             transaction.abort()?;
@@ -105,14 +153,80 @@ impl WriterBackend<'_> {
         Err(Error::Conflict("native facade transaction failed".into()))
     }
 
-    pub(super) fn commit_backend(self) -> Result<bool> {
+    pub(super) fn release_overlay_read_view(&mut self) {
+        if let Self::Overlay(overlay) = self {
+            overlay.release_snapshot();
+        }
+    }
+
+    pub(super) fn commit_backend(self) -> Result<u64> {
         match self {
-            Self::Overlay(overlay) => overlay.commit(),
-            Self::Native(transaction) => {
-                let prev_gen = transaction.generation();
-                let next_gen = transaction.commit()?;
-                Ok(next_gen != prev_gen)
+            Self::Overlay(overlay) => {
+                let cow_gen = overlay.generation();
+                overlay.commit()?;
+                Ok(cow_gen)
             }
+            Self::Native(transaction) => transaction.commit(),
+        }
+    }
+}
+
+pub(super) struct CallbackGuard<'a> {
+    pub(super) failed: &'a Cell<bool>,
+    pub(super) armed: bool,
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.set(true);
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SOURCE_SCAN_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn source_scan_calls() -> usize {
+    SOURCE_SCAN_CALLS.with(Cell::get)
+}
+
+pub(crate) enum Source<'table, 'db> {
+    Read(Arc<ReadContext>),
+    Write(&'table RawWriter<'db>),
+}
+
+impl Source<'_, '_> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<volume::Value>> {
+        match self {
+            Self::Read(context) => context.snapshot.get(key),
+            Self::Write(writer) => writer.transaction_ref()?.get(key),
+        }
+    }
+
+    pub fn scan(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
+        #[cfg(test)]
+        SOURCE_SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
+        match self {
+            Self::Read(context) => {
+                let scan = if reverse {
+                    context.snapshot.scan_reverse(Some(cursor), limit)?
+                } else {
+                    context.snapshot.scan(Some(cursor), limit)?
+                };
+                Ok(ScanBatch::Volume(Arc::new(scan)))
+            }
+            Self::Write(writer) => writer.transaction_ref()?.scan(cursor, reverse, limit),
+        }
+    }
+
+    pub fn retain(&self, bytes: &[u8]) -> Result<volume::Value> {
+        match self {
+            Self::Read(context) => context.snapshot.retain_bytes(bytes),
+            Self::Write(writer) => writer.transaction_ref()?.retain_bytes(bytes),
         }
     }
 }

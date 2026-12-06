@@ -1,10 +1,53 @@
 use super::*;
+
+struct ComposePinGuard<'a> {
+    blob: &'a NativeBlob,
+    ptrs: Vec<contracts::slab::ExtentPtr>,
+    armed: bool,
+}
+
+impl ComposePinGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ComposePinGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.ptrs.is_empty() {
+            self.blob.release_extents(&self.ptrs);
+        }
+    }
+}
+
+fn extract_compose_receipts(sources: &[ObjectInfo]) -> Result<(DatasetId, Vec<PreparedReceipt>)> {
+    let first = sources.first().ok_or_else(|| {
+        Error::InvalidArgument("native compose requires at least one source".into())
+    })?;
+    let dataset = first.dataset_id;
+    let mut receipts = Vec::with_capacity(sources.len());
+    for source in sources {
+        if source.dataset_id != dataset {
+            return Err(Error::InvalidArgument(
+                "native compose sources must share one dataset".into(),
+            ));
+        }
+        let ObjectReference::Blob(receipt) = &source.reference else {
+            return Err(Error::InvalidArgument(
+                "native compose requires Blob sources".into(),
+            ));
+        };
+        receipts.push(receipt.clone());
+    }
+    Ok((dataset, receipts))
+}
+
 impl contracts::ObjectCloning for SmallObjects {
     fn domain_id(&self) -> [u8; 16] {
         self.blob.store().id()
     }
     fn max_bytes(&self) -> u64 {
-        crate::blob::MAX_SMALL_BYTES as u64
+        u64::MAX
     }
     fn clone_object(
         &self,
@@ -19,10 +62,8 @@ impl contracts::ObjectCloning for SmallObjects {
                 "native clone requires a Blob source".into(),
             ));
         };
-        if source.size > crate::blob::MAX_SMALL_BYTES as u64 || domain != self.blob.store().id() {
-            return Err(Error::InvalidArgument(
-                "native clone domain or size differs".into(),
-            ));
+        if domain != self.blob.store().id() {
+            return Err(Error::InvalidArgument("native clone domain differs".into()));
         }
         for _ in 0..RETRIES {
             let mut prepared = false;
@@ -34,7 +75,7 @@ impl contracts::ObjectCloning for SmallObjects {
                 metadata,
                 |tx| {
                     prepared = true;
-                    tx.with_native(|raw| self.blob.clone_receipt_in(raw, receipt))
+                    tx.with_raw_kv(|raw| self.blob.clone_receipt_kv(raw, receipt))
                 },
             );
             match result {
@@ -50,6 +91,141 @@ impl contracts::ObjectCloning for SmallObjects {
         }
         Err(Error::ResourceExhausted(
             "native clone retry limit reached".into(),
+        ))
+    }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if domain != self.blob.store().id() {
+            return Err(Error::InvalidArgument(
+                "native compose domain differs".into(),
+            ));
+        }
+        let (dataset, receipts) = extract_compose_receipts(sources)?;
+        for _ in 0..RETRIES {
+            let mut guard = ComposePinGuard {
+                blob: &self.blob,
+                ptrs: Vec::new(),
+                armed: true,
+            };
+            let mut prepared = false;
+            let result = self.metadata.commit_native_object(
+                domain,
+                dataset,
+                target,
+                condition,
+                metadata,
+                |tx| {
+                    prepared = true;
+                    tx.with_raw_kv(|raw| {
+                        self.blob
+                            .compose_receipts_kv(raw, &receipts, &mut guard.ptrs)
+                    })
+                },
+            );
+            match result {
+                Ok(NativeCommit::Published(object)) => {
+                    guard.disarm();
+                    return ObjectInfo::from_blob(object, metadata.to_vec());
+                }
+                Ok(NativeCommit::OperationCollision(_)) => {
+                    drop(guard);
+                    self.blob.allocate_operation(dataset)?;
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    guard.disarm();
+                    return Err(error);
+                }
+                Err(Error::Conflict(_)) if prepared => {
+                    drop(guard);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "native compose retry limit reached".into(),
+        ))
+    }
+}
+
+impl ObjectPublication for SmallObjects {
+    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+        self.inner.lookup_publication(request)
+    }
+
+    fn put_object_once(
+        &self,
+        request: &PublicationRequest,
+        input: &mut dyn Read,
+    ) -> Result<ObjectInfo> {
+        self.inner.put_object_once(request, input)
+    }
+
+    fn put_composed_once(
+        &self,
+        request: &PublicationRequest,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+    ) -> Result<ObjectInfo> {
+        if domain != self.blob.store().id() {
+            return Err(Error::InvalidArgument(
+                "native compose domain differs".into(),
+            ));
+        }
+        if let Some(existing) = self.lookup_publication(request)? {
+            return Ok(existing);
+        }
+        let (dataset, receipts) = extract_compose_receipts(sources)?;
+        if dataset != request.dataset_id {
+            return Err(Error::InvalidArgument(
+                "composed publication sources must match request dataset".into(),
+            ));
+        }
+        for _ in 0..RETRIES {
+            let mut guard = ComposePinGuard {
+                blob: &self.blob,
+                ptrs: Vec::new(),
+                armed: true,
+            };
+            let mut prepared = false;
+            let result = self
+                .metadata
+                .commit_native_publication(domain, request, |tx| {
+                    prepared = true;
+                    tx.with_raw_kv(|raw| {
+                        self.blob
+                            .compose_receipts_kv(raw, &receipts, &mut guard.ptrs)
+                    })
+                });
+            match result {
+                Ok(NativeCommit::Published(object)) => {
+                    guard.disarm();
+                    return ObjectInfo::from_blob(object, request.application_metadata.clone());
+                }
+                Ok(NativeCommit::OperationCollision(_)) => {
+                    drop(guard);
+                    self.blob.allocate_operation(dataset)?;
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    guard.disarm();
+                    return Err(error);
+                }
+                Err(Error::Conflict(_)) if prepared => {
+                    drop(guard);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "native composed publication retry limit reached".into(),
         ))
     }
 }

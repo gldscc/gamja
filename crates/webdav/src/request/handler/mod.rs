@@ -10,7 +10,7 @@ use hyper::{Request, body::Incoming};
 use lock::{acquire_mutation_locks, resolve_destination};
 use model::{Error, Result};
 use propfind::{authorize_source_request, root, validate_request_head};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 
 pub(crate) async fn handle(
     state: Arc<State>,
@@ -185,21 +185,26 @@ async fn dispatch_dav_request(
     request: Request<http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>>,
 ) -> Result<auth::webdav::Reply> {
     let mount = format!("/dav/{share}");
-    let methods = dav_server::DavMethodSet::from_vec(vec![
-        "OPTIONS",
-        "PROPFIND",
-        "PROPPATCH",
-        "GET",
-        "HEAD",
-        "PUT",
-        "MKCOL",
-        "DELETE",
-        "COPY",
-        "MOVE",
-        "LOCK",
-        "UNLOCK",
-    ])
-    .map_err(|_| Error::InvalidArgument("invalid DAV method configuration".into()))?;
+    static DAV_METHODS: OnceLock<std::result::Result<dav_server::DavMethodSet, ()>> =
+        OnceLock::new();
+    let methods = (*DAV_METHODS.get_or_init(|| {
+        dav_server::DavMethodSet::from_vec(vec![
+            "OPTIONS",
+            "PROPFIND",
+            "PROPPATCH",
+            "GET",
+            "HEAD",
+            "PUT",
+            "MKCOL",
+            "DELETE",
+            "COPY",
+            "MOVE",
+            "LOCK",
+            "UNLOCK",
+        ])
+        .map_err(|_| ())
+    }))
+    .map_err(|()| model::Error::backend_message("invalid static DAV method set"))?;
     let handler = dav_server::DavHandler::builder()
         .methods(methods)
         .strip_prefix(mount)
@@ -209,7 +214,7 @@ async fn dispatch_dav_request(
         .hide_symlinks(true)
         .allow_infinity_depth(false)
         .autoindex(false)
-        .read_buf_size(64 * 1024)
+        .read_buf_size(512 * 1024)
         .build_handler();
     let method = request.method().clone();
     let conditional = is_conditional(request.headers());

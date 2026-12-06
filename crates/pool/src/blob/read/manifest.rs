@@ -66,6 +66,7 @@ pub struct ManifestCursor<S = Snapshot> {
     prefix: [u8; keys::MANIFEST_PREFIX_BYTES],
     pub(super) receipt: PreparedReceipt,
     pub(super) expected_chunks: u64,
+    pub(super) merkle_digest: bool,
     seen: u64,
     position: u64,
     block: Option<Block>,
@@ -76,25 +77,45 @@ pub struct ManifestCursor<S = Snapshot> {
     _active: Active,
 }
 
+enum DigestMode {
+    Raw(Option<blake3::Hasher>),
+    Merkle(blake3::Hasher),
+}
+
 pub(super) struct WholeDigest {
-    streaming: Option<blake3::Hasher>,
+    mode: DigestMode,
     single: Option<ChunkId>,
 }
 
 impl WholeDigest {
     pub(super) fn new(expected_chunks: u64) -> Self {
-        Self {
-            streaming: (expected_chunks != 1).then(blake3::Hasher::new),
-            single: None,
-        }
+        Self::new_mode(expected_chunks, false)
+    }
+
+    pub(super) fn new_mode(expected_chunks: u64, merkle_digest: bool) -> Self {
+        let mode = if merkle_digest {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"gamja/blob/merkle-manifest/v1\0");
+            DigestMode::Merkle(hasher)
+        } else {
+            DigestMode::Raw((expected_chunks != 1).then(blake3::Hasher::new))
+        };
+        Self { mode, single: None }
     }
 
     // The caller has already verified the decoded bytes against the ExtentPtr content_id.
     pub(super) fn observe(&mut self, bytes: &[u8], chunk_hash: ChunkId) {
-        if let Some(hash) = &mut self.streaming {
-            hash.update(bytes);
-        } else {
-            self.single = Some(chunk_hash);
+        match &mut self.mode {
+            DigestMode::Raw(Some(hash)) => {
+                hash.update(bytes);
+            }
+            DigestMode::Raw(None) => {
+                self.single = Some(chunk_hash);
+            }
+            DigestMode::Merkle(hash) => {
+                hash.update(&chunk_hash.0);
+                hash.update(&(bytes.len() as u32).to_be_bytes());
+            }
         }
     }
 
@@ -109,9 +130,13 @@ impl WholeDigest {
     }
 
     pub(super) fn matches(self, expected: ChunkId) -> bool {
-        self.streaming.map_or(self.single, |hash| {
-            Some(ChunkId(*hash.finalize().as_bytes()))
-        }) == Some(expected)
+        let computed = match self.mode {
+            DigestMode::Raw(Some(hash)) | DigestMode::Merkle(hash) => {
+                Some(ChunkId(*hash.finalize().as_bytes()))
+            }
+            DigestMode::Raw(None) => self.single,
+        };
+        computed == Some(expected)
     }
 }
 
@@ -206,6 +231,7 @@ impl NativeBlob {
             prefix,
             receipt,
             expected_chunks: stage.chunks,
+            merkle_digest: stage.merkle_digest,
             seen: 0,
             position: 0,
             block: None,
@@ -288,6 +314,7 @@ impl NativeBlob {
             prefix,
             receipt: receipt.clone(),
             expected_chunks: stage.chunks,
+            merkle_digest: stage.merkle_digest,
             seen: 0,
             position: start,
             block: first,

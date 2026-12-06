@@ -284,7 +284,6 @@ fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
     let (db, store) = raw(&path);
 
     let gen_before = store.generation().unwrap();
-    let epoch_before = db.write_epoch();
 
     // Default begin_write rejects native-only hooks cleanly.
     {
@@ -299,12 +298,11 @@ fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
         ));
     }
 
-    // Commit WAL-backed writes: zero CoW B+Tree flushes, bumps write_epoch.
+    // Commit WAL-backed writes: zero CoW B+Tree flushes.
     let tx = db.begin_write().unwrap();
     tx.open_table(TABLE).unwrap().insert("seed", 10).unwrap();
     tx.commit().unwrap();
     assert_eq!(store.generation().unwrap(), gen_before);
-    assert_eq!(db.write_epoch(), epoch_before + 1);
 
     for i in 0..8u64 {
         let tx = db.begin_write().unwrap();
@@ -315,7 +313,6 @@ fn begin_write_wal_fastpath_rpo0_recovery_and_physical_cost() {
         tx.commit().unwrap();
     }
     assert_eq!(store.generation().unwrap(), gen_before);
-    assert_eq!(db.write_epoch(), epoch_before + 9);
     drop((db, store));
 
     // Reopen without ever calling flush_delta_overlay: RPO=0 WAL replay restores all keys.

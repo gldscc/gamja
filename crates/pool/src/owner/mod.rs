@@ -186,7 +186,6 @@ pub struct Pool {
     pub(crate) objects: Arc<Objects>,
     pub(super) system_objects: Arc<Objects>,
     pub(super) default_user_objects: Arc<dyn contracts::ObjectService>,
-    pub(super) zero_threshold_user_objects: Arc<dyn contracts::ObjectService>,
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
     pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,

@@ -10,7 +10,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 pub(super) struct BuiltTree {
     pub inodes: Vec<ProjectedInode>,
@@ -38,7 +38,7 @@ impl KvValue {
 struct TreeBuilderState {
     inodes: Vec<ProjectedInode>,
     dentries: Vec<(u64, String, u64)>,
-    dir_map: BTreeMap<(u64, String), u64>,
+    dir_map: HashMap<u64, HashMap<String, u64>>,
     next_inode: u64,
     dir_count: u64,
     file_count: u64,
@@ -69,7 +69,7 @@ impl TreeBuilderState {
         Self {
             inodes: vec![root],
             dentries: Vec::new(),
-            dir_map: BTreeMap::new(),
+            dir_map: HashMap::new(),
             next_inode: ROOT_INODE + 1,
             dir_count: 1,
             file_count: 0,
@@ -95,12 +95,19 @@ impl TreeBuilderState {
         for seg in dir_segments {
             path_acc.push('/');
             path_acc.push_str(seg);
-            if let Some(&existing_dir) = self.dir_map.get(&(parent, seg.clone())) {
+            if let Some(&existing_dir) = self
+                .dir_map
+                .get(&parent)
+                .and_then(|children| children.get(seg.as_str()))
+            {
                 parent = existing_dir;
                 continue;
             }
             let dir_id = self.alloc_inode()?;
-            self.dir_map.insert((parent, seg.clone()), dir_id);
+            self.dir_map
+                .entry(parent)
+                .or_default()
+                .insert(seg.clone(), dir_id);
             self.dentries.push((parent, seg.clone(), dir_id));
             self.inodes.push(ProjectedInode {
                 inode: dir_id,

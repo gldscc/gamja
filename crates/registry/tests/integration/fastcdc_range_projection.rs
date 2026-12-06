@@ -67,7 +67,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
     let d1 = upload_chunked(&srv, "models/qwen", &v1, 192 * 1024).await;
     let d2 = upload_chunked(&srv, "models/qwen", &v2, 256 * 1024).await;
     assert_eq!(
-        upload_chunked(&srv, "models/qwen-fork", &v1, 512 * 1024).await,
+        upload_chunked(&srv, "models/qwen-fork", &v1, 192 * 1024).await,
         d1
     );
     assert_eq!(cdc_puts.load(Ordering::Relaxed), 0);

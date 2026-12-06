@@ -25,19 +25,38 @@ impl MetadataStore {
                 "checkpoint object must refer to a native Blob",
             ));
         };
+        let ns_len = kv::Database::native_namespace_prefix(b"metadata")?.len();
         let value =
             OperationRecord::committed_len(object.key.len(), object.application_metadata.len());
-        let (objects, object_row) = self.database.native_checked_insert_cost(
-            OBJECTS,
-            object_key(object.dataset_id, &object.key)?.len(),
-            value,
-        )?;
-        let (operations, operation_row) = self.database.native_checked_insert_cost(
-            OPERATIONS,
-            operation_key(object.dataset_id, receipt.operation_id).len(),
-            value,
-        )?;
-        Ok((objects + operations, object_row + operation_row))
+        let reg_val = 48usize;
+        let obj_reg_key = ns_len + 1 + OBJECTS.name().len();
+        let op_reg_key = ns_len + 1 + OPERATIONS.name().len();
+        let obj_key_len = obj_reg_key + object_key(object.dataset_id, &object.key)?.len();
+        let op_key_len = op_reg_key + operation_key(object.dataset_id, receipt.operation_id).len();
+        let reg_cost = volume::budget::WriteCost {
+            operations: 6,
+            bytes: 3 * (obj_reg_key + op_reg_key) + 4 * reg_val,
+        };
+        let row_cost = volume::budget::WriteCost {
+            operations: 6,
+            bytes: 3 * (obj_key_len + op_key_len) + 2 * value,
+        };
+        Ok((reg_cost, row_cost))
+    }
+
+    fn begin_native_or_overlay(&self, dataset: DatasetId) -> Result<kv::WriteTransaction<'_>> {
+        let snapshot = self.database.raw_store().snapshot()?;
+        let has_branch_pins = snapshot.may_contain_prefix(b"\x82branch_pin/")
+            && !snapshot
+                .scan_prefix(b"\x82branch_pin/", None, 1)?
+                .entries
+                .is_empty();
+        drop(snapshot);
+        if has_branch_pins {
+            self.database.begin_native_write()
+        } else {
+            self.database.begin_write_for(dataset.0)
+        }
     }
 
     /// Atomically publish an ordinary object with a locally prepared COMMITTED Blob stage.
@@ -93,6 +112,63 @@ impl MetadataStore {
             prepare,
         )
     }
+
+    /// Atomically commit an idempotent native publication (such as zero-copy multipart compose)
+    /// inside one WAL-backed transaction when no active COW branch pin requires a root bump.
+    pub fn commit_native_publication(
+        &self,
+        owner: [u8; 16],
+        request: &PublicationRequest,
+        prepare: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<PreparedReceipt>,
+    ) -> Result<NativeCommit> {
+        let target = NativeObjectTarget {
+            dataset: request.dataset_id,
+            key: &request.key,
+            condition: request.condition,
+            metadata: &request.application_metadata,
+        };
+        let encoded = target.encoded_key()?;
+        let fingerprint = request.fingerprint()?;
+        self.check_native_owner(owner)?;
+        let tx = self.begin_native_or_overlay(request.dataset_id)?;
+        if let Some(existing) =
+            crate::namespace::publication::pending_in(&tx, request, fingerprint)?
+        {
+            if existing.request.key != request.key
+                || (matches!(existing.outcome, Outcome::Committed { .. })
+                    && existing.application_metadata != request.application_metadata)
+            {
+                return Err(Error::corruption("publication key mismatch"));
+            }
+            match existing.outcome {
+                Outcome::Committed { .. } => {
+                    return Ok(NativeCommit::Published(existing.committed_object()?));
+                }
+                Outcome::Aborted => {
+                    return Err(Error::conflict("publication operation was aborted"));
+                }
+                Outcome::Pending => {}
+            }
+        }
+        let previous = target.previous_generation(&tx, &encoded)?;
+        let receipt = prepare(&tx)?;
+        let op_id = receipt.operation_id;
+        let result = target.publish_in(&tx, &encoded, previous, receipt)?;
+        if matches!(result, NativeCommit::Published(_)) {
+            let mut mapping = Vec::with_capacity(49);
+            mapping.push(1);
+            mapping.extend_from_slice(&fingerprint.0);
+            mapping.extend_from_slice(&op_id.0.to_be_bytes());
+            tx.open_table(crate::namespace::publication::PUBLICATIONS)?
+                .insert(
+                    crate::namespace::publication::key(request).as_slice(),
+                    mapping.as_slice(),
+                )?;
+            tx.commit()?;
+        }
+        Ok(result)
+    }
+
     fn commit_native_checked(
         &self,
         owner: [u8; 16],
@@ -102,7 +178,7 @@ impl MetadataStore {
     ) -> Result<NativeCommit> {
         let encoded = target.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.database.begin_native_write()?;
+        let tx = self.begin_native_or_overlay(target.dataset)?;
         if let Some(source) = source {
             let dataset = target.dataset;
             let source_key = object_key(dataset, &source.key)?;
@@ -125,44 +201,6 @@ impl MetadataStore {
             tx.commit()?;
         }
         Ok(result)
-    }
-
-    /// Publish independent objects and their prepared payloads behind one durable root.
-    pub fn commit_native_pair(
-        &self,
-        owner: [u8; 16],
-        [first, second]: [NativeObjectTarget<'_>; 2],
-        prepare: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<[PreparedReceipt; 2]>,
-    ) -> Result<[CommittedObject; 2]> {
-        if first.condition != ObjectCondition::Any
-            || second.condition != ObjectCondition::Any
-            || (first.dataset == second.dataset && first.key == second.key)
-        {
-            return Err(Error::InvalidArgument(
-                "native pair needs independent unconditional objects".into(),
-            ));
-        }
-        let first_key = first.encoded_key()?;
-        let second_key = second.encoded_key()?;
-        self.check_native_owner(owner)?;
-        let tx = self.database.begin_native_write()?;
-        let first_previous = first.previous_generation(&tx, &first_key)?;
-        let second_previous = second.previous_generation(&tx, &second_key)?;
-        let [first_receipt, second_receipt] = prepare(&tx)?;
-        let NativeCommit::Published(first) =
-            first.publish_in(&tx, &first_key, first_previous, first_receipt)?
-        else {
-            return Err(Error::conflict("native pair operation identity collided"));
-        };
-        let NativeCommit::Published(second) =
-            second.publish_in(&tx, &second_key, second_previous, second_receipt)?
-        else {
-            return Err(Error::conflict("native pair operation identity collided"));
-        };
-        // The caller may retry known pre-commit failures. Never replay a failed commit here.
-        tx.commit()
-            .map_err(|error| Error::OutcomeUnknown(error.to_string().into()))?;
-        Ok([first, second])
     }
 
     /// Materialize already-approved objects in the shared checkpoint writer.

@@ -1,14 +1,7 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::disallowed_methods,
-    clippy::disallowed_types
-)]
-#[path = "integration/shield_and_outbox.rs"]
 mod shield_and_outbox;
-#[path = "integration/sts_service_account.rs"]
 mod sts_service_account;
 
+use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings, outbox::AUTO_RAG_STATE_NS};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use bytes::Bytes;
 use contracts::{
@@ -17,9 +10,6 @@ use contracts::{
     events::CloudEvent,
     state::RecordVisit,
     test_support::MemObjects,
-};
-use gamja_gw_s3::{
-    S3GatewayConfig, S3GatewayNode, config::BootstrapSettings, outbox::AUTO_RAG_STATE_NS,
 };
 use model::{DatasetId, Error, Result};
 use std::{

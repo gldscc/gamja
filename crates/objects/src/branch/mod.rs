@@ -138,19 +138,25 @@ impl BranchedObjectService {
         let Some(sel) = resolve_non_main_selector(selector) else {
             return self.inner.rename_object(dataset, source, destination);
         };
+        write::ensure_mutable_branch(sel)?;
         let info = self.head_object_branch(dataset, source, Some(sel))?;
-        let mut buf = Vec::with_capacity(info.size as usize);
-        self.get_range_branch(&info, 0, info.size, &mut buf, Some(sel))?;
-        let mut cursor = std::io::Cursor::new(&buf);
-        self.put_object_branch(
-            dataset,
-            destination,
-            &mut cursor,
-            ObjectCondition::Any,
+        let src_okey = validate_branch_key(dataset, source)?;
+        let dst_okey = validate_branch_key(dataset, destination)?;
+        if src_okey == dst_okey {
+            return Ok(());
+        }
+        let model::ObjectReference::Blob(receipt) = info.reference else {
+            return Err(Error::InvalidArgument(
+                "branch rename requires a blob receipt reference".into(),
+            ));
+        };
+        let meta_hdr = crate::branch_codec::encode_receipt_entry_meta(
+            info.modified_unix_seconds,
             &info.application_metadata,
-            Some(sel),
         )?;
-        self.delete_object_branch(dataset, source, ObjectCondition::Any, Some(sel))
+        let view = self.open_branch_view(sel)?;
+        view.put_receipt(&dst_okey, &receipt, &meta_hdr)?;
+        view.put(&src_okey, &crate::branch_codec::encode_deleted_entry())
     }
 }
 

@@ -39,7 +39,6 @@ data:
     {{- end }}
 
     [storage]
-    small_object_threshold_bytes = {{ int64 .Values.agent.storageSettings.smallObjectThresholdBytes }}
     coordinated_io = {{ .Values.agent.storageSettings.coordinatedIo }}
     journal_wait_ms = {{ int64 .Values.agent.storageSettings.journalWaitMs }}
 

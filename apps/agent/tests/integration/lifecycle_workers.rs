@@ -479,10 +479,13 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     assert_eq!(snaps1.len(), 1);
     let w1_id = scheduled_snapshot_id("hourly-analytics", 1);
     assert_eq!(snaps1[0].lock_id, w1_id);
-    let restored1 = worm.restore_from_worm_lock(&w1_id)?;
+    let restored1 = worm.restore_into_object_service(&w1_id, &objs)?;
     assert_eq!(restored1.verified_objects, 1);
     assert_eq!(restored1.objects[0].key, "report.csv");
-    assert_eq!(restored1.objects[0].payload, b"v1-data");
+    let head1 = objs.head_object(ds, "report.csv")?;
+    let mut got1 = Vec::new();
+    objs.get_range(&head1, 0, head1.size, &mut got1)?;
+    assert_eq!(got1, b"v1-data");
 
     // Tick 1b inside the same 60s interval (t=75_000, still window 1): must NOT double-trigger!
     let r1b = node.snapshot_runtime().tick_at(75_000, None)?;
@@ -553,10 +556,12 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
 
     let worm = WormLockStore::new(node.raw_store().unwrap());
     assert!(matches!(worm.get_worm_lock(&w1_id), Err(Error::NotFound)));
-    assert_eq!(
-        worm.restore_from_worm_lock(&w3_id)?.objects[0].payload,
-        b"v3-data"
-    );
+    let restored3 = worm.restore_into_object_service(&w3_id, &objs)?;
+    assert_eq!(restored3.verified_objects, 1);
+    let head3 = objs.head_object(ds, "report.csv")?;
+    let mut got3 = Vec::new();
+    objs.get_range(&head3, 0, head3.size, &mut got3)?;
+    assert_eq!(got3, b"v3-data");
     // Security shield WORM lock must be completely untouched by scheduler retention pruning.
     assert!(worm.get_worm_lock("shield-lock-1").is_ok());
 
