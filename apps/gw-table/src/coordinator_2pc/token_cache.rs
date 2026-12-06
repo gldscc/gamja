@@ -1,9 +1,8 @@
 //! Sharded CLOCK-evicted idempotency token cache and payload digest verification for 2PC.
 
 use crate::error::{DynamoError, DynamoErrorCode};
-use contracts::table::{TransactWriteReq, TransactWriteResp};
+use contracts::table::{TransactWriteReq, TransactWriteResp, hash_transact_write_req};
 use model::ShardedCache;
-use sha2::{Digest, Sha256};
 
 pub(super) const MAX_TOKEN_CACHE: usize = 4096;
 
@@ -54,7 +53,6 @@ impl IdempotencyTokenCache {
 }
 
 pub(super) fn request_digest(req: &TransactWriteReq) -> std::result::Result<[u8; 32], DynamoError> {
-    let bytes = serde_json::to_vec(req)
-        .map_err(|e| DynamoError::validation(format!("invalid transaction payload: {e}")))?;
-    Ok(Sha256::digest(&bytes).into())
+    hash_transact_write_req(req)
+        .map_err(|e| DynamoError::validation(format!("invalid transaction payload: {e}")))
 }

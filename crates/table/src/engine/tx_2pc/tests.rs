@@ -130,7 +130,7 @@ fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
     };
     model::binary::assert_sealed_codec_contract(
         &rec_with_hash,
-        Magic::TableLockRecord,
+        model::binary::Magic::TableLockRecord,
         PreparedTxRecord::encode,
         PreparedTxRecord::decode,
     );
@@ -142,7 +142,7 @@ fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
     };
     model::binary::assert_sealed_codec_contract(
         &rec_without_hash,
-        Magic::TableLockRecord,
+        model::binary::Magic::TableLockRecord,
         PreparedTxRecord::encode,
         PreparedTxRecord::decode,
     );
@@ -589,6 +589,108 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
             .unwrap()
             .get("val"),
         Some(&AttributeValue::S("after-cleanup".into()))
+    );
+    Ok(())
+}
+
+#[test]
+fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committed() -> Result<()> {
+    let (_dir, clock, engine) = clocked_engine("2pc-sweep.img", 10_000, 2_000)?;
+    let tid = TableId(41);
+    engine.create_table(&simple_schema(tid, "sweep_tbl", "pk", false))?;
+    put(&engine, tid, row("k-expired", "v0"))?;
+    put(&engine, tid, row("k-active", "v0"))?;
+    put(&engine, tid, row("k-committed", "v0"))?;
+
+    let pid = PartitionId(1);
+    let tx_exp = TransactId([0xB1; 16]);
+    let tx_act = TransactId([0xB2; 16]);
+    let tx_com = TransactId([0xB3; 16]);
+
+    // Prepare k-expired and k-committed at t=10_000 (expires_at=12_000); commit k-committed.
+    engine.prepare_transact_item(&PrepareTransactReq {
+        tx_id: tx_exp,
+        partition_id: pid,
+        action: TransactWriteAction::Update {
+            table_id: tid,
+            key: tkey("k-expired", None),
+            update: set_val_update("stale"),
+            condition: None,
+        },
+    })?;
+    engine.prepare_transact_item(&PrepareTransactReq {
+        tx_id: tx_com,
+        partition_id: pid,
+        action: TransactWriteAction::Update {
+            table_id: tid,
+            key: tkey("k-committed", None),
+            update: set_val_update("committed"),
+            condition: None,
+        },
+    })?;
+    engine.commit_transact(&CommitTransactReq {
+        tx_id: tx_com,
+        partition_id: pid,
+    })?;
+
+    // Advance to t=11_500 and prepare k-active (expires_at=13_500).
+    clock.store(11_500, Ordering::SeqCst);
+    engine.prepare_transact_item(&PrepareTransactReq {
+        tx_id: tx_act,
+        partition_id: pid,
+        action: TransactWriteAction::Update {
+            table_id: tid,
+            key: tkey("k-active", None),
+            update: set_val_update("active-commit"),
+            condition: None,
+        },
+    })?;
+
+    // At t=12_000, only tx_exp is expired; sweep reclaims tx_exp and leaves tx_act + tx_com intact.
+    clock.store(12_000, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_locks_once(16)?, 1);
+
+    // k-expired is now unlocked for writes, and late commit of tx_exp fails closed.
+    assert_conflict(
+        engine.commit_transact(&CommitTransactReq {
+            tx_id: tx_exp,
+            partition_id: pid,
+        }),
+        TableConflict::TransactionAborted,
+    );
+    put(&engine, tid, row("k-expired", "unblocked"))?;
+    assert_eq!(
+        get(&engine, tid, tkey("k-expired", None), true)?
+            .unwrap()
+            .get("val"),
+        Some(&AttributeValue::S("unblocked".into()))
+    );
+
+    // k-active is still locked and commits cleanly without PreparedItemChanged.
+    assert_conflict(
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: row("k-active", "blocked"),
+            condition: None,
+            return_values: ReturnValues::None,
+        }),
+        TableConflict::ItemLocked,
+    );
+    engine.commit_transact(&CommitTransactReq {
+        tx_id: tx_act,
+        partition_id: pid,
+    })?;
+    assert_eq!(
+        get(&engine, tid, tkey("k-active", None), true)?
+            .unwrap()
+            .get("val"),
+        Some(&AttributeValue::S("active-commit".into()))
+    );
+    assert_eq!(
+        get(&engine, tid, tkey("k-committed", None), true)?
+            .unwrap()
+            .get("val"),
+        Some(&AttributeValue::S("committed".into()))
     );
     Ok(())
 }

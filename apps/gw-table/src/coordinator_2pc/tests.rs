@@ -32,6 +32,8 @@ enum PrepareFault {
     Panic(&'static str),
     /// The prepare applies (record + row lock) but its reply is lost.
     AppliedThenLost(String),
+    /// The prepare applies (record + row lock) and then the worker panics.
+    AppliedThenPanic(&'static str),
 }
 
 #[derive(Clone)]
@@ -81,6 +83,7 @@ impl Gate {
 #[derive(Default)]
 struct Partition2pcState {
     committed: BTreeMap<String, Item>,
+    committed_txs: BTreeSet<(TransactId, PartitionId)>,
     prepared: BTreeMap<(TransactId, PartitionId), TransactWriteAction>,
     row_locks: BTreeMap<String, TransactId>,
     prepare_calls: usize,
@@ -208,9 +211,11 @@ impl TestTablePort for Faultable2pcPort {
             g.prepare_faults.get_mut(&pk).and_then(VecDeque::pop_front)
         };
         let mut lost_reply = None;
+        let mut panic_after_apply = None;
         if let Some(fault) = injected {
             match fault {
                 PrepareFault::AppliedThenLost(msg) => lost_reply = Some(msg),
+                PrepareFault::AppliedThenPanic(msg) => panic_after_apply = Some(msg),
                 PrepareFault::ReturnFalse => return Ok(PrepareTransactResp { prepared: false }),
                 PrepareFault::Conflict(conflict) => return Err(conflict.into()),
                 PrepareFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg.into())),
@@ -229,6 +234,9 @@ impl TestTablePort for Faultable2pcPort {
 
         {
             let mut g = self.st.lock().unwrap();
+            if g.committed_txs.contains(&(req.tx_id, req.partition_id)) {
+                return Ok(PrepareTransactResp { prepared: true });
+            }
             if g.row_locks
                 .get(&pk)
                 .is_some_and(|holder| *holder != req.tx_id)
@@ -238,6 +246,9 @@ impl TestTablePort for Faultable2pcPort {
             g.row_locks.insert(pk, req.tx_id);
             g.prepared
                 .insert((req.tx_id, req.partition_id), req.action.clone());
+        }
+        if let Some(msg) = panic_after_apply {
+            panic!("{msg}");
         }
         if let Some(msg) = lost_reply {
             return Err(ModelError::OutcomeUnknown(msg.into()));
@@ -272,6 +283,9 @@ impl TestTablePort for Faultable2pcPort {
             }
         }
         let mut g = self.st.lock().unwrap();
+        if g.committed_txs.contains(&(req.tx_id, req.partition_id)) {
+            return Ok(());
+        }
         let action = g
             .prepared
             .remove(&(req.tx_id, req.partition_id))
@@ -280,6 +294,7 @@ impl TestTablePort for Faultable2pcPort {
         if g.row_locks.get(&pk) == Some(&req.tx_id) {
             g.row_locks.remove(&pk);
         }
+        g.committed_txs.insert((req.tx_id, req.partition_id));
         apply_action(&mut g.committed, &action);
         Ok(())
     }
@@ -528,7 +543,15 @@ fn coordinator_crash_and_transport_failure_between_prepare_and_commit_never_cach
     for (label, fault, expected_code) in cases {
         let pp = Arc::new(ConcurrencyProbe::new(3));
         let cluster = cluster_3p(Some(pp.clone()), None, None);
-        cluster.port(PartitionId(2)).queue_commit_fault(fault);
+        let repeat = match &fault {
+            PhaseFault::Timeout(_) | PhaseFault::Io(_) => 4,
+            PhaseFault::NotFound | PhaseFault::Panic(_) => 1,
+        };
+        for _ in 0..repeat {
+            cluster
+                .port(PartitionId(2))
+                .queue_commit_fault(fault.clone());
+        }
 
         let coord = TransactCoordinator::new(cluster.clone());
         let req = TransactWriteReq {
@@ -689,9 +712,12 @@ fn participant_prepare_failure_matrix_enforces_zero_partial_commit_and_full_roll
                 "commit must never run on prepare failure: {label}"
             );
             if pid == PartitionId(2) {
-                // An indeterminate prepare may hold its lock, so it is aborted too;
+                // An indeterminate or panicked prepare may hold its lock, so it is aborted too;
                 // a definite rejection needs no abort.
-                let indeterminate = matches!(label, "prepare-timeout" | "prepare-io-error");
+                let indeterminate = matches!(
+                    label,
+                    "prepare-timeout" | "prepare-io-error" | "prepare-worker-panic"
+                );
                 assert_eq!(
                     abort,
                     usize::from(indeterminate),
@@ -1318,4 +1344,187 @@ fn single_partition_condition_failure_names_only_the_failing_item() {
         )),
         ["TransactionConflict"; 3]
     );
+}
+
+#[test]
+fn b3_collision_free_random_tx_ids_and_deterministic_base_tx_across_replicas() {
+    let req_no_token = TransactWriteReq {
+        client_request_token: None,
+        items: vec![put_action_val("alpha", "v1"), put_action_val("mike", "v1")],
+    };
+    let digest_no_token = request_digest(&req_no_token).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..32 {
+        let tx = base_tx_for_request(&req_no_token, digest_no_token).unwrap();
+        assert!(tx.validate().is_ok());
+        assert!(
+            seen.insert(tx),
+            "random TransactId collided across replicas"
+        );
+    }
+
+    let req_tok_a = TransactWriteReq {
+        client_request_token: Some("stateless-replica-tok".into()),
+        items: vec![
+            put_action_val("alpha", "v1"),
+            put_action_val("mike", "v1"),
+            put_action_val("zeta", "v1"),
+        ],
+    };
+    let req_tok_b = req_tok_a.clone();
+    let d_a = request_digest(&req_tok_a).unwrap();
+    let d_b = request_digest(&req_tok_b).unwrap();
+    assert_eq!(d_a, d_b);
+    let tx_a = base_tx_for_request(&req_tok_a, d_a).unwrap();
+    let tx_b = base_tx_for_request(&req_tok_b, d_b).unwrap();
+    assert_eq!(tx_a, tx_b);
+    for idx in 0..3 {
+        assert_eq!(tx_a.derive_sub_tx_id(idx), tx_b.derive_sub_tx_id(idx));
+    }
+
+    // Different token or payload produces a different deterministic base_tx.
+    let diff_tok = TransactWriteReq {
+        client_request_token: Some("other-tok".into()),
+        ..req_tok_a.clone()
+    };
+    let diff_payload = TransactWriteReq {
+        client_request_token: Some("stateless-replica-tok".into()),
+        items: vec![
+            put_action_val("alpha", "v2"),
+            put_action_val("mike", "v1"),
+            put_action_val("zeta", "v1"),
+        ],
+    };
+    assert_ne!(
+        tx_a,
+        base_tx_for_request(&diff_tok, request_digest(&diff_tok).unwrap()).unwrap()
+    );
+    assert_ne!(
+        tx_a,
+        base_tx_for_request(&diff_payload, request_digest(&diff_payload).unwrap()).unwrap()
+    );
+
+    // Two independent TransactCoordinator instances retrying after a post-prepare crash converge on
+    // the exact same sub-transaction IDs on participants.
+    let cluster = cluster_3p(None, None, None);
+    let coord_replica_1 = TransactCoordinator::new(cluster.clone());
+    let coord_replica_2 = TransactCoordinator::new(cluster.clone());
+
+    // Simulate replica 1 preparing all 3 partitions and then failing commit on P2 (exhausting retries)
+    // while P1 and P3 already committed.
+    for _ in 0..4 {
+        cluster
+            .port(PartitionId(2))
+            .queue_commit_fault(PhaseFault::Timeout("replica1 commit lost".into()));
+    }
+    let err = coord_replica_1.execute(&req_tok_a).unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::InternalServerError);
+
+    // Record exact sub_tx_id held in P2's prepared state from replica 1.
+    let held_tx_p2 = *cluster
+        .port(PartitionId(2))
+        .st
+        .lock()
+        .unwrap()
+        .row_locks
+        .get("mike")
+        .expect("P2 must still hold prepared lock");
+    assert_eq!(held_tx_p2, tx_a.derive_sub_tx_id(1));
+
+    // When replica 2 executes the retry for the same (token, payload), its P2 prepare request
+    // carries the exact same deterministic sub_tx_id, converges via done_key on P1/P3, and
+    // finishes committing P2 without hitting ItemLocked or double-applying!
+    let recovered = coord_replica_2.execute(&req_tok_a).unwrap();
+    assert!(recovered.committed_at_ms > 0);
+    assert_all_partitions_clean(&cluster, 3);
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts().1, 2);
+    assert_eq!(cluster.port(PartitionId(2)).snapshot_counts().1, 5);
+    assert_eq!(cluster.port(PartitionId(3)).snapshot_counts().1, 2);
+}
+
+#[test]
+fn b3c_post_prepare_transient_commit_failure_retries_idempotently_and_commits() {
+    let cluster = cluster_3p(None, None, None);
+    let p2 = cluster.port(PartitionId(2));
+    p2.queue_commit_fault(PhaseFault::Timeout("transient commit timeout".into()));
+    p2.queue_commit_fault(PhaseFault::Io("transient commit io reset".into()));
+
+    let coord = TransactCoordinator::new(cluster.clone());
+    let req = TransactWriteReq {
+        client_request_token: Some("tok-commit-retry".into()),
+        items: [
+            put_action_val("alpha", "committed"),
+            put_action_val("mike", "committed"),
+            put_action_val("zeta", "committed"),
+        ]
+        .into(),
+    };
+
+    let resp = coord.execute(&req).unwrap();
+    assert!(resp.committed_at_ms > 0);
+    assert_all_partitions_clean(&cluster, 3);
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts(), (1, 1, 0));
+    assert_eq!(cluster.port(PartitionId(2)).snapshot_counts(), (1, 3, 0));
+    assert_eq!(cluster.port(PartitionId(3)).snapshot_counts(), (1, 1, 0));
+}
+
+#[test]
+fn b6_prepare_parallel_aborts_prepared_indeterminate_and_panicked_participants() {
+    // 1. P1=Ok, P2=OutcomeUnknown (actually prepared locally!), P3=Conflict -> abort sent to P1 & P2.
+    let cluster = cluster_3p(None, None, None);
+    cluster.port(PartitionId(2)).queue_prepare_fault(
+        "mike",
+        PrepareFault::AppliedThenLost("prepare ack lost".into()),
+    );
+    cluster.port(PartitionId(3)).queue_prepare_fault(
+        "zeta",
+        PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxPut)),
+    );
+
+    let coord = TransactCoordinator::new(cluster.clone());
+    let req = TransactWriteReq {
+        client_request_token: None,
+        items: vec![
+            put_action_val("alpha", "v1"),
+            put_action_val("mike", "v1"),
+            put_action_val("zeta", "v1"),
+        ],
+    };
+    let err = coord.execute(&req).unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+    assert_eq!(cluster.port(PartitionId(1)).snapshot_counts().2, 1);
+    assert_eq!(cluster.port(PartitionId(2)).snapshot_counts().2, 1);
+    assert_all_partitions_clean(&cluster, 0);
+
+    // Follow-up transaction on P2 succeeds cleanly because P2's lock was aborted and released.
+    coord
+        .execute(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![put_action_val("alpha", "v2"), put_action_val("mike", "v2")],
+        })
+        .unwrap();
+    assert_all_partitions_clean(&cluster, 2);
+
+    // 2. P2 applies prepare lock and then panics -> abort_transact is sent to P1, P2, P3 and lock releases.
+    let cl_panic = cluster_3p(None, None, None);
+    cl_panic.port(PartitionId(2)).queue_prepare_fault(
+        "mike",
+        PrepareFault::AppliedThenPanic("panic after lock acquired"),
+    );
+    let panic_coord = TransactCoordinator::new(cl_panic.clone());
+    let err_p = panic_coord
+        .execute(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                put_action_val("alpha", "p"),
+                put_action_val("mike", "p"),
+                put_action_val("zeta", "p"),
+            ],
+        })
+        .unwrap_err();
+    assert_eq!(err_p.code, DynamoErrorCode::InternalServerError);
+    assert_eq!(cl_panic.port(PartitionId(1)).snapshot_counts().2, 1);
+    assert_eq!(cl_panic.port(PartitionId(2)).snapshot_counts().2, 1);
+    assert_eq!(cl_panic.port(PartitionId(3)).snapshot_counts().2, 1);
+    assert_all_partitions_clean(&cl_panic, 0);
 }

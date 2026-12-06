@@ -7,13 +7,17 @@ use contracts::table::{
     TransactId, TransactWriteAction, TransactWriteReq,
 };
 use contracts::table::{TableConflictReason, is_partition_moved_error};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
 
+const MAX_COMMIT_ATTEMPTS: usize = 4;
+const COMMIT_BACKOFF_BASE_MS: u64 = 5;
+const COMMIT_BACKOFF_MAX_MS: u64 = 40;
+
+#[derive(Clone)]
 pub(super) struct PreparedEntry {
     tx_id: TransactId,
     partition_id: PartitionId,
@@ -34,18 +38,20 @@ impl PrepareJob {
         Self {
             index: meta.index,
             table_id: meta.table_id,
-            tx_id: derive_sub_tx_id(base_tx, meta.index),
+            tx_id: base_tx.derive_sub_tx_id(meta.index),
             partition_id: meta.partition_id,
             port: Arc::clone(&meta.port),
             action: action.clone(),
         }
     }
-}
 
-struct CommitJob {
-    tx_id: TransactId,
-    partition_id: PartitionId,
-    port: Arc<dyn TablePort>,
+    fn entry(&self) -> PreparedEntry {
+        PreparedEntry {
+            tx_id: self.tx_id,
+            partition_id: self.partition_id,
+            port: Arc::clone(&self.port),
+        }
+    }
 }
 
 struct AbortJob {
@@ -64,9 +70,10 @@ enum PrepareSlot {
         entry: PreparedEntry,
     },
     PartitionMoved(TableId),
-    Panicked,
+    Panicked(PreparedEntry),
 }
 
+#[derive(Debug)]
 pub(super) enum ExecOutcome {
     PartitionMoved(Vec<TableId>),
     Error(DynamoError),
@@ -87,15 +94,11 @@ impl ExecOutcome {
 }
 
 fn run_prepare_job(job: PrepareJob) -> PrepareSlot {
+    let entry = job.entry();
     let prep_req = PrepareTransactReq {
         tx_id: job.tx_id,
         partition_id: job.partition_id,
         action: job.action,
-    };
-    let entry = PreparedEntry {
-        tx_id: job.tx_id,
-        partition_id: job.partition_id,
-        port: Arc::clone(&job.port),
     };
     match catch_unwind(AssertUnwindSafe(|| {
         job.port.prepare_transact_item(&prep_req)
@@ -115,7 +118,7 @@ fn run_prepare_job(job: PrepareJob) -> PrepareSlot {
             failure: PrepareFailure::from_error(err),
             entry,
         },
-        Err(_) => PrepareSlot::Panicked,
+        Err(_) => PrepareSlot::Panicked(entry),
     }
 }
 
@@ -137,9 +140,18 @@ pub(super) fn prepare_parallel(
             .zip(resolved)
             .map(|(item, meta)| PrepareJob::new(base_tx, item, meta))
             .collect();
-        model::exec::global_fanout_pool()
-            .map(jobs, run_prepare_job)
-            .unwrap_or_else(|_| vec![PrepareSlot::Panicked])
+        let attempted: Vec<PreparedEntry> = jobs.iter().map(PrepareJob::entry).collect();
+        match model::exec::global_fanout_pool().map(jobs, run_prepare_job) {
+            Ok(slots) => slots,
+            Err(_) => {
+                let _ = abort_all(&attempted);
+                return Err(ExecOutcome::Error(DynamoErrorMapper::from_model_error(
+                    model::Error::outcome_unknown(
+                        "2PC prepare fan-out failed; attempted participants aborted",
+                    ),
+                )));
+            }
+        }
     };
 
     let mut prepared = Vec::with_capacity(resolved.len());
@@ -173,7 +185,10 @@ pub(super) fn prepare_parallel(
             PrepareSlot::PartitionMoved(tid) => {
                 moved_tables.insert(tid);
             }
-            PrepareSlot::Panicked => panicked = true,
+            PrepareSlot::Panicked(entry) => {
+                panicked = true;
+                indeterminate.push(entry);
+            }
         }
     }
 
@@ -222,32 +237,13 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
         return Ok(());
     }
     if prepared.len() == 1 {
-        let entry = &prepared[0];
-        return entry
-            .port
-            .commit_transact(&CommitTransactReq {
-                tx_id: entry.tx_id,
-                partition_id: entry.partition_id,
-            })
+        return commit_entry_with_retry(&prepared[0])
             .map_err(|err| ExecOutcome::Error(commit_failure(err)));
     }
 
-    let jobs: Vec<CommitJob> = prepared
-        .iter()
-        .map(|entry| CommitJob {
-            tx_id: entry.tx_id,
-            partition_id: entry.partition_id,
-            port: Arc::clone(&entry.port),
-        })
-        .collect();
-
+    let jobs: Vec<PreparedEntry> = prepared.to_vec();
     let outcomes = model::exec::global_fanout_pool()
-        .map(jobs, |job| {
-            job.port.commit_transact(&CommitTransactReq {
-                tx_id: job.tx_id,
-                partition_id: job.partition_id,
-            })
-        })
+        .map(jobs, |entry| commit_entry_with_retry(&entry))
         .map_err(|_| {
             ExecOutcome::Error(DynamoError::new(
                 DynamoErrorCode::InternalServerError,
@@ -261,6 +257,48 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
         }
     }
     Ok(())
+}
+
+fn is_retryable_commit_error(err: &model::Error) -> bool {
+    match err {
+        model::Error::Io(_)
+        | model::Error::OutcomeUnknown(_)
+        | model::Error::Backend(_)
+        | model::Error::ResourceExhausted(_) => true,
+        model::Error::Conflict(msg) => {
+            TableConflictReason::classify(msg) == TableConflictReason::Unavailable
+        }
+        model::Error::InvalidArgument(_)
+        | model::Error::NotFound
+        | model::Error::Unauthorized
+        | model::Error::Corruption(_) => false,
+    }
+}
+
+fn commit_entry_with_retry(entry: &PreparedEntry) -> std::result::Result<(), model::Error> {
+    let mut backoff =
+        model::ExponentialBackoff::from_millis(COMMIT_BACKOFF_BASE_MS, COMMIT_BACKOFF_MAX_MS);
+    let req = CommitTransactReq {
+        tx_id: entry.tx_id,
+        partition_id: entry.partition_id,
+    };
+    let mut attempt = 0usize;
+    loop {
+        match catch_unwind(AssertUnwindSafe(|| entry.port.commit_transact(&req))) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => {
+                attempt += 1;
+                if attempt < MAX_COMMIT_ATTEMPTS && is_retryable_commit_error(&err) {
+                    // Blocking FanoutPool worker thread; bounded backoff between idempotent commit_transact retries.
+                    #[allow(clippy::disallowed_methods)]
+                    std::thread::sleep(backoff.next_delay());
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(_) => return Err(model::Error::outcome_unknown("2PC commit worker panicked")),
+        }
+    }
 }
 
 /// Best-effort abort of prepares that definitely applied.
@@ -304,19 +342,6 @@ fn abort_all(entries: &[PreparedEntry]) -> bool {
                 .is_ok_and(|results| results.into_iter().all(|ok| ok))
         }
     }
-}
-
-fn derive_sub_tx_id(base: TransactId, index: usize) -> TransactId {
-    let mut hasher = Sha256::new();
-    hasher.update(base.0);
-    hasher.update((index as u64).to_be_bytes());
-    let digest = hasher.finalize();
-    let mut raw = [0u8; 16];
-    raw.copy_from_slice(&digest[..16]);
-    if raw == [0u8; 16] {
-        raw[0] = 1;
-    }
-    TransactId(raw)
 }
 
 /// Failure of one item's parallel 2PC prepare.

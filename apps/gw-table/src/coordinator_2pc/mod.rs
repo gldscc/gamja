@@ -6,26 +6,18 @@ mod token_cache;
 
 pub use executor::PartitionExecutor;
 
-use crate::error::DynamoError;
+use crate::error::{DynamoError, DynamoErrorMapper};
 use contracts::table::is_partition_moved_error;
 use contracts::table::{PartitionId, TableId, TransactId, TransactWriteReq, TransactWriteResp};
 use executor::resolve_actions;
 use model::time::now_ms;
 use phases::{ExecOutcome, commit_prepared, map_single_tx_error, prepare_parallel};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::BTreeSet, sync::Arc};
 use token_cache::{IdempotencyTokenCache, request_digest};
 
 /// Stateless 2PC coordinator using `TablePort::{prepare_transact_item, commit_transact, abort_transact}`.
 pub struct TransactCoordinator {
     executor: Arc<dyn PartitionExecutor>,
-    next_seq: AtomicU64,
     token_cache: IdempotencyTokenCache,
 }
 
@@ -33,7 +25,6 @@ impl TransactCoordinator {
     pub fn new(executor: Arc<dyn PartitionExecutor>) -> Self {
         Self {
             executor,
-            next_seq: AtomicU64::new(1),
             token_cache: IdempotencyTokenCache::new(),
         }
     }
@@ -52,13 +43,13 @@ impl TransactCoordinator {
             return Ok(resp);
         }
 
-        let resp = match self.execute_once(req) {
+        let resp = match self.execute_once(req, req_digest) {
             Ok(r) => r,
             Err(ExecOutcome::PartitionMoved(tables)) => {
                 for tid in tables {
                     let _ = self.executor.refresh_directory(tid);
                 }
-                self.execute_once(req)
+                self.execute_once(req, req_digest)
                     .map_err(|e| e.into_dynamo(req.items.len()))?
             }
             Err(ExecOutcome::Error(err)) => return Err(err),
@@ -73,6 +64,7 @@ impl TransactCoordinator {
     fn execute_once(
         &self,
         req: &TransactWriteReq,
+        req_digest: [u8; 32],
     ) -> std::result::Result<TransactWriteResp, ExecOutcome> {
         let resolved = resolve_actions(self.executor.as_ref(), req).map_err(ExecOutcome::Error)?;
         let unique_partitions: BTreeSet<(TableId, PartitionId)> = resolved
@@ -93,7 +85,7 @@ impl TransactCoordinator {
             }
         }
 
-        let base_tx = self.allocate_tx_id();
+        let base_tx = base_tx_for_request(req, req_digest)?;
         let prepared = prepare_parallel(base_tx, req, &resolved)?;
         commit_prepared(&prepared)?;
 
@@ -101,20 +93,16 @@ impl TransactCoordinator {
             committed_at_ms: now_ms(),
         })
     }
+}
 
-    fn allocate_tx_id(&self) -> TransactId {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let now = now_ms();
-        let mut hasher = Sha256::new();
-        hasher.update(now.to_be_bytes());
-        hasher.update(seq.to_be_bytes());
-        let digest = hasher.finalize();
-        let mut raw = [0u8; 16];
-        raw.copy_from_slice(&digest[..16]);
-        if raw == [0u8; 16] {
-            raw[0] = 1;
-        }
-        TransactId(raw)
+fn base_tx_for_request(
+    req: &TransactWriteReq,
+    req_digest: [u8; 32],
+) -> std::result::Result<TransactId, ExecOutcome> {
+    match req.client_request_token.as_deref() {
+        Some(token) => Ok(TransactId::from_token_and_digest(token, req_digest)),
+        None => TransactId::random()
+            .map_err(|e| ExecOutcome::Error(DynamoErrorMapper::from_model_error(e))),
     }
 }
 

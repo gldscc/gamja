@@ -133,6 +133,41 @@ pub fn decode_transact_action(bytes: &[u8]) -> Result<TransactWriteAction> {
     decode_framed(bytes, FrameKind::TransactAction, |r| r.read_tx_action())
 }
 
+/// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
+/// length-prefixed `GJTB01` binary action frames instead of JSON serialization.
+pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
+    use super::dto::{MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS};
+    use model::binary::{BinaryWriter, Endian, Magic};
+
+    const TX_REQ_HASH_MAGIC: &[u8; 6] = &Magic::TableTxReqHash.as_6();
+    let mut writer = BinaryWriter::with_capacity(128 + req.items.len() * 64);
+    writer.write_bytes(TX_REQ_HASH_MAGIC);
+    writer.write_opt_str_u16(
+        req.client_request_token.as_deref(),
+        MAX_REQ_TOKEN_BYTES,
+        "client_request_token",
+        Endian::Big,
+    )?;
+    writer.write_len_u32(
+        req.items.len(),
+        MAX_TRANSACT_WRITE_ITEMS,
+        "transact_write_items",
+        Endian::Big,
+    )?;
+    let mut action_buf = Vec::with_capacity(128);
+    for action in &req.items {
+        action_buf.clear();
+        encode_transact_action_into(action, &mut action_buf)?;
+        writer.write_bytes_u32(
+            &action_buf,
+            MAX_WIRE_FRAME_BYTES,
+            "transact_write_action",
+            Endian::Big,
+        )?;
+    }
+    Ok(model::ChunkId::from_bytes(writer.as_bytes()).0)
+}
+
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
     encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
