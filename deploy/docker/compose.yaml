@@ -298,7 +298,6 @@ services:
       GAMJA_REGISTRY_BIND: 0.0.0.0:5000
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_REGISTRY_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_REGISTRY_WORK_DIR: /var/spool/gamja/registry
       GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
       GAMJA_REGISTRY_ROLES_JSON: ${GAMJA_REGISTRY_ROLES_JSON:-[]}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
@@ -308,7 +307,6 @@ services:
       GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
       GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
-      - registry-spool:/var/spool/gamja/registry
       - gw-registry-pki:/run/gamja/pki
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
@@ -431,7 +429,6 @@ volumes:
   s3-spool:
   gw-s3-pki:
   gw-nfs-pki:
-  registry-spool:
   gw-registry-pki:
   gw-webdav-pki:
   table-spool:

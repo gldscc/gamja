@@ -170,19 +170,39 @@ pub(in crate::server) fn change(out: &mut Encoder, before: u64, after: u64) {
     out.u64(after);
 }
 
-pub(in crate::server) fn handle(current: Handle, state: &State, export: [u8; 16]) -> Vec<u8> {
-    let mut out = Encoder::default();
-    out.u64(current.0);
-    out.u64(current.1);
-    let mut input = export.to_vec();
-    input.extend_from_slice(&out.bytes);
-    out.fixed(&blake3::keyed_hash(&state.secret, &input).as_bytes()[..16]);
-    out.bytes
+#[derive(Clone, Copy)]
+pub(in crate::server) struct HandleAuthority<'a> {
+    pub secret: &'a [u8; 32],
+    pub lease_secs: u32,
 }
 
-pub(in crate::server) fn decode_handle(
+impl<'a> From<&'a State> for HandleAuthority<'a> {
+    fn from(state: &'a State) -> Self {
+        Self {
+            secret: &state.secret,
+            lease_secs: state.lease.as_secs().max(1) as u32,
+        }
+    }
+}
+
+pub(in crate::server) fn sign_handle(
+    current: Handle,
+    secret: &[u8; 32],
+    export: [u8; 16],
+) -> [u8; 32] {
+    let mut input = [0u8; 32];
+    input[..16].copy_from_slice(&export);
+    input[16..24].copy_from_slice(&current.0.to_be_bytes());
+    input[24..32].copy_from_slice(&current.1.to_be_bytes());
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&input[16..32]);
+    out[16..32].copy_from_slice(&blake3::keyed_hash(secret, &input).as_bytes()[..16]);
+    out
+}
+
+pub(in crate::server) fn verify_handle(
     bytes: &[u8],
-    state: &State,
+    secret: &[u8; 32],
     export: [u8; 16],
 ) -> Result<Handle> {
     if bytes.len() != 32 {
@@ -191,8 +211,8 @@ pub(in crate::server) fn decode_handle(
     let mut d = Decoder::new(bytes);
     let inode = d.u64()?;
     let generation = d.u64()?;
-    let correct = handle((inode, generation), state, export);
-    let mismatch = correct
+    let expected = sign_handle((inode, generation), secret, export);
+    let mismatch = expected
         .iter()
         .zip(bytes)
         .fold(0u8, |acc, (a, b)| acc | (a ^ b));
@@ -200,6 +220,19 @@ pub(in crate::server) fn decode_handle(
         return Err(NfsError(BADHANDLE));
     }
     Ok((inode, generation))
+}
+
+#[cfg(test)]
+pub(in crate::server) fn handle(current: Handle, state: &State, export: [u8; 16]) -> Vec<u8> {
+    sign_handle(current, &state.secret, export).to_vec()
+}
+
+pub(in crate::server) fn decode_handle(
+    bytes: &[u8],
+    state: &State,
+    export: [u8; 16],
+) -> Result<Handle> {
+    verify_handle(bytes, &state.secret, export)
 }
 
 pub(in crate::server) fn check_read(

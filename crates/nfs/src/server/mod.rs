@@ -2,7 +2,6 @@
 mod batch;
 mod compound;
 mod config;
-mod metadata_fast;
 mod stable_write;
 mod state_io;
 mod worker;

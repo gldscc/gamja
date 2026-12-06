@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Zero-copy OCI `repository:reference` -> `MountProjectionSpec` chunk manifest extractor.
 //!
-//! Extracts existing [`model::PreparedReceipt`]s from published single-object or FastCDC-deduplicated
+//! Extracts existing [`model::PreparedReceipt`]s from published single-object
 //! OCI layers without copying a single payload byte (`copied_bytes == 0`).
 
-use crate::{cdc, manifest, server::Gateway, wire};
+use crate::{manifest, server::Gateway, wire};
 use contracts::{
     ObjectService, StateStore,
     unified_view::{
@@ -88,7 +88,6 @@ pub fn extract_oci_projection_spec(
         let path = unique_logical_path(&mut used_paths, "config.json".to_owned());
         entries.push(extract_blob_object(
             objects,
-            records,
             dataset,
             repository,
             &config.digest,
@@ -107,7 +106,6 @@ pub fn extract_oci_projection_spec(
         let path = unique_logical_path(&mut used_paths, candidate);
         entries.push(extract_blob_object(
             objects,
-            records,
             dataset,
             repository,
             &layer.digest,
@@ -163,7 +161,6 @@ fn resolve_manifest_record(
 
 fn extract_blob_object(
     objects: &dyn ObjectService,
-    records: &dyn StateStore,
     dataset: DatasetId,
     repo: &str,
     digest: &str,
@@ -175,33 +172,6 @@ fn extract_blob_object(
             logical_path,
             size_bytes: 0,
             chunks: Vec::new(),
-        });
-    }
-
-    if let Some((total_bytes, cdc_spans)) =
-        cdc::load_blob_from_ports(objects, records, dataset, repo, digest)?
-    {
-        if total_bytes != expected_size {
-            return Err(Error::Corruption("OCI CDC layer size mismatch".into()));
-        }
-        let mut chunks = Vec::with_capacity(cdc_spans.len());
-        for span in cdc_spans {
-            let obj = objects.head_object(dataset, &cdc::chunk_object_key(&span.chunk_sha256))?;
-            let ObjectReference::Blob(receipt) = obj.reference else {
-                return Err(Error::InvalidArgument(
-                    "projected OCI CDC chunk must be blob-backed".into(),
-                ));
-            };
-            chunks.push(ProjectedChunkSpan::from_receipt(
-                span.offset,
-                span.length,
-                &receipt,
-            ));
-        }
-        return Ok(ProjectedSourceObject {
-            logical_path,
-            size_bytes: total_bytes,
-            chunks,
         });
     }
 

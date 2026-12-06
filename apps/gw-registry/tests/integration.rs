@@ -192,9 +192,7 @@ impl Authorizer for AllowAll {
 }
 
 #[tokio::test]
-async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let unused_spool = dir.path().join("must-not-be-created");
+async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pull() -> Result<()> {
     let objs = Arc::new(MemObjects::default());
     let reg_state = Arc::new(MemState::default());
     let services = MultiplexServices::default()
@@ -222,8 +220,6 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         cfg.origin.public_origin = "http://127.0.0.1:5000".into();
         cfg.origin.allow_insecure_loopback = true;
-        cfg.work_directory = Some(unused_spool.clone());
-        cfg.limits.cdc_dedup_min_bytes = 64 * 1024;
         cfg.base.bootstrap = Some(BootstrapSettings {
             controller_seeds: Vec::new(),
             join_token: None,
@@ -240,10 +236,6 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;
     let gw_b =
         RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;
-    assert!(
-        !unused_spool.exists(),
-        "stateless gw-registry must not create local spool directories or lock files"
-    );
 
     // 1. /readyz + /v2/ discovery + monolithic empty blob upload.
     let mut probe =
@@ -334,16 +326,23 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         201
     );
 
-    let cdc_n = || {
+    let hex = d.strip_prefix("sha256:").unwrap();
+    let repo_key = |repo: &str| format!("r/{}/blobs/{hex}", model::hex::encode(repo.as_bytes()));
+    assert_eq!(
         objs.0
             .lock()
             .unwrap()
             .keys()
             .filter(|(_, k)| k.starts_with("cdc/chunks/"))
-            .count()
-    };
-    let c1 = cdc_n();
-    assert!(c1 >= 2);
+            .count(),
+        0
+    );
+    assert!(
+        objs.0
+            .lock()
+            .unwrap()
+            .contains_key(&(model::DatasetId::SYSTEM.0, repo_key("models/safetensors")))
+    );
     let u2 = format!("{base}/models/safetensors-v2/blobs/uploads/?digest={d}");
     assert_eq!(
         client
@@ -353,7 +352,10 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
             .status,
         201
     );
-    assert_eq!(cdc_n(), c1);
+    assert!(objs.0.lock().unwrap().contains_key(&(
+        model::DatasetId::SYSTEM.0,
+        repo_key("models/safetensors-v2")
+    )));
 
     let url = format!("{base_b}/models/safetensors/blobs/{d}");
     let part = client
@@ -400,10 +402,6 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         416
     );
 
-    assert!(
-        !unused_spool.exists(),
-        "stateless gw-registry must never create local spool files during uploads"
-    );
     assert!(
         reg_state.list("intent/", None, 128)?.keys.is_empty(),
         "no leaked upload intents"

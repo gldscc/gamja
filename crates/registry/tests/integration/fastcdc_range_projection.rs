@@ -34,61 +34,73 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("cdc-pool.img");
     let p = pool::Pool::create_image(img, 128 << 20, volume::Limits::default()).unwrap();
-    let (puts, put_b, reads, read_b) = (
-        Arc::new(AtomicU64::new(0)),
+    let (cdc_puts, reads, read_b) = (
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
     );
-    let mut spy = HookObjects::new(p.tenant_protocol_objects("cdc-registry").unwrap());
-    let (p1, pb1) = (puts.clone(), put_b.clone());
-    spy.on_put = Some(Box::new(move |k, n| {
+    let objs_for_inspect = p.tenant_protocol_objects("cdc-registry").unwrap();
+    let mut spy = HookObjects::new(objs_for_inspect.clone());
+    let cp = cdc_puts.clone();
+    spy.on_put = Some(Box::new(move |k, _| {
         if k.starts_with("cdc/chunks/") {
-            p1.fetch_add(1, Ordering::Relaxed);
-            pb1.fetch_add(n, Ordering::Relaxed);
+            cp.fetch_add(1, Ordering::Relaxed);
         }
     }));
     let (r1, rb1) = (reads.clone(), read_b.clone());
     spy.on_read_before = Some(Box::new(move |o, n| {
-        if o.key.starts_with("cdc/chunks/") {
+        if o.key.contains("/blobs/") {
             r1.fetch_add(1, Ordering::Relaxed);
             rb1.fetch_add(n, Ordering::Relaxed);
         }
         Ok(())
     }));
     let reset = || {
-        for a in [&puts, &put_b, &reads, &read_b] {
+        for a in [&reads, &read_b] {
             a.store(0, Ordering::Relaxed);
         }
     };
     let recs = p.protocol_records("cdc-registry-state").unwrap();
-    let srv = Running::with_stores(Arc::new(spy), recs, |c| {
-        c.cdc_dedup_min_bytes = 64 * 1024;
-    })
-    .await;
+    let srv = Running::with_stores(Arc::new(spy), recs, |_| {}).await;
 
-    // 1. FastCDC dedup across modified prefix and cross-repo identical upload.
+    // 1. Storage-native 1-pass FastCDC dedup across modified prefix and cross-repo identical upload
+    //    (zero user-space `cdc/chunks/` double-CDC puts).
     let v1 = pattern(512 * 1024, 4242);
     let mut v2 = pattern(4096, 9999);
     v2.extend_from_slice(&v1);
 
-    reset();
     let d1 = upload_chunked(&srv, "models/qwen", &v1, 192 * 1024).await;
-    assert_eq!(put_b.load(Ordering::Relaxed), v1.len() as u64);
-
-    reset();
     let d2 = upload_chunked(&srv, "models/qwen", &v2, 256 * 1024).await;
-    assert!(put_b.load(Ordering::Relaxed) < (v2.len() as u64) / 2);
-
-    reset();
     assert_eq!(
         upload_chunked(&srv, "models/qwen-fork", &v1, 512 * 1024).await,
         d1
     );
-    assert_eq!(
-        (puts.load(Ordering::Relaxed), put_b.load(Ordering::Relaxed)),
-        (0, 0)
-    );
+    assert_eq!(cdc_puts.load(Ordering::Relaxed), 0);
+
+    let chunk_handles = |repo: &str, d: &str| -> Vec<u64> {
+        let key = format!(
+            "r/{}/blobs/{}",
+            model::hex::encode(repo.as_bytes()),
+            d.strip_prefix("sha256:").unwrap()
+        );
+        let obj = objs_for_inspect.head_object(DATASET, &key).unwrap();
+        let model::ObjectReference::Blob(rcpt) = obj.reference else {
+            panic!("expected blob-backed OCI object");
+        };
+        let mut cur = p.blob().manifest(&rcpt).unwrap();
+        let mut handles = Vec::new();
+        while let Some(chunk) = cur.next_chunk().unwrap() {
+            handles.push(chunk.handle);
+        }
+        handles
+    };
+    let h1 = chunk_handles("models/qwen", &d1);
+    let h2 = chunk_handles("models/qwen", &d2);
+    let h_fork = chunk_handles("models/qwen-fork", &d1);
+    assert!(h1.len() >= 4);
+    let shared = h2.iter().filter(|h| h1.contains(h)).count();
+    assert!(shared >= h1.len().saturating_sub(2));
+    assert_eq!(h_fork, h1);
 
     // 2. HTTP Range lazy-pull on GET and HEAD (206 & 416).
     let url = format!("/v2/models/qwen/blobs/{d1}");
@@ -190,7 +202,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
         (spec.entries.len(), spec.entries[0].logical_path.as_str()),
         (1, "weights/model.safetensors")
     );
-    assert!(spec.entries[0].chunks.len() > 1);
+    assert_eq!(spec.entries[0].chunks.len(), 1);
 
     let ps = p.projection_store();
     let pref = ps

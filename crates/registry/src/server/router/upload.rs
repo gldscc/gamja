@@ -205,13 +205,24 @@ async fn mount_blob(
     let (from_probe, repo_probe, digest_probe) = (from.clone(), repo.clone(), digest.clone());
     let object = gateway
         .work(move |state| {
-            if crate::cdc::mount_blob(&state, &from_probe, &repo_probe, &digest_probe)? {
-                return Ok(None);
-            }
             let object = state.objects.head_object(
                 state.config.dataset,
                 &wire::blob_key(&from_probe, &digest_probe),
             )?;
+            if let Some(capability) = state.objects.cloning()
+                && object.size <= capability.max_bytes()
+            {
+                let _repo = state.lock_repository(&repo_probe);
+                capability.clone_object(
+                    capability.domain_id(),
+                    &object,
+                    &wire::blob_key(&repo_probe, &digest_probe),
+                    model::ObjectCondition::Any,
+                    digest_probe.as_bytes(),
+                )?;
+                state.records.apply(&[storage::mark_repo(&repo_probe)])?;
+                return Ok(None);
+            }
             Ok(Some(object))
         })
         .await?;

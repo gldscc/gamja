@@ -21,26 +21,13 @@ fn preview_blob(
     digest: &str,
     max: usize,
 ) -> wire::Result<(Vec<u8>, bool)> {
-    match preview(state, &wire::blob_key(repo, digest), max) {
-        Ok(res) => Ok(res),
-        Err(_) => {
-            let Some((total, chunks)) = crate::cdc::load_blob(state, repo, digest)? else {
-                return Err(wire::Error::missing_blob());
-            };
-            let length = total.min(max as u64);
-            let mut bytes = Vec::with_capacity(length as usize);
-            crate::cdc::stream_range(
-                state.objects.as_ref(),
-                state.config.dataset,
-                &chunks,
-                total,
-                0,
-                length,
-                &mut bytes,
-            )?;
-            Ok((bytes, total > max as u64))
+    preview(state, &wire::blob_key(repo, digest), max).map_err(|error| {
+        if error.status == 404 {
+            wire::Error::missing_blob()
+        } else {
+            error
         }
-    }
+    })
 }
 pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<Manifest> {
     wire::repository(repo)?;

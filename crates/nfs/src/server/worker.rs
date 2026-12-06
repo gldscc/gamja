@@ -1,6 +1,5 @@
 use super::{
-    Operation, Shared, Stage, Trace, batch, compound, metadata_fast, pair, reads, request_trace,
-    stable_write,
+    Operation, Shared, Stage, Trace, batch, compound, pair, reads, request_trace, stable_write,
 };
 use crate::{rpc, wire::*};
 use bytes::Bytes;
@@ -84,7 +83,9 @@ pub(super) fn serve_record(
     let Some(request) = reads::try_serve(&bytes, stream, shared, request, trace)? else {
         return Ok(());
     };
-    if let Some(response) = metadata_fast::try_serve(&bytes, shared, trace.map(Arc::as_ref))? {
+    if let Some(response) =
+        compound::CompoundExecutor::try_serve_readonly(&bytes, shared, trace.map(Arc::as_ref))?
+    {
         drop(request);
         return send_record(stream, &response, trace);
     }
@@ -236,7 +237,7 @@ pub(super) fn process(
     shared: &Shared,
     trace: Option<&Trace>,
 ) -> io::Result<Bytes> {
-    if let Some(response) = metadata_fast::try_serve(bytes, shared, trace)? {
+    if let Some(response) = compound::CompoundExecutor::try_serve_readonly(bytes, shared, trace)? {
         return Ok(Bytes::from(response));
     }
     let digest = *blake3::hash(bytes).as_bytes();

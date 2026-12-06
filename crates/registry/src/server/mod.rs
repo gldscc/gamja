@@ -13,7 +13,6 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{CachePadded, DatasetId, Result as DomainResult};
 use parking_lot::{Mutex, MutexGuard};
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,7 +36,6 @@ pub(crate) struct State {
     closed: AtomicBool,
     uploads: [CachePadded<Mutex<()>>; 64],
     repositories: [CachePadded<Mutex<()>>; 64],
-    cdc_chunks: [CachePadded<Mutex<()>>; 64],
     counter: Mutex<()>,
 }
 
@@ -80,26 +78,6 @@ impl State {
 
     pub(crate) fn lock_repository(&self, repo: &str) -> MutexGuard<'_, ()> {
         self.repositories[Self::shard(repo)].lock()
-    }
-
-    pub(crate) fn lock_cdc_chunk(&self, chunk_hex: &str) -> MutexGuard<'_, ()> {
-        self.cdc_chunks[Self::shard(chunk_hex)].lock()
-    }
-
-    /// Acquire unique CDC chunk shard mutexes in ascending index order to prevent
-    /// same-thread self-deadlock on bucket collisions and cross-thread AB-BA deadlocks.
-    pub(crate) fn lock_cdc_chunks<'a>(&'a self, chunk_hexes: &[&str]) -> Vec<MutexGuard<'a, ()>> {
-        let mut shard_indices: Vec<usize> = chunk_hexes
-            .iter()
-            .map(|chunk_hex| Self::shard(chunk_hex))
-            .collect();
-        shard_indices.sort_unstable();
-        shard_indices.dedup();
-        let mut guards = Vec::with_capacity(shard_indices.len());
-        for idx in shard_indices {
-            guards.push(self.cdc_chunks[idx].lock());
-        }
-        guards
     }
 
     pub(crate) fn lock_counter(&self) -> MutexGuard<'_, ()> {
@@ -171,7 +149,6 @@ pub(crate) fn init_state(
         closed: AtomicBool::new(false),
         uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-        cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         counter: Mutex::new(()),
     }))
 }
@@ -347,7 +324,6 @@ mod tests {
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-            cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             counter: Mutex::new(()),
         }
     }
@@ -384,8 +360,5 @@ mod tests {
         let _u = state.lock_upload("upload-1");
         let _r = state.lock_repository("org/app");
         let _c = state.lock_counter();
-        // Duplicate chunk keys must deduplicate shards without self-deadlock.
-        let guards = state.lock_cdc_chunks(&["aaaa", "bbbb", "aaaa", "cccc"]);
-        assert!(!guards.is_empty() && guards.len() <= 3);
     }
 }

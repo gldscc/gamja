@@ -54,13 +54,44 @@ impl Default for FastCdcParams {
     }
 }
 
-/// 256-entry 64-bit Gear-hash lookup table for deterministic FastCDC boundary scanning.
+const DEFAULT_GEAR_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+const fn default_gear_array() -> [u64; 256] {
+    let mut gear = [0u64; 256];
+    let mut state = DEFAULT_GEAR_SEED;
+    let mut i = 0;
+    while i < 256 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        gear[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    gear
+}
+
+/// Canonical deterministic 256-entry 64-bit Gear-hash lookup table for FastCDC boundary scanning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GearTable {
     gear: [u64; 256],
 }
 
+impl Default for GearTable {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl GearTable {
+    /// Canonical workspace-wide deterministic Gear-hash lookup table.
+    pub const DEFAULT: Self = Self::from_array(default_gear_array());
+
+    /// Return a `'static` reference to the canonical deterministic Gear-hash table.
+    pub fn default_gear_table() -> &'static Self {
+        &Self::DEFAULT
+    }
+
     /// Wrap a precomputed 256-entry Gear-hash table.
     pub const fn from_array(gear: [u64; 256]) -> Self {
         Self { gear }
@@ -306,8 +337,19 @@ mod tests {
     }
 
     #[test]
+    fn default_gear_table_is_deterministic_and_non_degenerate() {
+        let a = GearTable::DEFAULT;
+        let b = GearTable::default_gear_table();
+        assert_eq!(&a, b);
+        assert_eq!(GearTable::default(), a);
+        let distinct: std::collections::BTreeSet<u64> = a.as_array().iter().copied().collect();
+        assert_eq!(distinct.len(), 256);
+        assert!(!distinct.contains(&0));
+    }
+
+    #[test]
     fn gear_table_cut_next_matches_stream_chunks_and_resyncs_after_prefix_edit() {
-        let table = GearTable::from_blake3_domain(b"gamja/model/cdc-test/v1/");
+        let table = GearTable::default_gear_table();
         let base = pseudo_random(512 * 1024);
 
         let mut slice_cuts = Vec::new();

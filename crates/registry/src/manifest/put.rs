@@ -132,14 +132,6 @@ fn resolve_dependency_size(state: &State, repo: &str, is_index: bool, digest: &s
     };
     match state.objects.head_object(state.config.dataset, &key) {
         Ok(object) => Ok(object.size),
-        Err(model::Error::NotFound) if !is_index => crate::cdc::head_blob(state, repo, digest)?
-            .ok_or_else(|| {
-                Error::new(
-                    400,
-                    "MANIFEST_BLOB_UNKNOWN",
-                    "referenced content absent from repository",
-                )
-            }),
         Err(model::Error::NotFound) => Err(Error::new(
             400,
             "MANIFEST_BLOB_UNKNOWN",
