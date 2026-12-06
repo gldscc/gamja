@@ -1619,3 +1619,130 @@ fn authz_principal_unforgeable_and_authenticated_constructor_allowlisted() {
         scan_principal_authenticated_calls("crates/transport/src/ok.rs", bad_caller).is_empty()
     );
 }
+
+const GW_TABLE_SRC_PREFIX: &str = "apps/gw-table/src/";
+const GW_TABLE_MAPPER_MOD_REL: &str = "apps/gw-table/src/mapper/mod.rs";
+const GW_NFS_GATEWAY_REL: &str = "apps/gw-nfs/src/gateway.rs";
+
+fn scan_gw_table_legacy_table_name(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        if code.contains("\"table_name\"") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden snake_case `\"table_name\"` JSON alias (use canonical `\"TableName\"` via `TargetSpec::tables`)"
+            ));
+        }
+        let masked = mask_rust_string_literals(&code);
+        if rust_identifiers(&masked).contains(&"extract_table_name_field") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `extract_table_name_field` (use `mapper::TargetSpec::tables` SSOT)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_gw_nfs_supervised_worker(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if rust_identifiers(&masked).contains(&"SupervisedWorker") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `SupervisedWorker` quarantine loop in `{GW_NFS_GATEWAY_REL}` (use `gateway_kit::runtime::spawn_periodic_blocking_task`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn gw_table_target_spec_and_gw_nfs_periodic_sync_ssot() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut saw_mapper_mod = false;
+    let mut saw_nfs_gateway = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if rel.starts_with(GW_TABLE_SRC_PREFIX) {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            if rel == GW_TABLE_MAPPER_MOD_REL {
+                saw_mapper_mod = true;
+                assert!(
+                    content.contains("pub struct TargetSpec") && content.contains("pub fn tables"),
+                    "{GW_TABLE_MAPPER_MOD_REL}: expected canonical `TargetSpec::tables` SSOT"
+                );
+            }
+            violations.extend(scan_gw_table_legacy_table_name(rel, &content));
+        } else if rel == GW_NFS_GATEWAY_REL {
+            saw_nfs_gateway = true;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(
+                content.contains("gateway_kit::runtime::spawn_periodic_blocking_task"),
+                "{GW_NFS_GATEWAY_REL}: expected canonical `gateway_kit::runtime::spawn_periodic_blocking_task`"
+            );
+            violations.extend(scan_gw_nfs_supervised_worker(rel, &content));
+        }
+    }
+
+    assert!(saw_mapper_mod, "missing `{GW_TABLE_MAPPER_MOD_REL}`");
+    assert!(saw_nfs_gateway, "missing `{GW_NFS_GATEWAY_REL}`");
+    assert!(
+        violations.is_empty(),
+        "WP3-slice SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wp3_slice_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let gw_table_sample = r#"
+        // "table_name" and extract_table_name_field() in comments are ignored.
+        fn bad_extract(obj: &Map<String, Value>) {
+            let _ = extract_table_name_field(obj);
+            let _ = obj.get("table_name");
+            let _ = "extract_table_name_field";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn test_rejects() {
+                let _ = json!({ "table_name": "orders" });
+                let _ = extract_table_name_field(&v);
+            }
+        }
+    "#;
+    let gw_table_hits =
+        scan_gw_table_legacy_table_name("apps/gw-table/src/vector/http.rs", gw_table_sample);
+    assert_eq!(
+        gw_table_hits.len(),
+        2,
+        "unexpected gw-table legacy hits: {gw_table_hits:?}"
+    );
+
+    let gw_nfs_sample = r#"
+        // SupervisedWorker::spawn(...) in comments is ignored.
+        struct BadNode {
+            worker: Option<SupervisedWorker>,
+        }
+        fn strings() {
+            let _ = "SupervisedWorker";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn test_worker(_w: SupervisedWorker) {}
+        }
+    "#;
+    let gw_nfs_hits = scan_gw_nfs_supervised_worker(GW_NFS_GATEWAY_REL, gw_nfs_sample);
+    assert_eq!(
+        gw_nfs_hits.len(),
+        1,
+        "unexpected gw-nfs worker hits: {gw_nfs_hits:?}"
+    );
+}

@@ -1,6 +1,9 @@
 //! HTTP request parsing, size-limit enforcement, and route/header validation for `gamja-gw-table`.
 
-use crate::error::DynamoError;
+use crate::{
+    error::DynamoError,
+    mapper::{TargetOp, TargetSpec},
+};
 use bytes::Bytes;
 use http::{HeaderMap, Method};
 use hyper::body::Incoming;
@@ -20,11 +23,11 @@ pub(super) enum RestVectorKind {
 }
 
 impl RestVectorKind {
-    pub(super) fn iam_action(&self) -> &'static str {
+    pub(super) const fn target_spec(&self) -> TargetSpec {
         match self {
-            Self::DenseQuery(_) => "gamjavector:QueryVectors",
-            Self::Hybrid(_) => "gamjavector:HybridSearch",
-            Self::MultiVec(_) => "gamjavector:MultiVectorSearch",
+            Self::DenseQuery(_) => TargetSpec::for_op(TargetOp::QueryVectors),
+            Self::Hybrid(_) => TargetSpec::for_op(TargetOp::HybridSearch),
+            Self::MultiVec(_) => TargetSpec::for_op(TargetOp::MultiVectorSearch),
         }
     }
 

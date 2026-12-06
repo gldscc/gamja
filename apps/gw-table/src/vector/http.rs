@@ -76,7 +76,7 @@ pub fn handle_target_query_vectors(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
-    let table_name = extract_table_name_field(body)?;
+    let table_name = crate::mapper::require_table_name(body)?;
     let schema = executor.resolve_schema(table_name)?;
     let req = decode_vector_query_req(body, &schema)?;
     let rcu = read_cost_rcu(req.consistent_read, 4096 * req.top_k.max(1));
@@ -107,7 +107,7 @@ pub fn handle_target_compact_vectors(
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("CompactVectors body must be a JSON object"))?;
-    let table_name = extract_table_name_field(body)?;
+    let table_name = crate::mapper::require_table_name(body)?;
     let schema = executor.resolve_schema(table_name)?;
     let index_name = get_str(obj, &["IndexName", "index_name"])
         .ok_or_else(|| DynamoError::validation("CompactVectors requires IndexName"))?;
@@ -471,14 +471,6 @@ pub(crate) fn encode_vector_hit(
         m.insert("score".into(), serde_json::json!(hit.score));
         Value::Object(m)
     }
-}
-
-pub(crate) fn extract_table_name_field(body: &Value) -> Result<&str, DynamoError> {
-    let obj = body
-        .as_object()
-        .ok_or_else(|| DynamoError::validation("request body must be a JSON object"))?;
-    get_str(obj, &["TableName", "table_name"])
-        .ok_or_else(|| DynamoError::validation("request requires TableName"))
 }
 
 pub(crate) fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
