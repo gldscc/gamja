@@ -11,8 +11,8 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::Error;
-use std::sync::Arc;
+use model::{Error, cache::ShardedTtlClockCache};
+use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 use transport::DirectoryFetcher;
 use transport::{
@@ -24,12 +24,15 @@ use transport::{
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
 
+const SCHEMA_MISMATCH_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
 /// with bounded on-demand CLOCK directory and schema caching.
 pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
+    schema_refresh_cooldown: ShardedTtlClockCache<String, ()>,
 }
 
 impl LiveTableBackend {
@@ -48,6 +51,10 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
+            schema_refresh_cooldown: ShardedTtlClockCache::new(
+                cap.min(DEFAULT_LRU_CAP),
+                SCHEMA_MISMATCH_REFRESH_COOLDOWN,
+            ),
         }
     }
 
@@ -125,6 +132,8 @@ impl TableControlPlane for LiveTableBackend {
         let reply = ctrl
             .create_table(req)
             .map_err(DynamoErrorMapper::from_model_error)?;
+        self.pooled.invalidate_schema_by_name(&req.schema.name);
+        self.pooled.invalidate_table(req.schema.id);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
@@ -164,6 +173,7 @@ impl TableControlPlane for LiveTableBackend {
             .delete_table(&DeleteTableRequest::by_name(table_name))
             .map_err(DynamoErrorMapper::from_model_error)?;
         self.pooled.invalidate_schema_by_name(table_name);
+        self.pooled.invalidate_table(reply.table_id);
         Ok(reply)
     }
 }
@@ -235,6 +245,31 @@ impl PartitionExecutor for LiveTableBackend {
 
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         Some(self)
+    }
+
+    fn invalidate_table(&self, table_id: TableId) {
+        self.pooled.invalidate_table(table_id);
+    }
+
+    fn try_refresh_schema_on_mismatch(
+        &self,
+        table_name: &str,
+    ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
+        if self.controller.is_none() {
+            return Ok(None);
+        }
+        let Ok(name_key) = TableName::parse(table_name) else {
+            return Ok(None);
+        };
+        if self.schema_refresh_cooldown.get(table_name).is_some() {
+            return Ok(None);
+        }
+        self.schema_refresh_cooldown
+            .insert(table_name.to_owned(), ());
+        self.pooled
+            .refresh_schema_by_name(&name_key)
+            .map(Some)
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 }
 
@@ -412,5 +447,375 @@ mod tests {
         );
 
         srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a51_delete_and_recreate_with_changed_key_schema_invalidates_cached_schema() {
+        use crate::admission::TableAdmissionController;
+        use crate::coordinator_2pc::TransactCoordinator;
+        use crate::mapper::dispatch_target;
+        use serde_json::json;
+
+        type RowStore =
+            Arc<parking_lot::Mutex<BTreeMap<(TableId, Vec<u8>), contracts::table::Item>>>;
+
+        struct RecreatingCluster {
+            backend: LiveTableBackend,
+            schemas: Arc<parking_lot::RwLock<BTreeMap<String, TableSchema>>>,
+            rows: RowStore,
+            srv: transport::ServerHandle,
+        }
+
+        struct ClusterPort {
+            schemas: Arc<parking_lot::RwLock<BTreeMap<String, TableSchema>>>,
+            rows: RowStore,
+        }
+
+        impl TestTablePort for ClusterPort {
+            fn put_item(&self, req: &PutItemReq) -> model::Result<contracts::table::PutItemResp> {
+                let guard = self.schemas.read();
+                let schema = guard
+                    .values()
+                    .find(|s| s.id == req.table_id)
+                    .ok_or(Error::NotFound)?;
+                let key = contracts::table::TableKey::from_item(&req.item, &schema.key_schema)?;
+                let comp = key.encode_composite_key()?;
+                self.rows
+                    .lock()
+                    .insert((req.table_id, comp), req.item.clone());
+                Ok(contracts::table::PutItemResp { attributes: None })
+            }
+            fn get_item(&self, req: &GetItemReq) -> model::Result<contracts::table::GetItemResp> {
+                let guard = self.schemas.read();
+                let schema = guard
+                    .values()
+                    .find(|s| s.id == req.table_id)
+                    .ok_or(Error::NotFound)?;
+                if req.key.pk.kind() != schema.key_schema.partition_key.kind
+                    || req.key.sk.is_some() != schema.key_schema.sort_key.is_some()
+                {
+                    return Err(Error::InvalidArgument(
+                        "partition key scalar type does not match table schema".into(),
+                    ));
+                }
+                let comp = req.key.encode_composite_key()?;
+                Ok(contracts::table::GetItemResp {
+                    item: self.rows.lock().get(&(req.table_id, comp)).cloned(),
+                })
+            }
+        }
+        impl_table_port!(ClusterPort);
+
+        impl VectorSearchPort for ClusterPort {
+            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+                Err(Error::NotFound)
+            }
+            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+                Err(Error::NotFound)
+            }
+        }
+
+        impl StreamConsumerPort for ClusterPort {
+            fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
+                Err(Error::NotFound)
+            }
+            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl PartitionDirectoryPort for ClusterPort {
+            fn get_table_schema(&self, id: TableId) -> model::Result<TableSchema> {
+                self.schemas
+                    .read()
+                    .values()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .ok_or(Error::NotFound)
+            }
+            fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+                self.schemas
+                    .read()
+                    .get(name.as_str())
+                    .cloned()
+                    .ok_or(Error::NotFound)
+            }
+            fn get_directory(&self, id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+                if !self.schemas.read().values().any(|s| s.id == id) {
+                    return Err(Error::NotFound);
+                }
+                Ok(split_dir(id, 1, &[]))
+            }
+            fn route_key(&self, id: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+                self.get_directory(id)?.locate(pk).cloned()
+            }
+        }
+
+        struct LocalControl {
+            schemas: Arc<parking_lot::RwLock<BTreeMap<String, TableSchema>>>,
+            rows: RowStore,
+            pooled: PooledTableClient,
+        }
+
+        impl TableControlPlane for LocalControl {
+            fn create_table(
+                &self,
+                req: &CreateTableRequest,
+            ) -> std::result::Result<CreateTableReply, DynamoError> {
+                let mut guard = self.schemas.write();
+                if guard.contains_key(&req.schema.name) {
+                    return Err(DynamoError::validation("table already exists"));
+                }
+                guard.insert(req.schema.name.clone(), req.schema.clone());
+                let dir = split_dir(req.schema.id, 1, &[]);
+                let _ = self.pooled.put_cached_schema(req.schema.clone());
+                let _ = self.pooled.put_cached_directory(dir.clone());
+                Ok(CreateTableReply {
+                    schema: req.schema.clone(),
+                    directory: dir,
+                })
+            }
+            fn describe_table(
+                &self,
+                table_name: &str,
+            ) -> std::result::Result<DescribeTableReply, DynamoError> {
+                let schema = self
+                    .schemas
+                    .read()
+                    .get(table_name)
+                    .cloned()
+                    .ok_or_else(|| DynamoError::not_found("table not found"))?;
+                let dir = split_dir(schema.id, 1, &[]);
+                Ok(DescribeTableReply {
+                    schema,
+                    directory: dir,
+                })
+            }
+            fn list_tables(
+                &self,
+                _: &ListTablesRequest,
+            ) -> std::result::Result<ListTablesReply, DynamoError> {
+                Ok(ListTablesReply {
+                    tables: self.schemas.read().values().cloned().collect(),
+                    last_evaluated_table_name: None,
+                })
+            }
+            fn delete_table(
+                &self,
+                table_name: &str,
+            ) -> std::result::Result<DeleteTableReply, DynamoError> {
+                let removed = self
+                    .schemas
+                    .write()
+                    .remove(table_name)
+                    .ok_or_else(|| DynamoError::not_found("table not found"))?;
+                self.rows.lock().retain(|(tid, _), _| *tid != removed.id);
+                self.pooled.invalidate_schema_by_name(table_name);
+                self.pooled.invalidate_table(removed.id);
+                Ok(DeleteTableReply {
+                    table_id: removed.id,
+                    table_name: removed.name,
+                    deleted: true,
+                })
+            }
+        }
+
+        use crate::mapper::TableControlPlane;
+        use contracts::table::{
+            AttributeType, GetItemReq, KeyAttribute, KeySchema, PartitionDirectoryPort,
+            PartitionDirectorySnapshot, PartitionRange, ProvisionedThroughput, PutItemReq,
+            VectorSearchPort,
+        };
+        use std::collections::BTreeMap;
+
+        let schemas = Arc::new(parking_lot::RwLock::new(BTreeMap::new()));
+        let rows = Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
+        let port = Arc::new(ClusterPort {
+            schemas: Arc::clone(&schemas),
+            rows: Arc::clone(&rows),
+        });
+        let srv = start_multiplex(
+            ServerConfig::loopback(0, BACKEND_TEST_TOKEN),
+            MultiplexServices::default().with_table(
+                TableServices::from_ports(port.clone(), port.clone(), port.clone())
+                    .with_directory(port.clone()),
+            ),
+        )
+        .unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(srv.address()),
+            AgentPoolConfig::loopback(BACKEND_TEST_TOKEN),
+        )
+        .unwrap();
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, None, 8));
+        let control = LocalControl {
+            schemas: Arc::clone(&schemas),
+            rows: Arc::clone(&rows),
+            pooled: backend.pooled.clone(),
+        };
+        let cluster = RecreatingCluster {
+            backend: LiveTableBackend::with_cache_capacity(backend.pool.clone(), None, 8),
+            schemas: Arc::clone(&schemas),
+            rows: Arc::clone(&rows),
+            srv,
+        };
+        let coord = TransactCoordinator::new(Arc::clone(&backend) as Arc<dyn PartitionExecutor>);
+        let adm = TableAdmissionController::new(64, 64 * 1024 * 1024, 100, 100, 1).unwrap();
+
+        // 1. Create table "orders" with pk: String and populate cache via PutItem + GetItem.
+        dispatch_target(
+            "DynamoDB_20120810.CreateTable",
+            &json!({
+                "TableName": "orders",
+                "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+                "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+            }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        dispatch_target(
+            "DynamoDB_20120810.PutItem",
+            &json!({ "TableName": "orders", "Item": { "pk": { "S": "old-1" } } }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        let old_id = backend.resolve_schema("orders").unwrap().id;
+        assert_eq!(backend.schema_cache_len(), 1);
+
+        // Also warm the secondary replica backend's cache to verify stale-error invalidation.
+        assert_eq!(cluster.backend.resolve_schema("orders").unwrap().id, old_id);
+
+        // 2. DeleteTable invalidates cache cleanly.
+        dispatch_target(
+            "DynamoDB_20120810.DeleteTable",
+            &json!({ "TableName": "orders" }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        assert_eq!(backend.schema_cache_len(), 0);
+        assert!(backend.pooled.cached_directory(old_id).is_none());
+
+        // 3. Recreate "orders" with changed KeySchema (pk: Number + sk: String, same deterministic TableId).
+        dispatch_target(
+            "DynamoDB_20120810.CreateTable",
+            &json!({
+                "TableName": "orders",
+                "AttributeDefinitions": [
+                    { "AttributeName": "pk", "AttributeType": "N" },
+                    { "AttributeName": "sk", "AttributeType": "S" }
+                ],
+                "KeySchema": [
+                    { "AttributeName": "pk", "KeyType": "HASH" },
+                    { "AttributeName": "sk", "KeyType": "RANGE" }
+                ]
+            }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+
+        // 4. Primary gateway serves the new key schema cleanly; old String key is rejected.
+        dispatch_target(
+            "DynamoDB_20120810.PutItem",
+            &json!({ "TableName": "orders", "Item": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        let got = dispatch_target(
+            "DynamoDB_20120810.GetItem",
+            &json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
+            &control,
+            backend.as_ref(),
+            backend.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        assert_eq!(got["Item"]["pk"]["N"].as_str(), Some("42"));
+        assert_eq!(got["Item"]["sk"]["S"].as_str(), Some("item-1"));
+        assert!(
+            dispatch_target(
+                "DynamoDB_20120810.GetItem",
+                &json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
+                &control,
+                backend.as_ref(),
+                backend.as_ref(),
+                &coord,
+                &adm,
+            )
+            .is_err()
+        );
+
+        // 5. Secondary replica whose cache still held old schema invalidates on schema-mismatch RPC error.
+        let stale_err = dispatch_target(
+            "DynamoDB_20120810.GetItem",
+            &json!({ "TableName": "orders", "Key": { "pk": { "S": "old-1" } } }),
+            &control,
+            &cluster.backend,
+            &cluster.backend,
+            &coord,
+            &adm,
+        )
+        .unwrap_err();
+        assert_eq!(
+            stale_err.code,
+            crate::error::DynamoErrorCode::ValidationException
+        );
+        assert_eq!(
+            cluster.backend.schema_cache_len(),
+            0,
+            "schema-mismatch RPC error must purge stale cached schema"
+        );
+        let fresh_got = dispatch_target(
+            "DynamoDB_20120810.GetItem",
+            &json!({ "TableName": "orders", "Key": { "pk": { "N": "42" }, "sk": { "S": "item-1" } } }),
+            &control,
+            &cluster.backend,
+            &cluster.backend,
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        assert_eq!(fresh_got["Item"]["pk"]["N"].as_str(), Some("42"));
+
+        let _ = (cluster.schemas.read().len(), cluster.rows.lock().len());
+        let _ = (
+            AttributeType::String,
+            KeyAttribute {
+                name: String::new(),
+                kind: AttributeType::String,
+            },
+            KeySchema {
+                partition_key: KeyAttribute {
+                    name: String::new(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            ProvisionedThroughput {
+                read_capacity_units: 1,
+                write_capacity_units: 1,
+            },
+        );
+        cluster.srv.shutdown().unwrap();
     }
 }

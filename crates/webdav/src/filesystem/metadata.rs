@@ -1,3 +1,4 @@
+use crate::FileKind;
 use auth::user::storage::Node;
 use dav_server::fs::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,10 +12,10 @@ impl DavMetaData for Metadata {
         Ok(UNIX_EPOCH + Duration::from_secs(self.0.modified_unix_seconds.max(0) as u64))
     }
     fn is_dir(&self) -> bool {
-        self.0.kind == "directory"
+        FileKind::of(&self.0).is_dir()
     }
     fn is_symlink(&self) -> bool {
-        self.0.kind == "symlink"
+        FileKind::of(&self.0).is_symlink()
     }
     fn etag(&self) -> Option<String> {
         Some(format!("{}-{}", self.1, self.0.version))

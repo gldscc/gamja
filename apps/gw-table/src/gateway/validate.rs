@@ -2,7 +2,7 @@
 
 use crate::{
     error::DynamoError,
-    mapper::{TargetOp, TargetSpec},
+    mapper::{TableOpSpec, TargetOp},
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method};
@@ -23,11 +23,11 @@ pub(super) enum RestVectorKind {
 }
 
 impl RestVectorKind {
-    pub(super) const fn target_spec(&self) -> TargetSpec {
+    pub(super) const fn target_spec(&self) -> &'static TableOpSpec {
         match self {
-            Self::DenseQuery(_) => TargetSpec::for_op(TargetOp::QueryVectors),
-            Self::Hybrid(_) => TargetSpec::for_op(TargetOp::HybridSearch),
-            Self::MultiVec(_) => TargetSpec::for_op(TargetOp::MultiVectorSearch),
+            Self::DenseQuery(_) => TableOpSpec::for_op(TargetOp::QueryVectors),
+            Self::Hybrid(_) => TableOpSpec::for_op(TargetOp::HybridSearch),
+            Self::MultiVec(_) => TableOpSpec::for_op(TargetOp::MultiVectorSearch),
         }
     }
 

@@ -229,6 +229,88 @@ impl BranchSelector {
                 .as_deref()
                 .is_none_or(|name| name == MAIN_BRANCH)
     }
+
+    /// Encode `(self, key)` into the canonical `\x1ebr\x1e<branch>\x1e<as_of>\x1e<key>` envelope,
+    /// returning `key` verbatim for `main/latest` while rejecting embedded control characters.
+    pub fn encode_envelope(&self, key: &str) -> Result<String> {
+        self.validate()?;
+        reject_control_chars(key, "object key")?;
+        if self.is_main_latest() {
+            return Ok(key.to_owned());
+        }
+        let branch = self.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
+        let as_of = self.as_of_ms.map(|ts| ts.to_string()).unwrap_or_default();
+        let encoded = format!("{BRANCH_ENVELOPE_PREFIX}{branch}\x1e{as_of}\x1e{key}");
+        if encoded.len() > 4096 {
+            return Err(Error::InvalidArgument(
+                "branch-qualified object key exceeds 4096 bytes".into(),
+            ));
+        }
+        Ok(encoded)
+    }
+
+    /// Decode a branch-prefixed key envelope if present, returning `Ok(None)` for ordinary `main` keys.
+    pub fn decode_envelope(raw_key: &str) -> Result<Option<(Self, &str)>> {
+        let Some(rest) = raw_key.strip_prefix(BRANCH_ENVELOPE_PREFIX) else {
+            return Ok(None);
+        };
+        let Some((branch_raw, rest)) = rest.split_once('\x1e') else {
+            return Err(Error::InvalidArgument(
+                "malformed branch key envelope".into(),
+            ));
+        };
+        let Some((as_of_raw, inner_key)) = rest.split_once('\x1e') else {
+            return Err(Error::InvalidArgument(
+                "malformed branch key envelope".into(),
+            ));
+        };
+        let branch_id = BranchId::parse(branch_raw)?;
+        let as_of_ms =
+            if as_of_raw.is_empty() {
+                None
+            } else {
+                if !as_of_raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::InvalidArgument(
+                        "invalid branch envelope as_of_ms".into(),
+                    ));
+                }
+                Some(as_of_raw.parse::<u64>().map_err(|_| {
+                    Error::InvalidArgument("invalid branch envelope as_of_ms".into())
+                })?)
+            };
+        reject_control_chars(inner_key, "object key")?;
+        let branch_name = (!branch_id.is_main()).then(|| branch_id.as_str().to_owned());
+        Ok(Some((
+            Self {
+                branch_name,
+                as_of_ms,
+            },
+            inner_key,
+        )))
+    }
+
+    /// Strip the `\x1ebr\x1e<branch>\x1e<as_of>\x1e` prefix matching `self` without allocation.
+    pub fn strip_envelope_prefix<'a>(&self, raw_key: &'a str) -> &'a str {
+        match Self::decode_envelope(raw_key) {
+            Ok(Some((decoded, inner)))
+                if decoded.as_of_ms == self.as_of_ms
+                    && decoded.branch_name.as_deref().unwrap_or(MAIN_BRANCH)
+                        == self.branch_name.as_deref().unwrap_or(MAIN_BRANCH) =>
+            {
+                inner
+            }
+            _ => raw_key,
+        }
+    }
+}
+
+fn reject_control_chars(value: &str, label: &str) -> Result<()> {
+    if value.contains('\x1e') || value.chars().any(char::is_control) {
+        return Err(Error::InvalidArgument(
+            format!("{label} must not contain control separator or control characters").into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Lifecycle state of a branch record in the branch catalog.
@@ -514,6 +596,61 @@ mod tests {
             serde_json::from_str::<CreateBranchReq>(&serde_json::to_string(&req).unwrap()).unwrap(),
             req
         );
+
+        // A72: Canonical BranchSelector envelope codec round-trips and rejects embedded \x1e / controls.
+        let main_sel = BranchSelector::default();
+        assert_eq!(main_sel.encode_envelope("dir/a.txt")?, "dir/a.txt");
+        assert!(BranchSelector::decode_envelope("dir/a.txt")?.is_none());
+
+        let feat = BranchSelector {
+            branch_name: Some("exp/v1".into()),
+            as_of_ms: Some(1_700_000_000_123),
+        };
+        let env = feat.encode_envelope("dir/a.txt")?;
+        assert!(env.starts_with(BRANCH_ENVELOPE_PREFIX));
+        assert_eq!(
+            BranchSelector::decode_envelope(&env)?,
+            Some((feat.clone(), "dir/a.txt"))
+        );
+        assert_eq!(feat.strip_envelope_prefix(&env), "dir/a.txt");
+
+        let main_as_of = BranchSelector {
+            branch_name: None,
+            as_of_ms: Some(42),
+        };
+        let main_env = main_as_of.encode_envelope("k.bin")?;
+        assert_eq!(
+            BranchSelector::decode_envelope(&main_env)?,
+            Some((main_as_of.clone(), "k.bin"))
+        );
+        assert_eq!(main_as_of.strip_envelope_prefix(&main_env), "k.bin");
+
+        for bad_key in [
+            "bad\x1ekey",
+            "bad\0key",
+            "bad\nkey",
+            &format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1ekey"),
+        ] {
+            assert!(
+                feat.encode_envelope(bad_key).is_err(),
+                "expected rejection for {bad_key:?}"
+            );
+            assert!(
+                main_sel.encode_envelope(bad_key).is_err(),
+                "expected main rejection for {bad_key:?}"
+            );
+        }
+        for bad_env in [
+            format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1einner\x1esmuggle"),
+            format!("{BRANCH_ENVELOPE_PREFIX}exp\x1e\x1einner\0smuggle"),
+            format!("{BRANCH_ENVELOPE_PREFIX}../bad\x1e\x1ekey"),
+            format!("{BRANCH_ENVELOPE_PREFIX}exp\x1enonnum\x1ekey"),
+        ] {
+            assert!(
+                BranchSelector::decode_envelope(&bad_env).is_err(),
+                "expected decode failure for {bad_env:?}"
+            );
+        }
         Ok(())
     }
 }

@@ -711,7 +711,7 @@ mod tests {
         });
         let meta = inspect_target_auth("DynamoDB_20120810.TransactGetItems", &body).unwrap();
         assert_eq!(meta.iam_action, "dynamodb:TransactGetItems");
-        assert!(!meta.is_write);
+        assert!(!meta.access_mode.is_write());
         assert_eq!(meta.table_names, vec!["orders", "users", "inventory"]);
     }
 

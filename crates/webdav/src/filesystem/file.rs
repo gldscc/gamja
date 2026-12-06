@@ -104,7 +104,7 @@ async fn validate_open_and_load_node(
         Err(FsError::NotFound) => None,
         Err(e) => return Err(e),
     };
-    if previous.as_ref().is_some_and(|n| n.kind != "file") {
+    if FileKind::of_opt(previous.as_ref()).is_some_and(|k| !k.is_file()) {
         return Err(FsError::Forbidden);
     }
     if o.create_new && previous.is_some() {
@@ -120,7 +120,7 @@ async fn validate_open_and_load_node(
     }
     let node = previous.clone().unwrap_or_else(|| Node {
         name: path.rsplit('/').next().unwrap_or("").into(),
-        kind: "file".into(),
+        kind: FileKind::File.as_str().into(),
         size: 0,
         modified_unix_seconds: 0,
         mode: 0o644,

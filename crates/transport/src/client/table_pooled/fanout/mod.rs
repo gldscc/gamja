@@ -112,12 +112,18 @@ impl PooledTableClient {
         let Ok(dir) = self.directory_for(table_id) else {
             return fallback();
         };
-        Self::with_partition_moved_retry(
+        let res = Self::with_partition_moved_retry(
             Self::MAX_MOVED_RETRIES,
             dir,
             || self.refresh_directory(table_id),
             |dir, _| op(dir),
-        )
+        );
+        if let Err(ref err) = res
+            && Self::is_schema_stale_error(err)
+        {
+            self.invalidate_table(table_id);
+        }
+        res
     }
 
     fn key_from_last_item(&self, table_id: TableId, item: &Item) -> Option<TableKey> {

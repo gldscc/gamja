@@ -279,17 +279,52 @@ impl PooledTableClient {
         self.client_for_range_with_addr(range)
     }
 
+    /// Returns `true` when `err` indicates the caller's cached table schema or directory
+    /// is stale (table deleted/recreated, key schema changed, or index missing).
+    pub fn is_schema_stale_error(err: &Error) -> bool {
+        match err {
+            Error::NotFound => true,
+            Error::InvalidArgument(msg) => {
+                msg.contains("does not match table schema")
+                    || msg.contains("sort key provided for table without sort key")
+                    || msg.contains("missing sort key for table with sort key schema")
+                    || msg.contains("item missing partition key")
+                    || msg.contains("item missing sort key")
+                    || msg.contains("index not found in table")
+                    || (msg.contains("schema") && msg.contains("mismatch"))
+            }
+            Error::Conflict(msg) => msg.contains("schema") && msg.contains("mismatch"),
+            _ => false,
+        }
+    }
+
+    pub fn refresh_schema_by_id(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
+        self.invalidate_table(table_id);
+        self.schema_by_id(table_id)
+    }
+
+    pub fn refresh_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
+        self.invalidate_schema_by_name(name.as_str());
+        self.schema_by_name(name)
+    }
+
     fn call_with_evict<T>(
         &self,
+        table_id: Option<TableId>,
         addr: SocketAddr,
         client: &TableClient,
         op: impl FnOnce(&TableClient) -> Result<T>,
     ) -> Result<T> {
         let res = op(client);
-        if let Err(ref err) = res
-            && matches!(err, Error::OutcomeUnknown(_) | Error::Io(_))
-        {
-            self.pool.evict_peer_connection(addr);
+        if let Err(ref err) = res {
+            if matches!(err, Error::OutcomeUnknown(_) | Error::Io(_)) {
+                self.pool.evict_peer_connection(addr);
+            }
+            if let Some(tid) = table_id
+                && Self::is_schema_stale_error(err)
+            {
+                self.invalidate_table(tid);
+            }
         }
         res
     }
@@ -341,7 +376,7 @@ impl PooledTableClient {
                 let _ = self.refresh_directory(table_id)?;
                 retry_resolve()
             },
-            |&(addr, ref client), _| self.call_with_evict(addr, client, &op),
+            |&(addr, ref client), _| self.call_with_evict(Some(table_id), addr, client, &op),
         )
     }
 
@@ -366,7 +401,7 @@ impl PooledTableClient {
             );
         }
         let (addr, client) = self.primary_client_with_addr()?;
-        self.call_with_evict(addr, &client, op)
+        self.call_with_evict(None, addr, &client, op)
     }
 
     pub(super) fn execute_for_key<T>(

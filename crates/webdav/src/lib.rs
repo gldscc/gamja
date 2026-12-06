@@ -4,9 +4,68 @@ mod filesystem;
 mod locking;
 mod request;
 use auth::{
-    user::storage::Storage,
+    user::storage::{Node, Storage},
     webdav::{Context, Service, Work},
 };
+
+/// Typed dispatch classification for WebDAV storage nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+impl FileKind {
+    pub(crate) fn of(node: &Node) -> Self {
+        match node.kind.as_str() {
+            "file" => Self::File,
+            "directory" => Self::Directory,
+            "symlink" => Self::Symlink,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) fn of_opt(node: Option<&Node>) -> Option<Self> {
+        node.map(Self::of)
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) const fn is_dir(self) -> bool {
+        matches!(self, Self::Directory)
+    }
+
+    pub(crate) const fn is_file(self) -> bool {
+        matches!(self, Self::File)
+    }
+
+    pub(crate) const fn is_symlink(self) -> bool {
+        matches!(self, Self::Symlink)
+    }
+
+    pub(crate) fn resource_path(self, path: &str) -> String {
+        match self {
+            Self::Directory if !path.is_empty() => format!("{path}/"),
+            _ => path.to_owned(),
+        }
+    }
+
+    pub(crate) const fn read_action(self) -> &'static str {
+        match self {
+            Self::Directory => "list",
+            Self::File | Self::Symlink | Self::Other => "get",
+        }
+    }
+}
 use bytes::Bytes;
 use contracts::StateStore;
 use http_body_util::BodyExt;
@@ -150,4 +209,43 @@ fn response(status: u16, text: impl Into<Bytes>) -> auth::webdav::Reply {
     r.headers_mut()
         .insert("cache-control", http::HeaderValue::from_static("no-store"));
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(kind: &str) -> Node {
+        Node {
+            name: "n".into(),
+            kind: kind.into(),
+            size: 0,
+            modified_unix_seconds: 0,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            version: "v1".into(),
+        }
+    }
+
+    #[test]
+    fn file_kind_dispatch_is_exhaustive_and_consistent() {
+        assert!(FileKind::of(&node("file")).is_file());
+        assert!(!FileKind::of(&node("file")).is_dir());
+        assert_eq!(FileKind::of(&node("file")).read_action(), "get");
+        assert_eq!(FileKind::of(&node("file")).resource_path("a/b"), "a/b");
+
+        let dir = FileKind::of(&node("directory"));
+        assert!(dir.is_dir() && !dir.is_file() && !dir.is_symlink());
+        assert_eq!(dir.read_action(), "list");
+        assert_eq!(dir.resource_path("a/b"), "a/b/");
+        assert_eq!(dir.resource_path(""), "");
+
+        let sym = FileKind::of(&node("symlink"));
+        assert!(sym.is_symlink() && !sym.is_dir() && !sym.is_file());
+
+        let other = FileKind::of(&node("fifo"));
+        assert_eq!(other, FileKind::Other);
+        assert!(!other.is_dir() && !other.is_file() && !other.is_symlink());
+    }
 }

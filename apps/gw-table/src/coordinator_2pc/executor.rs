@@ -39,6 +39,13 @@ pub trait PartitionExecutor: Send + Sync {
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         None
     }
+    fn invalidate_table(&self, _table_id: TableId) {}
+    fn try_refresh_schema_on_mismatch(
+        &self,
+        _table_name: &str,
+    ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
+        Ok(None)
+    }
 }
 
 pub(super) struct ResolvedAction {

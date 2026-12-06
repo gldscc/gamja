@@ -1,6 +1,9 @@
 //! Lazy `dynamodb:LeadingKeys` partition-key extraction for DynamoDB JSON 1.0 requests.
 
-use crate::{coordinator_2pc::PartitionExecutor, mapper::TargetOp};
+use crate::{
+    coordinator_2pc::PartitionExecutor,
+    mapper::{TableOpSpec, TargetOp},
+};
 use contracts::table::TableSchema;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,37 +22,47 @@ pub(crate) fn extract_for_table(
         return Vec::new();
     };
     let mut keys = BTreeSet::new();
-    match op {
-        TargetOp::PutItem => {
-            if let Some(item) = obj.get("Item").and_then(Value::as_object) {
-                collect_pk(item, &schema.key_schema.partition_key.name, &mut keys);
-            }
-        }
-        TargetOp::GetItem | TargetOp::UpdateItem | TargetOp::DeleteItem => {
-            if let Some(key) = obj.get("Key").and_then(Value::as_object) {
-                collect_pk(key, &schema.key_schema.partition_key.name, &mut keys);
-            }
-        }
-        TargetOp::Query => extract_query_keys(obj, &schema, &mut keys),
-        TargetOp::BatchGetItem => extract_batch_get_keys(obj, table_name, &schema, &mut keys),
-        TargetOp::BatchWriteItem => extract_batch_write_keys(obj, table_name, &schema, &mut keys),
-        TargetOp::TransactGetItems => {
-            extract_transact_get_keys(obj, table_name, &schema, &mut keys)
-        }
-        TargetOp::TransactWriteItems => {
-            extract_transact_write_keys(obj, table_name, &schema, &mut keys);
-        }
-        TargetOp::Scan
-        | TargetOp::CreateTable
-        | TargetOp::DescribeTable
-        | TargetOp::ListTables
-        | TargetOp::DeleteTable
-        | TargetOp::QueryVectors
-        | TargetOp::CompactVectors
-        | TargetOp::HybridSearch
-        | TargetOp::MultiVectorSearch => {}
-    }
+    TableOpSpec::for_op(op).extract_leading_keys(obj, table_name, &schema, &mut keys);
     keys.into_iter().collect()
+}
+
+pub(crate) fn no_leading_keys(
+    _: &Map<String, Value>,
+    _: &str,
+    _: &TableSchema,
+    _: &mut BTreeSet<String>,
+) {
+}
+
+pub(crate) fn extract_put_keys(
+    obj: &Map<String, Value>,
+    _: &str,
+    schema: &TableSchema,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(item) = obj.get("Item").and_then(Value::as_object) {
+        collect_pk(item, &schema.key_schema.partition_key.name, out);
+    }
+}
+
+pub(crate) fn extract_key_attr_pk(
+    obj: &Map<String, Value>,
+    _: &str,
+    schema: &TableSchema,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(key) = obj.get("Key").and_then(Value::as_object) {
+        collect_pk(key, &schema.key_schema.partition_key.name, out);
+    }
+}
+
+pub(crate) fn extract_query_op_keys(
+    obj: &Map<String, Value>,
+    _: &str,
+    schema: &TableSchema,
+    out: &mut BTreeSet<String>,
+) {
+    extract_query_keys(obj, schema, out);
 }
 
 fn collect_pk(map: &Map<String, Value>, pk_name: &str, out: &mut BTreeSet<String>) {
@@ -177,7 +190,7 @@ fn before_eq_placeholder(head: &str) -> Option<&str> {
     .then_some(token)
 }
 
-fn extract_batch_get_keys(
+pub(crate) fn extract_batch_get_keys(
     obj: &Map<String, Value>,
     table_name: &str,
     schema: &TableSchema,
@@ -199,7 +212,7 @@ fn extract_batch_get_keys(
     }
 }
 
-fn extract_batch_write_keys(
+pub(crate) fn extract_batch_write_keys(
     obj: &Map<String, Value>,
     table_name: &str,
     schema: &TableSchema,
@@ -231,7 +244,7 @@ fn extract_batch_write_keys(
     }
 }
 
-fn extract_transact_get_keys(
+pub(crate) fn extract_transact_get_keys(
     obj: &Map<String, Value>,
     table_name: &str,
     schema: &TableSchema,
@@ -253,7 +266,7 @@ fn extract_transact_get_keys(
     }
 }
 
-fn extract_transact_write_keys(
+pub(crate) fn extract_transact_write_keys(
     obj: &Map<String, Value>,
     table_name: &str,
     schema: &TableSchema,

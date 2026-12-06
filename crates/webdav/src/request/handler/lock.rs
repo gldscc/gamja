@@ -1,7 +1,7 @@
 //! WebDAV destination resolution (`COPY`/`MOVE`) and striped mutation lock acquisition.
 
 use crate::{
-    Context, State,
+    Context, FileKind, State,
     request::{Destination, body, path},
     response,
 };
@@ -58,13 +58,11 @@ pub(super) async fn resolve_destination(
             Err(e) => Err(e),
         })
         .await?;
-    if existing
-        .as_ref()
-        .is_some_and(|n| n.kind == "symlink" || (n.kind == "directory") != directory)
-    {
+    let existing_kind = FileKind::of_opt(existing.as_ref());
+    if existing_kind.is_some_and(|k| k.is_symlink() || k.is_dir() != directory) {
         return Ok(Err(response(409, "source and destination kinds differ")));
     }
-    if existing.as_ref().is_some_and(|n| n.kind == "directory")
+    if existing_kind.is_some_and(FileKind::is_dir)
         && (!auth.permissions.subtree(share, &dest, &["delete"])
             || !auth.permissions.allows(share, &dest, "delete"))
     {

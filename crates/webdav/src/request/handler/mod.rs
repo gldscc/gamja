@@ -2,7 +2,7 @@ mod lock;
 mod propfind;
 
 use super::{Destination, Scope, ScopeParams, WebdavOperation, body, path};
-use crate::{Context, State, filesystem, locking, response};
+use crate::{Context, FileKind, State, filesystem, locking, response};
 use auth::user::storage::{Binding, Node};
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -51,7 +51,7 @@ pub(crate) async fn handle(
         return Ok(response(403, "read-only share"));
     }
     let (binding, node, collection_epoch) = stat_source(&state, share, path, &method).await?;
-    let directory = node.as_ref().is_some_and(|n| n.kind == "directory");
+    let directory = FileKind::of_opt(node.as_ref()).is_some_and(FileKind::is_dir);
     if let Some(early) = authorize_source_request(
         &auth,
         share,
@@ -162,7 +162,7 @@ async fn stat_source(
                 Err(Error::NotFound) => None,
                 Err(e) => return Err(e),
             };
-            let epoch = if n.as_ref().is_some_and(|n| n.kind == "directory")
+            let epoch = if FileKind::of_opt(n.as_ref()).is_some_and(FileKind::is_dir)
                 && matches!(method_copy.as_str(), "COPY" | "MOVE")
             {
                 let collections = files.as_collection().ok_or(Error::InvalidArgument(
