@@ -56,7 +56,6 @@ pub(super) fn epoch_watch_loop(
 
         let epoch_map = if let Some(full) = reply.full_snapshot {
             tree_state.sync_from_epoch(&full);
-            slab_plane.sync_from_agents(&full.agents, Some(&full.unavailable_replicas));
             Some(full)
         } else if let Some(delta) = reply.delta {
             let needs_epoch = delta.requires_full_resync
@@ -68,10 +67,6 @@ pub(super) fn epoch_watch_loop(
                     .ok()
                     .map(|tp| {
                         tree_state.sync_from_epoch(&tp.cluster_map_epoch);
-                        slab_plane.sync_from_agents(
-                            &tp.cluster_map_epoch.agents,
-                            Some(&tp.cluster_map_epoch.unavailable_replicas),
-                        );
                         tp.cluster_map_epoch
                     })
             } else {
@@ -85,10 +80,12 @@ pub(super) fn epoch_watch_loop(
             continue;
         };
         if epoch_map.epoch <= last_handled_epoch {
+            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
             continue;
         }
         let Some(repl) = &replication else {
             last_handled_epoch = epoch_map.epoch;
+            slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
             continue;
         };
 
@@ -131,6 +128,7 @@ pub(super) fn epoch_watch_loop(
                 admin.wake_heartbeat();
             }
         }
+        slab_plane.sync_from_agents(&epoch_map.agents, Some(&epoch_map.unavailable_replicas));
     }
 }
 

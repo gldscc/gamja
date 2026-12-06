@@ -231,7 +231,9 @@ impl SlabFabric {
                 "SlabFabric targets cannot be empty".into(),
             ));
         }
-        // Flush any pending chunks packed under the previous topology before rotating (`SF-36`).
+        // Take pending packed chunks and rotate to a fresh slab before installing the new
+        // topology, then flush `maybe_packed` under the new healthy topology so retired stripes
+        // remap immediately without stalling on dead peers (`SF-25`, `SF-36`).
         let maybe_packed = {
             let mut packer = self.packer.lock();
             let active = packer.active_slab_id();
@@ -240,14 +242,6 @@ impl SlabFabric {
             packer.rotate_slab();
             packed
         };
-        if let Some(packed) = maybe_packed {
-            self.commit_packed_stripe(
-                packed,
-                &[],
-                self.cas.epoch(),
-                self.effective_max_slab_bytes(),
-            )?;
-        }
         let next_unhealthy: HashSet<ReplicaId> = targets
             .iter()
             .filter(|t| t.unhealthy || t.draining)
@@ -261,6 +255,14 @@ impl SlabFabric {
         cfg.cluster_map = cached_map;
         drop(cfg);
         self.slab_plans.lock().clear();
+        if let Some(packed) = maybe_packed {
+            self.commit_packed_stripe(
+                packed,
+                &[],
+                self.cas.epoch(),
+                self.effective_max_slab_bytes(),
+            )?;
+        }
         Ok(())
     }
 
