@@ -2,8 +2,8 @@ use super::super::{
     ResponseBody, ServerState, agent, blob, block, catalog, files, metadata, objects, rbac,
     registry::{ExtensionContext, ExtensionRoute},
     routes::{
-        self, AgentRoute, BlobRoute, BlockRoute, DispatchTarget, FilesRoute, ObjectRoute,
-        TableRoute,
+        self, AgentRoute, BlobRoute, BlockRoute, FilesRoute, ObjectRoute, ReplicationRoute,
+        RouteId, TableRoute,
     },
     state as state_handler, table, work,
 };
@@ -54,7 +54,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
             Ok(scope) => scope,
             Err(error) => return reply_error(error),
         };
-        return dispatch_authorized_route(route.target, request, authorized, state).await;
+        return dispatch_authorized_route(route.id, request, authorized, state).await;
     }
 
     if let Some(extension_route) = state.services.extensions.get(request.path()) {
@@ -115,23 +115,48 @@ async fn dispatch_extension_route(
 }
 
 async fn dispatch_authorized_route(
-    target: DispatchTarget,
+    route_id: RouteId,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    match target {
-        DispatchTarget::Control => dispatch_control(request, state).await,
-        DispatchTarget::Metadata => dispatch_metadata(request, state).await,
-        DispatchTarget::Blob(route) => dispatch_blob(route, request, state).await,
-        DispatchTarget::Objects(route) => dispatch_objects(route, request, authorized, state).await,
-        DispatchTarget::State => dispatch_state(request, authorized, state).await,
-        DispatchTarget::Files(route) => dispatch_files(route, request, authorized, state).await,
-        DispatchTarget::Catalog => dispatch_catalog(request, authorized, state).await,
-        DispatchTarget::Block(route) => dispatch_block(route, request, authorized, state).await,
-        DispatchTarget::Replication => dispatch_replication(request, state).await,
-        DispatchTarget::Agent(route) => dispatch_agent(route, request, state).await,
-        DispatchTarget::Table(route) => dispatch_table(route, request, authorized, state).await,
+    match route_id {
+        RouteId::Control => dispatch_control(request, state).await,
+        RouteId::Metadata => dispatch_metadata(request, state).await,
+        RouteId::BlobPrepare => dispatch_blob(BlobRoute::Prepare, request, state).await,
+        RouteId::BlobRead => dispatch_blob(BlobRoute::Read, request, state).await,
+        RouteId::BlobApply => dispatch_blob(BlobRoute::Apply, request, state).await,
+        RouteId::ObjectsCall => {
+            dispatch_objects(ObjectRoute::Call, request, authorized, state).await
+        }
+        RouteId::ObjectsRead => {
+            dispatch_objects(ObjectRoute::Read, request, authorized, state).await
+        }
+        RouteId::ObjectsWrite => {
+            dispatch_objects(ObjectRoute::Write, request, authorized, state).await
+        }
+        RouteId::ObjectsActivation => {
+            dispatch_objects(ObjectRoute::Activation, request, authorized, state).await
+        }
+        RouteId::ObjectsClone => {
+            dispatch_objects(ObjectRoute::Clone, request, authorized, state).await
+        }
+        RouteId::State => dispatch_state(request, authorized, state).await,
+        RouteId::FilesCall => dispatch_files(FilesRoute::Call, request, authorized, state).await,
+        RouteId::FilesRead => dispatch_files(FilesRoute::Read, request, authorized, state).await,
+        RouteId::FilesWrite => dispatch_files(FilesRoute::Write, request, authorized, state).await,
+        RouteId::Catalog => dispatch_catalog(request, authorized, state).await,
+        RouteId::BlockCall => dispatch_block(BlockRoute::Call, request, authorized, state).await,
+        RouteId::BlockRead => dispatch_block(BlockRoute::Read, request, authorized, state).await,
+        RouteId::BlockAdmin => dispatch_block(BlockRoute::Admin, request, authorized, state).await,
+        RouteId::Replication(repl_route) => dispatch_replication(repl_route, request, state).await,
+        RouteId::AgentStatus | RouteId::AgentTelemetry => {
+            dispatch_agent(AgentRoute::ReadOnly, request, state).await
+        }
+        RouteId::AgentAdmin => dispatch_agent(AgentRoute::Admin, request, state).await,
+        RouteId::TableOp => dispatch_table(TableRoute::Op, request, authorized, state).await,
+        RouteId::TableSplit => dispatch_table(TableRoute::Split, request, authorized, state).await,
+        RouteId::TableAdmin => dispatch_table(TableRoute::Admin, request, authorized, state).await,
     }
 }
 
@@ -233,6 +258,7 @@ async fn dispatch_block(
 }
 
 async fn dispatch_replication(
+    route: ReplicationRoute,
     request: RpcRequest,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -246,7 +272,7 @@ async fn dispatch_replication(
     {
         return reply_error(Error::Unauthorized);
     }
-    crate::replication::server::handle(request, state).await
+    crate::replication::server::handle(route, request, state).await
 }
 
 async fn dispatch_agent(

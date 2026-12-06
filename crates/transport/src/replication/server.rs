@@ -2,7 +2,10 @@
 
 use super::wire as repl_wire;
 use crate::{
-    server::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work},
+    server::{
+        ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error,
+        routes::ReplicationRoute, work,
+    },
     wire::{self, Decoder, Encoder},
 };
 use contracts::replication::{QuorumReplica, ShardStore};
@@ -13,83 +16,60 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    match request.path() {
-        repl_wire::PATH_QUORUM_REPLICATE => {
-            let Some(quorum) = state.services.replication.quorum.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum".into(),
-                ));
-            };
-            replicate_batch(request, quorum, state).await
-        }
-        repl_wire::PATH_QUORUM_FENCE => {
-            let Some(quorum) = state.services.replication.quorum.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum".into(),
-                ));
-            };
-            read_fence(request, quorum, state).await
-        }
-        repl_wire::PATH_QUORUM_FETCH => {
-            let Some(quorum) = state.services.replication.quorum.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum".into(),
-                ));
-            };
-            fetch_log(request, quorum, state).await
-        }
-        repl_wire::PATH_QUORUM_VOTE => {
-            let Some(quorum) = state.services.replication.quorum.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum".into(),
-                ));
-            };
-            request_vote(request, quorum, state).await
-        }
-        repl_wire::PATH_SHARD_PUT => {
-            let Some(shards) = state.services.replication.shards.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards".into(),
-                ));
-            };
-            put_shard(request, shards, state).await
-        }
-        repl_wire::PATH_SHARD_GET => {
-            let Some(shards) = state.services.replication.shards.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards".into(),
-                ));
-            };
-            get_shard(request, shards, state, false).await
-        }
-        repl_wire::PATH_SHARD_GET_RANGE => {
-            let Some(shards) = state.services.replication.shards.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards".into(),
-                ));
-            };
-            get_shard(request, shards, state, true).await
-        }
-        repl_wire::PATH_SHARD_HEAD => {
-            let Some(shards) = state.services.replication.shards.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards".into(),
-                ));
-            };
-            head_shard(request, shards, state).await
-        }
-        repl_wire::PATH_SHARD_DELETE => {
-            let Some(shards) = state.services.replication.shards.clone() else {
-                return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards".into(),
-                ));
-            };
-            delete_shard(request, shards, state).await
-        }
-        _ => reply_error(Error::InvalidArgument(
-            "unknown replication RPC path".into(),
-        )),
+fn require_quorum(state: &ServerState) -> Result<Arc<dyn QuorumReplica>> {
+    state.services.replication.quorum.clone().ok_or_else(|| {
+        Error::InvalidArgument("replication listener does not serve Tier 1 quorum".into())
+    })
+}
+
+fn require_shards(state: &ServerState) -> Result<Arc<dyn ShardStore>> {
+    state.services.replication.shards.clone().ok_or_else(|| {
+        Error::InvalidArgument("replication listener does not serve Tier 2 shards".into())
+    })
+}
+
+pub(crate) async fn handle(
+    route: ReplicationRoute,
+    request: RpcRequest,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    match route {
+        ReplicationRoute::QuorumReplicate => match require_quorum(state) {
+            Ok(quorum) => replicate_batch(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::QuorumFence => match require_quorum(state) {
+            Ok(quorum) => read_fence(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::QuorumFetch => match require_quorum(state) {
+            Ok(quorum) => fetch_log(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::QuorumVote => match require_quorum(state) {
+            Ok(quorum) => request_vote(request, quorum, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::ShardPut => match require_shards(state) {
+            Ok(shards) => put_shard(request, shards, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::ShardGet => match require_shards(state) {
+            Ok(shards) => get_shard(request, shards, state, false).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::ShardGetRange => match require_shards(state) {
+            Ok(shards) => get_shard(request, shards, state, true).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::ShardHead => match require_shards(state) {
+            Ok(shards) => head_shard(request, shards, state).await,
+            Err(err) => reply_error(err),
+        },
+        ReplicationRoute::ShardDelete => match require_shards(state) {
+            Ok(shards) => delete_shard(request, shards, state).await,
+            Err(err) => reply_error(err),
+        },
     }
 }
 

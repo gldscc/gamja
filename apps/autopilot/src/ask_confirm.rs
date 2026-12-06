@@ -90,88 +90,18 @@ pub(crate) fn find_matching_pending_card<'a>(
 }
 
 pub(crate) fn tier2_target_matches(action: &Tier2Action, target_id: &str) -> bool {
-    match action {
-        Tier2Action::DecommissionNode { node_id, .. } => node_id == target_id,
-        Tier2Action::ForceFailover {
-            group_id,
-            target_replica_id,
-            ..
-        } => group_id == target_id || target_replica_id == target_id,
-        Tier2Action::DeleteBucketOrVolume { target, .. } => target == target_id,
-        Tier2Action::ChangeErasurePolicy { target, .. } => target == target_id,
-        Tier2Action::DrainRack { rack_id, .. } => rack_id == target_id,
-        Tier2Action::UpgradeCommit { target_version, .. } => target_version == target_id,
-        Tier2Action::RestoreWormSnapshot {
-            lock_id,
-            target_scope,
-            ..
-        } => lock_id == target_id || target_scope == target_id,
-        Tier2Action::UnrecognizedAction { raw_name, .. } => raw_name == target_id,
-    }
+    action.matches_target(target_id)
 }
 
-pub(crate) fn verify_tier2_policy_gate(action: &Tier2Action) -> std::result::Result<(), String> {
-    let (name, args) = match action {
-        Tier2Action::DecommissionNode { node_id, reason } => (
-            "decommission_node",
-            serde_json::json!({ "node_id": node_id, "reason": reason }),
-        ),
-        Tier2Action::ForceFailover {
-            group_id,
-            target_replica_id,
-            reason,
-        } => (
-            "force_failover",
-            serde_json::json!({
-                "group_id": group_id,
-                "target_replica_id": target_replica_id,
-                "reason": reason,
-            }),
-        ),
-        Tier2Action::DeleteBucketOrVolume { target, reason } => (
-            "delete_bucket_or_volume",
-            serde_json::json!({ "target": target, "reason": reason }),
-        ),
-        Tier2Action::ChangeErasurePolicy {
-            target,
-            policy,
-            reason,
-        } => (
-            "change_erasure_policy",
-            serde_json::json!({ "target": target, "policy": policy, "reason": reason }),
-        ),
-        Tier2Action::DrainRack { rack_id, reason } => (
-            "drain_rack",
-            serde_json::json!({ "rack_id": rack_id, "reason": reason }),
-        ),
-        Tier2Action::UpgradeCommit {
-            target_version,
-            reason,
-        } => (
-            "upgrade_commit",
-            serde_json::json!({ "target_version": target_version, "reason": reason }),
-        ),
-        Tier2Action::RestoreWormSnapshot {
-            lock_id,
-            target_scope,
-            target_generation,
-            reason,
-        } => (
-            "restore_worm_snapshot",
-            serde_json::json!({
-                "lock_id": lock_id,
-                "target_scope": target_scope,
-                "target_generation": target_generation,
-                "reason": reason,
-            }),
-        ),
-        Tier2Action::UnrecognizedAction { raw_name, raw_args } => {
-            (raw_name.as_str(), raw_args.clone())
-        }
-    };
-    match PolicyGate::evaluate(name, &args, false) {
+pub(crate) fn verify_tier2_policy_gate(
+    action: &Tier2Action,
+    maintenance_active: bool,
+) -> std::result::Result<(), String> {
+    let args = action.to_args_json();
+    match PolicyGate::evaluate(action.name(), &args, maintenance_active) {
         PolicyDecision::RequiresHumanApproval { .. } => Ok(()),
-        PolicyDecision::ForbiddenDataRead { reason, .. } => Err(reason),
+        PolicyDecision::SuppressedByMaintenance { reason, .. }
+        | PolicyDecision::ForbiddenDataRead { reason, .. } => Err(reason),
         other => Err(format!("unexpected PolicyGate decision: {other:?}")),
     }
 }
@@ -294,11 +224,14 @@ async fn execute_confirm_directive(
             audit_seq,
         );
     }
-    if let Err(reason) = verify_tier2_policy_gate(&card.action) {
+    let maint_conflict = engine.maintenance_guard().has_conflict_for_action(
+        card.action.descriptor().maintenance_scope,
+        card.action.target_id(),
+        now_ms,
+    );
+    if let Err(reason) = verify_tier2_policy_gate(&card.action, maint_conflict) {
         return Err(Error::Conflict(reason.into()));
     }
-    let _restore_actor = service.actor_restore_guard(engine);
-    service.set_backend_human_actor(actor_name);
     let exec = match engine.approve_card(&card.card_id, actor_name, now_ms).await {
         Ok(exec) => exec,
         Err(err) => {
@@ -313,7 +246,6 @@ async fn execute_confirm_directive(
             return Err(err.into());
         }
     };
-    drop(_restore_actor);
     service.remove_card_window(&card.card_id);
     service.sync_after_card_decision(engine);
     let local_seq = engine.audit_log().entries().last().map(|e| e.seq);

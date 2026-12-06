@@ -2,8 +2,7 @@
 #![allow(clippy::disallowed_types)]
 
 use super::{
-    ActionCommand, CommandContext, ControllerOpsPort, MaintenanceCheck, TIER1_DEFAULT_ACTOR,
-    dispatch_command,
+    ActionCommand, CommandContext, ControllerOpsPort, dispatch_command,
     promote::{find_maintenance_conflict, parse_erasure_policy, resolve_promote_term_request},
     tier1_commands::dispatch_tier1_action,
     tier2_commands::dispatch_tier2_action,
@@ -15,7 +14,9 @@ use crate::backend::{
     },
     tier0::execute_tier0_blocking,
 };
-use autopilot::{Tier0Tool, Tier1Action, Tier2Action};
+use autopilot::{
+    ActionDescriptor, ActionId, ExecutionContext, Tier0Tool, Tier1Action, Tier2Action, descriptor,
+};
 use contracts::{
     agent::{
         AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
@@ -92,7 +93,11 @@ impl ControllerOpsPort for FakeControllerOps {
         Ok(record.clone())
     }
 
-    fn seal_worm_snapshot(&self, action: &Tier1Action) -> Result<serde_json::Value, String> {
+    fn seal_worm_snapshot(
+        &self,
+        action: &Tier1Action,
+        _exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
         self.shield_calls
             .lock()
             .unwrap()
@@ -100,7 +105,11 @@ impl ControllerOpsPort for FakeControllerOps {
         Ok(serde_json::json!({ "sealed": true, "via": "port" }))
     }
 
-    fn quarantine_principal(&self, action: &Tier1Action) -> Result<serde_json::Value, String> {
+    fn quarantine_principal(
+        &self,
+        action: &Tier1Action,
+        _exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
         self.shield_calls
             .lock()
             .unwrap()
@@ -108,7 +117,11 @@ impl ControllerOpsPort for FakeControllerOps {
         Ok(serde_json::json!({ "quarantined": true, "via": "port" }))
     }
 
-    fn restore_worm_snapshot(&self, action: &Tier2Action) -> Result<serde_json::Value, String> {
+    fn restore_worm_snapshot(
+        &self,
+        action: &Tier2Action,
+        _exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
         self.shield_calls
             .lock()
             .unwrap()
@@ -220,7 +233,8 @@ fn sample_snapshot(maint_on_node1: Vec<MaintenanceKind>) -> (ClusterSnapshot, Re
 fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
     let (snap, _) = sample_snapshot(Vec::new());
     let ctrl = FakeControllerOps::ok(snap);
-    let ctx = CommandContext::new(Some(&ctrl), TIER1_DEFAULT_ACTOR);
+    let native_exec = ExecutionContext::system_native();
+    let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     let scrub_action = Tier1Action::AdjustScrubIops {
         node_id: "node-1".to_owned(),
@@ -246,7 +260,7 @@ fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
 
     let ops = ctrl.ops();
     assert_eq!(ops.len(), 2);
-    assert_eq!(ops[0].on_behalf_of, TIER1_DEFAULT_ACTOR);
+    assert_eq!(ops[0].on_behalf_of, native_exec.on_behalf_of);
     assert_eq!(
         ops[0].confirmation_digest,
         "tier1:adjust_scrub_iops:node-1:500"
@@ -256,7 +270,7 @@ fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
         "tier1:set_rebalance_throttle:node-2:120"
     );
 
-    let standalone_ctx = CommandContext::new(None, TIER1_DEFAULT_ACTOR);
+    let standalone_ctx = CommandContext::new(None, &native_exec);
     for action in [
         scrub_action,
         throttle_action,
@@ -294,9 +308,14 @@ fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
 
 #[test]
 fn tier1_maintenance_suppression_is_scoped_and_bypassed_for_ack() {
-    let (snap, gid) = sample_snapshot(vec![MaintenanceKind::Scrub]);
+    let (snap, gid) = sample_snapshot(Vec::new());
+    let mut snap = snap;
+    if let Some(ls) = snap.agents[0].last_status.as_mut() {
+        ls.in_flight_maintenance = vec![MaintenanceKind::Scrub];
+    }
     let ctrl = FakeControllerOps::ok(snap);
-    let ctx = CommandContext::new(Some(&ctrl), TIER1_DEFAULT_ACTOR);
+    let native_exec = ExecutionContext::system_native();
+    let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     // Scoped to node-1 -> suppressed.
     let err = dispatch_tier1_action(
@@ -357,7 +376,8 @@ fn tier1_controller_rejection_and_rpc_error_propagate() {
         detail: "quorum busy".to_owned(),
         payload_json: None,
     });
-    let ctx = CommandContext::new(Some(&ctrl), TIER1_DEFAULT_ACTOR);
+    let native_exec = ExecutionContext::system_native();
+    let ctx = CommandContext::new(Some(&ctrl), &native_exec);
     let err = dispatch_tier1_action(
         &Tier1Action::SetRebalanceThrottle {
             target: "node-1".to_owned(),
@@ -370,7 +390,7 @@ fn tier1_controller_rejection_and_rpc_error_propagate() {
 
     let mut rpc_err_ctrl = FakeControllerOps::ok(snap);
     rpc_err_ctrl.admin_reply = Err("connection refused".to_owned());
-    let rpc_ctx = CommandContext::new(Some(&rpc_err_ctrl), TIER1_DEFAULT_ACTOR);
+    let rpc_ctx = CommandContext::new(Some(&rpc_err_ctrl), &native_exec);
     let err = dispatch_tier1_action(
         &Tier1Action::SetRebalanceThrottle {
             target: "node-1".to_owned(),
@@ -386,7 +406,8 @@ fn tier1_controller_rejection_and_rpc_error_propagate() {
 fn tier1_promote_and_shield_commands_route_through_port() {
     let (snap, gid) = sample_snapshot(Vec::new());
     let ctrl = FakeControllerOps::ok(snap);
-    let ctx = CommandContext::new(Some(&ctrl), TIER1_DEFAULT_ACTOR);
+    let native_exec = ExecutionContext::system_native();
+    let ctx = CommandContext::new(Some(&ctrl), &native_exec);
 
     let promo = dispatch_tier1_action(
         &Tier1Action::PromoteHealthyStandby {
@@ -439,7 +460,8 @@ fn tier1_promote_and_shield_commands_route_through_port() {
 fn tier2_commands_connected_failure_and_standalone_paths() {
     let (snap, gid) = sample_snapshot(Vec::new());
     let ctrl = FakeControllerOps::ok(snap);
-    let ctx = CommandContext::new(Some(&ctrl), "human:alice");
+    let alice_exec = ExecutionContext::new("human:alice", "human:alice", "approved");
+    let ctx = CommandContext::new(Some(&ctrl), &alice_exec);
 
     let decomm = dispatch_tier2_action(
         &Tier2Action::DecommissionNode {
@@ -536,7 +558,7 @@ fn tier2_commands_connected_failure_and_standalone_paths() {
     }
 
     // Without a controller, EVERY Tier-2 action fails closed.
-    let sa_ctx = CommandContext::new(None, "human:alice");
+    let sa_ctx = CommandContext::new(None, &alice_exec);
     for action in [
         Tier2Action::DecommissionNode {
             node_id: "node-2".to_owned(),
@@ -612,6 +634,7 @@ fn tier0_snapshot_and_shield_fail_closed_without_controller() {
         );
     }
 
+    let native_exec = ExecutionContext::system_native();
     let seal_err = seal_worm_snapshot_blocking(
         None,
         &Tier1Action::SealWormSnapshot {
@@ -622,6 +645,7 @@ fn tier0_snapshot_and_shield_fail_closed_without_controller() {
             principal_id: "u1".to_owned(),
             reason: "r".to_owned(),
         },
+        &native_exec,
     )
     .unwrap_err();
     assert!(seal_err.contains("controller endpoint not configured"));
@@ -634,6 +658,7 @@ fn tier0_snapshot_and_shield_fail_closed_without_controller() {
             worm_lock_id: None,
             reason: "r".to_owned(),
         },
+        &native_exec,
     )
     .unwrap_err();
     assert!(quar_err.contains("controller endpoint not configured"));
@@ -646,6 +671,7 @@ fn tier0_snapshot_and_shield_fail_closed_without_controller() {
             target_generation: 1,
             reason: "r".to_owned(),
         },
+        &native_exec,
     )
     .unwrap_err();
     assert!(restore_err.contains("controller endpoint not configured"));
@@ -696,15 +722,19 @@ fn maintenance_conflict_detects_draining_and_ocp_custom_command_dispatches() {
     assert!(find_maintenance_conflict(&snap, Some("node-1")).is_none());
 
     // Verify OCP extensibility: a brand-new ActionCommand executes through dispatch_command
-    // without modifying any existing dispatcher match arm.
+    // without modifying any existing dispatcher match arm, driven by ActionDescriptor.
     struct CustomDiagnosticCommand;
     impl ActionCommand for CustomDiagnosticCommand {
+        fn descriptor(&self) -> &'static ActionDescriptor {
+            descriptor(ActionId::AdjustScrubIops)
+        }
+
         fn action_name(&self) -> &str {
             "CustomDiagnostic"
         }
 
-        fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-            MaintenanceCheck::Node("node-2")
+        fn target_node(&self) -> Option<&str> {
+            Some("node-2")
         }
 
         fn execute(&self, _ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -713,11 +743,12 @@ fn maintenance_conflict_detects_draining_and_ocp_custom_command_dispatches() {
     }
 
     let ctrl = FakeControllerOps::ok(snap);
-    let ctx = CommandContext::new(Some(&ctrl), TIER1_DEFAULT_ACTOR);
+    let native_exec = ExecutionContext::system_native();
+    let ctx = CommandContext::new(Some(&ctrl), &native_exec);
     let blocked = dispatch_command(&CustomDiagnosticCommand, &ctx).unwrap_err();
     assert!(blocked.contains("suppressed by controller in_flight_maintenance"));
 
-    let sa_ctx = CommandContext::new(None, TIER1_DEFAULT_ACTOR);
+    let sa_ctx = CommandContext::new(None, &native_exec);
     let ok = dispatch_command(&CustomDiagnosticCommand, &sa_ctx).unwrap();
     assert_eq!(ok["custom"], true);
 }
@@ -732,16 +763,138 @@ fn a25_change_erasure_policy_requires_and_records_audited_actor_and_reason() {
         reason: "compliance policy".to_owned(),
     };
 
-    let empty_ctx = CommandContext::new(Some(&ctrl), "   ");
+    let empty_exec = ExecutionContext::new("   ", "   ", "compliance policy");
+    let empty_ctx = CommandContext::new(Some(&ctrl), &empty_exec);
     let err = dispatch_tier2_action(&action, &empty_ctx).unwrap_err();
     assert!(err.contains("non-empty audited actor"));
     assert!(ctrl.policies().is_empty());
 
-    let ctx = CommandContext::new(Some(&ctrl), "human:alice");
+    let alice_exec = ExecutionContext::new("human:alice", "human:alice", "compliance policy");
+    let ctx = CommandContext::new(Some(&ctrl), &alice_exec);
     let out = dispatch_tier2_action(&action, &ctx).unwrap();
     assert_eq!(out["executed"], true);
     assert_eq!(out["actor"], "human:alice");
     assert_eq!(out["on_behalf_of"], "human:alice");
     assert_eq!(out["reason"], "compliance policy");
     assert_eq!(ctrl.policies().len(), 1);
+}
+
+#[test]
+fn a102_controller_execution_enforces_descriptor_maintenance_guard_and_fails_closed() {
+    let (mut snap, gid) = sample_snapshot(vec![MaintenanceKind::Scrub]);
+    let ctrl = FakeControllerOps::ok(snap.clone());
+    let exec = ExecutionContext::new("human:alice", "human:alice", "op");
+    let ctx = CommandContext::new(Some(&ctrl), &exec);
+
+    // Guarded Tier-1 and Tier-2 actions are blocked by active maintenance on their scope.
+    let guarded_t1 = [
+        Tier1Action::AdjustScrubIops {
+            node_id: "node-1".to_owned(),
+            iops_limit: 500,
+        },
+        Tier1Action::SetRebalanceThrottle {
+            target: "node-1".to_owned(),
+            mbps: 100,
+        },
+        Tier1Action::PromoteHealthyStandby {
+            group_id: gid.to_hex(),
+            standby_replica_id: "node-2".to_owned(),
+        },
+    ];
+    for act in &guarded_t1 {
+        assert!(act.requires_maintenance_guard());
+        let err = dispatch_tier1_action(act, &ctx).unwrap_err();
+        assert!(
+            err.contains("suppressed by controller in_flight_maintenance"),
+            "expected maintenance block for {}, got {err}",
+            act.name()
+        );
+    }
+
+    let guarded_t2 = [
+        Tier2Action::DecommissionNode {
+            node_id: "node-1".to_owned(),
+            reason: "r".to_owned(),
+        },
+        Tier2Action::ForceFailover {
+            group_id: gid.to_hex(),
+            target_replica_id: "node-2".to_owned(),
+            reason: "r".to_owned(),
+        },
+        Tier2Action::DrainRack {
+            rack_id: "rack-a".to_owned(),
+            reason: "r".to_owned(),
+        },
+        Tier2Action::ChangeErasurePolicy {
+            target: "bucket/a".to_owned(),
+            policy: "rs(4,2)".to_owned(),
+            reason: "r".to_owned(),
+        },
+    ];
+    for act in &guarded_t2 {
+        assert!(act.requires_maintenance_guard());
+        let err = dispatch_tier2_action(act, &ctx).unwrap_err();
+        assert!(
+            err.contains("suppressed by controller in_flight_maintenance"),
+            "expected maintenance block for {}, got {err}",
+            act.name()
+        );
+    }
+
+    // Exempt actions execute cleanly even while maintenance is active on node-1.
+    for act in [
+        Tier1Action::AcknowledgeResolvedAlert {
+            incident_id: "inc-1".to_owned(),
+            reason: "ok".to_owned(),
+        },
+        Tier1Action::SealWormSnapshot {
+            scope: "bucket/prod".to_owned(),
+            snapshot_id: "snap-1".to_owned(),
+            base_generation: 5,
+            retain_secs: 600,
+            principal_id: "user-x".to_owned(),
+            reason: "rw".to_owned(),
+        },
+        Tier1Action::QuarantinePrincipal {
+            principal_id: "user-x".to_owned(),
+            incident_id: "inc-1".to_owned(),
+            worm_lock_id: None,
+            reason: "rw".to_owned(),
+        },
+    ] {
+        assert!(!act.requires_maintenance_guard());
+        assert!(
+            dispatch_tier1_action(&act, &ctx).is_ok(),
+            "exempt Tier-1 action {} must bypass maintenance",
+            act.name()
+        );
+    }
+    let restore = Tier2Action::RestoreWormSnapshot {
+        lock_id: "lock-1".to_owned(),
+        target_scope: "bucket/prod".to_owned(),
+        target_generation: 2,
+        reason: "recover".to_owned(),
+    };
+    assert!(!restore.requires_maintenance_guard());
+    assert!(dispatch_tier2_action(&restore, &ctx).is_ok());
+
+    // Guarded actions fail closed if cluster_snapshot() RPC errors (never fail-open).
+    let mut err_ctrl = FakeControllerOps::ok(snap.split_off_unused());
+    err_ctrl.snapshot = Err("controller timeout".to_owned());
+    let err_ctx = CommandContext::new(Some(&err_ctrl), &exec);
+    let snap_err = dispatch_tier2_action(&guarded_t2[0], &err_ctx).unwrap_err();
+    assert!(
+        snap_err.contains("maintenance conflict check failed (fail-closed)"),
+        "expected fail-closed snapshot error, got {snap_err}"
+    );
+}
+
+trait SnapTestExt {
+    fn split_off_unused(&mut self) -> ClusterSnapshot;
+}
+
+impl SnapTestExt for ClusterSnapshot {
+    fn split_off_unused(&mut self) -> ClusterSnapshot {
+        self.clone()
+    }
 }

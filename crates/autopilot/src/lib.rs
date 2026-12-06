@@ -54,14 +54,16 @@ pub use persistence::{
     PersistedEngineState,
 };
 pub use playbooks::{
-    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,
+    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook, ExecutionContext,
     MAX_EVIDENCE_VALUE_BYTES, MAX_PREFLIGHT_ITEMS, PlaybookKind, PlaybookStep,
     collect_preflight_evidence,
 };
 pub use policy::{
-    ActionTier, ApprovalCardStatus, FunctionSchema, HumanApprovalCard, MAX_REBALANCE_MBPS,
-    MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, PolicyDecision, PolicyGate, Tier0Tool,
-    Tier1Action, Tier2Action, ToolDefinition, ToolRegistry,
+    ACTION_DESCRIPTORS, ActionDescriptor, ActionId, ActionTier, ApprovalCardStatus,
+    BackendDispatchKind, FunctionSchema, HumanApprovalCard, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS,
+    MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, MaintenanceScopeKind, PolicyDecision, PolicyGate,
+    Tier0Tool, Tier1Action, Tier2Action, ToolDefinition, ToolRegistry, check_maintenance_gate,
+    descriptor, lookup_descriptor_by_normalized,
 };
 pub use provider::{
     ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier,

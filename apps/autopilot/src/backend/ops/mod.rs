@@ -9,7 +9,10 @@ mod tier2_commands;
 use super::shield::{
     quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
 };
-use autopilot::{Tier1Action, Tier2Action};
+use autopilot::{
+    ActionDescriptor, ExecutionContext, MaintenanceScopeKind, Tier1Action, Tier2Action,
+    check_maintenance_gate,
+};
 use contracts::controller::{
     AdminOpKind, AdminOpReply, AdminOpRequest, ClusterSnapshot, PlacementPolicyRecord,
 };
@@ -17,26 +20,25 @@ use transport::ControllerClient;
 
 pub(crate) use promote::find_maintenance_conflict;
 
-const TIER1_DEFAULT_ACTOR: &str = "decision-ai:native";
-
 /// Execute a Tier-1 autonomous action via its registered [`ActionCommand`] handler.
 pub(crate) fn execute_tier1_blocking(
     controller: Option<&ControllerClient>,
     action: &Tier1Action,
+    exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
     let port = controller.map(|c| c as &dyn ControllerOpsPort);
-    let ctx = CommandContext::new(port, TIER1_DEFAULT_ACTOR);
+    let ctx = CommandContext::new(port, exec_ctx);
     tier1_commands::dispatch_tier1_action(action, &ctx)
 }
 
 /// Execute an approved Tier-2 action via its registered [`ActionCommand`] handler.
 pub(crate) fn execute_tier2_blocking(
     controller: Option<&ControllerClient>,
-    actor: &str,
     action: &Tier2Action,
+    exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
     let port = controller.map(|c| c as &dyn ControllerOpsPort);
-    let ctx = CommandContext::new(port, actor);
+    let ctx = CommandContext::new(port, exec_ctx);
     tier2_commands::dispatch_tier2_action(action, &ctx)
 }
 
@@ -48,9 +50,21 @@ pub(super) trait ControllerOpsPort: Sync {
         &self,
         record: &PlacementPolicyRecord,
     ) -> Result<PlacementPolicyRecord, String>;
-    fn seal_worm_snapshot(&self, action: &Tier1Action) -> Result<serde_json::Value, String>;
-    fn quarantine_principal(&self, action: &Tier1Action) -> Result<serde_json::Value, String>;
-    fn restore_worm_snapshot(&self, action: &Tier2Action) -> Result<serde_json::Value, String>;
+    fn seal_worm_snapshot(
+        &self,
+        action: &Tier1Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String>;
+    fn quarantine_principal(
+        &self,
+        action: &Tier1Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String>;
+    fn restore_worm_snapshot(
+        &self,
+        action: &Tier2Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String>;
 }
 
 impl ControllerOpsPort for ControllerClient {
@@ -69,16 +83,28 @@ impl ControllerOpsPort for ControllerClient {
         ControllerClient::upsert_placement_policy(self, record).map_err(|e| e.to_string())
     }
 
-    fn seal_worm_snapshot(&self, action: &Tier1Action) -> Result<serde_json::Value, String> {
-        seal_worm_snapshot_blocking(Some(self), action)
+    fn seal_worm_snapshot(
+        &self,
+        action: &Tier1Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
+        seal_worm_snapshot_blocking(Some(self), action, exec_ctx)
     }
 
-    fn quarantine_principal(&self, action: &Tier1Action) -> Result<serde_json::Value, String> {
-        quarantine_principal_blocking(Some(self), action)
+    fn quarantine_principal(
+        &self,
+        action: &Tier1Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
+        quarantine_principal_blocking(Some(self), action, exec_ctx)
     }
 
-    fn restore_worm_snapshot(&self, action: &Tier2Action) -> Result<serde_json::Value, String> {
-        restore_worm_snapshot_blocking(Some(self), action)
+    fn restore_worm_snapshot(
+        &self,
+        action: &Tier2Action,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<serde_json::Value, String> {
+        restore_worm_snapshot_blocking(Some(self), action, exec_ctx)
     }
 }
 
@@ -93,12 +119,18 @@ pub(super) enum MaintenanceCheck<'a> {
 /// Shared execution context passed to every [`ActionCommand`] handler.
 pub(super) struct CommandContext<'a> {
     controller: Option<&'a dyn ControllerOpsPort>,
-    actor: &'a str,
+    exec_ctx: &'a ExecutionContext,
 }
 
 impl<'a> CommandContext<'a> {
-    pub(super) const fn new(controller: Option<&'a dyn ControllerOpsPort>, actor: &'a str) -> Self {
-        Self { controller, actor }
+    pub(super) const fn new(
+        controller: Option<&'a dyn ControllerOpsPort>,
+        exec_ctx: &'a ExecutionContext,
+    ) -> Self {
+        Self {
+            controller,
+            exec_ctx,
+        }
     }
 
     pub(super) const fn controller(&self) -> Option<&'a dyn ControllerOpsPort> {
@@ -114,8 +146,16 @@ impl<'a> CommandContext<'a> {
         })
     }
 
-    pub(super) const fn actor(&self) -> &'a str {
-        self.actor
+    pub(super) const fn exec_ctx(&self) -> &'a ExecutionContext {
+        self.exec_ctx
+    }
+
+    pub(super) fn actor(&self) -> &str {
+        self.exec_ctx.actor.as_str()
+    }
+
+    pub(super) fn on_behalf_of(&self) -> &str {
+        self.exec_ctx.on_behalf_of.as_str()
     }
 
     /// Submit a controller `AdminOpRequest` and fail explicitly when `reply.ok` is false.
@@ -127,7 +167,7 @@ impl<'a> CommandContext<'a> {
         op: AdminOpKind,
     ) -> Result<AdminOpReply, String> {
         let req = AdminOpRequest {
-            on_behalf_of: self.actor.to_owned(),
+            on_behalf_of: self.exec_ctx.on_behalf_of.clone(),
             confirmation_digest,
             op,
         };
@@ -141,10 +181,28 @@ impl<'a> CommandContext<'a> {
 
 /// Open/Closed command interface for individual Tier-1 and Tier-2 operational actions.
 pub(super) trait ActionCommand {
-    fn action_name(&self) -> &str;
+    fn descriptor(&self) -> &'static ActionDescriptor;
+
+    fn action_name(&self) -> &str {
+        self.descriptor().wire_name
+    }
+
+    fn target_node(&self) -> Option<&str> {
+        None
+    }
 
     fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::None
+        let desc = self.descriptor();
+        if !desc.requires_maintenance_guard {
+            return MaintenanceCheck::None;
+        }
+        match desc.maintenance_scope {
+            MaintenanceScopeKind::None => MaintenanceCheck::None,
+            MaintenanceScopeKind::ClusterWide => MaintenanceCheck::ClusterWide,
+            MaintenanceScopeKind::TargetNode => self
+                .target_node()
+                .map_or(MaintenanceCheck::ClusterWide, MaintenanceCheck::Node),
+        }
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String>;
@@ -155,14 +213,24 @@ pub(super) fn dispatch_command<C: ActionCommand + ?Sized>(
     cmd: &C,
     ctx: &CommandContext<'_>,
 ) -> Result<serde_json::Value, String> {
-    check_maintenance_conflict(cmd.maintenance_scope(), ctx)?;
+    check_maintenance_conflict(
+        cmd.descriptor(),
+        cmd.action_name(),
+        cmd.maintenance_scope(),
+        ctx,
+    )?;
     cmd.execute(ctx)
 }
 
 fn check_maintenance_conflict(
+    desc: &ActionDescriptor,
+    action_name: &str,
     scope: MaintenanceCheck<'_>,
     ctx: &CommandContext<'_>,
 ) -> Result<(), String> {
+    if !desc.requires_maintenance_guard {
+        return Ok(());
+    }
     let target_node = match scope {
         MaintenanceCheck::None => return Ok(()),
         MaintenanceCheck::ClusterWide => None,
@@ -171,9 +239,15 @@ fn check_maintenance_conflict(
     let Some(ctrl) = ctx.controller() else {
         return Ok(());
     };
-    if let Ok(snap) = ctrl.cluster_snapshot()
-        && let Some(conflict) = find_maintenance_conflict(&snap, target_node)
-    {
+    let snap = ctrl
+        .cluster_snapshot()
+        .map_err(|e| format!("maintenance conflict check failed (fail-closed): {e}"))?;
+    if let Some(conflict) = find_maintenance_conflict(&snap, target_node) {
+        if let Err(reason) = check_maintenance_gate(desc, action_name, true) {
+            return Err(format!(
+                "suppressed by controller in_flight_maintenance: {conflict} ({reason})"
+            ));
+        }
         return Err(format!(
             "suppressed by controller in_flight_maintenance: {conflict}"
         ));

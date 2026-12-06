@@ -1,12 +1,13 @@
 //! Ransomware Shield Tier-1/Tier-2 blocking executors over `transport::ControllerClient`.
 
-use autopilot::{Tier1Action, Tier2Action};
+use autopilot::{ExecutionContext, Tier1Action, Tier2Action};
 use contracts::security_shield::{QuarantineTarget, WormLockTarget};
 use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
 
 pub(crate) fn seal_worm_snapshot_blocking(
     controller: Option<&ControllerClient>,
     action: &Tier1Action,
+    exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
     let Tier1Action::SealWormSnapshot {
         scope,
@@ -37,7 +38,7 @@ pub(crate) fn seal_worm_snapshot_blocking(
         retain_secs: *retain_secs,
         sealed_at_ms: None,
         retain_until_ms: None,
-        sealed_by: Some("native-decision-engine".to_owned()),
+        sealed_by: Some(exec_ctx.actor.clone()),
     };
     let record = ctrl.shield_seal_worm(&req).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
@@ -50,6 +51,7 @@ pub(crate) fn seal_worm_snapshot_blocking(
 pub(crate) fn quarantine_principal_blocking(
     controller: Option<&ControllerClient>,
     action: &Tier1Action,
+    exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
     let Tier1Action::QuarantinePrincipal {
         principal_id,
@@ -72,7 +74,7 @@ pub(crate) fn quarantine_principal_blocking(
             worm_lock_id: worm_lock_id.clone(),
         },
         incident_id: Some(incident_id.clone()),
-        quarantined_by: Some("native-decision-engine".to_owned()),
+        quarantined_by: Some(exec_ctx.actor.clone()),
     };
     let record = ctrl.shield_quarantine(&req).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
@@ -85,6 +87,7 @@ pub(crate) fn quarantine_principal_blocking(
 pub(crate) fn restore_worm_snapshot_blocking(
     controller: Option<&ControllerClient>,
     action: &Tier2Action,
+    _exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
     let Tier2Action::RestoreWormSnapshot {
         lock_id,

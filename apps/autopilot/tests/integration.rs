@@ -697,7 +697,11 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
         ControllerBackend::new(Some(ctrl_cli)),
         ControllerBackend::new(None),
     );
-    be.set_active_actor("decision-ai:openrouter:anthropic/claude-sonnet-4");
+    let exec_ctx = autopilot::ExecutionContext::new(
+        "decision-ai:openrouter:anthropic/claude-sonnet-4",
+        "decision-ai:openrouter:anthropic/claude-sonnet-4",
+        "integration test",
+    );
     for act in [
         Tier1Action::AdjustScrubIops {
             node_id: "node-01".into(),
@@ -713,9 +717,9 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
         },
     ] {
         assert!(
-            be.execute_tier1(&act).await.unwrap()["applied"] == true
+            be.execute_tier1(&act, &exec_ctx).await.unwrap()["applied"] == true
                 && sa
-                    .execute_tier1(&act)
+                    .execute_tier1(&act, &exec_ctx)
                     .await
                     .unwrap_err()
                     .contains("controller endpoint not configured")
@@ -733,19 +737,22 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
         },
     ] {
         assert!(
-            be.execute_tier2_approved(&act).await.unwrap()["executed"] == true
+            be.execute_tier2_approved(&act, &exec_ctx).await.unwrap()["executed"] == true
                 && sa
-                    .execute_tier2_approved(&act)
+                    .execute_tier2_approved(&act, &exec_ctx)
                     .await
                     .unwrap_err()
                     .contains("controller endpoint not configured")
         );
     }
     assert!(
-        be.execute_tier2_approved(&Tier2Action::UpgradeCommit {
-            target_version: "2.0.0".into(),
-            reason: "t".into(),
-        })
+        be.execute_tier2_approved(
+            &Tier2Action::UpgradeCommit {
+                target_version: "2.0.0".into(),
+                reason: "t".into(),
+            },
+            &exec_ctx,
+        )
         .await
         .unwrap_err()
         .contains("is not supported for automated controller execution")
@@ -1667,5 +1674,81 @@ async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_sp
     .await;
 
     rep2.shutdown().await?;
+    ctrl_srv.shutdown()
+}
+
+#[tokio::test]
+async fn a69_concurrent_executions_with_explicit_execution_context_never_bleed_actors() -> Result<()>
+{
+    let (_, _, ctrl_cli, ctrl_srv, st) = start_mock_controller(false);
+    let shared_backend = Arc::new(ControllerBackend::new(Some(ctrl_cli)));
+
+    let alice_ctx = autopilot::ExecutionContext::new("human:alice", "human:alice", "alice-op");
+    let bob_ctx = autopilot::ExecutionContext::new("human:bob", "human:bob", "bob-op");
+
+    let b_alice = Arc::clone(&shared_backend);
+    let b_bob = Arc::clone(&shared_backend);
+
+    let task_alice = tokio::spawn(async move {
+        for i in 0..10u32 {
+            let act = Tier1Action::AdjustScrubIops {
+                node_id: "node-01".to_owned(),
+                iops_limit: 500 + i,
+            };
+            let res = b_alice.execute_tier1(&act, &alice_ctx).await.unwrap();
+            assert_eq!(res["applied"], true);
+        }
+        let t2 = Tier2Action::DecommissionNode {
+            node_id: "node-01".to_owned(),
+            reason: "alice-drain".to_owned(),
+        };
+        let res2 = b_alice
+            .execute_tier2_approved(&t2, &alice_ctx)
+            .await
+            .unwrap();
+        assert_eq!(res2["actor"], "human:alice");
+    });
+
+    let task_bob = tokio::spawn(async move {
+        for i in 0..10u32 {
+            let act = Tier1Action::SetRebalanceThrottle {
+                target: "node-02".to_owned(),
+                mbps: 100 + i,
+            };
+            let res = b_bob.execute_tier1(&act, &bob_ctx).await.unwrap();
+            assert_eq!(res["applied"], true);
+        }
+        let t2 = Tier2Action::DrainRack {
+            rack_id: "rack-b".to_owned(),
+            reason: "bob-drain".to_owned(),
+        };
+        let res2 = b_bob.execute_tier2_approved(&t2, &bob_ctx).await.unwrap();
+        assert_eq!(res2["actor"], "human:bob");
+    });
+
+    let (r_a, r_b) = tokio::join!(task_alice, task_bob);
+    r_a.unwrap();
+    r_b.unwrap();
+
+    let ops = st.s.lock().unwrap().admin_ops.clone();
+    assert_eq!(ops.len(), 22);
+    for op in &ops {
+        match &op.op {
+            AdminOpKind::AdjustScrubIops { target_node_id, .. }
+            | AdminOpKind::SetNodeState { target_node_id, .. } => {
+                assert_eq!(target_node_id, "node-01");
+                assert_eq!(op.on_behalf_of, "human:alice");
+            }
+            AdminOpKind::SetRebalanceThrottle { target, .. } => {
+                assert_eq!(target, "node-02");
+                assert_eq!(op.on_behalf_of, "human:bob");
+            }
+            AdminOpKind::DrainRack { rack_id, .. } => {
+                assert_eq!(rack_id, "rack-b");
+                assert_eq!(op.on_behalf_of, "human:bob");
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
     ctrl_srv.shutdown()
 }

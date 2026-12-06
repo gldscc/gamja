@@ -2,7 +2,6 @@
 
 use super::{
     IssueTier2CardOutcome, build_evidence_summary, default_compensatory_rollback,
-    format_tier1_action, format_tier2_action, tier1_args_json, tier2_args_json,
     verify_and_maybe_rollback,
 };
 use crate::{
@@ -11,30 +10,19 @@ use crate::{
         rules::Tier2Template,
         types::{PrescriptionStatus, RuleEvalContext, RuleExecOutcome, VerificationOutcome},
     },
-    playbooks::ClusterBackend,
+    playbooks::ExecutionContext,
     policy::{
         ActionTier, ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate, Tier1Action,
         Tier2Action,
     },
 };
 
-pub(in crate::decision) async fn dispatch_tier1_backend(
-    backend: &dyn ClusterBackend,
-    action: &Tier1Action,
-) -> Result<serde_json::Value, String> {
-    match action {
-        Tier1Action::SealWormSnapshot { .. } => backend.seal_worm_snapshot(action).await,
-        Tier1Action::QuarantinePrincipal { .. } => backend.quarantine_principal(action).await,
-        _ => backend.execute_tier1(action).await,
-    }
-}
-
 pub(in crate::decision) async fn issue_tier2_card(
     ctx: &mut RuleEvalContext<'_>,
     t2: &Tier2Action,
 ) -> IssueTier2CardOutcome {
-    let t2_args = tier2_args_json(t2);
-    match PolicyGate::evaluate(t2.name(), &t2_args, false) {
+    let t2_args = t2.to_args_json();
+    match PolicyGate::evaluate(t2.name(), &t2_args, ctx.maintenance_active) {
         PolicyDecision::RequiresHumanApproval {
             action: gated,
             blast_radius,
@@ -82,6 +70,22 @@ pub(in crate::decision) async fn issue_tier2_card(
                 approval_card_id: Some(card_id),
                 dossier: Some(dossier),
                 audit_seq: Some(audit_seq),
+                suppressed_by_maintenance: false,
+            }
+        }
+        PolicyDecision::SuppressedByMaintenance { action_name, .. } => {
+            let audit_seq = ctx.append_audit(
+                ActionTier::Tier2HumanApprovalRequired,
+                action_name,
+                "suppressed_maintenance",
+            );
+            IssueTier2CardOutcome {
+                status: PrescriptionStatus::SuppressedByMaintenance,
+                blocked_card: None,
+                approval_card_id: None,
+                dossier: None,
+                audit_seq: Some(audit_seq),
+                suppressed_by_maintenance: true,
             }
         }
         PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
@@ -96,6 +100,7 @@ pub(in crate::decision) async fn issue_tier2_card(
                 approval_card_id: None,
                 dossier: None,
                 audit_seq: Some(audit_seq),
+                suppressed_by_maintenance: false,
             }
         }
         _ => IssueTier2CardOutcome {
@@ -104,6 +109,7 @@ pub(in crate::decision) async fn issue_tier2_card(
             approval_card_id: None,
             dossier: None,
             audit_seq: None,
+            suppressed_by_maintenance: false,
         },
     }
 }
@@ -120,6 +126,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
     let mut executed_tier1 = Vec::new();
     let mut verification = None;
     let mut audit_seq = None;
+    let exec_ctx = ExecutionContext::new(ctx.actor, ctx.actor, "autonomous tier-1 remediation");
 
     for tpl in tier1_templates {
         let mut t1 = tpl.materialize(ctx.features, ctx.incident_id);
@@ -128,11 +135,11 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         {
             *worm_lock_id = Some(lock_id.clone());
         }
-        rec_parts.push(format_tier1_action(&t1));
-        let args = tier1_args_json(&t1);
+        rec_parts.push(t1.format_summary());
+        let args = t1.to_args_json();
         match PolicyGate::evaluate(t1.name(), &args, ctx.maintenance_active) {
             PolicyDecision::ExecuteTier1(gated) => {
-                match dispatch_tier1_backend(ctx.backend, &gated).await {
+                match gated.dispatch_backend(ctx.backend, &exec_ctx).await {
                     Ok(val) => {
                         if let Tier1Action::SealWormSnapshot { .. } = &gated {
                             sealed_lock_id = val
@@ -147,7 +154,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
                             gated.name(),
                             "executed",
                         ));
-                        if verify_after_exec {
+                        if verify_after_exec && gated.descriptor().supports_post_verification {
                             let rb = default_compensatory_rollback(&gated);
                             let (st, ver, seq) =
                                 verify_and_maybe_rollback(ctx, &gated, rb.as_ref()).await;
@@ -186,7 +193,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
     if let Tier2Action::RestoreWormSnapshot { lock_id, .. } = &mut t2 {
         *lock_id = sealed_lock_id.unwrap_or_else(|| format!("worm-{}", ctx.incident_id));
     }
-    rec_parts.push(format_tier2_action(&t2));
+    rec_parts.push(t2.format_summary());
     let rollback_hint = ctx.rollback_hint_or(|| t2.rollback_hint());
 
     let card_outcome = issue_tier2_card(ctx, &t2).await;
@@ -209,6 +216,6 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         dossier: card_outcome.dossier,
         verification: verification.or(Some(VerificationOutcome::NotRequired)),
         audit_seq,
-        suppressed_by_maintenance: false,
+        suppressed_by_maintenance: card_outcome.suppressed_by_maintenance,
     }
 }

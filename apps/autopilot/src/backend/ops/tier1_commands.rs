@@ -1,10 +1,10 @@
 //! Per-action Tier-1 [`ActionCommand`] implementations and dispatcher.
 
 use super::{
-    ActionCommand, CommandContext, MaintenanceCheck, dispatch_command,
-    promote::resolve_promote_term_request, tier1_applied_response,
+    ActionCommand, CommandContext, dispatch_command, promote::resolve_promote_term_request,
+    tier1_applied_response,
 };
-use autopilot::Tier1Action;
+use autopilot::{ActionDescriptor, ActionId, Tier1Action, descriptor};
 use contracts::controller::AdminOpKind;
 
 /// Resolve a [`Tier1Action`] to its dedicated [`ActionCommand`] and execute through the shared pipeline.
@@ -65,12 +65,12 @@ struct AdjustScrubIopsCommand<'a> {
 }
 
 impl ActionCommand for AdjustScrubIopsCommand<'_> {
-    fn action_name(&self) -> &str {
-        "AdjustScrubIops"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::AdjustScrubIops)
     }
 
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::Node(self.node_id)
+    fn target_node(&self) -> Option<&str> {
+        Some(self.node_id)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -98,12 +98,12 @@ struct SetRebalanceThrottleCommand<'a> {
 }
 
 impl ActionCommand for SetRebalanceThrottleCommand<'_> {
-    fn action_name(&self) -> &str {
-        "SetRebalanceThrottle"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::SetRebalanceThrottle)
     }
 
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::Node(self.target)
+    fn target_node(&self) -> Option<&str> {
+        Some(self.target)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -128,12 +128,8 @@ struct PromoteHealthyStandbyCommand<'a> {
 }
 
 impl ActionCommand for PromoteHealthyStandbyCommand<'_> {
-    fn action_name(&self) -> &str {
-        "PromoteHealthyStandby"
-    }
-
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::ClusterWide
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::PromoteHealthyStandby)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -165,8 +161,8 @@ struct AcknowledgeResolvedAlertCommand<'a> {
 }
 
 impl ActionCommand for AcknowledgeResolvedAlertCommand<'_> {
-    fn action_name(&self) -> &str {
-        "AcknowledgeResolvedAlert"
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::AcknowledgeResolvedAlert)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
@@ -184,17 +180,13 @@ struct SealWormSnapshotCommand<'a> {
 }
 
 impl ActionCommand for SealWormSnapshotCommand<'_> {
-    fn action_name(&self) -> &str {
-        "SealWormSnapshot"
-    }
-
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::ClusterWide
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::SealWormSnapshot)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
         let ctrl = ctx.require_controller(self.action_name())?;
-        ctrl.seal_worm_snapshot(self.action)
+        ctrl.seal_worm_snapshot(self.action, ctx.exec_ctx())
     }
 }
 
@@ -203,16 +195,12 @@ struct QuarantinePrincipalCommand<'a> {
 }
 
 impl ActionCommand for QuarantinePrincipalCommand<'_> {
-    fn action_name(&self) -> &str {
-        "QuarantinePrincipal"
-    }
-
-    fn maintenance_scope(&self) -> MaintenanceCheck<'_> {
-        MaintenanceCheck::ClusterWide
+    fn descriptor(&self) -> &'static ActionDescriptor {
+        descriptor(ActionId::QuarantinePrincipal)
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
         let ctrl = ctx.require_controller(self.action_name())?;
-        ctrl.quarantine_principal(self.action)
+        ctrl.quarantine_principal(self.action, ctx.exec_ctx())
     }
 }

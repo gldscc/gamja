@@ -7,7 +7,8 @@ use super::{
 use crate::{
     audit::AuditLog,
     persistence::PersistedEngineState,
-    policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard},
+    playbooks::ExecutionContext,
+    policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, check_maintenance_gate},
 };
 
 struct CardDecisionParams<'a> {
@@ -115,6 +116,24 @@ impl AutopilotEngine {
         let idx = self.find_pending_card(params.card_id)?;
         let action = self.cards[idx].action.clone();
         let action_name = self.cards[idx].action_name.clone();
+        let maint_conflict = self.maintenance.has_conflict_for_action(
+            action.descriptor().maintenance_scope,
+            action.target_id(),
+            params.now_ms,
+        );
+        if let Err(reason) =
+            check_maintenance_gate(action.descriptor(), &action_name, maint_conflict)
+        {
+            self.append_card_audit(
+                params.now_ms,
+                params.audit_actor,
+                &action_name,
+                "suppressed_maintenance",
+                Some(reason.clone()),
+            );
+            let _ = self.persist_engine_state();
+            return Err(AutopilotError::Backend(reason));
+        }
         if !self.backend.is_configured() {
             return Err(AutopilotError::Backend(format!(
                 "controller endpoint not configured: cannot execute {action_name}"
@@ -162,12 +181,10 @@ impl AutopilotEngine {
             return Err(AutopilotError::Backend(err));
         }
 
-        let rpc_res = match &action {
-            crate::policy::Tier2Action::RestoreWormSnapshot { .. } => {
-                self.backend.restore_worm_snapshot(&action).await
-            }
-            _ => self.backend.execute_tier2_approved(&action).await,
-        };
+        let exec_ctx = ExecutionContext::new(params.audit_actor, params.audit_actor, params.reason);
+        let rpc_res = action
+            .dispatch_backend(self.backend.as_ref(), &exec_ctx)
+            .await;
 
         let result = match rpc_res {
             Ok(val) => val,

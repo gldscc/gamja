@@ -12,54 +12,28 @@ use self::{
     },
 };
 use autopilot::{
-    BoxFuture, ClusterBackend, MaintenanceConflictGuard, Tier0Tool, Tier1Action, Tier2Action,
+    BoxFuture, ClusterBackend, ExecutionContext, MaintenanceConflictGuard, Tier0Tool, Tier1Action,
+    Tier2Action,
 };
-use parking_lot::RwLock;
-use std::sync::Arc;
 use transport::ControllerClient;
-
-const DEFAULT_DECISION_AI_ACTOR: &str = "decision-ai:autopilot";
 
 /// Narrow metadata-only + gated operational backend adapter over `ControllerClient`.
 ///
 /// - Zero object/table/block data-body read methods exist.
 /// - Checks `in_flight_maintenance` before suggesting or applying autonomous remediations.
-/// - Executes Tier-1 safe actions and Decision AI / human-approved Tier-2 actions cleanly.
-#[derive(Clone)]
+/// - Propagates explicit immutable [`ExecutionContext`] per call with zero ambient mutable actor state.
+#[derive(Clone, Default)]
 pub struct ControllerBackend {
     controller: Option<ControllerClient>,
-    active_actor: Arc<RwLock<String>>,
-}
-
-impl Default for ControllerBackend {
-    fn default() -> Self {
-        Self::new(None)
-    }
 }
 
 impl ControllerBackend {
     pub fn new(controller: Option<ControllerClient>) -> Self {
-        Self {
-            controller,
-            active_actor: Arc::new(RwLock::new(DEFAULT_DECISION_AI_ACTOR.to_owned())),
-        }
+        Self { controller }
     }
 
     pub fn controller(&self) -> Option<&ControllerClient> {
         self.controller.as_ref()
-    }
-
-    /// Set the active execution actor propagated into `AdminOpRequest.on_behalf_of` for Tier-2 RPCs.
-    pub fn set_active_actor(&self, actor: impl Into<String>) {
-        let next = actor.into();
-        let trimmed = next.trim();
-        if !trimmed.is_empty() {
-            *self.active_actor.write() = trimmed.to_owned();
-        }
-    }
-
-    pub fn active_actor(&self) -> String {
-        self.active_actor.read().clone()
     }
 
     /// Capture scrubbed-ready cluster metadata snapshot (plus active `in_flight_maintenance` summary).
@@ -119,49 +93,60 @@ impl ClusterBackend for ControllerBackend {
     fn execute_tier1<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         let action = action.clone();
-        self.run_blocking("tier1", move |ctrl| execute_tier1_blocking(ctrl, &action))
+        let exec_ctx = exec_ctx.clone();
+        self.run_blocking("tier1", move |ctrl| {
+            execute_tier1_blocking(ctrl, &action, &exec_ctx)
+        })
     }
 
     fn execute_tier2_approved<'a>(
         &'a self,
         action: &'a Tier2Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-        let actor = self.active_actor();
+        let exec_ctx = exec_ctx.clone();
         let action = action.clone();
         self.run_blocking("tier2", move |ctrl| {
-            execute_tier2_blocking(ctrl, &actor, &action)
+            execute_tier2_blocking(ctrl, &action, &exec_ctx)
         })
     }
 
     fn seal_worm_snapshot<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         let action = action.clone();
+        let exec_ctx = exec_ctx.clone();
         self.run_blocking("seal_worm_snapshot", move |ctrl| {
-            seal_worm_snapshot_blocking(ctrl, &action)
+            seal_worm_snapshot_blocking(ctrl, &action, &exec_ctx)
         })
     }
 
     fn quarantine_principal<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         let action = action.clone();
+        let exec_ctx = exec_ctx.clone();
         self.run_blocking("quarantine_principal", move |ctrl| {
-            quarantine_principal_blocking(ctrl, &action)
+            quarantine_principal_blocking(ctrl, &action, &exec_ctx)
         })
     }
 
     fn restore_worm_snapshot<'a>(
         &'a self,
         action: &'a Tier2Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         let action = action.clone();
+        let exec_ctx = exec_ctx.clone();
         self.run_blocking("restore_worm_snapshot", move |ctrl| {
-            restore_worm_snapshot_blocking(ctrl, &action)
+            restore_worm_snapshot_blocking(ctrl, &action, &exec_ctx)
         })
     }
 }

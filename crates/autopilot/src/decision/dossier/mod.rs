@@ -248,12 +248,14 @@ mod tests {
         fn execute_tier1<'a>(
             &'a self,
             _: &'a crate::policy::Tier1Action,
+            _: &'a crate::playbooks::ExecutionContext,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
             Box::pin(async { Ok(json!({})) })
         }
         fn execute_tier2_approved<'a>(
             &'a self,
             _: &'a Tier2Action,
+            _: &'a crate::playbooks::ExecutionContext,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
             Box::pin(async { Ok(json!({})) })
         }

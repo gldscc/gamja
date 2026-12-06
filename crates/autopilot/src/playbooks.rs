@@ -18,6 +18,39 @@ pub const MAX_EVIDENCE_VALUE_BYTES: usize = 2048;
 /// Convenience boxed future alias avoiding external `async-trait` dependency.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Explicit immutable execution identity and audit context passed per backend call (A69).
+///
+/// Eliminates mutable ambient actor state so concurrent operator or Decision AI executions
+/// can never cross-contaminate actor identities across backend RPCs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionContext {
+    pub actor: String,
+    pub on_behalf_of: String,
+    pub reason: String,
+}
+
+impl ExecutionContext {
+    pub fn new(
+        actor: impl Into<String>,
+        on_behalf_of: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            actor: actor.into(),
+            on_behalf_of: on_behalf_of.into(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn system_native() -> Self {
+        Self::new(
+            "decision-ai:native",
+            "decision-ai:native",
+            "autonomous tier-1 remediation",
+        )
+    }
+}
+
 /// Narrow cluster backend port: exposes ONLY metadata/health/metrics/scrub/placement/log-metadata
 /// and Tier-1/approved-Tier-2 operational mutations. Zero data-body read methods exist.
 pub trait ClusterBackend: Send + Sync {
@@ -33,34 +66,39 @@ pub trait ClusterBackend: Send + Sync {
     fn execute_tier1<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>;
     fn execute_tier2_approved<'a>(
         &'a self,
         action: &'a Tier2Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>;
 
     /// Seal an immutable WORM snapshot lock for ransomware defense (Tier-1).
     fn seal_worm_snapshot<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-        Box::pin(async move { self.execute_tier1(action).await })
+        Box::pin(async move { self.execute_tier1(action, exec_ctx).await })
     }
 
     /// Quarantine an offending principal across wait-free auth gates (Tier-1).
     fn quarantine_principal<'a>(
         &'a self,
         action: &'a Tier1Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-        Box::pin(async move { self.execute_tier1(action).await })
+        Box::pin(async move { self.execute_tier1(action, exec_ctx).await })
     }
 
     /// Restore cluster/bucket state from a verified WORM snapshot lock (human-approved Tier-2).
     fn restore_worm_snapshot<'a>(
         &'a self,
         action: &'a Tier2Action,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-        Box::pin(async move { self.execute_tier2_approved(action).await })
+        Box::pin(async move { self.execute_tier2_approved(action, exec_ctx).await })
     }
 
     /// Optional post-action verification check after a Tier-1 remediation executes.
@@ -71,14 +109,7 @@ pub trait ClusterBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<VerificationCheck, String>> {
         Box::pin(async move {
             let health = self.execute_tier0(&Tier0Tool::GetClusterHealth).await?;
-            let node_id = match action {
-                Tier1Action::AdjustScrubIops { node_id, .. } => Some(node_id.clone()),
-                Tier1Action::SetRebalanceThrottle { target, .. } => Some(target.clone()),
-                Tier1Action::PromoteHealthyStandby { .. }
-                | Tier1Action::AcknowledgeResolvedAlert { .. }
-                | Tier1Action::SealWormSnapshot { .. }
-                | Tier1Action::QuarantinePrincipal { .. } => None,
-            };
+            let node_id = action.target_node().map(str::to_owned);
             let metrics = self
                 .execute_tier0(&Tier0Tool::GetNodeMetrics { node_id })
                 .await?;
@@ -92,10 +123,11 @@ pub trait ClusterBackend: Send + Sync {
         action: &'a Tier1Action,
         rollback_action: Option<&'a Tier1Action>,
         reason: &'a str,
+        exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
             match rollback_action {
-                Some(rb) => self.execute_tier1(rb).await,
+                Some(rb) => self.execute_tier1(rb, exec_ctx).await,
                 None => Ok(serde_json::json!({
                     "rolled_back": false,
                     "action": action.name(),

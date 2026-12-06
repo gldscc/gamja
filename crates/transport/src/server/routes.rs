@@ -75,6 +75,90 @@ pub(crate) enum TableRoute {
     Split,
 }
 
+/// Typed route variant for `/v1/repl/*` handlers (eliminates secondary path-string matching).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReplicationRoute {
+    QuorumReplicate,
+    QuorumFence,
+    QuorumFetch,
+    QuorumVote,
+    ShardPut,
+    ShardGet,
+    ShardGetRange,
+    ShardHead,
+    ShardDelete,
+}
+
+/// Exhaustive typed identifier for every built-in route in [`ROUTE_TABLE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RouteId {
+    Replication(ReplicationRoute),
+    AgentStatus,
+    AgentAdmin,
+    AgentTelemetry,
+    Control,
+    BlockCall,
+    BlockRead,
+    BlockAdmin,
+    ObjectsCall,
+    ObjectsRead,
+    ObjectsWrite,
+    ObjectsActivation,
+    ObjectsClone,
+    FilesCall,
+    FilesRead,
+    FilesWrite,
+    State,
+    Catalog,
+    Metadata,
+    BlobPrepare,
+    BlobRead,
+    BlobApply,
+    TableOp,
+    TableSplit,
+    TableAdmin,
+}
+
+impl RouteId {
+    const fn ordinal(self) -> usize {
+        match self {
+            Self::Replication(ReplicationRoute::QuorumReplicate) => 0,
+            Self::Replication(ReplicationRoute::QuorumFence) => 1,
+            Self::Replication(ReplicationRoute::QuorumFetch) => 2,
+            Self::Replication(ReplicationRoute::QuorumVote) => 3,
+            Self::AgentStatus => 4,
+            Self::AgentAdmin => 5,
+            Self::Control => 6,
+            Self::BlockCall => 7,
+            Self::BlockRead => 8,
+            Self::BlockAdmin => 9,
+            Self::ObjectsCall => 10,
+            Self::ObjectsRead => 11,
+            Self::ObjectsWrite => 12,
+            Self::ObjectsActivation => 13,
+            Self::ObjectsClone => 14,
+            Self::FilesCall => 15,
+            Self::FilesRead => 16,
+            Self::FilesWrite => 17,
+            Self::State => 18,
+            Self::Catalog => 19,
+            Self::Metadata => 20,
+            Self::BlobPrepare => 21,
+            Self::BlobRead => 22,
+            Self::BlobApply => 23,
+            Self::TableOp => 24,
+            Self::TableSplit => 25,
+            Self::Replication(ReplicationRoute::ShardPut) => 26,
+            Self::Replication(ReplicationRoute::ShardGet) => 27,
+            Self::Replication(ReplicationRoute::ShardGetRange) => 28,
+            Self::Replication(ReplicationRoute::ShardHead) => 29,
+            Self::Replication(ReplicationRoute::ShardDelete) => 30,
+            Self::AgentTelemetry => 31,
+            Self::TableAdmin => 32,
+        }
+    }
+}
+
 /// Typed dispatch destination resolved directly from [`ROUTE_TABLE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchTarget {
@@ -94,6 +178,7 @@ pub(crate) enum DispatchTarget {
 /// Single canonical `:7000` RPC route definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RpcRoute {
+    pub(crate) id: RouteId,
     pub(crate) path: &'static str,
     pub(crate) opcode: u8,
     pub(crate) qos: QosTier,
@@ -103,11 +188,13 @@ pub(crate) struct RpcRoute {
 
 /// Canonical `:7000` multiplexed RPC route table.
 ///
-/// Every route's path, `GJRPC01` opcode, default [`QosTier`], [`RouteRbacPolicy`], and
-/// [`DispatchTarget`] are declared once here. Duplicate paths or opcodes fail at compile time.
+/// Every route's [`RouteId`], path, `GJRPC01` opcode, default [`QosTier`],
+/// [`RouteRbacPolicy`], and [`DispatchTarget`] are declared once here. Duplicate route IDs,
+/// paths, or opcodes fail at compile time.
 pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     // P0: Consensus / fencing / liveness / admin / control
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::QuorumReplicate),
         path: "/v1/repl/quorum/replicate",
         opcode: opcode::QUORUM_REPLICATE,
         qos: QosTier::P0,
@@ -115,6 +202,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::QuorumFence),
         path: "/v1/repl/quorum/fence",
         opcode: opcode::QUORUM_FENCE,
         qos: QosTier::P0,
@@ -122,6 +210,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::QuorumFetch),
         path: "/v1/repl/quorum/fetch",
         opcode: opcode::QUORUM_FETCH,
         qos: QosTier::P0,
@@ -129,6 +218,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::QuorumVote),
         path: "/v1/repl/quorum/vote",
         opcode: opcode::QUORUM_VOTE,
         qos: QosTier::P0,
@@ -136,6 +226,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::AgentStatus,
         path: wire::agent::PATH_STATUS,
         opcode: opcode::AGENT_STATUS,
         qos: QosTier::P0,
@@ -143,6 +234,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Agent(AgentRoute::ReadOnly),
     },
     RpcRoute {
+        id: RouteId::AgentAdmin,
         path: wire::agent::PATH_ADMIN,
         opcode: opcode::AGENT_ADMIN,
         qos: QosTier::P0,
@@ -150,6 +242,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Agent(AgentRoute::Admin),
     },
     RpcRoute {
+        id: RouteId::Control,
         path: control::PATH,
         opcode: opcode::CONTROL,
         qos: QosTier::P0,
@@ -158,6 +251,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     },
     // P1: Foreground data & metadata planes
     RpcRoute {
+        id: RouteId::BlockCall,
         path: "/v1/block",
         opcode: opcode::BLOCK,
         qos: QosTier::P1,
@@ -165,6 +259,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Block(BlockRoute::Call),
     },
     RpcRoute {
+        id: RouteId::BlockRead,
         path: "/v1/block/read",
         opcode: opcode::BLOCK_READ,
         qos: QosTier::P1,
@@ -172,6 +267,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Block(BlockRoute::Read),
     },
     RpcRoute {
+        id: RouteId::BlockAdmin,
         path: "/v1/block/admin",
         opcode: opcode::BLOCK_ADMIN,
         qos: QosTier::P1,
@@ -179,6 +275,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Block(BlockRoute::Admin),
     },
     RpcRoute {
+        id: RouteId::ObjectsCall,
         path: "/v1/objects",
         opcode: opcode::OBJECTS,
         qos: QosTier::P1,
@@ -186,6 +283,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Objects(ObjectRoute::Call),
     },
     RpcRoute {
+        id: RouteId::ObjectsRead,
         path: "/v1/objects/read",
         opcode: opcode::OBJECTS_READ,
         qos: QosTier::P1,
@@ -193,6 +291,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Objects(ObjectRoute::Read),
     },
     RpcRoute {
+        id: RouteId::ObjectsWrite,
         path: "/v1/objects/write",
         opcode: opcode::OBJECTS_WRITE,
         qos: QosTier::P1,
@@ -200,6 +299,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Objects(ObjectRoute::Write),
     },
     RpcRoute {
+        id: RouteId::ObjectsActivation,
         path: wire::OBJECT_ACTIVATION_PATH,
         opcode: opcode::OBJECTS_ACTIVATION,
         qos: QosTier::P1,
@@ -207,6 +307,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Objects(ObjectRoute::Activation),
     },
     RpcRoute {
+        id: RouteId::ObjectsClone,
         path: wire::OBJECT_CLONE_PATH,
         opcode: opcode::OBJECTS_CLONE,
         qos: QosTier::P1,
@@ -214,6 +315,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Objects(ObjectRoute::Clone),
     },
     RpcRoute {
+        id: RouteId::FilesCall,
         path: wire::files::PATH,
         opcode: opcode::FILES,
         qos: QosTier::P1,
@@ -221,6 +323,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Files(FilesRoute::Call),
     },
     RpcRoute {
+        id: RouteId::FilesRead,
         path: wire::files::PATH_READ,
         opcode: opcode::FILES_READ,
         qos: QosTier::P1,
@@ -228,6 +331,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Files(FilesRoute::Read),
     },
     RpcRoute {
+        id: RouteId::FilesWrite,
         path: wire::files::PATH_WRITE,
         opcode: opcode::FILES_WRITE,
         qos: QosTier::P1,
@@ -235,6 +339,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Files(FilesRoute::Write),
     },
     RpcRoute {
+        id: RouteId::State,
         path: wire::state::PATH,
         opcode: opcode::STATE,
         qos: QosTier::P1,
@@ -242,6 +347,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::State,
     },
     RpcRoute {
+        id: RouteId::Catalog,
         path: wire::catalog::PATH,
         opcode: opcode::CATALOG,
         qos: QosTier::P1,
@@ -249,6 +355,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Catalog,
     },
     RpcRoute {
+        id: RouteId::Metadata,
         path: "/v1/metadata",
         opcode: opcode::METADATA,
         qos: QosTier::P1,
@@ -256,6 +363,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Metadata,
     },
     RpcRoute {
+        id: RouteId::BlobPrepare,
         path: "/v1/blob/prepare",
         opcode: opcode::BLOB_PREPARE,
         qos: QosTier::P1,
@@ -263,6 +371,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Blob(BlobRoute::Prepare),
     },
     RpcRoute {
+        id: RouteId::BlobRead,
         path: "/v1/blob/read",
         opcode: opcode::BLOB_READ,
         qos: QosTier::P1,
@@ -270,6 +379,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Blob(BlobRoute::Read),
     },
     RpcRoute {
+        id: RouteId::BlobApply,
         path: "/v1/blob/apply",
         opcode: opcode::BLOB_APPLY,
         qos: QosTier::P1,
@@ -277,6 +387,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Blob(BlobRoute::Apply),
     },
     RpcRoute {
+        id: RouteId::TableOp,
         path: wire::table::PATH_OP,
         opcode: opcode::TABLE_OP,
         qos: QosTier::P1,
@@ -284,6 +395,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Table(TableRoute::Op),
     },
     RpcRoute {
+        id: RouteId::TableSplit,
         path: wire::table::PATH_SPLIT,
         opcode: opcode::TABLE_SPLIT,
         qos: QosTier::P1,
@@ -292,6 +404,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     },
     // P2: Background EC shards / scrub / GC / telemetry / table admin
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::ShardPut),
         path: "/v1/repl/shard/put",
         opcode: opcode::SHARD_PUT,
         qos: QosTier::P2,
@@ -299,6 +412,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::ShardGet),
         path: "/v1/repl/shard/get",
         opcode: opcode::SHARD_GET,
         qos: QosTier::P2,
@@ -306,6 +420,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::ShardGetRange),
         path: "/v1/repl/shard/get_range",
         opcode: opcode::SHARD_GET_RANGE,
         qos: QosTier::P2,
@@ -313,6 +428,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::ShardHead),
         path: "/v1/repl/shard/head",
         opcode: opcode::SHARD_HEAD,
         qos: QosTier::P2,
@@ -320,6 +436,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::Replication(ReplicationRoute::ShardDelete),
         path: "/v1/repl/shard/delete",
         opcode: opcode::SHARD_DELETE,
         qos: QosTier::P2,
@@ -327,6 +444,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
+        id: RouteId::AgentTelemetry,
         path: wire::agent::PATH_TELEMETRY,
         opcode: opcode::AGENT_TELEMETRY,
         qos: QosTier::P2,
@@ -334,6 +452,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Agent(AgentRoute::ReadOnly),
     },
     RpcRoute {
+        id: RouteId::TableAdmin,
         path: wire::table::PATH_ADMIN,
         opcode: opcode::TABLE_ADMIN,
         qos: QosTier::P2,
@@ -343,6 +462,18 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
 ];
 
 const ROUTE_COUNT: usize = ROUTE_TABLE.len();
+
+const _: () = {
+    let mut seen = [false; ROUTE_COUNT];
+    let mut i = 0;
+    while i < ROUTE_COUNT {
+        let ord = ROUTE_TABLE[i].id.ordinal();
+        assert!(ord < ROUTE_COUNT);
+        assert!(!seen[ord], "duplicate RouteId in ROUTE_TABLE");
+        seen[ord] = true;
+        i += 1;
+    }
+};
 
 /// Compile-time O(1) opcode -> `ROUTE_TABLE` index; rejects duplicate or reserved opcodes.
 const OPCODE_INDEX: [Option<usize>; 256] = {
@@ -788,5 +919,49 @@ mod tests {
                 route.path
             );
         }
+    }
+
+    #[test]
+    fn a76_every_route_id_dispatches_without_secondary_path_matching() {
+        let mut route_ids = HashSet::new();
+        let mut repl_routes = HashSet::new();
+        for route in ROUTE_TABLE {
+            assert!(
+                route_ids.insert(route.id),
+                "duplicate RouteId in ROUTE_TABLE: {:?}",
+                route.id
+            );
+            assert_eq!(lookup_by_path(route.path).map(|r| r.id), Some(route.id));
+            assert_eq!(lookup_by_opcode(route.opcode).map(|r| r.id), Some(route.id));
+            if let RouteId::Replication(repl) = route.id {
+                repl_routes.insert(repl);
+            }
+        }
+        assert_eq!(route_ids.len(), ROUTE_TABLE.len());
+        assert_eq!(
+            repl_routes,
+            HashSet::from([
+                ReplicationRoute::QuorumReplicate,
+                ReplicationRoute::QuorumFence,
+                ReplicationRoute::QuorumFetch,
+                ReplicationRoute::QuorumVote,
+                ReplicationRoute::ShardPut,
+                ReplicationRoute::ShardGet,
+                ReplicationRoute::ShardGetRange,
+                ReplicationRoute::ShardHead,
+                ReplicationRoute::ShardDelete,
+            ])
+        );
+
+        let repl_server_src = include_str!("../replication/server.rs");
+        assert!(
+            !repl_server_src.contains("request.path("),
+            "crates/transport/src/replication/server.rs must dispatch on typed ReplicationRoute, never request.path()"
+        );
+        let dispatch_handler_src = include_str!("dispatch/handler.rs");
+        assert!(
+            !dispatch_handler_src.contains("DispatchTarget::"),
+            "dispatch_authorized_route must dispatch on typed RouteId"
+        );
     }
 }

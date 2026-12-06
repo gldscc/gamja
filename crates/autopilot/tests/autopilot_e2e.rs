@@ -187,7 +187,11 @@ impl ClusterBackend for TestBackend {
             }
         })
     }
-    fn execute_tier1<'a>(&'a self, a: &'a Tier1Action) -> BoxFuture<'a, Result<Value, String>> {
+    fn execute_tier1<'a>(
+        &'a self,
+        a: &'a Tier1Action,
+        _: &'a autopilot::ExecutionContext,
+    ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             self.tier1.lock().unwrap().push(a.clone());
             Ok(json!({"ok": true, "action": a.name()}))
@@ -196,6 +200,7 @@ impl ClusterBackend for TestBackend {
     fn execute_tier2_approved<'a>(
         &'a self,
         a: &'a Tier2Action,
+        _: &'a autopilot::ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             self.tier2.lock().unwrap().push(a.clone());
@@ -225,6 +230,7 @@ impl ClusterBackend for TestBackend {
         a: &'a Tier1Action,
         rb: Option<&'a Tier1Action>,
         reason: &'a str,
+        _: &'a autopilot::ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             self.rollbacks.lock().unwrap().push(a.clone());
@@ -237,6 +243,7 @@ impl ClusterBackend for TestBackend {
     fn seal_worm_snapshot<'a>(
         &'a self,
         a: &'a Tier1Action,
+        _: &'a autopilot::ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             let Tier1Action::SealWormSnapshot {
@@ -271,6 +278,7 @@ impl ClusterBackend for TestBackend {
     fn quarantine_principal<'a>(
         &'a self,
         a: &'a Tier1Action,
+        _: &'a autopilot::ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             let Tier1Action::QuarantinePrincipal {
@@ -293,6 +301,7 @@ impl ClusterBackend for TestBackend {
     fn restore_worm_snapshot<'a>(
         &'a self,
         a: &'a Tier2Action,
+        _: &'a autopilot::ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             let Tier2Action::RestoreWormSnapshot { lock_id, .. } = a else {

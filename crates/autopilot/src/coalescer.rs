@@ -350,6 +350,27 @@ impl MaintenanceConflictGuard {
             .iter()
             .find(|m| m.is_active_at(now_ms) && m.matches_scope(cluster, zone, subject))
     }
+
+    /// Returns `true` if any active marker at `now_ms` conflicts with `scope` and optional `target`.
+    pub fn has_conflict_for_action(
+        &self,
+        scope: crate::policy::MaintenanceScopeKind,
+        target: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        match scope {
+            crate::policy::MaintenanceScopeKind::None => false,
+            crate::policy::MaintenanceScopeKind::ClusterWide => self
+                .in_flight_maintenance
+                .iter()
+                .any(|m| m.is_active_at(now_ms)),
+            crate::policy::MaintenanceScopeKind::TargetNode => {
+                self.in_flight_maintenance.iter().any(|m| {
+                    m.is_active_at(now_ms) && m.subject.as_deref().is_none_or(|s| Some(s) == target)
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
