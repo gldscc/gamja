@@ -6,7 +6,7 @@ use crate::store::{
 };
 use crate::{
     audit::{AuditInput, append_audit_entry},
-    ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
+    ca::{CaRootRecord, IssuedCertRecord, JoinTokenEnrollment, JoinTokenRecord},
 };
 use model::Error;
 
@@ -135,10 +135,30 @@ pub(super) fn apply_enroll_cert(
     if tok.summary.revoked || now_ms >= tok.summary.expires_at_ms {
         return Err(ApplyRejection::unauthorized("join token revoked or expired").into());
     }
+    if let Some(existing) = tok.find_enrollment(&cert_record.pubkey_sha256) {
+        if existing.node_id != cert_record.node_id {
+            return Err(ApplyRejection::conflict(
+                "join token pubkey already enrolled for a different node_id",
+            )
+            .into());
+        }
+        return Ok((
+            ApplyOutcome::Ok {
+                revision: meta.revision,
+                audit: None,
+            },
+            SnapshotDelta::default(),
+        ));
+    }
     if tok.summary.used_count >= tok.summary.max_uses {
         return Err(ApplyRejection::conflict("join token already consumed").into());
     }
     tok.summary.used_count = tok.summary.used_count.saturating_add(1);
+    tok.enrollments.push(JoinTokenEnrollment {
+        pubkey_sha256: cert_record.pubkey_sha256,
+        serial: cert_record.serial,
+        node_id: cert_record.node_id.clone(),
+    });
     JOIN_TOKENS_TABLE.put_into(&mut tok_tbl, token_id.as_slice(), &tok)?;
     drop(tok_tbl);
 

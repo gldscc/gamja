@@ -9,6 +9,7 @@ use crate::{
     api::{GuardedMutation, error_response, ok_json, propose_error_response, run_guarded_op},
     audit::AuditInput,
     consensus::ConsensusEngine,
+    planes::GrayFailureBrakeNotice,
     store::ControllerCommand,
 };
 use contracts::{
@@ -17,65 +18,18 @@ use contracts::{
         AgentRecord, DrainNodeReply, DrainNodeRequest, PeerRole, PlacementPolicyRecord,
         ReplicaGroupRecord,
     },
-    events::{CloudEvent, EventSeverity},
+    events::CloudEvent,
     replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_scheme},
 };
-use model::{BoundedRing, Error, Result};
-use parking_lot::Mutex;
+use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use transport::{
     ControllerHttpResponse, control::ErasureStatusReply, control::PlacementPolicyGetRequest,
 };
 
-const MAX_EVENT_RING: usize = 1024;
-
 /// Canonical placement policy alias matching Day-2 Auto-Pilot control-plane schema.
 pub type ClusterPlacementPolicyRecord = PlacementPolicyRecord;
-
-/// Thread-safe bounded ring buffer of canonical `CloudEvent`s emitted by controller subsystems.
-pub struct EventRing {
-    seq: AtomicU64,
-    events: Mutex<BoundedRing<CloudEvent>>,
-}
-
-impl Default for EventRing {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventRing {
-    pub fn new() -> Self {
-        Self {
-            seq: AtomicU64::new(1),
-            events: Mutex::new(BoundedRing::new(MAX_EVENT_RING)),
-        }
-    }
-
-    pub fn next_event_id(&self, prefix: &str) -> String {
-        let id = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("{prefix}-{id}")
-    }
-
-    pub fn emit(&self, event: CloudEvent) {
-        if event.validate().is_err() {
-            return;
-        }
-        self.events.lock().push_back(event);
-    }
-
-    pub fn list(&self) -> Vec<CloudEvent> {
-        self.events.lock().snapshot()
-    }
-}
 
 /// Result of running the Gray-Failure Detector + Hard Cascading Isolation Brake.
 #[derive(Clone, Debug)]
@@ -131,28 +85,37 @@ pub fn evaluate_gray_failure_brake(
     let healthy_nodes = healthy_set.len();
     let max_concurrent = (healthy_nodes / 10).max(1);
     if already_isolated_count.saturating_add(unique_candidates.len()) > max_concurrent {
-        let evt = CloudEvent::new(
-            consensus.ephemeral().next_event_id("brake"),
-            source,
-            "node.gray_failure_brake_triggered",
-            now_ms,
-            "cluster",
-            EventSeverity::Warning,
-            serde_json::json!({
-                "reason": "max_concurrent_isolation_exceeded",
-                "detail": reason,
-                "healthy_nodes": healthy_nodes,
-                "already_isolated": already_isolated_count,
-                "requested_isolations": unique_candidates.len(),
-                "max_concurrent_limit": max_concurrent,
-            }),
-        );
-        consensus.ephemeral().emit_event(evt.clone());
+        let cand_key: Vec<String> = unique_candidates
+            .iter()
+            .copied()
+            .map(ReplicaId::to_hex)
+            .collect();
+        let brake_key = format!("cluster:{}", cand_key.join(","));
+        let fp = format!("{healthy_nodes}:{already_isolated_count}:{max_concurrent}");
+        let events = consensus
+            .ephemeral()
+            .emit_gray_failure_brake(GrayFailureBrakeNotice {
+                key: &brake_key,
+                fingerprint: &fp,
+                source: &source,
+                now_ms,
+                subject: "cluster",
+                data: serde_json::json!({
+                    "reason": "max_concurrent_isolation_exceeded",
+                    "detail": reason,
+                    "healthy_nodes": healthy_nodes,
+                    "already_isolated": already_isolated_count,
+                    "requested_isolations": unique_candidates.len(),
+                    "max_concurrent_limit": max_concurrent,
+                }),
+            })
+            .into_iter()
+            .collect();
         return GrayFailureDecision {
             allowed: Vec::new(),
             blocked: unique_candidates,
             brake_triggered: true,
-            events: vec![evt],
+            events,
         };
     }
 
@@ -185,24 +148,31 @@ pub fn evaluate_gray_failure_brake(
         }
         if let Some((gid, remaining, quorum)) = breaks_group {
             blocked.push(cand);
-            let evt = CloudEvent::new(
-                consensus.ephemeral().next_event_id("brake"),
-                source.clone(),
-                "node.gray_failure_brake_triggered",
-                now_ms,
-                cand.to_hex(),
-                EventSeverity::Warning,
-                serde_json::json!({
-                    "reason": "replica_group_quorum_brake",
-                    "detail": reason,
-                    "group_id": gid,
-                    "remaining_after_isolation": remaining,
-                    "quorum_size": quorum,
-                }),
-            );
-            consensus.ephemeral().emit_event(evt.clone());
-            events.push(evt);
+            let cand_hex = cand.to_hex();
+            let brake_key = format!("quorum:{cand_hex}");
+            let fp = format!("{gid}:{remaining}:{quorum}");
+            if let Some(evt) =
+                consensus
+                    .ephemeral()
+                    .emit_gray_failure_brake(GrayFailureBrakeNotice {
+                        key: &brake_key,
+                        fingerprint: &fp,
+                        source: &source,
+                        now_ms,
+                        subject: &cand_hex,
+                        data: serde_json::json!({
+                            "reason": "replica_group_quorum_brake",
+                            "detail": reason,
+                            "group_id": gid,
+                            "remaining_after_isolation": remaining,
+                            "quorum_size": quorum,
+                        }),
+                    })
+            {
+                events.push(evt);
+            }
         } else {
+            consensus.ephemeral().clear_gray_failure_brake(cand);
             projected_isolated.insert(cand);
             allowed.push(cand);
         }
@@ -251,15 +221,20 @@ pub fn isolate_gray_failure_candidates(
         let _ = committed.into_result()?;
     }
     if decision.brake_triggered {
-        for evt in &decision.events {
-            let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
-                event: Box::new(evt.clone()),
-                created_at_ms: evt.time_ms,
-            });
-        }
+        record_gray_failure_brake_events(consensus, &decision.events);
     }
 
     Ok(decision)
+}
+
+/// Commit newly triggered gray-failure brake events to the transactional outbox without looping.
+pub(crate) fn record_gray_failure_brake_events(consensus: &ConsensusEngine, events: &[CloudEvent]) {
+    for evt in events {
+        let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
+            event: Box::new(evt.clone()),
+            created_at_ms: evt.time_ms,
+        });
+    }
 }
 
 struct DrainSnapshot {
@@ -732,6 +707,118 @@ mod tests {
             .unwrap()
             .expect("agent still exists");
         assert_eq!(agent.node_state, NodeState::Active);
+
+        consensus.shutdown();
+    }
+
+    #[test]
+    fn a35_gray_failure_brake_suppresses_repeated_raft_commits_until_state_changes() {
+        let dir = tempdir().unwrap();
+        let ctrl_gid = ReplicaGroupId([32; 16]);
+        let ctrl_rid = ReplicaId([1; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), ctrl_gid, ctrl_rid).unwrap());
+        let cfg = ControllerConfig {
+            cluster_id: "a35-brake-storm".into(),
+            group_id: ctrl_gid,
+            replica_id: ctrl_rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+        let consensus =
+            ConsensusEngine::new(cfg, store.clone(), vec![], vec![], Zeroizing::new(vec![]))
+                .unwrap();
+
+        let r1 = ReplicaId([0x11; 16]);
+        let r2 = ReplicaId([0x22; 16]);
+        let r3 = ReplicaId([0x33; 16]);
+        let data_gid = ReplicaGroupId([0xbb; 16]);
+        for (rid, node_id, role, port) in [
+            (r1, "agent-1", ReplicaRole::Primary, 7101),
+            (r2, "agent-2", ReplicaRole::Follower, 7102),
+            (r3, "agent-3", ReplicaRole::Follower, 7103),
+        ] {
+            consensus
+                .propose(ControllerCommand::UpsertAgent {
+                    record: Box::new(AgentRecord {
+                        replica_id: rid,
+                        pool_id: "pool-a".into(),
+                        node_id: node_id.into(),
+                        rack: "rack-1".into(),
+                        rpc_addr: format!("127.0.0.1:{port}"),
+                        metrics_addr: None,
+                        role,
+                        node_state: NodeState::Active,
+                        last_heartbeat_ms: 100,
+                        last_status: None,
+                        zone: None,
+                        media_class: None,
+                        tier_role: None,
+                        labels: Default::default(),
+                        primary_affinity: None,
+                    }),
+                })
+                .unwrap();
+        }
+        consensus
+            .propose(ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(ReplicaGroupRecord {
+                    group_id: data_gid,
+                    leader_replica: r1,
+                    term: AuthorityTerm(1),
+                    members: vec![r1, r2, r3],
+                    erasure: None,
+                    last_promotion_ms: 100,
+                    sub_quorum_fail_closed: false,
+                }),
+            })
+            .unwrap();
+
+        // First isolation succeeds (3 -> 2 active, quorum=2 met).
+        let ok1 = isolate_gray_failure_candidates(&consensus, &[r2], "probe-1").unwrap();
+        assert_eq!(ok1.allowed, vec![r2]);
+        assert!(!ok1.brake_triggered);
+
+        // Next candidate hits quorum brake -> triggers ONCE (1 outbox commit + 1 EventRing entry).
+        let rev0 = store.raft_meta().revision;
+        let wal0 = store.wal_sync_count();
+        let d1 = isolate_gray_failure_candidates(&consensus, &[r3], "quorum-brake").unwrap();
+        assert!(d1.brake_triggered && d1.allowed.is_empty() && d1.events.len() == 1);
+        let rev1 = store.raft_meta().revision;
+        let wal1 = store.wal_sync_count();
+        assert_eq!(rev1, rev0 + 1);
+        assert!(wal1 > wal0);
+        let outbox1 = store.list_outbox_events(0, 64).unwrap().len();
+        let ring1 = consensus.ephemeral().list_events().len();
+
+        // Repeated ticks with unchanged brake state MUST commit ZERO Raft entries.
+        for _ in 0..10 {
+            let dn = isolate_gray_failure_candidates(&consensus, &[r3], "quorum-brake").unwrap();
+            assert!(dn.brake_triggered && dn.allowed.is_empty() && dn.events.is_empty());
+        }
+        assert_eq!(store.raft_meta().revision, rev1);
+        assert_eq!(store.wal_sync_count(), wal1);
+        assert_eq!(store.list_outbox_events(0, 64).unwrap().len(), outbox1);
+        assert_eq!(consensus.ephemeral().list_events().len(), ring1);
+
+        // Clearing brake on recovery allows one new commit if brake later re-triggers.
+        consensus.ephemeral().clear_gray_failure_brake(r3);
+        let d_after_clear =
+            isolate_gray_failure_candidates(&consensus, &[r3], "quorum-brake").unwrap();
+        assert!(d_after_clear.brake_triggered && d_after_clear.events.len() == 1);
+        assert_eq!(store.raft_meta().revision, rev1 + 1);
 
         consensus.shutdown();
     }

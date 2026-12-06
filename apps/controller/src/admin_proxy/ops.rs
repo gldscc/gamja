@@ -93,6 +93,7 @@ pub(super) fn handle_issue_join_token(
     let record = JoinTokenRecord {
         summary: summary.clone(),
         secret_hash: token.secret_hash(),
+        enrollments: Vec::new(),
     };
     let audit = meta.audit(
         "ok",

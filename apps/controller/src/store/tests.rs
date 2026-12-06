@@ -846,6 +846,7 @@ fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_j
             revoked: false,
         },
         secret_hash: [0x55; 32],
+        enrollments: Vec::new(),
     };
     let issue_cmd = Cmd::Deduplicated(Box::new(DeduplicatedCommand {
         request_id: tok_req_id.into(),
@@ -1052,5 +1053,382 @@ mod log_matching {
         a.stage_leader_batch(T1, &Cmd::Noop).unwrap();
         a.apply_committed_up_to(1).unwrap();
         assert_eq!(a.commit_cursor().unwrap(), (1, T1));
+    }
+}
+
+#[test]
+fn b8_apply_enroll_cert_is_idempotent_per_token_and_pubkey() {
+    use crate::store::{ApplyOutcome, CaRootRecord, JoinTokenRecord, commands::RejectedKind};
+    use contracts::controller::{JoinTokenSummary, PeerRole};
+    use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([41; 16]), ReplicaId([1; 16]));
+    let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    store.persist_term_and_vote(1, Some(rid)).unwrap();
+
+    let (mat, _ca) = CaAuthority::generate("b8-store-cluster", 1_000).unwrap();
+    let ca_root = CaRootRecord {
+        cluster_id: mat.cluster_id.clone(),
+        root_cert_pem: mat.cert_pem.clone(),
+        root_key_pkcs8_der: mat.key_pkcs8_der.to_vec(),
+        ski: mat.ski,
+        ca_sha256_pin: mat.sha256_pin,
+        next_serial: 2,
+    };
+    let apply = |cmd: &Cmd| -> ApplyOutcome {
+        let b = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        store
+            .apply_committed_up_to(b.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    };
+    assert!(matches!(
+        apply(&Cmd::InitCa {
+            root: Box::new(ca_root.clone()),
+        }),
+        ApplyOutcome::Ok { .. }
+    ));
+
+    let token_id = [0x77; 16];
+    let tok_rec = JoinTokenRecord {
+        summary: JoinTokenSummary {
+            token_id,
+            role: PeerRole::Agent,
+            node_hint: Some("agent-b8".into()),
+            created_by: "admin".into(),
+            created_at_ms: 100,
+            expires_at_ms: 1_000_000,
+            max_uses: 1,
+            used_count: 0,
+            revoked: false,
+        },
+        secret_hash: [0x33; 32],
+        enrollments: Vec::new(),
+    };
+    assert!(matches!(
+        apply(&Cmd::IssueJoinToken {
+            record: Box::new(tok_rec),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Ok { .. }
+    ));
+
+    let kp_a = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let kp_b = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let (_, cert_a) = crate::ca::sign_workload_leaf(
+        &ca_root,
+        &LeafCertSpec {
+            serial: 2,
+            role: PeerRole::Agent,
+            node_id: "agent-b8",
+            dns_names: &[],
+            ip_addrs: &[],
+            pubkey_sec1: &kp_a.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: 1_000,
+        },
+    )
+    .unwrap();
+    let (_, cert_a_retry_cand) = crate::ca::sign_workload_leaf(
+        &ca_root,
+        &LeafCertSpec {
+            serial: 3,
+            role: PeerRole::Agent,
+            node_id: "agent-b8",
+            dns_names: &[],
+            ip_addrs: &[],
+            pubkey_sec1: &kp_a.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: 1_001,
+        },
+    )
+    .unwrap();
+    let (_, cert_b) = crate::ca::sign_workload_leaf(
+        &ca_root,
+        &LeafCertSpec {
+            serial: 4,
+            role: PeerRole::Agent,
+            node_id: "agent-b8",
+            dns_names: &[],
+            ip_addrs: &[],
+            pubkey_sec1: &kp_b.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: 1_002,
+        },
+    )
+    .unwrap();
+
+    // First enroll succeeds and consumes the one-time token.
+    assert!(matches!(
+        apply(&Cmd::EnrollCert {
+            token_id,
+            now_ms: 1_000_000 - 5_000,
+            cert_record: Box::new(cert_a.clone()),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Ok { .. }
+    ));
+    let rev_after_first = store.raft_meta().revision;
+    let tok_after_first = store.get_join_token(&token_id).unwrap().unwrap();
+    assert_eq!(tok_after_first.summary.used_count, 1);
+    assert_eq!(tok_after_first.enrollments.len(), 1);
+    assert_eq!(store.get_ca_root().unwrap().unwrap().next_serial, 3);
+
+    // Retry with exact same (token_id, pubkey_A) succeeds idempotently without bumping serial or used_count.
+    assert!(matches!(
+        apply(&Cmd::EnrollCert {
+            token_id,
+            now_ms: 1_000_000 - 4_000,
+            cert_record: Box::new(cert_a_retry_cand),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Ok { audit: None, .. }
+    ));
+    assert_eq!(store.raft_meta().revision, rev_after_first);
+    assert_eq!(store.get_ca_root().unwrap().unwrap().next_serial, 3);
+    assert_eq!(
+        store.get_issued_cert(2).unwrap().unwrap().cert_pem,
+        cert_a.cert_pem
+    );
+
+    // Retry with different pubkey_B fails closed with Conflict.
+    assert!(matches!(
+        apply(&Cmd::EnrollCert {
+            token_id,
+            now_ms: 1_000_000 - 3_000,
+            cert_record: Box::new(cert_b),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn b11_rejected_commands_leave_zero_partial_table_writes() {
+    use crate::store::{
+        ApplyOutcome, CLAIMS, OPS_STATE, PLACEMENTS_TABLE, REPLICA_GROUPS_TABLE,
+        apply::autorag::{autorag_dlq_key, autorag_stats_key},
+        commands::RejectedKind,
+        placement_key,
+    };
+    use contracts::auto_rag::{AutoRagDlqEntry, AutoRagStats};
+
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([42; 16]), ReplicaId([1; 16]));
+    let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    store.persist_term_and_vote(1, Some(rid)).unwrap();
+
+    let apply = |cmd: &Cmd| -> ApplyOutcome {
+        let b = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        store
+            .apply_committed_up_to(b.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+    };
+
+    // 1. CLAIMS + PLACEMENTS partial-write test:
+    //    Register owner_1 and owner_2. Create placement for (gw_pool, ds=1, shard=1) under owner_1.
+    //    Then propose CreatePlacement for same (gw_pool, ds=1, shard=1) under owner_2:
+    //    CLAIMS[owner_2.pool] would pass, while PLACEMENTS[key] rejects with Conflict.
+    //    Assert ZERO entry exists in CLAIMS for owner_2.pool afterward!
+    let owner_1: transport::control::Owner = de(
+        r#"{"pool":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"address":"127.0.0.1:7101","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
+    );
+    let owner_2: transport::control::Owner = de(
+        r#"{"pool":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"address":"127.0.0.1:7102","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
+    );
+    let owner_3: transport::control::Owner = de(
+        r#"{"pool":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"address":"127.0.0.1:7103","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
+    );
+    for ow in [&owner_1, &owner_2] {
+        assert!(matches!(
+            apply(&Cmd::RegisterOwner {
+                owner: Box::new(ow.clone()),
+                audit: Box::new(de(AUD)),
+            }),
+            ApplyOutcome::Ok { .. }
+        ));
+    }
+    let p1 = Placement {
+        gateway_pool: [0xaa; 16],
+        shard: 1,
+        owner: owner_1.clone(),
+    };
+    assert!(matches!(
+        apply(&Cmd::CreatePlacement {
+            placement: Box::new(p1.clone()),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Ok { .. }
+    ));
+
+    let p_conflict = Placement {
+        gateway_pool: [0xaa; 16],
+        shard: 1,
+        owner: owner_2.clone(),
+    };
+    let rev_before_reject = store.raft_meta().revision;
+    assert!(matches!(
+        apply(&Cmd::CreatePlacement {
+            placement: Box::new(p_conflict.clone()),
+            audit: Box::new(de(AUD)),
+        }),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+    assert_eq!(store.raft_meta().revision, rev_before_reject);
+    {
+        let rtx = store.db.begin_read().unwrap();
+        let claims = rtx.open_table(CLAIMS).unwrap();
+        assert!(claims.get(owner_2.pool.as_slice()).unwrap().is_none());
+        drop(claims);
+        assert_eq!(
+            PLACEMENTS_TABLE
+                .get_read(&rtx, placement_key(&p1).as_slice())
+                .unwrap()
+                .unwrap(),
+            p1
+        );
+    }
+
+    // 2. Batch sub-command rejection also leaves zero partial writes for the rejected sub-command
+    //    while keeping valid sibling sub-commands intact.
+    let batch_out = apply(&Cmd::Batch {
+        commands: vec![
+            Cmd::RegisterOwner {
+                owner: Box::new(owner_3.clone()),
+                audit: Box::new(de(AUD)),
+            },
+            Cmd::CreatePlacement {
+                placement: Box::new(p_conflict),
+                audit: Box::new(de(AUD)),
+            },
+        ],
+    });
+    match batch_out {
+        ApplyOutcome::Batch(items) => {
+            assert_eq!(items.len(), 2);
+            assert!(matches!(items[0], ApplyOutcome::Ok { .. }));
+            assert!(matches!(
+                items[1],
+                ApplyOutcome::Rejected {
+                    kind: RejectedKind::Conflict,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected Batch outcome, got {other:?}"),
+    }
+    {
+        let rtx = store.db.begin_read().unwrap();
+        let claims = rtx.open_table(CLAIMS).unwrap();
+        assert!(claims.get(owner_2.pool.as_slice()).unwrap().is_none());
+    }
+
+    // 3. Multi-table CreateTable rejection (missing partition group after replica_groups list):
+    //    assert the candidate ReplicaGroupRecord is NOT left in REPLICA_GROUPS_TABLE.
+    let orphan_gid = ReplicaGroupId([0xee; 16]);
+    let missing_gid = ReplicaGroupId([0xef; 16]);
+    let schema: TableSchema = de(
+        r#"{"id":99,"name":"b11_partial_tbl","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000}"#,
+    );
+    let dir99: PartitionDirectorySnapshot = de(&format!(
+        r#"{{"table_id":99,"epoch":1,"partitions":[{{"id":1,"table_id":99,"start_key":[],"end_key":null,"group_id":"{}","epoch":1}}]}}"#,
+        missing_gid.to_hex()
+    ));
+    let orphan_grp = ReplicaGroupRecord {
+        group_id: orphan_gid,
+        leader_replica: ReplicaId([1; 16]),
+        term: AuthorityTerm(1),
+        members: vec![ReplicaId([1; 16])],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+    assert!(matches!(
+        apply(&Cmd::CreateTable {
+            schema: Box::new(schema),
+            directory: Box::new(dir99),
+            replica_groups: vec![orphan_grp],
+            audit: None,
+        }),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::NotFound,
+            ..
+        }
+    ));
+    {
+        let rtx = store.db.begin_read().unwrap();
+        let grp_tbl = rtx.open_table(REPLICA_GROUPS_TABLE.def()).unwrap();
+        assert!(
+            grp_tbl
+                .get(orphan_gid.as_bytes().as_slice())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 4. RecordAutoRagStatus multi-row rejection: valid stats + valid dlq[0] + invalid dlq[1]
+    //    must write ZERO rows to OPS_STATE.
+    assert!(matches!(
+        apply(&Cmd::RecordAutoRagStatus {
+            stats: Some(Box::new(AutoRagStats {
+                policy_id: "rag-valid".into(),
+                ..AutoRagStats::default()
+            })),
+            upsert_dlq: vec![
+                AutoRagDlqEntry {
+                    entry_id: "dlq-ok".into(),
+                    policy_id: "rag-valid".into(),
+                    event_type: "object.put".into(),
+                    bucket: "b".into(),
+                    object_key: "k".into(),
+                    error: "e".into(),
+                    retry_count: 1,
+                    failed_at_ms: 100,
+                },
+                AutoRagDlqEntry {
+                    entry_id: "invalid/id!".into(),
+                    policy_id: "rag-valid".into(),
+                    event_type: "object.put".into(),
+                    bucket: "b".into(),
+                    object_key: "k".into(),
+                    error: "e".into(),
+                    retry_count: 1,
+                    failed_at_ms: 100,
+                },
+            ],
+            audit: None,
+        }),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::InvalidArgument,
+            ..
+        }
+    ));
+    {
+        let rtx = store.db.begin_read().unwrap();
+        let ops_tbl = rtx.open_table(OPS_STATE).unwrap();
+        assert!(
+            ops_tbl
+                .get(autorag_stats_key("rag-valid").as_slice())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ops_tbl
+                .get(autorag_dlq_key("rag-valid", "dlq-ok").as_slice())
+                .unwrap()
+                .is_none()
+        );
     }
 }

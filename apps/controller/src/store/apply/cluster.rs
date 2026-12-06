@@ -2,6 +2,7 @@ use super::{ApplyError, ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, CLAIMS, MAX_RECORDS, OWNERS_TABLE, PLACEMENTS_TABLE, REPLICA_GROUPS_TABLE,
+    check_insert_bounded,
     commands::{ApplyOutcome, RaftMeta},
     insert_bounded, placement_key,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
@@ -85,15 +86,21 @@ pub(super) fn apply_create_placement(
         }
     }
     let key = placement_key(&placement);
+    let bytes = PLACEMENTS_TABLE.codec().encode(&placement)?;
     {
         let mut claims = tx.open_table(CLAIMS)?;
-        insert_bounded(&mut claims, &placement.owner.pool, &key, MAX_RECORDS)
-            .map_err(ApplyError::classify)?;
-    }
-    {
         let mut placements = tx.open_table(PLACEMENTS_TABLE.def())?;
-        let bytes = PLACEMENTS_TABLE.codec().encode(&placement)?;
-        insert_bounded(&mut placements, &key, &bytes, MAX_RECORDS).map_err(ApplyError::classify)?;
+        // Pre-validate both tables before mutating either so Rejected never leaves orphan claims.
+        let need_claim = check_insert_bounded(&claims, &placement.owner.pool, &key, MAX_RECORDS)
+            .map_err(ApplyError::classify)?;
+        let need_placement = check_insert_bounded(&placements, &key, &bytes, MAX_RECORDS)
+            .map_err(ApplyError::classify)?;
+        if need_claim {
+            claims.insert(placement.owner.pool.as_slice(), key.as_slice())?;
+        }
+        if need_placement {
+            placements.insert(key.as_slice(), bytes.as_slice())?;
+        }
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(

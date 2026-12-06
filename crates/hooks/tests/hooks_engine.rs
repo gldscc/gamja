@@ -576,3 +576,173 @@ async fn hook_engine_blocks_ssrf_urls_and_dns_rebinding_by_default() {
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn a30_a32_a33_a34_dlq_ids_half_open_secret_preserve_and_pagerduty_opsgenie_headers() {
+    // A34: Opsgenie `Authorization: GenieKey ...` and PagerDuty `X-Routing-Key` + payload `routing_key`.
+    let (url, cap, _hits, srv) = mock_http(vec![200], Duration::ZERO).await;
+    let eng = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
+    add_hook(
+        &eng,
+        "og-hook",
+        HookTargetPreset::Opsgenie,
+        format!("{url}/og"),
+        Some("og-api-key-9999"),
+        0,
+        HookEventFilter::default(),
+    );
+    add_hook(
+        &eng,
+        "og-prefixed",
+        HookTargetPreset::Opsgenie,
+        format!("{url}/og2"),
+        Some("GenieKey already-prefixed-1234"),
+        0,
+        HookEventFilter::default(),
+    );
+    add_hook(
+        &eng,
+        "pd-hook",
+        HookTargetPreset::PagerDuty,
+        format!("{url}/pd"),
+        Some("pd-routing-secret-5678"),
+        0,
+        HookEventFilter::default(),
+    );
+
+    let e = evt("io.gamja.node.degraded", "node-1", EventSeverity::Critical);
+    let reps = eng.dispatch_event_at(&e, 1_000).await.unwrap();
+    assert!(
+        reps.iter()
+            .all(|r| r.record.as_ref().unwrap().status == HookDeliveryStatus::Delivered)
+    );
+    {
+        let reqs = cap.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("GenieKey og-api-key-9999")
+        );
+        assert_eq!(
+            reqs[1].headers.get("authorization").map(String::as_str),
+            Some("GenieKey already-prefixed-1234")
+        );
+        assert_eq!(
+            reqs[2].headers.get("x-routing-key").map(String::as_str),
+            Some("pd-routing-secret-5678")
+        );
+        let pd_body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!(pd_body["routing_key"], json!("pd-routing-secret-5678"));
+    }
+
+    // A33: Preserving HMAC secret on upsert when omitted, empty, `[REDACTED]`, or masked.
+    for replacement in [None, Some(""), Some(contracts::REDACTED), Some("****5678")] {
+        let cfg = eng
+            .upsert_hook(&HookUpsertRequest {
+                id: "pd-hook".into(),
+                name: "pd-updated".into(),
+                preset: HookTargetPreset::PagerDuty,
+                url: format!("{url}/pd"),
+                secret: replacement.map(contracts::SecretString::from),
+                enabled: true,
+                dedup_window_secs: 0,
+                filter: HookEventFilter::default(),
+            })
+            .unwrap();
+        assert_eq!(cfg.secret_masked.as_deref(), Some("****5678"));
+    }
+    let rep_after = eng.send_test_event("pd-hook", &e).await.unwrap();
+    assert_eq!(
+        rep_after.record.unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+    {
+        let reqs = cap.lock().unwrap();
+        let last = reqs.last().unwrap();
+        assert_eq!(
+            last.headers.get("x-routing-key").map(String::as_str),
+            Some("pd-routing-secret-5678")
+        );
+        assert!(verify_hmac_sha256(
+            b"pd-routing-secret-5678",
+            &last.body,
+            last.headers
+                .get(&GAMJA_SIGNATURE_HEADER.to_ascii_lowercase())
+                .unwrap()
+        ));
+    }
+    srv.abort();
+
+    // A32: Cancelled HalfOpen probe releases lease so circuit recovers to Closed on next success.
+    let (slow_url, _, _, slow_srv) =
+        mock_http(vec![503, 200, 200], Duration::from_millis(200)).await;
+    let cb_eng = mk_engine(
+        0,
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            cooldown_ms: 500,
+        },
+        10_000,
+    );
+    add_hook(
+        &cb_eng,
+        "halfopen-test",
+        HookTargetPreset::Webhook,
+        format!("{slow_url}/hook"),
+        None,
+        0,
+        HookEventFilter::default(),
+    );
+    let _ = cb_eng.dispatch_event_at(&e, 1_000).await.unwrap();
+    assert_eq!(
+        cb_eng.circuit_state("halfopen-test"),
+        Some(CircuitState::Open {
+            opened_at_ms: 1_000
+        })
+    );
+    // Start a HalfOpen probe past cooldown and cancel its future mid-flight.
+    let eng_clone = cb_eng.clone();
+    let e_clone = e.clone();
+    let fut = tokio::spawn(async move { eng_clone.dispatch_event_at(&e_clone, 1_600).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    fut.abort();
+    let _ = fut.await;
+    // Probe lease was released -> next attempt is admitted (not wedged) and closes circuit.
+    let ok_rep = cb_eng.dispatch_event_at(&e, 1_700).await.unwrap();
+    assert_eq!(
+        ok_rep[0].record.as_ref().unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+    assert_eq!(
+        cb_eng.circuit_state("halfopen-test"),
+        Some(CircuitState::Closed)
+    );
+    slow_srv.abort();
+
+    // A30: Two separate HookEngine instances generate distinct DLQ & delivery IDs.
+    let (fail_url, _, _, fail_srv) = mock_http(vec![500], Duration::ZERO).await;
+    let eng_a = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
+    let eng_b = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
+    for (eng, id) in [(&eng_a, "h1"), (&eng_b, "h1")] {
+        add_hook(
+            eng,
+            id,
+            HookTargetPreset::Webhook,
+            format!("{fail_url}/dlq"),
+            None,
+            0,
+            HookEventFilter::default(),
+        );
+    }
+    let ra = eng_a.dispatch_event_at(&e, 1_000).await.unwrap();
+    let rb = eng_b.dispatch_event_at(&e, 1_000).await.unwrap();
+    assert_ne!(
+        ra[0].dlq_entry.as_ref().unwrap().entry_id,
+        rb[0].dlq_entry.as_ref().unwrap().entry_id
+    );
+    assert_ne!(
+        ra[0].record.as_ref().unwrap().delivery_id,
+        rb[0].record.as_ref().unwrap().delivery_id
+    );
+    fail_srv.abort();
+}

@@ -14,5 +14,6 @@ mod tests;
 
 pub use durable::DurableControlPlane;
 pub use ephemeral::{
-    EphemeralControlPlane, EphemeralRuntime, PeerHealth, PeerHealthTable, SelfReplicaView,
+    EphemeralControlPlane, EphemeralRuntime, EventRing, GrayFailureBrakeNotice, PeerHealth,
+    PeerHealthTable, SelfReplicaView,
 };

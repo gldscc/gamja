@@ -1,10 +1,11 @@
 use super::{
-    AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, PartitionDirectory, TableCatalog,
-    commands::ClientDedupRecord, placement_key, placement_key_parts, read_raft_meta_in_read,
+    AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE, PartitionDirectory,
+    TableCatalog, commands::ClientDedupRecord, placement_key, placement_key_parts,
+    read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
-    ca::{CaRootRecord, JoinTokenRecord},
+    ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
 };
 use contracts::{
     agent::NodeState,
@@ -25,6 +26,11 @@ use transport::control::Placement;
 impl ControllerStore {
     pub fn get_ca_root(&self) -> Result<Option<Arc<CaRootRecord>>> {
         Ok(self.snapshot.load().topology.ca_root.clone())
+    }
+
+    pub fn get_issued_cert(&self, serial: u64) -> Result<Option<IssuedCertRecord>> {
+        let tx = self.db.begin_read()?;
+        ISSUED_CERTS_TABLE.get_read(&tx, &serial.to_be_bytes())
     }
 
     pub fn get_client_dedup(&self, request_id: &str) -> Result<Option<ClientDedupRecord>> {

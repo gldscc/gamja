@@ -224,6 +224,9 @@ fn record_alive_reports(
             consensus
                 .ephemeral()
                 .record_alive(agent.replica_id, node_id, now_ms);
+            consensus
+                .ephemeral()
+                .clear_gray_failure_brake(agent.replica_id);
             accepted_alive += 1;
             if agent.node_state == NodeState::Degraded {
                 recover_to_active.push((agent.replica_id, NodeState::Active));

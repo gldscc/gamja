@@ -205,17 +205,21 @@ pub(super) fn apply_record_autorag_status(
     upsert_dlq: Vec<AutoRagDlqEntry>,
     audit: Option<AuditInput>,
 ) -> ApplyResult {
+    if let Some(s) = &stats {
+        validate_policy_id_arg(&s.policy_id)?;
+    }
+    for entry in &upsert_dlq {
+        validate_policy_id_arg(&entry.policy_id)?;
+        validate_policy_id_arg(&entry.entry_id)?;
+    }
     let mut tbl = tx.open_table(OPS_STATE)?;
     let mut delta = SnapshotDelta::default();
     if let Some(s) = stats {
-        validate_policy_id_arg(&s.policy_id)?;
         let s_key = autorag_stats_key(&s.policy_id);
         AUTORAG_STATS_CODEC.put_into(&mut tbl, s_key.as_slice(), &s)?;
         delta.ops.upsert_autorag_stats.push(s);
     }
     for entry in upsert_dlq {
-        validate_policy_id_arg(&entry.policy_id)?;
-        validate_policy_id_arg(&entry.entry_id)?;
         let d_key = autorag_dlq_key(&entry.policy_id, &entry.entry_id);
         AUTORAG_DLQ_CODEC.put_into(&mut tbl, d_key.as_slice(), &entry)?;
         delta.ops.upsert_autorag_dlq.push(entry);

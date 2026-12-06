@@ -20,21 +20,25 @@ pub(super) fn apply_upsert_agent(
     mut record: Box<AgentRecord>,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
+    let prev_state = {
+        let tbl = tx.open_table(AGENTS_TABLE.def())?;
+        let prev = AGENTS_TABLE
+            .get_from(&tbl, record.replica_id.as_bytes().as_slice())?
+            .map(|r| r.node_state);
+        if prev.is_none() && tbl.len()? >= MAX_RECORDS {
+            return Ok((
+                ApplyOutcome::Rejected {
+                    kind: RejectedKind::ResourceExhausted,
+                    message: "agents table limit reached".into(),
+                },
+                delta,
+            ));
+        }
+        prev
+    };
     reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
 
     let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
-    let prev_state = AGENTS_TABLE
-        .get_from(&tbl, record.replica_id.as_bytes().as_slice())?
-        .map(|r| r.node_state);
-    if prev_state.is_none() && tbl.len()? >= MAX_RECORDS {
-        return Ok((
-            ApplyOutcome::Rejected {
-                kind: RejectedKind::ResourceExhausted,
-                message: "agents table limit reached".into(),
-            },
-            delta,
-        ));
-    }
     AGENTS_TABLE.put_into(&mut tbl, record.replica_id.as_bytes().as_slice(), &record)?;
     drop(tbl);
 

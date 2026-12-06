@@ -183,15 +183,34 @@ pub(super) fn apply_locked(
         let cmd = COMMAND_CODEC.decode(&entry.payload)?;
 
         let tx = db.begin_write()?;
-        let mut next_meta = guard.meta.clone();
+        let pre_apply_meta = guard.meta.clone();
+        let mut next_meta = pre_apply_meta.clone();
         next_meta.committed_order = next_meta.committed_order.max(target_commit);
         next_meta.applied_order = next_order;
         next_meta.applied_term = batch.entry_term.0;
 
+        let is_top_level_leaf = !matches!(
+            cmd,
+            ControllerCommand::Batch { .. } | ControllerCommand::Deduplicated(_)
+        );
         let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd, ctx)?;
         let outbox_events = delta.ops.outbox_events.clone();
-        save_raft_meta(&tx, &next_meta)?;
-        tx.commit()?;
+        if is_top_level_leaf && matches!(outcome, ApplyOutcome::Rejected { .. }) {
+            // Structural rollback guarantee: discard any staged writes in `tx` and commit only
+            // the advanced Raft applied cursor with unmodified state-machine metadata.
+            drop(tx);
+            let mut clean_meta = pre_apply_meta;
+            clean_meta.committed_order = next_meta.committed_order;
+            clean_meta.applied_order = next_order;
+            clean_meta.applied_term = batch.entry_term.0;
+            let meta_tx = db.begin_write()?;
+            save_raft_meta(&meta_tx, &clean_meta)?;
+            meta_tx.commit()?;
+            next_meta = clean_meta;
+        } else {
+            save_raft_meta(&tx, &next_meta)?;
+            tx.commit()?;
+        }
         guard.meta = next_meta;
         let next_snap = snapshot.load().apply_delta(&guard.meta, &guard.log, delta);
         snapshot.store(Arc::new(next_snap));
@@ -216,7 +235,8 @@ fn apply_command_in_tx(
         return Ok(ApplyOutcome::rejected(kind, message));
     }
 
-    match cmd.domain() {
+    let saved_meta = meta.clone();
+    let (outcome, delta) = match cmd.domain() {
         CommandDomain::Control => apply_control_command(tx, meta, cmd, ctx),
         CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
         CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
@@ -228,7 +248,12 @@ fn apply_command_in_tx(
         CommandDomain::Projections => finish_apply(apply_projections_command(tx, meta, cmd)),
         CommandDomain::AutoRag => finish_apply(apply_autorag_command(tx, meta, cmd)),
         CommandDomain::Shield => finish_apply(apply_shield_command(tx, meta, cmd)),
+    }?;
+    if matches!(outcome, ApplyOutcome::Rejected { .. }) {
+        *meta = saved_meta;
+        return Ok((outcome, SnapshotDelta::default()));
     }
+    Ok((outcome, delta))
 }
 
 fn apply_control_command(

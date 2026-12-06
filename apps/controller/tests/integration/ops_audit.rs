@@ -651,3 +651,112 @@ fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
 
     node.shutdown()
 }
+
+#[test]
+fn a33_controller_hook_upsert_preserves_existing_hmac_secret_when_omitted_empty_or_redacted()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "a33-hook-secret-cluster")?;
+    cfg.allow_loopback_hooks = true;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let sig_header = Arc::new(parking_lot::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let cap = Arc::clone(&sig_header);
+    let (hook_url, srv) = rt.block_on(async move {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let cap = Arc::clone(&cap);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if let Some((hdrs, body)) = raw.split_once("\r\n\r\n") {
+                        let sig = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                l.split_once(':').and_then(|(k, v)| {
+                                    k.trim()
+                                        .eq_ignore_ascii_case(hooks::GAMJA_SIGNATURE_HEADER)
+                                        .then(|| v.trim().to_owned())
+                                })
+                            })
+                            .unwrap_or_default();
+                        cap.lock().push((sig, body.as_bytes().to_vec()));
+                    }
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/hook"), h)
+    });
+
+    let node = ControllerNode::start(cfg)?;
+    let (admin, ap, api) = (
+        mk_admin(seeds, &init)?,
+        peer(PeerRole::CliAdmin, "bootstrap-admin"),
+        ApiCaller::new(&node),
+    );
+
+    // 1. Create hook with HMAC secret.
+    let create_req: contracts::events::HookUpsertRequest = de(&format!(
+        r#"{{"id":"a33-hook","name":"Initial","preset":"webhook","url":"{hook_url}","secret":"super-secret-hmac-9876","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["io.gamja.*"],"min_severity":"info","subjects":[]}}}}"#
+    ));
+    let created = admin.upsert_hook_with_loopback(&create_req, true)?;
+    assert_eq!(created.secret_masked.as_deref(), Some("****9876"));
+
+    // 2. Update hook leaving secret omitted, empty "", "[REDACTED]", and masked "****9876".
+    for secret_json in ["null", r#""""#, r#""[REDACTED]""#, r#""****9876""#] {
+        let resp = api.post_json(
+            &ap,
+            "/v1/ctrl/hooks/upsert",
+            &serde_json::from_str::<Value>(&format!(
+                r#"{{"id":"a33-hook","name":"Updated","preset":"webhook","url":"{hook_url}","secret":{secret_json},"enabled":true,"dedup_window_secs":5,"filter":{{"event_types":["io.gamja.*"],"min_severity":"info","subjects":[]}}}}"#
+            ))
+            .unwrap(),
+        );
+        assert_eq!(resp.status, 200, "upsert with secret={secret_json} failed");
+        let cfg_resp: contracts::events::HookConfig = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            cfg_resp.secret_masked.as_deref(),
+            Some("****9876"),
+            "secret was wiped on secret={secret_json}"
+        );
+    }
+
+    // 3. Test delivery still signs with the original HMAC secret.
+    let evt = CloudEvent::new(
+        "e-a33",
+        "ctrl/1",
+        "io.gamja.hook.test",
+        1_700_000_000_000,
+        "a33-hook",
+        EventSeverity::Warning,
+        json!({"ok": true}),
+    );
+    let tr = api.post_json(
+        &ap,
+        "/v1/ctrl/hooks/test",
+        &json!({"hook_id": "a33-hook", "event": evt}),
+    );
+    assert_eq!(tr.status, 200);
+    let captured = sig_header.lock();
+    assert_eq!(captured.len(), 1);
+    assert!(hooks::verify_hmac_sha256(
+        b"super-secret-hmac-9876",
+        &captured[0].1,
+        &captured[0].0
+    ));
+
+    srv.abort();
+    node.shutdown()
+}

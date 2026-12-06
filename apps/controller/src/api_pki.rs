@@ -8,7 +8,7 @@ use crate::{
         ok_json, ok_json_arcs, propose_error_response,
     },
     audit::AuditInput,
-    ca::{self, JoinTokenRecord},
+    ca::{self, CaRootRecord, IssuedCertRecord, JoinTokenRecord},
     consensus::ProposeError,
     store::ControllerCommand,
 };
@@ -20,6 +20,47 @@ use model::Error;
 use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, now_secs};
 use transport::{ControllerHttpResponse, control::Owner, control::Placement};
 
+fn enroll_reply_from_record(ca_root: &CaRootRecord, cert: &IssuedCertRecord) -> EnrollReply {
+    EnrollReply {
+        cluster_id: ca_root.cluster_id.clone(),
+        role: cert.role,
+        node_id: cert.node_id.clone(),
+        serial: cert.serial,
+        ca_cert_pem: ca_root.root_cert_pem.clone(),
+        cert_pem: cert.cert_pem.clone(),
+        issued_at_ms: cert.issued_at_ms,
+        expires_at_ms: cert.expires_at_ms,
+    }
+}
+
+fn load_idempotent_enroll_reply(
+    store: &crate::store::ControllerStore,
+    ca_root: &CaRootRecord,
+    token_rec: &JoinTokenRecord,
+    pubkey_hash: &[u8; 32],
+    node_id: &str,
+) -> std::result::Result<Option<EnrollReply>, ControllerHttpResponse> {
+    let Some(existing) = token_rec.find_enrollment(pubkey_hash) else {
+        return Ok(None);
+    };
+    if existing.node_id != node_id {
+        return Err(error_response(Error::Conflict(
+            "join token pubkey already enrolled for a different node_id".into(),
+        )));
+    }
+    let cert = store
+        .get_issued_cert(existing.serial)
+        .map_err(error_response)?
+        .ok_or_else(|| error_json(409, "join token already consumed"))?;
+    if cert.revoked {
+        return Err(error_json(401, "issued certificate has been revoked"));
+    }
+    if cert.cert_pem.is_empty() {
+        return Err(error_json(409, "join token already consumed"));
+    }
+    Ok(Some(enroll_reply_from_record(ca_root, &cert)))
+}
+
 pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
@@ -30,20 +71,32 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     let _sign_guard = state.ca_sign_lock.lock();
     let now_secs = now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
+    let store = state.consensus.store();
 
-    let token_rec = match state.consensus.store().get_join_token(&req.token_id) {
+    let token_rec = match store.get_join_token(&req.token_id) {
         Ok(Some(rec)) => rec,
         Ok(None) => return error_json(401, "unknown join token"),
         Err(err) => return error_response(err),
     };
-    if let Err(err) = ca::verify_enrollment_request(&token_rec, &req, now_ms) {
+    if let Err(err) = ca::verify_enrollment_auth(&token_rec, &req, now_ms) {
         return error_response(err);
     }
-    let ca_root = match state.consensus.store().get_ca_root() {
+    let ca_root = match store.get_ca_root() {
         Ok(Some(root)) => root,
         Ok(None) => return error_json(503, "controller Root CA is not initialized"),
         Err(err) => return error_response(err),
     };
+    let pubkey_hash = ca::pubkey_sha256(&req.pubkey_sec1);
+    match load_idempotent_enroll_reply(store, &ca_root, &token_rec, &pubkey_hash, &req.node_id) {
+        Ok(Some(reply)) => return ok_json(&reply),
+        Ok(None) => {}
+        Err(resp) => return resp,
+    }
+    if token_rec.summary.used_count >= token_rec.summary.max_uses {
+        return error_response(Error::Conflict(
+            "join token has already been consumed (one-time replay rejected)".into(),
+        ));
+    }
     let parsed_ips = match LeafCertSpec::parse_ip_sans(&req.ip_addrs) {
         Ok(ips) => ips,
         Err(err) => return error_response(err),
@@ -87,6 +140,13 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     };
     if let Err(err) = committed.into_result() {
         return error_response(err);
+    }
+
+    if let Ok(Some(updated_tok)) = store.get_join_token(&req.token_id)
+        && let Ok(Some(reply)) =
+            load_idempotent_enroll_reply(store, &ca_root, &updated_tok, &pubkey_hash, &req.node_id)
+    {
+        return ok_json(&reply);
     }
 
     ok_json(&EnrollReply {
@@ -218,6 +278,7 @@ pub(crate) fn handle_issue_token(
             let record = JoinTokenRecord {
                 summary: summary.clone(),
                 secret_hash: token.secret_hash(),
+                enrollments: Vec::new(),
             };
             let target = s
                 .node_hint
