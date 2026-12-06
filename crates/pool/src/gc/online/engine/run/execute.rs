@@ -48,7 +48,7 @@ impl OnlineGcEngine {
         &self,
         snap_mark: &volume::Snapshot,
         g_mark: u64,
-        active_cursors: &[SegmentRef],
+        _active_cursors: &[SegmentRef],
         threshold_pct: u8,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(OnlineMarks, Vec<CandidateSegment>)> {
@@ -82,13 +82,11 @@ impl OnlineGcEngine {
             scratch_pages: pages,
             ..Default::default()
         };
-        let trace_outcome = trace::live_set(
+        let _trace_outcome = trace::live_set(
             snap_mark,
             &mut marks,
             TracePolicy {
-                verify_payloads: false,
                 has_block_references: survey.block_references != 0,
-                check_every: 256,
                 check,
             },
             &mut mark_stats,
@@ -98,10 +96,7 @@ impl OnlineGcEngine {
             snap_mark,
             &mut marks,
             CandidateSelectRequest {
-                g_mark,
-                active_cursors,
                 threshold_pct,
-                has_block_pins: trace_outcome.has_block_pins,
                 limit: self.config.max_segments_per_run,
                 check,
             },
@@ -120,10 +115,6 @@ impl OnlineGcEngine {
     ) -> Result<CompactionSummary> {
         let mut summary = CompactionSummary::default();
         let candidate_set: BTreeSet<SegmentRef> = candidates.iter().map(|c| c.segment).collect();
-        if candidate_set.is_empty() {
-            return Ok(summary);
-        }
-
         let effective_bw = tier.effective_bandwidth_bytes_per_sec(self.config.max_bytes_per_sec);
         let max_batch_bytes = self
             .config
@@ -136,21 +127,23 @@ impl OnlineGcEngine {
             .min(effective_bw);
         let mut bucket = TokenBucket::new(effective_bw, burst_bytes);
 
-        let compact_stats = relocate_candidates(
-            self,
-            snap_mark,
-            marks,
-            &mut bucket,
-            RelocateRequest {
-                candidate_set: &candidate_set,
-                max_batch_bytes,
-                deadline,
-                check,
-            },
-        )?;
-        summary.compacted_chunks = compact_stats.gc.copied_chunks;
-        summary.compacted_bytes = compact_stats.gc.copied_bytes;
-        summary.cas_skipped = compact_stats.skipped;
+        if !candidate_set.is_empty() {
+            let compact_stats = relocate_candidates(
+                self,
+                snap_mark,
+                marks,
+                &mut bucket,
+                RelocateRequest {
+                    candidate_set: &candidate_set,
+                    max_batch_bytes,
+                    deadline,
+                    check,
+                },
+            )?;
+            summary.compacted_chunks = compact_stats.gc.copied_chunks;
+            summary.compacted_bytes = compact_stats.gc.copied_bytes;
+            summary.cas_skipped = compact_stats.skipped;
+        }
 
         let prune_stats = prune_dead_metadata(
             self,

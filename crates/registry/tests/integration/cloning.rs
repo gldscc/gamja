@@ -162,17 +162,23 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     let ObjectReference::Blob(rcpt) = src.reference else {
         panic!()
     };
-    let loc_addr = {
+    let (shard_path, off) = {
         let mut cur = p.blob().manifest(&rcpt).unwrap();
-        let entry = cur.next_chunk().unwrap().unwrap();
-        cur.locator(entry.handle).unwrap().address
+        let (_entry, ptr) = cur.next_extent().unwrap().unwrap();
+        let ptr = ptr.unwrap();
+        let loc = p.blob().slab().slab_location(ptr.slab_id).unwrap();
+        let mut slab_dir = img.canonicalize().unwrap().into_os_string();
+        slab_dir.push(".slab");
+        let shard = std::path::PathBuf::from(slab_dir)
+            .join(model::hex::encode(&loc.shards[0].replica_id))
+            .join(format!("slab-{:016x}-00.slab", ptr.slab_id.0));
+        (shard, 71 + u64::from(ptr.byte_offset))
     };
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&img)
+        .open(&shard_path)
         .unwrap();
-    let off = volume::format::physical(loc_addr).unwrap();
     f.seek(SeekFrom::Start(off)).unwrap();
     let mut byte = [0];
     f.read_exact(&mut byte).unwrap();

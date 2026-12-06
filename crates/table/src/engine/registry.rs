@@ -7,7 +7,7 @@ use crate::engine::{
 };
 use arc_swap::{ArcSwap, Guard};
 use contracts::table::TableId;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
 
 /// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
@@ -158,11 +158,6 @@ impl VectorIndexRegistry {
             multivec_indexes: Arc::new(CowMap::new()),
             maint_lock: Arc::new(Mutex::new(())),
         }
-    }
-
-    #[inline]
-    pub(super) fn lock_maint(&self) -> MutexGuard<'_, ()> {
-        self.maint_lock.lock()
     }
 
     #[inline]

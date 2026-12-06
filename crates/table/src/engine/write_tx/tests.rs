@@ -172,7 +172,8 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
     store.transaction_wait(Duration::from_secs(5), |tx| tx.put(&k1, b"snap-v1"))?;
 
     let snap = store.snapshot()?;
-    let mut wtx = TableWriteTx::new(snap);
+    let slab = crate::engine::local_slab::shared_arc_for_store(&store);
+    let mut wtx = TableWriteTx::new(snap, Arc::clone(&slab));
     assert!(wtx.contains_key(&k1)?);
     assert!(wtx.value_equals(&k1, b"snap-v1")?);
     assert!(!wtx.contains_key(&k2)?);
@@ -206,30 +207,29 @@ fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() 
         encoded.len() + EXTENT_REF_ENCODED_BYTES
     );
 
-    // Chunked payload round-trip via zero-copy `decode_row_from_write_tx` and `decode_row_from_snapshot`.
+    // Slab-spilled payload round-trip via zero-copy `decode_row_from_write_tx` and `decode_row_from_snapshot`.
     let big_item = BTreeMap::from([
         ("pk".into(), AttributeValue::S("chunked".into())),
         ("data".into(), AttributeValue::B(vec![0x7f; 110 * 1024])),
     ]);
     let row_k = keys::row_key(tid, &tkey("chunked", None))?;
-    let row_val =
-        crate::engine::codec::encode_row_for_write_tx(&mut wtx, tid, &row_k, &big_item, None)?;
-    assert_eq!(row_val[0], crate::engine::codec::ROW_TAG_CHUNKED);
+    let row_val = crate::engine::codec::encode_row_for_write_tx(&mut wtx, &big_item, None)?;
+    assert_eq!(row_val[0], crate::engine::codec::ROW_TAG_SLAB);
     wtx.put_owned(row_k.clone(), row_val)?;
     let decoded_in_tx = wtx
         .with_value(&row_k, |raw| {
             crate::engine::codec::decode_row_from_write_tx(&wtx, raw)
         })?
-        .expect("chunked row in tx");
+        .expect("slab row in tx");
     assert_eq!(decoded_in_tx, big_item);
 
     wtx.drop_snapshot();
     wtx.apply_to_store(&store, Duration::from_secs(5))?;
 
     let post_snap = store.snapshot()?;
-    let raw_post = post_snap.get(&row_k)?.expect("persisted chunked row");
+    let raw_post = post_snap.get(&row_k)?.expect("persisted slab row");
     assert_eq!(
-        crate::engine::codec::decode_row_from_snapshot(&post_snap, &raw_post)?,
+        crate::engine::codec::decode_row_from_snapshot(&post_snap, slab.as_ref(), &raw_post)?,
         big_item
     );
     Ok(())
@@ -245,7 +245,10 @@ fn write_tx_savepoint_commits_and_rolls_back_all_accumulators() -> Result<()> {
     let ext_k = keys::vec_list_extent_key(tid, 2, 9)?;
 
     let snap = store.snapshot()?;
-    let mut wtx = TableWriteTx::new(snap);
+    let mut wtx = TableWriteTx::new(
+        snap,
+        crate::engine::local_slab::shared_arc_for_store(&store),
+    );
     wtx.put(&k1, b"base-v1")?;
     wtx.put(&k2, b"base-v2")?;
     wtx.record_hybrid_extent_delta(10, 2);
@@ -392,7 +395,11 @@ fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> 
     for seq in 1..=(TOTAL_OPS as u64) {
         let c_key = keys::cdc_key(tid, seq)?;
         let raw_cdc = snap.get(&c_key)?.expect("gapless cdc record");
-        let rec = crate::engine::codec::decode_cdc_from_snapshot(&snap, &raw_cdc)?;
+        let rec = crate::engine::codec::decode_cdc_from_snapshot(
+            &snap,
+            engine.slab_port().as_ref(),
+            &raw_cdc,
+        )?;
         seen_seqs.push(rec.sequence);
     }
     let expected_seqs: Vec<u64> = (1..=(TOTAL_OPS as u64)).collect();
@@ -902,7 +909,11 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
         let c_key = keys::cdc_key(tid, seq)?;
         let rec = snap
             .get_with(&c_key, |raw| {
-                crate::engine::codec::decode_cdc_from_snapshot(&snap, raw)
+                crate::engine::codec::decode_cdc_from_snapshot(
+                    &snap,
+                    reopened.slab_port().as_ref(),
+                    raw,
+                )
             })?
             .expect("cdc record survives WAL replay");
         assert_eq!(rec.sequence, seq);

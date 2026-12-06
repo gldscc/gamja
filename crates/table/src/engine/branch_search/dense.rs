@@ -137,7 +137,7 @@ impl QueryPlan for DensePlan {
         {
             return Ok(());
         }
-        let mut item = row.view.decode_row(row.snap, row.raw_val)?;
+        let mut item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
         if let Some(f) = &prepared.filter
             && !f.eval(&item)?
         {

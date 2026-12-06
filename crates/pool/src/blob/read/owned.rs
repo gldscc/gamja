@@ -157,67 +157,17 @@ impl Drop for Loan {
         }
     }
 }
-#[derive(Default)]
-pub(super) struct Reader {
-    encoded: Vec<u8>,
-    decoder: compression::Decoder,
+struct TrackedSlabChunk {
+    bytes: Bytes,
+    _loan: Loan,
 }
-fn resize(bytes: &mut Vec<u8>, length: usize) -> Result<()> {
-    if length > bytes.capacity() {
-        let capacity = length.next_power_of_two().min(MAX);
-        bytes
-            .try_reserve_exact(capacity - bytes.len())
-            .map_err(|_| Error::ResourceExhausted("owned chunk buffer allocation failed".into()))?;
+
+impl AsRef<[u8]> for TrackedSlabChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
-    if bytes.capacity() > MAX {
-        return Err(Error::corruption("owned chunk allocation exceeds bound"));
-    }
-    bytes.resize(length, 0);
-    Ok(())
 }
-impl Reader {
-    pub fn read(
-        &mut self,
-        snapshot: &Snapshot,
-        location: Locator,
-        mut loan: Loan,
-    ) -> Result<Bytes> {
-        let stored = location.stored_bytes as usize;
-        let logical = location.logical_bytes as usize;
-        if stored == 0 || stored > MAX || logical == 0 || logical > MAX {
-            return Err(Error::corruption("native chunk exceeds bounded length"));
-        }
-        if location.codec == compression::RAW {
-            let bytes = &mut loan.bytes;
-            resize(bytes, stored)?;
-            snapshot.read_bytes(location.address, bytes)?;
-            let raw = self.decoder.decode(location.codec, bytes, logical)?;
-            if ChunkId::from_bytes(raw) != location.hash {
-                return Err(Error::corruption("native chunk digest mismatch"));
-            }
-        } else {
-            resize(&mut self.encoded, stored)?;
-            snapshot.read_bytes(location.address, &mut self.encoded)?;
-            self.decoder
-                .replace_output(std::mem::take(&mut loan.bytes))?;
-            let checked = self
-                .decoder
-                .decode(location.codec, &self.encoded, logical)
-                .and_then(|raw| {
-                    if ChunkId::from_bytes(raw) == location.hash {
-                        Ok(())
-                    } else {
-                        Err(Error::corruption("native chunk digest mismatch"))
-                    }
-                });
-            loan.bytes = self.decoder.take_output();
-            checked?;
-            if loan.bytes.capacity() > MAX {
-                return Err(Error::corruption(
-                    "decoded allocation exceeds bounded chunk",
-                ));
-            }
-        }
-        Ok(Bytes::from_owner(loan))
-    }
+
+pub(super) fn wrap_slab(bytes: Bytes, loan: Loan) -> Bytes {
+    Bytes::from_owner(TrackedSlabChunk { bytes, _loan: loan })
 }

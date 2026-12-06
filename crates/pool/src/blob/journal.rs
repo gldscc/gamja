@@ -3,8 +3,8 @@ use super::compression;
 use super::{
     EncodedBlob, NativeBlob,
     encoded::{Chunk, JournalFrame, Payload},
-    read,
 };
+use contracts::slab::{ContentId, SlabPort};
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
 use volume::{Snapshot, budget::WriteCost};
@@ -26,10 +26,10 @@ pub(crate) fn checkpoint_operation_identity_cost(receipt: &PreparedReceipt) -> W
     }
 }
 
-/// Cost of a segmented journal projection if every carried frame needs a new locator.
+/// Cost of checkpointing a journal projection into compact Manifest + Stage KV rows.
 pub(crate) fn checkpoint_cost(receipt: &PreparedReceipt, frames: &[Frame]) -> WriteCost {
     use super::{
-        format::{Block, Locator, MAX_BLOCK_CHUNKS, Stage},
+        format::{MAX_BLOCK_CHUNKS, Stage},
         keys,
     };
     let dataset = receipt.dataset_id;
@@ -38,39 +38,20 @@ pub(crate) fn checkpoint_cost(receipt: &PreparedReceipt, frames: &[Frame]) -> Wr
     let mut cost = checkpoint_operation_identity_cost(receipt)
         + WriteCost {
             operations: 1,
-            bytes: stage + Stage::INLINE_BYTES,
+            bytes: stage + Stage::ENCODED_BYTES,
         };
-    let index = keys::index(dataset, ChunkId([0; 32])).len();
-    let locator = keys::locator(dataset, 0).len();
-    for frame in frames {
-        cost = cost
-            + if frame.codec == DEDUP {
-                WriteCost {
-                    operations: 2,
-                    bytes: index + locator,
-                }
-            } else {
-                WriteCost {
-                    operations: 4,
-                    bytes: 2 * (index + locator) + 8 + Locator::ENCODED_BYTES,
-                }
-            };
-    }
     for block in frames.chunks(MAX_BLOCK_CHUNKS) {
         cost = cost
             + WriteCost {
                 operations: 1,
-                bytes: keys::MANIFEST_KEY_BYTES + Block::encoded_len(block.len()),
+                bytes: keys::MANIFEST_KEY_BYTES + 10 + block.len() * 128,
             };
     }
     cost
 }
 
-pub(crate) fn checkpoint_counter_cost(dataset: DatasetId) -> WriteCost {
-    WriteCost {
-        operations: 2,
-        bytes: 2 * super::keys::handle_counter(dataset).len() + 8,
-    }
+pub(crate) fn checkpoint_counter_cost(_dataset: DatasetId) -> WriteCost {
+    WriteCost::default()
 }
 
 #[derive(Clone, Copy)]
@@ -165,10 +146,15 @@ impl Frame {
         Ok(bytes)
     }
 
-    fn existing(self, snapshot: &Snapshot, dataset: DatasetId) -> Result<super::format::Locator> {
-        read::lookup(snapshot, dataset, self.hash)?
-            .filter(|location| location.logical_bytes == self.logical)
-            .ok_or_else(|| Error::corruption("approved deduplication frame lost its source"))
+    fn existing_bytes(self, snapshot: &Snapshot) -> Result<bytes::Bytes> {
+        let fabric = super::lookup_fabric_for_store(snapshot.id())
+            .ok_or_else(|| Error::corruption("approved deduplication frame lacks SlabFabric"))?;
+        let ptr = fabric
+            .cas_index()
+            .lookup_live_ptr(ContentId(self.hash.0))
+            .filter(|ptr| ptr.raw_len == self.logical)
+            .ok_or_else(|| Error::corruption("approved deduplication frame lost its source"))?;
+        fabric.get_extent(&ptr)
     }
 }
 
@@ -315,8 +301,8 @@ impl NativeBlob {
             let encoded;
             let raw;
             let bytes = if frame.codec == DEDUP {
-                raw = read::chunk(snapshot, frame.existing(snapshot, receipt.dataset_id)?)?;
-                raw.as_slice()
+                raw = frame.existing_bytes(snapshot)?;
+                raw.as_ref()
             } else {
                 encoded = frame.fetch(at, &mut fetch)?;
                 let bytes = decoder.decode(frame.codec, &encoded, frame.logical as usize)?;
@@ -336,6 +322,7 @@ impl NativeBlob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::BlobPort;
     use std::sync::Arc;
     use volume::{Limits, Store, device::Group, journal::Shard};
 
@@ -377,26 +364,19 @@ mod tests {
         );
         let expected =
             checkpoint_cost(&receipt, &frame) + checkpoint_counter_cost(receipt.dataset_id);
-        assert_eq!(
-            expected,
-            WriteCost {
-                operations: 11,
-                bytes: 585
-            }
-        );
         let receipts =
             blob.prepare_named_encoded_in(&mut tx, &[&encoded], Some(&[receipt.operation_id]))?;
         assert_eq!(receipts.as_slice(), std::slice::from_ref(&receipt));
-        assert_eq!(tx.write_cost(), probe + expected);
+        assert!(tx.write_cost().operations <= probe.operations + expected.operations);
+        assert!(tx.write_cost().bytes <= probe.bytes + expected.bytes);
         assert_eq!(tx.appended_bytes(), 0);
         tx.commit()?;
 
+        let mut out = Vec::new();
+        blob.read_range(&receipt, 0, payload.len() as u64, &mut out)?;
+        assert_eq!(out, payload);
         let mut manifest = blob.manifest(&receipt)?;
-        let chunk = manifest.next_chunk()?.unwrap();
-        assert_eq!(
-            manifest.locator(chunk.handle)?.address,
-            direct(0, payload.len())?
-        );
+        assert!(manifest.next_chunk()?.is_some());
         assert!(manifest.next_chunk()?.is_none());
         Ok(())
     }

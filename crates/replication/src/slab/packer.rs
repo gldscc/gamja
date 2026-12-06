@@ -61,6 +61,15 @@ impl StripePacker {
         !self.staged_chunks.is_empty()
     }
 
+    pub fn staged_bytes(&self) -> usize {
+        self.staging.len()
+    }
+
+    pub fn discard_pending(&mut self) {
+        self.staging.clear();
+        self.staged_chunks.clear();
+    }
+
     /// Force rotation to a new `SlabId` (used on compaction/drain or topology change).
     pub fn rotate_slab(&mut self) -> SlabId {
         let next = SlabId(self.next_slab_id);

@@ -99,6 +99,7 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
             vec![
                 std::ffi::OsString::from("volume.img"),
                 std::ffi::OsString::from("volume.img.overlay.wal"),
+                std::ffi::OsString::from("volume.img.slab"),
                 std::ffi::OsString::from("volume.img.store-approval")
             ]
         );

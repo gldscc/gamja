@@ -484,3 +484,44 @@ fn blake3_verification_rejects_corrupt_extent_content_id() -> Result<()> {
     assert!(matches!(err, Error::Corruption(_)));
     Ok(())
 }
+
+#[test]
+fn max_slab_bytes_capacity_limit_fails_closed_and_reclaims_after_compaction() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets = vec![make_target(1, 100, false)];
+    let transport = Arc::new(LocalSlabTransport::open(dir.path().join("slabs"))?);
+    let mut cfg = SlabFabricConfig::new(targets);
+    cfg.fault_tolerance = 0;
+    cfg.cache_budget_bytes = 0;
+    cfg.max_slab_bytes = Some(128 * 1024);
+    let fabric = SlabFabric::new(cfg, transport)?;
+
+    let incompressible = |len: usize, seed: u64| {
+        let mut buf = vec![0u8; len];
+        for (idx, chunk) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *chunk = model::splitmix64((idx as u64).wrapping_add(seed)).to_le_bytes();
+        }
+        buf
+    };
+    let p1 = incompressible(56 * 1024, 100);
+    let p2 = incompressible(56 * 1024, 100_000);
+    let e1 = fabric.put_chunk(&p1)?;
+    let e2 = fabric.put_chunk(&p2)?;
+
+    // Incompressible 64 KiB payload exceeds remaining ~16 KiB headroom and fails closed.
+    let over = incompressible(64 * 1024, 999_000);
+    let err = fabric.put_chunk(&over).unwrap_err();
+    assert!(matches!(err, Error::ResourceExhausted(_)));
+
+    // Existing extents stay intact; releasing both and compacting retired slabs reclaims headroom.
+    assert_eq!(fabric.get_extent(&e1)?.as_ref(), p1.as_slice());
+    fabric.release_extent(&e1)?;
+    fabric.release_extent(&e2)?;
+    let _ = fabric.seal_active_slab()?;
+    let report = fabric.compact_eligible_slabs()?;
+    assert_eq!(report.compacted_slabs, 1);
+
+    let e3 = fabric.put_chunk(&over)?;
+    assert_eq!(fabric.get_extent(&e3)?.as_ref(), over.as_slice());
+    Ok(())
+}

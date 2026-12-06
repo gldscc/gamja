@@ -39,6 +39,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
         },
     };
 
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster.slab"))?;
     let mut inodes = Vec::new();
     for tag in ["p", "f1", "f2"] {
         let img = create_image(
@@ -47,7 +48,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
             128 << 20,
             Limits::default(),
         )?;
-        let rt = open_shared_runtime(&img)?;
+        let rt = open_shared_runtime_with_fabric(&img, Arc::clone(&cluster_slab))?;
         let w = DispatchWorkers::start(&rt, 1);
         let blk = rt.block_owner(shard);
         blk.create(
@@ -70,9 +71,30 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     assert_eq!((inodes[0], inodes[1]), (inodes[1], inodes[2]));
     let file_inode = inodes[0];
 
-    let p = ReplicaNode::open(dir.path(), "p", group, 1, false)?;
-    let f1 = ReplicaNode::open(dir.path(), "f1", group, 2, false)?;
-    let f2 = ReplicaNode::open(dir.path(), "f2", group, 3, false)?;
+    let p = ReplicaNode::open_with_slab(
+        dir.path(),
+        "p",
+        group,
+        1,
+        false,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f1 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        false,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
+    let f2 = ReplicaNode::open_with_slab(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        false,
+        Some(Arc::clone(&cluster_slab)),
+    )?;
     let coord = start_quorum(group, 1, 1, &p, &[&f1, &f2])?;
     let workers_p = DispatchWorkers::start(&p.rt, 2);
 
@@ -137,7 +159,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     drop((coord, p, f1, f2));
 
     for img in &imgs {
-        let rt = open_shared_runtime(img)?;
+        let rt = open_shared_runtime_with_fabric(img, Arc::clone(&cluster_slab))?;
         let mut blk_out = vec![0u8; block_data.len()];
         rt.block_owner(shard).read(access, 0, &mut blk_out)?;
         assert_eq!(blk_out, block_data);

@@ -287,7 +287,9 @@ impl TableEngine {
         }
 
         let params = to_bm25_params(spec.metric)?;
-        let cold_manifest = load_cold_sparse_manifest_snap(snap, table_id, sidx_id)?.map(Arc::new);
+        let cold_manifest =
+            load_cold_sparse_manifest_snap(snap, self.slab_port().as_ref(), table_id, sidx_id)?
+                .map(Arc::new);
         let mut doc_lens = DocLenTable::new();
         let sdoc_prefix = keys::sparse_doc_prefix(table_id, sidx_id)?;
         scan_snapshot_prefix(snap, &sdoc_prefix, None, true, |k, v| {
@@ -394,19 +396,12 @@ pub(crate) fn resolve_doc_id_from_snap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        engine::{
-            hybrid::codec::{ColdSparseExtent, encode_sparse_bucket},
-            vector_tiering::ColdVectorTierPort,
-        },
-        test_support::{dummy_stripe_manifest, temp_store},
-    };
+    use crate::{engine::hybrid::codec::encode_sparse_bucket, test_support::temp_store};
     use contracts::{
-        replication::{ErasureScheme, SegmentId, StripeManifest},
+        slab::SlabPort,
         table::{SparseMetric, SparseTokenizerMode},
     };
     use std::{
-        io::Write,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
@@ -449,29 +444,39 @@ mod tests {
         }
     }
 
-    struct MockCold(Vec<u8>, AtomicUsize);
-    impl ColdVectorTierPort for MockCold {
-        fn scheme(&self) -> ErasureScheme {
-            ErasureScheme::RS_2_1
+    struct CountingSlab(Arc<dyn SlabPort>, AtomicUsize);
+    impl SlabPort for CountingSlab {
+        fn put_chunk(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
+            self.0.put_chunk(raw)
         }
-        fn seal_segment(&self, _: SegmentId, _: &[u8]) -> Result<StripeManifest> {
-            unreachable!()
-        }
-        fn read_range_direct(
+        fn put_stream_fastcdc(
             &self,
-            _: &StripeManifest,
-            off: u64,
-            len: u64,
-            exp: Option<[u8; 32]>,
-            out: &mut dyn Write,
-        ) -> Result<u64> {
+            input: &mut dyn std::io::Read,
+        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+            self.0.put_stream_fastcdc(input)
+        }
+        fn put_aligned_frame(
+            &self,
+            raw: &[u8],
+            frame_bytes: usize,
+        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+            self.0.put_aligned_frame(raw, frame_bytes)
+        }
+        fn get_extent(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
             self.1.fetch_add(1, Ordering::Relaxed);
-            let s = &self.0[off as usize..(off + len) as usize];
-            if let Some(d) = exp {
-                assert_eq!(*blake3::hash(s).as_bytes(), d);
-            }
-            out.write_all(s)?;
-            Ok(len)
+            self.0.get_extent(ptr)
+        }
+        fn get_extents_parallel(
+            &self,
+            ptrs: &[contracts::slab::ExtentPtr],
+        ) -> Result<Vec<bytes::Bytes>> {
+            self.0.get_extents_parallel(ptrs)
+        }
+        fn release_extent(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
+            self.0.release_extent(ptr)
+        }
+        fn compact_eligible_slabs(&self) -> Result<contracts::slab::SlabCompactReport> {
+            self.0.compact_eligible_slabs()
         }
     }
 
@@ -579,26 +584,17 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&h1, &h2) && h1.doc_freq == 1);
 
-        let seg = SegmentId([5u8; 16]);
+        let local_slab = crate::engine::local_slab::shared_arc_for_store(&store);
+        let ptr = local_slab.put_chunk(&enc)?;
         let cm = Arc::new(ColdSparseManifest {
-            segment_id: seg,
-            stripe_manifest: dummy_stripe_manifest(
-                seg,
-                enc.len() as u64,
-                enc.len().div_ceil(2) as u64,
-                &enc,
-            ),
-            buckets: BTreeMap::from([(
-                bid,
-                ColdSparseExtent {
-                    offset: 0,
-                    byte_len: enc.len() as u32,
-                    digest: *blake3::hash(&enc).as_bytes(),
-                },
-            )]),
+            manifest_epoch: 1,
+            buckets: BTreeMap::from([(bid, ptr)]),
         });
-        let tier = Arc::new(MockCold(enc, AtomicUsize::new(0)));
-        let ceng = TableEngine::new(store).with_cold_tier(tier.clone());
+        let tier = Arc::new(CountingSlab(
+            local_slab,
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let ceng = TableEngine::new(store).with_slab_port(tier.clone());
         let cc = mk_sparse(Some(cm));
         let c1 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
@@ -608,7 +604,7 @@ mod tests {
             .unwrap();
         let perf = ceng.vector_perf_metrics();
         assert!(
-            tier.1.load(Ordering::Relaxed) == 1
+            tier.1.load(std::sync::atomic::Ordering::Relaxed) == 1
                 && Arc::ptr_eq(&c1, &c2)
                 && perf.cold_cache_misses_total == 1
                 && perf.cold_cache_hits_total == 1

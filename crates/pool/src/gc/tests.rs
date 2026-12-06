@@ -269,7 +269,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
                 (stats.pruned_shared_manifests, stats.marked_shared_manifests),
                 (1, 1)
             );
-            assert!(stats.pruned_manifest_blocks > 0 && stats.pruned_hash_entries > 0);
+            assert!(stats.pruned_manifest_blocks > 0);
         }
         let pool = Pool::open(&[image], volume::Limits::default())?;
         assert!(
@@ -361,9 +361,9 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
 fn indexed_sweep_rejects_malformed_reference_rows_before_publishing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (kind, suffix, bytes) in [
-        (native::LOCATOR, 0, 1),
+        (native::MANIFEST, 0, 1),
         (native::SHARED_MANIFEST, 0, 1),
-        (native::LOCATOR, 16, volume::PAGE_BYTES),
+        (native::MANIFEST, 16, volume::PAGE_BYTES),
         (native::SHARED_MANIFEST, 24, volume::PAGE_BYTES),
     ] {
         let pool = Pool::create_image(
@@ -601,7 +601,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         (stats.reclaimed_journal_segments, stats.copied_chunks),
         (1, 0)
     );
-    assert!(stats.pruned_locators > 0);
+    assert!(stats.pruned_manifest_blocks > 0);
     assert!(matches!(
         bound.shared.executor.register(block::barrier(access)),
         Err(Error::ResourceExhausted(_))
@@ -721,16 +721,6 @@ fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> 
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LocatorClassification {
-    key: Vec<u8>,
-    chunk_live: bool,
-    unselected: prune::LocatorAction,
-    selected: prune::LocatorAction,
-    seg_live: Option<u64>,
-    seg_total: Option<u64>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
 struct SnapshotClassifications {
     marked_operations: u64,
     marked_shared_manifests: u64,
@@ -739,8 +729,6 @@ struct SnapshotClassifications {
     stages: Vec<(Vec<u8>, bool, bool)>,
     shared_manifests: Vec<(Vec<u8>, bool)>,
     manifest_blocks: Vec<(Vec<u8>, bool)>,
-    locators: Vec<LocatorClassification>,
-    indexes: Vec<(Vec<u8>, bool)>,
     extent_segments: Vec<(Option<u64>, Option<u64>)>,
 }
 
@@ -789,43 +777,6 @@ fn classify_snapshot(
         manifest_blocks.push((row.key().to_vec(), live));
     }
 
-    let mut locators = Vec::new();
-    let loc_prefix = native::kind_prefix(native::LOCATOR);
-    let mut rows = source.try_clone()?.export(Some(&loc_prefix))?;
-    while let Some(row) = rows.next_row()? {
-        if !row.key().starts_with(&loc_prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let loc = native::Locator::decode(dataset, handle, row.value())?;
-        let chunk_live = marks.get_mark(&mark::chunk(dataset, handle))?.is_some();
-        let action_unselected = prune::classify_locator(marks, dataset, handle, loc, false)?;
-        let action_selected = prune::classify_locator(marks, dataset, handle, loc, true)?;
-        let seg_live = marks.get_mark(&mark::segment(loc.address))?;
-        let seg_total = marks.get_mark(&mark::segment_total(loc.address))?;
-        locators.push(LocatorClassification {
-            key: row.key().to_vec(),
-            chunk_live,
-            unselected: action_unselected,
-            selected: action_selected,
-            seg_live,
-            seg_total,
-        });
-    }
-
-    let mut indexes = Vec::new();
-    let idx_prefix = native::kind_prefix(native::INDEX);
-    let mut rows = source.try_clone()?.export(Some(&idx_prefix))?;
-    while let Some(row) = rows.next_row()? {
-        if !row.key().starts_with(&idx_prefix) {
-            break;
-        }
-        let (dataset, hash) = native::decode_index_key(row.key())?;
-        let handle = native::handle(row.value())?;
-        let live = prune::index_is_live(source, marks, dataset, hash, handle, false)?;
-        indexes.push((row.key().to_vec(), live));
-    }
-
     let mut extent_segments = Vec::new();
     for &addr in extra_extent_addrs {
         extent_segments.push((
@@ -842,8 +793,6 @@ fn classify_snapshot(
         stages,
         shared_manifests,
         manifest_blocks,
-        locators,
-        indexes,
         extent_segments,
     })
 }
@@ -997,9 +946,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
             &snap,
             &mut marks,
             trace::TracePolicy {
-                verify_payloads: false,
                 has_block_references: survey.block_references != 0,
-                check_every: 256,
                 check: &|| Ok(()),
             },
             &mut stats,
@@ -1033,9 +980,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
                 &source,
                 &mut offline_marks,
                 trace::TracePolicy {
-                    verify_payloads: true,
                     has_block_references: survey.block_references != 0,
-                    check_every: 0,
                     check: &|| Ok(()),
                 },
                 &mut stats,
@@ -1060,8 +1005,6 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
     );
     assert!(offline_class.stages.iter().any(|(_, live, _)| *live));
     assert!(offline_class.shared_manifests.iter().any(|(_, live)| *live));
-    assert!(offline_class.locators.iter().any(|loc| !loc.chunk_live));
-    assert!(offline_class.indexes.iter().any(|(_, live)| !*live));
     assert!(
         offline_class
             .extent_segments

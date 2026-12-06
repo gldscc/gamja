@@ -22,8 +22,25 @@ impl Owner {
         approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<Self> {
+        Self::open_for_serving_with_fabric(paths, approval_dir, limits, None)
+    }
+
+    pub fn open_for_serving_with_fabric(
+        paths: &[PathBuf],
+        approval_dir: Option<&Path>,
+        limits: Limits,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
         let store = Pool::open_store(Group::open(paths)?, limits)?;
-        let bound = Pool::open_bound_shared(store, approval_dir)?;
+        Self::open_bound_store_with_fabric(store, approval_dir, fabric)
+    }
+
+    pub fn open_bound_store_with_fabric(
+        store: Arc<Store>,
+        approval_dir: Option<&Path>,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
+        let bound = Pool::open_bound_shared_with_fabric(store, approval_dir, fabric)?;
         bound.pool.reconcile_publication_outbox()?;
         Ok(Self(Runtime::from_shared_pool(bound)?))
     }

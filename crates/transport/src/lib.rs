@@ -11,6 +11,8 @@ pub mod metrics;
 pub mod replication;
 pub(crate) mod rpc;
 pub mod server;
+#[path = "server/dispatch/slab.rs"]
+pub mod slab_rpc;
 mod wire;
 
 pub use bootstrap::{
@@ -22,8 +24,8 @@ pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
     FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, StateClient,
-    TableClient,
+    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, SlabClient,
+    StateClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
@@ -59,6 +61,7 @@ pub use server::{
     start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
     start_multiplex_tls, start_objects, start_objects_tls,
 };
+pub use slab_rpc::{SlabRpcExtension, SlabShardRpcHandler};
 
 #[cfg(test)]
 mod tests;

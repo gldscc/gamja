@@ -1,7 +1,6 @@
 use super::{
     prune::{
-        LocatorAction, classify_locator, index_is_live, is_dead_committed_stage,
-        manifest_block_is_live, retired_record, shared_manifest_is_live,
+        is_dead_committed_stage, manifest_block_is_live, retired_record, shared_manifest_is_live,
     },
     *,
 };
@@ -20,6 +19,7 @@ pub(super) fn run(
     group: &mut Group,
     candidate: Option<volume::Address>,
     stats: &mut Stats,
+    pruned_extents: &mut Vec<contracts::slab::ExtentPtr>,
 ) -> Result<Tree> {
     let mut marks = mark::ReadOnlyMarks(marks);
     let mut rows = source.try_clone()?.export(None)?;
@@ -37,7 +37,15 @@ pub(super) fn run(
     let mut builder = BulkBuilder::new();
     loop {
         if left.is_none() && !left_done {
-            left = next_kept(&mut rows, source, &mut marks, group, candidate, stats)?;
+            left = next_kept(
+                &mut rows,
+                source,
+                &mut marks,
+                group,
+                candidate,
+                stats,
+                pruned_extents,
+            )?;
             left_done = left.is_none();
         }
         if right.is_none() && !right_done {
@@ -103,9 +111,10 @@ fn next_kept(
     rows: &mut Export,
     source: &Snapshot,
     marks: &mut impl MarkRead,
-    group: &mut Group,
+    _group: &mut Group,
     candidate: Option<volume::Address>,
     stats: &mut Stats,
+    pruned_extents: &mut Vec<contracts::slab::ExtentPtr>,
 ) -> Result<Option<Entry>> {
     while let Some(row) = rows.next_row()? {
         if row.key() == trace::CURSOR
@@ -133,36 +142,10 @@ fn next_kept(
             native::MANIFEST => {
                 let (dataset, operation, _) = native::decode_manifest_key(row.key())?;
                 if !manifest_block_is_live(source, marks, dataset, operation)? {
+                    if let Ok(block) = native::Block::decode(row.value()) {
+                        pruned_extents.extend(block.ptrs);
+                    }
                     stats.record_pruned_manifest_block()?;
-                    continue;
-                }
-            }
-            native::LOCATOR => {
-                let (dataset, handle) = native::decode_locator(row.key())?;
-                let mut location = native::Locator::decode(dataset, handle, row.value())?;
-                let selected = candidate
-                    .is_some_and(|candidate| trace::same_segment(location.address, candidate));
-                match classify_locator(marks, dataset, handle, location, selected)? {
-                    LocatorAction::Prune => {
-                        stats.record_pruned_locator()?;
-                        continue;
-                    }
-                    LocatorAction::Keep => {
-                        return Ok(Some((row.key().to_vec(), row.value().to_vec())));
-                    }
-                    LocatorAction::Relocate => {
-                        let encoded = native::encoded_chunk(source, location)?;
-                        location.address = group.append_bytes(&encoded)?;
-                        stats.record_copied_chunk(encoded.len() as u64)?;
-                        return Ok(Some((row.key().to_vec(), location.encode().to_vec())));
-                    }
-                }
-            }
-            native::INDEX => {
-                let (dataset, hash) = native::decode_index_key(row.key())?;
-                let handle = native::handle(row.value())?;
-                if !index_is_live(source, marks, dataset, hash, handle, true)? {
-                    stats.record_pruned_hash_entry()?;
                     continue;
                 }
             }

@@ -5,10 +5,6 @@ use branch::{
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
-    replication::{
-        ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardDigest, ShardPlacement,
-        StripeManifest, StripeState,
-    },
     table::{
         AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, FusionStrategy, GetItemReq,
         HybridQueryReq, Item, KeyAttribute, KeyScalar, KeySchema, LocalSecondaryIndex,
@@ -402,33 +398,4 @@ pub fn create_branch_meta(
         })
         .expect("create branch meta");
     bid
-}
-
-pub fn dummy_stripe_manifest(
-    segment: SegmentId,
-    segment_bytes: u64,
-    shard_bytes: u64,
-    seg_data: &[u8],
-) -> StripeManifest {
-    let shards = (0..3u8)
-        .map(|i| ShardPlacement {
-            shard_index: i,
-            replica: ReplicaId([i + 1; 16]),
-            node: format!("node-{i:02}"),
-            digest: ShardDigest::from_bytes(&[i + 1]),
-        })
-        .collect();
-    StripeManifest {
-        version: StripeManifest::VERSION,
-        segment,
-        group: ReplicaGroupId([7u8; 16]),
-        manifest_epoch: 1,
-        scheme: ErasureScheme::RS_2_1,
-        segment_bytes,
-        shard_bytes,
-        segment_digest: ShardDigest::from_bytes(seg_data),
-        shards,
-        state: StripeState::Sealed,
-        hot_local_released: true,
-    }
 }

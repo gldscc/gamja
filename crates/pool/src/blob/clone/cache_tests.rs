@@ -17,7 +17,7 @@ fn cached_locator_still_checks_each_manifest_item_length() {
     let direct_bytes = direct.encode();
     assert_eq!(
         (direct_bytes.len(), &direct_bytes[..4]),
-        (61, b"NBS1".as_slice())
+        (77, b"NBS2".as_slice())
     );
     assert_eq!(
         Stage::decode(&direct_bytes)
@@ -80,9 +80,17 @@ fn cached_locator_still_checks_each_manifest_item_length() {
     let (dataset, operation, body) = (DatasetId(7), OperationId(77), vec![7; 8192]);
     let original = blob.prepare(dataset, operation, &mut &body[..]).unwrap();
     let mut cursor = blob.manifest(&original).unwrap();
-    let item = cursor.next_chunk().unwrap().unwrap();
+    let _item = cursor.next_chunk().unwrap().unwrap();
     assert!(cursor.next_chunk().unwrap().is_none());
     drop(cursor);
+
+    let ptrs = store
+        .get(&keys::manifest(dataset, operation, 0))
+        .unwrap()
+        .map(|b| Block::decode(&b).unwrap().ptrs)
+        .unwrap();
+    let base_ptr = ptrs[0];
+    drop(ptrs);
 
     let mut stage = Stage::decode(
         &store
@@ -95,17 +103,14 @@ fn cached_locator_still_checks_each_manifest_item_length() {
     stage.chunks = 5;
     stage.hash = ChunkId::from_bytes(&vec![7; stage.logical as usize]);
     let receipt = stage.receipt(dataset, operation).unwrap();
-    let mut items = [format::Item {
-        handle: item.handle,
-        length: item.logical_bytes,
-    }; 5];
-    items[1].length -= 1;
+    let mut corrupt_ptrs = vec![base_ptr; 5];
+    corrupt_ptrs[1].raw_len -= 2;
     store
         .transaction(|tx| {
             tx.put(&keys::stage(dataset, operation), &stage.encode())?;
             tx.put(
                 &keys::manifest(dataset, operation, 0),
-                &Block::encode(&items)?,
+                &Block::encode_extents(1, &corrupt_ptrs)?,
             )
         })
         .unwrap();
@@ -113,9 +118,7 @@ fn cached_locator_still_checks_each_manifest_item_length() {
     let generation = store.generation().unwrap();
     let mut tx = store.begin_write().unwrap();
     let result = blob.clone_receipt_in(&mut tx, &receipt);
-    assert!(
-        matches!(result, Err(Error::Corruption(ref message)) if message.contains("locator length"))
-    );
+    assert!(matches!(result, Err(Error::Corruption(_))));
     tx.abort().unwrap();
     assert_eq!(store.generation().unwrap(), generation);
     assert!(

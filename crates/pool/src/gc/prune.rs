@@ -4,20 +4,8 @@ use super::{
     native,
 };
 use model::Error;
-use model::{ChunkId, DatasetId, OperationId, Result};
+use model::{DatasetId, OperationId, Result};
 use volume::Snapshot;
-
-/// Classification for a native blob `LOCATOR` row during GC pruning/relocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocatorAction {
-    /// Keep the locator unchanged (either live in a retained segment, or dead in a mixed
-    /// non-candidate data segment so `segment_total` remains accurate for future GC cycles).
-    Keep,
-    /// Chunk is live and resides in a selected relocation candidate segment: copy and update locator.
-    Relocate,
-    /// Chunk is dead and resides in a segment being reclaimed/relocated (or a journal segment): delete.
-    Prune,
-}
 
 /// Return `true` when `stage` is a dead committed operation that has not yet been retired.
 pub(super) fn is_dead_committed_stage(
@@ -79,48 +67,4 @@ pub(super) fn manifest_block_is_live(
     Ok(marks
         .get_mark(&mark::operation(dataset, operation))?
         .is_some())
-}
-
-/// Classify a `LOCATOR` row into `Keep`, `Relocate`, or `Prune` using shared liveness rules.
-pub(super) fn classify_locator(
-    marks: &mut impl MarkRead,
-    dataset: DatasetId,
-    handle: u64,
-    location: native::Locator,
-    selected_segment: bool,
-) -> Result<LocatorAction> {
-    if marks.get_mark(&mark::chunk(dataset, handle))?.is_some() {
-        return Ok(if selected_segment {
-            LocatorAction::Relocate
-        } else {
-            LocatorAction::Keep
-        });
-    }
-    if selected_segment
-        || volume::journal::is_segment_address(location.address)
-        || marks.get_mark(&mark::segment(location.address))?.is_none()
-    {
-        Ok(LocatorAction::Prune)
-    } else {
-        Ok(LocatorAction::Keep)
-    }
-}
-
-/// Return `true` when an `INDEX` entry's target chunk handle is marked live.
-/// When `verify_locator_hash` is true, validates that the live locator hash matches `hash`.
-pub(super) fn index_is_live(
-    source: &Snapshot,
-    marks: &mut impl MarkRead,
-    dataset: DatasetId,
-    hash: ChunkId,
-    handle: u64,
-    verify_locator_hash: bool,
-) -> Result<bool> {
-    if marks.get_mark(&mark::chunk(dataset, handle))?.is_none() {
-        return Ok(false);
-    }
-    if verify_locator_hash && native::read_locator(source, dataset, handle)?.hash != hash {
-        return Err(Error::corruption("marked index hash differs from locator"));
-    }
-    Ok(true)
 }

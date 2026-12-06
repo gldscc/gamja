@@ -121,6 +121,7 @@ impl SmallObjects {
             } else {
                 encoded
             };
+            self.blob.refresh_slab_capacity();
             let mut prepared = false;
             let result = self.metadata.commit_native_object(
                 self.blob.store().id(),
@@ -286,6 +287,7 @@ impl ObjectService for SmallObjects {
             })
         } else {
             drop(active);
+            self.blob.refresh_slab_capacity();
             self.inner.put_object(
                 d,
                 k,
@@ -305,6 +307,7 @@ impl ObjectService for SmallObjects {
     ) -> Result<ObjectInfo> {
         self.check_put(d, k, condition, metadata)?;
         if bytes.len() > self.threshold {
+            self.blob.refresh_slab_capacity();
             return self.inner.put_object(d, k, &mut bytes, condition, metadata);
         }
         self.put_small_bytes(d, k, condition, metadata, || {

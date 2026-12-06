@@ -1,13 +1,9 @@
 //! Typed collector access to native records; source reads never reopen Store admission.
-pub(crate) use super::format::{
-    Block, Locator, ManifestId, SCHEMA, SharedManifest, Stage, StageKind, handle,
-};
+pub(crate) use super::format::{Block, ManifestId, SCHEMA, SharedManifest, Stage, StageKind};
 pub(crate) use super::keys::{
-    INDEX, LOCATOR, MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_locator,
-    decode_shared_manifest_key, decode_stage, index, kind_prefix, locator, manifest_prefix, offset,
-    shared_manifest, stage,
+    MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_shared_manifest_key, decode_stage,
+    kind_prefix, manifest_prefix, offset, shared_manifest, stage,
 };
-pub(crate) use super::read::{chunk, locator as read_locator};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Snapshot;
 
@@ -20,8 +16,6 @@ pub(crate) const CHUNK_RETIRED: &str = "verified native chunk was retired";
 /// What the caller must do after a [`CHUNK_RETIRED`] conflict (selects the exact wire text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChunkRetired {
-    /// Clone source chunk vanished from the index.
-    Source,
     /// Encoded body must be encoded again after GC.
     EncodeAgain,
     /// Prepared body must be prepared again.
@@ -33,7 +27,6 @@ pub(crate) enum ChunkRetired {
 impl ChunkRetired {
     pub(crate) const fn message(self) -> &'static str {
         match self {
-            Self::Source => "verified native chunk was retired",
             Self::EncodeAgain => "verified native chunk was retired; encode again after GC",
             Self::PrepareAgain => "verified native chunk was retired; prepare again",
             Self::RetryExhausted => "verified native chunk was retired; retry exhausted",
@@ -51,6 +44,7 @@ impl From<ChunkRetired> for Error {
 pub(crate) fn is_chunk_retired(error: &Error) -> bool {
     matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED))
 }
+
 pub(crate) fn retired_key(dataset: DatasetId, operation: OperationId) -> [u8; RETIRED.len() + 24] {
     let mut key = [0; RETIRED.len() + 24];
     key[..RETIRED.len()].copy_from_slice(RETIRED);
@@ -58,6 +52,7 @@ pub(crate) fn retired_key(dataset: DatasetId, operation: OperationId) -> [u8; RE
     key[RETIRED.len() + 8..].copy_from_slice(&operation.0.to_be_bytes());
     key
 }
+
 pub(crate) fn retired(
     snapshot: &Snapshot,
     dataset: DatasetId,
@@ -68,6 +63,7 @@ pub(crate) fn retired(
         .map(|value| decode_retired(dataset, operation, &value))
         .transpose()
 }
+
 pub(crate) fn encode_retired(receipt: &PreparedReceipt) -> [u8; 41] {
     let mut bytes = [0; 41];
     bytes[0] = 1;
@@ -75,6 +71,7 @@ pub(crate) fn encode_retired(receipt: &PreparedReceipt) -> [u8; 41] {
     bytes[33..].copy_from_slice(&receipt.logical_bytes.to_be_bytes());
     bytes
 }
+
 pub(crate) fn decode_retired(
     dataset: DatasetId,
     operation: OperationId,
@@ -90,6 +87,7 @@ pub(crate) fn decode_retired(
         logical_bytes: model::binary::read_u64_be(&bytes[33..])?,
     })
 }
+
 pub(crate) fn decode_retired_key(key: &[u8]) -> Result<(DatasetId, OperationId)> {
     let key = key
         .strip_prefix(RETIRED)
@@ -100,6 +98,7 @@ pub(crate) fn decode_retired_key(key: &[u8]) -> Result<(DatasetId, OperationId)>
         OperationId(model::binary::read_u128_be(&key[8..])?),
     ))
 }
+
 pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId, u64)> {
     let prefix = kind_prefix(MANIFEST);
     let key = key
@@ -112,33 +111,6 @@ pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId,
         model::binary::read_u64_be(&key[24..])?,
     ))
 }
-pub(crate) fn decode_index_key(key: &[u8]) -> Result<(DatasetId, ChunkId)> {
-    let prefix = kind_prefix(INDEX);
-    let key = key
-        .strip_prefix(prefix.as_slice())
-        .filter(|key| key.len() == 40)
-        .ok_or_else(|| Error::Corruption("invalid native hash-index key".into()))?;
-    Ok((
-        DatasetId(model::binary::read_u64_be(&key[..8])?),
-        ChunkId(model::binary::read_bytes::<32>(&key[8..])?),
-    ))
-}
-
-pub(crate) fn encoded_chunk(source: &Snapshot, location: Locator) -> Result<Vec<u8>> {
-    let mut encoded = vec![0; location.stored_bytes as usize];
-    source.read_bytes(location.address, &mut encoded)?;
-    let raw = super::compression::decode_borrowed(
-        location.codec,
-        &encoded,
-        location.logical_bytes as usize,
-    )?;
-    if ChunkId::from_bytes(&raw) != location.hash {
-        return Err(Error::Corruption(
-            "relocation source chunk digest mismatch".into(),
-        ));
-    }
-    Ok(encoded)
-}
 
 #[cfg(test)]
 mod chunk_retired_tests {
@@ -147,7 +119,6 @@ mod chunk_retired_tests {
     #[test]
     fn every_chunk_retired_text_is_classified() {
         for retired in [
-            ChunkRetired::Source,
             ChunkRetired::EncodeAgain,
             ChunkRetired::PrepareAgain,
             ChunkRetired::RetryExhausted,

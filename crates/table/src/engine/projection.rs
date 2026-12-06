@@ -3,9 +3,9 @@
 use crate::{
     engine::{
         codec::{
-            SplitFenceState, TableCounters, cleanup_chunked_blob_tx, decode_lsi_value,
-            decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
-            encode_row_for_write_tx, encode_vec_delta_live, encode_vec_delta_tombstone,
+            SplitFenceState, TableCounters, decode_lsi_value, decode_row_from_write_tx,
+            encode_cdc_for_write_tx, encode_lsi_value, encode_row_for_write_tx,
+            encode_vec_delta_live, encode_vec_delta_tombstone, release_slab_blob_tx,
             stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
@@ -127,13 +127,13 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
                 "item primary key attributes do not match target key".into(),
             ));
         }
-        let encoded = encode_row_for_write_tx(tx, table_id, &r_key, item, old_raw.as_deref())?;
+        let encoded = encode_row_for_write_tx(tx, item, old_raw.as_deref())?;
         let logical = stored_row_logical_bytes(&encoded)?;
         tx.put_owned(r_key, encoded)?;
         logical
     } else {
         if old_item.is_some() {
-            cleanup_chunked_blob_tx(tx, old_raw.as_deref(), 0)?;
+            release_slab_blob_tx(tx, old_raw.as_deref())?;
             tx.delete_owned(r_key)?;
         }
         0
@@ -191,7 +191,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
             new_image: new_item.cloned(),
         };
         let c_key = keys::cdc_key(table_id, next_seq)?;
-        let cdc_val = encode_cdc_for_write_tx(tx, table_id, &c_key, &rec)?;
+        let cdc_val = encode_cdc_for_write_tx(tx, &rec)?;
         tx.put_owned(c_key, cdc_val)?;
         tx.put(&seq_key, &next_seq.to_be_bytes())?;
         counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
@@ -514,6 +514,7 @@ pub fn validate_key_against_schema(
 /// Decodes an LSI entry, falling back to the primary row when the LSI entry is pointer-only.
 pub fn resolve_lsi_item_from_snap(
     snap: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     table_id: TableId,
     key: &TableKey,
     raw_lsi: &[u8],
@@ -523,7 +524,7 @@ pub fn resolve_lsi_item_from_snap(
         None => {
             let r_key = keys::row_key(table_id, key)?;
             snap.get_with(&r_key, |raw_row| {
-                crate::engine::codec::decode_row_from_snapshot(snap, raw_row)
+                crate::engine::codec::decode_row_from_snapshot(snap, slab, raw_row)
             })
         }
     }
@@ -532,6 +533,7 @@ pub fn resolve_lsi_item_from_snap(
 /// Decodes a materialized GSI entry, falling back to projecting the base row when pointer-only.
 pub fn resolve_gsi_item_from_snap(
     snap: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
     schema: &TableSchema,
     gsi: &GlobalSecondaryIndex,
     base_key: &TableKey,
@@ -542,7 +544,7 @@ pub fn resolve_gsi_item_from_snap(
         None => {
             let r_key = keys::row_key(schema.id, base_key)?;
             snap.get_with(&r_key, |raw_row| {
-                let full = crate::engine::codec::decode_row_from_snapshot(snap, raw_row)?;
+                let full = crate::engine::codec::decode_row_from_snapshot(snap, slab, raw_row)?;
                 Ok(project_gsi_item(&full, schema, gsi).into_owned())
             })
         }

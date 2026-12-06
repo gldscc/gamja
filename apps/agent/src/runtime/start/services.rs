@@ -116,7 +116,8 @@ pub(super) fn init_data_services(
     let services = MultiplexServices::default()
         .with_files(files_services)
         .with_catalog(catalog_services)
-        .with_table(table_services);
+        .with_table(table_services)
+        .with_extension(&storage.slab_plane.rpc_extension())?;
     let has_tls = storage.tls_tuple().is_some();
     let (block_handle, services) =
         attach_block_services(config, owner.as_ref(), has_tls, services)?;
@@ -187,10 +188,11 @@ fn open_table_services(
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
         ..TableRuntimeConfig::default()
     };
-    let table_runtime = TableRuntime::open_with_maintenance(
+    let table_runtime = TableRuntime::open_with_slab_and_maintenance(
         owner.raw_store(),
         owner.runtime().clone(),
         table_cfg,
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         |engine| Arc::new(crate::table_runtime::LocalGsiRecordSink::new(engine)),
         Some(storage.maintenance.clone()),
     )?;

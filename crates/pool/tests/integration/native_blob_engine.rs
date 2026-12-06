@@ -40,7 +40,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         for (length, expected_chunks) in [(0, 0), (65536, 1), (model::cdc::MAX_BYTES + 1, 2)] {
             let bytes = vec![0; length];
             let mut chunks = 0;
-            pool::blob::chunking::slice(&bytes, |_| {
+            pool::blob::slice_bytes(&bytes, |_| {
                 chunks += 1;
                 Ok(())
             })?;
@@ -102,21 +102,21 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             .blob
             .prepare_many_encoded_in(&mut tx, &[&first, &second])?;
         tx.commit()?;
-        let (mut a, mut b) = (
-            f.blob.manifest(&receipts[0])?,
-            f.blob.manifest(&receipts[1])?,
-        );
-        let (ca, cb) = (a.next_chunk()?.unwrap(), b.next_chunk()?.unwrap());
-        let (la, lb) = (a.locator(ca.handle)?, b.locator(cb.handle)?);
-        assert_eq!(
-            (
-                la.address.device,
-                la.address.segment,
-                la.address.offset + la.stored_bytes
-            ),
-            (lb.address.device, lb.address.segment, lb.address.offset)
-        );
-        drop((a, b));
+        let mut ptrs_a = Vec::new();
+        let mut ptrs_b = Vec::new();
+        f.blob.visit_receipt(&receipts[0], |p| {
+            ptrs_a.push(p);
+            Ok(())
+        })?;
+        f.blob.visit_receipt(&receipts[1], |p| {
+            ptrs_b.push(p);
+            Ok(())
+        })?;
+        assert_eq!(ptrs_a.len(), 1);
+        assert_eq!(ptrs_b.len(), 1);
+        assert_ne!(ptrs_a[0].content_id, ptrs_b[0].content_id);
+        assert_eq!(read(&f.blob, &receipts[0])?, vec![1; 512]);
+        assert_eq!(read(&f.blob, &receipts[1])?, vec![2; 512]);
 
         let fresh = Fixture::new()?;
         let explicit = receipt(&fresh.blob, (1u128 << 127) | 1, b"explicit")?;
@@ -266,5 +266,123 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[test]
+fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img_path = dir.path().join("blob-slab.img");
+    let slab_root = dir.path().join("cluster.slab");
+    let group = Group::create_image(&img_path, 384 << 20)?;
+
+    let transport = Arc::new(replication::slab::LocalSlabTransport::open(&slab_root)?);
+    let mut cfg =
+        replication::slab::SlabFabricConfig::new(vec![placement::replication::ReplicaTarget {
+            replica: contracts::replication::ReplicaId([1u8; 16]),
+            pool: "p1".into(),
+            node: "n1".into(),
+            zone: None,
+            rack: None,
+            backing_devices: Vec::new(),
+            capacity_bytes: 64 * 1024 * 1024 * 1024,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: placement::MediaClass::Nvme,
+            tier_role: placement::TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: 255,
+            draining: false,
+            unhealthy: false,
+        }]);
+    cfg.fault_tolerance = 0;
+    cfg.meta_root = Some(slab_root);
+    let fabric = Arc::new(replication::slab::SlabFabric::new(cfg, transport)?);
+    let pool = pool::Pool::initialize_store_with_slab(
+        group,
+        None,
+        Limits::default(),
+        Some(Arc::clone(&fabric)),
+    )?;
+    let store = pool.raw_store();
+    let objects = pool.user_objects();
+
+    // Build a deterministic 384 KiB incompressible payload so FastCDC slices multiple content-defined chunks.
+    let mut base = vec![0u8; 384 * 1024];
+    blake3::Hasher::new()
+        .update(b"blob-on-slab-fabric-dedup-test")
+        .finalize_xof()
+        .fill(&mut base);
+
+    let o1 = objects.put_object(
+        DatasetId(7),
+        "obj-a",
+        &mut &base[..],
+        model::ObjectCondition::Missing,
+        &[],
+    )?;
+    let hits_after_first = fabric.stats().cas_dedup_hits;
+    let live_after_first = fabric.cas_index().live_bytes();
+    assert!(live_after_first > 0);
+    let mut full = Vec::new();
+    objects.get_range(&o1, 0, o1.size, &mut full)?;
+    assert_eq!(full, base);
+
+    // Identical second blob: FastCDC + SlabFabric CAS must hit on every chunk and add 0 extra slab bytes!
+    let o2 = objects.put_object(
+        DatasetId(7),
+        "obj-b",
+        &mut &base[..],
+        model::ObjectCondition::Missing,
+        &[],
+    )?;
+    assert_eq!(fabric.cas_index().live_bytes(), live_after_first);
+    assert!(fabric.stats().cas_dedup_hits > hits_after_first);
+    let mut slice_out = Vec::new();
+    objects.get_range(&o2, 4096, 8192, &mut slice_out)?;
+    assert_eq!(slice_out, base[4096..4096 + 8192]);
+
+    // Cloned object shares the same SlabFabric chunks with 0 extra slab bytes.
+    let cloner = objects.cloning().unwrap();
+    let o3 = cloner.clone_object(
+        cloner.domain_id(),
+        &o1,
+        "obj-c",
+        model::ObjectCondition::Missing,
+        &[],
+    )?;
+    assert_eq!(fabric.cas_index().live_bytes(), live_after_first);
+    let mut cloned_out = Vec::new();
+    objects.get_range(&o3, 0, o3.size, &mut cloned_out)?;
+    assert_eq!(cloned_out, base);
+
+    // Compact metadata verification: volume::Store contains NO locator ('l') or hash ('i') rows,
+    // and total stored metadata in volume::Store is orders of magnitude smaller than payload bytes.
+    let mut export = store.export(Some(pool::blob::PREFIX))?;
+    let mut total_meta_bytes = 0usize;
+    while let Some(row) = export.next_row()? {
+        let rest = match row.key().strip_prefix(pool::blob::PREFIX) {
+            Some(r) => r,
+            None => break,
+        };
+        assert!(!matches!(rest.first(), Some(b'l' | b'i')));
+        total_meta_bytes += row.key().len() + row.value().len();
+    }
+    drop(export);
+    assert!(
+        total_meta_bytes < 8192,
+        "expected compact manifests, got {total_meta_bytes} bytes"
+    );
+
+    // Delete all three objects & collect -> SlabPort::release_extent drops CAS live bytes back to 0!
+    for key in ["obj-a", "obj-b", "obj-c"] {
+        objects.delete_object(DatasetId(7), key, model::ObjectCondition::Any)?;
+    }
+    let _ = cloner;
+    drop((objects, store));
+    pool.drain(std::time::Duration::from_secs(2))?;
+    let gc_stats = pool::gc::collect(&pool, pool::gc::Options::default())?;
+    assert!(gc_stats.pruned_manifest_blocks > 0);
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
     Ok(())
 }

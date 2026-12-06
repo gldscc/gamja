@@ -5,13 +5,15 @@ use crate::{
         codec::{SpfreshMapEntry, VecIndexManifest, decode_vec_delta, pk_hash_u64},
         store_io::{self, scan_snapshot_prefix},
         vector_tiering::{
-            ColdVectorManifest, ColdVectorTierPort, load_cold_manifest_snap,
-            load_full_cold_posting_list,
+            ColdVectorManifest, load_cold_manifest_snap, load_full_cold_posting_list,
         },
     },
     keys,
 };
-use contracts::table::{TableId, TableKey};
+use contracts::{
+    slab::{ExtentPtr, SlabPort},
+    table::{TableId, TableKey},
+};
 use model::{Error, Result};
 use vector::spfresh::{
     CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SpfreshConfig,
@@ -21,10 +23,10 @@ use volume::Snapshot;
 
 struct SnapshotPostingStorage<'a> {
     snap: &'a Snapshot,
+    slab: &'a dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
     cold_manifest: Option<&'a ColdVectorManifest>,
-    cold_tier: Option<&'a dyn ColdVectorTierPort>,
 }
 
 impl PostingStorage for SnapshotPostingStorage<'_> {
@@ -32,10 +34,10 @@ impl PostingStorage for SnapshotPostingStorage<'_> {
         match store_io::load_posting_list(self.snap, self.table_id, self.vidx_id, list_id) {
             Ok(list) => Ok(list),
             Err(Error::NotFound) => {
-                if let (Some(manifest), Some(tier)) = (self.cold_manifest, self.cold_tier)
+                if let Some(manifest) = self.cold_manifest
                     && manifest.lists.contains_key(&list_id)
                 {
-                    return load_full_cold_posting_list(tier, manifest, list_id);
+                    return load_full_cold_posting_list(self.slab, manifest, list_id);
                 }
                 Err(Error::NotFound)
             }
@@ -66,6 +68,7 @@ pub(super) struct CollectedDeltaBatch {
 
 pub(super) fn load_index_state(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     target: &IndexTarget,
     config: SpfreshConfig,
 ) -> Result<(VecIndexManifest, CentroidDirectory, Vec<u8>)> {
@@ -74,7 +77,8 @@ pub(super) fn load_index_state(
         Some(raw) => VecIndexManifest::decode(&raw)?,
         None => VecIndexManifest::default(),
     };
-    let dir = match store_io::load_centroid_directory(snap, target.table_id, target.vidx_id)? {
+    let dir = match store_io::load_centroid_directory(snap, slab, target.table_id, target.vidx_id)?
+    {
         Some(d) => d,
         None => CentroidDirectory::new(config)?,
     };
@@ -157,7 +161,7 @@ pub(super) fn apply_delta_mutations(
     target: &IndexTarget,
     dir: &CentroidDirectory,
     batch: &CollectedDeltaBatch,
-) -> Result<(LireOutcome, Option<ColdVectorManifest>)> {
+) -> Result<(LireOutcome, Option<ColdVectorManifest>, Vec<ExtentPtr>)> {
     let upsert_refs: Vec<VectorUpsert<'_>> = batch
         .pending_upserts
         .iter()
@@ -170,35 +174,43 @@ pub(super) fn apply_delta_mutations(
         })
         .collect();
 
-    let cold_manifest = load_cold_manifest_snap(snap, target.table_id, target.vidx_id)?;
+    let slab = engine.slab_port().as_ref();
+    let cold_manifest = load_cold_manifest_snap(snap, slab, target.table_id, target.vidx_id)?;
     let mut storage = SnapshotPostingStorage {
         snap,
+        slab,
         table_id: target.table_id,
         vidx_id: target.vidx_id,
         cold_manifest: cold_manifest.as_ref(),
-        cold_tier: engine.cold_tier().map(|t| t.as_ref()),
     };
     let outcome = apply_mutations(dir, &mut storage, &upsert_refs, &batch.deletes)?;
-    let updated_cold_manifest = prune_cold_manifest(cold_manifest, &outcome);
-    Ok((outcome, updated_cold_manifest))
+    let (updated_cold_manifest, removed_ptrs) = prune_cold_manifest(cold_manifest, &outcome);
+    Ok((outcome, updated_cold_manifest, removed_ptrs))
 }
 
 fn prune_cold_manifest(
     cold_manifest: Option<ColdVectorManifest>,
     outcome: &LireOutcome,
-) -> Option<ColdVectorManifest> {
-    cold_manifest.and_then(|mut m| {
+) -> (Option<ColdVectorManifest>, Vec<ExtentPtr>) {
+    let mut removed_ptrs = Vec::new();
+    let updated = cold_manifest.and_then(|mut m| {
         let mut changed = false;
+        let mut collect = |ext: crate::engine::vector_tiering::ColdListExtent| {
+            changed = true;
+            removed_ptrs.push(ext.posting_ptr);
+            removed_ptrs.extend(ext.raw_ptrs);
+        };
         for list in &outcome.updated_lists {
-            if m.lists.remove(&list.list_id).is_some() {
-                changed = true;
+            if let Some(ext) = m.lists.remove(&list.list_id) {
+                collect(ext);
             }
         }
         for id in &outcome.deleted_list_ids {
-            if m.lists.remove(id).is_some() {
-                changed = true;
+            if let Some(ext) = m.lists.remove(id) {
+                collect(ext);
             }
         }
         changed.then_some(m)
-    })
+    });
+    (updated, removed_ptrs)
 }

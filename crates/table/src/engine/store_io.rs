@@ -3,14 +3,13 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_CHUNKED, decode_raw_or_chunked_snap, encode_raw_or_chunked_owned_tx,
-            stored_row_logical_bytes,
+            ROW_TAG_SLAB, decode_raw_or_slab, encode_raw_or_slab_owned_tx, stored_row_logical_bytes,
         },
         write_tx::{TableWriteTx, load_extent_snap},
     },
     keys,
 };
-use contracts::table::TableId;
+use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
 use vector::spfresh::{CentroidDirectory, DIRECTORY_MAGIC, PostingList, PostingListId};
 use volume::{Address, Snapshot, Transaction, extent::ExtentRef, tree::MAX_SCAN};
@@ -209,7 +208,7 @@ pub fn scan_tx_prefix(
 }
 
 fn stored_spfresh_payload_bytes(raw: &[u8]) -> Result<u64> {
-    if raw.first().copied() == Some(ROW_TAG_CHUNKED) {
+    if raw.first().copied() == Some(ROW_TAG_SLAB) {
         Ok(stored_row_logical_bytes(raw)? as u64)
     } else {
         Ok(raw.len() as u64)
@@ -327,7 +326,7 @@ pub fn write_centroid_directory_tx(
         .map(stored_spfresh_payload_bytes)
         .transpose()?
         .unwrap_or(0);
-    let stored = encode_raw_or_chunked_owned_tx(tx, table_id, &key, encoded, old_raw.as_deref())?;
+    let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
     tx.put_owned(key, stored)?;
     Ok((old_bytes, new_bytes))
 }
@@ -335,6 +334,7 @@ pub fn write_centroid_directory_tx(
 /// Loads and verifies (`GJSPCD01` + BLAKE3) the `CentroidDirectory` from `snap`, if present.
 pub fn load_centroid_directory(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
 ) -> Result<Option<CentroidDirectory>> {
@@ -342,13 +342,14 @@ pub fn load_centroid_directory(
     let Some(raw) = snap.get(&key)? else {
         return Ok(None);
     };
-    let bytes = decode_raw_or_chunked_snap(snap, &raw)?;
+    let bytes = decode_raw_or_slab(slab, &raw)?;
     CentroidDirectory::decode(&bytes).map(Some)
 }
 
 /// Reads `CentroidDirectory::global_version` from `snap` without decoding centroids when inline.
 pub fn peek_centroid_directory_version(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
 ) -> Result<Option<u64>> {
@@ -356,13 +357,11 @@ pub fn peek_centroid_directory_version(
     let Some(raw) = snap.get(&key)? else {
         return Ok(None);
     };
-    if raw.first().copied() != Some(ROW_TAG_CHUNKED)
-        && raw.len() >= 56
-        && raw[..8] == DIRECTORY_MAGIC
+    if raw.first().copied() != Some(ROW_TAG_SLAB) && raw.len() >= 56 && raw[..8] == DIRECTORY_MAGIC
     {
         return Ok(Some(model::binary::read_u64_le(&raw[44..52])?));
     }
-    let bytes = decode_raw_or_chunked_snap(snap, &raw)?;
+    let bytes = decode_raw_or_slab(slab, &raw)?;
     let dir = CentroidDirectory::decode(&bytes)?;
     Ok(Some(dir.global_version))
 }

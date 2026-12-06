@@ -170,13 +170,5 @@ fn stage_pinned_at_or_before(
         return Ok(false);
     };
     let block = blob_format::Block::decode(&block_bytes)?;
-    if block.count == 0 {
-        return Ok(false);
-    }
-    let handle = block.entries[0].handle;
-    let Some(loc_bytes) = source.get(&blob_keys::locator(dataset, handle))? else {
-        return Ok(false);
-    };
-    let loc = blob_format::Locator::decode(dataset, handle, &loc_bytes)?;
-    Ok(loc.address.generation <= max_pin_gen)
+    Ok(block.store_generation != 0 && block.store_generation <= max_pin_gen)
 }

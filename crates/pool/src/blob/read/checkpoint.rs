@@ -27,7 +27,6 @@ impl NativeBlob {
         let manifest = manifest_id_from(|key| tx.get(key), dataset, operation, &stage)?;
         let (body, tail) = output.split_at_mut(receipt.logical_bytes as usize);
         let mut digest = WholeDigest::new(stage.chunks);
-        let mut scratch = None;
         let mut count = 0;
         let mut position = 0;
         while position < body.len() {
@@ -36,32 +35,24 @@ impl NativeBlob {
                 Block::decode(&tx.get(&key)?.ok_or_else(|| {
                     Error::corruption("Files checkpoint Manifest block is missing")
                 })?)?;
-            for item in &block.entries[..block.count] {
-                let location = locator_from(|key| tx.get(key), dataset, item.handle)?;
-                if item.length != location.logical_bytes {
-                    return Err(Error::corruption(
-                        "Files checkpoint Manifest length differs",
-                    ));
-                }
-                let end = position + item.length as usize;
+            if block.ptrs.is_empty() {
+                return Err(Error::corruption(
+                    "Files checkpoint Manifest lacks ExtentPtrs",
+                ));
+            }
+            for ptr in &block.ptrs {
+                let end = position + ptr.raw_len as usize;
                 let target = body.get_mut(position..end).ok_or_else(|| {
                     Error::corruption("Files checkpoint Manifest exceeds receipt length")
                 })?;
-                if location.codec == compression::RAW && location.stored_bytes == item.length {
-                    tx.read_bytes(location.address, target)?;
-                    if ChunkId::from_bytes(target) != location.hash {
-                        return Err(Error::corruption("native chunk digest mismatch"));
-                    }
-                } else {
-                    if scratch.is_none() {
-                        scratch = Some(self.store().reserve_memory(READ_BYTES)?);
-                    }
-                    let raw = chunk_with(location, &mut |address, output| {
-                        tx.read_bytes(address, output)
-                    })?;
-                    target.copy_from_slice(&raw);
+                let bytes = self.inner.slab.get_extent(ptr)?;
+                if bytes.len() != ptr.raw_len as usize {
+                    return Err(Error::corruption(
+                        "Files checkpoint slab extent length differs",
+                    ));
                 }
-                digest.observe(target, location.hash);
+                target.copy_from_slice(&bytes);
+                digest.observe(target, ChunkId(ptr.content_id.0));
                 count += 1;
                 position = end;
             }

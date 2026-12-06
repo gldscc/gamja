@@ -1,12 +1,10 @@
-use super::chunking;
 use super::{
     BASE_WORK_BYTES, MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
-    batch::{self, Check},
-    encoded::Chunk,
+    batch::{release_extents, write_manifest},
     format::{Block, ManifestId, SharedManifest, Stage, StageKind},
-    keys, read,
+    keys, read, slice_stream,
 };
-use contracts::BlobPort;
+use contracts::{BlobPort, slab::ExtentPtr};
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::io::{Read, Write};
 use volume::{Snapshot, Transaction};
@@ -15,6 +13,7 @@ pub struct Cleanup {
     pub removed_blocks: usize,
     pub more: bool,
 }
+
 pub(crate) fn transaction_stage(
     tx: &mut Transaction<'_>,
     dataset: DatasetId,
@@ -24,6 +23,7 @@ pub(crate) fn transaction_stage(
         .map(|value| Stage::decode(value.as_ref()))
         .transpose()
 }
+
 impl NativeBlob {
     pub(super) fn claim(&self, dataset: DatasetId, operation: OperationId) -> Result<Stage> {
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
@@ -57,75 +57,51 @@ impl NativeBlob {
         tx.commit()?;
         Ok(stage)
     }
+
     pub(super) fn flush_batch(
         &self,
         dataset: DatasetId,
         operation: OperationId,
         expected: &mut Stage,
-        chunks: &mut Vec<Chunk>,
+        ptrs: &mut Vec<ExtentPtr>,
         final_hash: Option<ChunkId>,
     ) -> Result<()> {
-        if chunks.is_empty() {
+        if ptrs.is_empty() {
             return Ok(());
         }
-        for _ in 0..8 {
-            let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
-            let current = transaction_stage(&mut tx, dataset, operation)?
-                .ok_or_else(|| Error::corruption("native pending stage disappeared"))?;
-            if current.kind != StageKind::Pending
-                || current.epoch != expected.epoch
-                || current.logical != expected.logical
-                || current.chunks != expected.chunks
-            {
-                return Err(Error::Conflict(
-                    "native stage changed while streaming".into(),
-                ));
-            }
-            let check = batch::plan(&mut tx, &[(dataset, chunks.as_slice())])?;
-            match check {
-                Check::Verify(needed) => {
-                    tx.abort()?;
-                    let snapshot = self.inner.store.snapshot()?;
-                    for (_, index, location) in needed {
-                        chunks[index].verify(&snapshot, location)?;
-                    }
-                }
-                Check::Ready(plan) => {
-                    let handles =
-                        batch::append_and_publish(&mut tx, &[(dataset, chunks.as_slice())], plan)?;
-                    batch::write_manifest(
-                        &mut tx,
-                        dataset,
-                        operation,
-                        expected.logical,
-                        chunks,
-                        &handles[0],
-                    )?;
-                    expected.logical = expected
-                        .logical
-                        .checked_add(chunks.iter().map(|c| u64::from(c.logical)).sum::<u64>())
-                        .ok_or(Error::InvalidArgument(
-                            "native stream length overflow".into(),
-                        ))?;
-                    expected.chunks = expected
-                        .chunks
-                        .checked_add(chunks.len() as u64)
-                        .ok_or(Error::InvalidArgument("native chunk count overflow".into()))?;
-                    if let Some(hash) = final_hash {
-                        expected.kind = StageKind::Prepared;
-                        expected.hash = hash;
-                    }
-                    tx.put(&keys::stage(dataset, operation), &expected.encode())?;
-                    tx.commit()?;
-                    chunks.clear();
-                    return Ok(());
-                }
-            }
+        let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
+        let current = transaction_stage(&mut tx, dataset, operation)?
+            .ok_or_else(|| Error::corruption("native pending stage disappeared"))?;
+        if current.kind != StageKind::Pending
+            || current.epoch != expected.epoch
+            || current.logical != expected.logical
+            || current.chunks != expected.chunks
+        {
+            return Err(Error::Conflict(
+                "native stage changed while streaming".into(),
+            ));
         }
-        Err(Error::ResourceExhausted(
-            "native deduplication changed repeatedly; retry later".into(),
-        ))
+        write_manifest(&mut tx, dataset, operation, expected.logical, ptrs)?;
+        expected.logical = expected
+            .logical
+            .checked_add(ptrs.iter().map(|p| u64::from(p.raw_len)).sum::<u64>())
+            .ok_or(Error::InvalidArgument(
+                "native stream length overflow".into(),
+            ))?;
+        expected.chunks = expected
+            .chunks
+            .checked_add(ptrs.len() as u64)
+            .ok_or(Error::InvalidArgument("native chunk count overflow".into()))?;
+        if let Some(hash) = final_hash {
+            expected.kind = StageKind::Prepared;
+            expected.hash = hash;
+        }
+        tx.put(&keys::stage(dataset, operation), &expected.encode())?;
+        tx.commit()?;
+        ptrs.clear();
+        Ok(())
     }
+
     fn finish(
         &self,
         dataset: DatasetId,
@@ -152,6 +128,7 @@ impl NativeBlob {
         tx.commit()?;
         Ok(receipt)
     }
+
     pub fn cleanup_aborted(
         &self,
         dataset: DatasetId,
@@ -162,6 +139,7 @@ impl NativeBlob {
         let _stripe = self.stripe(dataset, operation)?;
         self.cleanup(dataset, operation, limit)
     }
+
     fn cleanup(&self, dataset: DatasetId, operation: OperationId, limit: usize) -> Result<Cleanup> {
         if limit == 0 || limit > 16 {
             return Err(Error::InvalidArgument(
@@ -190,8 +168,9 @@ impl NativeBlob {
         let prefix = keys::manifest_prefix(dataset, operation);
         let page = tx.scan(Some(&prefix), limit + 1)?;
         let mut keys = Vec::with_capacity(limit);
+        let mut released_ptrs = Vec::new();
         let mut more = false;
-        for (key, _) in &page.entries {
+        for (key, value) in &page.entries {
             if !key.starts_with(&prefix) {
                 break;
             }
@@ -199,6 +178,8 @@ impl NativeBlob {
                 more = true;
                 break;
             }
+            let block = Block::decode(value)?;
+            released_ptrs.extend(block.ptrs);
             keys.push(key.clone());
         }
         drop(page);
@@ -206,34 +187,33 @@ impl NativeBlob {
             tx.delete(key)?;
         }
         tx.commit()?;
+        release_extents(self.inner.slab.as_ref(), &released_ptrs);
         Ok(Cleanup {
             removed_blocks: keys.len(),
             more,
         })
     }
+
     pub(super) fn finalize_pending_stream(
         &self,
         dataset: DatasetId,
         operation: OperationId,
         state: &mut Stage,
-        chunks: &mut Vec<Chunk>,
+        ptrs: &mut Vec<ExtentPtr>,
         position: u64,
         hash: ChunkId,
     ) -> Result<PreparedReceipt> {
-        let tail_bytes = chunks
-            .iter()
-            .map(|chunk| u64::from(chunk.logical))
-            .sum::<u64>();
+        let tail_bytes = ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>();
         if state.logical.checked_add(tail_bytes) != Some(position) {
             return Err(Error::corruption(
                 "native stream progress does not match input",
             ));
         }
-        if chunks.is_empty() {
+        if ptrs.is_empty() {
             self.finish(dataset, operation, state, hash)
         } else {
             // Only clean EOF permits the final payload/Manifest and PREPARED proof in one root.
-            self.flush_batch(dataset, operation, state, chunks, Some(hash))?;
+            self.flush_batch(dataset, operation, state, ptrs, Some(hash))?;
             state.receipt(dataset, operation)
         }
     }
@@ -260,8 +240,7 @@ impl NativeBlob {
         let mut hasher = blake3::Hasher::new();
         let mut pending_raw: Vec<Vec<u8>> = Vec::with_capacity(16);
         let mut batch_bytes = 0usize;
-        let mut compressor = None;
-        chunking::stream(input, |raw| {
+        slice_stream(input, |raw| {
             hasher.update(raw);
             if position < resume_bytes || terminal {
                 if position
@@ -272,18 +251,17 @@ impl NativeBlob {
                         "operation ID reused with different content".into(),
                     ));
                 }
-                compare_prefix(&snapshot, dataset, body, position, raw)?;
+                self.compare_prefix(&snapshot, dataset, body, position, raw)?;
                 verified += 1;
             } else {
                 if pending_raw.len() == 16 || batch_bytes + raw.len() > MAX_SMALL_BYTES {
-                    let mut chunks = Chunk::encode_batch(
-                        &snapshot,
-                        dataset,
-                        &mut pending_raw,
-                        &mut compressor,
-                        &self.inner.store,
-                    )?;
-                    self.flush_batch(dataset, operation, &mut state, &mut chunks, None)?;
+                    let mut ptrs = self.store_raw_batch(&mut pending_raw)?;
+                    if let Err(err) =
+                        self.flush_batch(dataset, operation, &mut state, &mut ptrs, None)
+                    {
+                        release_extents(self.inner.slab.as_ref(), &ptrs);
+                        return Err(err);
+                    }
                     batch_bytes = 0;
                 }
                 pending_raw.push(raw.to_vec());
@@ -318,16 +296,15 @@ impl NativeBlob {
             }
             return Ok(receipt);
         }
-        let mut chunks = Chunk::encode_batch(
-            &snapshot,
-            dataset,
-            &mut pending_raw,
-            &mut compressor,
-            &self.inner.store,
-        )?;
         drop(snapshot);
+        let mut ptrs = self.store_raw_batch(&mut pending_raw)?;
         let hash = ChunkId(*hasher.finalize().as_bytes());
-        self.finalize_pending_stream(dataset, operation, &mut state, &mut chunks, position, hash)
+        let res =
+            self.finalize_pending_stream(dataset, operation, &mut state, &mut ptrs, position, hash);
+        if res.is_err() {
+            release_extents(self.inner.slab.as_ref(), &ptrs);
+        }
+        res
     }
 
     fn apply_committed(&self, object: &model::CommittedObject) -> Result<()> {
@@ -377,6 +354,45 @@ impl NativeBlob {
         self.cleanup(dataset, operation, 16)?;
         Ok(())
     }
+
+    fn compare_prefix(
+        &self,
+        snapshot: &Snapshot,
+        dataset: DatasetId,
+        operation: ManifestId,
+        offset: u64,
+        raw: &[u8],
+    ) -> Result<()> {
+        let prefix = keys::manifest_prefix(dataset, operation);
+        let before = keys::manifest_key_inclusive(dataset, operation, offset);
+        let page = snapshot.scan_reverse(Some(&before), 1)?;
+        let row = page
+            .entries
+            .first()
+            .filter(|row| row.0.starts_with(&prefix))
+            .ok_or_else(|| Error::corruption("native retry Manifest prefix is missing"))?;
+        let mut at = keys::offset(&row.0, &prefix)?;
+        let block = Block::decode(&row.1)?;
+        for ptr in &block.ptrs {
+            if at == offset {
+                if ptr.raw_len as usize != raw.len() {
+                    return Err(Error::Conflict("retry chunk boundaries differ".into()));
+                }
+                if self.inner.slab.get_extent(ptr)?.as_ref() != raw {
+                    return Err(Error::Conflict(
+                        "operation ID reused with different content".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            at = at
+                .checked_add(u64::from(ptr.raw_len))
+                .ok_or_else(|| Error::corruption("retry Manifest offset overflow"))?;
+        }
+        Err(Error::Conflict(
+            "retry chunk does not match durable prefix".into(),
+        ))
+    }
 }
 
 impl BlobPort for NativeBlob {
@@ -385,10 +401,9 @@ impl BlobPort for NativeBlob {
     }
 
     fn verified_frames(&self) -> Option<&dyn contracts::frames::VerifiedBlobSource> {
-        // The owned path pins a second bounded view through the final transport clone.
-        // A one-view profile retains the original Write path before any output.
         (self.inner.store.limits().max_read_views >= 2).then_some(self)
     }
+
     fn prepare(
         &self,
         dataset: DatasetId,
@@ -398,7 +413,6 @@ impl BlobPort for NativeBlob {
         let _active = self.enter()?;
         let _stripe = self.stripe(dataset, operation)?;
         let _memory = self.inner.store.reserve_memory(BASE_WORK_BYTES)?;
-        // Fail closed before reading the stream if the store lacks commit-transaction headroom.
         drop(
             self.inner
                 .store
@@ -420,6 +434,7 @@ impl BlobPort for NativeBlob {
         drop(snapshot);
         self.prepare_resume_path(dataset, operation, input)
     }
+
     fn read_range(
         &self,
         receipt: &PreparedReceipt,
@@ -429,6 +444,7 @@ impl BlobPort for NativeBlob {
     ) -> Result<()> {
         self.range(receipt, offset, length, output)
     }
+
     fn apply_decision(&self, decision: &OperationDecision) -> Result<()> {
         if matches!(decision, OperationDecision::Pending(_)) {
             return Ok(());
@@ -477,46 +493,4 @@ impl NativeBlob {
         }
         Ok(())
     }
-}
-
-fn compare_prefix(
-    snapshot: &Snapshot,
-    dataset: DatasetId,
-    operation: ManifestId,
-    offset: u64,
-    raw: &[u8],
-) -> Result<()> {
-    let prefix = keys::manifest_prefix(dataset, operation);
-    let before = keys::manifest_key_inclusive(dataset, operation, offset);
-    let page = snapshot.scan_reverse(Some(&before), 1)?;
-    let row = page
-        .entries
-        .first()
-        .filter(|row| row.0.starts_with(&prefix))
-        .ok_or_else(|| Error::corruption("native retry Manifest prefix is missing"))?;
-    let mut at = keys::offset(&row.0, &prefix)?;
-    let block = Block::decode(&row.1)?;
-    for item in &block.entries[..block.count] {
-        if at == offset {
-            if item.length as usize != raw.len() {
-                return Err(Error::Conflict("retry chunk boundaries differ".into()));
-            }
-            let location = read::locator(snapshot, dataset, item.handle)?;
-            if location.logical_bytes != item.length {
-                return Err(Error::corruption("retry Manifest/locator lengths differ"));
-            }
-            if read::chunk(snapshot, location)? != raw {
-                return Err(Error::Conflict(
-                    "operation ID reused with different content".into(),
-                ));
-            }
-            return Ok(());
-        }
-        at = at
-            .checked_add(u64::from(item.length))
-            .ok_or_else(|| Error::corruption("retry Manifest offset overflow"))?;
-    }
-    Err(Error::Conflict(
-        "retry chunk does not match durable prefix".into(),
-    ))
 }

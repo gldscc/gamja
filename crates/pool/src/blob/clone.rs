@@ -2,16 +2,18 @@
 use super::{
     MAX_SMALL_BYTES, NativeBlob,
     atomic::EncodedBlob,
+    compression,
     encoded::Chunk,
-    format::{self, Block, Locator, ManifestId, SharedManifest, Stage, StageKind},
+    format::{Block, ManifestId, SharedManifest, Stage, StageKind},
     gc, identity, keys,
     stage::transaction_stage,
 };
-use model::{Error, PreparedReceipt, Result};
+use contracts::slab::ExtentPtr;
+use model::{ChunkId, Error, PreparedReceipt, Result};
 use volume::{Transaction, budget::MemoryLease};
 
 enum ClonePlan {
-    Inline(Vec<Chunk>),
+    Inline(Vec<ExtentPtr>),
     Shared {
         canonical: ManifestId,
         has_header: bool,
@@ -30,20 +32,39 @@ impl NativeBlob {
         let memory = self.reserve_clone_memory(&stage, share)?;
         let plan = collect_clone_plan(tx, source, &stage, share)?;
         match plan {
-            ClonePlan::Inline(chunks) => self.prepare_encoded_in(
-                tx,
-                &EncodedBlob {
-                    store_id: self.store().id(),
-                    dataset: source.dataset_id,
-                    hash: source.content_hash,
-                    logical: source.logical_bytes,
-                    chunks,
-                    body_backing: None,
-                    _verified_view: None,
-                    _journal_reuse: None,
-                    _memory: memory,
-                },
-            ),
+            ClonePlan::Inline(ptrs) => {
+                let mut chunks = Vec::with_capacity(ptrs.len());
+                for ptr in ptrs {
+                    let raw = self.inner.slab.get_extent(&ptr)?;
+                    if raw.len() != ptr.raw_len as usize {
+                        return Err(Error::corruption("native clone extent length differs"));
+                    }
+                    chunks.push(Chunk {
+                        hash: ChunkId(ptr.content_id.0),
+                        logical: ptr.raw_len,
+                        payload: Some(super::encoded::Payload::Owned {
+                            codec: compression::RAW,
+                            bytes: raw.to_vec(),
+                        }),
+                        journal: None,
+                        verified: None,
+                    });
+                }
+                self.prepare_encoded_in(
+                    tx,
+                    &EncodedBlob {
+                        store_id: self.store().id(),
+                        dataset: source.dataset_id,
+                        hash: source.content_hash,
+                        logical: source.logical_bytes,
+                        chunks,
+                        body_backing: None,
+                        _verified_view: None,
+                        _journal_reuse: None,
+                        _memory: memory,
+                    },
+                )
+            }
             ClonePlan::Shared {
                 canonical,
                 has_header,
@@ -106,9 +127,7 @@ fn collect_clone_plan(
     let has_header = existing.is_some();
     drop(existing);
 
-    const _: () = assert!(std::mem::size_of::<Option<[Option<Locator>; 16]>>() + 2048 <= 4096);
-    let mut chunks = (!share).then(|| Vec::with_capacity(stage.chunks as usize));
-    let mut verified = share.then_some([None::<Locator>; 16]);
+    let mut ptrs = (!share).then(|| Vec::with_capacity(stage.chunks as usize));
     let prefix = keys::manifest_prefix(source.dataset_id, canonical);
     let mut after_buf = [0u8; keys::MANIFEST_KEY_BYTES];
     let mut after_len = prefix.len();
@@ -128,27 +147,21 @@ fn collect_clone_plan(
             return Err(Error::corruption("native clone manifest gap"));
         }
         let block = Block::decode(value)?;
-        for item in &block.entries[..block.count] {
+        if block.ptrs.is_empty() {
+            return Err(Error::corruption("native clone manifest lacks ExtentPtrs"));
+        }
+        for ptr in &block.ptrs {
             if count >= stage.chunks {
                 return Err(Error::corruption("native clone manifest has extra chunks"));
             }
-            let location = resolve_verified_locator(tx, source, item.handle, verified.as_mut())?;
-            if location.logical_bytes != item.length {
-                return Err(Error::corruption("native clone locator length differs"));
-            }
+            ptr.validate()?;
             position = position
-                .checked_add(u64::from(item.length))
+                .checked_add(u64::from(ptr.raw_len))
                 .filter(|end| *end <= source.logical_bytes)
                 .ok_or_else(|| Error::corruption("native clone manifest exceeds receipt"))?;
             count += 1;
-            if let Some(chunks) = &mut chunks {
-                chunks.push(Chunk {
-                    hash: location.hash,
-                    logical: item.length,
-                    payload: None,
-                    journal: None,
-                    verified: Some(location),
-                });
+            if let Some(out) = &mut ptrs {
+                out.push(*ptr);
             }
         }
         after_buf.copy_from_slice(key);
@@ -157,45 +170,13 @@ fn collect_clone_plan(
     if position != source.logical_bytes || count != stage.chunks {
         return Err(Error::corruption("native clone manifest is truncated"));
     }
-    Ok(match chunks {
-        Some(chunks) => ClonePlan::Inline(chunks),
+    Ok(match ptrs {
+        Some(ptrs) => ClonePlan::Inline(ptrs),
         None => ClonePlan::Shared {
             canonical,
             has_header,
         },
     })
-}
-
-fn resolve_verified_locator(
-    tx: &mut Transaction<'_>,
-    source: &PreparedReceipt,
-    handle: u64,
-    verified: Option<&mut [Option<Locator>; 16]>,
-) -> Result<Locator> {
-    let slot = (handle & 15) as usize;
-    if let Some(location) = verified
-        .as_ref()
-        .and_then(|cache| cache[slot])
-        .filter(|location| location.handle == handle)
-    {
-        return Ok(location);
-    }
-    let bytes = tx
-        .get(&keys::locator(source.dataset_id, handle))?
-        .ok_or_else(|| Error::corruption("native clone locator missing"))?;
-    let location = Locator::decode(source.dataset_id, handle, &bytes)?;
-    if let Some(cache) = verified {
-        let indexed = tx
-            .get(&keys::index(source.dataset_id, location.hash))?
-            .ok_or_else(|| Error::from(super::gc::ChunkRetired::Source))?;
-        if format::handle(&indexed)? != handle {
-            return Err(Error::Conflict(
-                "verified native chunk index changed".into(),
-            ));
-        }
-        cache[slot] = Some(location);
-    }
-    Ok(location)
 }
 
 fn commit_shared_clone(

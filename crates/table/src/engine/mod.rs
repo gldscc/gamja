@@ -9,6 +9,7 @@ mod cold_runtime;
 mod ddl;
 pub mod hybrid;
 pub mod hybrid_search;
+pub mod local_slab;
 mod metrics;
 pub mod pipeline;
 pub mod projection;
@@ -25,13 +26,12 @@ pub mod write_tx;
 
 use crate::{
     engine::{
-        cold_runtime::ColdTierRuntime,
-        registry::VectorIndexRegistry,
-        schema_cache::SchemaCatalog,
-        vector_tiering::{AtomicVectorPerfMetrics, ColdVectorTierPort},
+        cold_runtime::ColdTierRuntime, registry::VectorIndexRegistry, schema_cache::SchemaCatalog,
+        vector_tiering::AtomicVectorPerfMetrics,
     },
     workers::{GsiApplier, SpfreshMaintainer},
 };
+use contracts::slab::SlabPort;
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -92,7 +92,7 @@ impl TableEngine {
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn DurabilityBridge>) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
-        let cold_runtime = ColdTierRuntime::new();
+        let cold_runtime = ColdTierRuntime::with_store(&store);
         let vector_maint_lock = Arc::clone(vector_registry.maint_lock_arc());
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]
@@ -116,9 +116,9 @@ impl TableEngine {
         }
     }
 
-    /// Attaches a Cold Tier 2 `LRC(12,2,2)` range-read port for seamless Tier 2 vector queries.
-    pub fn with_cold_tier(mut self, tier: Arc<dyn ColdVectorTierPort>) -> Self {
-        self.cold_runtime.set_cold_tier(tier);
+    /// Attaches the canonical [`SlabPort`] backend for table large extents (`>= 4 KiB`) and cold vector segments.
+    pub fn with_slab_port(mut self, slab_port: Arc<dyn SlabPort>) -> Self {
+        self.cold_runtime.set_slab_port(slab_port);
         self
     }
 
@@ -128,9 +128,9 @@ impl TableEngine {
         self
     }
 
-    /// Returns the attached Cold Tier 2 vector port, if any.
-    pub fn cold_tier(&self) -> Option<&Arc<dyn ColdVectorTierPort>> {
-        self.cold_runtime.cold_tier()
+    /// Returns the attached [`SlabPort`] backend.
+    pub fn slab_port(&self) -> &Arc<dyn SlabPort> {
+        self.cold_runtime.slab_port()
     }
 
     /// Overrides the logical `PartitionId` stamped into emitted CDC events.

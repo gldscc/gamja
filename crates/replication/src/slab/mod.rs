@@ -14,7 +14,9 @@
 pub mod cache;
 pub mod cas;
 pub mod codec;
+mod compaction;
 pub mod format;
+mod meta_log;
 pub mod packer;
 pub mod reader;
 pub mod slicer;
@@ -38,7 +40,10 @@ pub use format::{
 };
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use reader::{SlabReadOptions, SlabReadStats, SlabReader};
-pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_64K, slice_aligned_frames, slice_stream_fastcdc};
+pub use slicer::{
+    ALIGNED_FRAME_4K, ALIGNED_FRAME_64K, slice_aligned_frames, slice_bytes_fastcdc,
+    slice_stream_fastcdc,
+};
 pub use store::{SlabFabric, SlabFabricConfig, SlabFabricStats};
 pub use stripe_writer::{SlabDirectory, SlabStripeRecord, write_packed_stripe};
 pub use topology::{SlabPlacementPlan, plan_slab_placement, select_erasure_profile};

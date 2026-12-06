@@ -37,7 +37,7 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         expected.insert(key.to_owned(), payload);
     }
 
-    // Fill the bounded image with incompressible unique payloads until true ENOSPC / StorageFull.
+    // Fill the bounded 4 MiB image with volume extents/metadata until true ENOSPC / StorageFull.
     let mut rejected_key = None;
     let mut rejected_payload = Vec::new();
     let mut gen_before_enospc = pool.raw_store().generation()?;
@@ -45,10 +45,22 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         let key = format!("fill/{seq:03}");
         let payload = pattern_bytes(128 * 1024, 1000 + seq);
         gen_before_enospc = pool.raw_store().generation()?;
-        match objects.put_object_bytes(BUCKET, &key, &payload, ObjectCondition::Missing, b"fill") {
-            Ok(_) => {
-                expected.insert(key, payload);
-            }
+        let fill_res = pool.raw_store().transaction(|tx| {
+            let addr = tx.append_bytes(&payload)?;
+            let mut ext_k = volume::extent::EXTENT_REF_PREFIX.to_vec();
+            ext_k.extend_from_slice(key.as_bytes());
+            tx.put(
+                &ext_k,
+                &volume::extent::ExtentRef {
+                    address: addr,
+                    byte_len: payload.len() as u32,
+                    flags: 1,
+                }
+                .encode(),
+            )
+        });
+        match fill_res {
+            Ok(_) => {}
             Err(err) if is_space_exhausted(&err) => {
                 rejected_key = Some(key);
                 rejected_payload = payload;
@@ -58,13 +70,12 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         }
     }
     let rejected_key = rejected_key.expect("bounded 4 MiB image must hit ENOSPC/StorageFull");
+    let mut rejected_ext_key = volume::extent::EXTENT_REF_PREFIX.to_vec();
+    rejected_ext_key.extend_from_slice(rejected_key.as_bytes());
 
-    // Fail-closed invariants: rejected object never indexed, generation did not silently commit it,
+    // Fail-closed invariants: rejected write never indexed, generation did not silently commit it,
     // all previously committed objects read back intact, and store is NOT poisoned/fenced.
-    assert!(matches!(
-        objects.head_object(BUCKET, &rejected_key),
-        Err(Error::NotFound)
-    ));
+    assert!(pool.raw_store().get(&rejected_ext_key)?.is_none());
     assert_eq!(pool.raw_store().generation()?, gen_before_enospc);
     assert!(!pool.raw_store().is_fenced());
 
@@ -82,10 +93,7 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     drop(pool);
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
     let objects = pool.user_objects();
-    assert!(matches!(
-        objects.head_object(BUCKET, &rejected_key),
-        Err(Error::NotFound)
-    ));
+    assert!(pool.raw_store().get(&rejected_ext_key)?.is_none());
     for (key, payload) in &expected {
         let info = objects.head_object(BUCKET, key)?;
         assert_eq!(read_object(objects.as_ref(), &info), *payload);

@@ -1,9 +1,5 @@
 use super::{BitRotScrubber, ScrubFinding, ScrubPassSummary, ScrubReport};
-use crate::{
-    blob::gc::{self as blob_gc, Locator},
-    gc::visit_group_payloads_checked,
-};
-use contracts::replication::ShardDigest;
+use crate::gc::visit_group_payloads_checked;
 use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use volume::{Address, Snapshot};
 
@@ -15,12 +11,9 @@ impl BitRotScrubber {
         }
 
         let snap = self.storage.snapshot()?;
-        let (start_offset, locator_after) = {
-            let cursors = self.cursors.lock();
-            (cursors.extent_offset, cursors.locator_after.clone())
-        };
+        let start_offset = self.cursors.lock().extent_offset;
 
-        // 1. Enumerate bounded committed physical payload extents via `visit_group_payloads_checked`.
+        // Enumerate bounded committed physical payload extents via `visit_group_payloads_checked`.
         let mut all_extents = Vec::new();
         visit_group_payloads_checked(&snap, snap.root(), &|| Ok(()), &mut |addr, len| {
             all_extents.push((addr, len));
@@ -64,27 +57,15 @@ impl BitRotScrubber {
             report.extents_checked += (end_offset - effective_start) as u64;
         }
 
-        // 2. Bounded BLAKE3 verification of committed native Blob locators.
-        let (next_locator_after, locators_pass_done) = self.verify_bounded_locators(
-            &snap,
-            locator_after.as_deref(),
-            max_extents_per_tick,
-            &mut report,
-        )?;
-
         drop(snap);
 
         {
             let mut cursors = self.cursors.lock();
             cursors.extent_offset = if extents_pass_done { 0 } else { end_offset };
-            cursors.locator_after = if locators_pass_done {
-                None
-            } else {
-                next_locator_after
-            };
+            cursors.locator_after = None;
         }
 
-        if extents_pass_done && locators_pass_done {
+        if extents_pass_done {
             let finding = ScrubFinding::PassCompleted(ScrubPassSummary::Extents {
                 extents_checked: report.extents_checked,
                 corruptions_detected: report.corruptions_detected,
@@ -93,52 +74,6 @@ impl BitRotScrubber {
         }
 
         Ok(report)
-    }
-
-    fn verify_bounded_locators(
-        &self,
-        snap: &Snapshot,
-        after_key: Option<&[u8]>,
-        max_extents_per_tick: usize,
-        report: &mut ScrubReport,
-    ) -> Result<(Option<Vec<u8>>, bool)> {
-        let locator_prefix = blob_gc::kind_prefix(blob_gc::LOCATOR);
-        let start_key = after_key.unwrap_or(&locator_prefix);
-        let mut rows = snap.try_clone()?.export(Some(start_key))?;
-        let mut checked = 0usize;
-        let mut last_key = None;
-        let mut finished = true;
-
-        while let Some(row) = rows.next_row()? {
-            if !row.key().starts_with(&locator_prefix) {
-                break;
-            }
-            if after_key.is_some_and(|prev| row.key() <= prev) {
-                continue;
-            }
-            if checked >= max_extents_per_tick {
-                finished = false;
-                break;
-            }
-            let (dataset, handle) = blob_gc::decode_locator(row.key())?;
-            let loc = Locator::decode(dataset, handle, row.value())?;
-            last_key = Some(row.key().to_vec());
-            checked += 1;
-            report.extents_checked += 1;
-            if let Err(Error::Corruption(detail)) = blob_gc::chunk(snap, loc) {
-                report.corruptions_detected += 1;
-                self.record_finding(
-                    report,
-                    ScrubFinding::LocatorCorruption {
-                        dataset: dataset.0,
-                        handle,
-                        hash: ShardDigest(loc.hash).to_hex(),
-                        detail: detail.into_owned(),
-                    },
-                )?;
-            }
-        }
-        Ok((last_key, finished))
     }
 }
 

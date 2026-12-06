@@ -1,4 +1,6 @@
-use super::super::{maintenance::ActiveMaintenanceTracker, tree::TreeSyncState};
+use super::super::{
+    maintenance::ActiveMaintenanceTracker, slab::AgentSlabPlane, tree::TreeSyncState,
+};
 use crate::{
     config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
     lifecycle::{ApprovalWorkers, ReplicationCluster},
@@ -20,6 +22,7 @@ pub(super) struct StoragePlane {
     pub(super) static_tls: Option<StaticTlsPem>,
     pub(super) bearer_token: Option<Zeroizing<String>>,
     pub(super) owner: Arc<pool::approval::Owner>,
+    pub(super) slab_plane: Arc<AgentSlabPlane>,
     pub(super) pool_id: [u8; 16],
     pub(super) credits: Option<Arc<Credits>>,
     pub(super) heartbeat_wake: ShutdownSignal,
@@ -66,8 +69,10 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
+    let slab_slot: Arc<Mutex<Option<Arc<AgentSlabPlane>>>> = Arc::new(Mutex::new(None));
     let reload_slot = server_slot.clone();
     let reload_repl = repl_slot.clone();
+    let reload_slab = slab_slot.clone();
     let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
         let guard = reload_slot.lock();
         if let Some(server) = guard.as_ref() {
@@ -75,6 +80,9 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         }
         if let Some(repl) = reload_repl.lock().as_ref() {
             repl.update_tls(ca, cert, key);
+        }
+        if let Some(slab) = reload_slab.lock().as_ref() {
+            slab.transport.reload_mtls(ca, cert, key)?;
         }
         Ok(())
     });
@@ -87,12 +95,11 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let static_tls = config.read_static_tls()?;
     let bearer_token = config.read_bearer_token()?;
 
-    let owner = Arc::new(pool::approval::Owner::open_for_serving(
-        &config.datasets.devices,
-        config.datasets.approval_directory.as_deref(),
+    let raw_store = pool::Pool::open_store(
+        volume::device::Group::open(&config.datasets.devices)?,
         limits.clone(),
-    )?);
-    let pool_id = owner.id();
+    )?;
+    let pool_id = raw_store.id();
     if let Some(expected) = config.expected_group()?
         && pool_id != expected
     {
@@ -100,6 +107,32 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             "opened Pool identity does not match expected_pool_id".into(),
         ));
     }
+
+    let tls_pem = if let Some(ref pki) = pki_material {
+        Some((
+            pki.ca_pem.as_slice(),
+            pki.cert_pem.as_slice(),
+            pki.key_pem.as_slice(),
+        ))
+    } else {
+        static_tls
+            .as_ref()
+            .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
+    };
+    let slab_plane = Arc::new(AgentSlabPlane::open(
+        config,
+        &raw_store,
+        pool_id,
+        tls_pem,
+        bearer_token.as_deref().map(String::as_str),
+    )?);
+    *slab_slot.lock() = Some(Arc::clone(&slab_plane));
+
+    let owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
+        raw_store,
+        config.datasets.approval_directory.as_deref(),
+        Some(Arc::clone(&slab_plane.fabric)),
+    )?);
 
     if config.storage.journal_wait_ms != 0 {
         let admission = owner.raw_store().create_node_journal_admission(
@@ -158,6 +191,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         static_tls,
         bearer_token,
         owner,
+        slab_plane,
         pool_id,
         credits,
         heartbeat_wake,

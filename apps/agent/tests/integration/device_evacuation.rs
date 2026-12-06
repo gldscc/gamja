@@ -129,6 +129,26 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             .expect("put_object failed");
         assert_eq!(written.size, payload.len() as u64);
     }
+    // Seed physical volume ExtentRef segments on member 1 so device evacuation relocates chunks.
+    {
+        let store1 = node1.raw_store().unwrap();
+        for (idx, (_, payload)) in objects.iter().take(36).enumerate() {
+            let mut k = volume::extent::EXTENT_REF_PREFIX.to_vec();
+            k.extend_from_slice(format!("agent-evac/{idx:02}").as_bytes());
+            for chunk in payload.chunks(512 * 1024) {
+                store1.transaction(|tx| {
+                    let addr = tx.append_bytes(chunk)?;
+                    let ext = volume::extent::ExtentRef {
+                        address: addr,
+                        byte_len: chunk.len() as u32,
+                        flags: 1,
+                    };
+                    tx.put(&k, &ext.encode())?;
+                    Ok(())
+                })?;
+            }
+        }
+    }
     // Confirm payloads actually spilled onto member 1 before joining member 2.
     let devs_before_join2 = adm1.telemetry()?.devices;
     assert!(

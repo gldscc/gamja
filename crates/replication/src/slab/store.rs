@@ -8,6 +8,7 @@ use super::{
     cas::CasIndex,
     codec::{EncodedChunk, SuperFeatureIndex, encode_chunk},
     format::SlabErasureProfile,
+    meta_log::SlabMetaLog,
     packer::{StagedChunk, StripePacker},
     reader::{SlabReadOptions, SlabReadStats, SlabReader},
     slicer::{sketch_chunk, slice_aligned_frames, slice_stream_fastcdc},
@@ -32,6 +33,7 @@ use placement::{ClusterMap, replication::ReplicaTarget};
 use std::{
     collections::HashMap,
     io::Read,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -49,7 +51,9 @@ pub struct SlabFabricConfig {
     pub cache_budget_bytes: usize,
     pub super_feature_cache_entries: usize,
     pub volume_store: Option<Arc<Store>>,
+    pub max_slab_bytes: Option<u64>,
     pub fastcdc_params: FastCdcParams,
+    pub meta_root: Option<PathBuf>,
 }
 
 impl SlabFabricConfig {
@@ -62,7 +66,9 @@ impl SlabFabricConfig {
             cache_budget_bytes: 16 * 1024 * 1024,
             super_feature_cache_entries: 512,
             volume_store: None,
+            max_slab_bytes: None,
             fastcdc_params: FastCdcParams::DEFAULT,
+            meta_root: None,
         }
     }
 }
@@ -91,14 +97,16 @@ struct WriteMetrics {
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
     config: parking_lot::RwLock<SlabFabricConfig>,
-    transport: Arc<dyn SlabShardTransport>,
-    cas: Arc<CasIndex>,
-    sf_index: Arc<SuperFeatureIndex>,
-    packer: Mutex<StripePacker>,
-    slab_plans: Mutex<HashMap<SlabId, SlabPlacementPlan>>,
-    directory: Arc<SlabDirectory>,
+    cached_volume_capacity: AtomicU64,
+    pub(super) transport: Arc<dyn SlabShardTransport>,
+    pub(super) cas: Arc<CasIndex>,
+    pub(super) sf_index: Arc<SuperFeatureIndex>,
+    pub(super) packer: Mutex<StripePacker>,
+    pub(super) slab_plans: Mutex<HashMap<SlabId, SlabPlacementPlan>>,
+    pub(super) directory: Arc<SlabDirectory>,
     cache: Arc<SlabS3FifoCache>,
     reader: SlabReader,
+    pub(super) meta_log: Option<SlabMetaLog>,
     metrics: WriteMetrics,
 }
 
@@ -111,6 +119,13 @@ impl SlabFabric {
         }
         let directory = Arc::new(SlabDirectory::new());
         let cas = Arc::new(CasIndex::new());
+        let (meta_log, max_slab_id) = match config.meta_root.as_deref() {
+            Some(root) => {
+                let (log, max_id) = SlabMetaLog::open_and_replay(root, &directory, &cas)?;
+                (Some(log), max_id)
+            }
+            None => (None, 0),
+        };
         let cache = Arc::new(SlabS3FifoCache::new(
             config.cache_budget_bytes,
             config.volume_store.clone(),
@@ -122,16 +137,20 @@ impl SlabFabric {
             Arc::clone(&cas),
         );
         let sf_cap = config.super_feature_cache_entries;
+        let cached_volume_capacity =
+            AtomicU64::new(query_volume_capacity(config.volume_store.as_ref()));
         Ok(Self {
             config: parking_lot::RwLock::new(config),
+            cached_volume_capacity,
             transport,
             cas,
             sf_index: Arc::new(SuperFeatureIndex::new(sf_cap)),
-            packer: Mutex::new(StripePacker::new(1)),
+            packer: Mutex::new(StripePacker::new(max_slab_id + 1)),
             slab_plans: Mutex::new(HashMap::new()),
             directory,
             cache,
             reader,
+            meta_log,
             metrics: WriteMetrics::default(),
         })
     }
@@ -204,6 +223,7 @@ impl SlabFabric {
         &self,
         raw: &[u8],
         sketch: SuperFeatureSketch,
+        max_slab_bytes: Option<u64>,
         packer: &mut StripePacker,
         pending_bases: &mut Vec<(SuperFeatureSketch, ContentId, Bytes)>,
     ) -> Result<EitherExtent> {
@@ -216,6 +236,9 @@ impl SlabFabric {
         // Stage B: Pre-compression BLAKE3-256 CAS check (Zero-CPU/Network/Disk on Live hit).
         let content_id = CasIndex::hash_plaintext(raw);
         if let Some(hit) = self.cas.lookup_live_and_pin(content_id) {
+            if let Some(log) = &self.meta_log {
+                log.record_pin(content_id)?;
+            }
             return Ok(EitherExtent::Ready(hit));
         }
 
@@ -237,6 +260,9 @@ impl SlabFabric {
                 delta_base,
             } => {
                 let stored_len = stored_bytes.len() as u32;
+                let projected_pending =
+                    (packer.staged_bytes() as u64).saturating_add(u64::from(stored_len));
+                self.enforce_slab_capacity(max_slab_bytes, projected_pending)?;
                 let staged = StagedChunk {
                     content_id,
                     codec,
@@ -250,7 +276,8 @@ impl SlabFabric {
                 }
                 let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
                 if let Some(packed) = packer.push_chunk(staged, plan.profile)? {
-                    let flushed = self.commit_packed_stripe(packed, &plan, epoch_at_probe)?;
+                    let flushed =
+                        self.commit_packed_stripe(packed, &plan, epoch_at_probe, max_slab_bytes)?;
                     return Ok(EitherExtent::Flushed {
                         from_flush: flushed,
                     });
@@ -260,7 +287,37 @@ impl SlabFabric {
         }
     }
 
-    fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<SlabPlacementPlan> {
+    /// Refresh cached backing-store capacity (must run outside active `volume::Transaction` locks).
+    pub fn refresh_volume_capacity(&self) {
+        let store = self.config.read().volume_store.clone();
+        let cap = query_volume_capacity(store.as_ref());
+        self.cached_volume_capacity.store(cap, Ordering::Release);
+    }
+
+    fn effective_max_slab_bytes(&self) -> Option<u64> {
+        let explicit = self.config.read().max_slab_bytes;
+        match explicit {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => match self.cached_volume_capacity.load(Ordering::Acquire) {
+                0 => None,
+                cap => Some(cap),
+            },
+        }
+    }
+
+    fn enforce_slab_capacity(&self, max_slab_bytes: Option<u64>, pending_bytes: u64) -> Result<()> {
+        if let Some(limit) = max_slab_bytes
+            && self.cas.total_bytes().saturating_add(pending_bytes) > limit
+        {
+            return Err(Error::ResourceExhausted(
+                "slab fabric capacity limit exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<SlabPlacementPlan> {
         if let Some(existing) = self.slab_plans.lock().get(&slab_id).cloned() {
             return Ok(existing);
         }
@@ -276,7 +333,15 @@ impl SlabFabric {
         Ok(plans.entry(slab_id).or_insert(plan).clone())
     }
 
-    fn flush_packer_locked(&self, packer: &mut StripePacker) -> Result<Vec<ExtentPtr>> {
+    pub(super) fn flush_packer_locked(&self, packer: &mut StripePacker) -> Result<Vec<ExtentPtr>> {
+        self.flush_packer_with_cap(packer, None)
+    }
+
+    fn flush_packer_with_cap(
+        &self,
+        packer: &mut StripePacker,
+        max_slab_bytes: Option<u64>,
+    ) -> Result<Vec<ExtentPtr>> {
         if !packer.has_pending() {
             return Ok(Vec::new());
         }
@@ -286,7 +351,7 @@ impl SlabFabric {
             return Ok(Vec::new());
         };
         let epoch = self.cas.epoch();
-        self.commit_packed_stripe(packed, &plan, epoch)
+        self.commit_packed_stripe(packed, &plan, epoch, max_slab_bytes)
     }
 
     fn commit_packed_stripe(
@@ -294,16 +359,24 @@ impl SlabFabric {
         packed: super::packer::PackedStripe,
         plan: &SlabPlacementPlan,
         epoch: u64,
+        max_slab_bytes: Option<u64>,
     ) -> Result<Vec<ExtentPtr>> {
         let extents = packed.extents.clone();
         let slab_id = packed.header.slab_id;
         let payload_bytes = u64::from(packed.header.payload_bytes);
-        write_packed_stripe(packed, plan, epoch, &self.transport, &self.directory)?;
+        self.enforce_slab_capacity(max_slab_bytes, payload_bytes)?;
+        let record = write_packed_stripe(packed, plan, epoch, &self.transport, &self.directory)?;
+        if let Some(log) = &self.meta_log {
+            log.record_stripe(&record)?;
+        }
         self.cas.register_slab_bytes(slab_id, payload_bytes);
 
         let mut committed = Vec::with_capacity(extents.len());
         for ext in extents {
             let saved = self.cas.commit_live(ext, Some(epoch))?;
+            if let Some(log) = &self.meta_log {
+                log.record_commit_live(&saved)?;
+            }
             match saved.codec {
                 contracts::slab::SlabCodec::Zero => {
                     self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
@@ -341,36 +414,62 @@ impl SlabFabric {
         &self,
         chunks: impl Iterator<Item = (&'a [u8], SuperFeatureSketch)>,
     ) -> Result<Vec<ExtentPtr>> {
+        let max_slab_bytes = self.effective_max_slab_bytes();
         let mut packer = self.packer.lock();
         let mut order: Vec<ContentId> = Vec::new();
         let mut resolved: HashMap<ContentId, ExtentPtr> = HashMap::new();
+        let mut rollback_ptrs: Vec<ExtentPtr> = Vec::new();
         let mut pending_bases: Vec<(SuperFeatureSketch, ContentId, Bytes)> = Vec::new();
 
-        for (raw, sketch) in chunks {
-            let cid = CasIndex::hash_plaintext(raw);
-            order.push(cid);
-            if let std::collections::hash_map::Entry::Occupied(mut entry) = resolved.entry(cid) {
-                // Identical chunk repeated within same batch: check CAS to bump refcount!
-                if let Some(hit) = self.cas.lookup_live_and_pin(cid) {
+        let batch_res = (|| -> Result<()> {
+            for (raw, sketch) in chunks {
+                let cid = CasIndex::hash_plaintext(raw);
+                order.push(cid);
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = resolved.entry(cid)
+                    && let Some(hit) = self.cas.lookup_live_and_pin(cid)
+                {
+                    if let Some(log) = &self.meta_log {
+                        log.record_pin(cid)?;
+                    }
+                    rollback_ptrs.push(hit);
                     entry.insert(hit);
                     continue;
                 }
-            }
-            match self.ingest_chunk_into_packer(raw, sketch, &mut packer, &mut pending_bases)? {
-                EitherExtent::Ready(ptr) => {
-                    resolved.insert(cid, ptr);
-                }
-                EitherExtent::Flushed { from_flush } => {
-                    for ptr in from_flush {
-                        resolved.insert(ptr.content_id, ptr);
+                match self.ingest_chunk_into_packer(
+                    raw,
+                    sketch,
+                    max_slab_bytes,
+                    &mut packer,
+                    &mut pending_bases,
+                )? {
+                    EitherExtent::Ready(ptr) => {
+                        rollback_ptrs.push(ptr);
+                        resolved.insert(cid, ptr);
                     }
+                    EitherExtent::Flushed { from_flush } => {
+                        for ptr in from_flush {
+                            rollback_ptrs.push(ptr);
+                            resolved.insert(ptr.content_id, ptr);
+                        }
+                    }
+                    EitherExtent::Staged => {}
                 }
-                EitherExtent::Staged => {}
             }
-        }
 
-        for ptr in self.flush_packer_locked(&mut packer)? {
-            resolved.insert(ptr.content_id, ptr);
+            for ptr in self.flush_packer_with_cap(&mut packer, max_slab_bytes)? {
+                rollback_ptrs.push(ptr);
+                resolved.insert(ptr.content_id, ptr);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = batch_res {
+            packer.discard_pending();
+            drop(packer);
+            for ptr in rollback_ptrs {
+                let _ = self.release_extent(&ptr);
+            }
+            return Err(err);
         }
         drop(packer);
 
@@ -458,118 +557,32 @@ impl SlabPort for SlabFabric {
     }
 
     fn release_extent(&self, ptr: &ExtentPtr) -> Result<()> {
-        self.cas.release_extent(ptr)
+        self.cas.release_extent(ptr)?;
+        if ptr.codec != contracts::slab::SlabCodec::Zero
+            && let Some(log) = &self.meta_log
+        {
+            log.record_release(ptr)?;
+        }
+        Ok(())
     }
 
     fn compact_eligible_slabs(&self) -> Result<SlabCompactReport> {
-        let active_slab = {
-            let mut packer = self.packer.lock();
-            let active = packer.active_slab_id();
-            if let Some((total, live)) = self.cas.slab_usage(active)
-                && total > 0
-                && live.saturating_mul(100) / total < 50
-            {
-                self.flush_packer_locked(&mut packer)?;
-                packer.rotate_slab();
-                None
-            } else {
-                Some(active)
-            }
-        };
-
-        let (scanned_slabs, eligible_slabs) = self.cas.eligible_compaction_slabs(active_slab);
-        let mut report = SlabCompactReport {
-            scanned_slabs,
-            eligible_slabs: eligible_slabs.clone(),
-            compacted_slabs: 0,
-            reclaimed_bytes: 0,
-            relocated_extents: 0,
-        };
-
-        for old_slab_id in eligible_slabs {
-            self.sf_index.invalidate_slab(old_slab_id);
-            let live_extents = self.cas.begin_drain_slab(old_slab_id);
-            let old_total = self
-                .cas
-                .slab_usage(old_slab_id)
-                .map_or(0, |(total, _)| total);
-
-            let mut relocated_bytes = 0u64;
-            for (_cid, old_ptr, _rc) in live_extents {
-                // Non-cache-polluting read: compaction MUST NOT evict hot S3-FIFO entries!
-                let plaintext = self.get_extent_bypass_cache(&old_ptr)?;
-                let sketch = sketch_chunk(&plaintext)?;
-                let mut packer = self.packer.lock();
-                let epoch = self.cas.epoch();
-                let encoded = encode_chunk(&plaintext, sketch, &self.sf_index, |_| false)?;
-                let new_ptr = match encoded {
-                    EncodedChunk::Zero { raw_len } => ExtentPtr::zero(raw_len),
-                    EncodedChunk::Payload {
-                        codec,
-                        stored_bytes,
-                        raw_len,
-                        delta_base,
-                    } => {
-                        let stored_len = stored_bytes.len() as u32;
-                        let staged = StagedChunk {
-                            content_id: old_ptr.content_id,
-                            codec,
-                            raw_len,
-                            stored_len,
-                            delta_base,
-                            stored_bytes,
-                        };
-                        let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
-                        if let Some(packed) = packer.push_chunk(staged, plan.profile)? {
-                            let slab_id = packed.header.slab_id;
-                            let payload_bytes = u64::from(packed.header.payload_bytes);
-                            let mut exts = packed.extents.clone();
-                            write_packed_stripe(
-                                packed,
-                                &plan,
-                                epoch,
-                                &self.transport,
-                                &self.directory,
-                            )?;
-                            self.cas.register_slab_bytes(slab_id, payload_bytes);
-                            exts.pop().ok_or_else(|| {
-                                Error::backend_message("compaction relocation failed to flush")
-                            })?
-                        } else {
-                            let mut flushed = self.flush_packer_locked(&mut packer)?;
-                            flushed.pop().ok_or_else(|| {
-                                Error::backend_message("compaction relocation failed to flush")
-                            })?
-                        }
-                    }
-                };
-                drop(packer);
-                let _ = epoch;
-                relocated_bytes = relocated_bytes.saturating_add(u64::from(new_ptr.stored_len));
-                self.cas.commit_relocated(&old_ptr, new_ptr)?;
-                report.relocated_extents += 1;
-            }
-
-            if let Some(loc) = self.directory.remove_slab(old_slab_id) {
-                for shard in &loc.shards {
-                    self.transport.delete_slab_shard(
-                        ReplicaId(shard.replica_id),
-                        old_slab_id,
-                        shard.shard_index,
-                    )?;
-                }
-            }
-            self.slab_plans.lock().remove(&old_slab_id);
-            self.cas.mark_slab_retired(old_slab_id);
-            report.compacted_slabs += 1;
-            report.reclaimed_bytes = report
-                .reclaimed_bytes
-                .saturating_add(old_total.saturating_sub(relocated_bytes));
-        }
-        Ok(report)
+        self.compact_slabs_inner()
     }
 
     fn slab_location(&self, slab_id: SlabId) -> Option<SlabLocation> {
         self.directory.slab_location(slab_id)
     }
+}
+
+fn query_volume_capacity(store: Option<&Arc<Store>>) -> u64 {
+    store
+        .and_then(|s| s.stats().ok())
+        .map(|st| {
+            st.devices
+                .into_iter()
+                .map(|d| d.capacity)
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
 }

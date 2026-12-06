@@ -421,6 +421,27 @@ impl CasIndex {
             .retain(|_, entry| entry.ptr.slab_id != slab_id);
     }
 
+    /// Sum live stored bytes across all tracked slabs.
+    pub fn live_bytes(&self) -> u64 {
+        self.inner
+            .read()
+            .slabs
+            .values()
+            .map(|s| s.live_stored_bytes)
+            .sum()
+    }
+
+    /// Sum total committed stored bytes across all non-retired slabs.
+    pub fn total_bytes(&self) -> u64 {
+        self.inner
+            .read()
+            .slabs
+            .values()
+            .filter(|s| !s.retired)
+            .map(|s| s.total_stored_bytes)
+            .sum()
+    }
+
     /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`).
     pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabId>) -> (usize, Vec<SlabId>) {
         let inner = self.inner.read();

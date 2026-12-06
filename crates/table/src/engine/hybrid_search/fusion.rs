@@ -349,7 +349,9 @@ fn hydrate_row_if_requested(
     engine.cold_runtime.perf().record_item_hydration_read();
     match snap.get(&r_key)? {
         Some(raw) => Ok(HydratedRow::Present(Some(decode_row_from_snapshot(
-            snap, &raw,
+            snap,
+            engine.slab_port().as_ref(),
+            &raw,
         )?))),
         None => Ok(HydratedRow::Missing),
     }

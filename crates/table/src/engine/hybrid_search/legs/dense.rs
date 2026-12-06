@@ -228,7 +228,7 @@ fn score_spfresh_pending(
         ctx.engine.fetch_raw_rerank_vectors(
             ctx.snap,
             cached,
-            &loaded_meta,
+            &mut loaded_meta,
             &targets,
             &mut raw_f32,
         )?;
