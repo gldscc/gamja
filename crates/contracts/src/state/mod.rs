@@ -1,3 +1,14 @@
+pub mod namespace;
+
+#[cfg(feature = "control")]
+pub use namespace::state_namespace_access;
+pub use namespace::{
+    AUTHZ_RESOURCE_STATE_NS, AUTHZ_STATE_NS, IDENTITY_STATE_NS, NFS_STATE_NS_PREFIX,
+    REGISTRY_STATE_NS, S3_STATE_NS, STATE_NAMESPACES, StateNamespaceSpec, WEB_MULTIPART_STATE_NS,
+    WEBDAV_LOCKS_STATE_NS, lookup_state_namespace, state_namespace_access_by_role_name,
+    validate_state_namespace,
+};
+
 use model::Result;
 use std::sync::Arc;
 

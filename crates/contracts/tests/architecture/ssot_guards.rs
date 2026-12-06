@@ -1498,3 +1498,124 @@ fn pack17_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_an
         "unexpected branch overlay write hits: {branch_hits:?}"
     );
 }
+
+const AUTHZ_PRINCIPAL_REL: &str = "crates/contracts/src/authz/principal.rs";
+const PRINCIPAL_AUTHENTICATED_ALLOWLIST_PREFIXES: &[&str] =
+    &["crates/auth/src/", "crates/transport/src/"];
+
+fn scan_principal_deserialize_ban(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    let mut pending_derive_deserialize = false;
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("derive(") && rust_identifiers(trimmed).contains(&"Deserialize") {
+            pending_derive_deserialize = true;
+        }
+        let idents = rust_identifiers(trimmed);
+        if idents.windows(2).any(|w| w == ["struct", "Principal"]) {
+            if pending_derive_deserialize {
+                violations.push(format!(
+                    "{rel}:{line_no}: `Principal` must never derive `Deserialize`"
+                ));
+            }
+            pending_derive_deserialize = false;
+        } else if !trimmed.starts_with("#[") {
+            pending_derive_deserialize = false;
+        }
+        if idents.contains(&"Deserialize") && idents.windows(2).any(|w| w == ["for", "Principal"]) {
+            violations.push(format!(
+                "{rel}:{line_no}: `Principal` must never implement `Deserialize`"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_principal_authenticated_calls(rel: &str, content: &str) -> Vec<String> {
+    if rel == AUTHZ_PRINCIPAL_REL
+        || PRINCIPAL_AUTHENTICATED_ALLOWLIST_PREFIXES
+            .iter()
+            .any(|prefix| rel.starts_with(prefix))
+    {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.contains("Principal::authenticated(") {
+            violations.push(format!(
+                "{rel}:{line_no}: `Principal::authenticated(` is restricted to crates/auth/src and crates/transport/src"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn authz_principal_unforgeable_and_authenticated_constructor_allowlisted() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut saw_principal = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel == AUTHZ_PRINCIPAL_REL {
+            saw_principal = true;
+            assert!(
+                content.contains("pub fn authenticated("),
+                "{AUTHZ_PRINCIPAL_REL}: expected `Principal::authenticated(` constructor"
+            );
+            violations.extend(scan_principal_deserialize_ban(rel, &content));
+        }
+        violations.extend(scan_principal_authenticated_calls(rel, &content));
+    }
+
+    assert!(saw_principal, "missing `{AUTHZ_PRINCIPAL_REL}`");
+    assert!(
+        violations.is_empty(),
+        "Authz Principal unforgeability violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    let bad_principal = r#"
+        #[derive(Clone, Serialize, Deserialize)]
+        pub struct Principal { arn: String }
+        impl<'de> Deserialize<'de> for Principal {}
+    "#;
+    assert_eq!(
+        scan_principal_deserialize_ban(AUTHZ_PRINCIPAL_REL, bad_principal).len(),
+        2
+    );
+
+    let bad_caller = r#"
+        // Principal::authenticated( in comment is ignored
+        fn forge() {
+            let _ = "Principal::authenticated(";
+            let _ = Principal::authenticated(spec);
+        }
+        #[cfg(test)]
+        fn ok_in_test() {
+            let _ = Principal::authenticated(spec);
+        }
+    "#;
+    assert_eq!(
+        scan_principal_authenticated_calls("apps/gw-s3/src/bad.rs", bad_caller).len(),
+        1
+    );
+    assert!(scan_principal_authenticated_calls("crates/auth/src/ok.rs", bad_caller).is_empty());
+    assert!(
+        scan_principal_authenticated_calls("crates/transport/src/ok.rs", bad_caller).is_empty()
+    );
+}

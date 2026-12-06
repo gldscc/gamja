@@ -1,0 +1,820 @@
+use super::*;
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+
+fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: format!("arn:gamja:sts::{ns}:assumed-role/{role}/{session}"),
+        namespace: ns.to_owned(),
+        userid: format!("{role}:{session}"),
+        role_name: Some(role.to_owned()),
+        role_session_name: Some(session.to_owned()),
+        source_identity: Some("alice@example.com".to_owned()),
+        issuer: Some("https://idp.example.com".to_owned()),
+        sub: Some("user-123".to_owned()),
+        aud: vec!["sts.gamja.internal".to_owned()],
+        tags: BTreeMap::from([("tenant_id".to_owned(), "acme".to_owned())]),
+        transitive_tag_keys: vec!["tenant_id".to_owned()],
+        claims: BTreeMap::from([
+            (
+                "groups".to_owned(),
+                vec!["eng".to_owned(), "data".to_owned()],
+            ),
+            ("tenant_id".to_owned(), vec!["acme".to_owned()]),
+        ]),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: Some(2_000_000_000),
+        revocation_epoch: Some(1),
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap()
+}
+
+fn doc(id: &str, ns: &str, kind: PolicyKind, json: &str) -> AuthzDoc {
+    AuthzDoc {
+        doc_id: id.to_owned(),
+        authoring_namespace: ns.to_owned(),
+        kind,
+        policy: Arc::new(compile_policy(json, kind).unwrap()),
+    }
+}
+
+#[test]
+fn dual_aws_and_gamja_arn_parsing_and_formatting() {
+    let aws_role = "arn:aws:iam::000000000000:role/reader";
+    let gamja_role = "arn:gamja:iam::root:role/reader";
+    assert_eq!(
+        canonical_role_key(aws_role).unwrap(),
+        ("root".into(), "reader".into())
+    );
+    assert_eq!(
+        canonical_role_key(gamja_role).unwrap(),
+        ("root".into(), "reader".into())
+    );
+    assert_eq!(
+        format_assumed_role_user_arn(aws_role, "sess-1").unwrap(),
+        "arn:aws:sts::000000000000:assumed-role/reader/sess-1"
+    );
+    assert_eq!(
+        format_assumed_role_user_arn(gamja_role, "sess-1").unwrap(),
+        "arn:gamja:sts::root:assumed-role/reader/sess-1"
+    );
+
+    for valid in [
+        "arn:aws:sts::000000000000:assumed-role/r/s",
+        "arn:gamja:sts::acme:assumed-role/r/s",
+        "arn:gamja:iam::root:static/AKIA123456",
+        "arn:gamja:peer:::gateway-s3/gw-01",
+        "arn:aws:s3:::my-bucket/dir/file.txt",
+        "arn:gamja:s3:::my-bucket",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+        "arn:gamja:vector::acme:index/docs",
+        "arn:gamja:registry:::repository/team/app",
+        "arn:gamja:webdav:::share/docs/sub",
+        "arn:gamja:volumes::root:volume/vol-1",
+    ] {
+        assert!(parse_arn(valid).is_ok(), "failed to parse {valid}");
+    }
+
+    for invalid in [
+        "not-an-arn",
+        "arn:gcp:s3:::bucket",
+        "arn:gamja:iam::acme:static/key",
+        "arn:aws:s3:::bucket/../secret",
+        "arn:gamja:registry:::repository/../evil",
+    ] {
+        assert!(parse_arn(invalid).is_err(), "must reject {invalid}");
+    }
+}
+
+#[test]
+fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
+    let allow_pol = compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
+        ]}"#,
+        PolicyKind::Managed,
+    )
+    .unwrap();
+    let deny_pol = compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},
+            {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}
+        ]}"#,
+        PolicyKind::Managed,
+    )
+    .unwrap();
+
+    // Wildcards inside variable values match literally, NEVER glob-expanded.
+    let mut star_spec = AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::root:assumed-role/r/s".into(),
+        namespace: "root".into(),
+        userid: "r:s".into(),
+        role_name: Some("r".into()),
+        role_session_name: Some("s".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: vec![],
+        tags: BTreeMap::from([("tenant_id".into(), "a*b?".into())]),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    };
+    let star_p = Principal::authenticated(star_spec.clone()).unwrap();
+    let allow_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![AuthzDoc {
+            doc_id: "p1".into(),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Managed,
+            policy: Arc::new(allow_pol.clone()),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        evaluate(
+            &allow_set,
+            &RequestContext::new(&star_p, "s3:GetObject", "arn:aws:s3:::shared/a*b?/k", 100),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &allow_set,
+            &RequestContext::new(&star_p, "s3:GetObject", "arn:aws:s3:::shared/axxxbz/k", 100),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    let deny_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![AuthzDoc {
+            doc_id: "p2".into(),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Managed,
+            policy: Arc::new(deny_pol),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Unsafe/traversal/empty/missing values are Unresolved: Allow refuses, Deny matches fail-closed.
+    for bad_tag in ["", ".", "..", "a/../b", "a//b", "/leading", "trailing/"] {
+        star_spec.tags.insert("tenant_id".into(), bad_tag.into());
+        let p = Principal::authenticated(star_spec.clone()).unwrap();
+        assert_eq!(
+            evaluate(
+                &allow_set,
+                &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
+                &mut NoTrace
+            ),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "Allow must reject unsafe tag {bad_tag:?}"
+        );
+        assert_eq!(
+            evaluate(
+                &deny_set,
+                &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
+                &mut NoTrace
+            ),
+            Decision::Deny(DenyReason::ExplicitDeny),
+            "Deny must match fail-closed on unsafe tag {bad_tag:?}"
+        );
+    }
+    // Missing tag also fails closed.
+    star_spec.tags.clear();
+    let missing_p = Principal::authenticated(star_spec).unwrap();
+    assert_eq!(
+        evaluate(
+            &allow_set,
+            &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate(
+            &deny_set,
+            &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ExplicitDeny)
+    );
+
+    // Control characters like NUL or \x1e inside claim/tag values must also fail closed.
+    assert!(!vars::is_safe_var_value(
+        "a\x00b",
+        TemplateContext::PathOrArn
+    ));
+    assert!(!vars::is_safe_var_value(
+        "a\x1eb",
+        TemplateContext::PlainValue
+    ));
+}
+
+#[test]
+fn web_identity_trust_policy_and_principal_matching() {
+    let trust = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowGitHubOidc",
+              "Effect": "Allow",
+              "Principal": { "Federated": "https://token.actions.githubusercontent.com" },
+              "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"],
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:sub": "repo:org/app:ref:refs/heads/main",
+                  "token.actions.githubusercontent.com:aud": "sts.gamja.internal",
+                  "gamja:target_role_name": "deployer"
+                },
+                "ForAnyValue:StringEquals": {
+                  "gamja:claim/groups": ["release-eng"]
+                }
+              }
+            }
+          ]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
+    let gh_p = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::root:assumed-role/oidc-bootstrap/gh".into(),
+        namespace: "root".into(),
+        userid: "gh".into(),
+        role_name: None,
+        role_session_name: Some("gh".into()),
+        source_identity: None,
+        issuer: Some("https://token.actions.githubusercontent.com".into()),
+        sub: Some("repo:org/app:ref:refs/heads/main".into()),
+        aud: vec!["sts.gamja.internal".into()],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::from([("groups".into(), vec!["release-eng".into()])]),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap();
+
+    let mut recorder = Recorder::new();
+    let ok_req = RequestContext::new(&gh_p, "sts:AssumeRoleWithWebIdentity", "*", 100)
+        .with_target_role_name(Some("deployer"));
+    assert_eq!(
+        evaluate_trust_policy(&trust, "trust-1", &ok_req, &mut recorder),
+        Decision::Allow
+    );
+    assert!(!recorder.entries.is_empty());
+
+    let wrong_role = RequestContext::new(&gh_p, "sts:AssumeRoleWithWebIdentity", "*", 100)
+        .with_target_role_name(Some("admin"));
+    assert_eq!(
+        evaluate_trust_policy(&trust, "trust-1", &wrong_role, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // Principal: "*" must NEVER match Anonymous; explicit {"Gamja": "anonymous"} matches Anonymous.
+    let res_star = compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
+        PolicyKind::Resource,
+    )
+    .unwrap();
+    let res_anon = compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Gamja":"anonymous"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::pub/*"}]}"#,
+        PolicyKind::Resource,
+    )
+    .unwrap();
+
+    let anon = Principal::anonymous();
+    let set_star = EffectiveSet::build(EffectiveSetInput {
+        resource_policy: Some(AuthzDoc {
+            doc_id: "rp-star".into(),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Resource,
+            policy: Arc::new(res_star),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &set_star,
+            &RequestContext::new(&anon, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate(
+            &set_star,
+            &RequestContext::new(&gh_p, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+
+    let set_anon = EffectiveSet::build(EffectiveSetInput {
+        resource_policy: Some(AuthzDoc {
+            doc_id: "rp-anon".into(),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Resource,
+            policy: Arc::new(res_anon),
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &set_anon,
+            &RequestContext::new(&anon, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
+    let p = role_principal("acme", "tenant-user", "s1");
+
+    // 1. S3 ListBucket with s3:prefix + DynamoDB LeadingKeys + IPv4/IPv6 CIDR + IfExists + lazy needs()
+    let pol = doc(
+        "tenant-pol",
+        "acme",
+        PolicyKind::Managed,
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AllowListPrefix",
+              "Effect": "Allow",
+              "Action": "s3:ListBucket",
+              "Resource": "arn:aws:s3:::shared",
+              "Condition": {
+                "StringLike": { "s3:prefix": ["${aws:PrincipalTag/tenant_id}/*", "${aws:PrincipalTag/tenant_id}/"] },
+                "IpAddress": { "aws:SourceIp": ["10.20.0.0/16", "2001:db8:abcd::/48"] }
+              }
+            },
+            {
+              "Sid": "AllowLeadingKeys",
+              "Effect": "Allow",
+              "Action": ["dynamodb:Query", "dynamodb:GetItem"],
+              "Resource": "arn:aws:dynamodb:*:*:table/${aws:PrincipalTag/tenant_id}-*",
+              "Condition": {
+                "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["${aws:PrincipalTag/tenant_id}"] }
+              }
+            },
+            {
+              "Sid": "AllowTaggedObj",
+              "Effect": "Allow",
+              "Action": "s3:GetObject",
+              "Resource": "arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*",
+              "Condition": {
+                "StringEqualsIfExists": { "s3:ExistingObjectTag/tier": "hot" }
+              }
+            }
+          ]
+        }"#,
+    );
+
+    let ns_boundary = doc(
+        "acme-boundary",
+        "root",
+        PolicyKind::Boundary,
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject","dynamodb:Query","dynamodb:GetItem"],"Resource":"*"}
+        ]}"#,
+    );
+    let perm_boundary = doc(
+        "perm-boundary",
+        "root",
+        PolicyKind::Boundary,
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:*","dynamodb:*"],"Resource":"*"}
+        ]}"#,
+    );
+    let session_pol = doc(
+        "sess",
+        "acme",
+        PolicyKind::Session,
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject","dynamodb:Query"],"Resource":"*"}
+        ]}"#,
+    );
+    let bucket_pol = doc(
+        "bucket-pol",
+        "root",
+        PolicyKind::Resource,
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::public-bucket/*"}
+        ]}"#,
+    );
+
+    let set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![pol],
+        namespace_boundaries: BTreeMap::from([("acme".into(), ns_boundary)]),
+        permission_boundary: Some(perm_boundary),
+        session_policy: Some(session_pol),
+        resource_policy: Some(bucket_pol),
+    })
+    .unwrap();
+
+    // Two-phase needs() detects lazy context requirements accurately per action.
+    let get_needs = needs(&set, "s3:GetObject");
+    assert!(get_needs.needs_existing_object_tags);
+    assert!(get_needs.existing_object_tag_keys.contains("tier"));
+    assert!(!get_needs.needs_leading_keys);
+    let query_needs = needs(&set, "dynamodb:Query");
+    assert!(query_needs.needs_leading_keys);
+    assert!(!query_needs.needs_existing_object_tags);
+
+    let ip_v4: IpAddr = "10.20.3.4".parse().unwrap();
+    let ip_v6: IpAddr = "2001:db8:abcd::42".parse().unwrap();
+    let bad_ip: IpAddr = "192.168.1.1".parse().unwrap();
+
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
+                .with_s3_list(Some("acme/logs"), None, None)
+                .with_source_ip(Some(ip_v4)),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
+                .with_s3_list(Some("acme/logs"), None, None)
+                .with_source_ip(Some(ip_v6)),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
+                .with_s3_list(Some("acme/logs"), None, None)
+                .with_source_ip(Some(bad_ip)),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // DynamoDB LeadingKeys enforces ForAllValues fail-closed on empty keys.
+    let good_keys = vec!["acme".to_owned()];
+    let mixed_keys = vec!["acme".to_owned(), "other".to_owned()];
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(
+                &p,
+                "dynamodb:Query",
+                "arn:aws:dynamodb:us-east-1:acme:table/acme-orders",
+                100
+            )
+            .with_leading_keys(&good_keys),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(
+                &p,
+                "dynamodb:Query",
+                "arn:aws:dynamodb:us-east-1:acme:table/acme-orders",
+                100
+            )
+            .with_leading_keys(&mixed_keys),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(
+                &p,
+                "dynamodb:Query",
+                "arn:aws:dynamodb:us-east-1:acme:table/acme-orders",
+                100
+            ),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // Session policy narrows dynamodb:GetItem (allowed in identity+boundary, denied by session).
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(
+                &p,
+                "dynamodb:GetItem",
+                "arn:aws:dynamodb:us-east-1:acme:table/acme-orders",
+                100
+            )
+            .with_leading_keys(&good_keys),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::SessionPolicy)
+    );
+
+    // Resource policy ORs with identity Allow for public-bucket, still respecting session policy.
+    assert_eq!(
+        evaluate(
+            &set,
+            &RequestContext::new(
+                &p,
+                "s3:GetObject",
+                "arn:aws:s3:::public-bucket/readme.md",
+                100
+            ),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    // Resource policy allows s3:GetObject, but session policy only allows s3:GetObject/ListBucket (not PutObject).
+    // Also check AuthoringBoundary denial when boundary omits an action.
+    let blocked_by_boundary = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "id-put",
+            "acme",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:PutObject","Resource":"*"}]}"#,
+        )],
+        namespace_boundaries: BTreeMap::from([(
+            "acme".into(),
+            doc(
+                "bnd",
+                "root",
+                PolicyKind::Boundary,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
+            ),
+        )]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &blocked_by_boundary,
+            &RequestContext::new(&p, "s3:PutObject", "arn:aws:s3:::shared/k", 100),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::AuthoringBoundary)
+    );
+}
+
+#[test]
+fn property_notrace_equals_recorder_across_varied_policies_and_requests() {
+    let p_acme = role_principal("acme", "dev", "s1");
+    let p_anon = Principal::anonymous();
+    let policies = [
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::shared/${aws:PrincipalTag/tenant_id}/*"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"},{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":"iam:*","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"true"},"DateLessThan":{"aws:CurrentTime":"2099-01-01T00:00:00Z"}}}]}"#,
+    ];
+    let actions = [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "iam:CreateRole",
+        "dynamodb:Query",
+    ];
+    let resources = [
+        "arn:aws:s3:::shared/acme/file.txt",
+        "arn:aws:s3:::shared/other/file.txt",
+        "arn:gamja:iam::acme:role/dev",
+    ];
+
+    for (pi, pol_json) in policies.iter().enumerate() {
+        let set = EffectiveSet::build(EffectiveSetInput {
+            identity_docs: vec![doc("id", "acme", PolicyKind::Managed, pol_json)],
+            resource_policy: Some(doc(
+                "res",
+                "root",
+                PolicyKind::Resource,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/acme/*"}]}"#,
+            )),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for principal in [&p_acme, &p_anon] {
+            for &action in &actions {
+                for &resource in &resources {
+                    for &tls in &[Some(true), Some(false), None] {
+                        let req = RequestContext::new(principal, action, resource, 1_750_000_000)
+                            .with_secure_transport(tls);
+                        let d_no_trace = evaluate(&set, &req, &mut NoTrace);
+                        let mut rec = Recorder::new();
+                        let d_rec = evaluate(&set, &req, &mut rec);
+                        assert_eq!(
+                            d_no_trace, d_rec,
+                            "NoTrace != Recorder for policy={pi} action={action} resource={resource}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compiler_rejects_unknown_actions_keys_oversized_docs_and_lints_cleanly() {
+    assert!(compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:NotARealAction","Resource":"*"}]}"#,
+        PolicyKind::Managed
+    ).is_err());
+    assert!(compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"StringEquals":{"bogus:Key":"1"}}}]}"#,
+        PolicyKind::Managed
+    ).is_err());
+    assert!(compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/${s3:prefix}"}]}"#,
+        PolicyKind::Managed
+    ).is_err());
+    assert!(compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","NotPrincipal":{"Gamja":"root"},"Action":"s3:GetObject","Resource":"*"}]}"#,
+        PolicyKind::Resource
+    ).is_err());
+    assert!(compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotPrincipal":{"Gamja":"root"},"Action":"s3:GetObject","Resource":"*"}]}"#,
+        PolicyKind::Resource
+    ).is_err());
+    let oversized_session = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/{}"}}]}}"#,
+        "a".repeat(8 * 1024)
+    );
+    assert!(compile_policy(&oversized_session, PolicyKind::Session).is_err());
+
+    let lint = lint_policy(
+        r#"{"Statement":[{"Sid":"Dup","Effect":"Allow","Action":"*","Resource":"*"},{"Sid":"Dup","Effect":"Allow","NotAction":"iam:*","Resource":"*"}]}"#,
+        PolicyKind::Managed,
+    );
+    assert!(lint.valid);
+    assert!(lint.issues.iter().any(|i| i.code == "missing_version"));
+    assert!(lint.issues.iter().any(|i| i.code == "duplicate_sid"));
+    assert!(lint.issues.iter().any(|i| i.code == "wildcard_admin_allow"));
+    assert!(lint.issues.iter().any(|i| i.code == "allow_with_negation"));
+
+    assert_eq!(AuthzQuotas::default().max_namespaces, 65_536);
+    assert!(validate_namespace("root").is_ok());
+    assert!(validate_namespace("tenant-acme-01").is_ok());
+    assert!(validate_namespace("InvalidCaps").is_err());
+    assert!(validate_namespace("bad_ns").is_err());
+    assert!(validate_namespace("").is_err());
+}
+
+#[test]
+fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
+    let roles = [
+        "agent",
+        "controller",
+        "console",
+        "gateway-s3",
+        "gateway-nfs",
+        "gateway-table",
+        "gateway-registry",
+        "gateway-webdav",
+        "csi-node",
+        "csi-controller",
+        "cli-admin",
+    ];
+    for role in roles {
+        let pol = peer_policy_for_role_name(role).expect("builtin peer policy");
+        let set = EffectiveSet::build(EffectiveSetInput {
+            identity_docs: vec![AuthzDoc {
+                doc_id: format!("builtin-{role}"),
+                authoring_namespace: "root".into(),
+                kind: PolicyKind::Managed,
+                policy: pol,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::Peer,
+            arn: format!("arn:gamja:peer:::{role}/node-1"),
+            namespace: "root".into(),
+            userid: format!("{role}/node-1"),
+            role_name: None,
+            role_session_name: None,
+            source_identity: None,
+            issuer: None,
+            sub: None,
+            aud: vec![],
+            tags: BTreeMap::new(),
+            transitive_tag_keys: vec![],
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::PeerMtls,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: Some("node-1".into()),
+        })
+        .unwrap();
+
+        // Check state namespace parity against STATE_NAMESPACES SSOT.
+        for ns in [
+            "authz",
+            "authz-resource",
+            "identity",
+            "s3-state",
+            "nfs-ds1",
+            "nfs-",
+            "registry",
+            "webdav-locks",
+            "web-multipart",
+            "__gamja_shield",
+            "__gamja_branch",
+            "__gamja_table_branch",
+            "__gamja_auto_rag",
+            "__gamja_projection",
+            "branches",
+            "projections",
+            "autorag",
+            "unknown-ns",
+        ] {
+            let expected = crate::state::state_namespace_access_by_role_name(role, ns);
+            let res = format!("arn:gamja:state:::{ns}");
+            let can_read = evaluate(
+                &set,
+                &RequestContext::new(&peer, "peer:StateRead", &res, 100),
+                &mut NoTrace,
+            )
+            .is_allow();
+            let can_write = evaluate(
+                &set,
+                &RequestContext::new(&peer, "peer:StateWrite", &res, 100),
+                &mut NoTrace,
+            )
+            .is_allow();
+            match expected {
+                None => {
+                    assert!(!can_read && !can_write, "role={role} ns={ns} must deny");
+                }
+                Some(true) => {
+                    assert!(can_read && !can_write, "role={role} ns={ns} must be ro");
+                }
+                Some(false) => {
+                    assert!(can_read && can_write, "role={role} ns={ns} must be rw");
+                }
+            }
+        }
+
+        // Check Console AgentAdmin conditional opt-in.
+        let admin_req_off = RequestContext::new(
+            &peer,
+            "peer:AgentAdmin",
+            "arn:gamja:rpc:::/v1/agent/admin",
+            100,
+        )
+        .with_allow_console_admin(Some(false));
+        let admin_req_on = RequestContext::new(
+            &peer,
+            "peer:AgentAdmin",
+            "arn:gamja:rpc:::/v1/agent/admin",
+            100,
+        )
+        .with_allow_console_admin(Some(true));
+        let expected_off = matches!(role, "controller" | "cli-admin");
+        let expected_on = matches!(role, "controller" | "cli-admin" | "console");
+        assert_eq!(
+            evaluate(&set, &admin_req_off, &mut NoTrace).is_allow(),
+            expected_off,
+            "role={role} admin off"
+        );
+        assert_eq!(
+            evaluate(&set, &admin_req_on, &mut NoTrace).is_allow(),
+            expected_on,
+            "role={role} admin on"
+        );
+    }
+}
