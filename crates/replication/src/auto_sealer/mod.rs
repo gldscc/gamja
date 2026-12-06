@@ -145,6 +145,7 @@ impl AutoSealer {
         config.validate()?;
         let tmp_root = scratch_root.join(".auto-seal-tmp");
         ensure_dir(&tmp_root)?;
+        crate::sealer::sweep_scratch_dir(&tmp_root);
         let bucket =
             BandwidthBucket::with_clock(config.max_bytes_per_sec, config.max_bytes_per_sec, clock);
         Ok(Self {

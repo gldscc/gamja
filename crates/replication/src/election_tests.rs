@@ -789,3 +789,65 @@ fn single_replica_group_commits_earlier_term_tail_via_barrier_quorum_of_one() ->
     coord.shutdown();
     Ok(())
 }
+
+#[test]
+fn fetch_log_reply_is_cursor_pruned_and_catch_up_fails_closed_on_pruned_empty_reply() -> Result<()>
+{
+    struct PrunedEmptyLeader {
+        id: ReplicaId,
+        earliest_retained_order: u64,
+    }
+    impl QuorumReplica for PrunedEmptyLeader {
+        fn replica_id(&self) -> ReplicaId {
+            self.id
+        }
+        fn replicate_batch(&self, _: &ReplicatedBatch) -> Result<ReplicateReply> {
+            unreachable!()
+        }
+        fn read_fence(&self, _: ReadFenceRequest) -> Result<ReadFenceReply> {
+            unreachable!()
+        }
+        fn request_vote(&self, _: VoteRequest) -> Result<VoteReply> {
+            unreachable!()
+        }
+        fn fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
+            Ok(FetchLogReply {
+                term: req.min_term,
+                leader_commit: 20,
+                earliest_retained_order: self.earliest_retained_order,
+                batches: Vec::new(),
+                has_more: false,
+            })
+        }
+    }
+
+    let reply = FetchLogReply {
+        term: AuthorityTerm(1),
+        leader_commit: 20,
+        earliest_retained_order: 10,
+        batches: Vec::new(),
+        has_more: false,
+    };
+    assert!(!reply.is_cursor_pruned(9));
+    assert!(!reply.is_cursor_pruned(10));
+    assert!(reply.is_cursor_pruned(8));
+    assert!(reply.is_cursor_pruned(0));
+    assert!(
+        !FetchLogReply {
+            earliest_retained_order: 1,
+            ..reply.clone()
+        }
+        .is_cursor_pruned(0)
+    );
+
+    let dir = tempfile::tempdir()?;
+    let follower = Replica::create(dir.path(), 2)?;
+    follower.applier.observe_term(AuthorityTerm(1))?;
+    let leader = PrunedEmptyLeader {
+        id: rep_id(1),
+        earliest_retained_order: 10,
+    };
+    let err = follower.applier.catch_up_from(&leader).unwrap_err();
+    assert!(CatchupLog::is_log_gap_pruned(&err), "unexpected err: {err}");
+    Ok(())
+}

@@ -2,13 +2,44 @@ use super::range::{
     RangeStep, ScanRange, clamp_forward_cursor, clamp_reverse_cursor, classify_range_step,
     prefixed_key, update_cursor,
 };
-use crate::keys::{self, HIST, OverlayEntry, decode_branch_hist_key, decode_overlay_value};
+use crate::keys::{
+    self, HIST, OverlayEntry, OverlayHistoryEntry, decode_hist_suffix,
+    decode_overlay_history_value, decode_overlay_value,
+};
+use contracts::branch::BranchId;
 use model::Result;
 use volume::{Snapshot, tree::MAX_SCAN};
 
-/// Streaming `\x82branch_hist/` scanner resolving pre-image values for historical `as_of` reads.
+#[derive(Clone, Debug)]
+enum OwnedHistoryValue {
+    Live(Vec<u8>),
+    Tombstone,
+    Absent,
+}
+
+impl OwnedHistoryValue {
+    fn as_entry(&self) -> OverlayHistoryEntry<'_> {
+        match self {
+            Self::Live(bytes) => OverlayHistoryEntry::Live(bytes.as_slice()),
+            Self::Tombstone => OverlayHistoryEntry::Tombstone,
+            Self::Absent => OverlayHistoryEntry::Absent,
+        }
+    }
+
+    fn as_option_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Live(bytes) => Some(bytes.as_slice()),
+            Self::Tombstone | Self::Absent => None,
+        }
+    }
+}
+
+/// Streaming `\x82branch_hist/` or `\x82branch_ohist/<id>\0` scanner resolving pre-image values
+/// for historical `as_of` and nested branch cutoff reads.
 pub struct HistoryIter<'a> {
     snap: &'a Snapshot,
+    prefix: Vec<u8>,
+    allow_absent: bool,
     as_of_gen: u64,
     range: ScanRange<'a>,
     hist_start: Vec<u8>,
@@ -17,24 +48,51 @@ pub struct HistoryIter<'a> {
     exhausted: bool,
     current_uk: Option<Vec<u8>>,
     current_emitted: bool,
-    pending_val: Option<Option<Vec<u8>>>,
-    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pending_val: Option<OwnedHistoryValue>,
+    buf: Vec<(Vec<u8>, OwnedHistoryValue)>,
     pos: usize,
 }
 
 impl<'a> HistoryIter<'a> {
-    /// Open a streaming COW pre-image history scanner pinned to `as_of_gen`.
+    /// Open a streaming COW pre-image history scanner over `\x82branch_hist/` pinned to `as_of_gen`.
     pub fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
-        let hist_start = prefixed_key(HIST, range.start_inclusive);
-        let hist_end = range.end_exclusive.map(|e| prefixed_key(HIST, e));
+        Self::with_prefix(snap, HIST.to_vec(), as_of_gen, range, false)
+    }
 
-        let mut exhausted = range.is_empty() || !snap.may_contain_prefix(HIST);
+    /// Open a streaming parent-overlay history scanner over `\x82branch_ohist/<branch_id>\0`
+    /// pinned to `cutoff_gen`.
+    pub(crate) fn new_overlay_history(
+        snap: &'a Snapshot,
+        branch_id: &BranchId,
+        cutoff_gen: u64,
+        range: ScanRange<'a>,
+    ) -> Result<Self> {
+        Self::with_prefix(
+            snap,
+            keys::branch_ohist_branch_prefix(branch_id),
+            cutoff_gen,
+            range,
+            true,
+        )
+    }
+
+    fn with_prefix(
+        snap: &'a Snapshot,
+        prefix: Vec<u8>,
+        as_of_gen: u64,
+        range: ScanRange<'a>,
+        allow_absent: bool,
+    ) -> Result<Self> {
+        let hist_start = prefixed_key(&prefix, range.start_inclusive);
+        let hist_end = range.end_exclusive.map(|e| prefixed_key(&prefix, e));
+
+        let mut exhausted = range.is_empty() || !snap.may_contain_prefix(&prefix);
         let mut cursor = None;
         if !exhausted {
             if range.forward {
                 let seek = match range.after_exclusive {
                     Some(a) if a >= range.start_inclusive => {
-                        let v = prefixed_key(HIST, a);
+                        let v = prefixed_key(&prefix, a);
                         clamp_forward_cursor(&v)
                     }
                     _ => clamp_forward_cursor(&hist_start),
@@ -47,10 +105,10 @@ impl<'a> HistoryIter<'a> {
                 } else {
                     cursor = match eff_end {
                         Some(e) => {
-                            let v = prefixed_key(HIST, e);
-                            clamp_reverse_cursor(&v).or_else(|| keys::prefix_end(HIST))
+                            let v = prefixed_key(&prefix, e);
+                            clamp_reverse_cursor(&v).or_else(|| keys::prefix_end(&prefix))
                         }
-                        None => keys::prefix_end(HIST),
+                        None => keys::prefix_end(&prefix),
                     };
                 }
             }
@@ -58,6 +116,8 @@ impl<'a> HistoryIter<'a> {
 
         Ok(Self {
             snap,
+            prefix,
+            allow_absent,
             as_of_gen,
             range,
             hist_start,
@@ -75,6 +135,21 @@ impl<'a> HistoryIter<'a> {
     /// Returns `true` when no further historical pre-images remain in `range`.
     pub const fn is_exhausted(&self) -> bool {
         self.exhausted && self.pos >= self.buf.len()
+    }
+
+    fn decode_owned_value(&self, raw: &[u8]) -> Result<OwnedHistoryValue> {
+        if self.allow_absent {
+            Ok(match decode_overlay_history_value(raw)? {
+                OverlayHistoryEntry::Live(bytes) => OwnedHistoryValue::Live(bytes.to_vec()),
+                OverlayHistoryEntry::Tombstone => OwnedHistoryValue::Tombstone,
+                OverlayHistoryEntry::Absent => OwnedHistoryValue::Absent,
+            })
+        } else {
+            Ok(match decode_overlay_value(raw)? {
+                OverlayEntry::Live(bytes) => OwnedHistoryValue::Live(bytes.to_vec()),
+                OverlayEntry::Tombstone => OwnedHistoryValue::Tombstone,
+            })
+        }
     }
 
     fn flush_reverse_pending(&mut self) {
@@ -102,7 +177,7 @@ impl<'a> HistoryIter<'a> {
             }
             for (hk, hv) in &page.entries {
                 if self.range.forward {
-                    if !hk.starts_with(HIST)
+                    if !hk.starts_with(&self.prefix)
                         || self
                             .hist_end
                             .as_deref()
@@ -111,7 +186,8 @@ impl<'a> HistoryIter<'a> {
                         self.exhausted = true;
                         break;
                     }
-                    let (uk, wgen) = decode_branch_hist_key(hk)?;
+                    let rest = &hk[self.prefix.len()..];
+                    let (uk, wgen) = decode_hist_suffix(rest)?;
                     if classify_range_step(&self.range, uk) != RangeStep::Accept {
                         continue;
                     }
@@ -120,19 +196,17 @@ impl<'a> HistoryIter<'a> {
                         self.current_emitted = false;
                     }
                     if !self.current_emitted && wgen > self.as_of_gen {
-                        let val_opt = match decode_overlay_value(hv)? {
-                            OverlayEntry::Live(bytes) => Some(bytes.to_vec()),
-                            OverlayEntry::Tombstone => None,
-                        };
-                        self.buf.push((uk.to_vec(), val_opt));
+                        let val = self.decode_owned_value(hv)?;
+                        self.buf.push((uk.to_vec(), val));
                         self.current_emitted = true;
                     }
                 } else {
-                    if !hk.starts_with(HIST) || hk.as_slice() < self.hist_start.as_slice() {
+                    if !hk.starts_with(&self.prefix) || hk.as_slice() < self.hist_start.as_slice() {
                         self.exhausted = true;
                         break;
                     }
-                    let (uk, wgen) = decode_branch_hist_key(hk)?;
+                    let rest = &hk[self.prefix.len()..];
+                    let (uk, wgen) = decode_hist_suffix(rest)?;
                     if classify_range_step(&self.range, uk) != RangeStep::Accept {
                         continue;
                     }
@@ -142,11 +216,8 @@ impl<'a> HistoryIter<'a> {
                         self.pending_val = None;
                     }
                     if wgen > self.as_of_gen {
-                        let val_opt = match decode_overlay_value(hv)? {
-                            OverlayEntry::Live(bytes) => Some(bytes.to_vec()),
-                            OverlayEntry::Tombstone => None,
-                        };
-                        self.pending_val = Some(val_opt);
+                        let val = self.decode_owned_value(hv)?;
+                        self.pending_val = Some(val);
                     }
                 }
             }
@@ -171,7 +242,13 @@ impl<'a> HistoryIter<'a> {
     /// Peek the current `(user_key, Some(live_bytes) | None /* tombstone */)` without advancing.
     pub fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
         let (k, v) = self.buf.get(self.pos)?;
-        Some((k.as_slice(), v.as_deref()))
+        Some((k.as_slice(), v.as_option_bytes()))
+    }
+
+    /// Peek the current `(user_key, OverlayHistoryEntry)` without advancing.
+    pub(crate) fn head_history_entry(&self) -> Option<(&[u8], OverlayHistoryEntry<'_>)> {
+        let (k, v) = self.buf.get(self.pos)?;
+        Some((k.as_slice(), v.as_entry()))
     }
 
     /// Consume the current head entry.

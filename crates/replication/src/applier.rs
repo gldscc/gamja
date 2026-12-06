@@ -284,9 +284,7 @@ impl ReplicaApplier {
             if reply.term > min_term {
                 last_term = self.observe_term(reply.term)?;
             }
-            if reply.earliest_retained_order > 1
-                && cursor.saturating_add(1) < reply.earliest_retained_order
-            {
+            if reply.is_cursor_pruned(cursor) {
                 return Err(CatchupLog::follower_lags_retained_error(
                     cursor,
                     reply.earliest_retained_order,

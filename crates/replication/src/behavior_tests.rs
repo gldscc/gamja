@@ -817,3 +817,95 @@ fn auto_sealer_and_healer_load_live_placement_policy_from_record() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn self_healer_grace_tracker_prunes_retired_and_vanished_segments_and_stays_bounded() -> Result<()>
+{
+    use crate::ManifestStore;
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "grace-prune.img", 64 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
+    let cluster = ShardCluster::open(dir.path(), &store, 4, 4)?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let clock = ManualClock::new(10_000);
+    let healer = SelfHealer::new(
+        store,
+        ReconcilePolicy {
+            grace_window_secs: 60,
+            max_unhealthy_node_bps: 5_000,
+            max_stripes_per_sweep: 64,
+            ..ReconcilePolicy::default()
+        },
+        clock.clone(),
+    )?;
+
+    let group = grp_id(0x90);
+    let seg1 = seg_id(0x91);
+    let seg2 = seg_id(0x92);
+    let empty = BTreeSet::new();
+    let mut m1 = cluster.seal(
+        &sealer,
+        group,
+        seg1,
+        ErasureScheme::RS_2_1,
+        &pattern_bytes(4096, 0x91),
+        &repl_state,
+        &empty,
+    )?;
+    m1.shards[0].replica = rep_id(99);
+    m1.manifest_epoch += 1;
+    repl_state.commit_manifest(&m1, Some(1))?;
+
+    let mut m2 = cluster.seal(
+        &sealer,
+        group,
+        seg2,
+        ErasureScheme::RS_2_1,
+        &pattern_bytes(4096, 0x92),
+        &repl_state,
+        &empty,
+    )?;
+    m2.shards[0].replica = rep_id(99);
+    m2.manifest_epoch += 1;
+    repl_state.commit_manifest(&m2, Some(1))?;
+
+    let r1 = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(r1.brake_triggered, Some(BrakeReason::GraceWindowPending));
+    assert_eq!(healer.tracked_grace_count(), 2);
+
+    // Retire seg1 -> retired manifest sweep must prune seg1's ShardKey immediately.
+    m1.state = contracts::replication::StripeState::Retired;
+    m1.manifest_epoch += 1;
+    repl_state.commit_manifest(&m1, Some(2))?;
+    let _ = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(healer.tracked_grace_count(), 1);
+
+    // Delete seg2's manifest -> next completed full sweep prunes seg2's vanished ShardKey.
+    repl_state.delete_stripe_manifest(seg2, None)?;
+    let _ = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(healer.tracked_grace_count(), 0);
+
+    // Saturate MAX_TRACKED_UNHEALTHY directly, then add one fresh unhealthy shard and prove
+    // it is still tracked cleanly while keeping the tracker bounded.
+    let seg3 = seg_id(0x93);
+    let mut m3 = cluster.seal(
+        &sealer,
+        group,
+        seg3,
+        ErasureScheme::RS_2_1,
+        &pattern_bytes(4096, 0x93),
+        &repl_state,
+        &empty,
+    )?;
+    m3.shards[0].replica = rep_id(99);
+    m3.manifest_epoch += 1;
+    repl_state.commit_manifest(&m3, Some(1))?;
+    healer.seed_stale_grace_entries_for_test(4096, 1_000);
+    assert_eq!(healer.tracked_grace_count(), 4096);
+
+    clock.0.store(20_000, std::sync::atomic::Ordering::Release);
+    let r_new = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(r_new.brake_triggered, Some(BrakeReason::GraceWindowPending));
+    assert!(healer.tracked_grace_count() <= 4096);
+    Ok(())
+}

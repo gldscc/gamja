@@ -67,9 +67,12 @@ pub(crate) fn survey_snapshot(
         {
             add(&mut survey.branch_pins, 1)?;
         }
-        if row.key().starts_with(branch::keys::OVERLAY)
-            && let Ok((_, user_key)) = branch::keys::decode_branch_overlay_key(row.key())
-            && user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
+        if (row.key().starts_with(branch::keys::OVERLAY)
+            && branch::keys::decode_branch_overlay_key(row.key())
+                .is_ok_and(|(_, uk)| uk.starts_with(volume::extent::EXTENT_REF_PREFIX)))
+            || (row.key().starts_with(branch::keys::OHIST)
+                && branch::keys::decode_branch_ohist_key(row.key())
+                    .is_ok_and(|(_, uk, _)| uk.starts_with(volume::extent::EXTENT_REF_PREFIX)))
         {
             add(&mut survey.branch_extents, 1)?;
         }

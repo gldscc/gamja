@@ -134,12 +134,14 @@ impl BranchStore {
             base_target_overlay_gen,
             last_overlay_gen: 0,
         };
+        let encoded_state = state.encode().to_vec();
         let ops = [
             OwnedKvOp::Put(meta_key, encoded_ref),
             OwnedKvOp::Put(
                 keys::branch_pin_key(base_generation, &req.branch_id),
-                state.encode().to_vec(),
+                encoded_state.clone(),
             ),
+            OwnedKvOp::Put(keys::branch_state_key(&req.branch_id), encoded_state),
             OwnedKvOp::Put(
                 keys::branch_ts_key(now_ms, base_generation).to_vec(),
                 base_generation.to_be_bytes().to_vec(),
@@ -185,31 +187,13 @@ impl BranchStore {
             }
         }
 
-        // Remove all overlay keys first in bounded batches so GC pins stay intact until empty.
-        let overlay_prefix = keys::branch_overlay_prefix(&req.branch_id);
-        let batch_limit = self
-            .store
-            .limits()
-            .max_write_operations
-            .saturating_sub(4)
-            .clamp(1, SCAN_PAGE);
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let snap = self.store.snapshot()?;
-            let page = snap.scan_prefix(&overlay_prefix, cursor.as_deref(), batch_limit)?;
-            drop(snap);
-            if page.entries.is_empty() {
-                break;
-            }
-            let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
-            if let Some(last) = keys_to_del.last() {
-                cursor = Some(last.clone());
-            }
-            let ops: Vec<OwnedKvOp> = keys_to_del.into_iter().map(OwnedKvOp::Delete).collect();
-            commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-            if page.next_cursor.is_none() {
-                break;
-            }
+        // Remove all overlay and overlay-history keys first in bounded batches so GC pins stay
+        // intact until empty.
+        for prefix in [
+            keys::branch_overlay_prefix(&req.branch_id),
+            keys::branch_ohist_branch_prefix(&req.branch_id),
+        ] {
+            self.delete_prefix_batches(&prefix)?;
         }
 
         // Atomically drop catalog record, pin marker, and state marker.
@@ -247,6 +231,36 @@ impl BranchStore {
             req,
             self.now_ms(),
         )
+    }
+
+    fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {
+        let batch_limit = self
+            .store
+            .limits()
+            .max_write_operations
+            .saturating_sub(4)
+            .clamp(1, SCAN_PAGE);
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let snap = self.store.snapshot()?;
+            if !snap.may_contain_prefix(prefix) {
+                return Ok(());
+            }
+            let page = snap.scan_prefix(prefix, cursor.as_deref(), batch_limit)?;
+            drop(snap);
+            if page.entries.is_empty() {
+                return Ok(());
+            }
+            let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
+            if let Some(last) = keys_to_del.last() {
+                cursor = Some(last.clone());
+            }
+            let ops: Vec<OwnedKvOp> = keys_to_del.into_iter().map(OwnedKvOp::Delete).collect();
+            commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+            if page.next_cursor.is_none() {
+                return Ok(());
+            }
+        }
     }
 }
 

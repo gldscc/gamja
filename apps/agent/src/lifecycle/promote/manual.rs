@@ -61,13 +61,23 @@ impl ReplicationCluster {
                     catchup_peers.push(existing.clone());
                 }
             }
+            let mut pruned_conflict: Option<Error> = None;
             for _round in 0..4 {
                 let before = self.engines.applier.applied_order();
                 if before >= req.min_required_order {
                     break;
                 }
+                pruned_conflict = None;
                 for peer in &catchup_peers {
-                    let _ = self.engines.applier.catch_up_from(peer.client.as_ref());
+                    match self.engines.applier.catch_up_from(peer.client.as_ref()) {
+                        Ok(_) => {}
+                        Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
+                            if pruned_conflict.is_none() {
+                                pruned_conflict = Some(error);
+                            }
+                        }
+                        Err(_) => {}
+                    }
                     if self.engines.applier.applied_order() >= req.min_required_order {
                         break;
                     }
@@ -75,6 +85,11 @@ impl ReplicationCluster {
                 if self.engines.applier.applied_order() == before {
                     break;
                 }
+            }
+            if self.engines.applier.applied_order() < req.min_required_order
+                && let Some(conflict) = pruned_conflict
+            {
+                return Err(conflict);
             }
         }
 

@@ -59,6 +59,8 @@ pub struct WormLockStore {
     storage: Arc<dyn PoolStorageAccess>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
+    /// Serializes seal/expire mutations in-process to prevent concurrent staging races.
+    seal_mutex: Mutex<()>,
 }
 
 impl WormLockStore {
@@ -67,6 +69,7 @@ impl WormLockStore {
         Self {
             storage: storage.into_storage_access(),
             pinned_snapshots: Mutex::new(BTreeMap::new()),
+            seal_mutex: Mutex::new(()),
         }
     }
 
@@ -90,6 +93,7 @@ impl WormLockStore {
 
     /// Seal an immutable WORM snapshot lock over `req.base_generation` and optional payloads/receipts.
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
+        let _seal_guard = self.seal_mutex.lock();
         let record = build_and_validate_lock_record(req)?;
         let lock_key = worm_lock_key(&record.lock_id);
         if self.storage.get(&lock_key)?.is_some() {
@@ -103,29 +107,83 @@ impl WormLockStore {
         }
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
-        let mut kv_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut staging_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let (object_count, total_bytes, manifest_blake3) =
-            encode_worm_objects(&record.lock_id, &sorted_objects, &mut kv_writes)?;
+            encode_worm_objects(&record.lock_id, &sorted_objects, &mut staging_writes)?;
 
         let receipts = self.collect_worm_receipts(req, record.target.base_generation)?;
         for rcpt in &receipts {
-            kv_writes.push((
+            staging_writes.push((
                 worm_rcpt_key(&record.lock_id, rcpt),
                 encode_receipt(rcpt).to_vec(),
             ));
         }
 
+        let mut seal_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
         append_manifest_and_pin_writes(
             &record,
             object_count,
             total_bytes,
             manifest_blake3,
-            &mut kv_writes,
+            &mut seal_writes,
         )?;
+        seal_writes.push((lock_key.clone(), encode_worm_lock(&record)?));
 
-        self.write_kv_batches(&kv_writes)?;
-        self.commit_worm_lock_record(&lock_key, &record)?;
+        // Purge any unsealed staging leftovers for `lock_id` from an interrupted earlier attempt
+        // before either fast-path single-batch commit or multi-batch staging.
+        self.cleanup_unsealed_staging(&record.lock_id)?;
+
+        // Fast-path: when all staging + retention metadata fit one store transaction, commit
+        // the entire WORM snapshot and lock atomically in one `write_tx_wait`.
+        if self.fits_single_batch(&staging_writes, &seal_writes) {
+            staging_writes.extend(seal_writes);
+            self.commit_worm_seal_atomically(&lock_key, &record.lock_id, &staging_writes)?;
+            return Ok(record);
+        }
+
+        if let Err(err) = self.write_kv_batches(&staging_writes) {
+            let _ = self.cleanup_unsealed_staging(&record.lock_id);
+            return Err(err);
+        }
+        if let Err(err) = self.commit_worm_seal_atomically(&lock_key, &record.lock_id, &seal_writes)
+        {
+            if self.storage.get(&lock_key).ok().flatten().is_none() {
+                let _ = self.cleanup_unsealed_staging(&record.lock_id);
+            }
+            return Err(err);
+        }
         Ok(record)
+    }
+
+    fn fits_single_batch(
+        &self,
+        staging: &[(Vec<u8>, Vec<u8>)],
+        seal: &[(Vec<u8>, Vec<u8>)],
+    ) -> bool {
+        let limits = self.storage.limits();
+        let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
+        let max_bytes = (limits.max_write_bytes / 2).max(WORM_BLOCK_BYTES + 1024);
+        let total_ops = staging.len().saturating_add(seal.len());
+        if total_ops > max_ops {
+            return false;
+        }
+        let total_bytes: usize = staging
+            .iter()
+            .chain(seal.iter())
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .sum();
+        total_bytes <= max_bytes
+    }
+
+    fn cleanup_unsealed_staging(&self, lock_id: &str) -> Result<()> {
+        for prefix in [
+            worm_rcpt_prefix(lock_id),
+            worm_obj_prefix(lock_id),
+            worm_blk_prefix(lock_id),
+        ] {
+            self.delete_prefix_batches(&prefix)?;
+        }
+        Ok(())
     }
 
     fn collect_worm_receipts(
@@ -148,19 +206,22 @@ impl WormLockStore {
         Ok(receipts)
     }
 
-    fn commit_worm_lock_record(&self, lock_key: &[u8], record: &WormLockRecord) -> Result<()> {
-        let encoded_lock = encode_worm_lock(record)?;
+    fn commit_worm_seal_atomically(
+        &self,
+        lock_key: &[u8],
+        lock_id: &str,
+        seal_entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
         self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
             if tx.get(lock_key)?.is_some() {
                 return Err(Error::Conflict(
-                    format!(
-                        "WORM lock '{}' already exists and is immutable",
-                        record.lock_id
-                    )
-                    .into(),
+                    format!("WORM lock '{lock_id}' already exists and is immutable").into(),
                 ));
             }
-            tx.put(lock_key, &encoded_lock)
+            for (k, v) in seal_entries {
+                tx.put(k, v)?;
+            }
+            Ok(())
         })
     }
 
@@ -361,6 +422,103 @@ impl WormLockStore {
                 break;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::worm::roots::worm_blk_key;
+    use crate::test_support::create_image;
+    use contracts::security_shield::WormLockTarget;
+    use model::OperationId;
+    use volume::Limits;
+
+    #[test]
+    fn seal_worm_snapshot_is_atomic_and_ignores_unsealed_crash_staging() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = create_image(dir.path(), "worm-atomic.img", 32 << 20, Limits::default())?;
+        let store = Arc::new(Store::new(
+            volume::device::Group::open(&[img])?,
+            Limits::default(),
+        )?);
+        let worm = WormLockStore::new(Arc::clone(&store));
+
+        // Simulate crash leftovers from an interrupted multi-batch staging before seal commit:
+        // orphaned `worm_rcpt/`, `worm_obj/`, `worm_blk/` without `worm_lock/` or `worm_pin/`.
+        let stale_rcpt = PreparedReceipt {
+            dataset_id: DatasetId(9),
+            operation_id: OperationId(909),
+            content_hash: model::ChunkId([0x77; 32]),
+            logical_bytes: 4096,
+        };
+        store.transaction_wait(WRITE_WAIT, |tx| {
+            tx.put(
+                &worm_rcpt_key("worm-crash-1", &stale_rcpt),
+                &encode_receipt(&stale_rcpt),
+            )?;
+            tx.put(&worm_obj_key("worm-crash-1", 0), b"stale-obj")?;
+            tx.put(&worm_blk_key("worm-crash-1", "deadbeef"), b"stale-blk")?;
+            Ok(())
+        })?;
+
+        // Unsealed staging receipts must NEVER leak GC pins or appear in lock listings.
+        let snap = store.snapshot()?;
+        let mut pinned = Vec::new();
+        visit_worm_live_receipts(&snap, &mut |r| {
+            pinned.push(r.receipt);
+            Ok(())
+        })?;
+        assert!(pinned.is_empty());
+        assert!(worm.list_worm_locks()?.is_empty());
+        assert_eq!(max_worm_pin_generation(&snap)?, None);
+
+        // Subsequent seal with the same `lock_id` atomically commits metadata, pin, and lock,
+        // even when forcing multi-batch staging (> max_write_operations / single batch).
+        let live_rcpt = PreparedReceipt {
+            dataset_id: DatasetId(1),
+            operation_id: OperationId(101),
+            content_hash: model::ChunkId([0x44; 32]),
+            logical_bytes: 1024,
+        };
+        let objects: Vec<_> = (0..12)
+            .map(|i| crate::backup::BackupObjectInput {
+                dataset_id: 1,
+                key: format!("obj/{i:03}"),
+                generation: 1,
+                payload: vec![(i as u8) + 1; 64 * 1024],
+            })
+            .collect();
+        let base_gen = worm.capture_baseline_snapshot()?;
+        let record = worm.seal_worm_snapshot(&SealWormSnapshotReq {
+            lock_id: "worm-crash-1".into(),
+            target: WormLockTarget {
+                scope: "bucket:b1".into(),
+                snapshot_id: "snap-1".into(),
+                branch_id: None,
+                base_generation: base_gen,
+                reason: "atomic seal test".into(),
+                principal_id: "user:alice".into(),
+            },
+            sealed_at_ms: 1_000,
+            retain_secs: 600,
+            sealed_by: "shield".into(),
+            objects,
+            pinned_receipts: vec![live_rcpt.clone()],
+        })?;
+
+        assert_eq!(worm.list_worm_locks()?, vec![record]);
+        let snap_after = store.snapshot()?;
+        assert_eq!(max_worm_pin_generation(&snap_after)?, Some(base_gen));
+        let mut pinned_after = Vec::new();
+        visit_worm_live_receipts(&snap_after, &mut |r| {
+            pinned_after.push(r.receipt);
+            Ok(())
+        })?;
+        assert_eq!(pinned_after, vec![live_rcpt]);
+        let restored = worm.restore_from_worm_lock("worm-crash-1")?;
+        assert_eq!(restored.verified_objects, 12);
         Ok(())
     }
 }

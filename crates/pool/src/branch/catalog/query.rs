@@ -8,7 +8,7 @@ use branch::{
     keys,
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
-use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope};
+use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus};
 use model::{Error, Result};
 use volume::{Snapshot, Transaction};
 
@@ -71,9 +71,9 @@ pub(in crate::branch) fn read_internal_state_snap(
     if let Some(state) = snap.get_with(&keys::branch_state_key(branch_id), State::decode)? {
         return Ok(state);
     }
-    if let Some(state) = snap.get_with(
+    if let Some(Some(state)) = snap.get_with(
         &keys::branch_pin_key(base_generation, branch_id),
-        State::decode,
+        State::decode_pin,
     )? {
         return Ok(state);
     }
@@ -102,4 +102,34 @@ pub(super) fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
     }
     let page = snap.scan_prefix(keys::PIN, None, 1)?;
     Ok(!page.entries.is_empty())
+}
+
+pub(in crate::branch) fn has_active_child_branch_snap(
+    snap: &Snapshot,
+    parent_id: &BranchId,
+) -> Result<bool> {
+    if !snap.may_contain_prefix(keys::META) {
+        return Ok(false);
+    }
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(keys::META, cursor.as_deref(), SCAN_PAGE)?;
+        if page.entries.is_empty() {
+            return Ok(false);
+        }
+        for (key, value) in &page.entries {
+            if !key.starts_with(keys::META) {
+                return Ok(false);
+            }
+            let item = decode_ref(value)?;
+            if item.status == BranchStatus::Active && item.parent_branch.as_ref() == Some(parent_id)
+            {
+                return Ok(true);
+            }
+        }
+        cursor = page.next_cursor.clone();
+        if cursor.is_none() {
+            return Ok(false);
+        }
+    }
 }

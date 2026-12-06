@@ -10,7 +10,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use codec::{Codec, TempDirGuard, random_nonce_u64};
+pub(crate) use codec::{Codec, TempDirGuard, random_nonce_u64, sweep_scratch_dir};
 pub use policy::AutoSealDecision;
 
 use super::ManifestStore;
@@ -87,6 +87,7 @@ impl SegmentSealer {
     pub fn new(store: Arc<Store>, scratch_root: PathBuf) -> Result<Self> {
         let tmp_root = scratch_root.join(".seal-tmp");
         ensure_dir(&tmp_root)?;
+        sweep_scratch_dir(&tmp_root);
         Ok(Self {
             store,
             scratch_root: tmp_root,

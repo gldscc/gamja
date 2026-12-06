@@ -54,11 +54,13 @@ impl MergeLayer<'_> {
     }
 }
 
-/// Execute a k-way merged scan across `chain` overlays, optional `as_of_gen` history, and base snapshot.
+/// Execute a k-way merged scan across `chain` overlays (respecting `overlay_cutoffs`),
+/// optional `as_of_gen` history, and base snapshot.
 pub(crate) fn scan_merged_layers(
     snap: &Snapshot,
     base_snapshot: Option<&Snapshot>,
     chain: &[BranchId],
+    overlay_cutoffs: &[Option<u64>],
     as_of_gen: u64,
     range: ScanRange<'_>,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
@@ -69,8 +71,9 @@ pub(crate) fn scan_merged_layers(
 
     // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
     let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(chain.len() + 2);
-    for bid in chain {
-        let scanner = RangeScanner::new(snap, bid, range)?;
+    for (idx, bid) in chain.iter().enumerate() {
+        let cutoff = overlay_cutoffs.get(idx).copied().flatten();
+        let scanner = RangeScanner::new_at(snap, bid, cutoff, range)?;
         if !scanner.is_exhausted() {
             layers.push(MergeLayer::Overlay(scanner));
         }

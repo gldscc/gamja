@@ -8,6 +8,9 @@
 //!    preserving foreground p99 latency isolation.
 
 mod orphan;
+#[cfg(test)]
+pub(crate) mod probe;
+#[cfg(not(test))]
 mod probe;
 mod repair;
 mod throttle;
@@ -44,8 +47,17 @@ pub struct ClusterSnapshot {
     pub stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GraceObservation {
+    first_seen_ms: u64,
+    last_seen_ms: u64,
+    epoch: u64,
+}
+
 pub(super) struct HealerState {
-    first_unhealthy_seen: BTreeMap<ShardKey, u64>,
+    first_unhealthy_seen: BTreeMap<ShardKey, GraceObservation>,
+    sweep_epoch: u64,
+    pass_clean_from_start: bool,
     bucket: BandwidthBucket,
     scan_cursor: Option<SegmentId>,
     last_report: Option<ReconcileReport>,
@@ -80,6 +92,8 @@ impl SelfHealer {
             rebalance_throttle,
             state: Mutex::new(HealerState {
                 first_unhealthy_seen: BTreeMap::new(),
+                sweep_epoch: 0,
+                pass_clean_from_start: false,
                 bucket,
                 scan_cursor: None,
                 last_report: None,
@@ -125,6 +139,32 @@ impl SelfHealer {
 
     pub fn last_report(&self) -> Option<ReconcileReport> {
         self.state.lock().last_report.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_grace_count(&self) -> usize {
+        self.state.lock().first_unhealthy_seen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_stale_grace_entries_for_test(&self, count: usize, ts_ms: u64) {
+        let mut state = self.state.lock();
+        let epoch = state.sweep_epoch;
+        for i in 0..count {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            state.first_unhealthy_seen.insert(
+                ShardKey {
+                    segment: SegmentId(raw),
+                    shard_index: 0,
+                },
+                GraceObservation {
+                    first_seen_ms: ts_ms,
+                    last_seen_ms: ts_ms,
+                    epoch,
+                },
+            );
+        }
     }
 
     /// Inspect one stripe's current shard health without modifying any state.
@@ -177,7 +217,7 @@ impl SelfHealer {
         }
 
         let now_ms = self.clock.now_ms();
-        let batch = self.fetch_next_manifest_batch(manifests)?;
+        let (batch, pass_completed_epoch) = self.fetch_next_manifest_batch(manifests)?;
         let mut ctx = SweepContext {
             cluster,
             target_by_replica: cluster.targets.iter().map(|t| (t.replica, t)).collect(),
@@ -189,11 +229,15 @@ impl SelfHealer {
 
         for manifest in batch {
             if manifest.state == StripeState::Retired {
+                self.clear_segment_grace_windows(manifest.segment);
                 continue;
             }
             if self.reconcile_stripe(&mut ctx, manifests, manifest, &mut report)? {
                 break;
             }
+        }
+        if let Some(completed_epoch) = pass_completed_epoch {
+            self.prune_unseen_grace_windows(completed_epoch);
         }
 
         self.record_last_report(&report);
@@ -203,16 +247,27 @@ impl SelfHealer {
     fn fetch_next_manifest_batch(
         &self,
         manifests: &dyn ManifestStore,
-    ) -> Result<Vec<StripeManifest>> {
-        let scan_after = {
+    ) -> Result<(Vec<StripeManifest>, Option<u64>)> {
+        let (scan_after, mut sweep_epoch, mut pass_clean_from_start) = {
             let mut state = self.state.lock();
             state.bucket.refill();
             self.rebalance_throttle.refill();
-            state.scan_cursor
+            if state.scan_cursor.is_none() {
+                state.sweep_epoch = state.sweep_epoch.saturating_add(1);
+                state.pass_clean_from_start = true;
+            }
+            (
+                state.scan_cursor,
+                state.sweep_epoch,
+                state.pass_clean_from_start,
+            )
         };
 
         let mut batch = manifests.list_manifests(scan_after, self.policy.max_stripes_per_sweep)?;
         if batch.is_empty() && scan_after.is_some() {
+            sweep_epoch = sweep_epoch.saturating_add(1);
+            pass_clean_from_start = true;
+            self.state.lock().sweep_epoch = sweep_epoch;
             batch = manifests.list_manifests(None, self.policy.max_stripes_per_sweep)?;
         }
         let next_cursor = if batch.len() < self.policy.max_stripes_per_sweep {
@@ -220,8 +275,12 @@ impl SelfHealer {
         } else {
             batch.last().map(|m| m.segment)
         };
-        self.state.lock().scan_cursor = next_cursor;
-        Ok(batch)
+        let mut state = self.state.lock();
+        state.scan_cursor = next_cursor;
+        state.pass_clean_from_start = pass_clean_from_start && next_cursor.is_some();
+        let completed_epoch =
+            (next_cursor.is_none() && pass_clean_from_start).then_some(sweep_epoch);
+        Ok((batch, completed_epoch))
     }
 
     fn reconcile_stripe(
@@ -296,6 +355,20 @@ impl SelfHealer {
         Ok(false)
     }
 
+    fn clear_segment_grace_windows(&self, segment: SegmentId) {
+        self.state
+            .lock()
+            .first_unhealthy_seen
+            .retain(|key, _| key.segment != segment);
+    }
+
+    fn prune_unseen_grace_windows(&self, completed_epoch: u64) {
+        self.state
+            .lock()
+            .first_unhealthy_seen
+            .retain(|_, obs| obs.epoch >= completed_epoch);
+    }
+
     fn clear_healthy_grace_windows(
         &self,
         manifest: &StripeManifest,
@@ -322,17 +395,39 @@ impl SelfHealer {
         let mut eligible_missing = Vec::new();
         let mut grace_suppressed = false;
         let mut state = self.state.lock();
+        let epoch = state.sweep_epoch;
         for &idx in missing_or_unreachable {
             let key = ShardKey {
                 segment: manifest.segment,
                 shard_index: idx,
             };
-            let first_seen = if let Some(&ts) = state.first_unhealthy_seen.get(&key) {
-                ts
+            let first_seen = if let Some(obs) = state.first_unhealthy_seen.get_mut(&key) {
+                obs.last_seen_ms = now_ms;
+                obs.epoch = epoch;
+                obs.first_seen_ms
             } else {
-                if state.first_unhealthy_seen.len() < MAX_TRACKED_UNHEALTHY {
-                    state.first_unhealthy_seen.insert(key, now_ms);
+                if state.first_unhealthy_seen.len() >= MAX_TRACKED_UNHEALTHY {
+                    state
+                        .first_unhealthy_seen
+                        .retain(|_, obs| obs.epoch >= epoch);
                 }
+                if state.first_unhealthy_seen.len() >= MAX_TRACKED_UNHEALTHY
+                    && let Some(evict_key) = state
+                        .first_unhealthy_seen
+                        .iter()
+                        .min_by_key(|(_, obs)| (obs.epoch, obs.last_seen_ms, obs.first_seen_ms))
+                        .map(|(k, _)| *k)
+                {
+                    state.first_unhealthy_seen.remove(&evict_key);
+                }
+                state.first_unhealthy_seen.insert(
+                    key,
+                    GraceObservation {
+                        first_seen_ms: now_ms,
+                        last_seen_ms: now_ms,
+                        epoch,
+                    },
+                );
                 now_ms
             };
             let elapsed_secs = now_ms.saturating_sub(first_seen) / 1000;

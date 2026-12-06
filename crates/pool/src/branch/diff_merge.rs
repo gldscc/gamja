@@ -2,8 +2,8 @@
 //! `O(|delta|)` branch diff and atomic multi-strategy branch merge.
 
 use super::catalog::{
-    BranchPinPresenceCache, read_internal_state_snap, read_main_last_write_gen_snap,
-    record_main_preimage_op,
+    BranchPinPresenceCache, has_active_child_branch_snap, read_internal_state_snap,
+    read_main_last_write_gen_snap, record_main_preimage_op,
 };
 use crate::{
     SCAN_PAGE,
@@ -398,11 +398,29 @@ fn apply_merge_to_branch_ops(
         .last_overlay_gen
         .saturating_add(1)
         .max(snap.generation().saturating_add(1));
+    let has_children = has_active_child_branch_snap(snap, target_branch)?;
     let mut merged_keys = 0u64;
     let mut deleted_keys = 0u64;
     for (uk, val_opt) in source_entries {
         let okey = keys::branch_overlay_key(target_branch, uk)?;
-        if snap.get_with(&okey, |_| Ok(()))?.is_none() {
+        let prev = if has_children {
+            let existing = snap.get(&okey)?;
+            let hist_val = match &existing {
+                Some(raw) => {
+                    let _ = keys::decode_overlay_value(raw)?;
+                    raw.to_vec()
+                }
+                None => keys::encode_absent().to_vec(),
+            };
+            ops.push(OwnedKvOp::Put(
+                keys::branch_ohist_key(target_branch, uk, write_gen)?,
+                hist_val,
+            ));
+            existing.is_none()
+        } else {
+            snap.get_with(&okey, |_| Ok(()))?.is_none()
+        };
+        if prev {
             tref.overlay_key_count = tref.overlay_key_count.saturating_add(1);
         }
         match val_opt {

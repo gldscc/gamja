@@ -1280,3 +1280,144 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     coord.shutdown();
     Ok(())
 }
+
+#[test]
+fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("nested-isolation.img");
+    let parent = BranchId::parse("nested-parent")?;
+    let child = BranchId::parse("nested-child")?;
+    let grandchild = BranchId::parse("nested-grandchild")?;
+    let helper = BranchId::parse("nested-helper")?;
+
+    {
+        let store = open_test_store(&img, 64 << 20);
+        let branches = BranchStore::new(Arc::clone(&store));
+        branches.put_main(b"n/k1", b"main-k1")?;
+        branches.put_main(b"n/k2", b"main-k2")?;
+        branches.put_main(b"n/k3", b"main-k3")?;
+        branches.put_main(b"n/k4", b"main-k4")?;
+
+        create_branch(
+            &branches,
+            &parent,
+            None,
+            BranchScope::Namespace("ns".into()),
+        )?;
+        let p_view = branches.open_view(&parent, None)?;
+        p_view.put(b"n/k1", b"p-v1")?;
+        p_view.put(b"n/k2", b"p-v2")?;
+        p_view.delete(b"n/k3")?;
+
+        // Branch `child` from `parent` here (`base_target_overlay_gen` = parent's current overlay gen).
+        create_branch(
+            &branches,
+            &child,
+            Some(&parent),
+            BranchScope::Namespace("ns".into()),
+        )?;
+
+        // Mutate `parent` AFTER `child` branched: overwrite k1, delete k2, revive k3, add k5,
+        // and overwrite k4 (which had NOT been in parent before `child` branched!).
+        p_view.put(b"n/k1", b"p-v2-after-child")?;
+        p_view.delete(b"n/k2")?;
+        p_view.put(b"n/k3", b"p-revived-after-child")?;
+        p_view.put(b"n/k4", b"p-k4-after-child")?;
+        p_view.put(b"n/k5", b"p-new-k5-after-child")?;
+
+        // Also mutate `parent` via `merge_branch` from `helper` AFTER `child` branched.
+        create_branch(
+            &branches,
+            &helper,
+            None,
+            BranchScope::Namespace("ns".into()),
+        )?;
+        branches
+            .open_view(&helper, None)?
+            .put(b"n/k6", b"merged-after")?;
+        branches.merge_branch(&MergeBranchReq {
+            source_branch: helper,
+            target_branch: parent.clone(),
+            strategy: MergeStrategy::SourceWins,
+        })?;
+
+        // `child` writes its own key and spawns `grandchild`, then `child` mutates again.
+        let c_view = branches.open_view(&child, None)?;
+        c_view.put(b"n/c1", b"c-v1")?;
+        create_branch(
+            &branches,
+            &grandchild,
+            Some(&child),
+            BranchScope::Namespace("ns".into()),
+        )?;
+        c_view.put(b"n/c1", b"c-v2-after-grandchild")?;
+        c_view.put(b"n/k1", b"c-override-after-grandchild")?;
+    }
+
+    let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
+    let branches = BranchStore::new(Arc::clone(&reopened));
+    let p_view = branches.open_view(&parent, None)?;
+    let c_view = branches.open_view(&child, None)?;
+    let g_view = branches.open_view(&grandchild, None)?;
+
+    // Parent sees all of its latest mutations.
+    assert_eq!(
+        p_view.get(b"n/k1")?.as_deref(),
+        Some(b"p-v2-after-child".as_slice())
+    );
+    assert_eq!(
+        p_view.get(b"n/k5")?.as_deref(),
+        Some(b"p-new-k5-after-child".as_slice())
+    );
+    assert_eq!(
+        p_view.get(b"n/k6")?.as_deref(),
+        Some(b"merged-after".as_slice())
+    );
+
+    // Child sees its own write to `n/k1` ("c-override-after-grandchild") and MUST NEVER leak
+    // any parent mutations made after `child`'s `base_target_overlay_gen`.
+    assert_eq!(
+        c_view.get(b"n/k1")?.as_deref(),
+        Some(b"c-override-after-grandchild".as_slice())
+    );
+    assert_eq!(c_view.get(b"n/k2")?.as_deref(), Some(b"p-v2".as_slice()));
+    assert_eq!(c_view.get(b"n/k3")?, None); // parent's pre-child tombstone still masks main!
+    assert_eq!(c_view.get(b"n/k4")?.as_deref(), Some(b"main-k4".as_slice())); // absent in parent at branch point -> falls through to main!
+    assert_eq!(c_view.get(b"n/k5")?, None);
+    assert_eq!(c_view.get(b"n/k6")?, None);
+
+    // Grandchild respects BOTH `child`'s cutoff AND `parent`'s cutoff.
+    assert_eq!(g_view.get(b"n/c1")?.as_deref(), Some(b"c-v1".as_slice()));
+    assert_eq!(g_view.get(b"n/k1")?.as_deref(), Some(b"p-v1".as_slice()));
+    assert_eq!(g_view.get(b"n/k2")?.as_deref(), Some(b"p-v2".as_slice()));
+    assert_eq!(g_view.get(b"n/k3")?, None);
+    assert_eq!(g_view.get(b"n/k4")?.as_deref(), Some(b"main-k4".as_slice()));
+    assert_eq!(g_view.get(b"n/k5")?, None);
+    assert_eq!(g_view.get(b"n/k6")?, None);
+
+    // Merged scans (forward AND reverse) on `grandchild` must match point lookups identically.
+    let expected = vec![
+        (b"n/c1".to_vec(), b"c-v1".to_vec()),
+        (b"n/k1".to_vec(), b"p-v1".to_vec()),
+        (b"n/k2".to_vec(), b"p-v2".to_vec()),
+        (b"n/k4".to_vec(), b"main-k4".to_vec()),
+    ];
+    assert_eq!(g_view.scan_merged(b"n/", None, 64)?, expected);
+    let snap = reopened.snapshot()?;
+    let resolved = branch::View::open(
+        &snap,
+        &contracts::branch::BranchSelector {
+            branch_name: Some("nested-grandchild".into()),
+            as_of_ms: None,
+        },
+    )?;
+    let mut rev = Vec::new();
+    resolved.scan_merged_range(&snap, b"n/", Some(b"n/\xff"), None, false, |k, v| {
+        rev.push((k.to_vec(), v.to_vec()));
+        Ok(true)
+    })?;
+    let mut expected_rev = expected;
+    expected_rev.reverse();
+    assert_eq!(rev, expected_rev);
+    Ok(())
+}
