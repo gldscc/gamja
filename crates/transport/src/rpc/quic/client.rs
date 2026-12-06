@@ -151,12 +151,18 @@ pub(crate) async fn execute_unary_or_stream(
                 Ok(())
             });
             let resp = read_quic_response(recv, stream_id, timeout).await;
-            if resp.is_err() {
-                writer.abort();
-            } else if let Ok(Err(e)) = writer.await {
-                return Err(e);
+            match resp {
+                Ok(r) if r.is_success() => {
+                    if let Ok(Err(e)) = writer.await {
+                        return Err(e);
+                    }
+                    return Ok(r);
+                }
+                other => {
+                    writer.abort();
+                    return other;
+                }
             }
-            return resp;
         }
     } else {
         let body = inline_body.unwrap_or_default();

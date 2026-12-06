@@ -31,17 +31,23 @@ pub(in crate::server) async fn reject_pre_body(
     mut body: InboundBody,
     mut resp: Response<ResponseBody>,
 ) -> Response<ResponseBody> {
-    if !matches!(body, InboundBody::Hyper(_)) || body.is_end_stream() {
+    let is_hyper = matches!(body, InboundBody::Hyper(_));
+    if !matches!(body, InboundBody::Hyper(_) | InboundBody::Mux { .. }) || body.is_end_stream() {
         return resp;
     }
+    let insert_close = |r: &mut Response<ResponseBody>| {
+        if is_hyper {
+            r.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+        }
+    };
     if body
         .size_hint_upper()
         .is_some_and(|n| n > PRE_BODY_DRAIN_MAX_BYTES as u64)
     {
-        resp.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
+        insert_close(&mut resp);
         return resp;
     }
     let deadline = tokio::time::Instant::now() + PRE_BODY_DRAIN_TIMEOUT;
@@ -58,10 +64,7 @@ pub(in crate::server) async fn reject_pre_body(
             Ok(Some(Err(_))) | Err(_) => break,
         }
     }
-    resp.headers_mut().insert(
-        hyper::header::CONNECTION,
-        hyper::header::HeaderValue::from_static("close"),
-    );
+    insert_close(&mut resp);
     resp
 }
 
