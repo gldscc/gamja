@@ -14,9 +14,7 @@ pub use handles::{Completion, FileWrite, Put};
 pub use types::{DrainedShared, Outcome};
 
 use super::Footprint;
-use crate::{
-    Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
-};
+use crate::{Files, Pool, SharedPool, block as pool_block};
 use checkpoint::CheckpointSync;
 #[cfg(test)]
 use contracts::block::BlockAdmin;
@@ -110,6 +108,11 @@ impl Runtime {
         self.bound.shared.executor.append_replicated(records)
     }
 
+    /// Durably append an uncommitted leadership barrier created in `term`, returning its order.
+    pub fn append_leadership_barrier(&self, term: u64) -> Result<u64> {
+        self.bound.shared.executor.append_barrier(term)
+    }
+
     /// Highest replicated order projected into Block, Files, S3, manifest and table views.
     pub fn projected_order(&self) -> u64 {
         self.bound.shared.executor.projected_order()
@@ -122,21 +125,7 @@ impl Runtime {
         let projected = shared
             .executor
             .project_through(order, |payload, record, decision| {
-                if pool_block::approval::matches(&decision) {
-                    shared.block.project(payload, record, decision)
-                } else if files::matches(&decision) {
-                    shared.files.project(payload, record, decision)
-                } else if s3::matches(&decision) {
-                    shared.objects.project(payload, record, decision)
-                } else if replication::matches_manifest_decision(&decision) {
-                    shared.manifests.project(payload, record, decision)
-                } else if super::table_kv::matches(&decision) {
-                    super::table_kv::project(&self.bound.pool.store, payload, record, decision)
-                } else {
-                    Err(Error::Corruption(
-                        "unknown replicated Pool approval decision".into(),
-                    ))
-                }
+                shared.project(&self.bound.pool.store, payload, record, decision)
             })?;
         self.notify_checkpoint_progress();
         self.notify_checkpoint_if_needed();

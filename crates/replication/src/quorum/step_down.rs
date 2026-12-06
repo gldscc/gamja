@@ -157,19 +157,22 @@ impl QuorumCoordinator {
             ).into()));
         }
 
-        let (last_order, last_term) = {
-            let guard = self.shared.lifecycle.last_cursor.lock().map_err(|_| {
-                self.shared.fence_poisoned();
-                Error::OutcomeUnknown("quorum cursor lock poisoned".into())
-            })?;
-            *guard
-        };
-        let final_order = self.committed_order().max(last_order);
-        if final_order > 0 && last_term > AuthorityTerm::ZERO {
+        let final_order = self.committed_order();
+        if final_order > 0 {
+            let committed_term =
+                self.shared
+                    .storage
+                    .log
+                    .term_at(final_order)?
+                    .ok_or_else(|| {
+                        Error::Corruption(
+                            "committed order missing creation term during step-down".into(),
+                        )
+                    })?;
             self.shared.storage.state.record_committed(
                 self.shared.identity.term,
                 final_order,
-                last_term,
+                committed_term,
             )?;
         }
         self.shared

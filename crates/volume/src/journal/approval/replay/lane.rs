@@ -1,8 +1,8 @@
 //! Physical lane claiming and single/replicated group-commit approval execution.
 
 use super::{
-    ApprovalJournal, BatchRecord, Decision, HEADER, Lane, MAGIC, Payload, REPLICATED_HEADER,
-    ReplicatedRecord, merge::stamp_gja2,
+    ApprovalJournal, BARRIER, BatchRecord, Decision, HEADER, Lane, MAGIC, Payload,
+    REPLICATED_HEADER, ReplicatedRecord, merge::stamp_gja2,
 };
 use crate::journal::{
     BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH,
@@ -21,18 +21,71 @@ impl ApprovalJournal {
     /// then [`Self::truncate_after`] can still remove them.
     pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
         self.healthy()?;
-        let count = records.len();
-        if count == 0 || count > MAX_BATCH {
-            return Err(Error::InvalidArgument(
-                "replicated approval batch size outside lane bound".into(),
-            ));
-        }
         let _gate = self.replication_gate.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("approval replication gate poisoned".into())
         })?;
         self.healthy()?;
         let (_lane, free) = self.claim_lane_zero()?;
+        self.append_on_lane_zero(records, free)
+    }
+
+    /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
+    ///
+    /// A new leader appends the barrier before admitting writes so that quorum on an entry of its
+    /// own term commits the earlier-term tail it holds. Like any replicated record the barrier
+    /// stays uncommitted (unprojected, removable) until commit is learned; it carries this lane's
+    /// identity as its origin.
+    pub fn append_barrier(&self, term: u64) -> Result<u64> {
+        if term == 0 {
+            return Err(Error::InvalidArgument(
+                "leadership barrier term must be nonzero".into(),
+            ));
+        }
+        self.healthy()?;
+        let _gate = self.replication_gate.lock().map_err(|_| {
+            self.fence();
+            Error::OutcomeUnknown("approval replication gate poisoned".into())
+        })?;
+        self.healthy()?;
+        let (_lane, free) = self.claim_lane_zero()?;
+        if term < self.term.load(Ordering::Acquire) {
+            return Err(Error::Conflict(
+                "leadership barrier term precedes journal term".into(),
+            ));
+        }
+        let order = self
+            .order
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+        let origin_sequence = self.lanes[0]
+            .state()?
+            .committed
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
+        let barrier = ReplicatedRecord {
+            order,
+            epoch: 0,
+            term,
+            origin_incarnation: self.lanes[0].identity.incarnation,
+            origin_sequence,
+            mutation: BARRIER,
+            payload: &[],
+        };
+        self.append_on_lane_zero(&[barrier], free)?;
+        Ok(order)
+    }
+
+    /// Append `records` on the claimed lane 0 (`free` slots) under the replication gate.
+    fn append_on_lane_zero(&self, records: &[ReplicatedRecord<'_>], free: usize) -> Result<usize> {
+        let count = records.len();
+        if count == 0 || count > MAX_BATCH {
+            return Err(Error::InvalidArgument(
+                "replicated approval batch size outside lane bound".into(),
+            ));
+        }
         if count > free {
             return Err(ApprovalJournal::checkpoint_space_exhausted(
                 ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
@@ -256,11 +309,19 @@ impl Lane<'_> {
         Ok((self.index, published))
     }
 
+    /// Publish a primary batch in `term`, replicate it through `after_local_durable`, then make
+    /// it visible.
+    ///
+    /// The lane may still hold an uncommitted replicated tail (earlier-term entries, or this
+    /// leader's barrier). Nothing is projected before the quorum hook returns: once it does, the
+    /// batch is committed and with it every earlier entry, so `project_committed` first projects
+    /// that tail in global order and `project` then projects the batch itself.
     pub(in crate::journal::approval) fn approve_batch_replicated(
         &self,
         term: u64,
         records: &mut [BatchRecord<'_>],
         after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
+        mut project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
         mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let count = records.len();
@@ -311,11 +372,6 @@ impl Lane<'_> {
 
         let shard = &self.journal.lanes[self.index];
         let base_sequence = shard.state()?.committed.sequence;
-        if self.journal.visible[self.index].load(Ordering::SeqCst) != base_sequence {
-            return Err(Error::Conflict(
-                "approval lane holds uncommitted replicated records".into(),
-            ));
-        }
         let incarnation = shard.identity.incarnation;
         base_sequence
             .checked_add(count as u64)
@@ -384,6 +440,28 @@ impl Lane<'_> {
                         .into(),
                 ),
             });
+        }
+
+        // Quorum on this current-term batch committed every entry before it.
+        let committed_tail = self
+            .journal
+            .project_locked(base_order, &mut project_committed)
+            .and_then(|projected| {
+                if projected != base_order
+                    || self.journal.visible[self.index].load(Ordering::SeqCst) != base_sequence
+                {
+                    return Err(Error::Corruption(
+                        "committed approval tail did not project contiguously".into(),
+                    ));
+                }
+                Ok(())
+            });
+        if let Err(error) = committed_tail {
+            self.journal.fence();
+            return Err(Error::OutcomeUnknown(
+                format!("approval is committed but its log tail needs projection replay: {error}")
+                    .into(),
+            ));
         }
 
         for (idx, record) in published.iter().enumerate() {

@@ -487,6 +487,7 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
                 hook_ran.set(true);
                 Ok(())
             },
+            |_, _, _| unreachable!("no log tail precedes the batch"),
             |_, payload, record| {
                 assert!(hook_ran.get());
                 primary_op_id = payload.operation_id_for(&Decision::decode(record)?, 2);
@@ -579,6 +580,7 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
                 3,
                 &mut rec,
                 |_, _| Err(Error::OutcomeUnknown("quorum lost".into())),
+                |_, _, _| unreachable!("nothing commits without quorum"),
                 |_, _, _| {
                     project_called = true;
                     Ok(())
@@ -729,5 +731,221 @@ fn replicated_log_interrupted_truncation_settles_on_reopen() -> Result<()> {
         log_terms(&journal)?,
         vec![(1, 1, b"a".to_vec()), (2, 2, b"b".to_vec())]
     );
+    Ok(())
+}
+
+type ReplExec = Executor<[Access<Resource>; 1], u8, 4>;
+
+/// Publish one primary write in `term` through the replicated path with quorum hook `hook`,
+/// recording the orders handed to the committed-tail and batch projections.
+fn approve_replicated(
+    exec: &ReplExec,
+    resource: u128,
+    term: u64,
+    hook: impl FnOnce(&ReplExec) -> Result<()>,
+    tail: &mut Vec<u64>,
+    batch: &mut Vec<u64>,
+) -> Result<()> {
+    let receipt = exec.register([span(Resource::Volume(resource), 0, 1)])?;
+    exec.prepared(receipt, 1)?;
+    let batch_started = std::cell::Cell::new(false);
+    let outcomes = exec
+        .dispatch_batch(Duration::from_millis(10), |work| {
+            let Work::Mutations(items, publication) = work else {
+                panic!("expected a mutation batch")
+            };
+            let (receipt, _) = items.into_iter().next().unwrap();
+            let (mut encoded, frames) = (edit(b'w'), [b"leader-write".as_slice()]);
+            let mut rec = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded: &mut encoded,
+                descriptor: &[],
+                frames: &frames,
+            }];
+            let result = publication.commit_batch_replicated(
+                term,
+                &mut rec,
+                |_, _| hook(exec),
+                |_, _, decision| {
+                    assert!(!decision.is_barrier(), "a barrier is never projected");
+                    assert!(!batch_started.get(), "the tail projects before the batch");
+                    tail.push(decision.order);
+                    Ok(())
+                },
+                |_, _, record| {
+                    batch_started.set(true);
+                    batch.push(Decision::decode(record)?.order);
+                    Ok(())
+                },
+            );
+            BatchOutcomes::single((receipt, result.map(|_| ())))
+        })?
+        .expect("dispatched batch");
+    outcomes[0].1.as_ref().map(|_| ()).map_err(Error::duplicate)
+}
+
+/// A new leader's barrier commits the earlier-term tail only through quorum on an entry of its
+/// own term: before the quorum hook returns nothing is visible, afterwards the tail projects in
+/// order ahead of the batch, and the barrier itself is never handed to any callback.
+#[test]
+fn leadership_barrier_commits_earlier_term_tail_only_after_current_term_quorum() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let exec = ReplExec::new(open_pair(&paths, &store, true, |_, _, _| unreachable!())?)?;
+    exec.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"b")])?;
+    assert_eq!(exec.append_barrier(2)?, 3);
+    assert!(matches!(exec.append_barrier(1), Err(Error::Conflict(_))));
+    assert!(matches!(
+        exec.append_barrier(0),
+        Err(Error::InvalidArgument(_))
+    ));
+    let barrier = exec.read_log(2, 1, usize::MAX, true)?;
+    assert_eq!(
+        (
+            barrier[0].order,
+            barrier[0].term,
+            barrier[0].mutation.as_slice()
+        ),
+        (3, 2, b"GJB1".as_slice())
+    );
+    assert_eq!(
+        (exec.last_order(), exec.last_term(), exec.projected_order()),
+        (3, 2, 0)
+    );
+
+    let (mut tail, mut batch) = (Vec::new(), Vec::new());
+    approve_replicated(
+        &exec,
+        1,
+        2,
+        |exec| {
+            // Durable but not exposed: neither the tail nor the batch is visible before quorum.
+            assert_eq!(
+                (
+                    exec.last_order(),
+                    exec.projected_order(),
+                    exec.visible_sequences()
+                ),
+                (4, 0, [0, 0])
+            );
+            Ok(())
+        },
+        &mut tail,
+        &mut batch,
+    )?;
+    assert_eq!((tail, batch), (vec![1, 2], vec![4]));
+    assert_eq!(exec.projected_order(), 4);
+
+    let mut checkpointed = Vec::new();
+    let cut = exec.checkpoint(
+        16,
+        |tx, _, _, decision| {
+            assert!(!decision.is_barrier());
+            checkpointed.push(decision.order);
+            Ok(tx)
+        },
+        |_| Ok(()),
+    )?;
+    assert_eq!((cut.count(), checkpointed), (4, vec![1, 2, 4]));
+    drop((exec, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!(
+        (
+            journal.last_order(),
+            journal.last_term(),
+            journal.projected_order()
+        ),
+        (4, 2, 4)
+    );
+    Ok(())
+}
+
+/// Without quorum on the leader's batch the earlier-term tail stays uncommitted: invisible,
+/// unprojected, and removable by a later leader.
+#[test]
+fn leadership_barrier_tail_stays_uncommitted_when_quorum_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let exec = ReplExec::new(open_pair(&paths, &store, true, |_, _, _| unreachable!())?)?;
+    exec.append_replicated(&[replicated(1, 1, b"a")])?;
+    exec.append_barrier(2)?;
+    let (mut tail, mut batch) = (Vec::new(), Vec::new());
+    let result = approve_replicated(
+        &exec,
+        1,
+        2,
+        |_| Err(Error::OutcomeUnknown("quorum lost".into())),
+        &mut tail,
+        &mut batch,
+    );
+    assert!(matches!(result, Err(Error::OutcomeUnknown(_))));
+    assert!(tail.is_empty() && batch.is_empty());
+    assert_eq!(
+        (exec.projected_order(), exec.visible_sequences()),
+        (0, [0, 0])
+    );
+    drop((exec, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!((journal.last_order(), journal.projected_order()), (3, 0));
+    journal.truncate_after(1)?;
+    assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
+    Ok(())
+}
+
+/// Restart recovery around the barrier: a crash after its append but before quorum leaves it
+/// durable and uncommitted; once committed and checkpointed it survives as the committed floor.
+#[test]
+fn leadership_barrier_restart_recovers_the_committed_floor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
+    let store = create_pool(dir.path());
+    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    journal.append_replicated(&[replicated(1, 1, b"a")])?;
+    assert_eq!(journal.append_barrier(2)?, 2);
+    // Crash before quorum on the barrier.
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!(
+        (
+            journal.last_order(),
+            journal.last_term(),
+            journal.projected_order()
+        ),
+        (2, 2, 0)
+    );
+    // Quorum learned: committing through the barrier projects only the real entry.
+    let mut projected = Vec::new();
+    journal.project_through(2, |_, _, decision| {
+        projected.push(decision.order);
+        Ok(())
+    })?;
+    assert_eq!((projected, journal.projected_order()), (vec![1], 2));
+    assert!(matches!(journal.truncate_after(1), Err(Error::Conflict(_))));
+    // Crash after quorum but before any checkpoint: commitment is re-learned, nothing is lost.
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!((journal.last_order(), journal.projected_order()), (2, 0));
+    journal.project_through(2, |_, _, _| Ok(()))?;
+    let cut = journal.checkpoint(16, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
+    assert_eq!(cut.count(), 2);
+    drop((journal, store));
+    let store = reopen_pool(dir.path());
+    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    assert_eq!(
+        (
+            journal.last_order(),
+            journal.last_term(),
+            journal.projected_order()
+        ),
+        (2, 2, 2)
+    );
+    assert_eq!(journal.term_at(2)?, Some(2));
     Ok(())
 }

@@ -19,8 +19,8 @@ use volume::{
     Store,
     budget::MemoryLease,
     journal::{
-        Shard,
-        approval::{Access, ApprovalJournal, Checkpoint, Executor},
+        Record, Shard,
+        approval::{Access, ApprovalJournal, Checkpoint, Decision, Executor, Payload},
     },
 };
 
@@ -130,19 +130,13 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let objects = object_approval::View::new(pool.store.clone())?;
         let manifests = ManifestView::new(pool.store.clone());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
-            if block::approval::matches(&decision) {
-                block.project(payload, record, decision)
-            } else if files_approval::matches(&decision) {
-                files.project(payload, record, decision)
-            } else if object_approval::matches(&decision) {
-                objects.project(payload, record, decision)
-            } else if replication::matches_manifest_decision(&decision) {
-                manifests.project(payload, record, decision)
-            } else if table_kv::matches(&decision) {
-                table_kv::project(&pool.store, payload, record, decision)
-            } else {
-                Err(unknown_decision())
-            }
+            project_decision(
+                (&block, &files, &objects, &manifests),
+                &pool.store,
+                payload,
+                record,
+                decision,
+            )
         })?;
         if !journal.belongs_to(&pool.store) {
             return Err(Error::Conflict(
@@ -156,6 +150,23 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             manifests,
             executor: Executor::new(journal)?,
         })
+    }
+
+    /// Project one committed decision into the view that owns it.
+    pub(crate) fn project(
+        &self,
+        store: &Store,
+        payload: Payload<'_>,
+        record: &Record,
+        decision: Decision<'_>,
+    ) -> Result<()> {
+        project_decision(
+            (&self.block, &self.files, &self.objects, &self.manifests),
+            store,
+            payload,
+            record,
+            decision,
+        )
     }
 
     /// Resolve Files namespaces before COW. A blocked registry lookup must
@@ -217,6 +228,34 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 self.manifests.retire(cut)
             },
         )
+    }
+}
+
+/// The single dispatch of a committed approval decision to the view that owns its kind.
+fn project_decision(
+    (block, files, objects, manifests): (
+        &block::approval::View,
+        &files_approval::View,
+        &object_approval::View,
+        &ManifestView,
+    ),
+    store: &Store,
+    payload: Payload<'_>,
+    record: &Record,
+    decision: Decision<'_>,
+) -> Result<()> {
+    if block::approval::matches(&decision) {
+        block.project(payload, record, decision)
+    } else if files_approval::matches(&decision) {
+        files.project(payload, record, decision)
+    } else if object_approval::matches(&decision) {
+        objects.project(payload, record, decision)
+    } else if replication::matches_manifest_decision(&decision) {
+        manifests.project(payload, record, decision)
+    } else if table_kv::matches(&decision) {
+        table_kv::project(store, payload, record, decision)
+    } else {
+        Err(unknown_decision())
     }
 }
 

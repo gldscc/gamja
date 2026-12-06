@@ -109,6 +109,9 @@ impl ApprovalJournal {
                 if decision.term != 0 && decision.order > checkpoint_order {
                     return Ok(false);
                 }
+                if decision.is_barrier() {
+                    return Ok(true);
+                }
                 apply(payload, record, decision).map(|()| true)
             })?;
         let (last_order, last_term) = log_end(&lanes, (checkpoint_order, checkpoint_term))?;
@@ -200,6 +203,9 @@ impl ApprovalJournal {
         let mut writer = Some(store.begin_write()?);
         let (count, last_order, last_term, ends) =
             merge(&mut streams, maximum, |lane, record, decision| {
+                if decision.is_barrier() {
+                    return Ok(true);
+                }
                 let tx = writer
                     .take()
                     .ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;

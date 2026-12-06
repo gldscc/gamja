@@ -60,11 +60,13 @@ fn resolve_initial_role(
     if live_role == ReplicationRole::Primary {
         let configured_term = AuthorityTerm(config.term);
         if let Some(meta) = existing_meta
-            && meta.current_term > configured_term
+            && (meta.current_term > configured_term
+                || (meta.current_term == configured_term
+                    && meta.voted_for != Some(config.replica_id)))
         {
             model::log::warn(
                 "gamja-agent",
-                "durable term exceeds configured primary term; booting as Follower",
+                "durable term or vote conflicts with configured primary term; booting as Follower",
                 &[
                     model::log::Field::display("durable_term", &meta.current_term),
                     model::log::Field::display("configured_term", &configured_term),
@@ -112,11 +114,9 @@ fn init_primary_coordinator(
             client: peer.client.clone(),
         })
         .collect();
-    let mut quorum_cfg = QuorumConfig::new(
-        config.group_id,
-        config.replica_id,
-        AuthorityTerm(config.term),
-    );
+    let term = AuthorityTerm(config.term);
+    applier.promote_to_term(term, 0)?;
+    let mut quorum_cfg = QuorumConfig::new(config.group_id, config.replica_id, term);
     quorum_cfg.rpc_timeout = config.rpc_timeout();
     let coord = QuorumCoordinator::new(
         quorum_cfg,

@@ -2,7 +2,9 @@
 
 use std::cell::Cell;
 
-use super::super::{ApprovalJournal, BatchItems, BatchRecord, Payload, Receipt, replay::Lane};
+use super::super::{
+    ApprovalJournal, BatchItems, BatchRecord, Decision, Payload, Receipt, replay::Lane,
+};
 use crate::{
     Error, Result,
     journal::{PublishedRecord, Record},
@@ -59,15 +61,25 @@ impl BatchPublication<'_> {
     /// Persist surviving mutations with `GJA2` replicated headers, invoke `after_local_durable`
     /// BEFORE projecting into read views or advancing `visible[lane]`, and fence with
     /// `OutcomeUnknown` if replication fails.
+    ///
+    /// Once the hook reached quorum, `project_committed` projects the uncommitted log tail held
+    /// before the batch (committed with it), then `project` projects the batch itself.
     pub fn commit_batch_replicated(
         self,
         term: u64,
         records: &mut [BatchRecord<'_>],
         after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
+        project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
         project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         self.publish_validated(records, |lane, recs| {
-            lane.approve_batch_replicated(term, recs, after_local_durable, project)
+            lane.approve_batch_replicated(
+                term,
+                recs,
+                after_local_durable,
+                project_committed,
+                project,
+            )
         })
     }
 

@@ -255,6 +255,10 @@ impl replication::ApprovalApplyPort for Runtime {
         Runtime::append_replicated_batch(self, records)
     }
 
+    fn append_barrier(&self, term: u64) -> Result<u64> {
+        Runtime::append_leadership_barrier(self, term)
+    }
+
     fn project_through(&self, order: u64) -> Result<u64> {
         Runtime::project_through(self, order)
     }

@@ -481,6 +481,28 @@ impl ApprovalApplyPort for MemoryJournal {
         Ok(records.len())
     }
 
+    fn append_barrier(&self, term: u64) -> Result<u64> {
+        if term < self.last_term() {
+            return Err(Error::Conflict("barrier term precedes log term".into()));
+        }
+        let order = self.last_order() + 1;
+        self.entries
+            .lock()
+            .push(volume::journal::approval::LogEntry {
+                order,
+                epoch: 0,
+                term,
+                origin_incarnation: [0xba; 16],
+                origin_sequence: order,
+                mutation: model::binary::Magic::VolumeApprovalBarrier
+                    .as_bytes()
+                    .to_vec(),
+                payload_hash: model::ChunkId::from_bytes(&[]).0,
+                payload: Some(Vec::new()),
+            });
+        Ok(order)
+    }
+
     fn project_through(&self, order: u64) -> Result<u64> {
         let target = order.min(self.last_order());
         Ok(self
