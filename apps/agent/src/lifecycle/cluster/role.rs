@@ -447,7 +447,7 @@ mod tests {
             heartbeat_wake: ShutdownSignal::new(),
             rebalance_throttle_mbps: Arc::new(AtomicU32::new(0)),
             slab_fabric: f_fabric,
-            local_shards: f_local,
+            local_shards: f_local as Arc<dyn replication::ShardTransport>,
         })?;
 
         // Even though `stale` advanced order 0 -> 1, `leader` has pruned past 1 so

@@ -127,10 +127,19 @@ impl DeltaOverlayManager {
         wal_dir: Option<&Path>,
     ) -> Result<Self> {
         let (control_path, is_image, group_id) = group.control_device_info();
-        let (mut wal, recovered) =
-            OverlayWal::open_and_replay(control_path, is_image, group_id, wal_dir)?;
+        let container = group.block_container();
+        let (mut wal, recovered) = OverlayWal::open_and_replay(
+            control_path,
+            is_image,
+            group_id,
+            wal_dir,
+            container.as_ref(),
+        )?;
         let wal_enabled = wal.is_enabled();
-        let threshold = default_flush_threshold_bytes(limits);
+        let mut threshold = default_flush_threshold_bytes(limits);
+        if let Some(ring_cap) = wal.ring_capacity() {
+            threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
+        }
         let bg_flush = Arc::new(bg_flush::BgFlusher::new());
         let mut charged = 0usize;
         if !recovered.is_empty() {

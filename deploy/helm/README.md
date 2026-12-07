@@ -20,7 +20,7 @@ Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate names
 
 ## 2. Storage Retention, Approval PVC, and Elastic Memory Sizing
 
-- **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a retained main data PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) alongside a separate Filesystem **approval PVC** (`<fullname>-approval`) mounted at `/var/lib/gamja/approval`. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
+- **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions (set `storage.legacyApprovalPvc: true` or `storage.existingApprovalClaim` only if you want the legacy sidecar Filesystem **approval PVC** mounted at `/var/lib/gamja/approval`). For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
 - **Cgroup elastic memory sizing**: `agent.limits` defaults to `{}`, omitting `[limits]` from the rendered `agent.toml`. `gamja-agent` reads the Pod's cgroup `memory.max` and automatically sizes the Store budget (65% of effective limit, 20 MiB floor) and ~60% elastic S3-FIFO page cache.
 - **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly.
 

@@ -156,8 +156,9 @@ fn write_parts<'a>(
 
         let mut pending = &mut batch[..count];
         while !pending.is_empty() {
+            let phys_at = file.translate_range(at, bytes)?;
             let written = file.queued(IoOp::Write, bytes, || {
-                rustix::io::pwritev(&**file, pending, at).map_err(io::Error::from)
+                rustix::io::pwritev(&**file, pending, phys_at).map_err(io::Error::from)
             });
             match written {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),

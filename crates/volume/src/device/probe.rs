@@ -61,6 +61,14 @@ pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
     }
     let mut page = AlignedPage::zeroed();
     io::read(&file, 0, page.as_mut_slice())?;
+    if let Ok(sb) = crate::block_container::BlockSuperblock::decode(&*page) {
+        let mut inner = AlignedPage::zeroed();
+        io::read(&file, sb.btree_region.offset, inner.as_mut_slice())?;
+        if let Ok(header) = DeviceHeader::decode(&inner) {
+            return Ok(DeviceProbe::Header(header));
+        }
+        return Ok(DeviceProbe::Nonblank);
+    }
     if let Ok(header) = DeviceHeader::decode(&page) {
         return Ok(DeviceProbe::Header(header));
     }

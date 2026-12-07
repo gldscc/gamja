@@ -14,7 +14,7 @@ use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
 use pool::approval::{Owner, Runtime};
 use replication::{
-    Clock, LocalTransport, OrphanShardGc, QuorumCoordinator, ReplicaApplier, SelfHealer, SlabFabric,
+    Clock, OrphanShardGc, QuorumCoordinator, ReplicaApplier, SelfHealer, ShardTransport, SlabFabric,
 };
 use std::{
     sync::{Arc, atomic::AtomicU32},
@@ -55,7 +55,7 @@ pub(super) struct ReplicationEngines {
     pub(super) runtime: Arc<Runtime>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) slab_fabric: Arc<SlabFabric>,
-    pub(super) local_shards: Arc<LocalTransport>,
+    pub(super) local_shards: Arc<dyn ShardTransport>,
     pub(super) applier: Arc<ReplicaApplier>,
 }
 
@@ -108,7 +108,7 @@ pub struct ReplicationOpenParams<'a> {
     pub heartbeat_wake: ShutdownSignal,
     pub rebalance_throttle_mbps: Arc<AtomicU32>,
     pub slab_fabric: Arc<SlabFabric>,
-    pub local_shards: Arc<LocalTransport>,
+    pub local_shards: Arc<dyn ShardTransport>,
 }
 
 impl ReplicationCluster {
@@ -179,7 +179,7 @@ impl ReplicationCluster {
         &self.engines.slab_fabric
     }
 
-    pub fn local_transport(&self) -> &Arc<LocalTransport> {
+    pub fn local_transport(&self) -> &Arc<dyn ShardTransport> {
         &self.engines.local_shards
     }
 }

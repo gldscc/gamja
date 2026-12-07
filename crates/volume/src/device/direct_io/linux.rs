@@ -160,6 +160,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         buf,
                         link,
                     } => {
+                        let phys = file.translate_range(*offset, buf.len())?;
                         let len = u32::try_from(buf.len()).map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
@@ -168,7 +169,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         })?;
                         (
                             opcode::Read::new(types::Fd(file.as_raw_fd()), buf.as_mut_ptr(), len)
-                                .offset(*offset)
+                                .offset(phys)
                                 .build(),
                             *link,
                         )
@@ -179,6 +180,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         buf,
                         link,
                     } => {
+                        let phys = file.translate_range(*offset, buf.len())?;
                         let len = u32::try_from(buf.len()).map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
@@ -187,7 +189,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         })?;
                         (
                             opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
-                                .offset(*offset)
+                                .offset(phys)
                                 .build(),
                             *link,
                         )
@@ -278,6 +280,7 @@ pub(super) fn read_at(file: &IoFile, offset: u64, output: &mut [u8]) -> io::Resu
         return Ok(0);
     }
     let max_len = output.len().min(file.max_transfer());
+    file.check_window(offset, max_len)?;
     if is_aligned_range(offset, max_len) && is_aligned_ptr(output.as_ptr()) {
         let mut ops = [DirectOp::Read {
             file,
@@ -339,6 +342,7 @@ pub(super) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<u
         return Ok(0);
     }
     let max_len = input.len().min(file.max_transfer());
+    file.check_window(offset, max_len)?;
     if is_aligned_range(offset, max_len) && is_aligned_ptr(input.as_ptr()) {
         let mut ops = [DirectOp::Write {
             file,

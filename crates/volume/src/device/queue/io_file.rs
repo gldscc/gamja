@@ -27,12 +27,21 @@ fn domain(dev: Option<u64>) -> IoDomain {
         .unwrap_or(IoDomain::Unknown)
 }
 
+struct UnlockOnDrop(Arc<File>);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Persistent handle with optional shared queue admission. Activation is visible to cached clones.
 pub(crate) struct IoFile {
-    file: File,
+    file: Arc<File>,
     pub(super) queue: Arc<DeviceQueue>,
     restrict_members: bool,
-    locked: bool,
+    lock_guard: Option<Arc<UnlockOnDrop>>,
+    window: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
     backing_id: Option<u64>,
 }
@@ -62,10 +71,11 @@ impl IoFile {
         #[cfg(not(target_os = "linux"))]
         let queue = DeviceQueue::for_domain(IoDomain::Unknown);
         Self {
-            file,
+            file: Arc::new(file),
             queue,
             restrict_members: false,
-            locked: false,
+            lock_guard: None,
+            window: None,
             #[cfg(target_os = "linux")]
             backing_id,
         }
@@ -100,17 +110,66 @@ impl IoFile {
         #[cfg(not(target_os = "linux"))]
         let queue = directory.queue.clone();
         Ok(Self {
-            file,
+            file: Arc::new(file),
             queue,
             restrict_members: directory.restrict_members,
-            locked: false,
+            lock_guard: None,
+            window: None,
             #[cfg(target_os = "linux")]
             backing_id,
         })
     }
 
+    pub(crate) fn with_window(&self, base_offset: u64, window_len: u64) -> Result<Self> {
+        if window_len == 0 || base_offset.checked_add(window_len).is_none() {
+            return Err(crate::Error::InvalidArgument(
+                "IoFile window bounds must be non-empty and not overflow".into(),
+            ));
+        }
+        Ok(Self {
+            file: Arc::clone(&self.file),
+            queue: Arc::clone(&self.queue),
+            restrict_members: self.restrict_members,
+            lock_guard: self.lock_guard.clone(),
+            window: Some((base_offset, window_len)),
+            #[cfg(target_os = "linux")]
+            backing_id: self.backing_id,
+        })
+    }
+
+    pub(crate) fn window(&self) -> Option<(u64, u64)> {
+        self.window
+    }
+
+    pub(crate) fn check_window(&self, offset: u64, len: usize) -> io::Result<()> {
+        let Some((_, window_len)) = self.window else {
+            return Ok(());
+        };
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "window offset overflow"))?;
+        if end > window_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "I/O range exceeds IoFile window",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn translate_range(&self, offset: u64, len: usize) -> io::Result<u64> {
+        self.check_window(offset, len)?;
+        let Some((base, _)) = self.window else {
+            return Ok(offset);
+        };
+        base.checked_add(offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "physical offset overflow"))
+    }
+
     pub(crate) fn mark_locked(&mut self) {
-        self.locked = true;
+        if self.lock_guard.is_none() {
+            self.lock_guard = Some(Arc::new(UnlockOnDrop(Arc::clone(&self.file))));
+        }
     }
 
     pub(crate) fn restricts_members(&self) -> bool {
@@ -180,6 +239,7 @@ impl IoFile {
     #[cfg(unix)]
     pub fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
         let len = bytes.len().min(self.max_transfer());
+        self.check_window(offset, len)?;
         self.queued(IoOp::Read, len, || {
             crate::device::direct_io::read_at(self, offset, &mut bytes[..len])
         })
@@ -188,6 +248,7 @@ impl IoFile {
     #[cfg(unix)]
     pub fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
         let len = bytes.len().min(self.max_transfer());
+        self.check_window(offset, len)?;
         self.queued(IoOp::Write, len, || {
             crate::device::direct_io::write_at(self, offset, &bytes[..len])
         })
@@ -195,6 +256,7 @@ impl IoFile {
 
     #[cfg(unix)]
     pub fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+        self.check_window(offset, bytes.len())?;
         while !bytes.is_empty() {
             match self.read_at(bytes, offset) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -213,6 +275,7 @@ impl IoFile {
 
     #[cfg(unix)]
     pub fn write_all_at(&self, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+        self.check_window(offset, bytes.len())?;
         while !bytes.is_empty() {
             match self.write_at(bytes, offset) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -254,13 +317,5 @@ impl Deref for IoFile {
 
     fn deref(&self) -> &File {
         &self.file
-    }
-}
-
-impl Drop for IoFile {
-    fn drop(&mut self) {
-        if self.locked {
-            let _ = self.file.unlock();
-        }
     }
 }

@@ -167,8 +167,12 @@ impl AgentNode {
         &self.data.slab_plane.fabric
     }
 
-    pub fn local_transport(&self) -> &Arc<replication::LocalTransport> {
+    pub fn local_transport(&self) -> Option<&Arc<replication::LocalTransport>> {
         self.data.slab_plane.local_transport()
+    }
+
+    pub fn local_backend(&self) -> &Arc<super::LocalSlabBackend> {
+        self.data.slab_plane.local_backend()
     }
 
     pub fn pool_runtime(&self) -> Option<Arc<pool::approval::Runtime>> {
@@ -310,19 +314,56 @@ impl AgentNode {
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
     pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
         if let Some(router) = self.data.microstore.load().as_ref() {
-            return router.add_disk(disk);
+            let ids = router.add_disk(disk)?;
+            let shards = router.shards();
+            for &id in &ids {
+                if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
+                    self.data.slab_plane.register_local_disk(shard);
+                }
+            }
+            return Ok(ids);
         }
         let _init = self.data.microstore_init.lock();
         if let Some(router) = self.data.microstore.load().as_ref() {
-            return router.add_disk(disk);
+            let ids = router.add_disk(disk)?;
+            let shards = router.shards();
+            for &id in &ids {
+                if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
+                    self.data.slab_plane.register_local_disk(shard);
+                }
+            }
+            return Ok(ids);
         }
-        let router = Arc::new(MicroStoreRouter::open(
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
             self.data.microstore_config.clone(),
             vec![disk],
+            pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY,
+            Some(Arc::clone(&self.data.slab_plane.fabric)),
         )?);
+        self.data.slab_plane.attach_microstore_router(&router);
+        for shard in router.shards().iter() {
+            self.data.slab_plane.register_local_disk(shard);
+        }
         let ids = router.shards().iter().map(|s| s.shard_id).collect();
         self.data.microstore.store(Some(router));
         Ok(ids)
+    }
+
+    /// Fence all local shards on `disk_id` in both `MicroStoreRouter` and `SlabPlane` without
+    /// impacting sibling disks on this node.
+    pub fn fence_microstore_disk(
+        &self,
+        disk_id: &str,
+        reason: &str,
+    ) -> Result<Vec<contracts::replication::ReplicaId>> {
+        let Some(router) = self.data.microstore.load().as_ref().map(Arc::clone) else {
+            return Err(Error::Conflict("micro-store router is not active".into()));
+        };
+        let fenced = router.fence_disk(disk_id, reason);
+        for &rep in &fenced {
+            self.data.slab_plane.fence_local_disk(rep, reason);
+        }
+        Ok(fenced)
     }
 
     /// Execute one bounded `P2` idle bit-rot scrub pass across local extents and Tier 2 stripes.

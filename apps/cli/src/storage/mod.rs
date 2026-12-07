@@ -19,7 +19,7 @@ use volume::Limits;
 
 pub(super) const USAGE: &str = "Usage:
   gamja storage create-image <NEW-image> <capacity-bytes> [--approval-directory <DIR>]
-  gamja storage format-device <Linux-block-device> --approval-directory <DIR> --destroy-existing-data [--require-blank-device]
+  gamja storage format-device <Linux-block-device> [--approval-directory <DIR>] --destroy-existing-data [--require-blank-device]
   gamja storage inspect-devices <config.toml>
   gamja storage inspect-stripes <config.toml>
   gamja storage info <config.toml>

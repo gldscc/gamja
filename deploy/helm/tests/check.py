@@ -249,18 +249,16 @@ def main():
     run(["helm", "lint", "--strict", str(HELM_CHART)])
     ctrl_rejections = check_controller_chart(bin_dir)
 
-    # 1. Default MSA release: raw Block + approval PVC + Pod cgroup auto-sizing + agent/console/gw-s3
+    # 1. Default MSA release: self-contained raw Block (single PVC) + Pod cgroup auto-sizing + agent/console/gw-s3
     default = render()
     agent_cfg = check_agent_pod_security(default)
     assert "limits" not in agent_cfg, "default agent.limits: {} must omit [limits] for Pod cgroup auto-sizing"
     assert agent_cfg["devices"] == ["/dev/gamja0"]
-    assert agent_cfg["approval_directory"] == "/var/lib/gamja/approval"
+    assert "approval_directory" not in agent_cfg, "default raw Block must omit approval_directory"
     claims = {doc["metadata"]["name"]: doc for doc in all_of(default, "PersistentVolumeClaim")}
-    assert set(claims) == {"test-gamja-data", "test-gamja-approval"}
+    assert set(claims) == {"test-gamja-data"}
     assert claims["test-gamja-data"]["spec"]["volumeMode"] == "Block"
     assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert claims["test-gamja-approval"]["spec"]["volumeMode"] == "Filesystem"
-    assert claims["test-gamja-approval"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     # Verify stateless Deployments exist and run non-root 10001
     for comp in ("console", "gw-s3"):
         dep = one(default, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
@@ -285,11 +283,11 @@ def main():
     assert direct_s3["bootstrap"]["agent_addr"] == "test-gamja-agent:7000"
     validate_all_msa_configs(bin_dir, direct)
 
-    # 4. 3-node HA agents with template VCTs
+    # 4. 3-node HA agents with template VCTs (self-contained single data VCT)
     ha_agents = render({"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "storageClass": "fast-block"}})
     sts_ha = one(ha_agents, "StatefulSet", suffix="-agent")["spec"]
     assert sts_ha["replicas"] == 3
-    assert len(sts_ha["volumeClaimTemplates"]) == 2  # data + approval VCTs
+    assert len(sts_ha["volumeClaimTemplates"]) == 1  # single self-contained data VCT
     validate_all_msa_configs(bin_dir, ha_agents)
 
     # 5. Additional + candidate raw devices + expectedPoolId
@@ -306,6 +304,7 @@ def main():
     assert mem_cfg["devices"] == ["/dev/gamja0", "/dev/gamja1"]
     assert mem_cfg["join_candidates"] == ["/dev/gamja-spare"]
     assert mem_cfg["expected_pool_id"] == "ab" * 16
+    assert mem_cfg["approval_directory"] == "/var/lib/gamja/approval"
     assert not all_of(members, "PersistentVolumeClaim")
     validate_all_msa_configs(bin_dir, members)
 
@@ -403,6 +402,20 @@ def main():
     job_blk = one(fmt_block, "Job")["spec"]["template"]["spec"]["containers"][0]
     assert job_blk["command"] == ["/usr/local/bin/gamja"]
     assert job_blk["args"] == [
+        "storage", "format-device", "/dev/gamja0",
+        "--destroy-existing-data", "--require-blank-device",
+    ]
+
+    legacy_block = render({
+        "daemon": {"enabled": False},
+        "storage": {"legacyApprovalPvc": True},
+        "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "init01leg"},
+    })
+    assert "test-gamja-approval" in {
+        doc["metadata"]["name"] for doc in all_of(legacy_block, "PersistentVolumeClaim")
+    }
+    legacy_job = one(legacy_block, "Job")["spec"]["template"]["spec"]["containers"][0]
+    assert legacy_job["args"] == [
         "storage", "format-device", "/dev/gamja0",
         "--approval-directory", "/var/lib/gamja/approval",
         "--destroy-existing-data", "--require-blank-device",

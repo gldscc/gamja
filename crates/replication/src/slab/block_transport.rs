@@ -1,0 +1,420 @@
+//! Zero-sidecar [`ShardTransport`] backed by Region 4 [`BlockSlabRegion`] across local raw-block disks.
+#![forbid(unsafe_code)]
+
+use super::{
+    format::{SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation},
+    transport::{LocalSlabShard, ShardAppendItem, ShardTransport},
+};
+use arc_swap::ArcSwap;
+use contracts::{replication::ReplicaId, slab::SlabId};
+use model::{Error, ErrorKind, Result};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use volume::block_container::{BlockSlabAppendItem, BlockSlabRegion};
+
+/// Callback invoked once when a registered local disk transitions into the fenced state.
+pub type DiskFencedHook = Arc<dyn Fn(ReplicaId, &str) + Send + Sync>;
+
+/// Per-disk handle managed by [`BlockTransport`].
+pub struct BlockDiskEntry {
+    pub replica: ReplicaId,
+    pub slab_region: Arc<BlockSlabRegion>,
+    pub disk_id: String,
+    fenced: AtomicBool,
+    fence_reason: Mutex<Option<String>>,
+    inject_eio: AtomicBool,
+}
+
+impl BlockDiskEntry {
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    pub fn fence_reason(&self) -> Option<String> {
+        self.fence_reason.lock().clone()
+    }
+}
+
+/// Multi-disk local [`ShardTransport`] storing shard segments directly in Region 4 `BlockSlabRegion`s.
+#[derive(Default)]
+pub struct BlockTransport {
+    disks: ArcSwap<HashMap<ReplicaId, Arc<BlockDiskEntry>>>,
+    on_disk_fenced: Option<DiskFencedHook>,
+}
+
+impl BlockTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_on_disk_fenced(on_disk_fenced: DiskFencedHook) -> Self {
+        Self {
+            disks: ArcSwap::from_pointee(HashMap::new()),
+            on_disk_fenced: Some(on_disk_fenced),
+        }
+    }
+
+    pub fn register_disk(
+        &self,
+        replica: ReplicaId,
+        slab_region: Arc<BlockSlabRegion>,
+        disk_id: impl Into<String>,
+    ) {
+        let entry = Arc::new(BlockDiskEntry {
+            replica,
+            slab_region,
+            disk_id: disk_id.into(),
+            fenced: AtomicBool::new(false),
+            fence_reason: Mutex::new(None),
+            inject_eio: AtomicBool::new(false),
+        });
+        let current = self.disks.load();
+        let mut next = (**current).clone();
+        next.insert(replica, entry);
+        self.disks.store(Arc::new(next));
+    }
+
+    pub fn owns_replica(&self, replica: ReplicaId) -> bool {
+        self.disks.load().contains_key(&replica)
+    }
+
+    pub fn fence_disk(&self, replica: ReplicaId, reason: &str) -> bool {
+        let disks = self.disks.load();
+        let Some(entry) = disks.get(&replica) else {
+            return false;
+        };
+        if entry.fenced.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        *entry.fence_reason.lock() = Some(reason.to_owned());
+        if let Some(cb) = &self.on_disk_fenced {
+            cb(replica, reason);
+        }
+        true
+    }
+
+    pub fn is_disk_fenced(&self, replica: ReplicaId) -> bool {
+        self.disks
+            .load()
+            .get(&replica)
+            .is_some_and(|e| e.is_fenced())
+    }
+
+    pub fn disk_fence_reason(&self, replica: ReplicaId) -> Option<String> {
+        self.disks
+            .load()
+            .get(&replica)
+            .and_then(|e| e.fence_reason())
+    }
+
+    /// Deterministic test hook: subsequent I/O to `replica` fails with `EIO` and fences only `replica`.
+    pub fn inject_disk_eio(&self, replica: ReplicaId) {
+        if let Some(entry) = self.disks.load().get(&replica) {
+            entry.inject_eio.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
+        let disks = self.disks.load();
+        let mut out = Vec::new();
+        for (&replica, entry) in disks.iter() {
+            if entry.is_fenced() {
+                continue;
+            }
+            for (slab_id, shard_index, meta) in entry.slab_region.list_shards() {
+                out.push(LocalSlabShard {
+                    replica,
+                    slab_id: SlabId(slab_id),
+                    shard_index,
+                    path: PathBuf::from(format!(
+                        "block://{}/{slab_id:016x}-{shard_index:02x}",
+                        entry.disk_id
+                    )),
+                    size_bytes: meta.written_bytes,
+                    modified_ms: meta.modified_ms,
+                });
+            }
+        }
+        out.sort_unstable_by_key(|s| (s.replica, s.slab_id, s.shard_index));
+        Ok(out)
+    }
+
+    pub fn read_local_segment_header(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<SegmentHeader> {
+        let entry = self.healthy_entry(replica)?;
+        let len_buf = self.run_disk_op(&entry, || {
+            entry
+                .slab_region
+                .read_slot_bytes(slab_id.0, shard_index, 0, 4)
+        })?;
+        let seg_len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+        if seg_len == 0 || seg_len > 4096 {
+            let err = Error::Corruption("invalid block slab segment header length".into());
+            self.fence_disk(replica, &err.to_string());
+            return Err(err);
+        }
+        let seg_buf = self.run_disk_op(&entry, || {
+            entry
+                .slab_region
+                .read_slot_bytes(slab_id.0, shard_index, 4, seg_len)
+        })?;
+        SegmentHeader::decode(&seg_buf).inspect_err(|err| {
+            self.maybe_fence(replica, err);
+        })
+    }
+
+    fn healthy_entry(&self, replica: ReplicaId) -> Result<Arc<BlockDiskEntry>> {
+        let entry = self
+            .disks
+            .load()
+            .get(&replica)
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        if entry.is_fenced() {
+            return Err(Error::Conflict(
+                format!("local disk {} is fenced", entry.disk_id).into(),
+            ));
+        }
+        if entry.inject_eio.load(Ordering::Acquire) {
+            let msg = format!("injected EIO on local disk {}", entry.disk_id);
+            self.fence_disk(replica, &msg);
+            return Err(Error::Io(std::io::Error::from_raw_os_error(5)));
+        }
+        Ok(entry)
+    }
+
+    fn run_disk_op<T>(&self, entry: &BlockDiskEntry, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        match op() {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                self.maybe_fence(entry.replica, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn maybe_fence(&self, replica: ReplicaId, err: &Error) {
+        if matches!(err.kind(), ErrorKind::Io | ErrorKind::Corruption) {
+            self.fence_disk(replica, &err.to_string());
+        }
+    }
+}
+
+impl ShardTransport for BlockTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let entry = self.healthy_entry(replica)?;
+        self.run_disk_op(&entry, || {
+            entry.slab_region.append_stripe(
+                slab_id.0,
+                shard_index,
+                segment_header,
+                stripe_header,
+                data,
+            )
+        })
+    }
+
+    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+        let mut grouped: BTreeMap<ReplicaId, Vec<(usize, &ShardAppendItem<'_>)>> = BTreeMap::new();
+        for (idx, item) in items.iter().enumerate() {
+            grouped.entry(item.replica).or_default().push((idx, item));
+        }
+        let mut offsets = vec![0u64; items.len()];
+        for (replica, group) in grouped {
+            let entry = self.healthy_entry(replica)?;
+            let batch_items: Vec<BlockSlabAppendItem<'_>> = group
+                .iter()
+                .map(|(_, item)| BlockSlabAppendItem {
+                    slab_id: item.slab_id.0,
+                    shard_index: item.shard_index,
+                    segment_header: item.segment_header,
+                    stripe_header: item.stripe_header,
+                    data: item.data,
+                })
+                .collect();
+            let group_offsets =
+                self.run_disk_op(&entry, || entry.slab_region.append_batch(&batch_items))?;
+            for ((orig_idx, _), off) in group.into_iter().zip(group_offsets) {
+                offsets[orig_idx] = off;
+            }
+        }
+        Ok(offsets)
+    }
+
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let entry = self.healthy_entry(replica)?;
+        self.run_disk_op(&entry, || {
+            entry
+                .slab_region
+                .read_range(slab_id.0, shard_index, offset, len)
+        })
+    }
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let entry = self.healthy_entry(replica)?;
+        self.run_disk_op(&entry, || {
+            entry
+                .slab_region
+                .repair_range(slab_id.0, shard_index, offset, data)
+        })
+    }
+
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        let entry = self.healthy_entry(replica)?;
+        self.run_disk_op(&entry, || {
+            entry.slab_region.delete_shard(slab_id.0, shard_index)
+        })
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        let entry = self.healthy_entry(replica)?;
+        let mut shards: Vec<(u8, u64)> = entry
+            .slab_region
+            .list_shards()
+            .into_iter()
+            .filter_map(|(sid, idx, meta)| (sid == slab_id.0).then_some((idx, meta.written_bytes)))
+            .collect();
+        if shards.is_empty() {
+            return Ok(None);
+        }
+        shards.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut location = None;
+        let mut stripes = Vec::new();
+        for (shard_idx, written_bytes) in shards {
+            let Some(seg_buf) =
+                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, 0, written_bytes)?
+            else {
+                continue;
+            };
+            let Ok(seg_hdr) = SegmentHeader::decode(&seg_buf) else {
+                continue;
+            };
+            if seg_hdr.slab_id != slab_id || seg_hdr.shard_index != shard_idx {
+                continue;
+            }
+            if location.is_none() {
+                location = Some(seg_hdr.location);
+            }
+            let mut pos = 4 + (seg_buf.len() as u64);
+            while let Some(frame_buf) =
+                self.read_len_prefixed_slot(&entry, slab_id, shard_idx, pos, written_bytes)?
+            {
+                let Ok(frame) = SlabShardStripeFrame::decode(&frame_buf) else {
+                    break;
+                };
+                let data_offset = pos + 4 + (frame_buf.len() as u64);
+                let next_pos = data_offset.saturating_add(u64::from(frame.header.shard_bytes));
+                if next_pos > written_bytes {
+                    break;
+                }
+                stripes.push(SlabShardStripeLocation {
+                    shard_index: shard_idx,
+                    disk_offset: data_offset,
+                    frame,
+                });
+                pos = next_pos;
+            }
+        }
+        let Some(loc) = location else {
+            return Ok(None);
+        };
+        Ok(Some(SlabDescribePayload {
+            location: loc,
+            stripes,
+        }))
+    }
+
+    fn is_healthy(&self, replica: ReplicaId) -> bool {
+        self.disks
+            .load()
+            .get(&replica)
+            .is_some_and(|e| !e.is_fenced())
+    }
+
+    fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
+        Self::list_local_shards(self)
+    }
+
+    fn read_local_segment_header(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<SegmentHeader> {
+        Self::read_local_segment_header(self, replica, slab_id, shard_index)
+    }
+}
+
+impl BlockTransport {
+    fn read_len_prefixed_slot(
+        &self,
+        entry: &BlockDiskEntry,
+        slab_id: SlabId,
+        shard_idx: u8,
+        pos: u64,
+        written_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if pos + 4 > written_bytes {
+            return Ok(None);
+        }
+        let len_buf = match self.run_disk_op(entry, || {
+            entry
+                .slab_region
+                .read_slot_bytes(slab_id.0, shard_idx, pos, 4)
+        }) {
+            Ok(b) => b,
+            Err(Error::NotFound) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+        if len == 0 || len > 4096 || pos + 4 + (len as u64) > written_bytes {
+            return Ok(None);
+        }
+        match self.run_disk_op(entry, || {
+            entry
+                .slab_region
+                .read_slot_bytes(slab_id.0, shard_idx, pos + 4, len)
+        }) {
+            Ok(b) => Ok(Some(b)),
+            Err(Error::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}

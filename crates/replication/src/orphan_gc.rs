@@ -18,7 +18,7 @@
 
 use super::{
     OrphanReason, PendingShardDelete, ReplState,
-    slab::{LocalSlabShard, LocalTransport, ShardTransport, SlabFabric},
+    slab::{LocalSlabShard, ShardTransport, SlabFabric},
     state::MAX_PENDING_DELETE_SCAN_LIMIT,
 };
 use contracts::{
@@ -325,7 +325,7 @@ impl OrphanShardGc {
     ///   `config.grace_window_ms` (`now_ms >= modified_ms + grace_window_ms`).
     pub fn reverse_scrub_local(
         &self,
-        local: &LocalTransport,
+        local: &dyn ShardTransport,
         fabric: &SlabFabric,
         now_ms: u64,
     ) -> Result<ReverseScrubReport> {

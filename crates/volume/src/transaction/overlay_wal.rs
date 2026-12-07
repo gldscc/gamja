@@ -5,18 +5,20 @@ use std::{
     fs::File,
     io::{IoSlice, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use model::binary::{
     ByteCursor, Magic, checked_u32_len,
-    frame::{self, FrameScanStep, TailPolicy},
-    read_bytes, read_u32_le, read_u64_le,
+    frame::{self, FrameScanStep},
+    read_u32_le, read_u64_le,
 };
 use model::crypto::ct_eq;
 
-use super::delta_overlay::KvOp;
+use super::{delta_overlay::KvOp, overlay_wal_ring};
 use crate::{
     Error, PAGE_BYTES, Result,
+    block_container::{BlockContainer, RingLane, RingWal},
     device::{AlignedBuf, AlignedPage, IoFile, direct_io},
     tree,
 };
@@ -53,6 +55,9 @@ pub(super) type OverlayEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 pub(super) struct OverlayWal {
     path: Option<PathBuf>,
     file: Option<IoFile>,
+    ring: Option<Arc<RingWal>>,
+    ring_last_seq: u64,
+    ring_buf: Vec<u8>,
     group_id: [u8; 16],
     checkpoint_seq: u64,
     next_seq: u64,
@@ -87,7 +92,18 @@ impl OverlayWal {
     }
 
     pub(super) fn is_enabled(&self) -> bool {
-        self.path.is_some()
+        self.path.is_some() || self.ring.is_some()
+    }
+
+    pub(super) fn ring_capacity(&self) -> Option<u64> {
+        self.ring.as_ref().map(|r| r.data_capacity())
+    }
+
+    pub(super) fn needs_ring_flush(&self, body_len: usize) -> bool {
+        self.ring.as_ref().is_some_and(|ring| {
+            let padded = (64 + 4 + body_len).next_multiple_of(PAGE_BYTES) as u64;
+            ring.used_bytes().saturating_add(padded + PAGE_BYTES as u64) >= ring.data_capacity()
+        })
     }
 
     fn encode_header(group_id: [u8; 16], checkpoint_seq: u64) -> AlignedPage {
@@ -150,11 +166,41 @@ impl OverlayWal {
         is_image: bool,
         group_id: [u8; 16],
         wal_dir: Option<&Path>,
+        container: Option<&Arc<BlockContainer>>,
     ) -> Result<(Self, OverlayEntries)> {
+        if wal_dir.is_none()
+            && let Some(block) = container
+        {
+            let ring = Arc::clone(block.ring_wal(RingLane::OverlayWal));
+            let (recovered, ring_last_seq) = overlay_wal_ring::replay_ring(&ring)?;
+            return Ok((
+                Self {
+                    path: None,
+                    file: None,
+                    ring: Some(ring),
+                    ring_last_seq,
+                    ring_buf: Vec::new(),
+                    group_id,
+                    checkpoint_seq: 1,
+                    next_seq: 1,
+                    write_offset: PAGE_BYTES as u64,
+                    file_len: 0,
+                    frame_buf: None,
+                    #[cfg(test)]
+                    fail_next_checkpoint: false,
+                    #[cfg(test)]
+                    syncs: 0,
+                },
+                recovered,
+            ));
+        }
         let path = Self::resolve_wal_path(control_path, is_image, group_id, wal_dir)?;
         let mut wal = Self {
             path,
             file: None,
+            ring: None,
+            ring_last_seq: 0,
+            ring_buf: Vec::new(),
             group_id,
             checkpoint_seq: 1,
             next_seq: 1,
@@ -176,7 +222,7 @@ impl OverlayWal {
         is_image: bool,
         wal_dir: &Path,
     ) -> Result<OverlayEntries> {
-        if self.path.is_some() {
+        if self.is_enabled() {
             return Ok(BTreeMap::new());
         }
         self.path = Self::resolve_wal_path(control_path, is_image, self.group_id, Some(wal_dir))?;
@@ -217,8 +263,14 @@ impl OverlayWal {
         let mut expected_seq = 1u64;
         let mut body = Vec::new();
         while offset < len {
-            match scan_next_wal_frame(&file, offset, len, checkpoint_seq, expected_seq, &mut body)?
-            {
+            match overlay_wal_ring::scan_next_wal_frame(
+                &file,
+                offset,
+                len,
+                checkpoint_seq,
+                expected_seq,
+                &mut body,
+            )? {
                 FrameScanStep::TruncateTail { offset: trunc_at } => {
                     if trunc_at < len {
                         let mut probe = [0u8; 4];
@@ -336,6 +388,17 @@ impl OverlayWal {
             .map_err(|_| Error::InvalidArgument("overlay batch op count overflow".into()))?;
         let body_len_u32 = u32::try_from(body_len)
             .map_err(|_| Error::InvalidArgument("overlay batch byte length overflow".into()))?;
+        if let Some(ring) = &self.ring {
+            overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)?;
+            let seq = ring.append_frame(&self.ring_buf)?;
+            #[cfg(test)]
+            {
+                WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.syncs += 1;
+            }
+            self.ring_last_seq = seq;
+            return Ok(());
+        }
         let padded_len = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
 
         self.ensure_open()?;
@@ -446,6 +509,12 @@ impl OverlayWal {
         {
             self.frame_buf = None;
         }
+        if let Some(ring) = &self.ring {
+            if self.ring_last_seq > ring.checkpoint_seq() {
+                ring.checkpoint(self.ring_last_seq, None)?;
+            }
+            return Ok(());
+        }
         let Some(file) = self.file.as_ref() else {
             return Ok(());
         };
@@ -479,95 +548,7 @@ impl OverlayWal {
     }
 }
 
-fn scan_next_wal_frame(
-    file: &IoFile,
-    offset: u64,
-    len: u64,
-    checkpoint_seq: u64,
-    expected_seq: u64,
-    body: &mut Vec<u8>,
-) -> Result<FrameScanStep<usize>> {
-    if offset + FRAME_HEADER_BYTES as u64 > len {
-        return frame::on_tail(
-            TailPolicy::Truncate,
-            offset,
-            "truncated delta overlay WAL frame header",
-        );
-    }
-    let mut header_buf = [0u8; FRAME_HEADER_BYTES];
-    file.read_exact_at(&mut header_buf, offset)?;
-    if header_buf[0..4] == [0; 4] {
-        return frame::on_tail(
-            TailPolicy::Truncate,
-            offset,
-            "zeroed delta overlay WAL tail",
-        );
-    }
-    if &header_buf[0..4] != FRAME_MAGIC {
-        return Err(Error::Corruption(
-            "invalid delta overlay WAL frame magic".into(),
-        ));
-    }
-    let frame_ckpt = read_u64_le(&header_buf[4..12])?;
-    let frame_seq = read_u64_le(&header_buf[12..20])?;
-    let op_count = read_u32_le(&header_buf[20..24])? as usize;
-    let body_len = read_u32_le(&header_buf[24..28])? as usize;
-    let expected_digest: [u8; 32] = read_bytes(&header_buf[28..60])?;
-    if frame_ckpt < checkpoint_seq {
-        // Interrupted checkpoint truncate after header advance.
-        return frame::on_tail(
-            TailPolicy::Truncate,
-            PAGE_BYTES as u64,
-            "interrupted delta overlay WAL checkpoint",
-        );
-    }
-    if frame_ckpt != checkpoint_seq {
-        return Err(Error::Corruption(
-            "delta overlay WAL checkpoint epoch mismatch".into(),
-        ));
-    }
-    if frame_seq != expected_seq {
-        return Err(Error::Corruption(
-            "delta overlay WAL sequence mismatch".into(),
-        ));
-    }
-    if body_len > MAX_WAL_FRAME_BODY {
-        return Err(Error::Corruption(
-            "delta overlay WAL frame exceeds size limit".into(),
-        ));
-    }
-    let body_offset = offset + FRAME_HEADER_BYTES as u64;
-    let frame_end = body_offset + body_len as u64;
-    if frame_end > len {
-        // Torn un-acknowledged trailing frame: truncate cleanly to last valid frame.
-        return frame::on_tail(
-            TailPolicy::Truncate,
-            offset,
-            "truncated delta overlay WAL frame body",
-        );
-    }
-    body.resize(body_len, 0);
-    file.read_exact_at(body, body_offset)?;
-    if !frame::verify(&header_buf[0..28], body, &expected_digest) {
-        return frame::on_tail(
-            TailPolicy::Strict,
-            offset,
-            "delta overlay WAL frame checksum mismatch",
-        );
-    }
-    let padded = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
-    let next_offset = offset
-        .checked_add(padded as u64)
-        .ok_or_else(|| Error::ResourceExhausted("overlay WAL offset overflow".into()))?;
-    Ok(FrameScanStep::Frame {
-        header: op_count,
-        body_offset,
-        body_len,
-        next_offset,
-    })
-}
-
-fn decode_wal_ops(
+pub(super) fn decode_wal_ops(
     body: &[u8],
     op_count: usize,
     out: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,

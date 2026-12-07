@@ -31,53 +31,71 @@ impl Pool {
         let explicit_approval_dir = approval_dir
             .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
             .transpose()?;
-        Self::initialize(
+        Self::initialize_with_fabric(
             Group::create_image(path, capacity)?,
             explicit_approval_dir,
             limits,
+            None,
+        )
+    }
+
+    pub fn create_self_contained_image(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::initialize_with_fabric(
+            Group::create_self_contained_image(path, capacity)?,
+            None,
+            limits,
+            None,
         )
     }
 
     /// Destructive raw-device formatting is explicit; callers must obtain operator authorization.
     pub fn format_device(
         path: impl AsRef<Path>,
-        approval_dir: &Path,
+        approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<Self> {
-        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
-            approval_dir,
-            false,
-        )?);
-        Self::initialize(Group::format_raw(path)?, explicit_approval_dir, limits)
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
+            .transpose()?;
+        let group = match explicit_approval_dir {
+            Some(_) => Group::format_raw(path)?,
+            None => Group::format_self_contained_raw(path)?,
+        };
+        Self::initialize_with_fabric(group, explicit_approval_dir, limits, None)
     }
 
     pub fn format_device_if_blank(
         path: impl AsRef<Path>,
-        approval_dir: &Path,
+        approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<Self> {
-        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
-            approval_dir,
-            false,
-        )?);
-        Self::initialize(
-            Group::format_raw_if_blank(path)?,
-            explicit_approval_dir,
-            limits,
-        )
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
+            .transpose()?;
+        let group = match explicit_approval_dir {
+            Some(_) => Group::format_raw_if_blank(path)?,
+            None => Group::format_self_contained_raw_if_blank(path)?,
+        };
+        Self::initialize_with_fabric(group, explicit_approval_dir, limits, None)
     }
 
-    fn initialize(
+    pub(crate) fn initialize_with_fabric(
         group: Group,
         explicit_approval_dir: Option<PathBuf>,
         limits: Limits,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
-        let pool = Self::initialize_store(group, explicit_approval_dir, limits)?;
+        let pool = Self::initialize_store_with_slab(group, explicit_approval_dir, limits, fabric)?;
         let lanes = pool.bind_to_shared()?;
         drop(lanes);
         Ok(pool)
     }
 
+    #[cfg(test)]
     pub(crate) fn initialize_store(
         group: Group,
         explicit_approval_dir: Option<PathBuf>,
@@ -137,13 +155,22 @@ impl Pool {
         approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<Self> {
+        Self::open_with_approval_and_fabric(paths, approval_dir, limits, None)
+    }
+
+    pub fn open_with_approval_and_fabric(
+        paths: &[PathBuf],
+        approval_dir: Option<&Path>,
+        limits: Limits,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+    ) -> Result<Self> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
         if !Self::has_shared_binding_in(&store)? {
             return Err(Error::Conflict(
                 "Pool has no shared approval binding".into(),
             ));
         }
-        let pool = Self::from_open_store(store, approval_dir)?;
+        let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
         let instance = pool.shared_binding()?;
         let lanes = pool.open_settled_lanes(instance)?;
         drop(lanes);

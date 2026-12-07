@@ -3,8 +3,8 @@
 mod publish;
 
 use super::{
-    Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, SLOTS, Segments,
-    Shard, ZERO_PAGE, approval,
+    Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, SLOTS, Shard,
+    ZERO_PAGE, approval,
     format::{Cursor, HEADER, Identity},
 };
 use crate::{
@@ -105,7 +105,7 @@ impl Shard {
         cursor.sequence.checked_add(1).ok_or_else(|| {
             Error::ResourceExhausted("shard publication sequence exhausted".into())
         })?;
-        let offset = Segments::position(cursor.tail, bytes)?;
+        let offset = self.io.segments.next_position(cursor.tail, bytes)?;
         let padded = bytes
             .checked_next_multiple_of(HEADER)
             .ok_or_else(|| Error::ResourceExhausted("shard payload capacity exhausted".into()))?;
@@ -122,7 +122,7 @@ impl Shard {
                 return Ok(None);
             }
             let segment = self.io.segments.append_file(offset)?;
-            let at = offset % crate::SEGMENT_BYTES;
+            let at = self.io.segments.file_offset(offset);
             let pad = (padded - bytes) as usize;
             frames::write(
                 &segment,
@@ -212,7 +212,7 @@ impl Shard {
         let mut running_tail = cursor.tail;
         for idx in 0..count {
             let bytes = sizes[idx];
-            let offset = Segments::position(running_tail, bytes)?;
+            let offset = self.io.segments.next_position(running_tail, bytes)?;
             let padded = bytes.checked_next_multiple_of(HEADER).ok_or_else(|| {
                 Error::ResourceExhausted("shard payload capacity exhausted".into())
             })?;
@@ -248,10 +248,12 @@ impl Shard {
             non_empty_len,
         };
         let single_segment = non_empty_len > 0 && {
-            let first_seg = planned[non_empty[0]].0 / crate::SEGMENT_BYTES;
-            non_empty[1..non_empty_len]
-                .iter()
-                .all(|&idx| planned[idx].0 / crate::SEGMENT_BYTES == first_seg)
+            let first_off = planned[non_empty[0]].0;
+            non_empty[1..non_empty_len].iter().all(|&idx| {
+                self.io
+                    .segments
+                    .same_backing_slice(first_off, planned[idx].0)
+            })
         };
         let fail_injected = {
             #[cfg(test)]

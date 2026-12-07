@@ -475,6 +475,22 @@ impl Store {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
         let mut state = self.ensure_epoch_lease(state, added_bytes)?;
 
+        let batch_wal_bytes = match &batch {
+            EpochBatch::Borrowed(ops) => ops
+                .iter()
+                .filter_map(|&op| overlay_wal::wal_op_bytes(op))
+                .sum(),
+            EpochBatch::Arena { wal_bytes, .. } => *wal_bytes,
+        };
+        if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
+            self.flush_overlay_state(&mut state)?;
+            let needed = state
+                .charged()
+                .checked_add(added_bytes)
+                .ok_or_else(crate::budget::exhausted)?;
+            state.lease.resize(needed)?;
+        }
+
         let wal_res = match &batch {
             EpochBatch::Borrowed(ops) => state.wal.append_batch(ops),
             EpochBatch::Arena { batch, wal_bytes } => {

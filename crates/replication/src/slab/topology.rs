@@ -174,7 +174,7 @@ pub fn plan_placement_with_policy(
     let total_shards = profile.total_shards();
     let write_quorum = profile.write_quorum(fault_tolerance);
 
-    let shard_0 = pick_primary_shard_0(&eligible_targets, primary_hint, policy)?;
+    let shard_0 = pick_primary_shard_0(slab_id, &eligible_targets, primary_hint, policy)?;
     let mut chosen: Vec<ReplicaTarget> = Vec::with_capacity(total_shards);
     chosen.push(shard_0.clone());
 
@@ -311,28 +311,48 @@ fn policy_for_clustermap(policy: &PlacementPolicy) -> PlacementPolicy {
 }
 
 fn pick_primary_shard_0<'a>(
+    slab_id: SlabId,
     healthy: &[&'a ReplicaTarget],
     primary_hint: Option<ReplicaId>,
     policy: &PlacementPolicy,
 ) -> Result<&'a ReplicaTarget> {
-    if let Some(hint) = primary_hint
+    let prefer_tier = policy.preferred_labels.contains_key("media_class");
+    let best = if let Some(hint) = primary_hint
         && let Some(&target) = healthy.iter().find(|t| t.replica == hint)
     {
-        return Ok(target);
-    }
-    let prefer_tier = policy.preferred_labels.contains_key("media_class");
-    healthy
+        target
+    } else {
+        healthy
+            .iter()
+            .copied()
+            .max_by(|a, b| {
+                let a_tier = usize::from(prefer_tier && a.tier_role == policy.target_tier);
+                let b_tier = usize::from(prefer_tier && b.tier_role == policy.target_tier);
+                a_tier
+                    .cmp(&b_tier)
+                    .then_with(|| a.primary_affinity.cmp(&b.primary_affinity))
+                    .then_with(|| b.replica.cmp(&a.replica))
+            })
+            .ok_or_else(|| {
+                Error::ResourceExhausted("no healthy primary target for Shard 0".into())
+            })?
+    };
+    let best_tier = prefer_tier && best.tier_role == policy.target_tier;
+    let mut node_disks: Vec<&'a ReplicaTarget> = healthy
         .iter()
         .copied()
-        .max_by(|a, b| {
-            let a_tier = usize::from(prefer_tier && a.tier_role == policy.target_tier);
-            let b_tier = usize::from(prefer_tier && b.tier_role == policy.target_tier);
-            a_tier
-                .cmp(&b_tier)
-                .then_with(|| a.primary_affinity.cmp(&b.primary_affinity))
-                .then_with(|| b.replica.cmp(&a.replica))
+        .filter(|t| {
+            t.node == best.node
+                && (!prefer_tier || (t.tier_role == policy.target_tier) == best_tier)
+                && t.primary_affinity == best.primary_affinity
         })
-        .ok_or_else(|| Error::ResourceExhausted("no healthy primary target for Shard 0".into()))
+        .collect();
+    if node_disks.len() <= 1 {
+        return Ok(best);
+    }
+    node_disks.sort_unstable_by_key(|t| t.replica);
+    let idx = usize::try_from(slab_id.0 % (node_disks.len() as u64)).unwrap_or(0);
+    Ok(node_disks[idx])
 }
 
 impl ErasureProfile {

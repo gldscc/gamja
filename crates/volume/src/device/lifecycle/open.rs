@@ -23,6 +23,22 @@ impl Group {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
         Self::initialize(Physical::create_image(path.as_ref(), capacity)?)
     }
+    pub fn create_self_contained_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
+        let replica_id = uuid()?;
+        let disk_id = default_disk_id(path.as_ref());
+        Self::create_self_contained_image_with(path, capacity, replica_id, disk_id)
+    }
+    pub fn create_self_contained_image_with(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        replica_id: [u8; 16],
+        disk_id: impl Into<String>,
+    ) -> Result<Self> {
+        let physical = Physical::create_image(path.as_ref(), capacity)?;
+        let group = Self::initialize_self_contained(physical, replica_id, disk_id.into())?;
+        io::parent_sync(path.as_ref())?;
+        Ok(group)
+    }
     /// Destructive, explicit formatting of an existing Linux block device, never called by open.
     pub fn format_raw(path: impl AsRef<Path>) -> Result<Self> {
         let physical = Physical::open(path.as_ref())?;
@@ -32,6 +48,25 @@ impl Group {
             ));
         }
         Self::initialize(physical)
+    }
+    /// Destructive, explicit self-contained 4-region formatting of an existing Linux block device.
+    pub fn format_self_contained_raw(path: impl AsRef<Path>) -> Result<Self> {
+        let replica_id = uuid()?;
+        let disk_id = default_disk_id(path.as_ref());
+        Self::format_self_contained_raw_with(path, replica_id, disk_id)
+    }
+    pub fn format_self_contained_raw_with(
+        path: impl AsRef<Path>,
+        replica_id: [u8; 16],
+        disk_id: impl Into<String>,
+    ) -> Result<Self> {
+        let physical = Physical::open(path.as_ref())?;
+        if physical.image {
+            return Err(Error::InvalidArgument(
+                "format_self_contained_raw requires a Linux block device".into(),
+            ));
+        }
+        Self::initialize_self_contained(physical, replica_id, disk_id.into())
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
@@ -43,12 +78,68 @@ impl Group {
         }
         Self::initialize_if_blank(physical)
     }
+    pub fn format_self_contained_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
+        let replica_id = uuid()?;
+        let disk_id = default_disk_id(path.as_ref());
+        Self::format_self_contained_raw_if_blank_with(path, replica_id, disk_id)
+    }
+    pub fn format_self_contained_raw_if_blank_with(
+        path: impl AsRef<Path>,
+        replica_id: [u8; 16],
+        disk_id: impl Into<String>,
+    ) -> Result<Self> {
+        let physical = Physical::open(path.as_ref())?;
+        if physical.image {
+            return Err(Error::InvalidArgument(
+                "blank raw formatting requires a Linux block device".into(),
+            ));
+        }
+        physical.require_blank()?;
+        Self::initialize_self_contained(physical, replica_id, disk_id.into())
+    }
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
         physical.require_blank()?;
         Self::initialize(physical)
     }
+    fn initialize_self_contained(
+        physical: Physical,
+        replica_id: [u8; 16],
+        disk_id: String,
+    ) -> Result<Self> {
+        let pool_id = uuid()?;
+        let container = Arc::new(crate::block_container::BlockContainer::format_physical(
+            &physical,
+            crate::block_container::BlockContainerFormat {
+                pool_id,
+                replica_id,
+                disk_id,
+                slab_slot_bytes: None,
+            },
+        )?);
+        let (base, len) = container.btree_window();
+        let windowed_file = Arc::new(physical.file.with_window(base, len)?);
+        let btree_physical = Physical {
+            file: windowed_file,
+            path: physical.path,
+            capacity: len,
+            logical_sector: physical.logical_sector,
+            physical_sector: physical.physical_sector,
+            image: physical.image,
+        };
+        Self::initialize_with_container(btree_physical, Some(pool_id), Some(container))
+    }
     fn initialize(physical: Physical) -> Result<Self> {
-        let group = uuid()?;
+        Self::initialize_with_container(physical, None, None)
+    }
+    fn initialize_with_container(
+        physical: Physical,
+        fixed_group: Option<[u8; 16]>,
+        block_container: Option<Arc<crate::block_container::BlockContainer>>,
+    ) -> Result<Self> {
+        let group = match fixed_group {
+            Some(id) => id,
+            None => uuid()?,
+        };
         let control = uuid()?;
         let header = DeviceHeader {
             group,
@@ -104,6 +195,7 @@ impl Group {
                 prev_root_slot_bank_differs: false,
                 last_bank_swap_gen: 1,
             },
+            block_container,
         };
         result.write_page(0, 0, &header.encode())?;
         result.write_page(0, format::ACTIVATION_OFFSET, &[0; PAGE_BYTES])?;
@@ -146,12 +238,19 @@ impl Group {
             path,
             direct_io::DirectOpenFlags::read_only(),
         )?);
-        RootSelection::read(&file, header).map(|selection| selection.committed)
+        let mut page = AlignedPage::zeroed();
+        io::read(&file, 0, page.as_mut_slice())?;
+        let target_file = if let Ok(sb) = crate::block_container::BlockSuperblock::decode(&*page) {
+            file.with_window(sb.btree_region.offset, sb.btree_region.len)?
+        } else {
+            file
+        };
+        RootSelection::read(&target_file, header).map(|selection| selection.committed)
     }
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
         direct_io::verify_io_backend()?;
-        let mut devices = open_member_devices(paths, repair)?;
+        let (mut devices, block_container) = open_member_devices(paths, repair)?;
         let RootSelection {
             root_slot,
             committed,
@@ -161,7 +260,7 @@ impl Group {
         } = RootSelection::read(&devices[0].physical.file, &devices[0].header)?;
         bind_committed_members(&mut devices, &committed)?;
 
-        let mut result = Self::from_recovered(devices, committed, root_slot);
+        let mut result = Self::from_recovered(devices, committed, root_slot, block_container);
         for i in 0..result.devices.len() {
             result.verify_bank(i)?;
         }
@@ -170,7 +269,12 @@ impl Group {
         Ok(result)
     }
 
-    fn from_recovered(devices: Vec<Device>, committed: Root, root_slot: usize) -> Self {
+    fn from_recovered(
+        devices: Vec<Device>,
+        committed: Root,
+        root_slot: usize,
+        block_container: Option<Arc<crate::block_container::BlockContainer>>,
+    ) -> Self {
         let initial_gen = committed.generation;
         Self {
             devices,
@@ -185,6 +289,7 @@ impl Group {
                 prev_root_slot_bank_differs: true,
                 last_bank_swap_gen: initial_gen,
             },
+            block_container,
         }
     }
 
@@ -268,22 +373,57 @@ impl Group {
     }
 }
 
-fn open_member_devices(paths: &[PathBuf], repair: Repair) -> Result<Vec<Device>> {
+fn default_disk_id(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= crate::block_container::MAX_DISK_ID_BYTES
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .map_or_else(|| "disk-00".to_owned(), str::to_owned)
+}
+
+fn open_member_devices(
+    paths: &[PathBuf],
+    repair: Repair,
+) -> Result<(
+    Vec<Device>,
+    Option<Arc<crate::block_container::BlockContainer>>,
+)> {
     if paths.is_empty() || paths.len() > format::MAX_DEVICES {
         return Err(Error::InvalidArgument(
             "open requires 1..=32 local devices".into(),
         ));
     }
     let mut devices = Vec::with_capacity(paths.len());
+    let mut block_container = None;
     let inventory = Arc::new(crate::space::BankCache::default());
     for path in paths {
-        let physical = if repair == Repair::Inspect {
+        let mut physical = if repair == Repair::Inspect {
             Physical::open_image_for_inspection(path)?
         } else {
             Physical::open(path)?
         };
         let mut bytes = AlignedPage::zeroed();
         io::read(&physical.file, 0, bytes.as_mut_slice())?;
+        if &bytes[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes() {
+            if paths.len() != 1 {
+                return Err(Error::InvalidArgument(
+                    "self-contained block container requires a single device path".into(),
+                ));
+            }
+            let container = Arc::new(crate::block_container::BlockContainer::open_with_file(
+                Arc::clone(&physical.file),
+                physical.capacity,
+            )?);
+            let (base, len) = container.btree_window();
+            physical.file = Arc::new(physical.file.with_window(base, len)?);
+            physical.capacity = len;
+            io::read(&physical.file, 0, bytes.as_mut_slice())?;
+            block_container = Some(container);
+        }
         let header = DeviceHeader::decode(&bytes)?;
         if physical.capacity < header.initial_capacity {
             return Err(Error::Corruption(
@@ -324,7 +464,7 @@ fn open_member_devices(paths: &[PathBuf], repair: Repair) -> Result<Vec<Device>>
     if devices.iter().any(|d| d.header.group != group) {
         return Err(Error::Conflict("devices belong to different groups".into()));
     }
-    Ok(devices)
+    Ok((devices, block_container))
 }
 
 fn bind_committed_members(devices: &mut [Device], committed: &Root) -> Result<()> {

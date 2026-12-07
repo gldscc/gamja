@@ -1,6 +1,7 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled, except the
 //! never-projected tail released by [`Segments::rewind_tail`].
-use super::{Identity, format::HEADER, open_file, page_at};
+use super::{Identity, LOG_LENGTH, format::HEADER, open_file, page_at};
+use crate::block_container::RegionBounds;
 use crate::device::{DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
@@ -27,12 +28,19 @@ pub fn is_segment_address(address: Address) -> bool {
     address.device >= FIRST_JOURNAL_DEVICE
 }
 
+struct EmbeddedPayload {
+    window: Arc<IoFile>,
+    capacity: u64,
+    reclaimed_tail: AtomicU64,
+}
+
 pub(crate) struct Segments {
     identity: Identity,
     directory: PathBuf,
     sync: IoFile,
     tail: AtomicU64,
     cached: Mutex<CachedSegment>,
+    embedded: Option<EmbeddedPayload>,
 }
 
 impl Segments {
@@ -52,6 +60,44 @@ impl Segments {
             sync,
             tail: AtomicU64::new(HEADER),
             cached: Mutex::new(None),
+            embedded: None,
+        })
+    }
+
+    pub(super) fn open_embedded(
+        file: &IoFile,
+        lane_bounds: RegionBounds,
+        identity: Identity,
+    ) -> Result<Self> {
+        if !Self::supports_shard(identity.shard) {
+            return Err(Error::corruption(
+                "journal shard has no segment address space",
+            ));
+        }
+        let payload_offset = lane_bounds
+            .offset
+            .checked_add(LOG_LENGTH)
+            .ok_or_else(|| Error::InvalidArgument("embedded lane offset overflow".into()))?;
+        let capacity = lane_bounds
+            .len
+            .checked_sub(LOG_LENGTH)
+            .filter(|&len| len >= 512 * 1024 && len.is_multiple_of(PAGE_BYTES as u64))
+            .ok_or_else(|| {
+                Error::InvalidArgument("embedded approval lane payload room below 512 KiB".into())
+            })?;
+        let window = Arc::new(file.with_window(payload_offset, capacity)?);
+        let sync = file.with_window(payload_offset, capacity)?;
+        Ok(Self {
+            identity,
+            directory: PathBuf::new(),
+            sync,
+            tail: AtomicU64::new(HEADER),
+            cached: Mutex::new(None),
+            embedded: Some(EmbeddedPayload {
+                window,
+                capacity,
+                reclaimed_tail: AtomicU64::new(HEADER),
+            }),
         })
     }
 
@@ -140,11 +186,78 @@ impl Segments {
         Ok(file)
     }
 
+    pub(super) fn next_position(&self, tail: u64, bytes: u64) -> Result<u64> {
+        let Some(emb) = &self.embedded else {
+            return Self::position(tail, bytes);
+        };
+        let padded = bytes
+            .checked_next_multiple_of(HEADER)
+            .ok_or(Error::InvalidArgument(
+                "journal record exceeds segment capacity".into(),
+            ))?;
+        if padded > emb.capacity {
+            return Err(Error::InvalidArgument(
+                "journal record exceeds embedded lane capacity".into(),
+            ));
+        }
+        let aligned =
+            tail.max(HEADER)
+                .checked_next_multiple_of(HEADER)
+                .ok_or(Error::InvalidArgument(
+                    "journal segment address exhausted".into(),
+                ))?;
+        let rel = aligned - HEADER;
+        let ring_off = rel % emb.capacity;
+        let pos = if ring_off + padded > emb.capacity {
+            aligned
+                .checked_add(emb.capacity - ring_off)
+                .ok_or(Error::InvalidArgument(
+                    "journal segment address exhausted".into(),
+                ))?
+        } else {
+            aligned
+        };
+        let end = pos.checked_add(padded).ok_or(Error::InvalidArgument(
+            "journal segment address exhausted".into(),
+        ))?;
+        let reclaimed = emb.reclaimed_tail.load(Ordering::Acquire);
+        if end.saturating_sub(reclaimed) > emb.capacity {
+            return Err(Error::ResourceExhausted(
+                super::Shard::NEEDS_CHECKPOINT.into(),
+            ));
+        }
+        Ok(pos)
+    }
+
+    pub(super) fn file_offset(&self, offset: u64) -> u64 {
+        if let Some(emb) = &self.embedded {
+            (offset - HEADER) % emb.capacity
+        } else {
+            offset % SEGMENT_BYTES
+        }
+    }
+
+    pub(super) fn same_backing_slice(&self, a: u64, b: u64) -> bool {
+        if let Some(emb) = &self.embedded {
+            (a - HEADER) / emb.capacity == (b - HEADER) / emb.capacity
+        } else {
+            a / SEGMENT_BYTES == b / SEGMENT_BYTES
+        }
+    }
+
     pub(super) fn append_file(&self, offset: u64) -> Result<Arc<IoFile>> {
+        if let Some(emb) = &self.embedded {
+            return Ok(Arc::clone(&emb.window));
+        }
         self.file(offset / SEGMENT_BYTES, true)
     }
 
     pub(super) fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        if let Some(emb) = &self.embedded {
+            emb.window
+                .read_exact_at(output, (offset - HEADER) % emb.capacity)?;
+            return Ok(());
+        }
         self.file(offset / SEGMENT_BYTES, false)?
             .read_exact_at(output, offset % SEGMENT_BYTES)?;
         Ok(())
@@ -167,6 +280,10 @@ impl Segments {
     }
 
     pub(super) fn recover_tail(&self, tail: u64) -> Result<()> {
+        if self.embedded.is_some() {
+            self.publish(tail);
+            return Ok(());
+        }
         let segment = (tail - 1) / SEGMENT_BYTES;
         let offset = (tail - segment * SEGMENT_BYTES).next_multiple_of(HEADER);
         match open_file(&self.path(segment), false, &self.sync) {
@@ -188,6 +305,10 @@ impl Segments {
     /// removed. Removed payloads were never projected or checkpointed, so no COW reference can
     /// name an offset this releases for reuse.
     pub(super) fn rewind_tail(&self, tail: u64) -> Result<()> {
+        if self.embedded.is_some() {
+            self.publish(tail);
+            return Ok(());
+        }
         *self.cached.lock() = None;
         let segment = (tail - 1) / SEGMENT_BYTES;
         let mut later = segment + 1;
@@ -203,6 +324,27 @@ impl Segments {
     }
 
     pub(super) fn payload_address(&self, offset: u64, bytes: usize) -> Result<Address> {
+        if let Some(emb) = &self.embedded {
+            if bytes == 0
+                || offset < HEADER
+                || offset
+                    .checked_add(bytes as u64)
+                    .is_none_or(|end| !self.published(end))
+            {
+                return Err(Error::corruption(
+                    "journal locator exceeds published payload bounds",
+                ));
+            }
+            let rel = offset - HEADER;
+            let lap = rel / emb.capacity;
+            let ring_off = rel % emb.capacity;
+            if ring_off + bytes as u64 > emb.capacity {
+                return Err(Error::corruption(
+                    "journal locator exceeds embedded lane slice",
+                ));
+            }
+            return Ok(self.address(lap, (HEADER + ring_off) as u32));
+        }
         let start = offset % SEGMENT_BYTES;
         if bytes == 0
             || start < HEADER
@@ -219,11 +361,22 @@ impl Segments {
     }
 
     fn read_address(&self, address: Address, output: &mut [u8]) -> Result<()> {
-        let absolute = address
-            .segment
-            .checked_mul(SEGMENT_BYTES)
-            .and_then(|start| start.checked_add(u64::from(address.offset)))
-            .ok_or_else(|| Error::corruption("journal locator address overflow"))?;
+        let absolute = if let Some(emb) = &self.embedded {
+            if u64::from(address.offset) < HEADER {
+                return Err(Error::corruption("invalid embedded journal offset"));
+            }
+            address
+                .segment
+                .checked_mul(emb.capacity)
+                .and_then(|start| start.checked_add(u64::from(address.offset)))
+                .ok_or_else(|| Error::corruption("journal locator address overflow"))?
+        } else {
+            address
+                .segment
+                .checked_mul(SEGMENT_BYTES)
+                .and_then(|start| start.checked_add(u64::from(address.offset)))
+                .ok_or_else(|| Error::corruption("journal locator address overflow"))?
+        };
         if self.payload_address(absolute, output.len())? != address {
             return Err(Error::corruption(
                 "journal locator belongs to another segment",
@@ -238,6 +391,24 @@ impl Segments {
                 "journal locator belongs to another segment",
             ));
         }
+        if let Some(emb) = &self.embedded {
+            if u64::from(address.offset) < HEADER
+                || u64::from(address.offset) >= HEADER + emb.capacity
+            {
+                return Err(Error::corruption("journal segment bounds differ"));
+            }
+            let ring_off = u64::from(address.offset) - HEADER;
+            let abs = address
+                .segment
+                .checked_mul(emb.capacity)
+                .and_then(|start| start.checked_add(u64::from(address.offset)))
+                .ok_or_else(|| Error::corruption("journal locator address overflow"))?;
+            let tail = self.tail.load(Ordering::Acquire);
+            if abs >= tail {
+                return Err(Error::corruption("journal segment bounds differ"));
+            }
+            return Ok((tail - abs).min(emb.capacity - ring_off));
+        }
         let length = self
             .file(address.segment, false)
             .map_err(missing_segment)?
@@ -250,6 +421,31 @@ impl Segments {
     }
 
     pub(super) fn reclaim(&self, keep: &mut dyn FnMut(Address) -> Result<bool>) -> Result<u64> {
+        if let Some(emb) = &self.embedded {
+            let tail = self.tail.load(Ordering::Acquire);
+            let reclaimed = emb.reclaimed_tail.load(Ordering::Acquire);
+            if tail <= reclaimed {
+                return Ok(0);
+            }
+            let start_lap = (reclaimed - HEADER) / emb.capacity;
+            let end_lap = (tail - HEADER) / emb.capacity;
+            let mut next_reclaimed = reclaimed;
+            let mut count = 0u64;
+            for lap in start_lap..end_lap {
+                if keep(self.address(lap, HEADER as u32))? {
+                    break;
+                }
+                next_reclaimed = HEADER + (lap + 1) * emb.capacity;
+                count += 1;
+            }
+            if end_lap == start_lap && !keep(self.address(start_lap, HEADER as u32))? {
+                next_reclaimed = tail;
+            }
+            if next_reclaimed > reclaimed {
+                emb.reclaimed_tail.store(next_reclaimed, Ordering::Release);
+            }
+            return Ok(count);
+        }
         self.cached.lock().take();
         let mut removed = 0;
         for row in fs::read_dir(&self.directory)? {

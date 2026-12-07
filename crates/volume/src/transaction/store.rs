@@ -139,6 +139,7 @@ impl Store {
             return Err(fenced());
         }
         let id = group.id();
+        let block_container = group.block_container();
         let budget = Budget::new(limits)?;
         let cache = cache::Cache::new(&budget)?;
         let metadata_pair_lease = Self::try_enable_metadata_pair(&mut group, &budget)?;
@@ -196,6 +197,7 @@ impl Store {
                 fenced: AtomicBool::new(false),
                 reserve_exhausted: AtomicBool::new(reserve_exhausted),
                 id,
+                block_container,
                 _metadata_pair_lease: metadata_pair_lease,
             }),
         };
@@ -257,6 +259,10 @@ impl Store {
 
     pub fn id(&self) -> [u8; 16] {
         self.inner.id
+    }
+
+    pub fn block_container(&self) -> Option<Arc<crate::block_container::BlockContainer>> {
+        self.inner.block_container.clone()
     }
 
     pub fn generation(&self) -> Result<u64> {

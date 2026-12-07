@@ -260,11 +260,11 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
         &[3u8; 64],
     )?;
     let real_now_ms = model::time::now_ms();
-    let rev_early = orphan_gc.reverse_scrub_local(&local, &fabric, real_now_ms)?;
+    let rev_early = orphan_gc.reverse_scrub_local(&*local, &fabric, real_now_ms)?;
     assert_eq!(rev_early.deferred_grace, 1);
     assert_eq!(rev_early.deleted_orphans, 0);
     let rev_aged = orphan_gc.reverse_scrub_local(
-        &local,
+        &*local,
         &fabric,
         real_now_ms + DEFAULT_ORPHAN_DELETE_GRACE_MS + 5_000,
     )?;

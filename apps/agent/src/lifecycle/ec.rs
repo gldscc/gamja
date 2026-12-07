@@ -143,7 +143,7 @@ impl ReplicationCluster {
             None
         };
         let reverse_scrub = self.repair.orphan_gc.reverse_scrub_local(
-            &self.engines.local_shards,
+            &*self.engines.local_shards,
             &self.engines.slab_fabric,
             now_ms,
         )?;

@@ -90,7 +90,7 @@ impl Shard {
 
         let submit_result = self.submit_fused_io(
             &segment,
-            first_offset % crate::SEGMENT_BYTES,
+            self.io.segments.file_offset(first_offset),
             payload_buf.as_slice(),
             proof_buf.as_slice(),
             &records,
@@ -240,13 +240,16 @@ impl Shard {
         while pos < plan.non_empty_len {
             let first_idx = plan.non_empty[pos];
             let first_offset = plan.planned[first_idx].0;
-            let seg_ordinal = first_offset / crate::SEGMENT_BYTES;
             let mut end_pos = pos + 1;
             let mut group_padded = plan.planned[first_idx].1;
             while end_pos < plan.non_empty_len {
                 let next_idx = plan.non_empty[end_pos];
                 let (next_offset, next_padded) = plan.planned[next_idx];
-                if next_offset / crate::SEGMENT_BYTES != seg_ordinal {
+                if !self
+                    .io
+                    .segments
+                    .same_backing_slice(first_offset, next_offset)
+                {
                     break;
                 }
                 debug_assert_eq!(next_offset, first_offset + group_padded);
@@ -256,7 +259,7 @@ impl Shard {
             let group_indices = &plan.non_empty[pos..end_pos];
             let stage_result: Result<()> = (|| {
                 let segment = self.io.segments.append_file(first_offset)?;
-                let at = first_offset % crate::SEGMENT_BYTES;
+                let at = self.io.segments.file_offset(first_offset);
                 let slices = group_indices.iter().flat_map(|&idx| {
                     let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;
                     let item = &items[idx];

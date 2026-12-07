@@ -2,16 +2,15 @@
 //! `PeerTransport` (`1-hop` keep-alive `DirectPeerPool` client + `0-hop` local fast path),
 //! and shared `Arc<SlabFabric>` initialization for `Pool` and `TableEngine`.
 
-use super::slab_rpc::SlabRpcService;
+pub use super::slab_backend::PeerTransport;
+use super::{slab_backend::LocalSlabBackend, slab_rpc::SlabRpcService};
 use crate::config::{AgentConfig, derive_replica_id, encode_hex};
-use arc_swap::ArcSwap;
-use contracts::{agent::NodeState, controller::AgentRecord, replication::ReplicaId, slab::SlabId};
-use model::{Error, ErrorKind, Result, cache::ShardedCache};
+use arc_swap::ArcSwapOption;
+use contracts::{agent::NodeState, controller::AgentRecord, replication::ReplicaId};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
-use replication::slab::{
-    LocalTransport, ShardAppendItem, ShardTransport, SlabConfig, SlabDescribePayload, SlabFabric,
-};
+use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -19,267 +18,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use transport::{DirectPeerPool, SlabAppendItem, SlabRpcExtension, SlabRpcHandler};
-use volume::Store;
+use transport::{DirectPeerPool, SlabRpcExtension, SlabRpcHandler};
+use volume::{Store, block_container::RingLane};
 
 const DEFAULT_SLAB_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const PEER_DEGRADED_COOLDOWN_MS: u64 = 5_000;
-
-/// `1-hop` direct peer [`ShardTransport`] routed through `transport::DirectPeerPool::slab_client`,
-/// short-circuiting `replica == local_replica` through `0-hop` local NVMe `pread`/`write_all_at`
-/// and temporarily marking timed-out/unreachable peers degraded (`SF-30`).
-pub struct PeerTransport {
-    local_replica: ReplicaId,
-    local: Arc<LocalTransport>,
-    peers: Arc<ArcSwap<HashMap<ReplicaId, SocketAddr>>>,
-    pool: Arc<DirectPeerPool>,
-    rpc_timeout: Duration,
-    degraded_until_ms: ShardedCache<ReplicaId, u64>,
-}
-
-impl PeerTransport {
-    pub fn new(
-        local_replica: ReplicaId,
-        local: Arc<LocalTransport>,
-        peers: HashMap<ReplicaId, SocketAddr>,
-        pool: Arc<DirectPeerPool>,
-        rpc_timeout: Duration,
-    ) -> Self {
-        Self {
-            local_replica,
-            local,
-            peers: Arc::new(ArcSwap::from_pointee(peers)),
-            pool,
-            rpc_timeout,
-            degraded_until_ms: ShardedCache::new(256),
-        }
-    }
-
-    pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {
-        let prev = self.peers.load();
-        if **prev == peers {
-            return;
-        }
-        for (rep, old_addr) in prev.iter() {
-            if peers.get(rep) != Some(old_addr) {
-                self.degraded_until_ms.remove(rep);
-            }
-        }
-        for (rep, new_addr) in &peers {
-            if prev.get(rep) != Some(new_addr) {
-                self.degraded_until_ms.remove(rep);
-            }
-        }
-        self.peers.store(Arc::new(peers));
-    }
-
-    pub fn mark_replicas_healthy(&self, healthy: &[ReplicaId]) {
-        for rep in healthy {
-            self.degraded_until_ms.remove(rep);
-        }
-    }
-
-    pub fn reload_mtls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
-        self.pool.reload_mtls(ca_pem, cert_pem, key_pem)
-    }
-
-    fn peer_addr(&self, replica: ReplicaId) -> Result<SocketAddr> {
-        self.peers.load().get(&replica).copied().ok_or_else(|| {
-            Error::OutcomeUnknown(
-                format!(
-                    "no slab transport endpoint registered for replica {}",
-                    replica.to_hex()
-                )
-                .into(),
-            )
-        })
-    }
-
-    fn note_peer_result<T>(&self, replica: ReplicaId, res: Result<T>) -> Result<T> {
-        if let Err(ref err) = res
-            && matches!(
-                err.kind(),
-                ErrorKind::Io | ErrorKind::OutcomeUnknown | ErrorKind::ResourceExhausted
-            )
-        {
-            self.degraded_until_ms.insert(
-                replica,
-                model::time::now_ms().saturating_add(PEER_DEGRADED_COOLDOWN_MS),
-            );
-        }
-        res
-    }
-}
-
-impl ShardTransport for PeerTransport {
-    fn append_stripe(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        segment_header: &[u8],
-        stripe_header: &[u8],
-        data: &[u8],
-    ) -> Result<u64> {
-        if replica == self.local_replica {
-            return self.local.append_stripe(
-                replica,
-                slab_id,
-                shard_index,
-                segment_header,
-                stripe_header,
-                data,
-            );
-        }
-        let addr = self.peer_addr(replica)?;
-        let res = self
-            .pool
-            .slab_client(addr, self.rpc_timeout)?
-            .append_stripe(
-                replica,
-                slab_id,
-                shard_index,
-                segment_header,
-                stripe_header,
-                data,
-            );
-        self.note_peer_result(replica, res)
-    }
-
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        if items.iter().all(|i| i.replica == self.local_replica) {
-            return self.local.append_batch(items);
-        }
-        let first_rep = items[0].replica;
-        if items.iter().all(|i| i.replica == first_rep) {
-            let addr = self.peer_addr(first_rep)?;
-            let wire: Vec<SlabAppendItem<'_>> = items
-                .iter()
-                .map(|i| SlabAppendItem {
-                    replica: i.replica,
-                    slab_id: i.slab_id,
-                    shard_index: i.shard_index,
-                    segment_header: i.segment_header,
-                    stripe_header: i.stripe_header,
-                    data: i.data,
-                })
-                .collect();
-            let res = self
-                .pool
-                .slab_client(addr, self.rpc_timeout)?
-                .append_batch(&wire);
-            return self.note_peer_result(first_rep, res);
-        }
-        let mut out = Vec::with_capacity(items.len());
-        for i in items {
-            out.push(self.append_stripe(
-                i.replica,
-                i.slab_id,
-                i.shard_index,
-                i.segment_header,
-                i.stripe_header,
-                i.data,
-            )?);
-        }
-        Ok(out)
-    }
-
-    fn read_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        if replica == self.local_replica {
-            return self
-                .local
-                .read_range(replica, slab_id, shard_index, offset, len);
-        }
-        let addr = self.peer_addr(replica)?;
-        let res = self.pool.slab_client(addr, self.rpc_timeout)?.read_range(
-            replica,
-            slab_id,
-            shard_index,
-            offset,
-            len,
-        );
-        self.note_peer_result(replica, res)
-    }
-
-    fn repair_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        if replica == self.local_replica {
-            return self
-                .local
-                .repair_range(replica, slab_id, shard_index, offset, data);
-        }
-        let addr = self.peer_addr(replica)?;
-        let res = self.pool.slab_client(addr, self.rpc_timeout)?.repair_range(
-            replica,
-            slab_id,
-            shard_index,
-            offset,
-            data,
-        );
-        self.note_peer_result(replica, res)
-    }
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
-        if replica == self.local_replica {
-            return self.local.delete_shard(replica, slab_id, shard_index);
-        }
-        let addr = self.peer_addr(replica)?;
-        self.pool
-            .slab_client(addr, self.rpc_timeout)?
-            .delete_shard(replica, slab_id, shard_index)
-    }
-
-    fn describe_slab(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-    ) -> Result<Option<SlabDescribePayload>> {
-        if replica == self.local_replica {
-            return self.local.describe_slab(replica, slab_id);
-        }
-        let addr = self.peer_addr(replica)?;
-        let res = self
-            .pool
-            .slab_client(addr, self.rpc_timeout)?
-            .describe_slab(replica, slab_id);
-        let raw = self.note_peer_result(replica, res)?;
-        if raw.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(SlabDescribePayload::decode(&raw)?))
-        }
-    }
-
-    fn is_healthy(&self, replica: ReplicaId) -> bool {
-        if replica == self.local_replica {
-            return true;
-        }
-        match self.degraded_until_ms.get(&replica) {
-            Some(until_ms) if model::time::now_ms() < until_ms => false,
-            Some(_) => {
-                self.degraded_until_ms.remove(&replica);
-                true
-            }
-            None => true,
-        }
-    }
-}
 
 struct SyncedTopology {
     peers: HashMap<ReplicaId, SocketAddr>,
@@ -291,10 +33,12 @@ struct SyncedTopology {
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
 pub(crate) struct SlabPlane {
     pub(crate) fabric: Arc<SlabFabric>,
-    pub(crate) local: Arc<LocalTransport>,
+    pub(crate) local: Arc<LocalSlabBackend>,
     pub(crate) transport: Arc<PeerTransport>,
     pub(crate) rpc_handler: Arc<SlabRpcService>,
     local_target: ReplicaTarget,
+    extra_local_targets: Mutex<HashMap<ReplicaId, ReplicaTarget>>,
+    router_hook: Arc<ArcSwapOption<pool::MicroStoreRouter>>,
     last_synced: Mutex<SyncedTopology>,
 }
 
@@ -313,8 +57,54 @@ impl SlabPlane {
             .map(|r| r.replica_id)
             .or(config.identity.replica_id)
             .unwrap_or_else(|| derive_replica_id(pool_id, &config.identity.node_id));
-        let slab_root = resolve_slab_root(store, config.datasets.approval_directory.as_deref())?;
-        let local = Arc::new(LocalTransport::open(&slab_root)?);
+        let router_hook: Arc<ArcSwapOption<pool::MicroStoreRouter>> =
+            Arc::new(ArcSwapOption::empty());
+        let hook_ref = Arc::clone(&router_hook);
+        let on_fenced = Arc::new(move |rep: ReplicaId, reason: &str| {
+            if let Some(router) = hook_ref.load().as_ref() {
+                router.fence_replica(rep, reason);
+            }
+            model::log::warn(
+                "gamja-agent",
+                "local slab disk fenced due to I/O or corruption fault",
+                &[
+                    model::log::Field::str("replica_id", &rep.to_hex()),
+                    model::log::Field::str("reason", reason),
+                ],
+            );
+        });
+        let block_transport = Arc::new(BlockTransport::with_on_disk_fenced(on_fenced));
+        let (local, meta_root, meta_ring) = match (
+            config.datasets.approval_directory.as_deref(),
+            store.block_container(),
+        ) {
+            (None, Some(container)) => {
+                block_transport.register_disk(
+                    local_replica,
+                    Arc::clone(container.slab_region()),
+                    container.disk_id(),
+                );
+                let ring = Arc::clone(container.ring_wal(RingLane::MetaWal));
+                (
+                    Arc::new(LocalSlabBackend::from_block(block_transport)),
+                    None,
+                    Some(ring),
+                )
+            }
+            (approval_dir, _) => {
+                let slab_root = resolve_slab_root(store, approval_dir)?;
+                let file = Arc::new(LocalTransport::open(&slab_root)?);
+                (
+                    Arc::new(LocalSlabBackend::mixed(
+                        local_replica,
+                        file,
+                        block_transport,
+                    )),
+                    Some(slab_root),
+                    None,
+                )
+            }
+        };
         let peer_pool = Arc::new(match (tls, bearer) {
             (Some((ca, cert, key)), Some(tok)) => {
                 DirectPeerPool::new_mtls_with_token(ca, cert, key, tok)?
@@ -382,8 +172,7 @@ impl SlabPlane {
         }
         targets.sort_by_key(|t| t.replica);
 
-        let transport = Arc::new(PeerTransport::new(
-            local_replica,
+        let transport = Arc::new(PeerTransport::from_backend(
             Arc::clone(&local),
             peer_addrs.clone(),
             peer_pool,
@@ -394,19 +183,24 @@ impl SlabPlane {
         fabric_cfg.fault_tolerance = usize::from(targets.len() >= 2);
         fabric_cfg.cache_budget_bytes = store.limits().cache_bytes;
         fabric_cfg.volume_store = Some(Arc::clone(store));
-        fabric_cfg.meta_root = Some(slab_root);
+        fabric_cfg.meta_root = meta_root;
+        fabric_cfg.meta_ring = meta_ring;
         fabric_cfg.placement_policy = placement_policy;
         let fabric = Arc::new(SlabFabric::new(
             fabric_cfg,
             Arc::clone(&transport) as Arc<dyn ShardTransport>,
         )?);
-        let rpc_handler = Arc::new(SlabRpcService::new(Arc::clone(&local)));
+        let rpc_handler = Arc::new(SlabRpcService::new(
+            Arc::clone(&local) as Arc<dyn ShardTransport>
+        ));
         Ok(Self {
             fabric,
             local,
             transport,
             rpc_handler,
             local_target,
+            extra_local_targets: Mutex::new(HashMap::new()),
+            router_hook,
             last_synced: Mutex::new(SyncedTopology {
                 peers: peer_addrs,
                 targets,
@@ -416,8 +210,82 @@ impl SlabPlane {
         })
     }
 
-    pub(crate) fn local_transport(&self) -> &Arc<LocalTransport> {
+    pub(crate) fn local_backend(&self) -> &Arc<LocalSlabBackend> {
         &self.local
+    }
+
+    pub(crate) fn local_transport(&self) -> Option<&Arc<LocalTransport>> {
+        self.local.file_transport()
+    }
+
+    pub(crate) fn attach_microstore_router(&self, router: &Arc<pool::MicroStoreRouter>) {
+        self.router_hook.store(Some(Arc::clone(router)));
+    }
+
+    pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {
+        if let Some(slab_region) = &shard.slab_region {
+            self.local.register_block_disk(
+                shard.replica_id,
+                Arc::clone(slab_region),
+                &shard.disk_id,
+            );
+        }
+        if shard.replica_id != self.local_target.replica {
+            let cap = shard
+                .store
+                .block_container()
+                .map_or(self.local_target.capacity_bytes, |c| {
+                    c.superblock().capacity
+                });
+            let mut target = self.local_target.clone();
+            target.replica = shard.replica_id;
+            target.pool = encode_hex(&shard.store.id());
+            target.media_class = shard.media_class;
+            target.capacity_bytes = cap.max(1);
+            target.unhealthy = shard.is_fenced() || self.local.is_disk_fenced(shard.replica_id);
+            self.extra_local_targets
+                .lock()
+                .insert(shard.replica_id, target);
+            self.refresh_local_targets();
+        }
+    }
+
+    pub(crate) fn fence_local_disk(&self, replica: ReplicaId, reason: &str) -> bool {
+        let changed = self.local.fence_block_disk(replica, reason);
+        if changed {
+            self.refresh_local_targets();
+        }
+        changed
+    }
+
+    fn refresh_local_targets(&self) {
+        let mut last = self.last_synced.lock();
+        let mut targets = last.targets.clone();
+        self.merge_local_targets(&mut targets);
+        targets.sort_by_key(|t| t.replica);
+        if self.fabric.update_targets(targets.clone(), None).is_ok() {
+            last.targets = targets;
+        }
+    }
+
+    fn merge_local_targets(&self, targets: &mut Vec<ReplicaTarget>) {
+        for t in targets.iter_mut() {
+            if t.replica == self.local_target.replica && self.local.is_disk_fenced(t.replica) {
+                t.unhealthy = true;
+            }
+        }
+        let extra = self.extra_local_targets.lock();
+        for (rep, extra_tgt) in extra.iter() {
+            let mut updated = extra_tgt.clone();
+            if self.local.is_disk_fenced(*rep) {
+                updated.unhealthy = true;
+            }
+            if let Some(pos) = targets.iter().position(|t| t.replica == *rep) {
+                targets[pos] = updated;
+            } else {
+                targets.push(updated);
+            }
+        }
     }
 
     pub(crate) fn sync_from_agents(
@@ -487,6 +355,7 @@ impl SlabPlane {
         if !saw_local {
             targets.push(self.local_target.clone());
         }
+        self.merge_local_targets(&mut targets);
         targets.sort_by_key(|t| t.replica);
 
         let expected_unhealthy: HashSet<ReplicaId> = targets
@@ -635,8 +504,10 @@ mod tests {
             ServerConfig::loopback(0, tok),
             MultiplexServices::builder()
                 .with_extension(
-                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(Arc::clone(&l1))))
-                        .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
+                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(
+                        Arc::clone(&l1) as Arc<dyn ShardTransport>
+                    )))
+                    .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
                 )?
                 .build(),
         )?;
@@ -644,8 +515,10 @@ mod tests {
             ServerConfig::loopback(0, tok),
             MultiplexServices::builder()
                 .with_extension(
-                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(Arc::clone(&l2))))
-                        .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
+                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(
+                        Arc::clone(&l2) as Arc<dyn ShardTransport>
+                    )))
+                    .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
                 )?
                 .build(),
         )?;
@@ -653,8 +526,10 @@ mod tests {
             ServerConfig::loopback(0, tok),
             MultiplexServices::builder()
                 .with_extension(
-                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(Arc::clone(&l3))))
-                        .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
+                    &SlabRpcExtension::new(Arc::new(SlabRpcService::new(
+                        Arc::clone(&l3) as Arc<dyn ShardTransport>
+                    )))
+                    .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
                 )?
                 .build(),
         )?;
@@ -757,10 +632,15 @@ mod tests {
         )?);
         let plane = SlabPlane {
             fabric,
-            local: Arc::clone(&local_transport),
+            local: Arc::new(LocalSlabBackend::from_file(
+                local_id,
+                Arc::clone(&local_transport),
+            )),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(local_transport)),
             local_target,
+            extra_local_targets: Mutex::new(HashMap::new()),
+            router_hook: Arc::new(ArcSwapOption::empty()),
             last_synced: Mutex::new(SyncedTopology {
                 peers: peer_addrs,
                 targets: vec![test_target(2, 100)],
@@ -910,10 +790,12 @@ mod tests {
         )?);
         let plane = SlabPlane {
             fabric,
-            local: Arc::clone(&l1),
+            local: Arc::new(LocalSlabBackend::from_file(local_id, Arc::clone(&l1))),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(l1)),
             local_target,
+            extra_local_targets: Mutex::new(HashMap::new()),
+            router_hook: Arc::new(ArcSwapOption::empty()),
             last_synced: Mutex::new(SyncedTopology {
                 peers: peer_addrs,
                 targets,
