@@ -1095,6 +1095,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamja-gw-rdb"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "gamja-agent",
+ "gateway-kit",
+ "getrandom 0.4.3",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "model",
+ "parking_lot 0.13.0",
+ "pki",
+ "pool",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "streaming",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "transport",
+ "url",
+ "volume",
+ "zeroize",
+]
+
+[[package]]
 name = "gamja-gw-registry"
 version = "0.1.0"
 dependencies = [

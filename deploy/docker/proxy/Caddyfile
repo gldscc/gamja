@@ -70,6 +70,23 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 				header_up X-Forwarded-Proto https
 			}
 		}
+		@rdb_data_signed header_regexp rdb_auth Authorization "Credential=[^ ,]+/rds-data/aws4_request[, ]"
+		handle @rdb_data_signed {
+			reverse_proxy gamja-gw-rdb:8086 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
+		@rdb_data_paths {
+			method POST
+			path /Execute /BatchExecute /BeginTransaction /CommitTransaction /RollbackTransaction
+		}
+		handle @rdb_data_paths {
+			reverse_proxy gamja-gw-rdb:8086 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
 		@id_vault_target header_regexp id_target X-Amz-Target ^(TrentService\.|secretsmanager\.)
 		handle @id_vault_target {
 			import id_vault

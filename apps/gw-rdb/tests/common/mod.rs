@@ -1,0 +1,898 @@
+//! Shared live E2E harness spinning up a real `gamja-agent` + `gamja-gw-rdb` over `:7000` mTLS,
+//! plus pure-Rust PostgreSQL v3 (`pgwire`) and AWS `RDSDataService` SigV4 test clients.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use auth::{
+    Authority,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    sigv4::{SIGV4_ALGORITHM, SigV4Credentials, derive_signing_key, sha256_hex},
+    static_key::CreateStaticKeyRequest,
+    sts::assume::AssumeRoleRequest,
+};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bytes::{BufMut, BytesMut};
+use contracts::{controller::PeerRole, sqs::SqsPort};
+use gamja_agent::{AgentConfig, AgentNode};
+use gamja_gw_rdb::{PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
+use hmac::{Hmac, KeyInit, Mac};
+use model::{encoding::uri_encode, time::format_amz_date};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
+use tokio_rustls::TlsConnector;
+use transport::{
+    AgentEndpoint, AgentPool, AgentPoolConfig, BootstrapSettings, bootstrap::write_pki_files_atomic,
+};
+use volume::Limits;
+
+type HmacSha256 = Hmac<Sha256>;
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+pub struct LiveRdbStack {
+    pub _dir: TempDir,
+    pub agent: AgentNode,
+    pub gw: RdbGatewayNode,
+    pub sqs_pool: AgentPool,
+    pub id_pool: AgentPool,
+    pub id_authority: Arc<Authority>,
+    pub ca_pem: Vec<u8>,
+}
+
+impl LiveRdbStack {
+    pub async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("agent-rdb-e2e.img");
+        drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
+
+        let now = now_secs();
+        let (_, ca) = CaAuthority::generate("rdb-e2e-ca", now).unwrap();
+        let ca_pem = ca.cert_pem().as_bytes().to_vec();
+
+        let (ac, ak) = sign_leaf(&ca, now, 10, PeerRole::Agent, "agent-rdb-e2e", "127.0.0.1");
+        let agent_tls_dir = dir.path().join("agent-pki");
+        write_pki_files_atomic(&agent_tls_dir, &ca_pem, &ac, &ak).unwrap();
+
+        let agent_cfg = AgentConfig::from_env_with(|k| match k {
+            "GAMJA_NODE_ID" => Some("agent-rdb-e2e".into()),
+            "GAMJA_DEVICES" => Some(img.to_str().unwrap().into()),
+            "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
+            "GAMJA_METRICS_BIND" => Some("off".into()),
+            "GAMJA_TLS_DIR" => Some(agent_tls_dir.to_str().unwrap().into()),
+            _ => None,
+        })
+        .unwrap();
+        let agent = AgentNode::start(agent_cfg).unwrap();
+        let rpc_addr = agent.rpc_addr();
+
+        let (gc, gk) = sign_leaf(
+            &ca,
+            now,
+            20,
+            PeerRole::GatewayRdb,
+            "gw-rdb-e2e",
+            "127.0.0.1",
+        );
+        let gw_tls_dir = dir.path().join("gw-rdb-pki");
+        write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
+
+        let (pg_cert, pg_key) =
+            sign_leaf(&ca, now, 21, PeerRole::Agent, "gw-rdb-pg-tls", "127.0.0.1");
+        let pg_tls_dir = dir.path().join("gw-rdb-pg-tls");
+        write_pki_files_atomic(&pg_tls_dir, &ca_pem, &pg_cert, &pg_key).unwrap();
+        let pg_cert_path: PathBuf = pg_tls_dir.join("tls.crt");
+        let pg_key_path: PathBuf = pg_tls_dir.join("tls.key");
+
+        let mut gw_cfg = RdbGatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            data_api_bind: "127.0.0.1:0".parse().unwrap(),
+            metrics_bind: None,
+            region: "us-east-1".into(),
+            cluster: "default".into(),
+            require_sigv4: true,
+            pg_tls: PgTlsSettings {
+                cert_file: Some(pg_cert_path),
+                key_file: Some(pg_key_path),
+            },
+            bootstrap: Some(BootstrapSettings {
+                agent_addr: Some(rpc_addr.to_string()),
+                tls_dir: Some(gw_tls_dir),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        gw_cfg.auth.allow_insecure_loopback = true;
+        let gw = RdbGatewayNode::start(gw_cfg).await.unwrap();
+
+        let (sc, sk) = sign_leaf(
+            &ca,
+            now,
+            30,
+            PeerRole::GatewaySqs,
+            "gw-sqs-e2e",
+            "127.0.0.1",
+        );
+        let sqs_pool = AgentPool::direct(
+            AgentEndpoint::direct(rpc_addr),
+            AgentPoolConfig::mtls(&ca_pem, &sc, &sk).unwrap(),
+        )
+        .unwrap();
+
+        let (ic, ik) = sign_leaf(&ca, now, 31, PeerRole::IdVault, "id-vault-e2e", "127.0.0.1");
+        let id_pool = AgentPool::direct(
+            AgentEndpoint::direct(rpc_addr),
+            AgentPoolConfig::mtls(&ca_pem, &ic, &ik).unwrap(),
+        )
+        .unwrap();
+        let id_auth_cfg = auth::OriginAuthFileSettings {
+            allow_insecure_loopback: true,
+            ..Default::default()
+        }
+        .to_auth_config()
+        .unwrap();
+        let (id_authority, _) =
+            gateway_kit::open_gateway_authority(&id_pool, 120, |tables| async move {
+                Authority::new(tables, id_auth_cfg).await
+            })
+            .await
+            .unwrap();
+        let _ = id_authority.authz_store().upsert_namespace(
+            &ActorAuthority::root(),
+            UpsertNamespaceInput {
+                namespace: "root".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        );
+
+        Self {
+            _dir: dir,
+            agent,
+            gw,
+            sqs_pool,
+            id_pool,
+            id_authority,
+            ca_pem,
+        }
+    }
+
+    pub fn authority(&self) -> Arc<Authority> {
+        Arc::clone(&self.id_authority)
+    }
+
+    pub fn sync_gw_authz(&self) {
+        let gw_auth = self.gw.authority().unwrap();
+        let _ = gw_auth.sync_authz_epoch();
+        gw_auth.authorizer().invalidate_cache();
+        gw_auth.authorizer().record_security_sync();
+    }
+
+    pub fn sqs_client(&self) -> Arc<dyn SqsPort> {
+        Arc::new(self.sqs_pool.sqs_client().unwrap())
+    }
+
+    pub async fn shutdown(self) {
+        self.id_authority
+            .quiesce(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        self.gw.shutdown().await.unwrap();
+        drop(self.id_pool);
+        drop(self.sqs_pool);
+        self.agent.shutdown().unwrap();
+    }
+}
+
+fn sign_leaf(
+    ca: &CaAuthority,
+    now: u64,
+    serial: u64,
+    role: PeerRole,
+    node_id: &str,
+    ip: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let ip_addr: std::net::IpAddr = ip.parse().unwrap();
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[ip_addr],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })
+        .unwrap();
+    (leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
+}
+
+/// Mint an `AKIA...` static IAM key with a custom inline policy JSON.
+pub async fn mint_akia_key(
+    authority: &Authority,
+    name: &str,
+    policy_json: &str,
+) -> (String, String) {
+    let created = authority
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: name.into(),
+            description: "e2e test key".into(),
+            namespace: Some("root".into()),
+            role_arn: None,
+            policy_json: Some(policy_json.into()),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    (
+        created.access_key,
+        created.secret_access_key.expose_secret().to_owned(),
+    )
+}
+
+/// Create an IAM role with `policy_json` and assume it via STS to mint real `ASIA...` credentials.
+pub async fn mint_asia_sts_creds(
+    authority: &Authority,
+    role_name: &str,
+    policy_json: &str,
+) -> (String, String, String) {
+    let role_arn = format!("arn:gamja:iam::root:role/{role_name}");
+    let policy_name = format!("{role_name}-pol");
+    let _ = authority.authz_store().upsert_namespace(
+        &ActorAuthority::root(),
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    );
+    let _ = authority
+        .authz_store()
+        .upsert_policy(
+            &ActorAuthority::root(),
+            UpsertPolicyInput {
+                namespace: "root".into(),
+                name: policy_name.clone(),
+                description: None,
+                policy_json: policy_json.into(),
+            },
+        )
+        .unwrap();
+    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#;
+    let _ = authority
+        .authz_store()
+        .upsert_role(
+            &ActorAuthority::root(),
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: role_name.into(),
+                description: None,
+                trust_policy_json: trust.into(),
+                attached_policies: vec![policy_name],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    authority.authorizer().invalidate_cache();
+
+    let caller_policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"{role_arn}"}}]}}"#
+    );
+    let (caller_ak, _) =
+        mint_akia_key(authority, &format!("{role_name}-caller"), &caller_policy).await;
+    let caller_session = authority
+        .signing_session(&caller_ak)
+        .await
+        .unwrap()
+        .unwrap();
+    let assumed = authority
+        .assume_role_with_session(
+            &caller_ak,
+            &caller_session,
+            AssumeRoleRequest {
+                role_arn: &role_arn,
+                role_session_name: "rdb-e2e-session",
+                duration_seconds: Some(900),
+                policy_json: None,
+                external_id: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(assumed.credentials.access_key_id.starts_with("ASIA"));
+    (
+        assumed.credentials.access_key_id,
+        assumed
+            .credentials
+            .secret_access_key
+            .expose_secret()
+            .to_owned(),
+        assumed.credentials.session_token,
+    )
+}
+
+/// Generate an official AWS `aws rds generate-db-auth-token` presigned SigV4 token (`rds-db:connect`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_rds_auth_token(
+    host_port: &str,
+    region: &str,
+    db_user: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    epoch_secs: u64,
+    expires_secs: u64,
+) -> String {
+    let amz_date = format_amz_date(epoch_secs);
+    let short_date = &amz_date[..8];
+    let scope = format!("{short_date}/{region}/rds-db/aws4_request");
+    let credential = format!("{access_key}/{scope}");
+    let expires_s = expires_secs.to_string();
+
+    let mut pairs = vec![
+        (uri_encode(b"Action"), uri_encode(b"connect")),
+        (uri_encode(b"DBUser"), uri_encode(db_user.as_bytes())),
+        (
+            uri_encode(b"X-Amz-Algorithm"),
+            uri_encode(SIGV4_ALGORITHM.as_bytes()),
+        ),
+        (
+            uri_encode(b"X-Amz-Credential"),
+            uri_encode(credential.as_bytes()),
+        ),
+        (uri_encode(b"X-Amz-Date"), uri_encode(amz_date.as_bytes())),
+        (
+            uri_encode(b"X-Amz-Expires"),
+            uri_encode(expires_s.as_bytes()),
+        ),
+        (uri_encode(b"X-Amz-SignedHeaders"), uri_encode(b"host")),
+    ];
+    if let Some(tok) = session_token {
+        pairs.push((
+            uri_encode(b"X-Amz-Security-Token"),
+            uri_encode(tok.as_bytes()),
+        ));
+    }
+    pairs.sort();
+    let canonical_qs = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical_req = format!(
+        "GET\n/\n{canonical_qs}\nhost:{}\n\nhost\n{EMPTY_SHA256}",
+        host_port.to_ascii_lowercase()
+    );
+    let string_to_sign = format!(
+        "{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_req.as_bytes())
+    );
+    let k_signing = derive_signing_key(secret_key, short_date, region, "rds-db");
+    let sig = model::hex::encode(&hmac256(&*k_signing, string_to_sign.as_bytes()));
+    format!("{host_port}/?{canonical_qs}&X-Amz-Signature={sig}")
+}
+
+fn hmac256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).unwrap();
+    mac.update(msg);
+    mac.finalize().into_bytes().into()
+}
+
+fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(salt.len() + 4);
+    msg.extend_from_slice(salt);
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac256(password, &msg);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac256(password, &u);
+        for (a, b) in out.iter_mut().zip(u.iter()) {
+            *a ^= *b;
+        }
+    }
+    out
+}
+
+/// Pure-Rust PostgreSQL v3 (`pgwire`) test client over plain TCP or TLS.
+pub struct PgTestClient<S> {
+    stream: S,
+}
+
+#[derive(Clone, Debug)]
+pub struct PgQueryResp {
+    pub columns: Vec<(String, u32)>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub tags: Vec<String>,
+    pub error_sqlstate: Option<String>,
+    pub error_message: Option<String>,
+    pub tx_status: u8,
+}
+
+impl PgTestClient<TcpStream> {
+    pub async fn connect_plain(
+        addr: SocketAddr,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> Result<Self, (String, String)> {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = Self { stream };
+        client.handshake(user, database, password, &[]).await?;
+        Ok(client)
+    }
+}
+
+impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
+    pub async fn connect_tls(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> Result<Self, (String, String)> {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        // Send SSLRequest (len=8, code=80877103)
+        let mut req = BytesMut::with_capacity(8);
+        req.put_i32(8);
+        req.put_i32(80_877_103);
+        tcp.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 1];
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], b'S', "expected server to accept SSLRequest");
+
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let mut client = Self { stream: tls };
+        client.handshake(user, database, password, &[]).await?;
+        Ok(client)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
+    async fn handshake(
+        &mut self,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> Result<(), (String, String)> {
+        let mut buf = BytesMut::new();
+        buf.put_i32(0);
+        buf.put_i32(196_608);
+        for (k, v) in [("user", user), ("database", database)]
+            .into_iter()
+            .chain(extra.iter().copied())
+        {
+            buf.put_slice(k.as_bytes());
+            buf.put_u8(0);
+            buf.put_slice(v.as_bytes());
+            buf.put_u8(0);
+        }
+        buf.put_u8(0);
+        let len = buf.len() as i32;
+        buf[0..4].copy_from_slice(&len.to_be_bytes());
+        self.stream.write_all(&buf).await.unwrap();
+        self.stream.flush().await.unwrap();
+
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'R' => {
+                    let kind = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                    match kind {
+                        0 => {} // AuthOk
+                        3 => {
+                            let pw = password.unwrap_or("");
+                            let mut payload = pw.as_bytes().to_vec();
+                            payload.push(0);
+                            self.write_frame(b'p', &payload).await;
+                        }
+                        10 => {
+                            let pw = password.unwrap_or("");
+                            self.run_scram_client(user, pw).await?;
+                        }
+                        other => panic!("unexpected auth kind {other}"),
+                    }
+                }
+                b'S' | b'K' => {}
+                b'Z' => return Ok(()),
+                b'E' => return Err(parse_error_fields(&body)),
+                other => panic!("unexpected startup backend tag 0x{other:02x}"),
+            }
+        }
+    }
+
+    async fn run_scram_client(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> Result<(), (String, String)> {
+        let client_nonce = "e2eClientNonce123456";
+        let client_first_bare = format!("n={user},r={client_nonce}");
+        let client_first = format!("n,,{client_first_bare}");
+        let mut init_payload = BytesMut::new();
+        init_payload.put_slice(b"SCRAM-SHA-256\0");
+        init_payload.put_i32(client_first.len() as i32);
+        init_payload.put_slice(client_first.as_bytes());
+        self.write_frame(b'p', &init_payload).await;
+
+        let (tag, body) = self.read_frame().await;
+        if tag == b'E' {
+            return Err(parse_error_fields(&body));
+        }
+        assert_eq!(tag, b'R');
+        let kind = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        assert_eq!(kind, 11);
+        let server_first = std::str::from_utf8(&body[4..]).unwrap();
+        let mut combined_nonce = "";
+        let mut salt_b64 = "";
+        let mut iters = 4096u32;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") {
+                combined_nonce = v;
+            } else if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = v;
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iters = v.parse().unwrap();
+            }
+        }
+        let salt = B64.decode(salt_b64).unwrap();
+        let salted = pbkdf2(password.as_bytes(), &salt, iters);
+        let client_key = hmac256(&salted, b"Client Key");
+        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let server_key = hmac256(&salted, b"Server Key");
+        let without_proof = format!("c={},r={combined_nonce}", B64.encode(b"n,,"));
+        let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
+        let client_sig = hmac256(&stored_key, auth_msg.as_bytes());
+        let mut proof = [0u8; 32];
+        for i in 0..32 {
+            proof[i] = client_key[i] ^ client_sig[i];
+        }
+        let client_final = format!("{without_proof},p={}", B64.encode(proof));
+        self.write_frame(b'p', client_final.as_bytes()).await;
+
+        let (tag2, body2) = self.read_frame().await;
+        if tag2 == b'E' {
+            return Err(parse_error_fields(&body2));
+        }
+        assert_eq!(tag2, b'R');
+        let kind2 = i32::from_be_bytes([body2[0], body2[1], body2[2], body2[3]]);
+        assert_eq!(kind2, 12);
+        let server_final = std::str::from_utf8(&body2[4..]).unwrap();
+        let expected_sig = B64.encode(hmac256(&server_key, auth_msg.as_bytes()));
+        assert_eq!(server_final, format!("v={expected_sig}"));
+        Ok(())
+    }
+
+    pub async fn simple_query(&mut self, sql: &str) -> PgQueryResp {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        self.write_frame(b'Q', &payload).await;
+        self.collect_until_ready().await
+    }
+
+    pub async fn extended_query(
+        &mut self,
+        sql: &str,
+        param_oids: &[u32],
+        params: &[Option<&[u8]>],
+        param_formats: &[i16],
+        result_formats: &[i16],
+    ) -> PgQueryResp {
+        // Parse
+        let mut p = BytesMut::new();
+        p.put_slice(b"stmt1\0");
+        p.put_slice(sql.as_bytes());
+        p.put_u8(0);
+        p.put_i16(param_oids.len() as i16);
+        for &oid in param_oids {
+            p.put_i32(oid as i32);
+        }
+        self.write_frame(b'P', &p).await;
+
+        // Bind
+        let mut b = BytesMut::new();
+        b.put_slice(b"portal1\0stmt1\0");
+        b.put_i16(param_formats.len() as i16);
+        for &f in param_formats {
+            b.put_i16(f);
+        }
+        b.put_i16(params.len() as i16);
+        for param in params {
+            match param {
+                None => b.put_i32(-1),
+                Some(bytes) => {
+                    b.put_i32(bytes.len() as i32);
+                    b.put_slice(bytes);
+                }
+            }
+        }
+        b.put_i16(result_formats.len() as i16);
+        for &f in result_formats {
+            b.put_i16(f);
+        }
+        self.write_frame(b'B', &b).await;
+
+        // Describe Portal
+        let mut d = BytesMut::new();
+        d.put_u8(b'P');
+        d.put_slice(b"portal1\0");
+        self.write_frame(b'D', &d).await;
+
+        // Execute
+        let mut e = BytesMut::new();
+        e.put_slice(b"portal1\0");
+        e.put_i32(0);
+        self.write_frame(b'E', &e).await;
+
+        // Close statement
+        let mut c = BytesMut::new();
+        c.put_u8(b'S');
+        c.put_slice(b"stmt1\0");
+        self.write_frame(b'C', &c).await;
+
+        // Sync
+        self.write_frame(b'S', &[]).await;
+        self.collect_until_ready().await
+    }
+
+    pub async fn copy_in(&mut self, sql: &str, payload_data: &[u8]) -> PgQueryResp {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        self.write_frame(b'Q', &payload).await;
+        let (tag, _) = self.read_frame().await;
+        assert_eq!(tag, b'G', "expected CopyInResponse");
+        self.write_frame(b'd', payload_data).await;
+        self.write_frame(b'c', &[]).await;
+        self.collect_until_ready().await
+    }
+
+    pub async fn copy_out(&mut self, sql: &str) -> (Vec<u8>, PgQueryResp) {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        self.write_frame(b'Q', &payload).await;
+        let mut out_bytes = Vec::new();
+        let mut resp = PgQueryResp {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            tags: Vec::new(),
+            error_sqlstate: None,
+            error_message: None,
+            tx_status: b'I',
+        };
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'H' | b'c' => {}
+                b'd' => out_bytes.extend_from_slice(&body),
+                b'C' => {
+                    let s = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                    resp.tags.push(s.to_owned());
+                }
+                b'E' => {
+                    let (c, m) = parse_error_fields(&body);
+                    resp.error_sqlstate = Some(c);
+                    resp.error_message = Some(m);
+                }
+                b'Z' => {
+                    resp.tx_status = body[0];
+                    return (out_bytes, resp);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn collect_until_ready(&mut self) -> PgQueryResp {
+        let mut resp = PgQueryResp {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            tags: Vec::new(),
+            error_sqlstate: None,
+            error_message: None,
+            tx_status: b'I',
+        };
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'T' => {
+                    let ncols = i16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    for _ in 0..ncols {
+                        let nul = body[pos..].iter().position(|&b| b == 0).unwrap();
+                        let name = std::str::from_utf8(&body[pos..pos + nul])
+                            .unwrap()
+                            .to_owned();
+                        pos += nul + 1;
+                        let _table_oid = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                        pos += 4;
+                        let _attr = i16::from_be_bytes(body[pos..pos + 2].try_into().unwrap());
+                        pos += 2;
+                        let type_oid = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                        pos += 4 + 2 + 4 + 2;
+                        resp.columns.push((name, type_oid));
+                    }
+                }
+                b'D' => {
+                    let ncols = i16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    let mut row = Vec::with_capacity(ncols);
+                    for _ in 0..ncols {
+                        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                        pos += 4;
+                        if len < 0 {
+                            row.push(None);
+                        } else {
+                            let end = pos + len as usize;
+                            row.push(Some(String::from_utf8_lossy(&body[pos..end]).into_owned()));
+                            pos = end;
+                        }
+                    }
+                    resp.rows.push(row);
+                }
+                b'C' => {
+                    let s = std::str::from_utf8(&body[..body.len() - 1]).unwrap();
+                    resp.tags.push(s.to_owned());
+                }
+                b'E' => {
+                    let (c, m) = parse_error_fields(&body);
+                    resp.error_sqlstate = Some(c);
+                    resp.error_message = Some(m);
+                }
+                b'Z' => {
+                    resp.tx_status = body[0];
+                    return resp;
+                }
+                b'1' | b'2' | b'3' | b'n' | b't' | b'I' | b's' => {}
+                other => panic!("unexpected backend frame 0x{other:02x}"),
+            }
+        }
+    }
+
+    async fn write_frame(&mut self, tag: u8, payload: &[u8]) {
+        let mut frame = BytesMut::with_capacity(5 + payload.len());
+        frame.put_u8(tag);
+        frame.put_i32((4 + payload.len()) as i32);
+        frame.put_slice(payload);
+        self.stream.write_all(&frame).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
+    async fn read_frame(&mut self) -> (u8, Vec<u8>) {
+        let tag = self.stream.read_u8().await.unwrap();
+        let len = self.stream.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() {
+            self.stream.read_exact(&mut body).await.unwrap();
+        }
+        (tag, body)
+    }
+}
+
+fn parse_error_fields(body: &[u8]) -> (String, String) {
+    let mut pos = 0;
+    let mut code = String::new();
+    let mut msg = String::new();
+    while pos < body.len() && body[pos] != 0 {
+        let kind = body[pos];
+        pos += 1;
+        let nul = body[pos..].iter().position(|&b| b == 0).unwrap();
+        let val = std::str::from_utf8(&body[pos..pos + nul]).unwrap();
+        pos += nul + 1;
+        if kind == b'C' {
+            code = val.to_owned();
+        } else if kind == b'M' {
+            msg = val.to_owned();
+        }
+    }
+    (code, msg)
+}
+
+/// Signed HTTP/1.1 client for `:8086` AWS RDS Data API (`rds-data`).
+pub async fn send_rds_data_request(
+    addr: SocketAddr,
+    path: &str,
+    body_json: &JsonValue,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> (u16, Option<String>, JsonValue) {
+    let body = serde_json::to_vec(body_json).unwrap();
+    let payload_hash = sha256_hex(&body);
+    let host = addr.to_string();
+    let amz_date = format_amz_date(now_secs());
+    let mut headers = vec![
+        ("host", host.as_str()),
+        ("x-amz-content-sha256", payload_hash.as_str()),
+        ("x-amz-date", amz_date.as_str()),
+    ];
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token", tok));
+    }
+    let auth_header = auth::sigv4::sign_v4(
+        SigV4Credentials {
+            access_key,
+            secret_key,
+            region: "us-east-1",
+            service: "rds-data",
+        },
+        "POST",
+        path,
+        "",
+        &headers,
+        &amz_date,
+        &payload_hash,
+    );
+
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         X-Amz-Date: {amz_date}\r\n\
+         X-Amz-Content-Sha256: {payload_hash}\r\n\
+         Authorization: {auth_header}\r\n",
+        body.len()
+    );
+    if let Some(tok) = session_token {
+        req.push_str(&format!("X-Amz-Security-Token: {tok}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let err_type = head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("x-amzn-errortype")
+            .then(|| v.trim().to_owned())
+    });
+    let resp_json: JsonValue = serde_json::from_slice(&raw[split + 4..]).unwrap();
+    (status, err_type, resp_json)
+}

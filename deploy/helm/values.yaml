@@ -36,6 +36,10 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-sqs
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  gwRdb:
+    repository: ghcr.io/gldscc/gamja-gw-rdb
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   idVault:
     repository: ghcr.io/gldscc/gamja-id
     tag: "0.2.0"
@@ -481,6 +485,45 @@ sqs:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
+# Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics)
+rdb:
+  enabled: false
+  replicaCount: 1
+  port: 5432
+  dataApiPort: 8086
+  metricsPort: 9090
+  region: us-east-1
+  cluster: default
+  maxConnections: 64
+  maxActiveRequests: 64
+  maxBlockingWorkers: 32
+  maxBodyBytes: 20971520
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
 # Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics)
 idVault:
   enabled: false
@@ -543,7 +586,7 @@ topologySpreadConstraints: []
 tolerations: []
 
 # 2-Zone NetworkPolicy:
-# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / id-vault; nfsCIDRs -> gw-nfs)
+# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
 # - Zone 2 (gamja-agent:7000 ONLY from internal gateways/console/CSI/controller — NEVER from external ingress)
 networkPolicy:
   enabled: false
@@ -551,12 +594,13 @@ networkPolicy:
   httpNamespaceSelector: null
   httpPodSelector: null
   nfsCIDRs: []
+  rdbCIDRs: []
   metricsCIDRs: []
   metricsNamespaceSelector: null
   metricsPodSelector: null
   internalPeers: [] # Additional NetworkPolicyPeer entries allowed to reach gamja-agent:7000 (e.g. controller/CSI ns)
 
-# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, id-vault).
+# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-rdb Data API, id-vault).
 # Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
 ingress:
   enabled: false
@@ -568,6 +612,7 @@ ingress:
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
+  rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""
 

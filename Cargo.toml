@@ -5,6 +5,7 @@ members = [
     "apps/agent",
     "apps/gw-s3",
     "apps/gw-sqs",
+    "apps/gw-rdb",
     "apps/gw-table",
     "apps/gw-nfs",
     "apps/gw-registry",
