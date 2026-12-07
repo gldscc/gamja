@@ -1,0 +1,516 @@
+//! In-memory ports and an HTTP-level harness.
+
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use function::{
+    LambdaError, LambdaResult, LambdaService,
+    aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
+    ports::{
+        CodeBundleStore, DeleteFunctionResult, FunctionMetadataStore, FunctionRuntime,
+        InvocationOutcome, InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
+    },
+    record::{
+        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
+        VersionPublish, VersionRef,
+    },
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub const REGION: &str = "us-east-1";
+pub const NS: &str = "acme";
+pub const ROLE: &str = "arn:aws:iam::acme:role/lambda-exec";
+pub const FUNCTIONS: &str = "/2015-03-31/functions";
+
+type FunctionKey = (String, String);
+
+#[derive(Default)]
+pub struct Tables {
+    pub functions: BTreeMap<FunctionKey, FunctionRecord>,
+    pub versions: BTreeMap<(FunctionKey, u64), FunctionVersionRecord>,
+    pub aliases: BTreeMap<(FunctionKey, String), AliasRecord>,
+    /// Number of upcoming function commits that lose a race to a concurrent configuration change.
+    pub lose_races: usize,
+    /// Commit the next code update, then report an ambiguous failure.
+    pub ambiguous_code_commit: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct MemMetadata(pub Arc<Mutex<Tables>>);
+
+fn key(ns: &str, name: &str) -> FunctionKey {
+    (ns.to_owned(), name.to_owned())
+}
+
+fn missing(what: &str) -> LambdaError {
+    LambdaError::ResourceNotFound(format!("{what} not found"))
+}
+
+fn page<T: Clone>(matching: impl Iterator<Item = T>, max_items: usize) -> Page<T> {
+    let mut items: Vec<T> = matching.take(max_items + 1).collect();
+    let has_more = items.len() > max_items;
+    items.truncate(max_items);
+    Page { items, has_more }
+}
+
+impl Tables {
+    fn function(&mut self, ns: &str, name: &str) -> LambdaResult<&mut FunctionRecord> {
+        self.functions
+            .get_mut(&key(ns, name))
+            .ok_or_else(|| missing("function"))
+    }
+
+    fn function_at(
+        &mut self,
+        ns: &str,
+        name: &str,
+        expected: &str,
+    ) -> LambdaResult<&mut FunctionRecord> {
+        let race = self.lose_races > 0;
+        self.lose_races = self.lose_races.saturating_sub(1);
+        let races_left = self.lose_races;
+        let record = self.function(ns, name)?;
+        if race {
+            record.revision_id = format!("concurrent-{races_left}");
+        }
+        record.check_revision(expected)?;
+        Ok(record)
+    }
+
+    fn check_target(&self, alias: &AliasRecord) -> LambdaResult<()> {
+        let function = key(&alias.namespace, &alias.function_name);
+        let exists = self.functions.contains_key(&function)
+            && match alias.target {
+                VersionRef::Latest => true,
+                VersionRef::Published(v) => self.versions.contains_key(&(function, v)),
+            };
+        exists.then_some(()).ok_or_else(|| missing("version"))
+    }
+}
+
+fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
+    (
+        key(&alias.namespace, &alias.function_name),
+        alias.name.clone(),
+    )
+}
+
+#[async_trait]
+impl FunctionMetadataStore for MemMetadata {
+    async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()> {
+        let mut t = self.0.lock();
+        let key = key(&record.namespace, &record.name);
+        if t.functions.contains_key(&key) {
+            return Err(LambdaError::ResourceConflict("exists".into()));
+        }
+        t.functions.insert(key, record);
+        Ok(())
+    }
+
+    async fn get_function(&self, ns: &str, name: &str) -> LambdaResult<Option<FunctionRecord>> {
+        Ok(self.0.lock().functions.get(&key(ns, name)).cloned())
+    }
+
+    async fn list_functions(
+        &self,
+        ns: &str,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<FunctionRecord>> {
+        let t = self.0.lock();
+        let matching = t
+            .functions
+            .values()
+            .filter(|f| f.namespace == ns && marker.is_none_or(|m| f.name.as_str() > m));
+        Ok(page(matching.cloned(), max_items))
+    }
+
+    async fn update_function_code(
+        &self,
+        ns: &str,
+        name: &str,
+        update: CodeUpdate,
+        expected: &str,
+    ) -> LambdaResult<FunctionRecord> {
+        let mut t = self.0.lock();
+        let record = t.function_at(ns, name, expected)?;
+        record.apply_code(update);
+        let record = record.clone();
+        if std::mem::take(&mut t.ambiguous_code_commit) {
+            return Err(LambdaError::Service("connection reset after commit".into()));
+        }
+        Ok(record)
+    }
+
+    async fn update_function_configuration(
+        &self,
+        ns: &str,
+        name: &str,
+        update: ConfigurationUpdate,
+        expected: &str,
+    ) -> LambdaResult<FunctionRecord> {
+        let mut t = self.0.lock();
+        let record = t.function_at(ns, name, expected)?;
+        record.apply_configuration(update);
+        Ok(record.clone())
+    }
+
+    async fn publish_version(
+        &self,
+        ns: &str,
+        name: &str,
+        publish: VersionPublish,
+        expected: &str,
+    ) -> LambdaResult<FunctionVersionRecord> {
+        let mut t = self.0.lock();
+        let version = t.function_at(ns, name, expected)?.apply_publish(publish)?;
+        t.versions
+            .insert((key(ns, name), version.version), version.clone());
+        Ok(version)
+    }
+
+    async fn get_version(
+        &self,
+        ns: &str,
+        name: &str,
+        version: u64,
+    ) -> LambdaResult<Option<FunctionVersionRecord>> {
+        Ok(self
+            .0
+            .lock()
+            .versions
+            .get(&(key(ns, name), version))
+            .cloned())
+    }
+
+    async fn list_versions(
+        &self,
+        ns: &str,
+        name: &str,
+        marker: Option<u64>,
+        max_items: usize,
+    ) -> LambdaResult<Page<FunctionVersionRecord>> {
+        let t = self.0.lock();
+        let matching = t.versions.values().filter(|v| {
+            v.namespace == ns && v.name == name && marker.is_none_or(|m| v.version > m)
+        });
+        Ok(page(matching.cloned(), max_items))
+    }
+
+    async fn create_alias(&self, record: AliasRecord) -> LambdaResult<()> {
+        let mut t = self.0.lock();
+        t.check_target(&record)?;
+        if t.aliases.contains_key(&alias_key(&record)) {
+            return Err(LambdaError::ResourceConflict("alias exists".into()));
+        }
+        t.aliases.insert(alias_key(&record), record);
+        Ok(())
+    }
+
+    async fn get_alias(
+        &self,
+        ns: &str,
+        function_name: &str,
+        alias: &str,
+    ) -> LambdaResult<Option<AliasRecord>> {
+        let key = (key(ns, function_name), alias.to_owned());
+        Ok(self.0.lock().aliases.get(&key).cloned())
+    }
+
+    async fn list_aliases(
+        &self,
+        ns: &str,
+        function_name: &str,
+        target: Option<VersionRef>,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<AliasRecord>> {
+        let t = self.0.lock();
+        let matching = t.aliases.values().filter(|a| {
+            a.namespace == ns
+                && a.function_name == function_name
+                && target.is_none_or(|v| a.target == v)
+                && marker.is_none_or(|m| a.name.as_str() > m)
+        });
+        Ok(page(matching.cloned(), max_items))
+    }
+
+    async fn update_alias(&self, record: AliasRecord, expected: &str) -> LambdaResult<()> {
+        let mut t = self.0.lock();
+        t.check_target(&record)?;
+        let current = t
+            .aliases
+            .get_mut(&alias_key(&record))
+            .ok_or_else(|| missing("alias"))?;
+        current.check_revision(expected)?;
+        *current = record;
+        Ok(())
+    }
+
+    async fn delete_alias(&self, ns: &str, function_name: &str, alias: &str) -> LambdaResult<()> {
+        let mut t = self.0.lock();
+        t.function(ns, function_name)?;
+        t.aliases
+            .remove(&(key(ns, function_name), alias.to_owned()));
+        Ok(())
+    }
+
+    async fn tag_resource(
+        &self,
+        ns: &str,
+        name: &str,
+        tags: BTreeMap<String, String>,
+    ) -> LambdaResult<()> {
+        self.0.lock().function(ns, name)?.apply_tags(tags)
+    }
+
+    async fn untag_resource(&self, ns: &str, name: &str, tag_keys: &[String]) -> LambdaResult<()> {
+        self.0.lock().function(ns, name)?.remove_tags(tag_keys);
+        Ok(())
+    }
+
+    async fn list_tags(&self, ns: &str, name: &str) -> LambdaResult<BTreeMap<String, String>> {
+        Ok(self.0.lock().function(ns, name)?.tags.clone())
+    }
+
+    async fn delete_function(
+        &self,
+        ns: &str,
+        name: &str,
+        version: Option<u64>,
+    ) -> LambdaResult<DeleteFunctionResult> {
+        let mut t = self.0.lock();
+        let function = key(ns, name);
+        let mut deleted_blob_keys = Vec::new();
+        if let Some(version) = version {
+            let row = (function.clone(), version);
+            if !t.versions.contains_key(&row) {
+                return Err(missing("version"));
+            }
+            if t.aliases
+                .iter()
+                .any(|((f, _), a)| *f == function && a.target == VersionRef::Published(version))
+            {
+                return Err(LambdaError::ResourceConflict("alias references it".into()));
+            }
+            deleted_blob_keys.extend(t.versions.remove(&row).map(|v| v.code.blob_key));
+        } else {
+            let record = t.functions.remove(&function);
+            deleted_blob_keys.push(record.ok_or_else(|| missing("function"))?.code.blob_key);
+            t.aliases.retain(|(f, _), _| *f != function);
+            t.versions.retain(|(f, _), v| {
+                if *f == function {
+                    deleted_blob_keys.push(v.code.blob_key.clone());
+                }
+                *f != function
+            });
+        }
+        Ok(DeleteFunctionResult { deleted_blob_keys })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MemBundles(pub Arc<Mutex<BTreeMap<String, Bytes>>>);
+
+#[async_trait]
+impl CodeBundleStore for MemBundles {
+    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> LambdaResult<StoredBundleMeta> {
+        let meta = StoredBundleMeta {
+            sha256_base64: STANDARD.encode(model::crypto::sha256(&bytes)),
+            code_size: bytes.len() as u64,
+        };
+        let previous = self.0.lock().insert(blob_key.to_owned(), bytes);
+        assert!(previous.is_none(), "blob key {blob_key} was reused");
+        Ok(meta)
+    }
+
+    async fn get_bundle(&self, blob_key: &str) -> LambdaResult<Bytes> {
+        let blobs = self.0.lock();
+        blobs.get(blob_key).cloned().ok_or_else(|| missing("blob"))
+    }
+
+    async fn delete_bundles(&self, blob_keys: &[String]) -> LambdaResult<()> {
+        let mut blobs = self.0.lock();
+        for key in blob_keys {
+            blobs.remove(key);
+        }
+        Ok(())
+    }
+}
+
+/// Records invocations and echoes the payload unless an outcome is scripted.
+#[derive(Clone, Default)]
+pub struct FakeRuntime {
+    pub calls: Arc<Mutex<Vec<InvocationRequest>>>,
+    pub next: Arc<Mutex<Option<LambdaResult<InvocationOutcome>>>>,
+}
+
+#[async_trait]
+impl FunctionRuntime for FakeRuntime {
+    async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
+        self.calls.lock().push(req.clone());
+        self.next.lock().take().unwrap_or(Ok(InvocationOutcome {
+            payload: req.payload,
+            function_error: None,
+            log_tail: None,
+            executed_version: req.executed_version,
+        }))
+    }
+}
+
+pub struct Harness {
+    pub metadata: MemMetadata,
+    pub bundles: MemBundles,
+    pub runtime: FakeRuntime,
+    pub service: Arc<LambdaService<MemMetadata, MemBundles, FakeRuntime>>,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        Self::with_policy(RuntimePolicyConfig::default())
+    }
+
+    pub fn with_policy(policy: RuntimePolicyConfig) -> Self {
+        let metadata = MemMetadata::default();
+        let bundles = MemBundles::default();
+        let runtime = FakeRuntime::default();
+        let service = LambdaService::new(
+            REGION,
+            policy,
+            metadata.clone(),
+            bundles.clone(),
+            runtime.clone(),
+        )
+        .unwrap();
+        Self {
+            metadata,
+            bundles,
+            runtime,
+            service: Arc::new(service),
+        }
+    }
+
+    pub async fn send(&self, req: LambdaHttpRequest) -> LambdaHttpResponse {
+        dispatch(&self.service, &req, NS, |_| async { Ok(()) }).await
+    }
+
+    /// Send a JSON request and return the body, asserting the status.
+    pub async fn call(&self, method: Method, uri: &str, body: Value, status: u16) -> Value {
+        let response = self.send(request(method, uri, body)).await;
+        let text = String::from_utf8_lossy(&response.body).into_owned();
+        assert_eq!(response.status.as_u16(), status, "{uri}: {text}");
+        assert_eq!(header(&response, "x-amzn-requestid"), Some("req-1"));
+        if response.body.is_empty() {
+            return Value::Null;
+        }
+        assert_eq!(header(&response, "content-type"), Some("application/json"));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    pub async fn get(&self, uri: &str) -> Value {
+        self.call(Method::GET, uri, Value::Null, 200).await
+    }
+
+    pub async fn create(&self, name: &str) -> Value {
+        let body = create_body(name, "v1");
+        self.call(Method::POST, FUNCTIONS, body, 201).await
+    }
+
+    /// Assert an error's status, `x-amzn-errortype`, and JSON shape, returning its message.
+    pub async fn expect_error(&self, req: LambdaHttpRequest, status: u16, code: &str) -> String {
+        let uri = req.path.clone();
+        assert_error(&self.send(req).await, status, code, &uri)
+    }
+
+    /// Assert the stored blobs are exactly those referenced by function and version records, each
+    /// owned once and named after its owner.
+    pub fn assert_exact_blob_ownership(&self) {
+        let t = self.metadata.0.lock();
+        let mut owned: Vec<String> = t
+            .functions
+            .values()
+            .map(|f| f.code.blob_key.clone())
+            .chain(t.versions.values().map(|v| {
+                let expected = format!("code/{}/{}/{}", v.namespace, v.name, v.revision_id);
+                assert_eq!(v.code.blob_key, expected);
+                expected
+            }))
+            .collect();
+        owned.sort();
+        let stored: Vec<String> = self.bundles.0.lock().keys().cloned().collect();
+        assert_eq!(stored, owned);
+    }
+}
+
+pub fn assert_error(response: &LambdaHttpResponse, status: u16, code: &str, uri: &str) -> String {
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response.status.as_u16(), status, "{uri}: {body}");
+    assert_eq!(header(response, "x-amzn-errortype"), Some(code), "{uri}");
+    assert_eq!(header(response, "x-amzn-requestid"), Some("req-1"));
+    assert_eq!(body.as_object().unwrap().len(), 1);
+    body["message"].as_str().unwrap().to_owned()
+}
+
+pub fn header<'a>(response: &'a LambdaHttpResponse, name: &str) -> Option<&'a str> {
+    response.headers.get(name).map(|v| v.to_str().unwrap())
+}
+
+pub fn raw_request(method: Method, uri: &str, body: impl Into<Bytes>) -> LambdaHttpRequest {
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    LambdaHttpRequest {
+        request_id: "req-1".into(),
+        method,
+        path: path.into(),
+        query: query.into(),
+        headers: HeaderMap::new(),
+        body: body.into(),
+    }
+}
+
+/// Build a request with a JSON body; `Null` sends no body.
+pub fn request(method: Method, uri: &str, body: Value) -> LambdaHttpRequest {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    raw_request(method, uri, body)
+}
+
+pub fn with_header(
+    mut req: LambdaHttpRequest,
+    name: &'static str,
+    value: &'static str,
+) -> LambdaHttpRequest {
+    req.headers.insert(
+        HeaderName::from_static(name),
+        HeaderValue::from_static(value),
+    );
+    req
+}
+
+/// Bytes with a ZIP signature; extraction belongs to the runtime.
+pub fn bundle(tag: &str) -> Vec<u8> {
+    [b"PK\x03\x04".as_slice(), tag.as_bytes()].concat()
+}
+
+pub fn zip(tag: &str) -> String {
+    STANDARD.encode(bundle(tag))
+}
+
+pub fn sha(tag: &str) -> String {
+    STANDARD.encode(model::crypto::sha256(&bundle(tag)))
+}
+
+pub fn create_body(name: &str, code: &str) -> Value {
+    json!({
+        "FunctionName": name,
+        "Runtime": "nodejs22.x",
+        "Role": ROLE,
+        "Handler": "index.handler",
+        "Code": { "ZipFile": zip(code) },
+    })
+}

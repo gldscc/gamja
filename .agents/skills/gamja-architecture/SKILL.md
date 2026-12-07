@@ -18,7 +18,7 @@ Every workspace member is explicitly classified in `crates/contracts/tests/archi
 | `L2CoreAndTransport` | `volume`, `kv`, `metadata`, `placement`, `transport` | Single-node durable storage core (`volume`, `kv`, `metadata`), cluster placement math, and wire RPC/HTTP transport (isolated from storage engines) |
 | `L3StorageFabric` | `branch`, `replication`, `filesystem`, `objects`, `table` | Copy-on-write branching, quorum replication, POSIX filesystem, object engine, and table/Auto-RAG engine |
 | `L4PoolAndControl` | `pool`, `auth`, `autopilot`, `gateway-kit`, `dashboard`, `hooks` | Multi-device storage pool orchestration, RBAC/OIDC/SigV4 auth, autopilot advisor, shared gateway harness, console dashboard assets, webhook/alert engine |
-| `L5Protocols` | `s3`, `nfs`, `registry`, `webdav` | Protocol wire adapters over `contracts` ports (zero storage-engine dependencies) |
+| `L5Protocols` | `s3`, `nfs`, `registry`, `webdav`, `function` | Protocol wire adapters over `contracts` ports (zero storage-engine dependencies) |
 | `L6Binaries` | `gamja`, `gamja-agent`, `gamja-autopilot`, `gamja-console`, `gamja-controller`, `gamja-csi`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-s3`, `gamja-gw-table`, `gamja-gw-webdav`, `bench` | MSA binary composition, configuration loading, and process entrypoints |
 
 ### Domain Isolation Invariants
@@ -27,7 +27,7 @@ Every workspace member is explicitly classified in `crates/contracts/tests/archi
 - **`replication`**: isolated from `pool`, `branch`, `filesystem`, `objects`, `table`, `transport`, and protocol/control crates.
 - **`table`**: isolated from `pool`, `replication`, `filesystem`, `objects`, `transport`, and protocol/control crates.
 - **`transport` vs. Storage**: `transport` never depends on storage engines or `gateway-kit`; storage engines (`volume`..`pool`) never depend on `transport`, `gateway-kit`, `auth`, `autopilot`, `dashboard`, `hooks`, or protocol crates.
-- **Stateless Protocol Gateways**: `s3`, `nfs`, `registry`, `webdav` and `gamja-gw-*` binaries never link storage engines (`pool`, `replication`, `volume`, `kv`, `metadata`, `filesystem`, `objects`, `branch`, `erasure`, `table`, `vector`).
+- **Stateless Protocol Gateways**: `s3`, `nfs`, `registry`, `webdav`, `function` and `gamja-gw-*` binaries never link storage engines (`pool`, `replication`, `volume`, `kv`, `metadata`, `filesystem`, `objects`, `branch`, `erasure`, `table`, `vector`).
 - **Storage-Core JSON Ban**: `volume`, `kv`, `metadata`, `branch`, `replication`, `filesystem`, `objects`, `table`, `vector`, and `erasure` must never add `serde_json` to `[dependencies]`. (`pool` keeps a documented exception for external backup manifest verification.)
 
 ## 2. SSOT Reuse Rules & Compiler Locks

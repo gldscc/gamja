@@ -24,6 +24,7 @@ members = [
     "crates/rdb",
     "crates/nfs",
     "crates/filesystem",
+    "crates/function",
     "crates/pki",
     "crates/transport",
     "crates/gateway-kit",
@@ -66,6 +67,8 @@ dav-server = { version = "=0.12.0", default-features = false }
 der = { version = "0.8.3", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 fastcdc = "5.0.0"
+# Safe-Rust `miniz_oxide` DEFLATE backend: function bundles are untrusted tenant input.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.13"
@@ -87,6 +90,9 @@ prost-build = "0.14"
 prost-types = "0.14"
 protoc-bin-vendored = "3"
 quinn = { version = "0.11.12", default-features = false }
+# ZIP central-directory reader. The `zip` crate is unusable here: 8.x has open RustSec
+# advisories and >= 9.4.2 hard-depends on `constant_time_eq`, which deny.toml bans.
+rawzip = "0.5.3"
 regex = "1"
 ring = "0.17"
 rustix = "1"
@@ -108,6 +114,8 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = "0.5"
 url = "2"
+# Exact pin: every rusty_v8 release bundles a different V8 engine and breaks its API.
+v8 = "=158.0.0"
 webpki-roots = "1.0.12"
 xmltree = "0.12"
 zeroize = "1"

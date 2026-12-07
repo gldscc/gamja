@@ -1,0 +1,150 @@
+//! Transport-neutral HTTP request/response values for the Lambda REST-JSON protocol.
+
+use super::error::{LambdaError, LambdaResult};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
+use model::encoding::percent_decode_form_utf8;
+use serde::{Serialize, de::DeserializeOwned};
+
+pub const X_AMZN_ERROR_TYPE: HeaderName = HeaderName::from_static("x-amzn-errortype");
+pub const X_AMZN_REQUEST_ID: HeaderName = HeaderName::from_static("x-amzn-requestid");
+pub const X_AMZ_INVOCATION_TYPE: HeaderName = HeaderName::from_static("x-amz-invocation-type");
+pub const X_AMZ_LOG_TYPE: HeaderName = HeaderName::from_static("x-amz-log-type");
+pub const X_AMZ_LOG_RESULT: HeaderName = HeaderName::from_static("x-amz-log-result");
+pub const X_AMZ_CLIENT_CONTEXT: HeaderName = HeaderName::from_static("x-amz-client-context");
+pub const X_AMZ_EXECUTED_VERSION: HeaderName = HeaderName::from_static("x-amz-executed-version");
+pub const X_AMZ_FUNCTION_ERROR: HeaderName = HeaderName::from_static("x-amz-function-error");
+
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
+
+/// Fully buffered request. The gateway caps the body while reading it.
+#[derive(Clone)]
+pub struct LambdaHttpRequest {
+    /// Gateway-assigned ID, echoed in `x-amzn-requestid` and passed to the invocation.
+    pub request_id: String,
+    pub method: Method,
+    /// Raw percent-encoded path.
+    pub path: String,
+    /// Raw query without the leading `?`; may be empty.
+    pub query: String,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+#[derive(Clone, Debug)]
+pub struct LambdaHttpResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl LambdaHttpResponse {
+    pub fn empty(status: StatusCode) -> Self {
+        Self {
+            status,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    pub fn json_bytes(status: StatusCode, body: Bytes) -> Self {
+        Self {
+            status,
+            headers: HeaderMap::from_iter([(CONTENT_TYPE, JSON)]),
+            body,
+        }
+    }
+
+    pub fn json(status: StatusCode, value: &impl Serialize) -> LambdaResult<Self> {
+        let body = serde_json::to_vec(value)
+            .map_err(|e| LambdaError::Service(format!("encode Lambda response: {e}")))?;
+        Ok(Self::json_bytes(status, body.into()))
+    }
+
+    /// Render an error, logging internal detail that the client response omits.
+    pub fn error(error: &LambdaError, request_id: &str) -> Self {
+        if let LambdaError::Service(detail) = error {
+            model::log::error(
+                "lambda",
+                "request failed",
+                &[
+                    model::log::Field::str("request_id", request_id),
+                    model::log::Field::str("error", detail),
+                ],
+            );
+        }
+        let body = serde_json::json!({ "message": error.public_message() }).to_string();
+        let mut response = Self::json_bytes(error.status(), body.into());
+        response
+            .headers
+            .insert(X_AMZN_ERROR_TYPE, HeaderValue::from_static(error.code()));
+        response.with_request_id(request_id)
+    }
+
+    pub(super) fn with_request_id(mut self, request_id: &str) -> Self {
+        if let Ok(value) = HeaderValue::from_str(request_id) {
+            self.headers.insert(X_AMZN_REQUEST_ID, value);
+        }
+        self
+    }
+}
+
+/// Decoded query parameters.
+pub(super) struct Query(Vec<(String, String)>);
+
+impl Query {
+    pub(super) fn parse(raw: &str) -> LambdaResult<Self> {
+        raw.split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                Ok((
+                    percent_decode_form_utf8(key)?,
+                    percent_decode_form_utf8(value)?,
+                ))
+            })
+            .collect::<LambdaResult<_>>()
+            .map(Self)
+    }
+
+    pub(super) fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> {
+        self.0
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Single-valued parameter. Repeats are rejected so that the value authorized is the only one.
+    pub(super) fn get(&self, key: &str) -> LambdaResult<Option<&str>> {
+        let mut values = self.0.iter().filter(|(k, _)| k == key);
+        let first = values.next().map(|(_, v)| v.as_str());
+        if values.next().is_some() {
+            return Err(LambdaError::invalid(format!(
+                "Query parameter '{key}' must be specified at most once"
+            )));
+        }
+        Ok(first)
+    }
+}
+
+/// Parse a JSON request body, treating an empty body as `{}`.
+pub(super) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> LambdaResult<T> {
+    let body = if body.is_empty() { b"{}" } else { body };
+    serde_json::from_slice(body)
+        .map_err(|e| LambdaError::invalid(format!("Could not parse request body into json: {e}")))
+}
+
+/// Read an optional header as text, rejecting non-ASCII values.
+pub(super) fn header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+) -> LambdaResult<Option<&'a str>> {
+    headers
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| LambdaError::invalid(format!("Invalid '{name}' header")))
+        })
+        .transpose()
+}
