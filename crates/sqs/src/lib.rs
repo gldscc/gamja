@@ -11,6 +11,7 @@ pub mod extended;
 pub mod md5;
 pub mod rpc;
 
+pub use cell::store::{SingleSqsStoreRouter, SqsStoreRouter};
 pub use engine::{SqsConfig, SqsEngine};
 pub use rpc::SqsRpcExtension;
 pub use transport::SqsRpcClient;

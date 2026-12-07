@@ -18,6 +18,7 @@ use volume::{
 
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
 const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
+const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
 
 fn is_ddl_schema_key(key: &[u8]) -> bool {
@@ -31,6 +32,7 @@ pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
     key.starts_with(TABLE_KEY_PREFIX)
         || branch::keys::is_internal_branch_key(key)
         || is_auto_rag_kv_key(key)
+        || key.starts_with(CATALOG_KV_PREFIX)
 }
 
 fn is_cow_gen_key(key: &[u8]) -> bool {

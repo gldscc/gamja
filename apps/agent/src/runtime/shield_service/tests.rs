@@ -38,9 +38,10 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         }
     }
     let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
-    let catalog = Catalog::open(owner.clone(), &cfg, None, uploads)?;
+    let catalog = Catalog::open(owner.clone(), Arc::clone(&router), &cfg, None, uploads)?;
     let bucket = catalog.create(Create {
         kind: ContainerKind::Bucket,
         name: "finance".into(),
@@ -52,11 +53,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     let ds = DatasetId(bucket.dataset);
 
     let user_objects = owner.user_objects();
-    let shield = Arc::new(AgentShieldRuntime::new(
-        "agent-worm-test",
-        owner.pool().blob(),
-        catalog,
-    ));
+    let shield = Arc::new(AgentShieldRuntime::new("agent-worm-test", router, catalog));
     let wrapped = shield.wrap_objects(user_objects.clone());
 
     let clean_ledger = b"acct,balance\nA001,100000\n".repeat(128);

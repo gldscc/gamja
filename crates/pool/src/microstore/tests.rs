@@ -1,6 +1,6 @@
 use super::*;
 use model::ObjectCondition;
-use std::{thread, time::Instant};
+use std::{fs, thread, time::Instant};
 
 fn spec(id: &str, path: PathBuf, media_class: MediaClass, shards: Option<usize>) -> DiskSpec {
     DiskSpec {

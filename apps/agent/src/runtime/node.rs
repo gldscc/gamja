@@ -20,7 +20,6 @@ use crate::{
     },
     table_runtime::TableRuntime,
 };
-use arc_swap::ArcSwapOption;
 use contracts::{
     agent::{MaintenanceKind, NodeState, SealSegmentReport},
     controller::TreePosition,
@@ -30,7 +29,7 @@ use contracts::{
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
 use parking_lot::Mutex;
-use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport};
+use pool::{DiskSpec, MicroStoreRouter, MicroStoreShard, ScrubReport};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -50,14 +49,11 @@ pub(super) struct AgentIdentity {
 /// Owned data-plane storage engines, catalogs, and replication handles.
 pub(super) struct DataPlaneHandles {
     pub(super) pool: Option<Arc<pool::approval::Owner>>,
-    pub(super) microstore_config: MicroStoreConfig,
-    pub(super) microstore: Arc<ArcSwapOption<MicroStoreRouter>>,
-    pub(super) microstore_init: Mutex<()>,
+    pub(super) microstore: Arc<MicroStoreRouter>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
-    pub(super) table_runtime: Option<Arc<TableRuntime>>,
     pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) ilm: Arc<AgentIlmRuntime>,
@@ -187,7 +183,10 @@ impl AgentNode {
     }
 
     pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
-        self.data.table_runtime.clone()
+        self.data
+            .table_router
+            .as_ref()
+            .and_then(|r| r.primary_engine().ok())
     }
 
     pub fn shield_detector(&self) -> &Arc<pool::shield::ShieldDetector> {
@@ -328,53 +327,23 @@ impl AgentNode {
         engine.sample_once()
     }
 
-    pub fn microstore_router(&self) -> Option<Arc<MicroStoreRouter>> {
-        self.data.microstore.load().as_ref().map(Arc::clone)
+    pub fn microstore_router(&self) -> Arc<MicroStoreRouter> {
+        Arc::clone(&self.data.microstore)
     }
 
-    pub fn microstore_shard_for_key(&self, key: &[u8]) -> Option<Arc<MicroStoreShard>> {
-        self.data
-            .microstore
-            .load()
-            .as_ref()
-            .map(|r| r.shard_for_key(key))
+    pub fn microstore_shard_for_key(&self, key: &[u8]) -> Arc<MicroStoreShard> {
+        self.data.microstore.shard_for_key(key)
     }
 
     /// Dynamically attach a physical disk to the live [`MicroStoreRouter`] without downtime.
     pub fn add_microstore_disk(&self, disk: DiskSpec) -> Result<Vec<u32>> {
-        if let Some(router) = self.data.microstore.load().as_ref() {
-            let ids = router.add_disk(disk)?;
-            let shards = router.shards();
-            for &id in &ids {
-                if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
-                    self.data.slab_plane.register_local_disk(shard);
-                }
+        let ids = self.data.microstore.add_disk(disk)?;
+        let shards = self.data.microstore.shards();
+        for &id in &ids {
+            if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
+                self.data.slab_plane.register_local_disk(shard);
             }
-            return Ok(ids);
         }
-        let _init = self.data.microstore_init.lock();
-        if let Some(router) = self.data.microstore.load().as_ref() {
-            let ids = router.add_disk(disk)?;
-            let shards = router.shards();
-            for &id in &ids {
-                if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
-                    self.data.slab_plane.register_local_disk(shard);
-                }
-            }
-            return Ok(ids);
-        }
-        let router = Arc::new(MicroStoreRouter::open_with_fabric(
-            self.data.microstore_config.clone(),
-            vec![disk],
-            pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY,
-            Some(Arc::clone(&self.data.slab_plane.fabric)),
-        )?);
-        self.data.slab_plane.attach_microstore_router(&router);
-        for shard in router.shards().iter() {
-            self.data.slab_plane.register_local_disk(shard);
-        }
-        let ids = router.shards().iter().map(|s| s.shard_id).collect();
-        self.data.microstore.store(Some(router));
         Ok(ids)
     }
 
@@ -385,10 +354,7 @@ impl AgentNode {
         disk_id: &str,
         reason: &str,
     ) -> Result<Vec<contracts::replication::ReplicaId>> {
-        let Some(router) = self.data.microstore.load().as_ref().map(Arc::clone) else {
-            return Err(Error::Conflict("micro-store router is not active".into()));
-        };
-        let fenced = router.fence_disk(disk_id, reason);
+        let fenced = self.data.microstore.fence_disk(disk_id, reason);
         for &rep in &fenced {
             self.data.slab_plane.fence_local_disk(rep, reason);
         }
@@ -476,17 +442,20 @@ impl AgentNode {
         }
 
         drop(self.runtime.telemetry_engine.take());
-        drop(self.data.table_router.take());
-        drop(self.data.table_runtime.take());
+        if let Some(table_router) = self.data.table_router.take() {
+            table_router.shutdown();
+        }
         drop(self.data.block_router.take());
         drop(self.data.block_handle.take());
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 
-        if let Some(router) = self.data.microstore.swap(None) {
+        if self.data.pool.is_some() {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            for shard in router.shards().iter() {
-                let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+            for shard in self.data.microstore.shards().iter() {
+                if shard.primary_owner.is_none() {
+                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+                }
             }
         }
 

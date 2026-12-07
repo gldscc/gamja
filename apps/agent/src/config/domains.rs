@@ -141,7 +141,7 @@ impl AgentSecurityConfig {
     }
 }
 
-/// Block devices, approval directory, join candidates, and seeded bucket/share exposure settings.
+/// Block devices, approval directory, join candidates, and dynamic bucket/share exposure settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentDatasetConfig {
     pub devices: Vec<PathBuf>,
@@ -153,8 +153,6 @@ pub struct AgentDatasetConfig {
     pub buckets_enabled: bool,
     #[serde(default = "default_true")]
     pub shares_enabled: bool,
-    #[serde(default)]
-    pub buckets: BTreeMap<String, u64>,
 }
 
 impl Default for AgentDatasetConfig {
@@ -165,14 +163,13 @@ impl Default for AgentDatasetConfig {
             join_candidates: Vec::new(),
             buckets_enabled: true,
             shares_enabled: true,
-            buckets: BTreeMap::new(),
         }
     }
 }
 
 impl AgentDatasetConfig {
     pub fn validate(&self) -> Result<()> {
-        validate_agent_datasets(&self.devices, &self.join_candidates, &self.buckets)
+        validate_agent_datasets(&self.devices, &self.join_candidates)
     }
 }
 
@@ -355,7 +352,6 @@ pub(super) fn validate_agent_security(
 pub(super) fn validate_agent_datasets(
     devices: &[PathBuf],
     join_candidates: &[PathBuf],
-    buckets: &BTreeMap<String, u64>,
 ) -> Result<()> {
     if devices.is_empty()
         || devices.len() > 32
@@ -364,9 +360,6 @@ pub(super) fn validate_agent_datasets(
         return Err(Error::InvalidArgument(
             "gamja-agent requires 1..=32 distinct device/image paths".into(),
         ));
-    }
-    if buckets.len() > 128 || buckets.values().any(|&d| d == u64::MAX) {
-        return Err(Error::InvalidArgument("invalid seeded bucket table".into()));
     }
     if join_candidates.len() > 32
         || join_candidates.iter().collect::<BTreeSet<_>>().len() != join_candidates.len()

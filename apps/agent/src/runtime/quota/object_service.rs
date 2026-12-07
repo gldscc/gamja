@@ -57,7 +57,7 @@ impl PreparingPut for QuotaPreparingPut {
                 prev_size
             };
             let net_add = fed_bytes.saturating_sub(effective_prev);
-            let warn = quota.check_capacity_for_scopes(&scopes, net_add)?;
+            let warn = quota.check_capacity_for_scopes(dataset, &scopes, net_add)?;
             let info = inner.publish(put, worker).await?;
             let delta = signed_delta(info.size, effective_prev);
             quota.record_delta(dataset, &scopes, delta, warn);
@@ -108,7 +108,9 @@ impl QuotaObjectService {
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, condition, !scopes.is_empty());
         let net_add = new_bytes.saturating_sub(prev_size);
-        let warn = self.quota.admit_known_write(&scopes, net_add, new_bytes)?;
+        let warn = self
+            .quota
+            .admit_known_write(dataset, &scopes, net_add, new_bytes)?;
         let info = commit()?;
         let delta = signed_delta(info.size, prev_size);
         self.quota.record_delta(dataset, &scopes, delta, warn);
@@ -146,7 +148,9 @@ impl ObjectService for QuotaObjectService {
                 .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
             return Ok(info);
         }
-        let max_bytes = self.quota.begin_streaming_write(&scopes, prev_size)?;
+        let max_bytes = self
+            .quota
+            .begin_streaming_write(dataset, &scopes, prev_size)?;
         let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
         let result = self
             .inner
@@ -178,7 +182,7 @@ impl ObjectService for QuotaObjectService {
             None
         } else {
             let net_add = (bytes as u64).saturating_sub(prev_size);
-            let _ = self.quota.admit_known_write(&scopes, net_add, 0)?;
+            let _ = self.quota.admit_known_write(dataset, &scopes, net_add, 0)?;
             self.quota.headroom_for_scopes(&scopes, prev_size)
         };
         match self.inner.clone().prepare_put(dataset, key, bytes)? {
@@ -364,7 +368,9 @@ impl ObjectPublication for QuotaObjectService {
                 .record_dataset_delta(dataset, signed_delta(info.size, prev_size));
             return Ok(info);
         }
-        let max_bytes = self.quota.begin_streaming_write(&scopes, prev_size)?;
+        let max_bytes = self
+            .quota
+            .begin_streaming_write(dataset, &scopes, prev_size)?;
         let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
         match pub_svc.put_object_once(request, &mut reader) {
             Ok(info) => {
@@ -395,7 +401,7 @@ mod tests {
         ops::{QuotaRule, TenantQuota},
         puts::{PutWork, VerifiedPut},
     };
-    use pool::{IntoPoolStorageAccess, Pool, QuotaScope};
+    use pool::{Pool, QuotaScope};
     use std::future::Future;
 
     struct InlinePutWorker;
@@ -436,9 +442,10 @@ mod tests {
             }
         }
         let uploads = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
         let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
         cfg.datasets.buckets_enabled = true;
-        let catalog = Catalog::open(owner.clone(), &cfg, None, uploads)?;
+        let catalog = Catalog::open(owner.clone(), Arc::clone(&router), &cfg, None, uploads)?;
         let bucket = catalog.create(Create {
             kind: ContainerKind::Bucket,
             name: "staged".into(),
@@ -449,10 +456,7 @@ mod tests {
         })?;
         let ds = DatasetId(bucket.dataset);
 
-        let quota = Arc::new(AgentQuotaRuntime::new(
-            owner.raw_store().into_storage_access(),
-            catalog,
-        ));
+        let quota = Arc::new(AgentQuotaRuntime::new(router, catalog));
         quota.sync_from_quotas(&[
             TenantQuota {
                 tenant_id: "bucket:staged".into(),

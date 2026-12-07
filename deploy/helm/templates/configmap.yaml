@@ -46,13 +46,6 @@ data:
     dns_names = [{{ printf "%s-agent" $fullname | quote }}, {{ printf "%s-agent-headless" $fullname | quote }}]
     {{- end }}
 
-    {{- if and .Values.s3.enabled .Values.s3.buckets }}
-    [buckets]
-    {{- range $name, $id := .Values.s3.buckets }}
-    {{ $name | quote }} = {{ int64 $id }}
-    {{- end }}
-    {{- end }}
-
     {{- if or .Values.nfs.enabled .Values.webdav.enabled }}
     [nfs_root]
     dataset = {{ int64 .Values.nfs.dataset }}

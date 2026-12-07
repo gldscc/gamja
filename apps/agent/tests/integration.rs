@@ -292,7 +292,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     )?);
     let tok = "gamja-agent-standalone-test-token-32b";
     let cfg: AgentConfig = toml::from_str(&format!(
-        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntoken=\"{tok}\"\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[buckets]\nphotos=10\n[nfs_root]\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntoken=\"{tok}\"\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[nfs_root]\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
         img.to_str().unwrap(), "11".repeat(16)
     )).unwrap();
     let node = AgentNode::start(cfg)?;
@@ -300,9 +300,17 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     let cc = ClientConfig::new(rpc, tok);
 
     let cat = CatalogClient::with_config(cc.clone())?;
+    let photos = cat.create(Create {
+        kind: ContainerKind::Bucket,
+        name: "photos".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+    })?;
     assert!(
         cat.containers(ContainerKind::Bucket)?[0].name == "photos"
-            && !cat.has_pending(DatasetId(10))?
+            && !cat.has_pending(DatasetId(photos.dataset))?
     );
     let b = cat.create(Create {
         kind: ContainerKind::Bucket,
@@ -455,12 +463,23 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
         ("GAMJA_AGENT_BIND", "127.0.0.1:0"),
         ("GAMJA_METRICS_BIND", "off"),
         ("GAMJA_TLS_DIR", tls_dir.to_str().unwrap()),
-        ("GAMJA_BUCKETS", "archive=10"),
     ])?)?;
     let addr = node.rpc_addr();
+    let cat = CatalogClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &sc, &sk)?;
+    let archive_ds = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "archive".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
     let s3c = ObjectClient::with_tls(ClientConfig::mtls(addr), 1, &ca_pem, &sc, &sk)?;
     s3c.clone().with_scope("user")?.put_object_bytes(
-        DatasetId(10),
+        archive_ds,
         "obj",
         b"ok",
         ObjectCondition::Missing,
@@ -468,7 +487,7 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
     )?;
     assert!(matches!(
         s3c.with_scope("protocol:registry")?
-            .head_object(DatasetId(10), "obj"),
+            .head_object(archive_ds, "obj"),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
@@ -505,7 +524,6 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         ("GAMJA_METRICS_BIND", "127.0.0.1:0"),
         ("GAMJA_AGENT_TOKEN", tok),
         ("GAMJA_AGENT_ALLOW_CONSOLE_ADMIN", "true"),
-        ("GAMJA_BUCKETS", "data=10"),
         ("GAMJA_GC_INTERVAL_SECS", "300"),
         ("GAMJA_GC_BANDWIDTH_MIB_S", "32"),
         ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "900"),
@@ -537,6 +555,18 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         node.metrics_addr().unwrap(),
         node.raw_store().unwrap(),
     );
+    let cat = CatalogClient::with_config(ClientConfig::new(rpc, tok))?;
+    let data_ds = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "data".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
     let objs = ObjectClient::with_config(ClientConfig::new(rpc, tok), 1)?.with_scope("user")?;
     let adm = AgentClient::with_config(ClientConfig::new(rpc, tok))?;
 
@@ -558,16 +588,15 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         tx.append_bytes(&dead).map(|_| ())
     })?;
     objs.put_object(
-        DatasetId(10),
+        data_ds,
         "dead",
         &mut std::io::Cursor::new(&dead),
         ObjectCondition::Missing,
         &[],
     )?;
-    let linfo =
-        objs.put_object_bytes(DatasetId(10), "live", &live, ObjectCondition::Missing, &[])?;
+    let linfo = objs.put_object_bytes(data_ds, "live", &live, ObjectCondition::Missing, &[])?;
     let pinned = store.snapshot()?;
-    objs.delete_object(DatasetId(10), "dead", ObjectCondition::Any)?;
+    objs.delete_object(data_ds, "dead", ObjectCondition::Any)?;
     store.transaction(|tx| {
         for k in &dead_row_keys {
             tx.delete(k)?;

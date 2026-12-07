@@ -10,7 +10,7 @@ use contracts::{
 };
 use model::Result;
 use pool::MicroStoreRouter;
-use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, SingleStoreRouter};
+use rdb::{RdbConfig, RdbEngine, RdbStoreRouter};
 use std::sync::Arc;
 use transport::RdbRpcExtension;
 use volume::Store;
@@ -30,17 +30,15 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
 
 /// Dependencies required to mount `:7000` `/v1/rdb/*` on `gamja-agent`.
 pub struct RdbExtensionDeps {
-    pub single_store: Arc<Store>,
-    pub microstore_router: Option<Arc<MicroStoreRouter>>,
+    pub microstore_router: Arc<MicroStoreRouter>,
     pub slab: Arc<dyn SlabPort>,
     pub table: Arc<dyn TablePort>,
     pub ensure: Arc<dyn PlatformTableEnsurePort>,
     pub sqs: Arc<dyn SqsPort>,
 }
 
-/// Build the `:7000` `/v1/rdb/*` RPC extension backed by deterministic multi-disk
-/// `MicroStoreRouter` (or single-disk store), `SlabFabric`, `_gamja.rdb.*` platform tables,
-/// and `SqsEngine` transactional outbox delivery.
+/// Build the `:7000` `/v1/rdb/*` RPC extension backed by unconditional [`MicroStoreRouter`],
+/// `SlabFabric`, `_gamja.rdb.*` platform tables, and `SqsEngine` transactional outbox delivery.
 pub fn build_rdb_extension(deps: RdbExtensionDeps) -> RdbRpcExtension {
     let mut config = RdbConfig::default();
     if let Ok(region) = std::env::var(model::env::RDB_REGION)
@@ -53,10 +51,9 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> RdbRpcExtension {
     {
         config.default_cluster = cluster;
     }
-    let store_router: Arc<dyn RdbStoreRouter> = match deps.microstore_router {
-        Some(router) => Arc::new(MicroStoreRdbRouter { router }),
-        None => Arc::new(SingleStoreRouter::new(deps.single_store)),
-    };
+    let store_router: Arc<dyn RdbStoreRouter> = Arc::new(MicroStoreRdbRouter {
+        router: deps.microstore_router,
+    });
     let platform_tables = PlatformTableClient::new(deps.table, deps.ensure);
     let engine = RdbEngine::open(
         store_router,

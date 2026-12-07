@@ -38,7 +38,7 @@ pub(crate) struct SlabPlane {
     pub(crate) rpc_handler: Arc<SlabRpcService>,
     local_target: ReplicaTarget,
     extra_local_targets: Mutex<HashMap<ReplicaId, ReplicaTarget>>,
-    router_hook: Arc<ArcSwapOption<pool::MicroStoreRouter>>,
+    router_hook: Arc<ArcSwapOption<std::sync::Weak<pool::MicroStoreRouter>>>,
     last_synced: Mutex<SyncedTopology>,
 }
 
@@ -57,11 +57,11 @@ impl SlabPlane {
             .map(|r| r.replica_id)
             .or(config.identity.replica_id)
             .unwrap_or_else(|| derive_replica_id(pool_id, &config.identity.node_id));
-        let router_hook: Arc<ArcSwapOption<pool::MicroStoreRouter>> =
+        let router_hook: Arc<ArcSwapOption<std::sync::Weak<pool::MicroStoreRouter>>> =
             Arc::new(ArcSwapOption::empty());
         let hook_ref = Arc::clone(&router_hook);
         let on_fenced = Arc::new(move |rep: ReplicaId, reason: &str| {
-            if let Some(router) = hook_ref.load().as_ref() {
+            if let Some(router) = hook_ref.load().as_ref().and_then(|w| w.upgrade()) {
                 router.fence_replica(rep, reason);
             }
             model::log::warn(
@@ -219,7 +219,8 @@ impl SlabPlane {
     }
 
     pub(crate) fn attach_microstore_router(&self, router: &Arc<pool::MicroStoreRouter>) {
-        self.router_hook.store(Some(Arc::clone(router)));
+        self.router_hook
+            .store(Some(Arc::new(Arc::downgrade(router))));
     }
 
     pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {

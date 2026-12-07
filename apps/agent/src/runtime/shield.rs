@@ -14,10 +14,10 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms};
 use parking_lot::Mutex;
-use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
+use pool::{MicroStoreRouter, WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -70,12 +70,12 @@ fn check_quarantine_read(quarantine: &QuarantineSet, principal_id: &str) -> Resu
 }
 
 /// Agent-local ransomware shield runtime combining `ShieldDetector`, wait-free
-/// [`contracts::QuarantineSet`], and `CloudEvent` emission.
+/// [`contracts::QuarantineSet`], [`MicroStoreRouter`], and `CloudEvent` emission.
 pub struct AgentShieldRuntime {
     node_id: String,
     detector: Arc<ShieldDetector>,
     quarantine: Arc<QuarantineSet>,
-    blob: Arc<NativeBlob>,
+    router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
     objects: ArcSwapOption<Arc<dyn ObjectService>>,
     bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
@@ -87,7 +87,11 @@ pub struct AgentShieldRuntime {
 }
 
 impl AgentShieldRuntime {
-    pub fn new(node_id: impl Into<String>, blob: Arc<NativeBlob>, catalog: Arc<Catalog>) -> Self {
+    pub fn new(
+        node_id: impl Into<String>,
+        router: Arc<MicroStoreRouter>,
+        catalog: Arc<Catalog>,
+    ) -> Self {
         let (broadcast_tx, _) = broadcast::channel(256);
         let mut initial_buckets = BTreeMap::new();
         if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {
@@ -99,7 +103,7 @@ impl AgentShieldRuntime {
             node_id: node_id.into(),
             detector: Arc::new(ShieldDetector::with_defaults()),
             quarantine: Arc::new(QuarantineSet::new()),
-            blob,
+            router,
             catalog,
             objects: ArcSwapOption::empty(),
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
@@ -119,8 +123,8 @@ impl AgentShieldRuntime {
         &self.quarantine
     }
 
-    pub(super) fn blob(&self) -> &Arc<NativeBlob> {
-        &self.blob
+    pub(super) fn router(&self) -> &Arc<MicroStoreRouter> {
+        &self.router
     }
 
     pub(super) fn catalog(&self) -> &Arc<Catalog> {
@@ -163,9 +167,18 @@ impl AgentShieldRuntime {
     }
 
     pub fn status_reply(&self) -> ShieldStatusReply {
-        let active_worm_locks = WormLockStore::new(self.blob.store().clone())
-            .list_worm_locks()
-            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let mut active_worm_locks = Vec::new();
+        for shard in self.router.healthy_shards() {
+            let locks = WormLockStore::new(Arc::clone(&shard.store))
+                .list_worm_locks()
+                .unwrap_or_default();
+            for lock in locks {
+                if seen.insert(lock.lock_id.clone()) {
+                    active_worm_locks.push(lock);
+                }
+            }
+        }
         ShieldStatusReply {
             policy: self.detector.policy(),
             active_worm_locks,
@@ -260,7 +273,10 @@ impl AgentShieldRuntime {
             return;
         }
         let magic = &sample[..sample.len().min(16)];
-        let compressed_bytes = committed_stored_bytes(&self.blob, info, sample);
+        let compressed_bytes = match self.router.shard_for_dataset_healthy(dataset) {
+            Ok(shard) => committed_stored_bytes(shard.pool.blob().as_ref(), info, sample),
+            Err(_) => estimate_compressed_bytes(info.size, sample),
+        };
         let bucket = self.resolve_bucket(dataset);
         let now_ms = now_ms();
         if let Some(alert) = self

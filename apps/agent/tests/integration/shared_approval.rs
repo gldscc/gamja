@@ -80,7 +80,6 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     cfg.network.max_blocking_workers = 4;
     cfg.datasets.buckets_enabled = true;
     cfg.datasets.shares_enabled = true;
-    cfg.datasets.buckets = BTreeMap::from([("archive".into(), 10)]);
     cfg.nfs_root = Some(NfsRootConfig {
         dataset: 20,
         create: true,

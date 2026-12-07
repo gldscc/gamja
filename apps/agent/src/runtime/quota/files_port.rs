@@ -99,7 +99,7 @@ impl QuotaFilesPort {
         let growth = projected_end.saturating_sub(old_size);
         let warn = self
             .quota
-            .admit_known_write(&scopes, growth, len as u64)
+            .admit_known_write(self.dataset, &scopes, growth, len as u64)
             .map_err(Self::map_quota_err)?;
         let written = do_write()?;
         let actual_end = offset.saturating_add(written as u64);
@@ -131,7 +131,7 @@ impl FilesMetaPort for QuotaFilesPort {
         let init_size = attributes.size.unwrap_or(0);
         let warn = self
             .quota
-            .admit_known_write(&scopes, init_size, init_size)
+            .admit_known_write(self.dataset, &scopes, init_size, init_size)
             .map_err(Self::map_quota_err)?;
         let inode = self
             .inner
@@ -231,7 +231,7 @@ impl FilesMetaPort for QuotaFilesPort {
         let growth = new_size.saturating_sub(old_size);
         let warn = if growth > 0 {
             self.quota
-                .admit_known_write(&scopes, growth, growth)
+                .admit_known_write(self.dataset, &scopes, growth, growth)
                 .map_err(Self::map_quota_err)?
         } else {
             false
@@ -297,7 +297,7 @@ impl FilesIoPort for QuotaFilesPort {
         }
         let max_bytes = self
             .quota
-            .begin_streaming_write(&scopes, prev_size)
+            .begin_streaming_write(self.dataset, &scopes, prev_size)
             .map_err(Self::map_quota_err)?;
         let mut reader = QuotaCountingReader::new(input, &self.quota, &scopes, max_bytes);
         match self.inner.replace_file(
@@ -362,7 +362,7 @@ impl FilesIoPort for QuotaFilesPort {
         let first_inode = ops.first().map_or(0, |op| op.inode);
         let warn = self
             .quota
-            .admit_known_write(&scopes, projected_growth, total_io)
+            .admit_known_write(self.dataset, &scopes, projected_growth, total_io)
             .map_err(|err| WriteGroupError::rejected(first_inode, Self::map_quota_err(err)))?;
 
         let counts = self.inner.write_group_slices(ops)?;
@@ -417,7 +417,7 @@ impl FilesTreePort for QuotaFilesPort {
         let net_add = copy_bytes.saturating_sub(prev_target);
         let warn = if matches!(request.kind, TreeEditKind::CopyTree) && !scopes.is_empty() {
             self.quota
-                .admit_known_write(&scopes, net_add, copy_bytes)
+                .admit_known_write(self.dataset, &scopes, net_add, copy_bytes)
                 .map_err(Self::map_quota_err)?
         } else {
             false

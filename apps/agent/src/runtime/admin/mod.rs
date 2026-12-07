@@ -42,6 +42,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) primary_affinity: Option<u8>,
     pub(in crate::runtime) pool: Arc<pool::approval::Owner>,
     pub(in crate::runtime) store: Arc<volume::Store>,
+    pub(in crate::runtime) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(in crate::runtime) housekeeping: Arc<NodeHousekeeping>,
     pub(in crate::runtime) replication: Option<Arc<ReplicationCluster>>,
     pub(in crate::runtime) maintenance: Arc<ActiveMaintenanceTracker>,

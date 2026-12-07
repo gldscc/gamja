@@ -27,9 +27,9 @@ use contracts::{
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
 };
-use model::DatasetId;
+use model::{DatasetId, Result};
 use parking_lot::Mutex;
-use pool::{PoolStorageAccess, QuotaEnforcer};
+use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess, QuotaEnforcer};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -41,10 +41,10 @@ use std::{
 pub(super) const QUOTA_HARD_LIMIT_MSG: &str = "tenant quota hard_bytes exceeded";
 pub(super) const QUOTA_RATE_LIMIT_MSG: &str = "tenant quota rate limit exceeded";
 
-/// Agent-local data-plane quota runtime backed by [`pool::QuotaEnforcer`].
+/// Agent-local data-plane quota runtime backed by [`pool::QuotaEnforcer`] and [`MicroStoreRouter`].
 pub struct AgentQuotaRuntime {
     pub(super) enforcer: Arc<QuotaEnforcer>,
-    pub(super) storage: Arc<dyn PoolStorageAccess>,
+    pub(super) router: Arc<MicroStoreRouter>,
     pub(super) catalog: Arc<Catalog>,
     pub(super) bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     pub(super) share_cache: ArcSwap<BTreeMap<DatasetId, String>>,
@@ -57,7 +57,7 @@ pub struct AgentQuotaRuntime {
 }
 
 impl AgentQuotaRuntime {
-    pub fn new(storage: Arc<dyn PoolStorageAccess>, catalog: Arc<Catalog>) -> Self {
+    pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Self {
         let mut initial_buckets = BTreeMap::new();
         if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {
             for entry in entries {
@@ -72,7 +72,7 @@ impl AgentQuotaRuntime {
         }
         Self {
             enforcer: Arc::new(QuotaEnforcer::new()),
-            storage,
+            router,
             catalog,
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             share_cache: ArcSwap::from_pointee(initial_shares),
@@ -83,6 +83,14 @@ impl AgentQuotaRuntime {
             hard_rejections_total: AtomicU64::new(0),
             last_sync_ok_ms: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn storage_for_dataset(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Arc<dyn PoolStorageAccess>> {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        Ok(Arc::clone(&shard.store).into_storage_access())
     }
 
     pub fn enforcer(&self) -> &Arc<QuotaEnforcer> {

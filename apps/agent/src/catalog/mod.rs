@@ -13,7 +13,7 @@ pub use branch_rpc::AgentBranchRpc;
 pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
 
-use crate::config::AgentConfig;
+use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
 use active::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
     capacity_error, container_key, decode, encode,
@@ -96,6 +96,7 @@ fn load_active_index_primary(records: &CatalogKv, key: &str) -> Result<String> {
 /// Pool-owned container directory, share filesystem cache, and admission gate coordinator.
 pub struct Catalog {
     pub(in crate::catalog) pool: Arc<pool::approval::Owner>,
+    pub(in crate::catalog) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(in crate::catalog) records: CatalogKv,
     pub(in crate::catalog) objects: Arc<dyn ObjectService>,
     pub(in crate::catalog) uploads: Arc<dyn UploadActivity>,
@@ -114,16 +115,19 @@ pub struct Catalog {
 impl Catalog {
     pub fn open(
         pool: Arc<pool::approval::Owner>,
+        microstore_router: Arc<pool::MicroStoreRouter>,
         config: &AgentConfig,
         root_nfs_files: Option<Arc<pool::Files>>,
         uploads: Arc<dyn UploadActivity>,
     ) -> Result<Arc<Self>> {
-        let records = CatalogKv::new(pool.raw_store());
+        let records = CatalogKv::new(pool.raw_store(), pool.runtime().clone());
         let is_follower = pool.runtime().is_follower();
         let control = load_or_init_control(&records, config, is_follower)?;
-        let objects = pool.user_objects();
+        let objects: Arc<dyn ObjectService> =
+            Arc::new(MicroStoreObjectRouter::new(Arc::clone(&microstore_router)));
         let this = Arc::new(Self {
             pool,
+            microstore_router,
             records,
             objects,
             uploads,
@@ -140,7 +144,7 @@ impl Catalog {
         });
         this.register_root_nfs_files(root_nfs_files)?;
         this.seed_configured_containers(config)?;
-        this.recover_active_containers(is_follower)?;
+        this.reload_active_containers(is_follower)?;
         Ok(this)
     }
 
@@ -161,17 +165,6 @@ impl Catalog {
     }
 
     fn seed_configured_containers(&self, config: &AgentConfig) -> Result<()> {
-        for (name, dataset) in &config.datasets.buckets {
-            self.seed(Container {
-                kind: Kind::Bucket,
-                name: name.clone(),
-                id: name.clone(),
-                dataset: *dataset,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-            })?;
-        }
         if let Some(nfs) = &config.nfs_root {
             let name = format!("dataset-{}", nfs.dataset);
             self.seed(Container {
@@ -187,13 +180,14 @@ impl Catalog {
         Ok(())
     }
 
-    fn recover_active_containers(&self, is_follower: bool) -> Result<()> {
+    fn reload_active_containers(&self, is_follower: bool) -> Result<()> {
+        let mut next = ActiveSet::default();
         for phase in ["active", "creating"] {
             let mut after = None;
             loop {
                 let (keys, next_cursor) = self.records.list("active/", after.as_deref(), 128)?;
                 for key in keys {
-                    self.recover_container_entry(&key, phase, is_follower)?;
+                    self.recover_container_entry(&mut next, &key, phase, is_follower)?;
                 }
                 after = next_cursor;
                 if after.is_none() {
@@ -201,10 +195,43 @@ impl Catalog {
                 }
             }
         }
+        let _guard = self.active_write.lock();
+        self.active.store(Arc::new(next));
         Ok(())
     }
 
-    fn recover_container_entry(&self, key: &str, phase: &str, is_follower: bool) -> Result<()> {
+    pub(in crate::catalog) fn refresh_from_store_if_stale(&self) -> Result<()> {
+        let Some(raw) = self.records.load("control")? else {
+            return Ok(());
+        };
+        let control: ControlRecord = decode(&raw)?;
+        if control.epoch == self.epoch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _mutation = self.mutation.lock();
+        self.refresh_from_store_locked()
+    }
+
+    pub(in crate::catalog) fn refresh_from_store_locked(&self) -> Result<()> {
+        let Some(raw) = self.records.load("control")? else {
+            return Ok(());
+        };
+        let control: ControlRecord = decode(&raw)?;
+        if control.epoch == self.epoch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.reload_active_containers(self.pool.runtime().is_follower())?;
+        self.epoch.store(control.epoch, Ordering::Release);
+        Ok(())
+    }
+
+    fn recover_container_entry(
+        &self,
+        target: &mut ActiveSet,
+        key: &str,
+        phase: &str,
+        is_follower: bool,
+    ) -> Result<()> {
         let primary = load_active_index_primary(&self.records, key)?;
         if key != format!("active/{primary}") {
             return Err(Error::Corruption(
@@ -226,7 +253,7 @@ impl Catalog {
             }
             return Ok(());
         }
-        self.active.load().validate_insert(&record.container)?;
+        target.validate_insert(&record.container)?;
         if record.phase == "creating" {
             if is_follower {
                 return Ok(());
@@ -249,15 +276,13 @@ impl Catalog {
             self.filesystem(&record.container)?;
         }
         let route = self.cached_route(&record.container)?;
-        self.update_active(|active| {
-            if active.len() >= MAX_ACTIVE * 2 {
-                return Err(Error::ResourceExhausted(
-                    "active container limit exceeded".into(),
-                ));
-            }
-            active.insert(record.container, route)?;
-            Ok(())
-        })
+        if target.len() >= MAX_ACTIVE * 2 {
+            return Err(Error::ResourceExhausted(
+                "active container limit exceeded".into(),
+            ));
+        }
+        target.insert(record.container, route)?;
+        Ok(())
     }
 
     fn seed(&self, c: Container) -> Result<()> {
@@ -364,7 +389,12 @@ impl Catalog {
             })
             .map_err(|_| Error::ResourceExhausted("active filesystem limit reached".into()))?;
         let opened = (|| -> Result<Arc<pool::Files>> {
-            let f = self.pool.filesystem(dataset, create)?;
+            let f = if self.root_nfs_dataset == Some(dataset.0) {
+                self.pool.filesystem(dataset, create)?
+            } else {
+                let shard = self.microstore_router.shard_for_dataset_healthy(dataset)?;
+                shard.filesystem(dataset, create)?
+            };
             f.set_inode_limit(LOCAL_INODE_MAX)?;
             f.suspend_reclamation();
             cache.insert(dataset.0, FileEntry::new(f.clone())?);
@@ -393,7 +423,16 @@ impl Catalog {
             .get(&dataset.0)
             .is_some_and(|d| d.share.is_some());
         if !active_share && self.root_nfs_dataset != Some(dataset.0) {
-            return Err(Error::NotFound);
+            self.refresh_from_store_if_stale()?;
+            let refreshed_share = self
+                .active
+                .load()
+                .datasets
+                .get(&dataset.0)
+                .is_some_and(|d| d.share.is_some());
+            if !refreshed_share {
+                return Err(Error::NotFound);
+            }
         }
         let fs = self.filesystem_by_dataset(dataset, false)?;
         Ok(fs)
@@ -415,6 +454,10 @@ impl Catalog {
         dataset: DatasetId,
     ) -> Result<(AdmissionLease, Option<Arc<dyn ObjectService>>)> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
+        if let Some(entry) = self.active.load().datasets.get(&dataset.0) {
+            return Ok((lease, entry.route.clone()));
+        }
+        self.refresh_from_store_if_stale()?;
         let active = self.active.load();
         let entry = active.datasets.get(&dataset.0).ok_or(Error::NotFound)?;
         Ok((lease, entry.route.clone()))
@@ -445,7 +488,14 @@ impl Catalog {
             return Ok(());
         };
         let mut retired: RetiredRecord = decode(&bytes)?;
-        let f = self.pool.filesystem(DatasetId(retired.dataset), false)?;
+        let ds = DatasetId(retired.dataset);
+        let f = if self.root_nfs_dataset == Some(retired.dataset) {
+            self.pool.filesystem(ds, false)?
+        } else {
+            self.microstore_router
+                .shard_for_dataset_healthy(ds)?
+                .filesystem(ds, false)?
+        };
         f.reconcile()?;
         f.resume_reclamation();
         retired.after = f.reap_orphans(retired.after, 32)?;
@@ -507,8 +557,10 @@ mod tests {
             }
         }
         let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
         let catalog = Catalog::open(
             owner,
+            router,
             &toml::from_str("devices = []").unwrap(),
             None,
             uploads,

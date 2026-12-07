@@ -43,8 +43,10 @@ impl TestHarness {
             }
         }
         let uploads = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
         let catalog = Catalog::open(
             owner.clone(),
+            Arc::clone(&router),
             &toml::from_str("devices = []").unwrap(),
             None,
             uploads,
@@ -52,7 +54,7 @@ impl TestHarness {
         let storage = owner.raw_store().into_storage_access();
         let objects = owner.pool().user_objects();
         let runtime = AgentSnapshotRuntime::new(
-            Arc::clone(&storage),
+            router,
             owner.runtime().clone(),
             Arc::clone(&catalog),
             Arc::clone(&objects),

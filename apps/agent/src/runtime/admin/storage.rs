@@ -25,12 +25,33 @@ impl AgentAdminService {
     fn build_telemetry_with_stats(&self, stats: volume::device::Stats) -> Result<AgentTelemetry> {
         let mem = self.store.memory_telemetry();
         let activity = self.store.activity();
-        let io_raw = self.store.telemetry();
+        let mut io_raw = self.store.telemetry();
         let gc_snap = self.housekeeping.online_gc_snapshot();
-        let reusable_free = self.store.reusable_free_segments();
+        let mut reusable_free = self.store.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
-        let (devices, capacity_bytes, committed_bytes) = collect_device_telemetry(stats.devices);
+        let (devices, mut capacity_bytes, mut committed_bytes) =
+            collect_device_telemetry(stats.devices);
+        let primary_id = self.store.id();
+        for shard in self.microstore_router.shards().iter() {
+            if shard.store.id() == primary_id {
+                continue;
+            }
+            let s_io = shard.store.telemetry();
+            io_raw.reads = io_raw.reads.saturating_add(s_io.reads);
+            io_raw.writes = io_raw.writes.saturating_add(s_io.writes);
+            io_raw.read_bytes = io_raw.read_bytes.saturating_add(s_io.read_bytes);
+            io_raw.write_bytes = io_raw.write_bytes.saturating_add(s_io.write_bytes);
+            io_raw.errors = io_raw.errors.saturating_add(s_io.errors);
+            reusable_free = reusable_free.saturating_add(shard.store.reusable_free_segments());
+            if let Ok(s_stats) = shard.store.nonblocking_probe_stats() {
+                for dev in s_stats.devices {
+                    capacity_bytes = capacity_bytes.saturating_add(dev.capacity);
+                    committed_bytes =
+                        committed_bytes.saturating_add(dev.committed_tail.min(dev.capacity));
+                }
+            }
+        }
         let is_fenced = self.store.is_fenced()
             || stats.fenced
             || repl_status.as_ref().is_some_and(|r| r.fenced);

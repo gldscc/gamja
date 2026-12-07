@@ -7,7 +7,6 @@ mod storage;
 use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision};
 use crate::config::AgentConfig;
 use model::Result;
-use parking_lot::Mutex;
 use std::time::Duration;
 
 impl AgentNode {
@@ -37,15 +36,12 @@ impl AgentNode {
             },
             data: DataPlaneHandles {
                 pool: Some(storage.owner),
-                microstore_config: storage.microstore_config,
-                microstore: storage.microstore_slot,
-                microstore_init: Mutex::new(()),
+                microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
                 block_handle: data.block_handle,
                 block_router: data.block_router,
-                table_runtime: Some(data.table_runtime),
-                table_router: data.table_router,
+                table_router: Some(data.table_router),
                 quota: data.quota,
                 ilm: data.ilm,
                 snapshot_scheduler: data.snapshot_scheduler,

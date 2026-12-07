@@ -4,9 +4,11 @@
 
 use crate::{
     runtime::ActiveMaintenanceTracker,
-    table_runtime::{LocalGsiRecordSink, TableRuntime, TableRuntimeConfig},
+    table_runtime::{AutoRagObjectReader, LocalGsiRecordSink, TableRuntime, TableRuntimeConfig},
 };
+use arc_swap::ArcSwapOption;
 use contracts::{slab::SlabPort, table::*};
+use gateway_kit::ShutdownSignal;
 use model::{Error, Result, binary::Magic, cache::ShardedCache, io::Class};
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, MicroStoreShard};
@@ -30,6 +32,9 @@ pub struct MicroStoreTableRouter {
     pub(super) name_index: ShardedCache<String, TableId>,
     pub(super) tx_shards: ShardedCache<(TransactId, PartitionId), u32>,
     pub(super) cross_shard_tokens: ShardedCache<String, ([u8; 32], u64)>,
+    pub(super) auto_rag_reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
+    pub(super) auto_rag_tokio: ArcSwapOption<tokio::runtime::Handle>,
+    pub(super) auto_rag_wake: ShutdownSignal,
 }
 
 impl MicroStoreTableRouter {
@@ -51,6 +56,9 @@ impl MicroStoreTableRouter {
             name_index: ShardedCache::new(TABLE_NAME_CACHE_CAP),
             tx_shards: ShardedCache::new(TX_SHARD_CACHE_CAP),
             cross_shard_tokens: ShardedCache::new(TX_TOKEN_CACHE_CAP),
+            auto_rag_reader: ArcSwapOption::empty(),
+            auto_rag_tokio: ArcSwapOption::empty(),
+            auto_rag_wake: ShutdownSignal::new(),
         }
     }
 
@@ -70,6 +78,14 @@ impl MicroStoreTableRouter {
             |e| Arc::new(LocalGsiRecordSink::new(e)),
             self.maintenance.clone(),
         )?;
+        if let Some(reader) = self.auto_rag_reader.load_full() {
+            runtime
+                .auto_rag()
+                .attach_object_reader(Arc::clone(reader.as_ref()));
+        }
+        if let Some(handle) = self.auto_rag_tokio.load_full() {
+            runtime.attach_auto_rag_runtime((*handle).clone());
+        }
         guard.insert(shard.shard_id, Arc::clone(&runtime));
         Ok(runtime)
     }

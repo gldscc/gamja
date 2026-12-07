@@ -5,6 +5,7 @@
 use super::{base_cfg, env_cfg, sign_leaf};
 use contracts::{
     ObjectService,
+    containers::{Create, Directory, Kind as ContainerKind},
     controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
@@ -28,8 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    ClientConfig, ControllerHttpRequest, ControllerHttpResponse, MultiplexServices, ObjectClient,
-    ServerConfig, bootstrap::write_pki_files_atomic, start_controller_tls,
+    CatalogClient, ClientConfig, ControllerHttpRequest, ControllerHttpResponse, MultiplexServices,
+    ObjectClient, ServerConfig, bootstrap::write_pki_files_atomic, start_controller_tls,
 };
 use volume::Limits;
 
@@ -71,7 +72,6 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
 
     let mut cfg = base_cfg(&img, TOK, false);
     cfg.datasets.buckets_enabled = true;
-    cfg.datasets.buckets = BTreeMap::from([("logs".into(), 10), ("vault".into(), 20)]);
     cfg.lifecycle.ilm_interval_secs = 0;
     cfg.lifecycle.snapshot_interval_secs = 0;
     let node = AgentNode::start(cfg)?;
@@ -88,10 +88,31 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         },
     }])?;
 
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
-    let ds_logs = DatasetId(10);
-    let ds_vault = DatasetId(20);
+    let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let cat = CatalogClient::with_config(cc.clone())?;
+    let ds_logs = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "logs".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
+    let ds_vault = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "vault".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
+    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
 
     let base_secs = 1_700_000_000u64;
     let now_ms = base_secs * 1000;
@@ -349,15 +370,25 @@ fn ilm_worker_paginates_bounded_batches_across_ticks() -> Result<()> {
 
     let mut cfg = base_cfg(&img, TOK, false);
     cfg.datasets.buckets_enabled = true;
-    cfg.datasets.buckets = BTreeMap::from([("batch".into(), 10)]);
     cfg.lifecycle.ilm_interval_secs = 0;
     cfg.lifecycle.ilm_batch_size = 2;
     cfg.lifecycle.snapshot_interval_secs = 0;
     let node = AgentNode::start(cfg)?;
 
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
-    let ds = DatasetId(10);
+    let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let ds = DatasetId(
+        CatalogClient::with_config(cc.clone())?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: "batch".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            })?
+            .dataset,
+    );
+    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
     let base_secs = 1_700_000_000u64;
     for i in 0..5 {
         objs.put_object_bytes(
@@ -402,7 +433,6 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     let make_cfg = || {
         let mut cfg = base_cfg(&img, TOK, false);
         cfg.datasets.buckets_enabled = true;
-        cfg.datasets.buckets = BTreeMap::from([("analytics".into(), 10)]);
         cfg.lifecycle.ilm_interval_secs = 0;
         cfg.lifecycle.snapshot_interval_secs = 0;
         cfg
@@ -428,9 +458,20 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     };
 
     let node = AgentNode::start(make_cfg())?;
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
-    let ds = DatasetId(10);
+    let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let ds = DatasetId(
+        CatalogClient::with_config(cc.clone())?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: "analytics".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            })?
+            .dataset,
+    );
+    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
     objs.put_object_bytes(
         ds,
         "report.csv",
@@ -704,7 +745,7 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
     )?;
 
     let mut cfg: gamja_agent::AgentConfig = toml::from_str(&format!(
-        "node_id=\"agent-lifecycle-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=200\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[buckets]\nlive-bucket=10\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[lifecycle]\nilm_interval_secs=1\nilm_batch_size=128\nsnapshot_interval_secs=1\n",
+        "node_id=\"agent-lifecycle-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=200\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[lifecycle]\nilm_interval_secs=1\nilm_batch_size=128\nsnapshot_interval_secs=1\n",
         img.to_str().unwrap(),
         ctrl_srv.address(),
         pki_dir.to_str().unwrap(),
@@ -713,6 +754,23 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
     cfg.network.metrics_bind = None;
     let node = AgentNode::start(cfg)?;
 
+    let ds = DatasetId(
+        CatalogClient::with_tls(
+            ClientConfig::mtls(node.rpc_addr()),
+            &ca_pem,
+            &s3_cert,
+            &s3_key,
+        )?
+        .create(Create {
+            kind: ContainerKind::Bucket,
+            name: "live-bucket".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
     let objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -721,7 +779,6 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
         &s3_key,
     )?
     .with_scope("user")?;
-    let ds = DatasetId(10);
 
     // Upload expired object (10 days old) + fresh object (current timestamp).
     objs.put_object_bytes(

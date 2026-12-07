@@ -64,15 +64,14 @@ const TOK: &str = "gamja-agent-runtime-features-tok-32b";
 fn open_agent(
     dir: &Path,
     name: &str,
-    bucket: Option<(&str, u64)>,
+    bucket: Option<&str>,
     block: bool,
-) -> Result<AgentNode> {
+) -> Result<(AgentNode, Option<DatasetId>)> {
     let img = dir.join(format!("{name}.img"));
     drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
     let mut cfg = base_cfg(&img, TOK, false);
-    if let Some((b, ds)) = bucket {
-        (cfg.datasets.buckets_enabled, cfg.datasets.buckets) =
-            (true, BTreeMap::from([(b.into(), ds)]));
+    if bucket.is_some() {
+        cfg.datasets.buckets_enabled = true;
     }
     if block {
         cfg.datasets.shares_enabled = true;
@@ -84,7 +83,27 @@ fn open_agent(
             standalone_attachment_recovery: false,
         });
     }
-    AgentNode::start(cfg)
+    let node = AgentNode::start(cfg)?;
+    let ds = match bucket {
+        Some(b) => {
+            let cat =
+                transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+            let c = contracts::containers::Directory::create(
+                &cat,
+                contracts::containers::Create {
+                    kind: contracts::containers::Kind::Bucket,
+                    name: b.into(),
+                    read_only: false,
+                    uid: None,
+                    gid: None,
+                    mode: None,
+                },
+            )?;
+            Some(DatasetId(c.dataset))
+        }
+        None => None,
+    };
+    Ok((node, ds))
 }
 
 fn wait_for(secs: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -156,16 +175,8 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         memory_bytes: Some(32 << 20),
         ..MemoryLimits::default()
     };
-    (
-        cfg.datasets.buckets_enabled,
-        cfg.datasets.buckets,
-        cfg.gc.scrub_interval_secs,
-    ) = (true, BTreeMap::from([("ops".into(), 1)]), 1);
-    (
-        cfg.storage.media_class,
-        cfg.storage.nvme_shards_per_disk,
-        cfg.storage.microstore_shards_enabled,
-    ) = (MediaClass::Nvme, 3, true);
+    (cfg.datasets.buckets_enabled, cfg.gc.scrub_interval_secs) = (true, 1);
+    (cfg.storage.media_class, cfg.storage.nvme_shards_per_disk) = (MediaClass::Nvme, 3);
     cfg.storage.microstore_disks = vec![
         MicroStoreDiskSettings {
             disk_id: "hdd-0".into(),
@@ -205,10 +216,10 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
     );
 
     let node = AgentNode::start(cfg)?;
-    let router = node.microstore_router().unwrap();
+    let router = node.microstore_router();
     assert_eq!(router.shards().len(), 4);
     assert_eq!(
-        node.microstore_shard_for_key(b"k").unwrap().shard_id,
+        node.microstore_shard_for_key(b"k").shard_id,
         router.shard_for_key(b"k").shard_id
     );
     let added = node.add_microstore_disk(DiskSpec {
@@ -385,8 +396,8 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
 #[test]
 fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let node = open_agent(dir.path(), "branch", Some(("demo", 10)), true)?;
-    let (ds, tid) = (DatasetId(10), TableId(55));
+    let (node, ds) = open_agent(dir.path(), "branch", Some("demo"), true)?;
+    let (ds, tid) = (ds.unwrap(), TableId(55));
 
     // 1. Object branch isolation.
     let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
@@ -569,7 +580,8 @@ impl ShieldEventSink for RecSink {
 #[test]
 fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let node = open_agent(dir.path(), "shield", Some(("finance", 10)), false)?;
+    let (node, ds) = open_agent(dir.path(), "shield", Some("finance"), false)?;
+    let ds = ds.unwrap();
     let sink = Arc::new(RecSink(Mutex::new(Vec::new())));
     node.attach_shield_event_sink(sink.clone());
     let mut rx = node.subscribe_shield_events();
@@ -580,13 +592,7 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
     let sh_rpc = peer_pool.shield_client(node.rpc_addr(), Duration::from_secs(5))?;
     let put = |k: &str, d: &[u8], ct: &[u8]| {
-        objs.put_object(
-            DatasetId(10),
-            k,
-            &mut Cursor::new(d),
-            ObjectCondition::Missing,
-            ct,
-        )
+        objs.put_object(ds, k, &mut Cursor::new(d), ObjectCondition::Missing, ct)
     };
 
     for i in 0..8u64 {
@@ -629,11 +635,7 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     assert!(node.shield_detector().suspected_alerts_total() == 0 && sink.0.lock().is_empty());
 
     for i in 0..6u64 {
-        objs.delete_object(
-            DatasetId(10),
-            &format!("docs/r-{i:02}.csv"),
-            ObjectCondition::Any,
-        )?;
+        objs.delete_object(ds, &format!("docs/r-{i:02}.csv"), ObjectCondition::Any)?;
     }
     for i in 0..6u64 {
         put(
@@ -678,7 +680,7 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     node.shield_runtime().quarantine().set_block_reads(false);
     sh_rpc.call(&ShieldRpcReq::Quarantine(qrec("agent:data-plane")))?;
     assert!(
-        matches!(objs.put_object(DatasetId(10), "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
+        matches!(objs.put_object(ds, "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
     sh_rpc.call(&ShieldRpcReq::Unquarantine {
         principal_id: "agent:data-plane".into(),
@@ -696,7 +698,8 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
 #[test]
 fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let node = open_agent(dir.path(), "rag", Some(("kb", 10)), false)?;
+    let (node, ds) = open_agent(dir.path(), "rag", Some("kbase"), false)?;
+    let ds = ds.unwrap();
     let rt = node.table_runtime().unwrap();
     rt.auto_rag()
         .set_fastcdc_params(FastCdcParams::new(2048, 4096, 8192));
@@ -708,7 +711,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         TableClient::with_config(cc)?,
     );
     let push_evt = |id: &str, kind: &str, key: &str, etag: Option<&str>| -> Result<()> {
-        let mut d = json!({"bucket": "kb", "key": key, "dataset_id": 10});
+        let mut d = json!({"bucket": "kbase", "key": key, "dataset_id": ds.0});
         if let Some(e) = etag {
             (d["etag"], d["content_type"]) = (json!(e), json!("text/markdown"));
         }
@@ -717,23 +720,23 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
             "gamja/gw-s3",
             kind,
             1_700_000_001_000,
-            format!("kb/{key}"),
+            format!("kbase/{key}"),
             EventSeverity::Info,
             d,
         );
         rag_rpc.call(&AutoRagRpcReq::EnqueueEvent {
             event,
-            dataset_hint_id: Some(10),
+            dataset_hint_id: Some(ds.0),
         })?;
         Ok(())
     };
 
     // Mode 1: BM25 put, search, and atomic delete.
-    let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
+    let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
     let s1 = rt.ensure_auto_rag_table(TableId(970), &p1)?;
     rt.upsert_auto_rag_policy(&p1)?;
     objs.put_object_bytes(
-        DatasetId(10),
+        ds,
         "docs/seoul.md",
         "서울역 고속철도 rust nvme storage 엔진".as_bytes(),
         ObjectCondition::Any,
@@ -759,9 +762,9 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         .items[0]
             .key
             .pk,
-        KeyScalar::String("rag#kb#docs/seoul.md".into())
+        KeyScalar::String("rag#kbase#docs/seoul.md".into())
     );
-    objs.delete_object(DatasetId(10), "docs/seoul.md", ObjectCondition::Any)?;
+    objs.delete_object(ds, "docs/seoul.md", ObjectCondition::Any)?;
     push_evt(
         "e2",
         "io.gamja.storage.object.delete",
@@ -857,7 +860,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         }
     });
 
-    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kb","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","api_key":"sk-rag-secret-9999","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
+    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kbase","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","api_key":"sk-rag-secret-9999","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
     let s2 = rt.ensure_auto_rag_table(TableId(971), &p2)?;
     rt.upsert_auto_rag_policy(&p2)?;
     assert_eq!(
@@ -875,7 +878,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 
     let mut paras: Vec<String> = (0..250).map(|i| format!("## Sec {i:03}\nParagraph {i:03} explains Gamja FastCDC and NVMe placement token_{i:04}.\n\n")).collect();
     objs.put_object_bytes(
-        DatasetId(10),
+        ds,
         "guides/m.md",
         paras.concat().as_bytes(),
         ObjectCondition::Any,
@@ -895,7 +898,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 
     paras[120] = "## Sec 120\nUpdated paragraph adds Korean 감자 자동 색인 support.\n\n".into();
     objs.put_object_bytes(
-        DatasetId(10),
+        ds,
         "guides/m.md",
         paras.concat().as_bytes(),
         ObjectCondition::Any,
@@ -930,7 +933,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 
     fail.store(true, Ordering::Relaxed);
     objs.put_object_bytes(
-        DatasetId(10),
+        ds,
         "guides/fail.md",
         b"dlq test payload",
         ObjectCondition::Any,
@@ -974,7 +977,8 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     };
 
     let dir = tempfile::tempdir()?;
-    let node = open_agent(dir.path(), "ssot-e2e", Some(("kb", 10)), false)?;
+    let (node, ds) = open_agent(dir.path(), "ssot-e2e", Some("kbase"), false)?;
+    let ds = ds.unwrap();
     let rt = node.table_runtime().unwrap();
     let cc = ClientConfig::new(node.rpc_addr(), TOK);
     let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
@@ -984,7 +988,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
 
     let raw_secret = "sk-console-e2e-secret-4321";
     let pol_with_secret = j::<CreateAutoRagPolicyReq>(&format!(
-        r#"{{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{raw_secret}","dimensions":1536}},"max_object_bytes":8388608,"enabled":true}}"#
+        r#"{{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{raw_secret}","dimensions":1536}},"max_object_bytes":8388608,"enabled":true}}"#
     ))
     .into_policy(1_700_000_000_000)?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_with_secret))?;
@@ -1016,7 +1020,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
 
     // Updating the policy without `api_key` preserves the unmasked secret in live runtime.
     let pol_update = j::<CreateAutoRagPolicyReq>(
-        r#"{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
+        r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_005_000)?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_update))?;
@@ -1033,12 +1037,12 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
 
     // Register a BM25-only policy without creating its target table yet -> event lands in real DLQ!
     let bm25_pol = j::<CreateAutoRagPolicyReq>(
-        r#"{"policy_id":"console-dlq-1","source_bucket":"kb","prefix_filter":"notes/","target_table":"rag_dlq_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
+        r#"{"policy_id":"console-dlq-1","source_bucket":"kbase","prefix_filter":"notes/","target_table":"rag_dlq_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(bm25_pol.clone()))?;
     objs.put_object_bytes(
-        DatasetId(10),
+        ds,
         "notes/replay.md",
         b"gamja storage-native auto-rag replay document",
         ObjectCondition::Any,
@@ -1049,13 +1053,13 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         "gamja/gw-s3",
         "io.gamja.storage.object.put",
         1_700_000_001_000,
-        "kb/notes/replay.md",
+        "kbase/notes/replay.md",
         EventSeverity::Info,
-        json!({"bucket": "kb", "key": "notes/replay.md", "dataset_id": 10, "etag": "et-dlq"}),
+        json!({"bucket": "kbase", "key": "notes/replay.md", "dataset_id": ds.0, "etag": "et-dlq"}),
     );
     rag_rpc.call(&AutoRagRpcReq::EnqueueEvent {
         event: evt,
-        dataset_hint_id: Some(10),
+        dataset_hint_id: Some(ds.0),
     })?;
     assert!(wait_for(5, || rt
         .list_auto_rag_dlq(Some("console-dlq-1"))
@@ -1105,9 +1109,9 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     // 2. Projection create/list/get/delete via `/v1/projection/*` persists in live ProjectionStore.
     let proj_req = CreateProjectionReq::new(MountProjectionSpec {
         projection_id: ProjectionId::parse("proj-console-e2e")?,
-        export_path: "/s3/kb".into(),
+        export_path: "/s3/kbase".into(),
         source: ProjectionSource::S3Bucket {
-            bucket: "kb".into(),
+            bucket: "kbase".into(),
             prefix: "docs/".into(),
         },
         mode: ProjectionMode::ReadOnly,
@@ -1258,7 +1262,6 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     ))
     .unwrap();
     cfg.network.metrics_bind = None;
-    cfg.datasets.buckets = BTreeMap::from([("kb".into(), 10)]);
     let node = AgentNode::start(cfg)?;
 
     let ctrl_pool = DirectPeerPool::new_mtls(&ca_pem, &ctrl_cert, &ctrl_key)?;
@@ -1346,7 +1349,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
 
     let rt = node.table_runtime().unwrap();
     let rag_pol = j::<CreateAutoRagPolicyReq>(
-        r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
+        r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
     let _ = rt.ensure_auto_rag_table(TableId(976), &rag_pol)?;
@@ -1358,8 +1361,28 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_pols.len(), 1);
     assert_eq!(con_pols[0].policy_id, "ctrl-rag-3way");
 
+    let kb_cat = transport::CatalogClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        &ca_pem,
+        &s3_cert,
+        &s3_key,
+    )?;
+    let kb_ds = DatasetId(
+        contracts::containers::Directory::create(
+            &kb_cat,
+            contracts::containers::Create {
+                kind: contracts::containers::Kind::Bucket,
+                name: "kbase".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            },
+        )?
+        .dataset,
+    );
     s3_objs.put_object_bytes(
-        DatasetId(10),
+        kb_ds,
         "docs/hello.md",
         b"gamja controller console agent unified auto-rag indexing",
         ObjectCondition::Any,
@@ -1370,13 +1393,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         "gamja/gw-s3",
         "io.gamja.storage.object.put",
         1_700_000_001_000,
-        "kb/docs/hello.md",
+        "kbase/docs/hello.md",
         EventSeverity::Info,
-        json!({"bucket": "kb", "key": "docs/hello.md", "dataset_id": 10, "etag": "et-3way"}),
+        json!({"bucket": "kbase", "key": "docs/hello.md", "dataset_id": kb_ds.0, "etag": "et-3way"}),
     );
     s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
         event: evt,
-        dataset_hint_id: Some(10),
+        dataset_hint_id: Some(kb_ds.0),
     })?;
     assert!(wait_for(5, || {
         con_rag
@@ -1404,9 +1427,9 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     let nfs_proj = nfs_pool.projection_client(node.rpc_addr(), t)?;
     let proj_req = CreateProjectionReq::new(MountProjectionSpec {
         projection_id: ProjectionId::parse("proj-3way")?,
-        export_path: "/s3/kb-3way".into(),
+        export_path: "/s3/kbase-3way".into(),
         source: ProjectionSource::S3Bucket {
-            bucket: "kb".into(),
+            bucket: "kbase".into(),
             prefix: "docs/".into(),
         },
         mode: ProjectionMode::ReadOnly,
@@ -1459,10 +1482,6 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     let mut cfg = base_cfg(&img, TOK, false);
     cfg.datasets.approval_directory = None;
     cfg.datasets.buckets_enabled = true;
-    cfg.datasets.buckets = (1u64..=8)
-        .map(|i| (format!("b{i}"), i))
-        .collect::<BTreeMap<_, _>>();
-    cfg.storage.microstore_shards_enabled = true;
     cfg.storage.microstore_disks = vec![
         MicroStoreDiskSettings {
             disk_id: "disk-0".into(),
@@ -1481,7 +1500,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     ];
 
     let node = AgentNode::start(cfg)?;
-    let router = node.microstore_router().expect("microstore router active");
+    let router = node.microstore_router();
     assert_eq!(router.shards().len(), 2);
     assert!(node.local_backend().file_transport().is_none());
 
@@ -1503,18 +1522,28 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     }
 
     // :7000 ObjectClient routes writes & reads across mounted shards.
+    let cat = transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let mut bucket_ids = Vec::with_capacity(8);
+    for i in 1u64..=8 {
+        let c = contracts::containers::Directory::create(
+            &cat,
+            contracts::containers::Create {
+                kind: contracts::containers::Kind::Bucket,
+                name: format!("bkt-{i}"),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            },
+        )?;
+        bucket_ids.push(DatasetId(c.dataset));
+    }
     let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
         .with_scope("user")?;
-    for ds in 1u64..=8 {
-        let payload = format!("self-contained-payload-{ds}");
-        obj_client.put_object_bytes(
-            DatasetId(ds),
-            "k1",
-            payload.as_bytes(),
-            ObjectCondition::Missing,
-            &[],
-        )?;
-        let info = obj_client.head_object(DatasetId(ds), "k1")?;
+    for &ds in &bucket_ids {
+        let payload = format!("self-contained-payload-{}", ds.0);
+        obj_client.put_object_bytes(ds, "k1", payload.as_bytes(), ObjectCondition::Missing, &[])?;
+        let info = obj_client.head_object(ds, "k1")?;
         let mut out = Vec::new();
         obj_client.get_range(&info, 0, info.size, &mut out)?;
         assert_eq!(out, payload.as_bytes());
@@ -1543,16 +1572,68 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     assert_eq!(router.healthy_shards().len(), 2);
 
     obj_client.put_object_bytes(
-        DatasetId(1),
+        bucket_ids[0],
         "after-fence",
         b"healthy-disks-serving",
         ObjectCondition::Missing,
         &[],
     )?;
-    let info = obj_client.head_object(DatasetId(1), "after-fence")?;
+    let info = obj_client.head_object(bucket_ids[0], "after-fence")?;
     let mut after = Vec::new();
     obj_client.get_range(&info, 0, info.size, &mut after)?;
     assert_eq!(after, b"healthy-disks-serving");
+
+    node.shutdown()
+}
+
+#[test]
+fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("single.img");
+    drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let mut cfg = base_cfg(&img, TOK, false);
+    cfg.datasets.approval_directory = None;
+    cfg.datasets.buckets_enabled = true;
+    assert!(cfg.storage.microstore_disks.is_empty());
+
+    let node = AgentNode::start(cfg)?;
+    let router = node.microstore_router();
+    assert_eq!(router.shards().len(), 1);
+    let shard0 = &router.shards()[0];
+    let raw = node.raw_store().expect("primary raw store must be open");
+    assert!(
+        Arc::ptr_eq(&shard0.store, &raw),
+        "single-disk shard 0 must bind directly to the primary Owner's Store without double-opening"
+    );
+    assert!(
+        shard0.primary_owner.is_some(),
+        "single-disk shard 0 must retain the primary Owner approval handle"
+    );
+    assert!(
+        !dir.path().join(".shards").exists(),
+        "must not fabricate legacy .shards/hdd-000.img suffix files"
+    );
+
+    let cat = transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let created = contracts::containers::Directory::create(
+        &cat,
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "single-disk-bkt".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        },
+    )?;
+    let ds = DatasetId(created.dataset);
+    let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
+        .with_scope("user")?;
+    obj_client.put_object_bytes(ds, "k", b"v", ObjectCondition::Missing, &[])?;
+    let info = obj_client.head_object(ds, "k")?;
+    let mut out = Vec::new();
+    obj_client.get_range(&info, 0, info.size, &mut out)?;
+    assert_eq!(out, b"v");
 
     node.shutdown()
 }

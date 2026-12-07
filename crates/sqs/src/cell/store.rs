@@ -64,6 +64,29 @@ pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
     k
 }
 
+/// Pluggable multi-disk store router for SQS queue cell durability (mirroring `RdbStoreRouter`).
+pub trait SqsStoreRouter: Send + Sync {
+    /// Resolve the durable [`volume::Store`] owning the SQS queue identified by `shard_key`.
+    fn store_for_queue(&self, shard_key: &[u8]) -> model::Result<Arc<Store>>;
+}
+
+/// Single-store [`SqsStoreRouter`] adapter for standalone tests and single-store callers.
+pub struct SingleSqsStoreRouter {
+    store: Arc<Store>,
+}
+
+impl SingleSqsStoreRouter {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+}
+
+impl SqsStoreRouter for SingleSqsStoreRouter {
+    fn store_for_queue(&self, _shard_key: &[u8]) -> model::Result<Arc<Store>> {
+        Ok(Arc::clone(&self.store))
+    }
+}
+
 /// Durable KV + `SlabPort` backend shared across all sharded SQS queue cells on an agent.
 #[derive(Clone)]
 pub struct CellDurableStore {

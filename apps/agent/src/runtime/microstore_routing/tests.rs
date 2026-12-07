@@ -8,7 +8,6 @@ use crate::{
     table_runtime::TableRuntimeConfig,
 };
 use ::table::engine::TableEngine;
-use arc_swap::ArcSwapOption;
 use contracts::{
     ObjectService,
     agent::OnlineGcRequest,
@@ -647,12 +646,11 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
         BitRotScrubber::with_config(fx.owner.raw_store(), scrub_config.clone())?
             .with_dynamic_iops_limit(Arc::clone(&scrub_iops_limit)),
     );
-    let router_slot = Arc::new(ArcSwapOption::new(Some(Arc::clone(&fx.router))));
     let housekeeping = NodeHousekeeping::new(NodeHousekeepingParams {
         primary_store_id: fx.owner.raw_store().id(),
         primary_gc,
         primary_scrubber,
-        router: router_slot,
+        router: Arc::clone(&fx.router),
         gc_config,
         scrub_config,
         scrub_iops_limit,
@@ -666,5 +664,486 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
     let scrub_report = housekeeping.scrub_once(None)?;
     assert_eq!(scrub_report.corruptions_detected, 0);
     assert!(scrub_report.extents_checked > 0);
+    Ok(())
+}
+
+struct VecFrameSink {
+    buf: Vec<u8>,
+}
+
+impl contracts::frames::FrameSink for VecFrameSink {
+    fn frame_bytes(&self) -> usize {
+        64 * 1024
+    }
+
+    fn reserve_credit(&mut self) -> Result<contracts::frames::FrameCredit> {
+        Ok(Box::new(()))
+    }
+
+    fn push(
+        &mut self,
+        _credit: contracts::frames::FrameCredit,
+        bytes: contracts::frames::Bytes,
+    ) -> Result<()> {
+        self.buf.extend_from_slice(&bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn multidisk_object_router_zero_copy_cloning_compose_frames_and_colocated_multipart_scopes()
+-> Result<()> {
+    let fx = MultiDiskFixture::open(3)?;
+    let ds1 = fx.find_dataset_id_for_shard(1, 500);
+    let ds2 = fx.find_dataset_id_for_shard(2, 600);
+
+    let user = Arc::new(MicroStoreObjectRouter::new(Arc::clone(&fx.router)));
+    let s3_parts = Arc::new(MicroStoreObjectRouter::tenant_protocol(
+        Arc::clone(&fx.router),
+        "s3-parts",
+    )?);
+    let web_parts = Arc::new(MicroStoreObjectRouter::tenant_protocol(
+        Arc::clone(&fx.router),
+        "web-multipart-parts",
+    )?);
+    let registry = Arc::new(MicroStoreObjectRouter::protocol(
+        Arc::clone(&fx.router),
+        "registry",
+    )?);
+
+    // All scopes share identical domain_id so S3 CompleteMultipartUpload & UploadPartCopy stay 100% zero-copy.
+    let domain = user.cloning().unwrap().domain_id();
+    assert_ne!(domain, [0u8; 16]);
+    assert_eq!(s3_parts.cloning().unwrap().domain_id(), domain);
+    assert_eq!(web_parts.cloning().unwrap().domain_id(), domain);
+    assert_eq!(registry.cloning().unwrap().domain_id(), domain);
+
+    // Upload two multipart parts to tenant:s3-parts on non-primary shard[1].
+    let p1 = s3_parts.put_object_bytes(
+        ds1,
+        "upload-1/part-1",
+        b"hello-",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    let p2 = s3_parts.put_object_bytes(
+        ds1,
+        "upload-1/part-2",
+        b"multidisk-zero-copy!",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+
+    // Zero-copy CompleteMultipartUpload via ObjectPublication::put_composed_once onto shard[1]!
+    let pub_req = model::PublicationRequest {
+        request_id: model::ChunkId::from_bytes(b"mpu-complete-1"),
+        dataset_id: ds1,
+        key: "final/composed.txt".into(),
+        condition: ObjectCondition::Missing,
+        application_metadata: b"text/plain".to_vec(),
+        signature: model::ChunkId([0xAB; 32]),
+    };
+    let composed = user.publication().unwrap().put_composed_once(
+        &pub_req,
+        domain,
+        &[p1.clone(), p2.clone()],
+    )?;
+    assert_eq!(composed.size, 26);
+
+    // Zero-copy VerifiedFrameSource read on non-primary shard[1].
+    let vf = user
+        .verified_frames(&composed)
+        .expect("verified_frames active on non-primary shard");
+    let mut sink = VecFrameSink { buf: Vec::new() };
+    vf.get_range_frames(&composed, 0, composed.size, &mut sink)?;
+    assert_eq!(sink.buf, b"hello-multidisk-zero-copy!");
+
+    // Zero-copy ObjectCloning::clone_object + compose_objects on non-primary shard[1].
+    let cloned = user.cloning().unwrap().clone_object(
+        domain,
+        &composed,
+        "final/cloned.txt",
+        ObjectCondition::Missing,
+        b"cloned",
+    )?;
+    let mut cloned_out = Vec::new();
+    user.get_range(&cloned, 0, cloned.size, &mut cloned_out)?;
+    assert_eq!(cloned_out, b"hello-multidisk-zero-copy!");
+
+    let composed2 = user.cloning().unwrap().compose_objects(
+        domain,
+        &[p1, p2],
+        "final/composed2.txt",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    assert_eq!(composed2.size, 26);
+
+    // Verify shard[0] has ZERO objects for ds1!
+    let shards = fx.router.shards();
+    assert!(
+        shards[0]
+            .user_objects()
+            .head_object(ds1, "final/composed.txt")
+            .is_err()
+    );
+
+    // Cross-dataset compose must fail closed with InvalidArgument.
+    let other = user.put_object_bytes(ds2, "other.txt", b"x", ObjectCondition::Missing, b"")?;
+    assert!(matches!(
+        user.cloning().unwrap().compose_objects(
+            domain,
+            &[composed, other],
+            "bad.txt",
+            ObjectCondition::Missing,
+            b"",
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Co-located web-multipart-parts and protocol:registry route cleanly.
+    let wp = web_parts.put_object_bytes(ds2, "w1", b"web-part", ObjectCondition::Missing, b"")?;
+    assert_eq!(wp.size, 8);
+    let reg = registry.put_object_bytes(
+        DatasetId::SYSTEM,
+        "blobs/sha256:abc",
+        b"oci-layer",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    assert_eq!(reg.size, 9);
+    Ok(())
+}
+
+#[test]
+fn multidisk_catalog_delete_bucket_checks_non_primary_shard_and_routes_shares() -> Result<()> {
+    use crate::catalog::Catalog;
+    use contracts::containers::{Create, Directory, Kind, UploadActivity};
+
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let fx = MultiDiskFixture::open(3)?;
+    let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+    let catalog = Catalog::open(
+        Arc::clone(&fx.owner),
+        Arc::clone(&fx.router),
+        &cfg,
+        None,
+        Arc::new(NoUploads),
+    )?;
+    let objects = MicroStoreObjectRouter::new(Arc::clone(&fx.router));
+
+    // Create buckets until one lands on a non-primary shard (shard_id != 0).
+    let mut non_primary_bucket = None;
+    for i in 0..32 {
+        let b = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: format!("b-{i}"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+        let shard = fx.router.shard_for_dataset_healthy(DatasetId(b.dataset))?;
+        if shard.shard_id != 0 {
+            non_primary_bucket = Some((b, shard.shard_id));
+            break;
+        }
+    }
+    let (bucket, shard_id) = non_primary_bucket.expect("expected bucket on non-primary shard");
+    let ds = DatasetId(bucket.dataset);
+
+    // Put an object onto the non-primary shard -> DeleteBucket MUST reject as non-empty!
+    objects.put_object_bytes(ds, "live.txt", b"non-empty", ObjectCondition::Missing, b"")?;
+    assert!(matches!(
+        catalog.delete(Kind::Bucket, &bucket.name, bucket.revision),
+        Err(Error::Conflict(_))
+    ));
+
+    // After deleting the object from the non-primary shard, DeleteBucket succeeds!
+    objects.delete_object(ds, "live.txt", ObjectCondition::Any)?;
+    catalog.delete(Kind::Bucket, &bucket.name, bucket.revision)?;
+    assert!(shard_id > 0);
+
+    // Create dynamic Kind::Share until one lands on a non-primary shard, verify filesystem lives there.
+    let mut non_primary_share = None;
+    for i in 0..32 {
+        let sh = catalog.create(Create {
+            kind: Kind::Share,
+            name: format!("sh-{i}"),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+        let shard = fx.router.shard_for_dataset_healthy(DatasetId(sh.dataset))?;
+        if shard.shard_id != 0 {
+            non_primary_share = Some((sh, shard));
+            break;
+        }
+    }
+    let (share, shard) = non_primary_share.expect("expected share on non-primary shard");
+    let ds_share = DatasetId(share.dataset);
+    assert!(shard.pool.contains_filesystem(ds_share)?);
+    assert!(!fx.owner.contains_filesystem(ds_share)?);
+    let port = catalog.files_port(ds_share)?;
+    assert_eq!(
+        port.export_info()?.root,
+        shard.filesystem(ds_share, false)?.root()
+    );
+    catalog.delete(Kind::Share, &share.name, share.revision)?;
+    Ok(())
+}
+
+#[test]
+fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
+    use crate::runtime::sqs::MicroStoreSqsRouter;
+    use contracts::sqs::{CreateQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort};
+    use sqs::{SqsConfig, SqsEngine, SqsStoreRouter, cell::store::queue_hash};
+
+    let fx = MultiDiskFixture::open(3)?;
+    let table_router = Arc::new(MicroStoreTableRouter::new(
+        Arc::clone(&fx.router),
+        fx.owner.runtime().clone(),
+        TableRuntimeConfig::default(),
+        Arc::clone(&fx.slab),
+        None,
+    ));
+    let sqs_router: Arc<dyn SqsStoreRouter> =
+        Arc::new(MicroStoreSqsRouter::new(Arc::clone(&fx.router)));
+    let engine = SqsEngine::open_with_router(
+        sqs_router,
+        Arc::clone(&fx.slab),
+        Arc::clone(&table_router) as Arc<dyn TablePort>,
+        Arc::clone(&table_router) as Arc<dyn PlatformTableEnsurePort>,
+        SqsConfig::default(),
+    );
+
+    // Find a queue name whose pk ("root/<name>") hashes to shard[1].
+    let mut target_name = None;
+    for i in 0..256 {
+        let name = format!("orders-q-{i}");
+        let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
+        if fx.router.shard_for_key_healthy(pk.as_bytes())?.shard_id == 1 {
+            target_name = Some((name, pk));
+            break;
+        }
+    }
+    let (qname, qpk) = target_name.expect("queue mapping to shard 1");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let created = engine
+            .create_queue(&CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: qname.clone(),
+                attributes: BTreeMap::new(),
+                tags: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        engine
+            .send_message(&SendMessageReq {
+                queue_url: created.queue_url.clone(),
+                message_body: "sharded-sqs-payload".into(),
+                delay_seconds: None,
+                message_attributes: BTreeMap::new(),
+                message_system_attributes: BTreeMap::new(),
+                message_deduplication_id: None,
+                message_group_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Durable SQS cell record MUST live on shard[1] and NOT on shard[0]!
+        let qhash = queue_hash(&qpk);
+        let shards = fx.router.shards();
+        let s0_store = sqs::cell::store::CellDurableStore::new(
+            Arc::clone(&shards[0].store),
+            Arc::clone(&fx.slab),
+        );
+        let s1_store = sqs::cell::store::CellDurableStore::new(
+            Arc::clone(&shards[1].store),
+            Arc::clone(&fx.slab),
+        );
+        assert!(s0_store.scan_queue_records(&qhash).unwrap().0.is_empty());
+        assert_eq!(s1_store.scan_queue_records(&qhash).unwrap().0.len(), 1);
+
+        let rx = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url,
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(30),
+                wait_time_seconds: Some(0),
+                attribute_names: vec![],
+                message_system_attribute_names: vec![],
+                message_attribute_names: vec![],
+                receive_request_attempt_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx.messages.len(), 1);
+        assert_eq!(rx.messages[0].body, "sharded-sqs-payload");
+    });
+    Ok(())
+}
+
+#[test]
+fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
+    use crate::{
+        catalog::Catalog, runtime::telemetry::AgentTelemetryEngine, table_runtime::AgentAutoRagRpc,
+    };
+    use contracts::{
+        auto_rag::{
+            CreateAutoRagPolicyReq,
+            rpc::{AutoRagRpcReq, AutoRagRpcResp},
+        },
+        containers::{Create, Directory, Kind, UploadActivity},
+        events::{CloudEvent, EventSeverity},
+    };
+    use transport::AutoRagRpcHandler;
+
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let fx = MultiDiskFixture::open(3)?;
+    let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+    let catalog = Catalog::open(
+        Arc::clone(&fx.owner),
+        Arc::clone(&fx.router),
+        &cfg,
+        None,
+        Arc::new(NoUploads),
+    )?;
+    let user_objects: Arc<dyn ObjectService> =
+        Arc::new(MicroStoreObjectRouter::new(Arc::clone(&fx.router)));
+    let table_router = Arc::new(MicroStoreTableRouter::new(
+        Arc::clone(&fx.router),
+        fx.owner.runtime().clone(),
+        TableRuntimeConfig::default(),
+        Arc::clone(&fx.slab),
+        None,
+    ));
+    table_router.attach_auto_rag_objects(Arc::clone(&catalog), Arc::clone(&user_objects));
+
+    let rag_rpc = AgentAutoRagRpc::new(Arc::clone(&table_router));
+
+    // Create target RAG tables on shard[0] and shard[1].
+    let tid0 = fx.find_table_id_for_shard(0, 700);
+    let tid1 = fx.find_table_id_for_shard(1, 800);
+    let bucket = catalog.create(Create {
+        kind: Kind::Bucket,
+        name: "docs-kb".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+    })?;
+    let ds = DatasetId(bucket.dataset);
+
+    let p0: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"rag-s0","source_bucket":"docs-kb","prefix_filter":"a/","target_table":"rag_t0","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+    let p1: CreateAutoRagPolicyReq = serde_json::from_str(
+        r#"{"policy_id":"rag-s1","source_bucket":"docs-kb","prefix_filter":"b/","target_table":"rag_t1","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
+    )
+    .unwrap();
+
+    rag_rpc.handle(AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+        table_id: tid0,
+        policy: p0.into_policy(1_700_000_000_000)?,
+    })?;
+    rag_rpc.handle(AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+        table_id: tid1,
+        policy: p1.into_policy(1_700_000_000_000)?,
+    })?;
+
+    // ListPolicies fans out across shard[0] and shard[1].
+    let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
+        AutoRagRpcResp::Policies(p) => p,
+        other => panic!("unexpected autorag resp: {other:?}"),
+    };
+    let ids: Vec<&str> = listed.iter().map(|p| p.policy_id.as_str()).collect();
+    assert_eq!(ids, vec!["rag-s0", "rag-s1"]);
+
+    // Put object in docs-kb and process event on shard[1]'s Auto-RAG worker!
+    user_objects.put_object_bytes(
+        ds,
+        "b/architecture.md",
+        b"gamja multidisk microstore zero-copy architecture guide",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    let evt = CloudEvent::new(
+        "evt-rag-s1",
+        "gamja/gw-s3",
+        "io.gamja.storage.object.put",
+        1_700_000_001_000,
+        "docs-kb/b/architecture.md",
+        EventSeverity::Info,
+        serde_json::json!({"bucket": "docs-kb", "key": "b/architecture.md", "dataset_id": ds.0, "etag": "e1"}),
+    );
+    rag_rpc.handle(AutoRagRpcReq::EnqueueEvent {
+        event: evt,
+        dataset_hint_id: Some(ds.0),
+    })?;
+    let drained = match rag_rpc.handle(AutoRagRpcReq::DrainNow)? {
+        AutoRagRpcResp::Drained(n) => n,
+        other => panic!("unexpected drain resp: {other:?}"),
+    };
+    assert!(drained >= 1);
+    let status = match rag_rpc.handle(AutoRagRpcReq::GetStatus {
+        policy_id: "rag-s1".into(),
+    })? {
+        AutoRagRpcResp::Status(Some(s)) => s,
+        other => panic!("unexpected status resp: {other:?}"),
+    };
+    assert_eq!(status.stats.indexed_objects, 1);
+
+    // AgentTelemetryEngine aggregates total/used/available disk bytes across ALL shards!
+    let mut tcfg = cfg;
+    tcfg.datasets.approval_directory = Some(fx._dir.path().join("telem"));
+    std::fs::create_dir_all(tcfg.datasets.approval_directory.as_ref().unwrap())?;
+    let telemetry =
+        AgentTelemetryEngine::open(&tcfg, fx.owner.raw_store(), Arc::clone(&fx.router))?;
+    let agg = telemetry.aggregate_disk_bytes()?;
+    let primary_cap: u64 = fx
+        .owner
+        .raw_store()
+        .nonblocking_probe_stats()?
+        .devices
+        .iter()
+        .map(|d| d.capacity)
+        .sum();
+    let shards_cap: u64 = fx
+        .router
+        .shards()
+        .iter()
+        .map(|s| {
+            s.store
+                .nonblocking_probe_stats()
+                .unwrap()
+                .devices
+                .iter()
+                .map(|d| d.capacity)
+                .sum::<u64>()
+        })
+        .sum();
+    assert_eq!(agg.total_bytes, primary_cap + shards_cap);
+    assert_eq!(agg.total_bytes, agg.used_bytes + agg.available_bytes);
+    assert!(telemetry.sample_once()?.flushed_1m > 0);
     Ok(())
 }

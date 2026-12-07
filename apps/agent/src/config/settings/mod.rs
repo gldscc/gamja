@@ -43,8 +43,6 @@ pub struct StorageSettings {
     #[serde(default = "default_one_shard")]
     pub ssd_shards_per_disk: usize,
     #[serde(default)]
-    pub microstore_shards_enabled: bool,
-    #[serde(default)]
     pub microstore_disks: Vec<MicroStoreDiskSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
@@ -76,7 +74,6 @@ impl Default for StorageSettings {
             media_class: MediaClass::default(),
             nvme_shards_per_disk: 1,
             ssd_shards_per_disk: 1,
-            microstore_shards_enabled: false,
             microstore_disks: Vec::new(),
             zone: None,
             tier_role: None,
@@ -137,14 +134,6 @@ impl StorageSettings {
         self
     }
 
-    /// True when Micro-Store linear scaling beyond single-device `N=1` parity is enabled.
-    pub fn uses_microstore_router(&self) -> bool {
-        self.microstore_shards_enabled
-            || !self.microstore_disks.is_empty()
-            || self.nvme_shards_per_disk > 1
-            || self.ssd_shards_per_disk > 1
-    }
-
     pub fn build_microstore_config(
         &self,
         approval_root: Option<PathBuf>,
@@ -175,23 +164,12 @@ impl StorageSettings {
         devices
             .iter()
             .enumerate()
-            .map(|(idx, path)| {
-                let mut shards_path = path.as_os_str().to_os_string();
-                shards_path.push(".shards");
-                let control_path = if self.media_class == MediaClass::Hdd
-                    || (self.nvme_shards_per_disk == 1 && self.ssd_shards_per_disk == 1)
-                {
-                    PathBuf::from(shards_path).join("hdd-000.img")
-                } else {
-                    path.clone()
-                };
-                pool::DiskSpec {
-                    disk_id: format!("disk-{idx:02}"),
-                    control_path,
-                    devices: Vec::new(),
-                    media_class: self.media_class,
-                    shards_override: None,
-                }
+            .map(|(idx, path)| pool::DiskSpec {
+                disk_id: format!("disk-{idx:02}"),
+                control_path: path.clone(),
+                devices: Vec::new(),
+                media_class: self.media_class,
+                shards_override: None,
             })
             .collect()
     }

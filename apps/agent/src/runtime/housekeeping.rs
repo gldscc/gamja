@@ -2,7 +2,6 @@
 //! across the primary store and every mounted [`pool::MicroStoreShard`].
 #![forbid(unsafe_code)]
 
-use arc_swap::ArcSwapOption;
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
 use model::Result;
 use parking_lot::Mutex;
@@ -21,7 +20,7 @@ pub struct NodeHousekeepingParams {
     pub primary_store_id: [u8; 16],
     pub primary_gc: Arc<OnlineGcEngine>,
     pub primary_scrubber: Arc<BitRotScrubber>,
-    pub router: Arc<ArcSwapOption<MicroStoreRouter>>,
+    pub router: Arc<MicroStoreRouter>,
     pub gc_config: OnlineGcConfig,
     pub scrub_config: ScrubConfig,
     pub scrub_iops_limit: Arc<AtomicU32>,
@@ -32,7 +31,7 @@ pub struct NodeHousekeeping {
     primary_store_id: [u8; 16],
     primary_gc: Arc<OnlineGcEngine>,
     primary_scrubber: Arc<BitRotScrubber>,
-    router: Arc<ArcSwapOption<MicroStoreRouter>>,
+    router: Arc<MicroStoreRouter>,
     gc_config: OnlineGcConfig,
     scrub_config: ScrubConfig,
     scrub_iops_limit: Arc<AtomicU32>,
@@ -56,10 +55,7 @@ impl NodeHousekeeping {
     }
 
     fn extra_shards(&self) -> Vec<Arc<MicroStoreShard>> {
-        let Some(router) = self.router.load_full() else {
-            return Vec::new();
-        };
-        router
+        self.router
             .healthy_shards()
             .into_iter()
             .filter(|s| s.store.id() != self.primary_store_id)
