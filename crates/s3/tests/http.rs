@@ -35,7 +35,7 @@ use contracts::{
         PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
         TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
         TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+        platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
 };
@@ -245,7 +245,7 @@ impl PoolTables {
     fn open(p: &pool::Pool) -> Arc<Self> {
         let objects = p.tenant_protocol_objects("s3-test-tables").unwrap();
         let inner = MemTable::new();
-        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        let specs = [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()];
         inner
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
                 tables: specs.to_vec(),
@@ -285,7 +285,7 @@ impl PoolTables {
 
     fn flush(&self) {
         let mut dump = Vec::new();
-        for spec in [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()] {
+        for spec in [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()] {
             let Ok(schema) = self
                 .inner
                 .get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
@@ -871,18 +871,18 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let rid = srv.init_mpu("retry", &[]).await;
     let body = b"retry payload";
     assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 500);
-    let buckets_tid = recs.ensure_table(&s3_buckets_spec()).unwrap();
+    let mp_tid = recs.ensure_table(&s3_multipart_spec()).unwrap();
     let intent_cnt = recs
         .tables()
         .query(&QueryReq {
-            table_id: buckets_tid,
+            table_id: mp_tid,
             index_name: None,
             key_condition: KeyCondition {
-                expression: "bucket = :b".to_owned(),
+                expression: "pk = :p".to_owned(),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: BTreeMap::from([(
-                    ":b".to_owned(),
-                    AttributeValue::S("__intent__".to_owned()),
+                    ":p".to_owned(),
+                    AttributeValue::S("intent".to_owned()),
                 )]),
             },
             filter: None,
@@ -899,27 +899,36 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     assert_eq!(intent_cnt, 1);
     assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 200);
     let ctl = |t: &PlatformTableClient| {
-        let item = t
+        let keys: Vec<TableKey> = (0..64)
+            .map(|s| TableKey {
+                pk: KeyScalar::String(format!("quota#{s:02}")),
+                sk: Some(KeyScalar::String("counters".to_owned())),
+            })
+            .collect();
+        let resp = t
             .tables()
-            .get_item(&GetItemReq {
-                table_id: buckets_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("__quota__".to_owned()),
-                    sk: Some(KeyScalar::String("counters".to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
+            .batch_get(&contracts::table::BatchGetReq {
+                tables: vec![contracts::table::BatchGetTableKeys {
+                    table_id: mp_tid,
+                    keys,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                }],
             })
-            .unwrap()
-            .item;
-        let read_n = |attr: &str| {
-            item.as_ref().and_then(|it| match it.get(attr) {
-                Some(AttributeValue::N(n)) => n.parse::<u64>().ok(),
-                _ => None,
-            })
-        };
-        (read_n("bytes"), read_n("slots"))
+            .unwrap();
+        let (mut bytes, mut slots) = (0u64, 0u64);
+        for entry in resp.tables {
+            for item in entry.items {
+                if let Some(AttributeValue::N(n)) = item.get("bytes") {
+                    bytes += n.parse::<u64>().unwrap();
+                }
+                if let Some(AttributeValue::N(n)) = item.get("slots") {
+                    slots += n.parse::<u64>().unwrap();
+                }
+            }
+        }
+        (Some(bytes), Some(slots))
     };
     assert_eq!(
         ctl(&recs),
@@ -1008,30 +1017,39 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         .persistent_state
         .tables
         .clone();
-    let buckets_tid = recs.ensure_table(&s3_buckets_spec()).unwrap();
+    let mp_tid = recs.ensure_table(&s3_multipart_spec()).unwrap();
     let uploads_tid = recs.ensure_table(&s3_uploads_spec()).unwrap();
     let ctl = |t: &PlatformTableClient| {
-        let item = t
+        let keys: Vec<TableKey> = (0..64)
+            .map(|s| TableKey {
+                pk: KeyScalar::String(format!("quota#{s:02}")),
+                sk: Some(KeyScalar::String("counters".to_owned())),
+            })
+            .collect();
+        let resp = t
             .tables()
-            .get_item(&GetItemReq {
-                table_id: buckets_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("__quota__".to_owned()),
-                    sk: Some(KeyScalar::String("counters".to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
+            .batch_get(&contracts::table::BatchGetReq {
+                tables: vec![contracts::table::BatchGetTableKeys {
+                    table_id: mp_tid,
+                    keys,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                }],
             })
-            .unwrap()
-            .item;
-        let read_n = |attr: &str| {
-            item.as_ref().and_then(|it| match it.get(attr) {
-                Some(AttributeValue::N(n)) => n.parse::<u64>().ok(),
-                _ => None,
-            })
-        };
-        (read_n("bytes"), read_n("slots"))
+            .unwrap();
+        let (mut bytes, mut slots) = (0u64, 0u64);
+        for entry in resp.tables {
+            for item in entry.items {
+                if let Some(AttributeValue::N(n)) = item.get("bytes") {
+                    bytes += n.parse::<u64>().unwrap();
+                }
+                if let Some(AttributeValue::N(n)) = item.get("slots") {
+                    slots += n.parse::<u64>().unwrap();
+                }
+            }
+        }
+        (Some(bytes), Some(slots))
     };
     let rep = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
     assert!(rep.status == 200 && rep.tag("ETag") == done.tag("ETag"));
@@ -1067,11 +1085,8 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     uitem.insert("val".into(), AttributeValue::B(new_val));
     uitem.insert("rev".into(), AttributeValue::B(new_rev.0.to_vec()));
     let ttl_item = BTreeMap::from([
-        ("bucket".into(), AttributeValue::S("__ttl__".into())),
-        (
-            "record_key".into(),
-            AttributeValue::S(format!("{:020}/{id}", 0)),
-        ),
+        ("pk".into(), AttributeValue::S("ttl".into())),
+        ("sk".into(), AttributeValue::S(format!("{:020}/{id}", 0))),
         ("val".into(), AttributeValue::B(id.as_bytes().to_vec())),
         (
             "rev".into(),
@@ -1095,15 +1110,15 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
                     }),
                 },
                 TransactWriteAction::Delete {
-                    table_id: buckets_tid,
+                    table_id: mp_tid,
                     key: TableKey {
-                        pk: KeyScalar::String("__ttl__".to_owned()),
+                        pk: KeyScalar::String("ttl".to_owned()),
                         sk: Some(KeyScalar::String(format!("{touched:020}/{id}"))),
                     },
                     condition: None,
                 },
                 TransactWriteAction::Put {
-                    table_id: buckets_tid,
+                    table_id: mp_tid,
                     item: ttl_item,
                     condition: None,
                 },

@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
-    MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, ReturnValues, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq,
-    platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
+    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, ReturnValues, TableId,
+    TableKey, TransactWriteAction, TransactWriteReq,
+    platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
 };
 use model::ChunkId;
 use s3s::S3Result;
@@ -12,25 +12,32 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 
-pub(crate) const BUCKET_QUOTA: &str = "__quota__";
-pub(crate) const QUOTA_COUNTERS_KEY: &str = "counters";
-pub(crate) const BUCKET_INTENT: &str = "__intent__";
-pub(crate) const BUCKET_GC: &str = "__gc__";
-pub(crate) const BUCKET_WEB: &str = "__web__";
-pub(crate) const BUCKET_TTL: &str = "__ttl__";
+pub(crate) const QUOTA_STRIPES: usize = 64;
+pub(crate) const QUOTA_SK: &str = "counters";
+pub(crate) const MP_PK_INTENT: &str = "intent";
+pub(crate) const MP_PK_GC: &str = "gc";
+pub(crate) const MP_PK_WEB: &str = "web";
+pub(crate) const MP_PK_TTL: &str = "ttl";
 const MAX_RECORD_BYTES: usize = 60 * 1024;
+
+#[inline]
+pub(crate) fn quota_stripe_pk(stripe: usize) -> String {
+    debug_assert!(stripe < QUOTA_STRIPES);
+    format!("quota#{stripe:02}")
+}
 
 #[derive(Clone)]
 pub(crate) struct S3Tables {
     pub(crate) client: PlatformTableClient,
-    pub(crate) buckets: TableId,
+    pub(crate) multipart: TableId,
     pub(crate) uploads: TableId,
     pub(crate) parts: TableId,
 }
 
 impl S3Tables {
     pub(crate) fn ensure(client: &PlatformTableClient) -> model::Result<Self> {
-        let ids = client.ensure_tables(&[s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()])?;
+        let ids =
+            client.ensure_tables(&[s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()])?;
         if ids.len() != 3 {
             return Err(model::Error::backend_message(
                 "incomplete S3 platform tables bootstrap",
@@ -38,7 +45,7 @@ impl S3Tables {
         }
         Ok(Self {
             client: client.clone(),
-            buckets: ids[0],
+            multipart: ids[0],
             uploads: ids[1],
             parts: ids[2],
         })
@@ -51,29 +58,64 @@ pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<(
     Ok((tables, bytes))
 }
 
-pub(super) fn read_quota(tables: &S3Tables) -> model::Result<(u64, u64)> {
-    let resp = tables.client.tables().get_item(&GetItemReq {
-        table_id: tables.buckets,
-        key: bucket_key(BUCKET_QUOTA, QUOTA_COUNTERS_KEY),
-        consistent_read: true,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
+fn parse_stripe_index(pk: &str) -> Option<usize> {
+    let raw = pk.strip_prefix("quota#")?;
+    let idx = raw.parse::<usize>().ok()?;
+    (idx < QUOTA_STRIPES).then_some(idx)
+}
+
+fn read_u64_attr(item: &Item, attr: &str) -> model::Result<u64> {
+    match item.get(attr) {
+        None => Ok(0),
+        Some(AttributeValue::N(raw)) => raw
+            .parse::<u64>()
+            .map_err(|_| model::Error::Corruption(format!("invalid S3 quota {attr}").into())),
+        Some(_) => Err(model::Error::Corruption(
+            format!("corrupt S3 quota {attr}").into(),
+        )),
+    }
+}
+
+pub(super) fn read_quota_stripes(tables: &S3Tables) -> model::Result<[(u64, u64); QUOTA_STRIPES]> {
+    let keys: Vec<TableKey> = (0..QUOTA_STRIPES)
+        .map(|s| multipart_key(&quota_stripe_pk(s), QUOTA_SK))
+        .collect();
+    let resp = tables.client.tables().batch_get(&BatchGetReq {
+        tables: vec![BatchGetTableKeys {
+            table_id: tables.multipart,
+            keys,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+        }],
     })?;
-    let Some(item) = resp.item else {
-        return Ok((0, 0));
-    };
-    let read_u64 = |attr: &str| -> model::Result<u64> {
-        match item.get(attr) {
-            None => Ok(0),
-            Some(AttributeValue::N(raw)) => raw
-                .parse::<u64>()
-                .map_err(|_| model::Error::Corruption(format!("invalid S3 quota {attr}").into())),
-            Some(_) => Err(model::Error::Corruption(
-                format!("corrupt S3 quota {attr}").into(),
-            )),
+    let mut stripes = [(0u64, 0u64); QUOTA_STRIPES];
+    for entry in resp.tables {
+        for item in entry.items {
+            let Some(AttributeValue::S(pk)) = item.get("pk") else {
+                continue;
+            };
+            let Some(idx) = parse_stripe_index(pk) else {
+                continue;
+            };
+            stripes[idx] = (
+                read_u64_attr(&item, "slots")?,
+                read_u64_attr(&item, "bytes")?,
+            );
         }
-    };
-    Ok((read_u64("slots")?, read_u64("bytes")?))
+    }
+    Ok(stripes)
+}
+
+pub(super) fn read_quota(tables: &S3Tables) -> model::Result<(u64, u64)> {
+    let stripes = read_quota_stripes(tables)?;
+    let mut slots = 0u64;
+    let mut bytes = 0u64;
+    for (s, b) in stripes {
+        slots = slots.saturating_add(s);
+        bytes = bytes.saturating_add(b);
+    }
+    Ok((slots, bytes))
 }
 
 pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
@@ -87,10 +129,10 @@ pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn bucket_key(bucket: &str, record_key: &str) -> TableKey {
+pub(super) fn multipart_key(pk: &str, sk: &str) -> TableKey {
     TableKey {
-        pk: KeyScalar::String(bucket.to_owned()),
-        sk: Some(KeyScalar::String(record_key.to_owned())),
+        pk: KeyScalar::String(pk.to_owned()),
+        sk: Some(KeyScalar::String(sk.to_owned())),
     }
 }
 
@@ -186,10 +228,11 @@ pub(super) fn build_part_item(
     Ok((item, rev))
 }
 
-pub(super) fn build_bucket_item(
-    bucket: &str,
-    record_key: &str,
+pub(super) fn build_multipart_item(
+    pk: &str,
+    sk: &str,
     bytes: &[u8],
+    ttl_secs: Option<u64>,
 ) -> S3Result<(Item, ChunkId)> {
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(s3s::s3_error!(
@@ -198,15 +241,15 @@ pub(super) fn build_bucket_item(
         ));
     }
     let rev = ChunkId::from_bytes(bytes);
-    let item = BTreeMap::from([
-        ("bucket".to_owned(), AttributeValue::S(bucket.to_owned())),
-        (
-            "record_key".to_owned(),
-            AttributeValue::S(record_key.to_owned()),
-        ),
+    let mut item = BTreeMap::from([
+        ("pk".to_owned(), AttributeValue::S(pk.to_owned())),
+        ("sk".to_owned(), AttributeValue::S(sk.to_owned())),
         ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
         ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
     ]);
+    if let Some(ttl) = ttl_secs {
+        item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
+    }
     Ok((item, rev))
 }
 
@@ -266,8 +309,8 @@ pub(super) fn load_intent(
         .client
         .tables()
         .get_item(&GetItemReq {
-            table_id: state.s3_tables.buckets,
-            key: bucket_key(BUCKET_INTENT, record_key),
+            table_id: state.s3_tables.multipart,
+            key: multipart_key(MP_PK_INTENT, record_key),
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
@@ -276,22 +319,22 @@ pub(super) fn load_intent(
     resp.item.as_ref().map(decode_item::<Intent>).transpose()
 }
 
-pub(super) fn query_bucket_keys(
+pub(super) fn query_multipart_keys(
     state: &crate::server::State,
-    bucket: &str,
+    pk: &str,
     sk_prefix: Option<&str>,
     after: Option<&str>,
     limit: usize,
 ) -> S3Result<(Vec<String>, Option<String>)> {
-    let mut vals = BTreeMap::from([(":b".to_owned(), AttributeValue::S(bucket.to_owned()))]);
+    let mut vals = BTreeMap::from([(":pk".to_owned(), AttributeValue::S(pk.to_owned()))]);
     let expr = if let Some(a) = after {
         vals.insert(":a".to_owned(), AttributeValue::S(a.to_owned()));
-        "bucket = :b AND record_key > :a".to_owned()
+        "pk = :pk AND sk > :a".to_owned()
     } else if let Some(p) = sk_prefix {
         vals.insert(":p".to_owned(), AttributeValue::S(p.to_owned()));
-        "bucket = :b AND begins_with(record_key, :p)".to_owned()
+        "pk = :pk AND begins_with(sk, :p)".to_owned()
     } else {
-        "bucket = :b".to_owned()
+        "pk = :pk".to_owned()
     };
     let req_limit = limit.clamp(1, MAX_QUERY_LIMIT);
     let resp = state
@@ -299,7 +342,7 @@ pub(super) fn query_bucket_keys(
         .client
         .tables()
         .query(&QueryReq {
-            table_id: state.s3_tables.buckets,
+            table_id: state.s3_tables.multipart,
             index_name: None,
             key_condition: KeyCondition {
                 expression: expr,
@@ -317,15 +360,15 @@ pub(super) fn query_bucket_keys(
         .map_err(error)?;
     let mut keys = Vec::with_capacity(resp.items.len());
     for item in resp.items {
-        let Some(AttributeValue::S(rk)) = item.get("record_key") else {
+        let Some(AttributeValue::S(sk)) = item.get("sk") else {
             return Err(s3s::s3_error!(InternalError));
         };
         if let Some(p) = sk_prefix
-            && !rk.starts_with(p)
+            && !sk.starts_with(p)
         {
             break;
         }
-        keys.push(rk.clone());
+        keys.push(sk.clone());
     }
     let next_cursor = (resp.last_evaluated_key.is_some() && keys.len() == req_limit)
         .then(|| keys.last().cloned())
@@ -333,18 +376,18 @@ pub(super) fn query_bucket_keys(
     Ok((keys, next_cursor))
 }
 
-pub(super) fn delete_bucket_item(
+pub(super) fn delete_multipart_item(
     state: &crate::server::State,
-    bucket: &str,
-    record_key: &str,
+    pk: &str,
+    sk: &str,
 ) -> S3Result<()> {
     state
         .s3_tables
         .client
         .tables()
         .delete_item(&DeleteItemReq {
-            table_id: state.s3_tables.buckets,
-            key: bucket_key(bucket, record_key),
+            table_id: state.s3_tables.multipart,
+            key: multipart_key(pk, sk),
             condition: None,
             return_values: ReturnValues::None,
         })
@@ -441,13 +484,18 @@ pub(super) fn touch_actions(
     let ttl = ttl_sk(upload);
     if ttl != old_ttl_sk {
         actions.push(TransactWriteAction::Delete {
-            table_id: state.s3_tables.buckets,
-            key: bucket_key(BUCKET_TTL, old_ttl_sk),
+            table_id: state.s3_tables.multipart,
+            key: multipart_key(MP_PK_TTL, old_ttl_sk),
             condition: None,
         });
-        let (item, _) = build_bucket_item(BUCKET_TTL, &ttl, upload.id.as_bytes())?;
+        let (item, _) = build_multipart_item(
+            MP_PK_TTL,
+            &ttl,
+            upload.id.as_bytes(),
+            Some(upload_ttl_secs(upload, state)),
+        )?;
         actions.push(TransactWriteAction::Put {
-            table_id: state.s3_tables.buckets,
+            table_id: state.s3_tables.multipart,
             item,
             condition: None,
         });

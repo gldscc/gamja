@@ -15,6 +15,8 @@ use std::{
 
 pub(crate) const INODE_SHARDS: usize = 64;
 pub(crate) const OPENED_SHARDS: usize = 16;
+/// Default ceiling on concurrently open inodes across all shards in one filesystem instance.
+pub const MAX_OPEN_INODES: usize = 4096;
 
 /// RAII guard holding the shared namespace lock and one exclusive parent-directory shard lock.
 /// Fields drop in declaration order (inode shard first, namespace lock last).
@@ -36,6 +38,7 @@ pub(crate) struct FsLocks {
     pub(crate) inodes: [CachePadded<RwLock<()>>; INODE_SHARDS],
     pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
     pub(crate) opened_count: AtomicUsize,
+    pub(crate) max_open_inodes: AtomicUsize,
     pub(crate) namespace: RwLock<()>,
     pub(crate) recovery: RwLock<()>,
 }
@@ -47,6 +50,7 @@ impl FsLocks {
             inodes: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
             opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
             opened_count: AtomicUsize::new(0),
+            max_open_inodes: AtomicUsize::new(MAX_OPEN_INODES),
             namespace: RwLock::new(()),
             recovery: RwLock::new(()),
         }
@@ -150,6 +154,18 @@ impl<M, B> FileSystem<M, B> {
 
     pub(crate) fn begin_native_write(&self) -> Result<kv::WriteTransaction<'_>> {
         self.database.begin_native_write().map_err(backend)
+    }
+
+    /// Configure a stricter ceiling on concurrently open distinct inodes (capped by [`MAX_OPEN_INODES`]).
+    pub fn set_max_open_inodes(&self, limit: usize) {
+        self.locks
+            .max_open_inodes
+            .store(limit.min(MAX_OPEN_INODES), Ordering::Release);
+    }
+
+    /// Number of distinct inodes currently holding open references.
+    pub fn open_inode_count(&self) -> usize {
+        self.locks.opened_count.load(Ordering::Acquire)
     }
 
     #[inline]

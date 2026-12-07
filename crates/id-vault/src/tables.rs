@@ -7,8 +7,8 @@
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
     KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
-    PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, ScanReq, TableId, TableKey,
-    TableName, TablePort,
+    PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
+    TablePort,
     platform_specs::{
         idp_directory_spec, idp_oidc_spec, idp_tokens_spec, vault_kms_audit_spec,
         vault_secrets_spec,
@@ -259,20 +259,42 @@ impl VaultStore {
         Ok(resp.items)
     }
 
-    pub fn scan_all(&self, table_id: TableId, limit: usize) -> Result<Vec<Item>> {
+    pub fn query_tenant_group(
+        &self,
+        gsi_pk: &str,
+        sk_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Item>> {
+        let mut names = BTreeMap::from([("#gpk".to_owned(), "gsi_tenant_group_pk".to_owned())]);
+        let mut values = BTreeMap::from([(":v".to_owned(), AttributeValue::S(gsi_pk.to_owned()))]);
+        let expression = if let Some(prefix) = sk_prefix {
+            names.insert("#gsk".to_owned(), "gsi_tenant_group_sk".to_owned());
+            values.insert(":p".to_owned(), AttributeValue::S(prefix.to_owned()));
+            "#gpk = :v AND begins_with(#gsk, :p)".to_owned()
+        } else {
+            "#gpk = :v".to_owned()
+        };
         let mut all = Vec::new();
         let mut cursor = None;
         loop {
-            let page = self.table.scan(&ScanReq {
-                table_id,
-                index_name: None,
+            let remaining = limit.saturating_sub(all.len());
+            if remaining == 0 {
+                break;
+            }
+            let page = self.table.query(&QueryReq {
+                table_id: self.ids.vault_secrets,
+                index_name: Some("gsi_tenant_group".to_owned()),
+                key_condition: KeyCondition {
+                    expression: expression.clone(),
+                    expr_attr_names: names.clone(),
+                    expr_attr_values: values.clone(),
+                },
                 filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                segment: 0,
-                total_segments: 1,
-                limit: limit.clamp(1, 1024),
+                consistent_read: false,
+                scan_index_forward: true,
+                limit: remaining.clamp(1, 1024),
                 exclusive_start_key: cursor,
             })?;
             all.extend(page.items);

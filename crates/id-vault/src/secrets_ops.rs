@@ -118,7 +118,11 @@ impl SecretsManager {
             .get("IncludePlannedDeletion")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let items = self.store.scan_all(self.store.ids.vault_secrets, 1024)?;
+        let gsi_pk = format!("SECRET#{tenant}");
+        let sk_prefix = format!("{branch}#");
+        let items = self
+            .store
+            .query_tenant_group(&gsi_pk, Some(&sk_prefix), 1024)?;
         let mut out = Vec::new();
         for item in items {
             if item.get("sk") != Some(&AttributeValue::S(SK_META.to_owned())) {

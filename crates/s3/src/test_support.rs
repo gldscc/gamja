@@ -17,7 +17,7 @@ use contracts::{
         QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
         TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
         UpdateItemResp,
-        platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+        platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
 };
@@ -44,7 +44,7 @@ impl PoolTables {
     fn open(p: &pool::Pool) -> Arc<Self> {
         let objects = p.tenant_protocol_objects("s3-test-tables").unwrap();
         let inner = MemTable::new();
-        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        let specs = [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()];
         inner
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
                 tables: specs.to_vec(),
@@ -75,7 +75,7 @@ impl PoolTables {
         let dump: Vec<(String, Vec<contracts::table::Item>)> =
             serde_json::from_slice(&raw).unwrap();
         let fresh = MemTable::new();
-        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        let specs = [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()];
         fresh
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
                 tables: specs.to_vec(),
@@ -104,7 +104,7 @@ impl PoolTables {
     fn flush(&self) {
         let guard = self.inner.read();
         let mut dump = Vec::new();
-        for spec in [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()] {
+        for spec in [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()] {
             let Ok(schema) = guard.get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
             else {
                 continue;

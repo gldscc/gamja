@@ -21,6 +21,7 @@ mod lifecycle;
 mod object_copy;
 mod offline;
 mod protocols;
+mod retire;
 mod shared_approval;
 mod sparse_copy;
 pub use offline::OfflinePool;
@@ -91,6 +92,17 @@ impl<K: Ord, V> ShardedWeakRegistry<K, V> {
             .read()
             .get(key)
             .and_then(Weak::upgrade)
+    }
+
+    pub(super) fn remove<Q>(&self, shard_idx: usize, key: &Q)
+    where
+        K: Borrow<Q> + Ord,
+        Q: Ord + ?Sized,
+    {
+        let mut shard = self.shards[shard_idx].write();
+        if shard.remove(key).is_some() {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn prune_shard(&self, shard: &mut BTreeMap<K, Weak<V>>) -> usize {

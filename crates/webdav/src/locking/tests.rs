@@ -104,11 +104,11 @@ impl Records {
         resp.items
             .iter()
             .filter(|item| {
-                let is_meta = matches!(
-                    item.get("token"),
-                    Some(AttributeValue::S(t)) if t == store::META_TOKEN
+                let is_lock = matches!(
+                    item.get("path_token"),
+                    Some(AttributeValue::S(sk)) if sk.starts_with(store::LOCK_SK_PREFIX)
                 );
-                if is_meta {
+                if !is_lock {
                     return false;
                 }
                 match scope_filter {
@@ -128,9 +128,9 @@ impl Records {
 
     fn load_rec(self: &Arc<Self>, l: &Locks, token: &str) -> Option<Record> {
         let id = l.token_id(token).unwrap();
-        store::load_with_rev(&self.client(), l.scope_key(), &id)
+        store::load_by_token(&self.client(), l.scope_key(), &id)
             .unwrap()
-            .map(|(r, _)| r)
+            .map(|(_, r, _)| r)
     }
 
     fn save_rec(self: &Arc<Self>, l: &Locks, token: &str, rec: &Record) {
@@ -149,11 +149,15 @@ impl Records {
 
     fn delete_rec(self: &Arc<Self>, l: &Locks, token: &str) {
         let id = l.token_id(token).unwrap();
+        let Some((sk, _, _)) = store::load_by_token(&self.client(), l.scope_key(), &id).unwrap()
+        else {
+            return;
+        };
         let tid = self.client().ensure_table(&webdav_locks_spec()).unwrap();
         self.inner
             .delete_item(&DeleteItemReq {
                 table_id: tid,
-                key: store::lock_key(l.scope_key(), &id),
+                key: store::path_key(l.scope_key(), &sk),
                 condition: None,
                 return_values: contracts::table::ReturnValues::None,
             })
@@ -192,8 +196,8 @@ impl TablePort for Records {
         }
         let is_lock_put = req.items.iter().any(|item| match item {
             TransactWriteAction::Put { item, .. } => matches!(
-                item.get("token"),
-                Some(AttributeValue::S(t)) if t != store::META_TOKEN
+                item.get("path_token"),
+                Some(AttributeValue::S(sk)) if sk.starts_with(store::LOCK_SK_PREFIX)
             ),
             _ => false,
         });

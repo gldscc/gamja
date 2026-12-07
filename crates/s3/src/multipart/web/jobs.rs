@@ -109,15 +109,15 @@ impl Uploads {
             meta.completion = Some(sha256);
             meta.failure = None;
             let old_ttl = ttl_sk(&upload.value);
-            let (web_item, _) = build_bucket_item(BUCKET_WEB, &id, id.as_bytes())?;
+            let (web_item, _) = build_multipart_item(MP_PK_WEB, &id, id.as_bytes(), None)?;
             save_upload(
                 &state,
                 &mut upload,
                 &old_ttl,
                 vec![contracts::table::TransactWriteAction::Put {
-                    table_id: state.s3_tables.buckets,
+                    table_id: state.s3_tables.multipart,
                     item: web_item,
-                    condition: Some(missing_cond("bucket")),
+                    condition: Some(missing_cond("pk")),
                 }],
             )
             .or_else(|failure| {
@@ -127,8 +127,8 @@ impl Uploads {
                     .client
                     .tables()
                     .get_item(&contracts::table::GetItemReq {
-                        table_id: state.s3_tables.buckets,
-                        key: bucket_key(BUCKET_WEB, &id),
+                        table_id: state.s3_tables.multipart,
+                        key: multipart_key(MP_PK_WEB, &id),
                         consistent_read: true,
                         projection_expr: None,
                         expr_attr_names: BTreeMap::new(),
@@ -154,20 +154,20 @@ impl Uploads {
         let state = g.state.clone();
         let next = g
             .blocking(move || {
-                let (keys, _) = query_bucket_keys(&state, BUCKET_WEB, None, None, 1)?;
+                let (keys, _) = query_multipart_keys(&state, MP_PK_WEB, None, None, 1)?;
                 let Some(id) = keys.into_iter().next() else {
                     return Ok(None);
                 };
                 let Some(u) = load_upload_raw(&state, &id)? else {
-                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
+                    delete_multipart_item(&state, MP_PK_WEB, &id)?;
                     return Ok(None);
                 };
                 let Some(checksum) = u.value.web.as_ref().and_then(|w| w.completion.clone()) else {
-                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
+                    delete_multipart_item(&state, MP_PK_WEB, &id)?;
                     return Ok(None);
                 };
                 if matches!(u.value.phase, Phase::Done | Phase::Aborting) {
-                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
+                    delete_multipart_item(&state, MP_PK_WEB, &id)?;
                     return Ok(None);
                 }
                 let target = Target {
@@ -198,7 +198,7 @@ impl Uploads {
                 let _result = g
                     .blocking(move || {
                         let Some(mut upload) = load_upload_raw(&state, &id)? else {
-                            delete_bucket_item(&state, BUCKET_WEB, &id)?;
+                            delete_multipart_item(&state, MP_PK_WEB, &id)?;
                             return Ok(());
                         };
                         let old_ttl = ttl_sk(&upload.value);
@@ -211,8 +211,8 @@ impl Uploads {
                             &mut upload,
                             &old_ttl,
                             vec![contracts::table::TransactWriteAction::Delete {
-                                table_id: state.s3_tables.buckets,
-                                key: bucket_key(BUCKET_WEB, &id),
+                                table_id: state.s3_tables.multipart,
+                                key: multipart_key(MP_PK_WEB, &id),
                                 condition: None,
                             }],
                         )

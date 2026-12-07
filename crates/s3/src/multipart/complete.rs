@@ -397,9 +397,10 @@ fn finish(
     });
     upload.value.phase = Phase::Done;
     upload.value.session.touched = now();
-    let (gc_item, _) = build_bucket_item(BUCKET_GC, &upload.value.id, upload.value.id.as_bytes())?;
+    let (gc_item, _) =
+        build_multipart_item(MP_PK_GC, &upload.value.id, upload.value.id.as_bytes(), None)?;
     let work = contracts::table::TransactWriteAction::Put {
-        table_id: state.s3_tables.buckets,
+        table_id: state.s3_tables.multipart,
         item: gc_item,
         condition: None,
     };

@@ -217,15 +217,15 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     let old_ttl = ttl_sk(&u.value);
     u.value.web.as_mut().unwrap().completion = Some(ck(dur));
     u.value.session.touched = 1;
-    let (web_item, _) = build_bucket_item(BUCKET_WEB, &d.id, d.id.as_bytes()).unwrap();
+    let (web_item, _) = build_multipart_item(MP_PK_WEB, &d.id, d.id.as_bytes(), None).unwrap();
     save_upload(
         &g.state,
         &mut u,
         &old_ttl,
         vec![contracts::table::TransactWriteAction::Put {
-            table_id: g.state.s3_tables.buckets,
+            table_id: g.state.s3_tables.multipart,
             item: web_item,
-            condition: Some(missing_cond("bucket")),
+            condition: Some(missing_cond("pk")),
         }],
     )
     .unwrap();
