@@ -29,6 +29,7 @@ pub const TRUSTED_PROXY_CIDRS: &str = "GAMJA_TRUSTED_PROXY_CIDRS";
 // Service bind & cross-service endpoints / credentials
 pub const AGENT_BIND: &str = "GAMJA_AGENT_BIND";
 pub const DEVICES: &str = "GAMJA_DEVICES";
+pub const METADATA_DIR: &str = "GAMJA_METADATA_DIR";
 pub const NFS_DATASET: &str = "GAMJA_NFS_DATASET";
 pub const AUTOPILOT_BIND: &str = "GAMJA_AUTOPILOT_BIND";
 pub const AUTOPILOT_URL: &str = "GAMJA_AUTOPILOT_URL";

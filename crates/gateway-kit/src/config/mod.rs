@@ -13,7 +13,10 @@ pub use limits::{
     MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT, RuntimeLimits, TransferBounds,
     TransferLimits, TransferLimitsWire,
 };
-pub use security::{OriginSecurity, OriginSecurityView, OriginSecurityViewMut};
+pub use security::{
+    AuthzSettings, OriginSecurity, OriginSecurityView, OriginSecurityViewMut,
+    RoleClaimAuthzSettings,
+};
 
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};

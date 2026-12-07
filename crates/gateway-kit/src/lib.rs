@@ -65,11 +65,12 @@ pub fn bounded_memory_reserve(limit_bytes: usize) -> Arc<MemoryReserve> {
 
 pub use cli::{CliSpec, run_cli, run_daemon};
 pub use config::{
-    BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, GatewayConfig,
+    AuthzSettings, BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, GatewayConfig,
     MAX_DRAIN_TIMEOUT_SECS, MAX_IO_WORKER_THREADS, MAX_STREAM_BUFFER_BYTES,
     MAX_STREAM_BUFFER_COUNT, MIN_DRAIN_TIMEOUT_SECS, MIN_STREAM_BUFFER_BYTES,
     MIN_STREAM_BUFFER_COUNT, OriginSecurity, OriginSecurityView, OriginSecurityViewMut,
-    RuntimeLimits, TransferBounds, TransferLimits, TransferLimitsWire, load_env, read_config,
+    RoleClaimAuthzSettings, RuntimeLimits, TransferBounds, TransferLimits, TransferLimitsWire,
+    load_env, read_config,
 };
 pub use defaults::{
     DEFAULT_METRICS_PORT, DEFAULT_SECURITY_MAX_STALENESS_SECS, EnvReader, check_distinct_port,

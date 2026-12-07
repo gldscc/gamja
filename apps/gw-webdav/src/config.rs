@@ -4,13 +4,13 @@ use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
     OriginSecurityViewMut, RuntimeLimits, default_agent_wait_secs, default_drain_secs,
     default_metrics_bind, default_nfs_host, default_nfs_port, default_public_origin,
-    default_security_max_staleness_secs, default_workers, load_env, loopback_addr, read_config,
+    default_workers, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use transport::BootstrapConfig;
 
@@ -20,31 +20,8 @@ const fn default_bind() -> SocketAddr {
 const fn default_max_file_bytes() -> u64 {
     1 << 40
 }
-fn default_role_claim() -> String {
-    "role".to_owned()
-}
-
 /// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-webdav`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-    #[serde(default = "default_role_claim")]
-    pub role_claim: String,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-            role_claim: default_role_claim(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
 
 pub type BootstrapSettings = transport::BootstrapSettings;
 
@@ -179,9 +156,7 @@ impl WebdavGatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::WEBDAV.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    gateway_kit::resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -202,13 +177,7 @@ impl WebdavGatewayConfig {
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
-        if let Some(claim) = env.get("GAMJA_WEBDAV_ROLE_CLAIM") {
-            self.authz.role_claim = claim;
-        }
+        self.authz.apply_env(&env, "GAMJA_WEBDAV_ROLE_CLAIM")?;
         env.set_parsed(
             "GAMJA_WEBDAV_MAX_FILE_BYTES",
             &mut self.max_file_bytes,
@@ -233,11 +202,8 @@ impl WebdavGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.authz.security_max_staleness_secs == 0 || self.authz.role_claim.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-gw-webdav authz configuration".into(),
-            ));
-        }
+        self.authz
+            .validate("invalid gamja-gw-webdav authz configuration")?;
         self.build_auth_config()?;
         self.origin_view().check_https_proxy(
             self.bind,

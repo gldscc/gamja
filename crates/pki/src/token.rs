@@ -1,7 +1,7 @@
 use super::JOIN_TOKEN_PREFIX;
-use constant_time_eq::constant_time_eq_32;
 use model::{
     Error, Result,
+    crypto::ct_eq_32,
     hex::{decode_array_lower, encode},
 };
 use std::fmt;
@@ -123,7 +123,7 @@ pub fn hash_join_secret(secret: &[u8; 16]) -> [u8; 32] {
 /// Constant-time verification of a candidate join-token secret against its stored BLAKE3 hash.
 pub fn verify_join_secret(expected_hash: &[u8; 32], candidate_secret: &[u8; 16]) -> bool {
     let candidate_hash = hash_join_secret(candidate_secret);
-    constant_time_eq_32(expected_hash, &candidate_hash)
+    ct_eq_32(expected_hash, &candidate_hash)
 }
 
 fn fill_nonzero_random<const N: usize>(buf: &mut [u8; N]) -> Result<()> {

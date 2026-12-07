@@ -1,7 +1,117 @@
-use crate::{EnvReader, default_public_origin};
+use crate::{EnvReader, default_public_origin, default_security_max_staleness_secs};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+};
+
+fn default_role_claim() -> String {
+    "role".to_owned()
+}
+
+/// Shared declarative authz bootstrap and security staleness settings (`[authz]` TOML /
+/// `GAMJA_AUTHZ_BOOTSTRAP_FILE` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_file: Option<PathBuf>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+}
+
+impl Default for AuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+        }
+    }
+}
+
+impl AuthzSettings {
+    /// Resolve a relative `bootstrap_file` path against the parent directory of the config file.
+    pub fn resolve_paths(&mut self, base_dir: &Path) {
+        if let Some(ref mut bootstrap) = self.bootstrap_file {
+            crate::resolve_relative_path(base_dir, bootstrap);
+        }
+    }
+
+    /// Apply `GAMJA_AUTHZ_BOOTSTRAP_FILE` and `GAMJA_SECURITY_MAX_STALENESS_SECS` env overrides.
+    pub fn apply_env<F: Fn(&str) -> Option<String>>(&mut self, env: &EnvReader<F>) -> Result<()> {
+        env.apply_authz_env(
+            &mut self.bootstrap_file,
+            &mut self.security_max_staleness_secs,
+        )
+    }
+
+    /// Validate that `security_max_staleness_secs` is positive.
+    pub fn validate(&self) -> Result<()> {
+        if self.security_max_staleness_secs == 0 {
+            return Err(Error::InvalidArgument(
+                "authz.security_max_staleness_secs must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Shared declarative authz bootstrap, security staleness, and Role-First JWT claim settings
+/// for JWT-authenticated gateways (`gamja-gw-registry`, `gamja-gw-webdav`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleClaimAuthzSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_file: Option<PathBuf>,
+    #[serde(default = "default_security_max_staleness_secs")]
+    pub security_max_staleness_secs: u64,
+    #[serde(default = "default_role_claim")]
+    pub role_claim: String,
+}
+
+impl Default for RoleClaimAuthzSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_file: None,
+            security_max_staleness_secs: default_security_max_staleness_secs(),
+            role_claim: default_role_claim(),
+        }
+    }
+}
+
+impl RoleClaimAuthzSettings {
+    /// Resolve a relative `bootstrap_file` path against the parent directory of the config file.
+    pub fn resolve_paths(&mut self, base_dir: &Path) {
+        if let Some(ref mut bootstrap) = self.bootstrap_file {
+            crate::resolve_relative_path(base_dir, bootstrap);
+        }
+    }
+
+    /// Apply `GAMJA_AUTHZ_BOOTSTRAP_FILE`, `GAMJA_SECURITY_MAX_STALENESS_SECS`, and `role_claim_env`.
+    pub fn apply_env<F: Fn(&str) -> Option<String>>(
+        &mut self,
+        env: &EnvReader<F>,
+        role_claim_env: &str,
+    ) -> Result<()> {
+        env.apply_authz_env(
+            &mut self.bootstrap_file,
+            &mut self.security_max_staleness_secs,
+        )?;
+        if let Some(claim) = env.get(role_claim_env) {
+            self.role_claim = claim;
+        }
+        Ok(())
+    }
+
+    /// Validate that `security_max_staleness_secs` is positive and `role_claim` is non-empty.
+    pub fn validate(&self, err_msg: &'static str) -> Result<()> {
+        if self.security_max_staleness_secs == 0 || self.role_claim.trim().is_empty() {
+            return Err(Error::InvalidArgument(err_msg.into()));
+        }
+        Ok(())
+    }
+}
 
 /// Shared public-origin, loopback-override, and reverse-proxy trust settings
 /// composed by HTTP-facing gateways and the management console.

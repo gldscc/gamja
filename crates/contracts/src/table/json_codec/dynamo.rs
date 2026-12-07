@@ -1,76 +1,78 @@
 //! DynamoDB JSON 1.0 codec for `AttributeValue`, `Item`, and `TableKey`.
 
-use crate::error::DynamoError;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::table::{
+use crate::table::{
     AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_MULTI_VECTOR_DIM,
     MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, MAX_VECTOR_DIMENSION, ReturnValues, TableKey,
     validate_item,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use model::{Error, Result};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 
 /// Decode a DynamoDB JSON 1.0 `AttributeValue` object (`{"S": ...}`, `{"N": ...}`, `{"V": [...]}`, etc.).
-pub fn decode_attr_value(val: &Value) -> Result<AttributeValue, DynamoError> {
+pub fn decode_attr_value(val: &Value) -> Result<AttributeValue> {
     decode_attr_inner(val, 0)
 }
 
-fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, DynamoError> {
+fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue> {
     if depth >= MAX_ATTRIBUTE_DEPTH {
-        return Err(DynamoError::validation(
-            "AttributeValue exceeds maximum nesting depth of 32",
+        return Err(Error::InvalidArgument(
+            "AttributeValue exceeds maximum nesting depth of 32".into(),
         ));
     }
     let obj = val
         .as_object()
-        .ok_or_else(|| DynamoError::validation("AttributeValue must be a JSON object"))?;
+        .ok_or_else(|| Error::InvalidArgument("AttributeValue must be a JSON object".into()))?;
     if obj.len() != 1 {
-        return Err(DynamoError::validation(
-            "AttributeValue object must contain exactly one type tag",
+        return Err(Error::InvalidArgument(
+            "AttributeValue object must contain exactly one type tag".into(),
         ));
     }
     let Some((tag, inner)) = obj.iter().next() else {
-        return Err(DynamoError::validation(
-            "AttributeValue object must contain exactly one type tag",
+        return Err(Error::InvalidArgument(
+            "AttributeValue object must contain exactly one type tag".into(),
         ));
     };
     let decoded = match tag.as_str() {
         "S" => AttributeValue::S(
             inner
                 .as_str()
-                .ok_or_else(|| DynamoError::validation("AttributeValue S must be a string"))?
+                .ok_or_else(|| Error::InvalidArgument("AttributeValue S must be a string".into()))?
                 .to_owned(),
         ),
         "N" => AttributeValue::N(
             inner
                 .as_str()
-                .ok_or_else(|| DynamoError::validation("AttributeValue N must be a string"))?
+                .ok_or_else(|| Error::InvalidArgument("AttributeValue N must be a string".into()))?
                 .to_owned(),
         ),
         "B" => {
-            let b64 = inner
-                .as_str()
-                .ok_or_else(|| DynamoError::validation("AttributeValue B must be base64 string"))?;
+            let b64 = inner.as_str().ok_or_else(|| {
+                Error::InvalidArgument("AttributeValue B must be base64 string".into())
+            })?;
             let bytes = STANDARD
                 .decode(b64)
-                .map_err(|_| DynamoError::validation("invalid base64 in AttributeValue B"))?;
+                .map_err(|_| Error::InvalidArgument("invalid base64 in AttributeValue B".into()))?;
             AttributeValue::B(bytes)
         }
-        "BOOL" => AttributeValue::Bool(
-            inner
-                .as_bool()
-                .ok_or_else(|| DynamoError::validation("AttributeValue BOOL must be boolean"))?,
-        ),
+        "BOOL" => {
+            AttributeValue::Bool(inner.as_bool().ok_or_else(|| {
+                Error::InvalidArgument("AttributeValue BOOL must be boolean".into())
+            })?)
+        }
         "NULL" => {
             if inner.as_bool() != Some(true) {
-                return Err(DynamoError::validation("AttributeValue NULL must be true"));
+                return Err(Error::InvalidArgument(
+                    "AttributeValue NULL must be true".into(),
+                ));
             }
             AttributeValue::Null
         }
         "L" => {
-            let arr = inner
-                .as_array()
-                .ok_or_else(|| DynamoError::validation("AttributeValue L must be an array"))?;
+            let arr = inner.as_array().ok_or_else(|| {
+                Error::InvalidArgument("AttributeValue L must be an array".into())
+            })?;
             let mut out = Vec::with_capacity(arr.len());
             for elem in arr {
                 out.push(decode_attr_inner(elem, depth + 1)?);
@@ -78,9 +80,9 @@ fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, Dynamo
             AttributeValue::L(out)
         }
         "M" => {
-            let map = inner
-                .as_object()
-                .ok_or_else(|| DynamoError::validation("AttributeValue M must be an object"))?;
+            let map = inner.as_object().ok_or_else(|| {
+                Error::InvalidArgument("AttributeValue M must be an object".into())
+            })?;
             let mut out = BTreeMap::new();
             for (k, v) in map {
                 out.insert(k.clone(), decode_attr_inner(v, depth + 1)?);
@@ -90,18 +92,20 @@ fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, Dynamo
         "SS" => AttributeValue::Ss(decode_string_array(inner, "SS")?),
         "NS" => AttributeValue::Ns(decode_string_array(inner, "NS")?),
         "BS" => {
-            let arr = inner
-                .as_array()
-                .ok_or_else(|| DynamoError::validation("AttributeValue BS must be an array"))?;
+            let arr = inner.as_array().ok_or_else(|| {
+                Error::InvalidArgument("AttributeValue BS must be an array".into())
+            })?;
             let mut out = Vec::with_capacity(arr.len());
             for elem in arr {
                 let s = elem.as_str().ok_or_else(|| {
-                    DynamoError::validation("AttributeValue BS elements must be base64 strings")
+                    Error::InvalidArgument(
+                        "AttributeValue BS elements must be base64 strings".into(),
+                    )
                 })?;
                 out.push(
                     STANDARD
                         .decode(s)
-                        .map_err(|_| DynamoError::validation("invalid base64 in BS"))?,
+                        .map_err(|_| Error::InvalidArgument("invalid base64 in BS".into()))?,
                 );
             }
             AttributeValue::Bs(out)
@@ -110,58 +114,51 @@ fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, Dynamo
         "SV" => AttributeValue::SparseVector(decode_sparse_vector(inner)?),
         "MV" => AttributeValue::MultiVector(decode_multi_vector(inner)?),
         other => {
-            return Err(DynamoError::validation(format!(
-                "unsupported AttributeValue type tag '{other}'"
-            )));
+            return Err(Error::InvalidArgument(
+                format!("unsupported AttributeValue type tag '{other}'").into(),
+            ));
         }
     };
-    decoded
-        .validate()
-        .map_err(|e| DynamoError::validation(e.to_string()))?;
+    decoded.validate()?;
     Ok(decoded)
 }
 
-fn decode_string_array(val: &Value, tag: &str) -> Result<Vec<String>, DynamoError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| DynamoError::validation(format!("AttributeValue {tag} must be an array")))?;
+fn decode_string_array(val: &Value, tag: &str) -> Result<Vec<String>> {
+    let arr = val.as_array().ok_or_else(|| {
+        Error::InvalidArgument(format!("AttributeValue {tag} must be an array").into())
+    })?;
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
         let s = elem.as_str().ok_or_else(|| {
-            DynamoError::validation(format!("AttributeValue {tag} elements must be strings"))
+            Error::InvalidArgument(format!("AttributeValue {tag} elements must be strings").into())
         })?;
         out.push(s.to_owned());
     }
     Ok(out)
 }
 
-pub fn decode_f32_vector(val: &Value) -> Result<Vec<f32>, DynamoError> {
+pub fn decode_f32_vector(val: &Value) -> Result<Vec<f32>> {
     decode_f32_slice_bounded(val, MAX_VECTOR_DIMENSION as usize, "vector")
 }
 
-fn decode_f32_slice_bounded(
-    val: &Value,
-    max_dim: usize,
-    label: &str,
-) -> Result<Vec<f32>, DynamoError> {
+fn decode_f32_slice_bounded(val: &Value, max_dim: usize, label: &str) -> Result<Vec<f32>> {
     let arr = val.as_array().ok_or_else(|| {
-        DynamoError::validation(format!("{label} must be a JSON array of numbers"))
+        Error::InvalidArgument(format!("{label} must be a JSON array of numbers").into())
     })?;
     if arr.is_empty() || arr.len() > max_dim {
-        return Err(DynamoError::validation(format!(
-            "{label} dimension must be within 1..={max_dim}"
-        )));
+        return Err(Error::InvalidArgument(
+            format!("{label} dimension must be within 1..={max_dim}").into(),
+        ));
     }
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
-        let f = elem
-            .as_f64()
-            .ok_or_else(|| DynamoError::validation(format!("{label} elements must be numbers")))?
-            as f32;
+        let f = elem.as_f64().ok_or_else(|| {
+            Error::InvalidArgument(format!("{label} elements must be numbers").into())
+        })? as f32;
         if !f.is_finite() {
-            return Err(DynamoError::validation(format!(
-                "{label} elements must be finite"
-            )));
+            return Err(Error::InvalidArgument(
+                format!("{label} elements must be finite").into(),
+            ));
         }
         out.push(f);
     }
@@ -169,35 +166,34 @@ fn decode_f32_slice_bounded(
 }
 
 /// Decode sparse vector from `[[term_id, weight], ...]` or `{"term_id": weight}`.
-pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>, DynamoError> {
+pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>> {
     if let Some(arr) = val.as_array() {
         if arr.len() > MAX_SPARSE_TERMS {
-            return Err(DynamoError::validation(
-                "sparse vector exceeds maximum of 16384 terms",
+            return Err(Error::InvalidArgument(
+                "sparse vector exceeds maximum of 16384 terms".into(),
             ));
         }
         let mut out = Vec::with_capacity(arr.len());
         for pair in arr {
             let elems = pair.as_array().ok_or_else(|| {
-                DynamoError::validation("sparse vector entry must be [term_id, weight]")
+                Error::InvalidArgument("sparse vector entry must be [term_id, weight]".into())
             })?;
             if elems.len() != 2 {
-                return Err(DynamoError::validation(
-                    "sparse vector entry must have exactly 2 elements [term_id, weight]",
+                return Err(Error::InvalidArgument(
+                    "sparse vector entry must have exactly 2 elements [term_id, weight]".into(),
                 ));
             }
             let raw_id = elems[0].as_u64().ok_or_else(|| {
-                DynamoError::validation("sparse vector term_id must be an unsigned integer")
+                Error::InvalidArgument("sparse vector term_id must be an unsigned integer".into())
             })?;
             let term_id = u32::try_from(raw_id)
-                .map_err(|_| DynamoError::validation("sparse vector term_id exceeds u32"))?;
-            let weight = elems[1]
-                .as_f64()
-                .ok_or_else(|| DynamoError::validation("sparse vector weight must be a number"))?
-                as f32;
+                .map_err(|_| Error::InvalidArgument("sparse vector term_id exceeds u32".into()))?;
+            let weight = elems[1].as_f64().ok_or_else(|| {
+                Error::InvalidArgument("sparse vector weight must be a number".into())
+            })? as f32;
             if !weight.is_finite() || weight <= 0.0 {
-                return Err(DynamoError::validation(
-                    "sparse vector weights must be finite and > 0.0",
+                return Err(Error::InvalidArgument(
+                    "sparse vector weights must be finite and > 0.0".into(),
                 ));
             }
             out.push((term_id, weight));
@@ -206,22 +202,21 @@ pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>, DynamoError>
     }
     if let Some(obj) = val.as_object() {
         if obj.len() > MAX_SPARSE_TERMS {
-            return Err(DynamoError::validation(
-                "sparse vector exceeds maximum of 16384 terms",
+            return Err(Error::InvalidArgument(
+                "sparse vector exceeds maximum of 16384 terms".into(),
             ));
         }
         let mut out = Vec::with_capacity(obj.len());
         for (k, raw_w) in obj {
             let term_id: u32 = k.parse().map_err(|_| {
-                DynamoError::validation("sparse vector object key must be a u32 term_id")
+                Error::InvalidArgument("sparse vector object key must be a u32 term_id".into())
             })?;
-            let weight = raw_w
-                .as_f64()
-                .ok_or_else(|| DynamoError::validation("sparse vector weight must be a number"))?
-                as f32;
+            let weight = raw_w.as_f64().ok_or_else(|| {
+                Error::InvalidArgument("sparse vector weight must be a number".into())
+            })? as f32;
             if !weight.is_finite() || weight <= 0.0 {
-                return Err(DynamoError::validation(
-                    "sparse vector weights must be finite and > 0.0",
+                return Err(Error::InvalidArgument(
+                    "sparse vector weights must be finite and > 0.0".into(),
                 ));
             }
             out.push((term_id, weight));
@@ -229,19 +224,19 @@ pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>, DynamoError>
         out.sort_by_key(|&(id, _)| id);
         return Ok(out);
     }
-    Err(DynamoError::validation(
-        "sparse vector must be [[term_id, weight], ...] or {\"term_id\": weight}",
+    Err(Error::InvalidArgument(
+        "sparse vector must be [[term_id, weight], ...] or {\"term_id\": weight}".into(),
     ))
 }
 
 /// Decode multi-vector token matrix `[[f32, ...], ...]`.
-pub fn decode_multi_vector(val: &Value) -> Result<Vec<Vec<f32>>, DynamoError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| DynamoError::validation("multi-vector must be a JSON array of vectors"))?;
+pub fn decode_multi_vector(val: &Value) -> Result<Vec<Vec<f32>>> {
+    let arr = val.as_array().ok_or_else(|| {
+        Error::InvalidArgument("multi-vector must be a JSON array of vectors".into())
+    })?;
     if arr.is_empty() || arr.len() > MAX_MULTI_VECTOR_TOKENS {
-        return Err(DynamoError::validation(
-            "multi-vector token count must be within 1..=2048",
+        return Err(Error::InvalidArgument(
+            "multi-vector token count must be within 1..=2048".into(),
         ));
     }
     let mut out = Vec::with_capacity(arr.len());
@@ -334,15 +329,15 @@ pub fn encode_attr_value(val: &AttributeValue) -> Value {
     Value::Object(obj)
 }
 
-pub fn decode_item(val: &Value) -> Result<Item, DynamoError> {
+pub fn decode_item(val: &Value) -> Result<Item> {
     let obj = val
         .as_object()
-        .ok_or_else(|| DynamoError::validation("Item must be a JSON object"))?;
+        .ok_or_else(|| Error::InvalidArgument("Item must be a JSON object".into()))?;
     let mut item = BTreeMap::new();
     for (k, v) in obj {
         item.insert(k.clone(), decode_attr_value(v)?);
     }
-    validate_item(&item).map_err(|e| DynamoError::validation(e.to_string()))?;
+    validate_item(&item)?;
     Ok(item)
 }
 
@@ -354,15 +349,15 @@ pub fn encode_item(item: &Item) -> Map<String, Value> {
     out
 }
 
-pub fn decode_key(val: &Value, schema: &KeySchema) -> Result<TableKey, DynamoError> {
+pub fn decode_key(val: &Value, schema: &KeySchema) -> Result<TableKey> {
     let item = decode_item(val)?;
     let expected_len = if schema.sort_key.is_some() { 2 } else { 1 };
     if item.len() != expected_len {
-        return Err(DynamoError::validation(
-            "Key attributes must match table KeySchema",
+        return Err(Error::InvalidArgument(
+            "Key attributes must match table KeySchema".into(),
         ));
     }
-    TableKey::from_item(&item, schema).map_err(|e| DynamoError::validation(e.to_string()))
+    TableKey::from_item(&item, schema)
 }
 
 pub fn encode_key(key: &TableKey, schema: &KeySchema) -> Map<String, Value> {
@@ -380,32 +375,30 @@ pub fn encode_key(key: &TableKey, schema: &KeySchema) -> Map<String, Value> {
     map
 }
 
-pub fn decode_attr_names(val: Option<&Value>) -> Result<BTreeMap<String, String>, DynamoError> {
+pub fn decode_attr_names(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
     let Some(v) = val else {
         return Ok(BTreeMap::new());
     };
-    let obj = v
-        .as_object()
-        .ok_or_else(|| DynamoError::validation("ExpressionAttributeNames must be an object"))?;
+    let obj = v.as_object().ok_or_else(|| {
+        Error::InvalidArgument("ExpressionAttributeNames must be an object".into())
+    })?;
     let mut out = BTreeMap::new();
     for (k, raw) in obj {
         let s = raw.as_str().ok_or_else(|| {
-            DynamoError::validation("ExpressionAttributeNames values must be strings")
+            Error::InvalidArgument("ExpressionAttributeNames values must be strings".into())
         })?;
         out.insert(k.clone(), s.to_owned());
     }
     Ok(out)
 }
 
-pub fn decode_attr_values(
-    val: Option<&Value>,
-) -> Result<BTreeMap<String, AttributeValue>, DynamoError> {
+pub fn decode_attr_values(val: Option<&Value>) -> Result<BTreeMap<String, AttributeValue>> {
     let Some(v) = val else {
         return Ok(BTreeMap::new());
     };
-    let obj = v
-        .as_object()
-        .ok_or_else(|| DynamoError::validation("ExpressionAttributeValues must be an object"))?;
+    let obj = v.as_object().ok_or_else(|| {
+        Error::InvalidArgument("ExpressionAttributeValues must be an object".into())
+    })?;
     let mut out = BTreeMap::new();
     for (k, raw) in obj {
         out.insert(k.clone(), decode_attr_value(raw)?);
@@ -413,22 +406,22 @@ pub fn decode_attr_values(
     Ok(out)
 }
 
-pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues, DynamoError> {
+pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues> {
     let Some(v) = val else {
         return Ok(ReturnValues::None);
     };
     let s = v
         .as_str()
-        .ok_or_else(|| DynamoError::validation("ReturnValues must be a string"))?;
+        .ok_or_else(|| Error::InvalidArgument("ReturnValues must be a string".into()))?;
     match s {
         "NONE" => Ok(ReturnValues::None),
         "ALL_OLD" => Ok(ReturnValues::AllOld),
         "ALL_NEW" => Ok(ReturnValues::AllNew),
         "UPDATED_OLD" => Ok(ReturnValues::UpdatedOld),
         "UPDATED_NEW" => Ok(ReturnValues::UpdatedNew),
-        other => Err(DynamoError::validation(format!(
-            "unsupported ReturnValues '{other}'"
-        ))),
+        other => Err(Error::InvalidArgument(
+            format!("unsupported ReturnValues '{other}'").into(),
+        )),
     }
 }
 

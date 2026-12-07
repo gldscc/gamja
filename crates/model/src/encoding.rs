@@ -91,29 +91,40 @@ pub fn uri_encode(bytes: &[u8]) -> String {
 fn percent_decode_inner<E>(
     bytes: &[u8],
     plus_as_space: bool,
+    max_decoded_bytes: Option<usize>,
+    mut on_encoded_byte: impl FnMut(u8) -> std::result::Result<(), E>,
     mut on_bad_escape: impl FnMut(&mut Vec<u8>) -> std::result::Result<(), E>,
+    mut on_too_large: impl FnMut() -> E,
 ) -> std::result::Result<Vec<u8>, E> {
-    let mut out = Vec::with_capacity(bytes.len());
+    let cap = max_decoded_bytes.map_or(bytes.len(), |limit| bytes.len().min(limit));
+    let mut out = Vec::with_capacity(cap);
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if i + 2 < bytes.len()
                 && let (Some(hi), Some(lo)) = (hex::nibble(bytes[i + 1]), hex::nibble(bytes[i + 2]))
             {
-                out.push((hi << 4) | lo);
+                let decoded = (hi << 4) | lo;
+                on_encoded_byte(decoded)?;
+                out.push(decoded);
                 i += 3;
-                continue;
+            } else {
+                on_bad_escape(&mut out)?;
+                i += 1;
             }
-            on_bad_escape(&mut out)?;
-            i += 1;
-            continue;
-        }
-        if plus_as_space && bytes[i] == b'+' {
-            out.push(b' ');
         } else {
-            out.push(bytes[i]);
+            if plus_as_space && bytes[i] == b'+' {
+                out.push(b' ');
+            } else {
+                out.push(bytes[i]);
+            }
+            i += 1;
         }
-        i += 1;
+        if let Some(limit) = max_decoded_bytes
+            && out.len() > limit
+        {
+            return Err(on_too_large());
+        }
     }
     Ok(out)
 }
@@ -121,17 +132,42 @@ fn percent_decode_inner<E>(
 /// Lossy percent-decoding of raw bytes (leaves malformed `%` sequences and `+` literal,
 /// matching AWS SigV4 canonicalization).
 pub fn percent_decode_bytes(raw: &[u8]) -> Vec<u8> {
-    let Ok(decoded) = percent_decode_inner::<std::convert::Infallible>(raw, false, |out| {
-        out.push(b'%');
-        Ok(())
-    });
+    let Ok(decoded) = percent_decode_inner::<std::convert::Infallible>(
+        raw,
+        false,
+        None,
+        |_| Ok(()),
+        |out| {
+            out.push(b'%');
+            Ok(())
+        },
+        || unreachable!("unbounded decode never exceeds limit"),
+    );
     decoded
 }
 
-fn percent_decode_utf8_with(raw: &str, plus_as_space: bool) -> Result<String> {
-    let decoded = percent_decode_inner(raw.as_bytes(), plus_as_space, |_| {
-        Err(Error::InvalidArgument("invalid percent-encoding".into()))
-    })?;
+fn percent_decode_utf8_with(
+    raw: &str,
+    plus_as_space: bool,
+    max_decoded_bytes: Option<usize>,
+    forbidden_encoded: &[u8],
+) -> Result<String> {
+    let decoded = percent_decode_inner(
+        raw.as_bytes(),
+        plus_as_space,
+        max_decoded_bytes,
+        |byte| {
+            if forbidden_encoded.contains(&byte) {
+                Err(Error::InvalidArgument(
+                    "forbidden percent-encoded byte in URL path/query".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        },
+        |_| Err(Error::InvalidArgument("invalid percent-encoding".into())),
+        || Error::InvalidArgument("percent-decoded value exceeds size limit".into()),
+    )?;
     String::from_utf8(decoded)
         .map_err(|_| Error::InvalidArgument("invalid UTF-8 in URL path/query".into()))
 }
@@ -139,13 +175,29 @@ fn percent_decode_utf8_with(raw: &str, plus_as_space: bool) -> Result<String> {
 /// Strict URL/path percent-decoding into UTF-8: preserves `+` literally and rejects
 /// malformed `%` sequences or invalid UTF-8 with `Error::InvalidArgument`.
 pub fn percent_decode_utf8(raw: &str) -> Result<String> {
-    percent_decode_utf8_with(raw, false)
+    percent_decode_utf8_with(raw, false, None, &[])
+}
+
+/// Strict bounded URL/path percent-decoding into UTF-8: preserves `+` literally and rejects
+/// malformed `%` sequences, invalid UTF-8, or decoded outputs exceeding `max_decoded_bytes`.
+pub fn percent_decode_utf8_bounded(raw: &str, max_decoded_bytes: usize) -> Result<String> {
+    percent_decode_utf8_with(raw, false, Some(max_decoded_bytes), &[])
+}
+
+/// Strict bounded URL/path percent-decoding into UTF-8 that additionally rejects any
+/// percent-encoded byte listed in `forbidden_encoded` (for example encoded `/` or `\`).
+pub fn percent_decode_utf8_rejecting_encoded(
+    raw: &str,
+    max_decoded_bytes: usize,
+    forbidden_encoded: &[u8],
+) -> Result<String> {
+    percent_decode_utf8_with(raw, false, Some(max_decoded_bytes), forbidden_encoded)
 }
 
 /// Strict form/URL percent-decoding into UTF-8: decodes `+` as space and rejects
 /// malformed `%` sequences or invalid UTF-8 with `Error::InvalidArgument`.
 pub fn percent_decode_form_utf8(raw: &str) -> Result<String> {
-    percent_decode_utf8_with(raw, true)
+    percent_decode_utf8_with(raw, true, None, &[])
 }
 
 #[cfg(test)]
@@ -212,5 +264,27 @@ mod tests {
             percent_decode_form_utf8("%FF"),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn percent_decode_bounded_and_forbidden_encoded_bytes() {
+        assert_eq!(percent_decode_utf8_bounded("a%20b", 3).unwrap(), "a b");
+        assert!(matches!(
+            percent_decode_utf8_bounded("a%20bc", 3),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            percent_decode_utf8_rejecting_encoded("/a/b%20c", 64, &[b'/', b'\\', 0]).unwrap(),
+            "/a/b c"
+        );
+        for bad in ["/a/%2f/b", "/a/%5c/b", "/a/%00/b"] {
+            assert!(
+                matches!(
+                    percent_decode_utf8_rejecting_encoded(bad, 64, &[b'/', b'\\', 0]),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{bad}"
+            );
+        }
     }
 }

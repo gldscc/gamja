@@ -30,7 +30,7 @@ impl Authorization {
         if !(32..=256).contains(&token.len()) {
             return Err(Error::Unauthorized);
         }
-        if !constant_time_eq::constant_time_eq_32(&self.expected, blake3::hash(token).as_bytes()) {
+        if !model::crypto::ct_eq_32(&self.expected, blake3::hash(token).as_bytes()) {
             return Err(Error::Unauthorized);
         }
         Ok(())

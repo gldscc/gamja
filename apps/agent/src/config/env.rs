@@ -57,7 +57,7 @@ impl AgentConfig {
         env.set_csv_mapped(env::DEVICES, &mut self.datasets.devices, |s| {
             Ok(PathBuf::from(s))
         })?;
-        env.set_opt_path("GAMJA_APPROVAL_DIR", &mut self.datasets.approval_directory);
+        env.set_opt_path(env::METADATA_DIR, &mut self.datasets.metadata_directory);
         env.set_opt_str(
             "GAMJA_EXPECTED_POOL_ID",
             &mut self.identity.expected_pool_id,

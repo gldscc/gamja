@@ -42,7 +42,7 @@ pub(crate) fn extract(headers: &http::HeaderMap, uri: &http::Uri) -> S3Result<Op
         }
     }
     if let (Some(header), Some(query)) = (&header, &query_token)
-        && !constant_time_eq::constant_time_eq(header.as_bytes(), query.as_bytes())
+        && !model::crypto::ct_eq(header.as_bytes(), query.as_bytes())
     {
         return Err(s3s::s3_error!(
             InvalidToken,
@@ -59,31 +59,8 @@ pub(crate) fn extract(headers: &http::HeaderMap, uri: &http::Uri) -> S3Result<Op
     Ok(token)
 }
 fn decode(value: &str) -> S3Result<String> {
-    let mut output = Vec::with_capacity(value.len().min(4096));
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let pair = bytes
-                .get(index + 1..index + 3)
-                .ok_or_else(|| s3s::s3_error!(InvalidToken))?;
-            let high = (pair[0] as char)
-                .to_digit(16)
-                .ok_or_else(|| s3s::s3_error!(InvalidToken))?;
-            let low = (pair[1] as char)
-                .to_digit(16)
-                .ok_or_else(|| s3s::s3_error!(InvalidToken))?;
-            output.push((high * 16 + low) as u8);
-            index += 3;
-        } else {
-            output.push(bytes[index]);
-            index += 1;
-        }
-        if output.len() > 4096 {
-            return Err(s3s::s3_error!(InvalidToken));
-        }
-    }
-    String::from_utf8(output).map_err(|_| s3s::s3_error!(InvalidToken))
+    model::encoding::percent_decode_utf8_bounded(value, 4096)
+        .map_err(|_| s3s::s3_error!(InvalidToken))
 }
 
 #[cfg(test)]

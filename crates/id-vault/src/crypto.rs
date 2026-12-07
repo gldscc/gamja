@@ -4,7 +4,6 @@
 pub use crate::shamir::{ShamirShare, shamir_reconstruct, shamir_split};
 use crate::tables::VaultStore;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use constant_time_eq::constant_time_eq_32;
 use model::{
     Error, Result,
     binary::{
@@ -12,6 +11,7 @@ use model::{
         encode_sealed_frame,
     },
     cache::ShardedTtlClockCache,
+    crypto::ct_eq_32,
     time::now_ms,
 };
 use parking_lot::RwLock;
@@ -377,7 +377,7 @@ impl KeyHierarchy {
                     return Err(Error::corruption("wrapped root KEK length mismatch"));
                 }
                 arr.copy_from_slice(&raw_kek);
-                if !constant_time_eq_32(&kek_check_digest(&arr), &meta.kek_check) {
+                if !ct_eq_32(&kek_check_digest(&arr), &meta.kek_check) {
                     return Err(Error::Unauthorized);
                 }
                 *self.root_kek.write() = Some(arr);
@@ -454,7 +454,7 @@ impl KeyHierarchy {
         }
         if pending.len() >= meta.threshold as usize {
             let candidate = shamir_reconstruct(&pending[..meta.threshold as usize])?;
-            if !constant_time_eq_32(&kek_check_digest(&candidate), &meta.kek_check) {
+            if !ct_eq_32(&kek_check_digest(&candidate), &meta.kek_check) {
                 pending.clear();
                 return Err(Error::Unauthorized);
             }

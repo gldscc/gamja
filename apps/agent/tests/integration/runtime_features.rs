@@ -1466,7 +1466,6 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     drop(Pool::create_self_contained_image(&img, 32 << 20, lim)?);
 
     let mut cfg = base_cfg(&img, false);
-    cfg.datasets.approval_directory = None;
     cfg.datasets.buckets_enabled = true;
     cfg.storage.microstore_disks = vec![
         MicroStoreDiskSettings {
@@ -1577,7 +1576,6 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
     let img = dir.path().join("single.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
     let mut cfg = base_cfg(&img, false);
-    cfg.datasets.approval_directory = None;
     cfg.datasets.buckets_enabled = true;
     assert!(cfg.storage.microstore_disks.is_empty());
 

@@ -2,16 +2,12 @@
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_timeout_secs, load_env, loopback_addr,
-    read_config, resolve_relative_path,
+    default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs, load_env,
+    loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::Path};
 use transport::BootstrapConfig;
 
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
@@ -43,23 +39,7 @@ const fn default_directory_cache_capacity() -> usize {
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-table`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
 pub type AuthSettings = auth::OriginAuthFileSettings;
@@ -268,9 +248,7 @@ impl TableGatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::TABLE.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -289,10 +267,7 @@ impl TableGatewayConfig {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BaseSpec::TABLE)?;
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
+        self.authz.apply_env(&env)?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
@@ -324,11 +299,7 @@ impl TableGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.authz.security_max_staleness_secs == 0 {
-            return Err(Error::InvalidArgument(
-                "authz.security_max_staleness_secs must be positive".into(),
-            ));
-        }
+        self.authz.validate()?;
         validate_table_auth(&self.region, &self.auth)?;
         self.throughput_limits()
             .validate(BaseSpec::TABLE.invalid_limits_err)?;

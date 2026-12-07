@@ -3,15 +3,12 @@
 use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
-    TransferLimitsWire, default_security_max_staleness_secs, default_timeout_secs, default_workers,
-    load_env, loopback_addr, read_config, resolve_relative_path,
+    TransferLimitsWire, default_timeout_secs, default_workers, load_env, loopback_addr,
+    read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::Path};
 use transport::BootstrapConfig;
 
 const fn default_bind() -> SocketAddr {
@@ -91,23 +88,7 @@ impl KmsSettings {
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -270,9 +251,7 @@ impl S3GatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::S3.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -290,10 +269,7 @@ impl S3GatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::S3)?;
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
+        self.authz.apply_env(&env)?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.access.auth.public_origin,
@@ -315,11 +291,7 @@ impl S3GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.authz.security_max_staleness_secs == 0 {
-            return Err(Error::InvalidArgument(
-                "authz.security_max_staleness_secs must be positive".into(),
-            ));
-        }
+        self.authz.validate()?;
         self.access.validate()?;
         self.limits.validate(BaseSpec::S3.invalid_limits_err)?;
         self.runtime.validate(64, BaseSpec::S3.invalid_limits_err)?;

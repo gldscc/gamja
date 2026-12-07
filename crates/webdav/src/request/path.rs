@@ -1,30 +1,10 @@
-use model::{Error, Result, encoding, hex};
+use model::{Error, Result, encoding};
 
 pub fn decode(raw: &str) -> Result<String> {
     if raw.len() > 16 * 1024 || !raw.starts_with('/') {
         return Err(Error::InvalidArgument("invalid DAV path".into()));
     }
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
-                return Err(Error::InvalidArgument("invalid percent encoding".into()));
-            };
-            let (Some(hi), Some(lo)) = (hex::nibble(hi), hex::nibble(lo)) else {
-                return Err(Error::InvalidArgument("invalid percent encoding".into()));
-            };
-            if matches!((hi << 4) | lo, b'/' | b'\\' | 0) {
-                return Err(Error::InvalidArgument(
-                    "encoded DAV separators are forbidden".into(),
-                ));
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let value = encoding::percent_decode_utf8(raw)?;
+    let value = encoding::percent_decode_utf8_rejecting_encoded(raw, 16 * 1024, &[b'/', b'\\', 0])?;
     let value = value.trim_end_matches('/');
     if value.split('/').skip(1).count() > 66 {
         return Err(Error::InvalidArgument(

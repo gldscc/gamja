@@ -13,8 +13,6 @@ pub(super) struct OfflineConfig {
     #[serde(default)]
     pub(super) devices: Vec<PathBuf>,
     #[serde(default)]
-    pub(super) approval_directory: Option<PathBuf>,
-    #[serde(default)]
     expected_pool_id: Option<String>,
     #[serde(default)]
     join_candidates: Vec<PathBuf>,
@@ -65,9 +63,6 @@ impl OfflineConfig {
         let base = canonical.parent().unwrap_or(Path::new("/"));
         for dev in &mut cfg.devices {
             *dev = resolve_path(base, dev);
-        }
-        if let Some(dir) = &mut cfg.approval_directory {
-            *dir = resolve_path(base, dir);
         }
         for cand in &mut cfg.join_candidates {
             *cand = resolve_path(base, cand);
@@ -125,20 +120,13 @@ impl OfflineConfig {
     }
 
     pub(super) fn open_offline(&self) -> Result<pool::OfflinePool> {
-        let pool = pool::OfflinePool::open(
-            &self.devices,
-            self.approval_directory.as_deref(),
-            self.limits()?,
-        )?;
+        let pool = pool::OfflinePool::open(&self.devices, None, self.limits()?)?;
         self.verify_expected_pool(pool)
     }
 
     pub(super) fn open_physical(&self) -> Result<pool::OfflinePool> {
-        let pool = pool::OfflinePool::open_for_physical_maintenance(
-            &self.devices,
-            self.approval_directory.as_deref(),
-            self.limits()?,
-        )?;
+        let pool =
+            pool::OfflinePool::open_for_physical_maintenance(&self.devices, None, self.limits()?)?;
         self.verify_expected_pool(pool)
     }
 

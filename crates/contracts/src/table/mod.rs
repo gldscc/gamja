@@ -11,6 +11,7 @@ mod dto;
 mod dto_hybrid;
 pub mod expr;
 pub mod item;
+pub mod json_codec;
 pub mod merge;
 mod number;
 pub mod order_key;

@@ -43,33 +43,22 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
     ))
 }
 
-pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(Option<&Path>, bool)> {
-    let mut approval_dir: Option<&Path> = None;
+pub(super) fn parse_format_device(rest: &[OsString]) -> Result<bool> {
     let mut destroy = false;
     let mut require_blank = false;
-    let mut index = 0;
-    while index < rest.len() {
-        match text(&rest[index])? {
-            "--approval-directory" => {
-                if approval_dir.is_some() || index + 1 >= rest.len() {
-                    return Err(Error::InvalidArgument(USAGE.into()));
-                }
-                approval_dir = Some(Path::new(&rest[index + 1]));
-                index += 2;
-            }
+    for arg in rest {
+        match text(arg)? {
             "--destroy-existing-data" => {
                 if destroy {
                     return Err(Error::InvalidArgument(USAGE.into()));
                 }
                 destroy = true;
-                index += 1;
             }
             "--require-blank-device" => {
                 if require_blank {
                     return Err(Error::InvalidArgument(USAGE.into()));
                 }
                 require_blank = true;
-                index += 1;
             }
             _ => return Err(Error::InvalidArgument(USAGE.into())),
         }
@@ -77,7 +66,7 @@ pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(Option<&Path>, b
     if !destroy {
         return Err(Error::InvalidArgument(USAGE.into()));
     }
-    Ok((approval_dir, require_blank))
+    Ok(require_blank)
 }
 
 fn classify_candidate(path: &Path, group: Option<[u8; 16]>) -> &'static str {

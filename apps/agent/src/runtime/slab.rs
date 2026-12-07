@@ -73,36 +73,31 @@ impl SlabPlane {
             );
         });
         let block_transport = Arc::new(BlockTransport::with_on_disk_fenced(on_fenced));
-        let (local, meta_root, meta_ring) = match (
-            config.datasets.approval_directory.as_deref(),
-            store.block_container(),
-        ) {
-            (None, Some(container)) => {
-                block_transport.register_disk(
+        let (local, meta_root, meta_ring) = if let Some(container) = store.block_container() {
+            block_transport.register_disk(
+                local_replica,
+                Arc::clone(container.slab_region()),
+                container.disk_id(),
+            );
+            let ring = Arc::clone(container.ring_wal(RingLane::MetaWal));
+            (
+                Arc::new(LocalSlabBackend::from_block(block_transport)),
+                None,
+                Some(ring),
+            )
+        } else {
+            let slab_root =
+                resolve_slab_root(store, config.datasets.metadata_directory.as_deref())?;
+            let file = Arc::new(LocalTransport::open(&slab_root)?);
+            (
+                Arc::new(LocalSlabBackend::mixed(
                     local_replica,
-                    Arc::clone(container.slab_region()),
-                    container.disk_id(),
-                );
-                let ring = Arc::clone(container.ring_wal(RingLane::MetaWal));
-                (
-                    Arc::new(LocalSlabBackend::from_block(block_transport)),
-                    None,
-                    Some(ring),
-                )
-            }
-            (approval_dir, _) => {
-                let slab_root = resolve_slab_root(store, approval_dir)?;
-                let file = Arc::new(LocalTransport::open(&slab_root)?);
-                (
-                    Arc::new(LocalSlabBackend::mixed(
-                        local_replica,
-                        file,
-                        block_transport,
-                    )),
-                    Some(slab_root),
-                    None,
-                )
-            }
+                    file,
+                    block_transport,
+                )),
+                Some(slab_root),
+                None,
+            )
         };
         let peer_pool = Arc::new(match tls {
             Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
@@ -442,7 +437,7 @@ fn agent_record_to_target(
     }
 }
 
-fn resolve_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathBuf> {
+fn resolve_slab_root(store: &Store, metadata_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
         && control.image
     {
@@ -450,11 +445,11 @@ fn resolve_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathB
         os.push(".slab");
         return Ok(PathBuf::from(os));
     }
-    if let Some(dir) = approval_dir {
+    if let Some(dir) = metadata_dir {
         return Ok(dir.join("slabs"));
     }
     Err(Error::InvalidArgument(
-        "raw block device requires an explicit approval_directory for slab storage".into(),
+        "raw block device requires a self-contained container or explicit metadata_directory for slab storage".into(),
     ))
 }
 

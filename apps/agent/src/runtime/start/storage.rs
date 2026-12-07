@@ -95,7 +95,9 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         volume::device::Group::open(&config.datasets.devices)?,
         limits.clone(),
     )?;
-    if let Some(wal_dir) = config.datasets.approval_directory.as_deref() {
+    if raw_store.block_container().is_none()
+        && let Some(wal_dir) = config.datasets.metadata_directory.as_deref()
+    {
         raw_store.attach_overlay_wal_dir(wal_dir)?;
     }
     let memtable_budget = usize::try_from(zero_knob.memtable_budget_bytes)
@@ -135,7 +137,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
         raw_store,
-        config.datasets.approval_directory.as_deref(),
+        None,
         Some(Arc::clone(&slab_plane.fabric)),
     )?);
 
@@ -168,9 +170,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let maintenance = ActiveMaintenanceTracker::new();
     let tree_state = Arc::new(TreeSyncState::new(config.identity.node_id.clone()));
 
-    let microstore_config = config
-        .storage
-        .build_microstore_config(config.datasets.approval_directory.clone(), limits);
+    let microstore_config = config.storage.build_microstore_config(None, limits);
     let microstore_router = open_microstore_router(config, &owner, &slab_plane, microstore_config)?;
     slab_plane.attach_microstore_router(&microstore_router);
     for shard in microstore_router.shards().iter() {

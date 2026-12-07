@@ -3,8 +3,7 @@
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, check_distinct_port,
     default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_timeout_secs, load_env, loopback_addr,
-    read_config, resolve_relative_path,
+    default_timeout_secs, load_env, loopback_addr, read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -45,23 +44,7 @@ const fn default_clock_skew_secs() -> u64 {
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-rdb`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Optional TLS certificate/key pair for `:5432` PostgreSQL `SSLRequest` upgrade.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -182,9 +165,7 @@ impl RdbGatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::RDB.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
                 if let Some(ref mut cert) = cfg.pg_tls.cert_file {
                     resolve_relative_path(base, cert);
                 }
@@ -232,10 +213,7 @@ impl RdbGatewayConfig {
         if let Some(key) = env.get("GAMJA_RDB_TLS_KEY") {
             self.pg_tls.key_file = Some(PathBuf::from(key));
         }
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
+        self.authz.apply_env(&env)?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
@@ -280,11 +258,7 @@ impl RdbGatewayConfig {
                 "pg_tls.cert_file and pg_tls.key_file must both be set or both omitted".into(),
             ));
         }
-        if self.authz.security_max_staleness_secs == 0 {
-            return Err(Error::InvalidArgument(
-                "authz.security_max_staleness_secs must be positive".into(),
-            ));
-        }
+        self.authz.validate()?;
         self.auth.to_auth_config()?;
         if self.max_connections == 0
             || self.max_connections > 512

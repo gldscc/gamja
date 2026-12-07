@@ -2,8 +2,7 @@ use crate::{
     http_client::{HttpClientError, is_tls_peer_rejection, tls_handshake_error},
     rpc::http_ctrl::HttpCtrlResponse,
 };
-use constant_time_eq::constant_time_eq_32;
-use model::{Error, Result};
+use model::{Error, Result, crypto::ct_eq_32};
 use pki::{PeerRole, cert_sha256_pin, extract_peer_principal};
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
@@ -68,8 +67,7 @@ impl ServerCertVerifier for PinnedCaVerifier {
         let mut pinned_ca: Option<&CertificateDer<'_>> = None;
         let mut extra_intermediates: Vec<CertificateDer<'_>> = Vec::new();
         for cert in intermediates {
-            if pinned_ca.is_none()
-                && constant_time_eq_32(&cert_sha256_pin(cert.as_ref()), &self.ca_sha256_pin)
+            if pinned_ca.is_none() && ct_eq_32(&cert_sha256_pin(cert.as_ref()), &self.ca_sha256_pin)
             {
                 pinned_ca = Some(cert);
             } else {
@@ -77,7 +75,7 @@ impl ServerCertVerifier for PinnedCaVerifier {
             }
         }
         if pinned_ca.is_none()
-            && constant_time_eq_32(&cert_sha256_pin(end_entity.as_ref()), &self.ca_sha256_pin)
+            && ct_eq_32(&cert_sha256_pin(end_entity.as_ref()), &self.ca_sha256_pin)
         {
             pinned_ca = Some(end_entity);
         }

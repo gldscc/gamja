@@ -142,7 +142,7 @@ impl AgentConfig {
         for dev in &mut self.datasets.devices {
             *dev = resolve(base, dev);
         }
-        if let Some(dir) = &mut self.datasets.approval_directory {
+        if let Some(dir) = &mut self.datasets.metadata_directory {
             *dir = resolve(base, dir);
         }
         for candidate in &mut self.datasets.join_candidates {

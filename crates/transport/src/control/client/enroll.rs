@@ -6,11 +6,10 @@ use super::{
     rpc::{build_mtls_http_client, normalize_seeds},
 };
 use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
-use constant_time_eq::constant_time_eq_32;
 use contracts::controller::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
 };
-use model::{Error, Result};
+use model::{Error, Result, crypto::ct_eq_32};
 use parking_lot::RwLock;
 use pki::{
     GeneratedKeypair, JoinToken, cert_pem_sha256_pin, enroll_k8s_pop_message, enroll_pop_message,
@@ -123,7 +122,7 @@ impl ControllerClient {
         let reply: EnrollReply = serde_json::from_slice(&reply)
             .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
         let returned_pin = cert_pem_sha256_pin(reply.ca_cert_pem.as_bytes())?;
-        if !constant_time_eq_32(&returned_pin, &ca_sha256_pin) {
+        if !ct_eq_32(&returned_pin, &ca_sha256_pin) {
             return Err(Error::Unauthorized);
         }
         Ok((reply, keypair))

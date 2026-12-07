@@ -18,8 +18,8 @@ use std::{ffi::OsString, path::Path, time::Duration};
 use volume::Limits;
 
 pub(super) const USAGE: &str = "Usage:
-  gamja storage create-image <NEW-image> <capacity-bytes> [--approval-directory <DIR>]
-  gamja storage format-device <Linux-block-device> [--approval-directory <DIR>] --destroy-existing-data [--require-blank-device]
+  gamja storage create-image <NEW-image> <capacity-bytes>
+  gamja storage format-device <Linux-block-device> --destroy-existing-data [--require-blank-device]
   gamja storage inspect-devices <config.toml>
   gamja storage inspect-stripes <config.toml>
   gamja storage info <config.toml>
@@ -45,12 +45,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "block" => run_block(rest),
-        [cmd, path, capacity] if cmd == "create-image" => run_create_image(path, capacity, None),
-        [cmd, path, capacity, flag, approval_dir]
-            if cmd == "create-image" && flag == "--approval-directory" =>
-        {
-            run_create_image(path, capacity, Some(Path::new(approval_dir)))
-        }
+        [cmd, path, capacity] if cmd == "create-image" => run_create_image(path, capacity),
         [cmd, path, rest @ ..] if cmd == "format-device" && !rest.is_empty() => {
             run_format_device(path, rest)
         }
@@ -92,30 +87,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
     }
 }
 
-fn run_create_image(
-    path: &OsString,
-    capacity: &OsString,
-    approval_dir: Option<&Path>,
-) -> Result<()> {
-    let pool = match approval_dir {
-        Some(dir) => pool::Pool::create_image_with_approval(
-            Path::new(path),
-            number(capacity)?,
-            Some(dir),
-            Limits::default(),
-        )?,
-        None => pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())?,
-    };
+fn run_create_image(path: &OsString, capacity: &OsString) -> Result<()> {
+    let pool = pool::Pool::create_image(Path::new(path), number(capacity)?, Limits::default())?;
     println!("{:?}", pool.stats()?);
     Ok(())
 }
 
 fn run_format_device(path: &OsString, rest: &[OsString]) -> Result<()> {
-    let (approval_dir, require_blank) = parse_format_device(rest)?;
+    let require_blank = parse_format_device(rest)?;
     let pool = if require_blank {
-        pool::Pool::format_device_if_blank(Path::new(path), approval_dir, Limits::default())?
+        pool::Pool::format_device_if_blank(Path::new(path), Limits::default())?
     } else {
-        pool::Pool::format_device(Path::new(path), approval_dir, Limits::default())?
+        pool::Pool::format_device(Path::new(path), Limits::default())?
     };
     println!("{:?}", pool.stats()?);
     Ok(())
@@ -144,7 +127,7 @@ fn run_gc_offline(config: &Path, rest: &[OsString]) -> Result<()> {
         "{:?}",
         pool::Pool::collect_offline(
             &cfg.devices,
-            cfg.approval_directory.as_deref(),
+            None,
             cfg.limits()?,
             options,
             Duration::from_secs(60),

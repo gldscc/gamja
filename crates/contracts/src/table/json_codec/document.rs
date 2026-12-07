@@ -1,16 +1,17 @@
-//! JSON <-> `AttributeValue` / `TableKey` / `Item` conversion for User Tables.
+//! Document JSON <-> `AttributeValue` / `TableKey` / `Item` codec for User Tables.
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::{
+use crate::{
     table::{AttributeType, AttributeValue, Item, KeyScalar, KeySchema, TableKey, TableSchema},
     validation::parse_f32_json_array,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{Error, Result};
 use serde::Deserialize as _;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub(crate) fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<KeyScalar> {
+/// Parse a string-encoded partition/sort key scalar according to `kind`.
+pub fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<KeyScalar> {
     let scalar = match kind {
         AttributeType::String => KeyScalar::String(raw.to_owned()),
         AttributeType::Number => KeyScalar::Number(raw.to_owned()),
@@ -25,14 +26,15 @@ pub(crate) fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<Key
     Ok(scalar)
 }
 
-pub(crate) fn json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<TableKey> {
+/// Decode a document JSON object into a validated [`TableKey`].
+pub fn document_json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<TableKey> {
     let obj = raw.as_object().ok_or(Error::InvalidArgument(
         "table key must be a JSON object".into(),
     ))?;
     let pk_val = obj
         .get(&key_schema.partition_key.name)
         .ok_or(Error::InvalidArgument("key missing partition key".into()))?;
-    let pk = json_to_attr(pk_val, Some(key_schema.partition_key.kind), false, false)?
+    let pk = document_json_to_attr(pk_val, Some(key_schema.partition_key.kind), false, false)?
         .as_key_scalar(key_schema.partition_key.kind)?;
     let sk = match &key_schema.sort_key {
         Some(sk_attr) => {
@@ -40,7 +42,7 @@ pub(crate) fn json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<T
                 .get(&sk_attr.name)
                 .ok_or(Error::InvalidArgument("key missing sort key".into()))?;
             Some(
-                json_to_attr(sk_val, Some(sk_attr.kind), false, false)?
+                document_json_to_attr(sk_val, Some(sk_attr.kind), false, false)?
                     .as_key_scalar(sk_attr.kind)?,
             )
         }
@@ -51,7 +53,8 @@ pub(crate) fn json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<T
     Ok(key)
 }
 
-pub(crate) fn json_to_item(raw: &Value, schema: &TableSchema) -> Result<Item> {
+/// Decode a document JSON object into a table [`Item`] using `schema` for key/vector hints.
+pub fn document_json_to_item(raw: &Value, schema: &TableSchema) -> Result<Item> {
     let obj = raw
         .as_object()
         .ok_or(Error::InvalidArgument("item must be a JSON object".into()))?;
@@ -74,12 +77,15 @@ pub(crate) fn json_to_item(raw: &Value, schema: &TableSchema) -> Result<Item> {
             .multi_vector_indexes
             .iter()
             .any(|mv| mv.attribute == *k);
-        item.insert(k.clone(), json_to_attr(v, key_kind, is_vec, is_mv)?);
+        item.insert(
+            k.clone(),
+            document_json_to_attr(v, key_kind, is_vec, is_mv)?,
+        );
     }
     Ok(item)
 }
 
-fn json_to_attr(
+fn document_json_to_attr(
     val: &Value,
     key_kind: Option<AttributeType>,
     is_vector_attr: bool,
@@ -126,7 +132,7 @@ fn json_to_attr(
         Value::Object(map) => {
             let mut out = BTreeMap::new();
             for (k, v) in map {
-                out.insert(k.clone(), json_to_attr(v, None, false, false)?);
+                out.insert(k.clone(), document_json_to_attr(v, None, false, false)?);
             }
             Ok(AttributeValue::M(out))
         }
@@ -153,20 +159,22 @@ fn json_array_to_attr(
     }
     let list = arr
         .iter()
-        .map(|elem| json_to_attr(elem, None, false, false))
+        .map(|elem| document_json_to_attr(elem, None, false, false))
         .collect::<Result<Vec<_>>>()?;
     Ok(AttributeValue::L(list))
 }
 
-pub(crate) fn item_to_json(item: Item) -> Value {
+/// Encode a table [`Item`] as plain document JSON.
+pub fn item_to_document_json(item: Item) -> Value {
     let mut map = Map::new();
     for (k, v) in item {
-        map.insert(k, attr_to_json(v));
+        map.insert(k, attr_to_document_json(v));
     }
     Value::Object(map)
 }
 
-fn attr_to_json(attr: AttributeValue) -> Value {
+/// Encode an [`AttributeValue`] as plain document JSON.
+pub fn attr_to_document_json(attr: AttributeValue) -> Value {
     match attr {
         AttributeValue::S(s) => Value::String(s),
         AttributeValue::N(n) => n
@@ -183,14 +191,18 @@ fn attr_to_json(attr: AttributeValue) -> Value {
         AttributeValue::B(b) => Value::String(STANDARD.encode(b)),
         AttributeValue::Bool(b) => Value::Bool(b),
         AttributeValue::Null => Value::Null,
-        AttributeValue::L(list) => Value::Array(list.into_iter().map(attr_to_json).collect()),
-        AttributeValue::M(m) => {
-            Value::Object(m.into_iter().map(|(k, v)| (k, attr_to_json(v))).collect())
+        AttributeValue::L(list) => {
+            Value::Array(list.into_iter().map(attr_to_document_json).collect())
         }
+        AttributeValue::M(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| (k, attr_to_document_json(v)))
+                .collect(),
+        ),
         AttributeValue::Ss(set) => Value::Array(set.into_iter().map(Value::String).collect()),
         AttributeValue::Ns(set) => Value::Array(
             set.into_iter()
-                .map(|n| attr_to_json(AttributeValue::N(n)))
+                .map(|n| attr_to_document_json(AttributeValue::N(n)))
                 .collect(),
         ),
         AttributeValue::Bs(set) => Value::Array(

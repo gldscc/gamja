@@ -10,9 +10,8 @@ use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     control::{ControllerClient, read_file},
 };
-use constant_time_eq::constant_time_eq_32;
 use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
-use model::{Error, Result, env, fs::read_text};
+use model::{Error, Result, crypto::ct_eq_32, env, fs::read_text};
 use parking_lot::RwLock;
 use pki::{JoinToken, cert_pem_sha256_pin, now_secs};
 use std::{
@@ -240,7 +239,7 @@ impl ClusterStrategy {
         )?;
         // Double-check returned CA bundle matches the token's SHA-256 pin before persisting.
         let returned_pin = cert_pem_sha256_pin(reply.ca_cert_pem.as_bytes())?;
-        if !constant_time_eq_32(&returned_pin, &parsed.ca_sha256_pin) {
+        if !ct_eq_32(&returned_pin, &parsed.ca_sha256_pin) {
             return Err(Error::Unauthorized);
         }
         self.persist_enrolled_pki(reply, keypair)

@@ -1,42 +1,32 @@
-//! Sparse, Payload, and Multi-Vector index DDL codecs for `CreateTable` and `TableDescription`.
+//! Sparse, Payload, and Multi-Vector index DDL codecs and `TableDescription` encoder.
 
-use super::schema::first_str;
-use crate::error::{DynamoError, DynamoErrorMapper};
-use contracts::table::{
+use super::schema::{
+    first_str, parse_multi_vector_metric, parse_payload_field_type, parse_sparse_metric_tag,
+    parse_sparse_tokenizer,
+};
+use crate::table::{
     AttributeType, DistanceMetric, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec,
     Projection, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableSchema,
 };
+use model::{Error, Result};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-pub(super) fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec, DynamoError> {
+pub(super) fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec> {
     let obj = val
         .as_object()
-        .ok_or_else(|| DynamoError::validation("SparseIndex must be an object"))?;
+        .ok_or_else(|| Error::InvalidArgument("SparseIndex must be an object".into()))?;
     let name = first_str(obj, &["IndexName", "index_name"])
-        .ok_or_else(|| DynamoError::validation("SparseIndex requires IndexName"))?;
+        .ok_or_else(|| Error::InvalidArgument("SparseIndex requires IndexName".into()))?;
     let attribute = first_str(
         obj,
         &["Attribute", "SparseAttribute", "AttributeName", "attribute"],
     )
-    .ok_or_else(|| DynamoError::validation("SparseIndex requires Attribute"))?;
+    .ok_or_else(|| Error::InvalidArgument("SparseIndex requires Attribute".into()))?;
     let metric = decode_sparse_metric(obj)?;
     let tok_raw = first_str(obj, &["Tokenizer", "TokenizerMode", "tokenizer"])
-        .unwrap_or("UNICODE_WORD_CJK_2GRAM")
-        .to_ascii_uppercase();
-    let tokenizer = match tok_raw.as_str() {
-        "UNICODE_WORD_CJK_2GRAM" | "UNICODEWORDCJK2GRAM" | "CJK_2GRAM" | "TEXT" => {
-            SparseTokenizerMode::UnicodeWordCjk2Gram
-        }
-        "PRE_TOKENIZED_SPARSE" | "PRETOKENIZEDSPARSE" | "PRE_TOKENIZED" | "SPARSE" => {
-            SparseTokenizerMode::PreTokenizedSparse
-        }
-        other => {
-            return Err(DynamoError::validation(format!(
-                "unsupported SparseTokenizerMode '{other}'"
-            )));
-        }
-    };
+        .unwrap_or("UNICODE_WORD_CJK_2GRAM");
+    let tokenizer = parse_sparse_tokenizer(tok_raw)?;
     Ok(SparseIndexSpec {
         name: name.to_owned(),
         attribute: attribute.to_owned(),
@@ -45,7 +35,7 @@ pub(super) fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec, Dynamo
     })
 }
 
-fn decode_sparse_metric(obj: &Map<String, Value>) -> Result<SparseMetric, DynamoError> {
+fn decode_sparse_metric(obj: &Map<String, Value>) -> Result<SparseMetric> {
     if let Some(m_obj) = obj.get("Metric").and_then(Value::as_object) {
         if let Some(bm25) = m_obj
             .get("Bm25")
@@ -57,23 +47,18 @@ fn decode_sparse_metric(obj: &Map<String, Value>) -> Result<SparseMetric, Dynamo
         if m_obj.contains_key("DotProduct") || m_obj.contains_key("DOT_PRODUCT") {
             return Ok(SparseMetric::DotProduct);
         }
-        return Err(DynamoError::validation(
-            "unsupported SparseIndex Metric object",
+        return Err(Error::InvalidArgument(
+            "unsupported SparseIndex Metric object".into(),
         ));
     }
-    let tag = first_str(obj, &["Metric", "SparseMetric", "metric"])
-        .unwrap_or("BM25")
-        .to_ascii_uppercase();
-    match tag.as_str() {
-        "BM25" => parse_bm25_params(obj),
-        "DOT_PRODUCT" | "DOTPRODUCT" | "DOT" => Ok(SparseMetric::DotProduct),
-        other => Err(DynamoError::validation(format!(
-            "unsupported SparseMetric '{other}'"
-        ))),
+    let tag = first_str(obj, &["Metric", "SparseMetric", "metric"]).unwrap_or("BM25");
+    match parse_sparse_metric_tag(tag)? {
+        SparseMetric::Bm25 { .. } => parse_bm25_params(obj),
+        SparseMetric::DotProduct => Ok(SparseMetric::DotProduct),
     }
 }
 
-fn parse_bm25_params(obj: &Map<String, Value>) -> Result<SparseMetric, DynamoError> {
+fn parse_bm25_params(obj: &Map<String, Value>) -> Result<SparseMetric> {
     let k1_u64 = obj
         .get("K1Millis")
         .or_else(|| obj.get("k1_millis"))
@@ -85,21 +70,21 @@ fn parse_bm25_params(obj: &Map<String, Value>) -> Result<SparseMetric, DynamoErr
         .and_then(Value::as_u64)
         .unwrap_or(750);
     let k1_millis = u16::try_from(k1_u64)
-        .map_err(|_| DynamoError::validation("SparseIndex K1Millis exceeds u16"))?;
+        .map_err(|_| Error::InvalidArgument("SparseIndex K1Millis exceeds u16".into()))?;
     let b_millis = u16::try_from(b_u64)
-        .map_err(|_| DynamoError::validation("SparseIndex BMillis exceeds u16"))?;
+        .map_err(|_| Error::InvalidArgument("SparseIndex BMillis exceeds u16".into()))?;
     Ok(SparseMetric::Bm25 {
         k1_millis,
         b_millis,
     })
 }
 
-pub(super) fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec, DynamoError> {
+pub(super) fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec> {
     let obj = val
         .as_object()
-        .ok_or_else(|| DynamoError::validation("PayloadIndex must be an object"))?;
+        .ok_or_else(|| Error::InvalidArgument("PayloadIndex must be an object".into()))?;
     let name = first_str(obj, &["IndexName", "index_name"])
-        .ok_or_else(|| DynamoError::validation("PayloadIndex requires IndexName"))?;
+        .ok_or_else(|| Error::InvalidArgument("PayloadIndex requires IndexName".into()))?;
     let attribute = first_str(
         obj,
         &[
@@ -109,21 +94,10 @@ pub(super) fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec, Dyna
             "attribute",
         ],
     )
-    .ok_or_else(|| DynamoError::validation("PayloadIndex requires Attribute"))?;
+    .ok_or_else(|| Error::InvalidArgument("PayloadIndex requires Attribute".into()))?;
     let ft_raw = first_str(obj, &["FieldType", "field_type"])
-        .ok_or_else(|| DynamoError::validation("PayloadIndex requires FieldType"))?
-        .to_ascii_uppercase();
-    let field_type = match ft_raw.as_str() {
-        "KEYWORD" => PayloadFieldType::Keyword,
-        "NUMERIC" | "NUMBER" => PayloadFieldType::Numeric,
-        "BOOL" | "BOOLEAN" => PayloadFieldType::Bool,
-        "TAG_SET" | "TAGSET" => PayloadFieldType::TagSet,
-        other => {
-            return Err(DynamoError::validation(format!(
-                "unsupported PayloadFieldType '{other}'"
-            )));
-        }
-    };
+        .ok_or_else(|| Error::InvalidArgument("PayloadIndex requires FieldType".into()))?;
+    let field_type = parse_payload_field_type(ft_raw)?;
     Ok(PayloadIndexSpec {
         name: name.to_owned(),
         attribute: attribute.to_owned(),
@@ -131,12 +105,12 @@ pub(super) fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec, Dyna
     })
 }
 
-pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec, DynamoError> {
+pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
     let obj = val
         .as_object()
-        .ok_or_else(|| DynamoError::validation("MultiVectorIndex must be an object"))?;
+        .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex must be an object".into()))?;
     let name = first_str(obj, &["IndexName", "index_name"])
-        .ok_or_else(|| DynamoError::validation("MultiVectorIndex requires IndexName"))?;
+        .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex requires IndexName".into()))?;
     let attribute = first_str(
         obj,
         &[
@@ -147,27 +121,21 @@ pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexS
             "attribute",
         ],
     )
-    .ok_or_else(|| DynamoError::validation("MultiVectorIndex requires Attribute"))?;
+    .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex requires Attribute".into()))?;
     let dim_u64 = obj
         .get("Dimensions")
         .or_else(|| obj.get("Dimension"))
         .or_else(|| obj.get("dimensions"))
         .and_then(Value::as_u64)
-        .ok_or_else(|| DynamoError::validation("MultiVectorIndex requires Dimensions"))?;
+        .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex requires Dimensions".into()))?;
     let dimensions = u16::try_from(dim_u64)
-        .map_err(|_| DynamoError::validation("MultiVectorIndex Dimensions exceeds u16"))?;
+        .map_err(|_| Error::InvalidArgument("MultiVectorIndex Dimensions exceeds u16".into()))?;
     let metric = first_str(obj, &["DistanceMetric", "metric"])
-        .map(|s| {
-            s.parse::<DistanceMetric>()
-                .map_err(DynamoErrorMapper::from_model_error)
-        })
+        .map(parse_multi_vector_metric)
         .transpose()?
         .unwrap_or(DistanceMetric::Cosine);
     let compression = first_str(obj, &["Compression", "Quantization", "compression"])
-        .map(|s| {
-            s.parse::<QuantizationKind>()
-                .map_err(DynamoErrorMapper::from_model_error)
-        })
+        .map(str::parse::<QuantizationKind>)
         .transpose()?
         .unwrap_or(QuantizationKind::Float32);
     Ok(MultiVectorIndexSpec {
@@ -179,7 +147,7 @@ pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexS
     })
 }
 
-pub(super) fn append_extended_indexes(desc: &mut Value, schema: &TableSchema) {
+fn append_extended_indexes(desc: &mut Value, schema: &TableSchema) {
     if !schema.sparse_indexes.is_empty() {
         let sparse_json: Vec<Value> = schema
             .sparse_indexes
