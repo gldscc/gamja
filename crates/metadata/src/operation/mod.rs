@@ -77,18 +77,22 @@ impl MetadataPort for MetadataStore {
         let transaction = self.database.begin_read()?;
         let table = transaction.open_table(OPERATIONS)?;
         let key = operation_key(dataset, operation);
-        let value = table.get(key.as_slice())?.ok_or(Error::NotFound)?;
-        decode_operation(value.value(), dataset, operation)?.decision()
+        table
+            .get_with(key.as_slice(), |raw| {
+                decode_operation(raw, dataset, operation)?.decision()
+            })?
+            .ok_or(Error::NotFound)
     }
 
     fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject> {
         let namespace_key = object_key(dataset, key)?;
         let transaction = self.database.begin_read()?;
         let table = transaction.open_table(OBJECTS)?;
-        let value = table
-            .get(namespace_key.as_slice())?
-            .ok_or(Error::NotFound)?;
-        decode_object(value.value(), dataset, key)
+        table
+            .get_with(namespace_key.as_slice(), |raw| {
+                decode_object(raw, dataset, key)
+            })?
+            .ok_or(Error::NotFound)
     }
 }
 

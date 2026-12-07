@@ -16,6 +16,10 @@ enum Cell {
         backing: KeyBacking,
         prefix: usize,
     },
+    Inline {
+        bytes: [u8; 16],
+        length: usize,
+    },
     Number {
         _backing: KeyBacking,
         bytes: [u8; 16],
@@ -43,6 +47,25 @@ impl<V: Value + 'static> AccessGuard<V> {
         let _ = V::try_from_bytes(value.as_slice())?;
         Ok(Self {
             inner: Cell::Value(value),
+            _value: PhantomData,
+        })
+    }
+
+    pub(crate) fn raw_inline(raw: &[u8], kind: Kind) -> Result<Self> {
+        kind.validate(raw)?;
+        if raw.len() > 16 {
+            return Err(Error::corruption(
+                "invalid inline native table value length",
+            ));
+        }
+        let _ = V::try_from_bytes(raw)?;
+        let mut bytes = [0u8; 16];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Ok(Self {
+            inner: Cell::Inline {
+                bytes,
+                length: raw.len(),
+            },
             _value: PhantomData,
         })
     }
@@ -109,6 +132,7 @@ impl<V: Value + 'static> AccessGuard<V> {
     pub fn try_value(&self) -> Result<V::SelfType<'_>> {
         match &self.inner {
             Cell::Value(value) => V::try_from_bytes(value.as_slice()),
+            Cell::Inline { bytes, length } => V::try_from_bytes(&bytes[..*length]),
             Cell::Row { scan, index } => V::try_from_bytes(&scan.entries()[*index].1),
             Cell::Key { backing, prefix } => V::try_from_bytes(&backing.as_slice()[*prefix..]),
             Cell::Number { bytes, length, .. } => V::try_from_bytes(&bytes[..*length]),

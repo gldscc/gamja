@@ -112,23 +112,12 @@ pub fn decode_outbox_record(bytes: &[u8]) -> Result<RdbOutboxMessage> {
 pub fn list_persisted_outbox(store: &Store) -> Result<Vec<(Vec<u8>, RdbOutboxMessage)>> {
     let snap = store.snapshot()?;
     let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page =
-            snap.scan_prefix(RDB_OUTBOX_PREFIX, cursor.as_deref(), volume::tree::MAX_SCAN)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let page_len = page.entries.len();
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-        for (key, raw) in &page.entries {
+    snap.scan_prefix_iter(RDB_OUTBOX_PREFIX, volume::SCAN_PAGE)
+        .visit(|key, raw| {
             let msg = decode_outbox_record(raw)?;
-            out.push((key.clone(), msg));
-        }
-        if page_len < volume::tree::MAX_SCAN {
-            break;
-        }
-    }
+            out.push((key.to_vec(), msg));
+            Ok(())
+        })?;
     Ok(out)
 }
 

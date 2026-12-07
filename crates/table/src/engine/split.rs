@@ -99,10 +99,9 @@ impl TableEngine {
         let schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
-        let fence = match snap.get(&split_key)? {
-            Some(raw) => SplitFenceState::decode(&raw)?,
-            None => SplitFenceState::default(),
-        };
+        let fence = snap
+            .get_with(&split_key, SplitFenceState::decode)?
+            .unwrap_or_default();
         let budget = max_page_bytes.clamp(64 * 1024, MAX_SPLIT_SNAPSHOT_BYTES);
         let (range_start, range_end) = row_pk_bounds(table_id, start_pk, end_pk)?;
         let (mut out, row_count_pos) =
@@ -467,10 +466,9 @@ impl TableEngine {
         let _schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
         let key = keys::meta_key(table_id, b"split_state")?;
-        match snap.get(&key)? {
-            Some(raw) => SplitFenceState::decode(&raw),
-            None => Ok(SplitFenceState::default()),
-        }
+        Ok(snap
+            .get_with(&key, SplitFenceState::decode)?
+            .unwrap_or_default())
     }
 }
 

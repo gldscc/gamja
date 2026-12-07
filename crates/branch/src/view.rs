@@ -123,31 +123,28 @@ fn read_branch_overlay_at(
         && snap.may_contain_prefix(&keys::branch_ohist_branch_prefix(branch_id))
     {
         let ohist_pfx = keys::branch_ohist_prefix(branch_id, user_key)?;
-        let mut cursor = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
-        loop {
-            let page = snap.scan_prefix(&ohist_pfx, Some(&cursor), 8)?;
-            if page.entries.is_empty() {
-                break;
+        let initial_after = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
+        let found = volume::PageCursorIter::from_fetcher(
+            &ohist_pfx,
+            8,
+            |after: Option<&[u8]>, limit: usize| {
+                snap.scan_prefix(&ohist_pfx, after.or(Some(&initial_after)), limit)
+            },
+        )
+        .visit_until(|hkey, hval| {
+            let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
+            if hk_user == user_key {
+                let resolved = match keys::decode_overlay_history_value(hval)? {
+                    OverlayHistoryEntry::Live(bytes) => Some(Some(Bytes::copy_from_slice(bytes))),
+                    OverlayHistoryEntry::Tombstone => Some(None),
+                    OverlayHistoryEntry::Absent => None,
+                };
+                return Ok(std::ops::ControlFlow::Break(resolved));
             }
-            for (hkey, hval) in &page.entries {
-                if !hkey.starts_with(&ohist_pfx) {
-                    break;
-                }
-                let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
-                if hk_user == user_key {
-                    return match keys::decode_overlay_history_value(hval)? {
-                        OverlayHistoryEntry::Live(bytes) => {
-                            Ok(Some(Some(Bytes::copy_from_slice(bytes))))
-                        }
-                        OverlayHistoryEntry::Tombstone => Ok(Some(None)),
-                        OverlayHistoryEntry::Absent => Ok(None),
-                    };
-                }
-            }
-            match page.next_cursor.as_deref() {
-                Some(next) if next.starts_with(&ohist_pfx) => cursor = next.to_vec(),
-                _ => break,
-            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        if let Some(resolved) = found {
+            return Ok(resolved);
         }
     }
     let okey = keys::branch_overlay_key(branch_id, user_key)?;

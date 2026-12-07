@@ -106,7 +106,7 @@ pub(super) fn resolve_live_root_stage(
             Err(Error::corruption("live root references collected body"))
         };
     }
-    let Some(stage_bytes) = source.get(&native::stage(dataset, id))? else {
+    let Some(stage) = source.get_with(&native::stage(dataset, id), native::Stage::decode)? else {
         return if root.reason == crate::roots::RootReason::DecisionReplay {
             Ok(None)
         } else {
@@ -115,7 +115,6 @@ pub(super) fn resolve_live_root_stage(
             ))
         };
     };
-    let stage = native::Stage::decode(&stage_bytes)?;
     if stage.kind == native::StageKind::Aborted {
         return if root.reason == crate::roots::RootReason::DecisionReplay {
             Ok(None)

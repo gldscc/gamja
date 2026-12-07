@@ -94,10 +94,9 @@ pub fn get_block_volume(
     if let Some(s) = shard {
         let scope = Scope::new(s, volume)?;
         let snap = store.snapshot()?;
-        let Some(raw) = snap.get(scope.key())? else {
+        let Some(state) = snap.get_with(scope.key(), State::decode)? else {
             return Ok(None);
         };
-        let state = State::decode(&raw)?;
         return Ok(Some(volume_info_from_state(s, volume, state)));
     }
     let snap = store.snapshot()?;

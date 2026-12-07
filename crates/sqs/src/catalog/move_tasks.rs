@@ -1,4 +1,4 @@
-//! `_gamja.sqs.move_tasks` CRUD operations on `SqsCatalog`.
+//! `_gamja.sqs.move_tasks` CRUD operations on `SqsCatalog` keyed by `(source_arn, task_handle)`.
 
 use super::{
     SqsCatalog,
@@ -6,22 +6,24 @@ use super::{
 };
 use contracts::{
     sqs::{MessageMoveTaskInfo, SqsError, SqsResult},
-    table::{AttributeValue, KeyCondition, PutItemReq, QueryReq, ReturnValues, ScanReq},
+    table::{AttributeValue, KeyCondition, PutItemReq, QueryReq, ReturnValues},
 };
 use std::collections::BTreeMap;
 
 impl SqsCatalog {
     pub fn put_move_task(&self, task_id: &str, info: &MessageMoveTaskInfo) -> SqsResult<()> {
         let tables = self.ensure_tables()?;
+        let task_handle = info.task_handle.as_deref().unwrap_or(task_id);
         let mut item = BTreeMap::new();
         item.insert(
             "source_arn".into(),
             AttributeValue::S(info.source_arn.clone()),
         );
+        item.insert(
+            "task_handle".into(),
+            AttributeValue::S(task_handle.to_owned()),
+        );
         item.insert("task_id".into(), AttributeValue::S(task_id.to_owned()));
-        if let Some(ref h) = info.task_handle {
-            item.insert("task_handle".into(), AttributeValue::S(h.clone()));
-        }
         item.insert("status".into(), AttributeValue::S(info.status.clone()));
         if let Some(ref d) = info.destination_arn {
             item.insert("destination_arn".into(), AttributeValue::S(d.clone()));
@@ -81,39 +83,11 @@ impl SqsCatalog {
                 exclusive_start_key: None,
             })
             .map_err(SqsError::from_model_error)?;
-        if let Some(item) = resp.items.into_iter().next() {
-            let task_id = attr_str(&item, "task_id")?;
-            return Ok(Some((task_id, move_task_from_item(&item)?)));
-        }
-        // Consistent fallback before async GSI propagation catches up.
-        let mut cursor = None;
-        loop {
-            let page = self
-                .table
-                .scan(&ScanReq {
-                    table_id: tables.move_tasks_id,
-                    index_name: None,
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    consistent_read: true,
-                    segment: 0,
-                    total_segments: 1,
-                    limit: 128,
-                    exclusive_start_key: cursor.take(),
-                })
-                .map_err(SqsError::from_model_error)?;
-            for item in &page.items {
-                if item.get("task_handle") == Some(&AttributeValue::S(task_handle.to_owned())) {
-                    let task_id = attr_str(item, "task_id")?;
-                    return Ok(Some((task_id, move_task_from_item(item)?)));
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => cursor = Some(k),
-                None => return Ok(None),
-            }
-        }
+        let Some(item) = resp.items.into_iter().next() else {
+            return Ok(None);
+        };
+        let task_id = attr_str(&item, "task_id")?;
+        Ok(Some((task_id, move_task_from_item(&item)?)))
     }
 
     pub fn list_move_tasks(

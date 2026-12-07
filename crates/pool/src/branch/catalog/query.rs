@@ -64,11 +64,15 @@ pub(in crate::branch) fn read_internal_state_snap(
 }
 
 pub(in crate::branch) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
-    match snap.get(keys::MAIN_LAST_GEN)? {
-        Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw),
-        Some(_) => Err(Error::Corruption("invalid main last_write_gen".into())),
-        None => Ok(0),
-    }
+    Ok(snap
+        .get_with(keys::MAIN_LAST_GEN, |raw| {
+            if raw.len() == 8 {
+                model::binary::read_u64_be(raw)
+            } else {
+                Err(Error::Corruption("invalid main last_write_gen".into()))
+            }
+        })?
+        .unwrap_or(0))
 }
 
 pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {

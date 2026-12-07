@@ -78,6 +78,9 @@ pub(crate) trait KvWriteOps: RawKv {
     fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch>;
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value>;
     fn write_budget(&self) -> (WriteCost, WriteCost);
+    fn read_registry(&mut self, key: &[u8]) -> Result<Option<crate::encoding::Registry>>;
+    fn read_shard_delta(&mut self, key: &[u8]) -> Result<i64>;
+    fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)>;
 }
 
 impl KvWriteOps for OverlayWriter<'_> {
@@ -91,6 +94,18 @@ impl KvWriteOps for OverlayWriter<'_> {
 
     fn write_budget(&self) -> (WriteCost, WriteCost) {
         (self.write_cost(), self.write_limit())
+    }
+
+    fn read_registry(&mut self, key: &[u8]) -> Result<Option<crate::encoding::Registry>> {
+        OverlayWriter::get_with(self, key, crate::encoding::Registry::decode)
+    }
+
+    fn read_shard_delta(&mut self, key: &[u8]) -> Result<i64> {
+        Ok(OverlayWriter::get_with(self, key, crate::encoding::decode_shard_delta)?.unwrap_or(0))
+    }
+
+    fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)> {
+        OverlayWriter::load_shard_deltas(self, delta_prefix)
     }
 }
 
@@ -110,6 +125,40 @@ impl KvWriteOps for volume::Transaction<'_> {
 
     fn write_budget(&self) -> (WriteCost, WriteCost) {
         (self.write_cost(), self.limits().write_limit())
+    }
+
+    fn read_registry(&mut self, key: &[u8]) -> Result<Option<crate::encoding::Registry>> {
+        volume::Transaction::get(self, key)?
+            .map(|raw| crate::encoding::Registry::decode(raw.as_slice()))
+            .transpose()
+    }
+
+    fn read_shard_delta(&mut self, key: &[u8]) -> Result<i64> {
+        match volume::Transaction::get(self, key)? {
+            Some(raw) => crate::encoding::decode_shard_delta(raw.as_slice()),
+            None => Ok(0),
+        }
+    }
+
+    fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)> {
+        if !volume::Transaction::may_contain_prefix(self, delta_prefix) {
+            return Ok((0, Vec::new()));
+        }
+        let mut sum = 0i128;
+        let mut keys = Vec::new();
+        volume::PageCursorIter::from_fetcher(
+            delta_prefix,
+            crate::database::WRITE_SHARDS,
+            |after: Option<&[u8]>, limit: usize| {
+                volume::Transaction::scan(self, Some(after.unwrap_or(delta_prefix)), limit)
+            },
+        )
+        .visit(|key, val| {
+            sum += crate::encoding::decode_shard_delta(val)? as i128;
+            keys.push(key.to_vec());
+            Ok(())
+        })?;
+        Ok((sum, keys))
     }
 }
 
@@ -151,12 +200,6 @@ impl WriterBackend<'_> {
             transaction.abort()?;
         }
         Err(Error::Conflict("native facade transaction failed".into()))
-    }
-
-    pub(super) fn release_overlay_read_view(&mut self) {
-        if let Self::Overlay(overlay) = self {
-            overlay.release_snapshot();
-        }
     }
 
     pub(super) fn commit_backend(self) -> Result<u64> {

@@ -212,50 +212,25 @@ impl CellDurableStore {
         let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
         let mut msgs = Vec::new();
         let mpref = msg_prefix(qhash);
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let scan = snap
-                .scan_prefix(&mpref, after.as_deref(), 128)
-                .map_err(SqsError::from_model_error)?;
-            let mut last_k = None;
-            let count = scan.entries.len();
-            for (key, value) in &scan.entries {
-                last_k = Some(key.clone());
-                if let CellKvRecord::Message(m) =
-                    decode_cell_record(value).map_err(SqsError::from_model_error)?
-                {
+        snap.scan_prefix_iter(&mpref, 128)
+            .visit(|_, value| {
+                if let CellKvRecord::Message(m) = decode_cell_record(value)? {
                     msgs.push(*m);
                 }
-            }
-            if count < 128 {
-                break;
-            }
-            after = last_k;
-        }
+                Ok(())
+            })
+            .map_err(SqsError::from_model_error)?;
 
         let mut dedups = Vec::new();
         let dpref = dedup_prefix(qhash);
-        let mut after_d: Option<Vec<u8>> = None;
-        loop {
-            let scan = snap
-                .scan_prefix(&dpref, after_d.as_deref(), 128)
-                .map_err(SqsError::from_model_error)?;
-            let mut last_k = None;
-            let count = scan.entries.len();
-            for (key, value) in &scan.entries {
-                let key_vec = key.clone();
-                last_k = Some(key_vec.clone());
-                if let CellKvRecord::Dedup(d) =
-                    decode_cell_record(value).map_err(SqsError::from_model_error)?
-                {
-                    dedups.push((key_vec, d));
+        snap.scan_prefix_iter(&dpref, 128)
+            .visit(|key, value| {
+                if let CellKvRecord::Dedup(d) = decode_cell_record(value)? {
+                    dedups.push((key.to_vec(), d));
                 }
-            }
-            if count < 128 {
-                break;
-            }
-            after_d = last_k;
-        }
+                Ok(())
+            })
+            .map_err(SqsError::from_model_error)?;
         Ok((msgs, dedups))
     }
 }

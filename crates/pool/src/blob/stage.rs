@@ -316,10 +316,10 @@ impl NativeBlob {
             ));
         }
         let snapshot = self.inner.store.snapshot()?;
-        let Some(stage_bytes) = snapshot.get(&keys::stage(dataset, operation))? else {
+        let Some(mut stage) = snapshot.get_with(&keys::stage(dataset, operation), Stage::decode)?
+        else {
             return Err(Error::NotFound);
         };
-        let mut stage = Stage::decode(stage_bytes.as_ref())?;
         validate_commit_stage(&stage, &object.receipt)?;
         if stage.kind == StageKind::Committed {
             return Ok(());
@@ -328,7 +328,7 @@ impl NativeBlob {
             return Err(Error::NotFound);
         }
         read::manifest_id(&snapshot, dataset, operation, &stage)?;
-        drop((stage_bytes, snapshot));
+        drop(snapshot);
         stage.kind = StageKind::Committed;
         let stage_key = keys::stage(dataset, operation);
         let encoded = stage.encode();
@@ -424,9 +424,14 @@ impl BlobPort for NativeBlob {
                 "operation body was garbage collected".into(),
             ));
         }
-        let has_stage = snapshot.get(&keys::stage(dataset, operation))?.is_some();
+        let has_stage = snapshot
+            .get_with(&keys::stage(dataset, operation), |_| Ok(()))?
+            .is_some();
         let has_shared = snapshot
-            .get(&keys::shared_manifest(dataset, operation.into()))?
+            .get_with(
+                &keys::shared_manifest(dataset, operation.into()),
+                |_| Ok(()),
+            )?
             .is_some();
         if !has_stage && !has_shared {
             return self.prepare_fast_path(dataset, operation, snapshot, input);
