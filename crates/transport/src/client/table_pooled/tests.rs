@@ -43,6 +43,7 @@ fn sample_schema(tid: u64) -> TableSchema {
     TableSchema {
         id: TableId(tid),
         name: format!("tbl_{tid}"),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

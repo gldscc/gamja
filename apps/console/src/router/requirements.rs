@@ -69,6 +69,7 @@ pub(super) enum ResourceBinding {
     AuthzNsSegment,
     AuthzNsEntity(&'static str),
     AuthzBucketSegment,
+    PlatformTableSegment,
     BodyScoped,
 }
 
@@ -409,6 +410,18 @@ fn bind_resource(
             let bucket = extract_middle(matcher, path)?;
             Some(Cow::Owned(format!("arn:aws:s3:::{bucket}")))
         }
+        ResourceBinding::PlatformTableSegment => {
+            let table = extract_middle(matcher, path)?;
+            let arn = table
+                .strip_prefix(contracts::table::PLATFORM_TABLE_PREFIX)
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(svc, _)| contracts::table::PlatformService::parse(svc).ok())
+                .map_or_else(
+                    || format!("arn:gamja:platform-table:::service/invalid/{table}"),
+                    |svc| contracts::table::platform_table_arn(svc, table),
+                );
+            Some(Cow::Owned(arn))
+        }
     }
 }
 
@@ -520,5 +533,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn platform_table_routes_bind_to_inspect_platform_table_arn() {
+        assert_eq!(
+            resolve_route_requirement(&Method::GET, "/console/api/admin/platform-tables", ""),
+            Some(ResolvedRequirement::Authorize {
+                action: contracts::iam_actions::gamja::INSPECT_PLATFORM_TABLE,
+                resource: Cow::Borrowed("arn:gamja:platform-table:::service/*"),
+            })
+        );
+        assert_eq!(
+            resolve_route_requirement(
+                &Method::GET,
+                "/console/api/admin/platform-tables/_gamja.idp.users",
+                ""
+            ),
+            Some(ResolvedRequirement::Authorize {
+                action: contracts::iam_actions::gamja::INSPECT_PLATFORM_TABLE,
+                resource: Cow::Borrowed("arn:gamja:platform-table:::service/idp/_gamja.idp.users"),
+            })
+        );
     }
 }

@@ -4,7 +4,7 @@
 use super::{PageCollector, PreparedQuery, PreparedScan, pk_segment, primary_sk_bounds};
 use crate::{
     engine::{
-        codec::{decode_row_from_snapshot, parse_pk_ord_from_row_key},
+        codec::{decode_row_from_snapshot_with_limit, parse_pk_ord_from_row_key},
         projection::validate_key_against_schema,
         store_io::scan_snapshot_range,
     },
@@ -48,6 +48,7 @@ pub(super) fn execute_primary_query(
         &prepared.parsed.pk,
         req.exclusive_start_key.as_ref(),
     )?;
+    let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
     scan_snapshot_range(
@@ -61,7 +62,7 @@ pub(super) fn execute_primary_query(
                 return Ok(false);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot(snap, slab, v)?;
+            let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
             page.accept(key, item)
         },
     )?;
@@ -77,6 +78,7 @@ pub(super) fn execute_base_scan(
 ) -> Result<ScanResp> {
     let row_pfx = keys::row_prefix(req.table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
+    let max_item_bytes = prepared.schema.max_item_bytes();
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
     scan_snapshot_range(
@@ -96,7 +98,7 @@ pub(super) fn execute_base_scan(
                 return Ok(false);
             }
             let key = keys::decode_row_key(req.table_id, k)?;
-            let item = decode_row_from_snapshot(snap, slab, v)?;
+            let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
             page.accept(key, item)
         },
     )?;

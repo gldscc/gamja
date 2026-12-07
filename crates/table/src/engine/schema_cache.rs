@@ -63,6 +63,13 @@ impl SchemaCatalog {
         self.ddl_lock.lock()
     }
 
+    pub(super) fn peek_is_platform(&self, table_id: TableId) -> bool {
+        self.schemas
+            .load()
+            .get(&table_id)
+            .is_some_and(|entry| entry.schema.is_platform_managed())
+    }
+
     pub(super) fn record_created(&self, schema: &TableSchema, commit_gen: u64) {
         let arc = Arc::new(schema.clone());
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);

@@ -6,7 +6,8 @@ use super::{
     },
 };
 use crate::table_view::{
-    HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
+    HybridSearchReq, MultiVecSearchReq, collect_platform_tables, execute_hybrid_search,
+    execute_multivec_search, inspect_platform_table,
 };
 use bytes::Bytes;
 use contracts::ops::{
@@ -105,6 +106,37 @@ impl RouterState {
             }
             _ => Err(Error::NotFound),
         }
+    }
+
+    pub(super) async fn handle_admin_platform_tables(
+        &self,
+        is_get: bool,
+        path: &str,
+    ) -> Result<serde_json::Value> {
+        if !is_get {
+            return Err(Error::NotFound);
+        }
+        let provider = Arc::clone(self.ops.provider());
+        if path == "/console/api/admin/platform-tables" {
+            let tables = run_blocking(move || {
+                Ok(collect_platform_tables(
+                    provider.agent_pool(),
+                    provider.controller_client(),
+                ))
+            })
+            .await?;
+            return Ok(serde_json::json!({ "tables": tables }));
+        }
+        let name = path
+            .strip_prefix("/console/api/admin/platform-tables/")
+            .ok_or(Error::NotFound)?;
+        validate_segment_id(name)?;
+        let table = name.to_owned();
+        let view = run_blocking(move || {
+            inspect_platform_table(provider.agent_pool(), provider.controller_client(), &table)
+        })
+        .await?;
+        to_val(view)
     }
 
     pub(super) async fn handle_table_search(

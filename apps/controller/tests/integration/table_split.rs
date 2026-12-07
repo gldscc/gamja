@@ -218,10 +218,12 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     let p1 = admin.list_tables(&ListTablesRequest {
         exclusive_start_table_name: None,
         limit: 1,
+        scope: Default::default(),
     })?;
     let p2 = admin.list_tables(&ListTablesRequest {
         exclusive_start_table_name: p1.last_evaluated_table_name.clone(),
         limit: 10,
+        scope: Default::default(),
     })?;
     assert!(
         created.schema == s1

@@ -145,6 +145,7 @@ pub fn build_hybrid_schema(id: TableId) -> TableSchema {
     TableSchema {
         id,
         name: "ann_hybrid".into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),
@@ -197,6 +198,7 @@ pub fn build_multivec_schema(id: TableId) -> TableSchema {
     TableSchema {
         id,
         name: "ann_multivec".into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

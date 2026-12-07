@@ -101,6 +101,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     let schema = TableSchema {
         id: TableId(1),
         name: req.name,
+        ownership: contracts::table::TableOwnership::default(),
         key_schema,
         lsis: Vec::new(),
         gsis: Vec::new(),

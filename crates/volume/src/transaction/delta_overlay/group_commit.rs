@@ -20,6 +20,7 @@ pub(super) struct ArenaBatch {
     pub(super) arena: Vec<u8>,
     pub(super) slices: Vec<(u32, u32, bool)>,
     pub(super) pending_batches: usize,
+    pub(super) has_control: bool,
 }
 
 impl ArenaBatch {
@@ -203,6 +204,7 @@ impl GroupCommitter {
 
         let signal = Arc::clone(&queue.pending_signal);
         queue.pending.push_ops(ops)?;
+        queue.pending.has_control |= model::io::current() == model::io::Class::Control;
         queue.pending_added_bytes = queue.pending_added_bytes.saturating_add(added_bytes);
         queue.pending_wal_bytes = queue.pending_wal_bytes.saturating_add(wal_bytes);
 
@@ -225,8 +227,14 @@ impl GroupCommitter {
                     inner: &store.inner,
                     signal: Some(epoch_signal),
                 };
-                let res =
-                    store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes);
+                let is_control = batch.has_control;
+                let res = if is_control {
+                    model::io::with_class(model::io::Class::Control, || {
+                        store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes)
+                    })
+                } else {
+                    store.commit_arena_overlay_epoch(batch, total_added_bytes, total_wal_bytes)
+                };
                 guard.finish(&res);
                 return res;
             }

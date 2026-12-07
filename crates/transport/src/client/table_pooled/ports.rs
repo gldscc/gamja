@@ -8,16 +8,16 @@ use contracts::table::{
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
     GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-    PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-    QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+    PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
+    TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp,
+    UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use model::Result;
 
 impl TablePort for PooledTableClient {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        req.validate()?;
+        req.validate_with_limit(self.max_item_bytes())?;
         if let Ok(pk_bytes) = self.partition_key_for_item(req.table_id, &req.item) {
             return self.execute_for_key(req.table_id, &pk_bytes, |c| c.put_item(req));
         }
@@ -31,7 +31,7 @@ impl TablePort for PooledTableClient {
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        req.validate()?;
+        req.validate_with_limit(self.max_item_bytes())?;
         let pk_bytes = req.key.encode_partition_key()?;
         self.execute_for_key(req.table_id, &pk_bytes, |c| c.update_item(req))
     }
@@ -58,17 +58,17 @@ impl TablePort for PooledTableClient {
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        req.validate()?;
+        req.validate_with_limit(self.max_item_bytes())?;
         self.execute_batch_write(req)
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        req.validate()?;
+        req.validate_with_limit(self.max_item_bytes())?;
         self.primary_client()?.transact_write(req)
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        req.validate()?;
+        req.validate_with_limit(self.max_item_bytes())?;
         let table_id = req.action.table_id();
         self.execute_for_partition(table_id, req.partition_id, |c| c.prepare_transact_item(req))
     }
@@ -225,5 +225,14 @@ impl TableSplitPort for PooledTableClient {
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
         self.invalidate_table(table_id);
         self.primary_client()?.drop_table_schema(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for PooledTableClient {
+    fn ensure_platform_tables(
+        &self,
+        req: &contracts::table::EnsurePlatformTablesRequest,
+    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+        Self::ensure_platform_tables(self, req)
     }
 }

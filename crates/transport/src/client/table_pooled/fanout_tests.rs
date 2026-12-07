@@ -268,6 +268,7 @@ impl PartitionDirectoryPort for FanoutAgent {
         Ok(TableSchema {
             id: tid,
             name: format!("tbl_{}", tid.0),
+            ownership: contracts::table::TableOwnership::default(),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

@@ -336,9 +336,9 @@ impl<'a> Reader<'a> {
             RespTag::CompactVectors => Ok(TableRpcResponse::CompactVectors(
                 self.read_compact_vectors_resp()?,
             )),
-            RespTag::TableSchema => Ok(TableRpcResponse::TableSchema(
+            RespTag::TableSchema => Ok(TableRpcResponse::TableSchema(Box::new(
                 self.read_validated_schema_resp()?,
-            )),
+            ))),
             RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
                 self.read_validated_directory_resp()?,
             )),
@@ -524,6 +524,7 @@ mod tests {
         TableSchema {
             id: TableId(1),
             name: "tbl".to_owned(),
+            ownership: crate::table::TableOwnership::User,
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".to_owned(),
@@ -808,7 +809,7 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (13, TableRpcResponse::TableSchema(schema)),
+            (13, TableRpcResponse::TableSchema(Box::new(schema))),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (

@@ -329,6 +329,11 @@ impl GatewayApp {
                 .verifier
                 .verify_and_authorize_ctx(request, action, Some(table), is_write, auth_ctx)
                 .await?;
+            if contracts::table::is_platform_table_name(table) {
+                return Err(DynamoError::access_denied(format!(
+                    "access to platform-managed table '{table}' is forbidden"
+                )));
+            }
         }
         Ok(())
     }

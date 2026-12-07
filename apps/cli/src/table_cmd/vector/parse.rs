@@ -84,6 +84,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
     let schema = TableSchema {
         id: table_id,
         name: table.to_owned(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: pk,
             sort_key: sk,

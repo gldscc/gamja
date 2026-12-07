@@ -37,7 +37,8 @@ impl Work {
             credit.extend_bytes(bytes)?;
         }
         if let Some(reserve) = &state.config.memory_reserve {
-            self.memory.push(reserve(delta)?);
+            self.memory
+                .push(model::io::with_class(self.class, || reserve(delta))?);
         }
         self.bytes = bytes;
         Ok(())
@@ -69,7 +70,7 @@ pub(crate) async fn admit_class(state: &ServerState, class: Class, bytes: usize)
         .config
         .memory_reserve
         .as_ref()
-        .map(|reserve| reserve(bytes))
+        .map(|reserve| model::io::with_class(class, || reserve(bytes)))
         .transpose()?;
     Ok(Work {
         _worker: worker,

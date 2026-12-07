@@ -211,13 +211,18 @@ impl ReadViewRegistry {
     }
 
     pub(crate) fn try_acquire_raw(&self, max_read_views: usize, allow_closed: bool) -> Result<()> {
+        let effective_limit = if crate::budget::io_budget_class() == crate::budget::Class::Control {
+            max_read_views.saturating_add(64)
+        } else {
+            max_read_views
+        };
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             if !allow_closed && (cur & CLOSED_BITS) != 0 {
                 return Err(Error::ResourceExhausted("raw store is draining".into()));
             }
             let count = cur & VIEW_COUNT_MASK;
-            if count >= max_read_views {
+            if count >= effective_limit {
                 return Err(Error::ResourceExhausted(
                     "raw read-view limit reached".into(),
                 ));

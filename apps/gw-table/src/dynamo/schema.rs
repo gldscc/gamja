@@ -72,6 +72,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
     let schema = TableSchema {
         id,
         name: table_name.to_owned(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema,
         lsis,
         gsis,

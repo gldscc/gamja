@@ -231,7 +231,8 @@ fn open_table_services(
     };
     let table_services = TableServices::from_ports(table_port, vector_port, stream_port)
         .with_directory(table_runtime.clone())
-        .with_split(table_runtime.clone());
+        .with_split(table_runtime.clone())
+        .with_platform_ensure(table_runtime.clone());
     Ok((table_runtime, table_services))
 }
 

@@ -50,6 +50,9 @@ impl Credits {
     }
 
     pub(super) fn available_for(&self, class: Class) -> (usize, usize) {
+        if class == Class::Control {
+            return (self.requests, self.bytes);
+        }
         (
             self.dim_requests(class).free(),
             self.dim_bytes(class).free(),
@@ -85,6 +88,21 @@ impl Credits {
         record_accepted: bool,
         sync_lock: SyncLockState<'_>,
     ) -> bool {
+        if class == Class::Control {
+            // Guardrail B: control-plane / PlatformManaged traffic bypasses tenant saturation gates
+            // while still recording per-class in-flight and accepted counters.
+            let slot = &self.classes[Class::Control as usize].0;
+            if requests != 0 {
+                slot.requests.fetch_add(requests, Ordering::AcqRel);
+                if record_accepted {
+                    slot.accepted.fetch_add(requests as u64, Ordering::Relaxed);
+                }
+            }
+            if bytes != 0 {
+                slot.bytes.fetch_add(bytes, Ordering::AcqRel);
+            }
+            return true;
+        }
         let req_dim = self.dim_requests(class);
         let bytes_dim = self.dim_bytes(class);
         if requests > req_dim.free() || bytes > bytes_dim.free() {

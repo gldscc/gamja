@@ -18,7 +18,11 @@ use std::{
 pub const MAX_ATTRIBUTE_DEPTH: usize = 32;
 
 /// Maximum logical item size in bytes (matching DynamoDB 400 KiB limit).
+/// Maximum encoded logical size of a single user-owned table item (`400 KiB`).
 pub const MAX_ITEM_BYTES: usize = 400 * 1024;
+
+/// Maximum encoded logical size of a `PlatformManaged` system table item (`16 MiB`).
+pub const MAX_PLATFORM_ITEM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum length in bytes of a single attribute name inside an `Item` or `M`.
 pub const MAX_ITEM_ATTR_NAME_BYTES: usize = 4096;
@@ -65,35 +69,47 @@ pub enum AttributeValue {
 pub type Item = BTreeMap<String, AttributeValue>;
 
 impl AttributeValue {
-    /// Validate recursion depth, number syntax, finite vector elements, and byte size bounds.
+    /// Validate recursion depth, number syntax, finite vector elements, and 400 KiB byte size bounds.
     pub fn validate(&self) -> Result<()> {
-        let mut total_bytes = 0usize;
-        self.validate_inner(0, &mut total_bytes)
+        self.validate_with_limit(MAX_ITEM_BYTES)
     }
 
-    pub(crate) fn validate_inner(&self, depth: usize, total_bytes: &mut usize) -> Result<()> {
+    /// Validate recursion depth, number syntax, finite vector elements, and an explicit item byte cap.
+    pub fn validate_with_limit(&self, max_bytes: usize) -> Result<()> {
+        let mut total_bytes = 0usize;
+        self.validate_inner(0, &mut total_bytes, max_bytes)
+    }
+
+    pub(crate) fn validate_inner(
+        &self,
+        depth: usize,
+        total_bytes: &mut usize,
+        max_bytes: usize,
+    ) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::InvalidArgument(
                 "attribute value exceeds max nesting depth of 32".into(),
             ));
         }
         match self {
-            Self::S(s) => add_bytes(total_bytes, s.len())?,
+            Self::S(s) => add_bytes(total_bytes, s.len(), max_bytes)?,
             Self::N(n) => {
                 CanonicalNumber::parse(n)?;
-                add_bytes(total_bytes, n.len())?;
+                add_bytes(total_bytes, n.len(), max_bytes)?;
             }
-            Self::B(b) => add_bytes(total_bytes, b.len())?,
-            Self::Bool(_) | Self::Null => add_bytes(total_bytes, 1)?,
+            Self::B(b) => add_bytes(total_bytes, b.len(), max_bytes)?,
+            Self::Bool(_) | Self::Null => add_bytes(total_bytes, 1, max_bytes)?,
             Self::L(items) => {
                 check_collection_len(items.len())?;
-                add_bytes(total_bytes, 4)?;
+                add_bytes(total_bytes, 4, max_bytes)?;
                 for elem in items {
-                    elem.validate_inner(depth + 1, total_bytes)?;
+                    elem.validate_inner(depth + 1, total_bytes, max_bytes)?;
                 }
             }
-            Self::M(map) => Self::validate_map_inner(map, depth, total_bytes)?,
-            Self::Ss(set) => validate_unique_set(set, |s| add_bytes(total_bytes, s.len()))?,
+            Self::M(map) => Self::validate_map_inner(map, depth, total_bytes, max_bytes)?,
+            Self::Ss(set) => {
+                validate_unique_set(set, |s| add_bytes(total_bytes, s.len(), max_bytes))?
+            }
             Self::Ns(set) => {
                 if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
                     return Err(Error::InvalidArgument(
@@ -103,7 +119,7 @@ impl AttributeValue {
                 let mut seen = HashSet::with_capacity(set.len());
                 for raw in set {
                     let parsed = CanonicalNumber::parse(raw)?;
-                    add_bytes(total_bytes, raw.len())?;
+                    add_bytes(total_bytes, raw.len(), max_bytes)?;
                     if !seen.insert(parsed.canonical_key()) {
                         return Err(Error::InvalidArgument(
                             "duplicate value in number set".into(),
@@ -111,7 +127,9 @@ impl AttributeValue {
                     }
                 }
             }
-            Self::Bs(set) => validate_unique_set(set, |b| add_bytes(total_bytes, b.len()))?,
+            Self::Bs(set) => {
+                validate_unique_set(set, |b| add_bytes(total_bytes, b.len(), max_bytes))?
+            }
             Self::V(vec) => {
                 if vec.is_empty() || vec.len() > MAX_VECTOR_DIMENSION as usize {
                     return Err(Error::InvalidArgument(
@@ -123,20 +141,21 @@ impl AttributeValue {
                         "vector attribute must contain only finite f32 values".into(),
                     ));
                 }
-                add_bytes(total_bytes, vec.len().saturating_mul(4))?;
+                add_bytes(total_bytes, vec.len().saturating_mul(4), max_bytes)?;
             }
             Self::SparseVector(terms) => {
                 validate_sparse_vector(terms)?;
                 add_bytes(
                     total_bytes,
                     4usize.saturating_add(terms.len().saturating_mul(8)),
+                    max_bytes,
                 )?;
             }
             Self::MultiVector(tokens) => {
                 validate_multi_vector(tokens)?;
-                add_bytes(total_bytes, 4)?;
+                add_bytes(total_bytes, 4, max_bytes)?;
                 for tok in tokens {
-                    add_bytes(total_bytes, tok.len().saturating_mul(4))?;
+                    add_bytes(total_bytes, tok.len().saturating_mul(4), max_bytes)?;
                 }
             }
         }
@@ -147,6 +166,7 @@ impl AttributeValue {
         map: &BTreeMap<String, AttributeValue>,
         depth: usize,
         total_bytes: &mut usize,
+        max_bytes: usize,
     ) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::InvalidArgument(
@@ -154,11 +174,11 @@ impl AttributeValue {
             ));
         }
         check_collection_len(map.len())?;
-        add_bytes(total_bytes, 4)?;
+        add_bytes(total_bytes, 4, max_bytes)?;
         for (k, v) in map {
             validate_item_attr_name(k)?;
-            add_bytes(total_bytes, k.len())?;
-            v.validate_inner(depth + 1, total_bytes)?;
+            add_bytes(total_bytes, k.len(), max_bytes)?;
+            v.validate_inner(depth + 1, total_bytes, max_bytes)?;
         }
         Ok(())
     }
@@ -253,8 +273,13 @@ pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate all attribute names, nesting depths, values, and 400 KiB total item size.
+/// Validate all attribute names, nesting depths, values, and the 400 KiB user item size bound.
 pub fn validate_item(item: &Item) -> Result<()> {
+    validate_item_with_limit(item, MAX_ITEM_BYTES)
+}
+
+/// Validate all attribute names, nesting depths, values, and an explicit item byte ceiling.
+pub fn validate_item_with_limit(item: &Item, max_bytes: usize) -> Result<()> {
     if item.len() > MAX_COLLECTION_LEN {
         return Err(Error::InvalidArgument(
             "item attribute count exceeds 16384".into(),
@@ -263,19 +288,23 @@ pub fn validate_item(item: &Item) -> Result<()> {
     let mut total_bytes = 0usize;
     for (name, val) in item {
         validate_item_attr_name(name)?;
-        add_bytes(&mut total_bytes, name.len())?;
-        val.validate_inner(0, &mut total_bytes)?;
+        add_bytes(&mut total_bytes, name.len(), max_bytes)?;
+        val.validate_inner(0, &mut total_bytes, max_bytes)?;
     }
     Ok(())
 }
 
-fn add_bytes(total: &mut usize, delta: usize) -> Result<()> {
+fn add_bytes(total: &mut usize, delta: usize, max_bytes: usize) -> Result<()> {
     *total = total
         .checked_add(delta)
-        .filter(|&sum| sum <= MAX_ITEM_BYTES)
-        .ok_or(Error::InvalidArgument(
-            "item exceeds 400 KiB size bound".into(),
-        ))?;
+        .filter(|&sum| sum <= max_bytes)
+        .ok_or_else(|| {
+            if max_bytes == MAX_ITEM_BYTES {
+                Error::InvalidArgument("item exceeds 400 KiB size bound".into())
+            } else {
+                Error::InvalidArgument(format!("item exceeds {max_bytes} byte size bound").into())
+            }
+        })?;
     Ok(())
 }
 

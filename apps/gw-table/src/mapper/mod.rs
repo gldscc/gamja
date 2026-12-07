@@ -254,7 +254,17 @@ pub(super) fn handle_describe_table(
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
     let name = require_table_name(body)?;
+    if contracts::table::is_platform_table_name(name) {
+        return Err(DynamoError::access_denied(format!(
+            "access to platform-managed table '{name}' is forbidden"
+        )));
+    }
     let reply = control.describe_table(name)?;
+    if reply.schema.is_platform_managed() {
+        return Err(DynamoError::access_denied(format!(
+            "access to platform-managed table '{name}' is forbidden"
+        )));
+    }
     Ok(serde_json::json!({
         "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE")
     }))
@@ -273,11 +283,13 @@ pub(super) fn handle_list_tables(
             .and_then(Value::as_str)
             .map(str::to_owned),
         limit: obj.get("Limit").and_then(Value::as_u64).unwrap_or(100) as usize,
+        scope: transport::ListTablesScope::UserOnly,
     };
     let reply = control.list_tables(&req)?;
     let names: Vec<Value> = reply
         .tables
         .into_iter()
+        .filter(|s| !s.is_platform_managed())
         .map(|s| Value::String(s.name))
         .collect();
     let mut out = serde_json::json!({ "TableNames": names });
@@ -293,6 +305,11 @@ pub(super) fn handle_delete_table(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let name = require_table_name(body)?;
+    if contracts::table::is_platform_table_name(name) {
+        return Err(DynamoError::access_denied(format!(
+            "access to platform-managed table '{name}' is forbidden"
+        )));
+    }
     let reply = control.delete_table(name)?;
     admission.invalidate(reply.table_id);
     Ok(serde_json::json!({

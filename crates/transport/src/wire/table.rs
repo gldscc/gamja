@@ -10,6 +10,8 @@ use model::{Error, Result};
 pub(crate) const PATH_OP: &str = "/v1/table/op";
 pub(crate) const PATH_ADMIN: &str = "/v1/table/admin";
 pub(crate) const PATH_SPLIT: &str = "/v1/table/split";
+pub(crate) const PATH_PLATFORM_RPC: &str = "/v1/platform-table/rpc";
+pub(crate) const PATH_PLATFORM_ENSURE: &str = "/v1/platform-table/ensure";
 
 /// Maximum split maintenance frame accepted by `/v1/table/split` (64 MiB).
 pub(crate) const MAX_SPLIT_FRAME_BYTES: usize = 64 * 1024 * 1024;

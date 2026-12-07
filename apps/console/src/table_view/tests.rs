@@ -459,6 +459,7 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
             Ok(TableSchema {
                 id: self.tid,
                 name: "docs_rag".into(),
+                ownership: contracts::table::TableOwnership::default(),
                 key_schema: KeySchema {
                     partition_key: KeyAttribute {
                         name: "pk".into(),

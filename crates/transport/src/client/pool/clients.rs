@@ -67,6 +67,14 @@ impl AgentPool {
         Ok(TableClient::from_connection(self.peer_connection(address)?))
     }
 
+    pub fn platform_table_client(&self) -> Result<TableClient> {
+        Ok(self.table_client()?.with_platform())
+    }
+
+    pub fn platform_table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
+        Ok(self.table_client_at(address)?.with_platform())
+    }
+
     /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.
     pub fn pooled_objects(
         &self,
@@ -127,6 +135,19 @@ impl AgentPool {
     /// Build a partition-routed [`PooledTableClient`] backed by [`ControllerClient`] directory refreshes.
     pub fn pooled_table_with_controller(&self, controller: ControllerClient) -> PooledTableClient {
         PooledTableClient::new(self.clone(), Some(controller))
+    }
+
+    /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] bound to `/v1/platform-table/rpc`.
+    pub fn pooled_platform_table(&self) -> PooledTableClient {
+        PooledTableClient::for_platform(self.clone(), None)
+    }
+
+    /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] with [`ControllerClient`] refreshes.
+    pub fn pooled_platform_table_with_controller(
+        &self,
+        controller: ControllerClient,
+    ) -> PooledTableClient {
+        PooledTableClient::for_platform(self.clone(), Some(controller))
     }
 
     /// Resolve the lazily-initialized, generation-cached [`StateClient`] for `SHIELD_STATE_NS`.

@@ -35,6 +35,7 @@ fn build_kv_schema(id: TableId, name: &str) -> TableSchema {
     TableSchema {
         id,
         name: name.into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

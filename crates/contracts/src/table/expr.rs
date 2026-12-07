@@ -2,7 +2,7 @@
 
 pub use super::dto::*;
 use super::{
-    item::{AttributeValue, Item, TableKey, validate_item},
+    item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{TableId, TableSchema, validate_dynamo_identifier},
 };
 use model::{Error, Result};
@@ -29,6 +29,15 @@ pub(crate) fn validate_expr_maps(
     names: &BTreeMap<String, String>,
     values: &BTreeMap<String, AttributeValue>,
 ) -> Result<()> {
+    validate_expr_maps_with_limit(expr, names, values, MAX_ITEM_BYTES)
+}
+
+pub(crate) fn validate_expr_maps_with_limit(
+    expr: &str,
+    names: &BTreeMap<String, String>,
+    values: &BTreeMap<String, AttributeValue>,
+    max_attr_bytes: usize,
+) -> Result<()> {
     if expr.is_empty() || expr.len() > MAX_EXPR_BYTES {
         return Err(Error::InvalidArgument(
             "expression string must be 1..=4096 UTF-8 bytes".into(),
@@ -46,7 +55,7 @@ pub(crate) fn validate_expr_maps(
                 "expression attribute value placeholder must start with ':'".into(),
             ));
         }
-        v.validate()?;
+        v.validate_with_limit(max_attr_bytes)?;
     }
     Ok(())
 }
@@ -101,6 +110,15 @@ macro_rules! define_expr_struct {
                     &self.expr_attr_values,
                 )
             }
+
+            pub fn validate_with_limit(&self, max_attr_bytes: usize) -> Result<()> {
+                validate_expr_maps_with_limit(
+                    &self.expression,
+                    &self.expr_attr_names,
+                    &self.expr_attr_values,
+                    max_attr_bytes,
+                )
+            }
         }
     };
 }
@@ -143,10 +161,14 @@ pub struct PutItemReq {
 
 impl PutItemReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         self.table_id.validate()?;
-        validate_item(&self.item)?;
+        validate_item_with_limit(&self.item, max_item_bytes)?;
         if let Some(cond) = &self.condition {
-            cond.validate()?;
+            cond.validate_with_limit(max_item_bytes)?;
         }
         Ok(())
     }
@@ -191,11 +213,15 @@ pub struct UpdateItemReq {
 
 impl UpdateItemReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         self.table_id.validate()?;
         self.key.validate()?;
-        self.update.validate()?;
+        self.update.validate_with_limit(max_item_bytes)?;
         if let Some(cond) = &self.condition {
-            cond.validate()?;
+            cond.validate_with_limit(max_item_bytes)?;
         }
         Ok(())
     }
@@ -395,13 +421,14 @@ mod tests {
     use super::*;
     use crate::table::{
         AttributeType, GlobalSecondaryIndex, KeyAttribute, KeyScalar, KeySchema,
-        LocalSecondaryIndex, Projection, ProvisionedThroughput,
+        LocalSecondaryIndex, Projection, ProvisionedThroughput, TableOwnership,
     };
 
     fn test_schema() -> TableSchema {
         TableSchema {
             id: TableId(1),
             name: "orders".into(),
+            ownership: TableOwnership::User,
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

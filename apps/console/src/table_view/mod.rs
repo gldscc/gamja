@@ -15,11 +15,11 @@ pub use query::{
 };
 
 use contracts::{
-    agent::AgentTelemetry,
+    agent::{AgentAdmin, AgentTelemetry},
     replication::ReplicaGroupId,
     table::{
         PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot,
-        TablePort, TableSchema, TableTelemetrySummary,
+        TableName, TablePort, TableSchema, TableTelemetrySummary,
     },
 };
 use model::exec::global_fanout_pool;
@@ -29,7 +29,8 @@ use std::{
     sync::Arc,
 };
 use transport::{
-    AgentPool, ControllerClient, DescribeTableRequest, ListTablesRequest, TableClient,
+    AgentPool, ControllerClient, DescribeTableRequest, ListTablesRequest, ListTablesScope,
+    TableClient,
 };
 
 const MAX_CONSOLE_TABLES: usize = 32;
@@ -74,14 +75,16 @@ pub(crate) fn aggregate_agent_table_telemetry(
     (aggregated, table_ids.into_iter().collect())
 }
 
-fn list_bounded_schemas(ctrl: &ControllerClient) -> Vec<TableSchema> {
+fn list_bounded_schemas(ctrl: &ControllerClient, scope: ListTablesScope) -> Vec<TableSchema> {
     let mut schemas = Vec::new();
     let mut cursor: Option<String> = None;
+    let wants_platform = scope == ListTablesScope::PlatformOnly;
     while schemas.len() < MAX_CONSOLE_TABLES {
         let remaining = MAX_CONSOLE_TABLES - schemas.len();
         let req = ListTablesRequest {
             exclusive_start_table_name: cursor.take(),
             limit: remaining.min(100),
+            scope,
         };
         let Ok(reply) = ctrl.list_tables(&req) else {
             break;
@@ -89,7 +92,9 @@ fn list_bounded_schemas(ctrl: &ControllerClient) -> Vec<TableSchema> {
         if reply.tables.is_empty() {
             break;
         }
-        schemas.extend(reply.tables);
+        schemas.extend(reply.tables.into_iter().filter(|s| {
+            scope == ListTablesScope::All || s.is_platform_managed() == wants_platform
+        }));
         if let Some(next) = reply.last_evaluated_table_name {
             cursor = Some(next);
         } else {
@@ -105,7 +110,16 @@ fn collect_from_controller(
     ctrl: &ControllerClient,
     group_leaders: &BTreeMap<String, String>,
 ) -> Vec<TableOverviewView> {
-    let schemas = list_bounded_schemas(ctrl);
+    let schemas = list_bounded_schemas(ctrl, ListTablesScope::UserOnly);
+    collect_views_for_schemas(pool, ctrl, schemas, group_leaders)
+}
+
+fn collect_views_for_schemas(
+    pool: &AgentPool,
+    ctrl: &ControllerClient,
+    schemas: Vec<TableSchema>,
+    group_leaders: &BTreeMap<String, String>,
+) -> Vec<TableOverviewView> {
     let ctrl = ctrl.clone();
     let pool = pool.clone();
     let group_leaders = Arc::new(group_leaders.clone());
@@ -117,14 +131,30 @@ fn collect_from_controller(
                 .map(|r| r.directory);
             let metrics = dir
                 .as_ref()
-                .and_then(|d| collect_table_metrics(&pool, schema.id, d, &group_leaders))
-                .or_else(|| direct_table_metrics(&pool, schema.id));
+                .and_then(|d| {
+                    collect_table_metrics(
+                        &pool,
+                        schema.id,
+                        schema.is_platform_managed(),
+                        d,
+                        &group_leaders,
+                    )
+                })
+                .or_else(|| direct_table_metrics(&pool, schema.id, schema.is_platform_managed()));
             build_table_view(schema, dir.as_ref(), metrics)
         })
         .unwrap_or_default()
 }
 
 fn collect_from_direct_agent(pool: &AgentPool, discovered_ids: &[u64]) -> Vec<TableOverviewView> {
+    collect_direct_filtered(pool, discovered_ids, false)
+}
+
+fn collect_direct_filtered(
+    pool: &AgentPool,
+    discovered_ids: &[u64],
+    want_platform: bool,
+) -> Vec<TableOverviewView> {
     let ids: Vec<u64> = discovered_ids
         .iter()
         .copied()
@@ -133,19 +163,81 @@ fn collect_from_direct_agent(pool: &AgentPool, discovered_ids: &[u64]) -> Vec<Ta
     if ids.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = pool.table_client() else {
+    let Ok(client) = (if want_platform {
+        pool.platform_table_client()
+    } else {
+        pool.table_client()
+    }) else {
         return Vec::new();
     };
     let views = global_fanout_pool()
         .map(ids, move |id| {
             let tid = TableId(id);
             let schema = client.get_table_schema(tid).ok()?;
+            if schema.is_platform_managed() != want_platform {
+                return None;
+            }
             let dir = client.get_directory(tid).ok();
             let metrics = client.table_metrics(tid).ok();
             Some(build_table_view(schema, dir.as_ref(), metrics))
         })
         .unwrap_or_default();
     views.into_iter().flatten().collect()
+}
+
+/// Lists `_gamja.<service>.<table>` platform-managed tables for Root Admin inspection.
+pub(crate) fn collect_platform_tables(
+    pool: &AgentPool,
+    controller: Option<&ControllerClient>,
+) -> Vec<TableOverviewView> {
+    if let Some(ctrl) = controller {
+        let schemas = list_bounded_schemas(ctrl, ListTablesScope::PlatformOnly);
+        return collect_views_for_schemas(pool, ctrl, schemas, &BTreeMap::new());
+    }
+    let Ok(agent) = pool.agent_client() else {
+        return Vec::new();
+    };
+    let Ok(tel) = agent.telemetry() else {
+        return Vec::new();
+    };
+    let (_, ids) = aggregate_agent_table_telemetry(&[tel]);
+    collect_direct_filtered(pool, &ids, true)
+}
+
+/// Fetches a single `_gamja.<service>.<table>` platform-managed table view by name.
+pub(crate) fn inspect_platform_table(
+    pool: &AgentPool,
+    controller: Option<&ControllerClient>,
+    table_name: &str,
+) -> model::Result<TableOverviewView> {
+    let service = table_name
+        .strip_prefix(contracts::table::PLATFORM_TABLE_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(svc, _)| contracts::table::PlatformService::parse(svc).ok())
+        .ok_or_else(|| {
+            model::Error::InvalidArgument(
+                "platform table name must start with '_gamja.<service>.'".into(),
+            )
+        })?;
+    contracts::table::validate_platform_table_name(service, table_name)?;
+    let parsed = TableName::parse(table_name)?;
+    let (schema, dir) = if let Some(ctrl) = controller {
+        let desc = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
+        (desc.schema, Some(desc.directory))
+    } else {
+        let client = pool.platform_table_client()?;
+        let schema = client.get_table_schema_by_name(&parsed)?;
+        let dir = client.get_directory(schema.id).ok();
+        (schema, dir)
+    };
+    if !schema.is_platform_managed() {
+        return Err(model::Error::NotFound);
+    }
+    let metrics = dir
+        .as_ref()
+        .and_then(|d| collect_table_metrics(pool, schema.id, true, d, &BTreeMap::new()))
+        .or_else(|| direct_table_metrics(pool, schema.id, true));
+    Ok(build_table_view(schema, dir.as_ref(), metrics))
 }
 
 fn unique_leader_groups(
@@ -174,6 +266,7 @@ fn unique_leader_groups(
 fn collect_table_metrics(
     pool: &AgentPool,
     table_id: TableId,
+    is_platform: bool,
     dir: &PartitionDirectorySnapshot,
     group_leaders: &BTreeMap<String, String>,
 ) -> Option<TableMetricsSnapshot> {
@@ -182,6 +275,11 @@ fn collect_table_metrics(
     let snaps = global_fanout_pool()
         .map(target_groups, move |group_id| {
             let client = pool.table_client_for_group(group_id).ok()?;
+            let client = if is_platform {
+                client.with_platform()
+            } else {
+                client
+            };
             client.table_metrics(table_id).ok()
         })
         .ok()?;
@@ -196,8 +294,16 @@ fn collect_table_metrics(
     combined
 }
 
-fn direct_table_metrics(pool: &AgentPool, table_id: TableId) -> Option<TableMetricsSnapshot> {
-    let client: TableClient = pool.table_client().ok()?;
+fn direct_table_metrics(
+    pool: &AgentPool,
+    table_id: TableId,
+    is_platform: bool,
+) -> Option<TableMetricsSnapshot> {
+    let client: TableClient = if is_platform {
+        pool.platform_table_client().ok()?
+    } else {
+        pool.table_client().ok()?
+    };
     client.table_metrics(table_id).ok()
 }
 
@@ -454,6 +560,7 @@ mod fanout_tests {
         TableSchema {
             id: TableId(id),
             name: name.into(),
+            ownership: contracts::table::TableOwnership::default(),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),
@@ -601,7 +708,7 @@ mod fanout_tests {
             epoch: 1,
             partitions: vec![],
         };
-        assert!(collect_table_metrics(&pool, tid, &empty_dir, &BTreeMap::new()).is_none());
+        assert!(collect_table_metrics(&pool, tid, false, &empty_dir, &BTreeMap::new()).is_none());
 
         let single_dir = PartitionDirectorySnapshot {
             table_id: tid,
@@ -615,7 +722,7 @@ mod fanout_tests {
                 epoch: 1,
             }],
         };
-        assert!(collect_table_metrics(&pool, tid, &single_dir, &BTreeMap::new()).is_none());
+        assert!(collect_table_metrics(&pool, tid, false, &single_dir, &BTreeMap::new()).is_none());
 
         let mut group_leaders = BTreeMap::new();
         group_leaders.insert(g0.to_hex(), "node-0".into());
@@ -676,7 +783,7 @@ mod fanout_tests {
             ],
         };
 
-        let agg = collect_table_metrics(&pool, tid, &multi_dir, &group_leaders)
+        let agg = collect_table_metrics(&pool, tid, false, &multi_dir, &group_leaders)
             .expect("healthy partition groups must aggregate despite failing/dead peers");
         assert_eq!(agg.item_count, 35);
         assert_eq!(agg.total_bytes, 350);

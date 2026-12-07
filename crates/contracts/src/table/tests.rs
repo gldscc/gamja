@@ -462,7 +462,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             compacted_vectors: 1024,
             segment_bytes: 65_536,
         }),
-        TableRpcResponse::TableSchema(schema),
+        TableRpcResponse::TableSchema(Box::new(schema)),
         TableRpcResponse::DirectorySnapshot(dir.clone()),
         TableRpcResponse::PartitionRange(dir.partitions[0].clone()),
         TableRpcResponse::PollCdc(PollCdcResp {
@@ -1129,4 +1129,139 @@ fn a63_tkv1_codec_contract_and_limits() {
         decode_tkv1_owned(&encoded, &tight, allow),
         Err(model::Error::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn platform_managed_schema_item_bounds_and_codecs() {
+    let spec = EnsurePlatformTableSpec {
+        name: "_gamja.idp.directory".into(),
+        service: PlatformService::Idp,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".into(),
+                kind: AttributeType::String,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: vec![GlobalSecondaryIndex {
+            name: "by-email".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "email".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: Projection::All,
+        }],
+        ttl: Some(TtlSpec {
+            attr_name: "expires_at".into(),
+            enabled: true,
+        }),
+    };
+    spec.validate().unwrap();
+
+    let platform_schema = spec
+        .to_table_schema(TableId(77), 1_700_000_000_000)
+        .unwrap();
+    assert!(platform_schema.is_platform_managed());
+    assert_eq!(
+        platform_schema.platform_service(),
+        Some(PlatformService::Idp)
+    );
+    assert_eq!(platform_schema.max_item_bytes(), MAX_PLATFORM_ITEM_BYTES);
+    assert_eq!(
+        platform_schema.platform_table_arn().as_deref(),
+        Some("arn:gamja:platform-table:::service/idp/_gamja.idp.directory")
+    );
+    assert!(spec.matches_existing(&platform_schema));
+
+    // Binary codec contract for PlatformManaged TableSchema (GJTB01).
+    model::binary::assert_unchecksummed_codec_contract(
+        &platform_schema,
+        model::binary::Magic::TableWire,
+        encode_table_schema,
+        decode_table_schema,
+    );
+    model::binary::assert_rejects_legacy_json(decode_table_schema);
+
+    // EnsurePlatformTablesReq / Reply codec contracts.
+    let ensure_req = EnsurePlatformTablesRequest {
+        tables: vec![spec.clone()],
+    };
+    model::binary::assert_unchecksummed_codec_contract(
+        &ensure_req,
+        model::binary::Magic::TableWire,
+        encode_ensure_platform_tables_request,
+        decode_ensure_platform_tables_request,
+    );
+    let ensure_reply = EnsurePlatformTablesReply {
+        tables: vec![EnsuredPlatformTable {
+            table_id: TableId(77),
+            name: "_gamja.idp.directory".into(),
+            service: PlatformService::Idp,
+            created: true,
+        }],
+    };
+    model::binary::assert_unchecksummed_codec_contract(
+        &ensure_reply,
+        model::binary::Magic::TableWire,
+        encode_ensure_platform_tables_reply,
+        decode_ensure_platform_tables_reply,
+    );
+
+    // Naming & throughput invariants.
+    let mut bad_user = sample_schema();
+    bad_user.name = "_gamja.auth.users".into();
+    assert!(bad_user.validate().is_err());
+
+    let mut wrong_service = platform_schema.clone();
+    wrong_service.name = "_gamja.s3.buckets".into();
+    assert!(wrong_service.validate().is_err());
+
+    let mut empty_suffix = platform_schema.clone();
+    empty_suffix.name = "_gamja.idp.".into();
+    assert!(empty_suffix.validate().is_err());
+
+    let mut bad_case = platform_schema.clone();
+    bad_case.name = "_gamja.idp.Users".into();
+    assert!(bad_case.validate().is_err());
+
+    let mut nonzero_rcu = platform_schema;
+    nonzero_rcu.throughput.read_capacity_units = 1;
+    assert!(nonzero_rcu.validate().is_err());
+
+    // 16 MiB item limit on platform RPC codec vs 400 KiB limit on user RPC codec.
+    let big_item = Item::from([
+        (s("pk"), AttributeValue::S(s("user-1"))),
+        (s("blob"), AttributeValue::B(vec![0xab; 512 * 1024])),
+    ]);
+    assert!(validate_item(&big_item).is_err());
+    validate_item_with_limit(&big_item, MAX_PLATFORM_ITEM_BYTES).unwrap();
+
+    let big_put = TableRpcRequest::PutItem(PutItemReq {
+        table_id: TableId(77),
+        item: big_item.clone(),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    assert!(encode_rpc_request(&big_put).is_err());
+    let framed_req = encode_platform_rpc_request(&big_put).unwrap();
+    assert!(decode_rpc_request(&framed_req).is_err());
+    assert_eq!(decode_platform_rpc_request(&framed_req).unwrap(), big_put);
+
+    let big_resp = TableRpcResponse::GetItem(GetItemResp {
+        item: Some(big_item),
+    });
+    assert!(encode_rpc_response(&big_resp).is_err());
+    let framed_resp = encode_platform_rpc_response(&big_resp).unwrap();
+    assert!(decode_rpc_response(&framed_resp).is_err());
+    assert_eq!(
+        decode_platform_rpc_response(&framed_resp).unwrap(),
+        big_resp
+    );
 }

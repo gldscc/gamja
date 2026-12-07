@@ -96,8 +96,10 @@ impl RpcRoute {
             DispatchTarget::Catalog => Self::Catalog,
             DispatchTarget::Agent(AgentRoute::ReadOnly) => Self::AgentRead,
             DispatchTarget::Agent(AgentRoute::Admin) => Self::AgentAdmin,
-            DispatchTarget::Table(TableRoute::Op) => Self::Table,
-            DispatchTarget::Table(TableRoute::Admin | TableRoute::Split) => Self::TableAdmin,
+            DispatchTarget::Table(TableRoute::Op | TableRoute::PlatformOp) => Self::Table,
+            DispatchTarget::Table(
+                TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
+            ) => Self::TableAdmin,
             DispatchTarget::Control | DispatchTarget::Metadata | DispatchTarget::Blob(_) => {
                 Self::Other
             }

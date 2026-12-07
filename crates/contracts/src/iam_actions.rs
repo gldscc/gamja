@@ -152,6 +152,13 @@ pub mod peer {
     pub const CATALOG_DELETE: &str = "peer:CatalogDelete";
     pub const COMPACT_VECTORS: &str = "peer:CompactVectors";
     pub const CONSENSUS: &str = "peer:Consensus";
+    pub const PLATFORM_TABLE_READ: &str = "peer:PlatformTableRead";
+    pub const PLATFORM_TABLE_WRITE: &str = "peer:PlatformTableWrite";
+}
+
+/// Canonical Gamja platform-level IAM actions.
+pub mod gamja {
+    pub const INSPECT_PLATFORM_TABLE: &str = "gamja:InspectPlatformTable";
 }
 
 const S3_OBJ_TAG_KEYS: &[&str] = &["s3:ExistingObjectTag/*", "aws:ResourceTag/*"];
@@ -182,6 +189,7 @@ const STS_OIDC_KEYS: &[&str] = &[
     "gamja:aud",
     "gamja:claim/*",
     "gamja:target_role_name",
+    "gamja:email_verified",
 ];
 
 const fn spec(
@@ -220,6 +228,7 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "autopilot",
     "shield",
     "peer",
+    "gamja",
 ];
 
 /// Complete typed catalog of every non-wildcard action recognized by Gamja Authz.
@@ -484,6 +493,9 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(peer::CATALOG_DELETE, "catalog", false, &[]),
     spec(peer::COMPACT_VECTORS, "table", false, &[]),
     spec(peer::CONSENSUS, "rpc", false, &[]),
+    spec(peer::PLATFORM_TABLE_READ, "platform-table", true, &[]),
+    spec(peer::PLATFORM_TABLE_WRITE, "platform-table", false, &[]),
+    spec(gamja::INSPECT_PLATFORM_TABLE, "platform-table", true, &[]),
 ];
 
 /// Look up a canonical [`ActionSpec`] case-insensitively by full `"service:Action"` name.
@@ -584,6 +596,8 @@ mod tests {
             "audit",
             "autopilot",
             "shield",
+            "peer",
+            "gamja",
         ] {
             let prefix = format!("{svc}:");
             assert!(

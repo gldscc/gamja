@@ -3,8 +3,8 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_INLINE, ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_item_bytes,
-            decode_slab_payload, encode_inline_or_slab_tx, encode_item_bytes,
+            ROW_TAG_INLINE, ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_slab_payload,
+            encode_inline_or_slab_tx, encode_item_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -12,9 +12,9 @@ use crate::{
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, PartitionId, QuantizationKind,
-    TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
-    encode_item_into, encode_transact_action_into,
+    AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, MAX_ITEM_BYTES, PartitionId,
+    QuantizationKind, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
+    decode_transact_action, encode_item_into_with_limit, encode_transact_action_into,
 };
 use model::{
     Error, Result,
@@ -178,23 +178,44 @@ fn read_bounded_slice<'a>(
 
 /// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling `>= 4 KiB` to `SlabPort`.
 pub fn encode_cdc_for_write_tx(tx: &mut TableWriteTx, rec: &TableStreamRecord) -> Result<Vec<u8>> {
-    encode_inline_or_slab_tx(tx, None, |out| encode_cdc_record_into(rec, out))
+    encode_cdc_for_write_tx_with_limit(tx, rec, MAX_ITEM_BYTES)
+}
+
+/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage enforcing `max_item_bytes`.
+pub fn encode_cdc_for_write_tx_with_limit(
+    tx: &mut TableWriteTx,
+    rec: &TableStreamRecord,
+    max_item_bytes: usize,
+) -> Result<Vec<u8>> {
+    encode_inline_or_slab_tx(tx, None, |out| {
+        encode_cdc_record_into_with_limit(rec, max_item_bytes, out)
+    })
 }
 
 /// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot` + `SlabPort`.
 pub fn decode_cdc_from_snapshot(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    raw: &[u8],
+) -> Result<TableStreamRecord> {
+    decode_cdc_from_snapshot_with_limit(snap, slab, raw, MAX_ITEM_BYTES)
+}
+
+/// Reads and decodes a stored `/cdc/<seq>` record enforcing `max_item_bytes`.
+pub fn decode_cdc_from_snapshot_with_limit(
     _snap: &Snapshot,
     slab: &dyn SlabPort,
     raw: &[u8],
+    max_item_bytes: usize,
 ) -> Result<TableStreamRecord> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored CDC record"))?;
     match tag {
-        ROW_TAG_INLINE => decode_cdc_record(rest),
+        ROW_TAG_INLINE => decode_cdc_record_with_limit(rest, max_item_bytes),
         ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
             let bytes = decode_slab_payload(slab, tag, rest)?;
-            decode_cdc_record(&bytes)
+            decode_cdc_record_with_limit(&bytes, max_item_bytes)
         }
         _ => Err(Error::corruption("unknown stored CDC tag")),
     }
@@ -203,11 +224,15 @@ pub fn decode_cdc_from_snapshot(
 /// Binary-encodes a `TableStreamRecord` for `/cdc/<seq>` outbox storage (`GJCD01`).
 pub fn encode_cdc_record(rec: &TableStreamRecord) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
-    encode_cdc_record_into(rec, &mut out)?;
+    encode_cdc_record_into_with_limit(rec, MAX_ITEM_BYTES, &mut out)?;
     Ok(out)
 }
 
-fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<()> {
+fn encode_cdc_record_into_with_limit(
+    rec: &TableStreamRecord,
+    max_item_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     out.extend_from_slice(CDC_REC_MAGIC);
     out.extend_from_slice(&rec.table_id.get().to_be_bytes());
     out.extend_from_slice(&rec.partition_id.get().to_be_bytes());
@@ -234,13 +259,21 @@ fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<
             out.extend_from_slice(&sk_ord);
         }
     }
-    write_opt_item(out, rec.old_image.as_ref())?;
-    write_opt_item(out, rec.new_image.as_ref())?;
+    write_opt_item(out, rec.old_image.as_ref(), max_item_bytes)?;
+    write_opt_item(out, rec.new_image.as_ref(), max_item_bytes)?;
     Ok(())
 }
 
 /// Decodes a binary `TableStreamRecord` from `/cdc/<seq>`.
 pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
+    decode_cdc_record_with_limit(bytes, MAX_ITEM_BYTES)
+}
+
+/// Decodes a binary `TableStreamRecord` enforcing `max_item_bytes`.
+pub fn decode_cdc_record_with_limit(
+    bytes: &[u8],
+    max_item_bytes: usize,
+) -> Result<TableStreamRecord> {
     if bytes.len() < 41 || &bytes[..6] != CDC_REC_MAGIC {
         return Err(Error::corruption("invalid CDC record magic"));
     }
@@ -274,8 +307,8 @@ pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
         }
         _ => return Err(Error::corruption("invalid CDC sk flag")),
     };
-    let old_image = read_opt_item(&mut cur)?;
-    let new_image = read_opt_item(&mut cur)?;
+    let old_image = read_opt_item(&mut cur, max_item_bytes)?;
+    let new_image = read_opt_item(&mut cur, max_item_bytes)?;
     cur.finish()?;
     Ok(TableStreamRecord {
         table_id,
@@ -289,7 +322,7 @@ pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
     })
 }
 
-fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
+fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>, max_item_bytes: usize) -> Result<()> {
     match item {
         None => out.push(0),
         Some(doc) => {
@@ -297,7 +330,7 @@ fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
             let len_pos = out.len();
             out.extend_from_slice(&[0u8; 4]);
             let item_start = out.len();
-            encode_item_into(doc, out)?;
+            encode_item_into_with_limit(doc, max_item_bytes, out)?;
             let len = u32::try_from(out.len() - item_start)
                 .map_err(|_| Error::InvalidArgument("CDC image exceeds u32".into()))?;
             out[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
@@ -306,13 +339,16 @@ fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
     Ok(())
 }
 
-fn read_opt_item(cur: &mut ByteCursor<'_>) -> Result<Option<Item>> {
+fn read_opt_item(cur: &mut ByteCursor<'_>, max_item_bytes: usize) -> Result<Option<Item>> {
     match cur.read_u8()? {
         0 => Ok(None),
         1 => {
             let len = cur.read_u32_be()? as usize;
             let slice = cur.read_slice(len)?;
-            Ok(Some(decode_item_bytes(slice)?))
+            Ok(Some(super::decode_item_bytes_with_limit(
+                slice,
+                max_item_bytes,
+            )?))
         }
         _ => Err(Error::corruption("invalid CDC opt tag")),
     }

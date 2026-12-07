@@ -24,6 +24,8 @@ pub(crate) enum RouteRbacPolicy {
     Catalog,
     /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`); produces `AuthorizedScope::Table { role }`.
     Table,
+    /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke`); per-table `peer:PlatformTable*` checked post-decode.
+    PlatformTable,
     /// Evaluated against `PEER_POLICIES` (`peer:AgentAdmin` + `gamja:allow_console_admin`); produces `AuthorizedScope::None`.
     AgentAdmin,
     /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke` + `peer:ObjectScope`) via `x-gamja-object-scope`; produces `AuthorizedScope::Object`.
@@ -73,6 +75,8 @@ pub(crate) enum TableRoute {
     Op,
     Admin,
     Split,
+    PlatformOp,
+    PlatformEnsure,
 }
 
 /// Typed route variant for `/v1/repl/*` handlers (eliminates secondary path-string matching).
@@ -112,6 +116,8 @@ pub(crate) enum RouteId {
     TableOp,
     TableSplit,
     TableAdmin,
+    PlatformTableOp,
+    PlatformTableEnsure,
 }
 
 impl RouteId {
@@ -145,6 +151,8 @@ impl RouteId {
             Self::TableSplit => 25,
             Self::AgentTelemetry => 26,
             Self::TableAdmin => 27,
+            Self::PlatformTableOp => 28,
+            Self::PlatformTableEnsure => 29,
         }
     }
 }
@@ -238,6 +246,22 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         qos: QosTier::P0,
         rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Control,
+    },
+    RpcRoute {
+        id: RouteId::PlatformTableOp,
+        path: wire::table::PATH_PLATFORM_RPC,
+        opcode: opcode::PLATFORM_TABLE_OP,
+        qos: QosTier::P0,
+        rbac: RouteRbacPolicy::PlatformTable,
+        target: DispatchTarget::Table(TableRoute::PlatformOp),
+    },
+    RpcRoute {
+        id: RouteId::PlatformTableEnsure,
+        path: wire::table::PATH_PLATFORM_ENSURE,
+        opcode: opcode::PLATFORM_TABLE_ENSURE,
+        qos: QosTier::P0,
+        rbac: RouteRbacPolicy::PlatformTable,
+        target: DispatchTarget::Table(TableRoute::PlatformEnsure),
     },
     // P1: Foreground data & metadata planes
     RpcRoute {
@@ -550,6 +574,7 @@ mod tests {
         PeerRole::Console,
         PeerRole::CliAdmin,
         PeerRole::Agent,
+        PeerRole::Autopilot,
     ];
     const ROLES_TABLE_OP: &[PeerRole] = &[
         PeerRole::GatewayS3,
@@ -567,6 +592,20 @@ mod tests {
         PeerRole::Console,
         PeerRole::CliAdmin,
     ];
+    const ROLES_PLATFORM_TABLE: &[PeerRole] = &[
+        PeerRole::Agent,
+        PeerRole::Controller,
+        PeerRole::Console,
+        PeerRole::IdVault,
+        PeerRole::Autopilot,
+        PeerRole::GatewayS3,
+        PeerRole::GatewayNfs,
+        PeerRole::GatewayTable,
+        PeerRole::GatewayRegistry,
+        PeerRole::GatewayWebdav,
+        PeerRole::GatewaySqs,
+        PeerRole::GatewayRdb,
+    ];
 
     fn expected_roles_for_route(route: &RpcRoute) -> &'static [PeerRole] {
         match route.target {
@@ -582,21 +621,28 @@ mod tests {
             DispatchTarget::Catalog => ROLES_CATALOG,
             DispatchTarget::Table(TableRoute::Op) => ROLES_TABLE_OP,
             DispatchTarget::Table(TableRoute::Admin) => ROLES_TABLE_ADMIN,
+            DispatchTarget::Table(TableRoute::PlatformOp | TableRoute::PlatformEnsure) => {
+                ROLES_PLATFORM_TABLE
+            }
             DispatchTarget::Agent(AgentRoute::Admin)
             | DispatchTarget::Objects(_)
             | DispatchTarget::State => &[],
         }
     }
 
-    const ALL_ROLES: [PeerRole; 11] = [
+    const ALL_ROLES: [PeerRole; 15] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
+        PeerRole::IdVault,
+        PeerRole::Autopilot,
         PeerRole::GatewayS3,
         PeerRole::GatewayNfs,
         PeerRole::GatewayTable,
         PeerRole::GatewayRegistry,
         PeerRole::GatewayWebdav,
+        PeerRole::GatewaySqs,
+        PeerRole::GatewayRdb,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
@@ -612,7 +658,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 28);
+        assert_eq!(ROUTE_TABLE.len(), 30);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -672,6 +718,8 @@ mod tests {
             opcode::TABLE_SPLIT,
             opcode::AGENT_TELEMETRY,
             opcode::TABLE_ADMIN,
+            opcode::PLATFORM_TABLE_OP,
+            opcode::PLATFORM_TABLE_ENSURE,
         ];
         assert_eq!(defined.len(), ROUTE_TABLE.len());
         for op in defined {
@@ -751,7 +799,7 @@ mod tests {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::Table => {
+                    RouteRbacPolicy::Table | RouteRbacPolicy::PlatformTable => {
                         let allowed = expected_roles_for_route(route);
                         if allowed.contains(&role) {
                             assert_eq!(
@@ -846,10 +894,12 @@ mod tests {
                 DispatchTarget::Catalog => MetricsRpcRoute::Catalog,
                 DispatchTarget::Agent(AgentRoute::ReadOnly) => MetricsRpcRoute::AgentRead,
                 DispatchTarget::Agent(AgentRoute::Admin) => MetricsRpcRoute::AgentAdmin,
-                DispatchTarget::Table(TableRoute::Op) => MetricsRpcRoute::Table,
-                DispatchTarget::Table(TableRoute::Admin | TableRoute::Split) => {
-                    MetricsRpcRoute::TableAdmin
+                DispatchTarget::Table(TableRoute::Op | TableRoute::PlatformOp) => {
+                    MetricsRpcRoute::Table
                 }
+                DispatchTarget::Table(
+                    TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
+                ) => MetricsRpcRoute::TableAdmin,
                 DispatchTarget::Control | DispatchTarget::Metadata | DispatchTarget::Blob(_) => {
                     MetricsRpcRoute::Other
                 }

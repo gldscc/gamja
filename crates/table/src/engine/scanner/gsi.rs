@@ -5,7 +5,8 @@ use super::{PageCollector, PreparedQuery, gsi_sk_bounds, lsi_sk_bounds};
 use crate::{
     engine::{
         projection::{
-            resolve_gsi_item_from_snap, resolve_lsi_item_from_snap, validate_key_against_schema,
+            resolve_gsi_item_from_snap_with_limit, resolve_lsi_item_from_snap_with_limit,
+            validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
     },
@@ -117,8 +118,14 @@ pub(super) fn execute_lsi_query(
                 pk: row_pk.clone(),
                 sk: Some(base_sk),
             };
-            let Some(item) =
-                resolve_lsi_item_from_snap(snap, slab, prepared.schema.id, &base_key, v)?
+            let Some(item) = resolve_lsi_item_from_snap_with_limit(
+                snap,
+                slab,
+                prepared.schema.id,
+                &base_key,
+                v,
+                prepared.schema.max_item_bytes(),
+            )?
             else {
                 return Ok(true);
             };
@@ -165,8 +172,14 @@ pub(super) fn execute_gsi_query(
                 return Ok(false);
             }
             let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
-            let Some(item) =
-                resolve_gsi_item_from_snap(snap, slab, &prepared.schema, gsi, &base_key, v)?
+            let Some(item) = resolve_gsi_item_from_snap_with_limit(
+                snap,
+                slab,
+                &prepared.schema,
+                gsi,
+                &base_key,
+                v,
+            )?
             else {
                 return Ok(true);
             };

@@ -51,18 +51,30 @@ impl Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        if self.requests != 0 {
-            self.owner
-                .dim_requests(self.class)
-                .release_committed(self.requests);
-        }
-        if self.bytes != 0 {
-            self.owner
-                .dim_bytes(self.class)
-                .release_committed(self.bytes);
-        }
-        if self.requests != 0 || self.bytes != 0 {
-            self.owner.notify_waiters();
+        if self.class == Class::Control {
+            let slot = &self.owner.classes[Class::Control as usize].0;
+            if self.requests != 0 {
+                slot.requests
+                    .fetch_sub(self.requests, std::sync::atomic::Ordering::Release);
+            }
+            if self.bytes != 0 {
+                slot.bytes
+                    .fetch_sub(self.bytes, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            if self.requests != 0 {
+                self.owner
+                    .dim_requests(self.class)
+                    .release_committed(self.requests);
+            }
+            if self.bytes != 0 {
+                self.owner
+                    .dim_bytes(self.class)
+                    .release_committed(self.bytes);
+            }
+            if self.requests != 0 || self.bytes != 0 {
+                self.owner.notify_waiters();
+            }
         }
         drop(self.held.take());
         if let Some(trace) = &self.trace {

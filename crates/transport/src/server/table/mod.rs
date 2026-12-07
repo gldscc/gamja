@@ -3,16 +3,19 @@
 
 mod admin;
 mod op;
+mod platform;
 mod split;
 
 use contracts::table::{
-    PartitionDirectoryPort, StreamConsumerPort, TableId, TablePort, TableSchema, VectorSearchPort,
+    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableId, TablePort,
+    TableSchema, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
 
 pub(super) use admin::admin;
 pub(super) use op::op;
+pub(super) use platform::{platform_ensure, platform_op};
 pub(super) use split::split;
 
 /// Partition-split and schema-sync maintenance callback port served under `/v1/table/split`.
@@ -70,6 +73,7 @@ pub struct TableServices {
     pub stream: Option<Arc<dyn StreamConsumerPort>>,
     pub directory: Option<Arc<dyn PartitionDirectoryPort>>,
     pub split: Option<Arc<dyn TableSplitPort>>,
+    pub platform_ensure: Option<Arc<dyn PlatformTableEnsurePort>>,
 }
 
 impl TableServices {
@@ -80,6 +84,7 @@ impl TableServices {
             stream: None,
             directory: None,
             split: None,
+            platform_ensure: None,
         }
     }
 
@@ -94,6 +99,7 @@ impl TableServices {
             stream: Some(stream),
             directory: None,
             split: None,
+            platform_ensure: None,
         }
     }
 
@@ -114,6 +120,11 @@ impl TableServices {
 
     pub fn with_split(mut self, split: Arc<dyn TableSplitPort>) -> Self {
         self.split = Some(split);
+        self
+    }
+
+    pub fn with_platform_ensure(mut self, ensure: Arc<dyn PlatformTableEnsurePort>) -> Self {
+        self.platform_ensure = Some(ensure);
         self
     }
 }
@@ -138,4 +149,15 @@ pub(super) fn require_stream(services: &TableServices) -> Result<&dyn StreamCons
     services.stream.as_deref().ok_or(Error::InvalidArgument(
         "CDC stream service is not mounted".into(),
     ))
+}
+
+pub(super) fn require_platform_ensure(
+    services: &TableServices,
+) -> Result<&dyn PlatformTableEnsurePort> {
+    services
+        .platform_ensure
+        .as_deref()
+        .ok_or(Error::InvalidArgument(
+            "platform table ensure service is not mounted".into(),
+        ))
 }

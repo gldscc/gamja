@@ -261,3 +261,18 @@ fn atomic_budget_high_concurrency_stress_and_reclaim_recovery() {
         (0, 0)
     );
 }
+
+#[test]
+fn control_class_reserves_headroom_when_general_budget_is_exhausted() {
+    let limits = Limits::default();
+    let budget = Budget::new(limits.clone()).unwrap();
+    let fill = budget.reserve(limits.memory_bytes, Class::General).unwrap();
+    assert!(budget.reserve(1, Class::General).is_err());
+
+    let ctrl = budget.reserve(16 * 1024 * 1024, Class::Control).unwrap();
+    assert_eq!(ctrl.bytes(), 16 * 1024 * 1024);
+    assert_eq!(budget.stats().used_bytes, limits.memory_bytes);
+    drop(ctrl);
+    drop(fill);
+    assert_eq!(budget.stats().used_bytes, 0);
+}

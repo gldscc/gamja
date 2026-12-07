@@ -115,7 +115,21 @@ pub(super) const CORE_AND_USER_REQUIREMENTS: &[RouteRule] = &[
         "autopilot:Reject",
         B::Wildcard,
     ),
-    // Admin branches, projections, autorag, and table hybrid search routes.
+    // Admin branches, platform tables, projections, autorag, and table hybrid search routes.
+    exact_r(
+        M::Get,
+        "/console/api/admin/platform-tables",
+        contracts::iam_actions::gamja::INSPECT_PLATFORM_TABLE,
+        B::FixedArn("arn:gamja:platform-table:::service/*"),
+    ),
+    rule(
+        M::Get,
+        P::Prefix("/console/api/admin/platform-tables/"),
+        C::Require {
+            action: contracts::iam_actions::gamja::INSPECT_PLATFORM_TABLE,
+            resource: B::PlatformTableSegment,
+        },
+    ),
     get_post("/console/api/admin/branches", "storage:BranchManage"),
     get_post("/console/api/admin/branches/diff", "storage:BranchManage"),
     post("/console/api/admin/branches/merge", "storage:BranchManage"),

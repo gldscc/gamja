@@ -4,7 +4,11 @@ use std::sync::Arc;
 
 use super::snapshot::{OverlayRawIter, OverlaySnapshot};
 use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
-use crate::{Result, budget::Lease, transaction::overlay_wal::OverlayWal};
+use crate::{
+    Result,
+    budget::{Class, Lease, io_budget_class},
+    transaction::overlay_wal::OverlayWal,
+};
 
 pub(super) struct FlushingEpoch {
     pub(super) runs: Vec<Arc<OverlayMap>>,
@@ -22,6 +26,7 @@ pub(super) struct DeltaOverlayState {
     /// Frozen older epoch currently being flushed to the CoW B+Tree by the background flusher.
     pub(super) flushing: Option<Arc<FlushingEpoch>>,
     pub(super) lease: Lease,
+    pub(super) control_lease: Lease,
     pub(super) wal: OverlayWal,
     #[cfg(test)]
     pub(super) fail_lease_resize_after: usize,
@@ -184,6 +189,29 @@ impl DeltaOverlayState {
         self.wal.checkpoint()
     }
 
+    pub(super) fn resize_lease_bytes(&mut self, bytes: usize) -> Result<()> {
+        let io_class = io_budget_class();
+        let held_general = self.lease.bytes();
+        let held_control = self.control_lease.bytes();
+        if bytes <= held_general {
+            self.control_lease.resize(0)?;
+            return self.lease.resize(bytes);
+        }
+        if io_class == Class::Control {
+            let general_target = bytes.saturating_sub(held_control);
+            if general_target <= held_general || self.lease.resize(general_target).is_ok() {
+                if general_target <= held_general {
+                    self.lease.resize(general_target)?;
+                }
+                return Ok(());
+            }
+            let needed_control = bytes.saturating_sub(self.lease.bytes());
+            return self.control_lease.resize(needed_control);
+        }
+        let target_general = bytes.saturating_sub(held_control);
+        self.lease.resize(target_general)
+    }
+
     pub(super) fn resize_post_mutation_lease(&mut self, bytes: usize) -> Result<()> {
         #[cfg(test)]
         if self.fail_lease_resize_after > 0 {
@@ -192,7 +220,7 @@ impl DeltaOverlayState {
                 return Err(crate::budget::exhausted());
             }
         }
-        self.lease.resize(bytes)
+        self.resize_lease_bytes(bytes)
     }
 
     /// Restore an aborted background flush epoch (for example when `Store::drain` closed admission

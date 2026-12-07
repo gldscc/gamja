@@ -167,7 +167,7 @@ impl Store {
                 .charged()
                 .checked_add(added)
                 .ok_or_else(crate::budget::exhausted)?;
-            let fits_lease = state.lease.resize(target).is_ok();
+            let fits_lease = state.resize_lease_bytes(target).is_ok();
             let threshold = self.overlay_flush_threshold_bytes();
             if fits_lease && target < threshold {
                 state.apply_in_memory_iter(recovered.iter().map(|(k, v)| match v {
@@ -435,7 +435,7 @@ impl Store {
             .charged()
             .checked_add(added_bytes)
             .ok_or_else(crate::budget::exhausted)?;
-        if state.lease.resize(target_peak).is_ok() {
+        if state.resize_lease_bytes(target_peak).is_ok() {
             return Ok(state);
         }
         if state.flushing.is_some() {
@@ -453,7 +453,7 @@ impl Store {
                 .charged()
                 .checked_add(added_bytes)
                 .ok_or_else(crate::budget::exhausted)?;
-            if state.lease.resize(refreshed_peak).is_ok() {
+            if state.resize_lease_bytes(refreshed_peak).is_ok() {
                 return Ok(state);
             }
         }
@@ -464,7 +464,7 @@ impl Store {
             .charged()
             .checked_add(added_bytes)
             .ok_or_else(crate::budget::exhausted)?;
-        state.lease.resize(needed)?;
+        state.resize_lease_bytes(needed)?;
         Ok(state)
     }
 
@@ -488,7 +488,7 @@ impl Store {
                 .charged()
                 .checked_add(added_bytes)
                 .ok_or_else(crate::budget::exhausted)?;
-            state.lease.resize(needed)?;
+            state.resize_lease_bytes(needed)?;
         }
 
         let wal_res = match &batch {
@@ -501,7 +501,7 @@ impl Store {
         };
         if let Err(error) = wal_res {
             let charged = state.charged();
-            let _ = state.lease.resize(charged);
+            let _ = state.resize_lease_bytes(charged);
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
             if must_fence(&error, WritePhase::Staged) {

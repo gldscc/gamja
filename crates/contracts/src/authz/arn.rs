@@ -181,6 +181,23 @@ fn validate_resource_by_service(service: &str, namespace: &str, resource: &str) 
                 return Err(Error::InvalidArgument("invalid WebDAV ARN".into()));
             }
         }
+        "platform-table" => {
+            let Some(tail) = resource.strip_prefix("service/") else {
+                return Err(Error::InvalidArgument(
+                    "PlatformTable ARN requires service/<service>/<table>".into(),
+                ));
+            };
+            let Some((svc, tbl)) = tail.split_once('/') else {
+                return Err(Error::InvalidArgument(
+                    "PlatformTable ARN requires service/<service>/<table>".into(),
+                ));
+            };
+            if svc.is_empty() || tbl.is_empty() || has_unsafe_path_segments(tail) {
+                return Err(Error::InvalidArgument(
+                    "invalid PlatformTable ARN resource".into(),
+                ));
+            }
+        }
         _ => {
             if resource.split('/').any(|seg| seg == "..") {
                 return Err(Error::InvalidArgument(

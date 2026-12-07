@@ -143,12 +143,22 @@ impl TableControlPlane for LiveTableBackend {
         &self,
         table_name: &str,
     ) -> std::result::Result<DescribeTableReply, DynamoError> {
+        if contracts::table::is_platform_table_name(table_name) {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
         let ctrl = self.controller.as_ref().ok_or_else(|| {
             DynamoError::validation("DescribeTable requires gamja-controller connection")
         })?;
         let reply = ctrl
             .describe_table(&DescribeTableRequest::by_name(table_name))
             .map_err(DynamoErrorMapper::from_model_error)?;
+        if reply.schema.is_platform_managed() {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
         let _ = self.pooled.put_cached_directory(reply.directory.clone());
         Ok(reply)
@@ -161,11 +171,21 @@ impl TableControlPlane for LiveTableBackend {
         let ctrl = self.controller.as_ref().ok_or_else(|| {
             DynamoError::validation("ListTables requires gamja-controller connection")
         })?;
-        ctrl.list_tables(req)
-            .map_err(DynamoErrorMapper::from_model_error)
+        let mut scoped = req.clone();
+        scoped.scope = transport::ListTablesScope::UserOnly;
+        let mut reply = ctrl
+            .list_tables(&scoped)
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        reply.tables.retain(|s| !s.is_platform_managed());
+        Ok(reply)
     }
 
     fn delete_table(&self, table_name: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
+        if contracts::table::is_platform_table_name(table_name) {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
         let ctrl = self.controller.as_ref().ok_or_else(|| {
             DynamoError::validation("DeleteTable requires gamja-controller connection")
         })?;
@@ -183,11 +203,23 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_name: &str,
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+        if contracts::table::is_platform_table_name(table_name) {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        self.pooled
+        let schema = self
+            .pooled
             .schema_by_name(&parsed)
-            .map_err(DynamoErrorMapper::from_model_error)
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        if schema.is_platform_managed() {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
+        Ok(schema)
     }
 
     fn resolve_schema_by_id(

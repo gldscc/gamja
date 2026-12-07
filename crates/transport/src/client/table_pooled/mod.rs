@@ -21,8 +21,10 @@ use crate::{
 use contracts::{
     controller::DiscoverRequest,
     table::{
-        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        TableId, TableName, TableSchema, is_partition_moved_error,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, Item, MAX_ITEM_BYTES,
+        MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PlatformTableEnsurePort, TableId, TableName, TableSchema,
+        is_partition_moved_error,
     },
 };
 use model::{Error, Result};
@@ -38,11 +40,20 @@ pub struct PooledTableClient {
     controller: Option<ControllerClient>,
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
     cache: Arc<TableDirectoryCache>,
+    is_platform: bool,
 }
 
 impl PooledTableClient {
     pub(crate) fn new(pool: AgentPool, controller: Option<ControllerClient>) -> Self {
         Self::with_capacity(pool, controller, DEFAULT_LRU_CAP)
+    }
+
+    /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] bound exclusively
+    /// to `/v1/platform-table/{rpc,ensure}` with `16 MiB` item limit.
+    pub fn for_platform(pool: AgentPool, controller: Option<ControllerClient>) -> Self {
+        let mut client = Self::with_capacity(pool, controller, DEFAULT_LRU_CAP);
+        client.is_platform = true;
+        client
     }
 
     pub fn with_capacity(
@@ -56,6 +67,33 @@ impl PooledTableClient {
             controller,
             directory_fetcher: None,
             cache: Arc::new(TableDirectoryCache::new(cap)),
+            is_platform: false,
+        }
+    }
+
+    pub const fn is_platform(&self) -> bool {
+        self.is_platform
+    }
+
+    pub(super) const fn max_item_bytes(&self) -> usize {
+        if self.is_platform {
+            MAX_PLATFORM_ITEM_BYTES
+        } else {
+            MAX_ITEM_BYTES
+        }
+    }
+
+    /// Idempotently provision platform-managed tables (`_gamja.<service>.<table>`) via
+    /// `gamja-controller` (`cluster` mode) or `gamja-agent` `/v1/platform-table/ensure` (`direct`).
+    pub fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        req.validate()?;
+        if let Some(ctrl) = &self.controller {
+            ctrl.ensure_platform_tables(req)
+        } else {
+            self.primary_client()?.ensure_platform_tables(req)
         }
     }
 
@@ -240,7 +278,12 @@ impl PooledTableClient {
     }
 
     fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {
-        Ok(Arc::new(self.pool.table_client_at(addr)?))
+        let client = if self.is_platform {
+            self.pool.platform_table_client_at(addr)?
+        } else {
+            self.pool.table_client_at(addr)?
+        };
+        Ok(Arc::new(client))
     }
 
     fn client_for_range_with_addr(

@@ -182,7 +182,7 @@ impl Writer<'_> {
     }
 
     fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {
-        r.validate()?;
+        r.validate_with_limit(self.max_item_bytes)?;
         self.u8(0);
         self.u64(r.table_id.0);
         self.write_item(&r.item)?;
@@ -202,7 +202,7 @@ impl Writer<'_> {
     }
 
     fn write_update_item(&mut self, r: &UpdateItemReq) -> Result<()> {
-        r.validate()?;
+        r.validate_with_limit(self.max_item_bytes)?;
         self.u8(2);
         self.u64(r.table_id.0);
         self.write_key(&r.key)?;
@@ -273,20 +273,20 @@ impl Writer<'_> {
     }
 
     fn write_batch_write(&mut self, r: &BatchWriteReq) -> Result<()> {
-        r.validate()?;
+        r.validate_with_limit(self.max_item_bytes)?;
         self.u8(7);
         self.write_batch_write_tables(&r.tables)
     }
 
     fn write_transact_write(&mut self, r: &TransactWriteReq) -> Result<()> {
-        r.validate()?;
+        r.validate_with_limit(self.max_item_bytes)?;
         self.u8(8);
         self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
         self.vec(&r.items, Self::write_tx_action)
     }
 
     fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {
-        r.validate()?;
+        r.validate_with_limit(self.max_item_bytes)?;
         self.u8(9);
         self.buf.extend_from_slice(&r.tx_id.0);
         self.u64(r.partition_id.0);

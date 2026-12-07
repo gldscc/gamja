@@ -4,7 +4,7 @@
 use crate::{
     engine::{
         projection::{
-            ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx,
+            ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx_with_limit,
             validate_key_against_schema,
         },
         write_tx::TableWriteTx,
@@ -41,9 +41,12 @@ pub(super) fn validate_action_preconditions(
     key: &TableKey,
     old_item: Option<&Item>,
 ) -> Result<()> {
+    let max_item_bytes = schema.max_item_bytes();
     match action {
         TransactWriteAction::ConditionCheck { condition, .. } => {
-            if !CompiledCondition::compile(condition)?.eval_opt(old_item)? {
+            if !CompiledCondition::compile_with_limit(condition, max_item_bytes)?
+                .eval_opt(old_item)?
+            {
                 return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
             }
         }
@@ -51,7 +54,7 @@ pub(super) fn validate_action_preconditions(
             item, condition, ..
         } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item)?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
             }
@@ -73,20 +76,21 @@ pub(super) fn validate_action_preconditions(
             update, condition, ..
         } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item)?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
             }
-            let _ = CompiledUpdate::compile(update)?.apply(
+            let _ = CompiledUpdate::compile_with_limit(update, max_item_bytes)?.apply_with_limit(
                 old_item,
                 key,
                 &schema.key_schema,
                 ReturnValues::None,
+                max_item_bytes,
             )?;
         }
         TransactWriteAction::Delete { condition, .. } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item)?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxDelete).into());
             }
@@ -102,16 +106,19 @@ pub(super) fn apply_transact_action_tx(
     action: &TransactWriteAction,
     now_ms: u64,
 ) -> Result<()> {
+    let max_item_bytes = schema.max_item_bytes();
     let key = extract_action_key(action, schema)?;
     enforce_split_range_tx(tx, schema.id, &key.pk)?;
-    let existing = load_row_tx(tx, schema.id, &key)?;
+    let existing = load_row_tx_with_limit(tx, schema.id, &key, max_item_bytes)?;
     let (old_item, old_bytes) = match existing {
         Some((doc, len)) => (Some(doc), len),
         None => (None, 0),
     };
     match action {
         TransactWriteAction::ConditionCheck { condition, .. } => {
-            if !CompiledCondition::compile(condition)?.eval_opt(old_item.as_ref())? {
+            if !CompiledCondition::compile_with_limit(condition, max_item_bytes)?
+                .eval_opt(old_item.as_ref())?
+            {
                 return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
             }
             Ok(())
@@ -120,7 +127,8 @@ pub(super) fn apply_transact_action_tx(
             item, condition, ..
         } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
+                    .eval_opt(old_item.as_ref())?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
             }
@@ -142,16 +150,19 @@ pub(super) fn apply_transact_action_tx(
             update, condition, ..
         } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
+                    .eval_opt(old_item.as_ref())?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
             }
-            let (new_item, _) = CompiledUpdate::compile(update)?.apply(
-                old_item.as_ref(),
-                &key,
-                &schema.key_schema,
-                ReturnValues::None,
-            )?;
+            let (new_item, _) = CompiledUpdate::compile_with_limit(update, max_item_bytes)?
+                .apply_with_limit(
+                    old_item.as_ref(),
+                    &key,
+                    &schema.key_schema,
+                    ReturnValues::None,
+                    max_item_bytes,
+                )?;
             apply_item_transition(
                 tx,
                 ItemTransition {
@@ -168,7 +179,8 @@ pub(super) fn apply_transact_action_tx(
         }
         TransactWriteAction::Delete { condition, .. } => {
             if let Some(c) = condition
-                && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
+                && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
+                    .eval_opt(old_item.as_ref())?
             {
                 return Err(TableConflict::Condition(ConditionCheck::TxDelete).into());
             }

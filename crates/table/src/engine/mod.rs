@@ -1,5 +1,6 @@
 //! Embedded `volume::Store` table + hybrid vector storage engine.
 
+mod batch;
 pub mod branch;
 pub mod branch_search;
 pub(crate) mod branch_view;
@@ -160,6 +161,20 @@ impl TableEngine {
     /// Returns a handle to the underlying `volume::Store`.
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// Runs `f` under `model::io::Class::Control` whenever `schema` is `PlatformManaged`.
+    #[inline]
+    pub(crate) fn with_table_io_class<T>(
+        &self,
+        schema: &contracts::table::TableSchema,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        if schema.is_platform_managed() {
+            model::io::with_class(model::io::Class::Control, f)
+        } else {
+            f()
+        }
     }
 
     pub(crate) fn lock_write_shard(
@@ -576,6 +591,80 @@ mod tests {
             ),
             (401, 241, 80)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn platform_table_spills_items_over_400kib_to_slab_multi_and_rejects_oversize_user_items()
+    -> Result<()> {
+        let (_dir, store) = crate::test_support::temp_store("plat-slab", 64 << 20)?;
+        let slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
+        let engine = TableEngine::new(store.clone()).with_slab_port(slab);
+
+        let user_tid = TableId(501);
+        let user_schema = simple_schema(user_tid, "tenant_orders", "pk", false);
+        engine.create_table(&user_schema)?;
+
+        let plat_tid = TableId(502);
+        let mut plat_schema = simple_schema(plat_tid, "_gamja.idp.sessions", "pk", false);
+        plat_schema.ownership = contracts::table::TableOwnership::PlatformManaged {
+            service: contracts::table::PlatformService::Idp,
+        };
+        engine.create_table(&plat_schema)?;
+
+        // User table rejects > 400 KiB items.
+        let oversize_user = BTreeMap::from([
+            ("pk".into(), AttributeValue::S("u1".into())),
+            ("blob".into(), AttributeValue::B(vec![0x11; 410 * 1024])),
+        ]);
+        assert!(matches!(
+            put(&engine, user_tid, oversize_user),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // PlatformManaged table accepts > 400 KiB items up to 16 MiB, spilling via ROW_TAG_SLAB_MULTI.
+        let large_bytes = vec![0x5a; 1_200 * 1024];
+        let plat_item = BTreeMap::from([
+            ("pk".into(), AttributeValue::S("sess-large".into())),
+            ("payload".into(), AttributeValue::B(large_bytes)),
+        ]);
+        put(&engine, plat_tid, plat_item.clone())?;
+
+        let row_k = crate::keys::row_key(plat_tid, &tkey("sess-large", None))?;
+        let raw_row = store
+            .snapshot()?
+            .get(&row_k)?
+            .expect("persisted platform row");
+        assert_eq!(raw_row[0], crate::engine::codec::ROW_TAG_SLAB_MULTI);
+
+        let loaded = get(&engine, plat_tid, tkey("sess-large", None), true)?;
+        assert_eq!(loaded.as_ref(), Some(&plat_item));
+
+        // PlatformManaged near-16 MiB item also succeeds and > 16 MiB fails closed.
+        let near_16m = BTreeMap::from([
+            ("pk".into(), AttributeValue::S("sess-15m".into())),
+            (
+                "payload".into(),
+                AttributeValue::B(vec![0x7c; 15 * 1024 * 1024]),
+            ),
+        ]);
+        put(&engine, plat_tid, near_16m.clone())?;
+        assert_eq!(
+            get(&engine, plat_tid, tkey("sess-15m", None), true)?.as_ref(),
+            Some(&near_16m)
+        );
+
+        let over_16m = BTreeMap::from([
+            ("pk".into(), AttributeValue::S("sess-over16m".into())),
+            (
+                "payload".into(),
+                AttributeValue::B(vec![0x99; contracts::table::MAX_PLATFORM_ITEM_BYTES + 1024]),
+            ),
+        ]);
+        assert!(matches!(
+            put(&engine, plat_tid, over_16m),
+            Err(Error::InvalidArgument(_))
+        ));
         Ok(())
     }
 }

@@ -2026,6 +2026,30 @@ paths:
       responses:
         '200':
           description: Deletion confirmation
+  /console/api/admin/platform-tables:
+    get:
+      tags: [Admin Data Management]
+      summary: List `_gamja.<service>.<table>` platform-managed tables (`gamja:InspectPlatformTable`)
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Platform table list (`{ "tables": [...] }`)'
+  /console/api/admin/platform-tables/{name}:
+    get:
+      tags: [Admin Data Management]
+      summary: Inspect a single `_gamja.<service>.<table>` platform-managed table (`gamja:InspectPlatformTable`)
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Platform table overview & metrics
   /console/api/tables/{table}/hybrid-search:
     post:
       tags: [Admin Data Management]

@@ -6,25 +6,34 @@ use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MAX_WIRE_FRAME_BYTES,
+    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+    HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-    PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
-    TableMetricsSnapshot, TableName, TablePort, TableRpcRequest, TableRpcResponse, TableSchema,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-    VectorQueryResp, VectorSearchPort, decode_rpc_response, encode_rpc_request,
+    PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq,
+    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
+    StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableRpcRequest,
+    TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
+    encode_ensure_platform_tables_request, encode_platform_rpc_request, encode_rpc_request,
 };
 use model::{Error, Result};
 
-/// Synchronous binary client for `:7000` `/v1/table/{op,admin,split}` endpoints.
+/// Synchronous binary client for `:7000` `/v1/table/{op,admin,split}` and
+/// `/v1/platform-table/{rpc,ensure}` endpoints.
 #[derive(Clone)]
 pub struct TableClient {
     connection: Connection,
+    is_platform: bool,
 }
 
 impl TableClient {
     pub fn with_config(config: ClientConfig) -> Result<Self> {
         Self::with_tls_config(config, None)
+    }
+
+    pub fn platform_with_config(config: ClientConfig) -> Result<Self> {
+        Ok(Self::with_config(config)?.with_platform())
     }
 
     pub(crate) fn with_tls_config(
@@ -35,7 +44,17 @@ impl TableClient {
     }
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            is_platform: false,
+        }
+    }
+
+    /// Route `TablePort` / `PartitionDirectoryPort` calls exclusively through `QosTier::P0`
+    /// `/v1/platform-table/rpc` with `16 MiB` item framing.
+    pub fn with_platform(mut self) -> Self {
+        self.is_platform = true;
+        self
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
@@ -44,7 +63,17 @@ impl TableClient {
     }
 
     fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
-        self.call_table_rpc(table_wire::PATH_OP, req)
+        if self.is_platform {
+            let payload = encode_platform_rpc_request(req)?;
+            let raw = self.connection.raw_binary(
+                table_wire::PATH_PLATFORM_RPC,
+                payload,
+                MAX_PLATFORM_WIRE_FRAME_BYTES,
+            )?;
+            decode_platform_rpc_response(&raw)
+        } else {
+            self.call_table_rpc(table_wire::PATH_OP, req)
+        }
     }
 
     fn call_admin(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
@@ -219,14 +248,14 @@ impl StreamConsumerPort for TableClient {
 impl PartitionDirectoryPort for TableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         match self.call_op(&TableRpcRequest::GetTableSchema(table_id))? {
-            TableRpcResponse::TableSchema(s) => Ok(s),
+            TableRpcResponse::TableSchema(s) => Ok(*s),
             _ => Err(unexpected_resp()),
         }
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         match self.call_op(&TableRpcRequest::GetTableSchemaByName(name.clone()))? {
-            TableRpcResponse::TableSchema(s) => Ok(s),
+            TableRpcResponse::TableSchema(s) => Ok(*s),
             _ => Err(unexpected_resp()),
         }
     }
@@ -361,5 +390,21 @@ impl TableSplitPort for TableClient {
             table_wire::TableSplitResponse::Ack => Ok(()),
             _ => Err(unexpected_resp()),
         }
+    }
+}
+
+impl PlatformTableEnsurePort for TableClient {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        req.validate()?;
+        let payload = encode_ensure_platform_tables_request(req)?;
+        let raw = self.connection.raw_binary(
+            table_wire::PATH_PLATFORM_ENSURE,
+            payload,
+            MAX_PLATFORM_WIRE_FRAME_BYTES,
+        )?;
+        decode_ensure_platform_tables_reply(&raw)
     }
 }

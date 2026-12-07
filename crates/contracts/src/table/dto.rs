@@ -4,7 +4,7 @@ use super::{
     expr::{
         ConditionExpr, FilterExpr, UpdateExpr, validate_attr_names_map, validate_projection_opt,
     },
-    item::{AttributeValue, Item, TableKey, validate_item},
+    item::{AttributeValue, Item, MAX_ITEM_BYTES, TableKey, validate_item_with_limit},
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
 use crate::serde_defaults::default_true;
@@ -169,12 +169,16 @@ pub struct BatchWriteReq {
 
 impl BatchWriteReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         let mut total = 0usize;
         for entry in &self.tables {
             entry.table_id.validate()?;
             for op in &entry.ops {
                 match op {
-                    BatchWriteOp::Put(item) => validate_item(item)?,
+                    BatchWriteOp::Put(item) => validate_item_with_limit(item, max_item_bytes)?,
                     BatchWriteOp::Delete(key) => key.validate()?,
                 }
             }
@@ -237,6 +241,10 @@ impl TransactWriteAction {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         match self {
             Self::ConditionCheck {
                 table_id,
@@ -245,7 +253,7 @@ impl TransactWriteAction {
             } => {
                 table_id.validate()?;
                 key.validate()?;
-                condition.validate()
+                condition.validate_with_limit(max_item_bytes)
             }
             Self::Put {
                 table_id,
@@ -253,9 +261,9 @@ impl TransactWriteAction {
                 condition,
             } => {
                 table_id.validate()?;
-                validate_item(item)?;
+                validate_item_with_limit(item, max_item_bytes)?;
                 if let Some(cond) = condition {
-                    cond.validate()?;
+                    cond.validate_with_limit(max_item_bytes)?;
                 }
                 Ok(())
             }
@@ -267,9 +275,9 @@ impl TransactWriteAction {
             } => {
                 table_id.validate()?;
                 key.validate()?;
-                update.validate()?;
+                update.validate_with_limit(max_item_bytes)?;
                 if let Some(cond) = condition {
-                    cond.validate()?;
+                    cond.validate_with_limit(max_item_bytes)?;
                 }
                 Ok(())
             }
@@ -281,7 +289,7 @@ impl TransactWriteAction {
                 table_id.validate()?;
                 key.validate()?;
                 if let Some(cond) = condition {
-                    cond.validate()?;
+                    cond.validate_with_limit(max_item_bytes)?;
                 }
                 Ok(())
             }
@@ -297,6 +305,10 @@ pub struct TransactWriteReq {
 
 impl TransactWriteReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         if let Some(token) = &self.client_request_token
             && (token.is_empty() || token.len() > MAX_REQ_TOKEN_BYTES)
         {
@@ -310,7 +322,7 @@ impl TransactWriteReq {
             ));
         }
         for action in &self.items {
-            action.validate()?;
+            action.validate_with_limit(max_item_bytes)?;
         }
         Ok(())
     }
@@ -330,9 +342,13 @@ pub struct PrepareTransactReq {
 
 impl PrepareTransactReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_limit(MAX_ITEM_BYTES)
+    }
+
+    pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
         self.tx_id.validate()?;
         self.partition_id.validate()?;
-        self.action.validate()
+        self.action.validate_with_limit(max_item_bytes)
     }
 }
 
