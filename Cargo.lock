@@ -884,6 +884,7 @@ dependencies = [
 name = "gamja"
 version = "0.1.0"
 dependencies = [
+ "auth",
  "base64 0.22.1",
  "contracts",
  "ed25519-dalek",
@@ -902,6 +903,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "transport",
  "volume",

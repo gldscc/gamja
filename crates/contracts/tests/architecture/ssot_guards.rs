@@ -4847,3 +4847,189 @@ fn wave13b_smuggling_vault_http_guards() {
         1
     );
 }
+
+const WAVE13C_PURGED_PATHS: &[&str] = &["apps/cli/src/branch/http.rs"];
+
+const WAVE13C_GLOBAL_RUST_FORBIDDEN_TOKENS: &[&str] = &[
+    "CliSessionClient",
+    "CliSessionClientBuilder",
+    "\"GAMJA_CONSOLE\"",
+    "GAMJA_CONSOLE_USER",
+    "GAMJA_CONSOLE_COOKIE",
+    "GAMJA_CONSOLE_CSRF",
+];
+
+const WAVE13C_CLI_ALL_FORBIDDEN_TOKENS: &[&str] = &[
+    "ConsoleSession",
+    "GAMJA_CONSOLE_PASSWORD",
+    "/console/api/login",
+    "/console/api/admin/branches",
+    "/console/api/user/branches",
+    "/console/api/admin/projections",
+    "/console/api/user/projections",
+    "/console/api/admin/autorag",
+    "/console/api/user/autorag",
+    "/console/api/admin/shield",
+    "/console/api/hooks/test",
+    "/console/api/autopilot/ask",
+];
+
+const WAVE13C_CLI_SRC_FORBIDDEN_TOKENS: &[&str] = &["\"--console\"", "\"--console-url\""];
+
+const WAVE13C_DEPLOY_FORBIDDEN_TOKENS: &[&str] = &["/var/spool/gamja/", "spoolSizeLimit"];
+
+const WAVE13C_CONFIGMAP_FORBIDDEN_TOKENS: &[&str] = &[
+    "work_directory",
+    "multipart_dir",
+    "service_account",
+    "embedded_sts",
+    "/var/spool/gamja/",
+];
+
+fn scan_wave13c_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let is_cli_src = rel.starts_with("apps/cli/src/");
+    let is_cli_scope = is_cli_src || rel == "apps/cli/tests/integration.rs";
+    for (line_no, code) in cleaned {
+        for token in WAVE13C_GLOBAL_RUST_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 13C purged CLI console/session token `{token}`"
+                ));
+            }
+        }
+        if is_cli_scope {
+            for token in WAVE13C_CLI_ALL_FORBIDDEN_TOKENS {
+                if code.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 13C Console Web-UI scraping token `{token}` in CLI (use cluster mTLS or gamja-id IAM)"
+                    ));
+                }
+            }
+        }
+        if is_cli_src {
+            for token in WAVE13C_CLI_SRC_FORBIDDEN_TOKENS {
+                if code.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 13C purged CLI flag `{token}` in apps/cli/src"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave13c_deploy_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_configmap = rel == "deploy/helm/templates/configmap.yaml";
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE13C_DEPLOY_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 13C purged spool token `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+        if is_configmap {
+            for token in WAVE13C_CONFIGMAP_FORBIDDEN_TOKENS {
+                if line.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{}: forbidden Wave 13C legacy spool/embedded-STS key `{token}` in Helm configmap",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave13c_cli_mtls_guards() {
+    let root = workspace_root();
+    for removed in WAVE13C_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 13C Console HTTP CLI helper must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13c_rust_source(&rel, &content));
+    }
+
+    let mut deploy_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    for (rel, path) in &deploy_files {
+        // `deploy/helm/tests/check.py` explicitly verifies schema rejection of purged `spoolSizeLimit`.
+        if rel == "deploy/helm/tests/check.py" {
+            continue;
+        }
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave13c_deploy_text(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13C pure mTLS CLI & deploy spool/STS SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches synthetic regressions across Rust and deploy files and ignores comments.
+    let bad_cli = r#"
+        // CliSessionClient ConsoleSession GAMJA_CONSOLE /console/api/login "--console"
+        struct Bad(CliSessionClient, ConsoleSession);
+        fn bad() {
+            let _ = ("GAMJA_CONSOLE", "GAMJA_CONSOLE_USER", "/console/api/login", "--console");
+        }
+    "#;
+    assert_eq!(
+        scan_wave13c_rust_source("apps/cli/src/http_client.rs", bad_cli).len(),
+        6
+    );
+    // `crates/auth` owns real server-side `ConsoleSession` (not CLI), so it must remain allowed there.
+    assert_eq!(
+        scan_wave13c_rust_source(
+            "crates/auth/src/session/mod.rs",
+            "pub struct ConsoleSession {}"
+        )
+        .len(),
+        0
+    );
+    let bad_deploy = "spoolSizeLimit: 20Gi\nmountPath: /var/spool/gamja/registry\n";
+    assert_eq!(
+        scan_wave13c_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        2
+    );
+    let bad_cm = "work_directory = \"/var/spool/gamja/registry\"\nembedded_sts = true\nservice_account = \"sa\"\n";
+    assert_eq!(
+        scan_wave13c_deploy_text("deploy/helm/templates/configmap.yaml", bad_cm).len(),
+        5
+    );
+}

@@ -1,8 +1,6 @@
 //! Argument parsing and policy ID validation for `gamja rag ...`.
 
-use crate::{
-    ArgCursor, branch::http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
-};
+use crate::{ArgCursor, output::OutputFormat, text};
 use contracts::auto_rag::{
     CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
     EmbedEndpointConfig, validate_policy_id,
@@ -18,11 +16,9 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
 
-Target Flags (Console HTTP):
-  --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
-  --user-space                   Use /console/api/user/autorag instead of /console/api/admin/autorag
-  --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
+Target Flags (Cluster mTLS):
+  --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
+  --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
 
 pub(super) enum RagAction {
     Create(Box<CreateAutoRagPolicyReq>),
@@ -32,13 +28,11 @@ pub(super) enum RagAction {
 }
 
 pub(super) struct ParsedRagCommand {
-    pub(super) backend: BackendFlags,
     pub(super) format: OutputFormat,
     pub(super) action: RagAction,
 }
 
 pub(super) fn parse_args(
-    conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
 ) -> Result<Option<ParsedRagCommand>> {
@@ -72,29 +66,25 @@ pub(super) fn parse_args(
     }
     let effective_fmt = if top_json { OutputFormat::Json } else { format };
     let cmd = match sub_str {
-        "create" => parse_create(conn, &rest, effective_fmt)?,
-        "list" => parse_list(conn, &rest, effective_fmt)?,
-        "status" => parse_id_command(conn, &rest, effective_fmt, true)?,
-        "delete" => parse_id_command(conn, &rest, effective_fmt, false)?,
+        "create" => parse_create(&rest, effective_fmt)?,
+        "list" => parse_list(&rest, effective_fmt)?,
+        "status" => parse_id_command(&rest, effective_fmt, true)?,
+        "delete" => parse_id_command(&rest, effective_fmt, false)?,
         _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
     };
     Ok(Some(cmd))
 }
 
-fn effective_format(bf: &BackendFlags, default_fmt: OutputFormat) -> OutputFormat {
-    if bf.json_flag {
+fn effective_format(json_flag: bool, default_fmt: OutputFormat) -> OutputFormat {
+    if json_flag {
         OutputFormat::Json
     } else {
         default_fmt
     }
 }
 
-fn parse_create(
-    conn: &ConnectionFlags,
-    args: &[OsString],
-    format: OutputFormat,
-) -> Result<ParsedRagCommand> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    let mut json_flag = false;
     let mut id_raw: Option<String> = None;
     let mut bucket_raw: Option<String> = None;
     let mut table_raw: Option<String> = None;
@@ -112,15 +102,13 @@ fn parse_create(
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--id" => id_raw = Some(cursor.next_string("--id requires a policy id")?),
             "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
             "--table" => table_raw = Some(cursor.next_string("--table requires a table name")?),
             "--prefix" => {
-                prefix_filter = cursor.next_string("--prefix requires an object prefix")?
+                prefix_filter = cursor.next_string("--prefix requires an object prefix")?;
             }
             "--chunk-tokens" => {
                 chunk_tokens = cursor.next_num("--chunk-tokens requires a token count")?;
@@ -200,56 +188,43 @@ fn parse_create(
     };
     req.validate()?;
 
-    let format = effective_format(&bf, format);
     Ok(ParsedRagCommand {
-        backend: bf,
-        format,
+        format: effective_format(json_flag, format),
         action: RagAction::Create(Box::new(req)),
     })
 }
 
-fn parse_list(
-    conn: &ConnectionFlags,
-    args: &[OsString],
-    format: OutputFormat,
-) -> Result<ParsedRagCommand> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+fn parse_list(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    let mut json_flag = false;
     let mut bucket: Option<String> = None;
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--bucket" => bucket = Some(cursor.next_string("--bucket requires a bucket name")?),
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
     }
 
-    let format = effective_format(&bf, format);
     Ok(ParsedRagCommand {
-        backend: bf,
-        format,
+        format: effective_format(json_flag, format),
         action: RagAction::List { bucket },
     })
 }
 
 fn parse_id_command(
-    conn: &ConnectionFlags,
     args: &[OsString],
     format: OutputFormat,
     is_status: bool,
 ) -> Result<ParsedRagCommand> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut id_raw: Option<String> = None;
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--id" => id_raw = Some(cursor.next_string("--id requires a policy id")?),
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
@@ -266,15 +241,13 @@ fn parse_id_command(
     let policy_id = id_raw.ok_or(Error::InvalidArgument(missing_err.into()))?;
     validate_policy_id(&policy_id)?;
 
-    let format = effective_format(&bf, format);
     let action = if is_status {
         RagAction::Status { policy_id }
     } else {
         RagAction::Delete { policy_id }
     };
     Ok(ParsedRagCommand {
-        backend: bf,
-        format,
+        format: effective_format(json_flag, format),
         action,
     })
 }

@@ -3,7 +3,10 @@
 use crate::{TableGatewayConfig, error::DynamoErrorCode, test_support::format_amz_date};
 use auth::{
     Authority, Config,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    identity::{Identity, IdentityProvider},
     sigv4::{SigV4Credentials, sha256_hex, sign_v4 as auth_sign_v4},
+    sts::VerifiedWebIdentityInput,
 };
 use contracts::{
     security_shield::QuarantinedPrincipal,
@@ -140,73 +143,88 @@ async fn ddb(addr: SocketAddr, op: &str, c: &Creds, body: &Value) -> (u16, Value
 }
 
 #[tokio::test]
-async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Result<()> {
+async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_requests() -> Result<()> {
     let mem_tables = Arc::new(MemTable::new());
     let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
 
-    // Pre-seed a managed Service Account in the shared `_gamja.auth.sessions` table.
+    // Seed pure role-only IAM policy + role and issue `ASIA...` STS session credentials
+    // via `Authority::issue_verified_web_identity` (matching `gamja-id` `:8084 /sts`).
     let mut seed_cfg = Config::new("http://127.0.0.1:8080")?;
     seed_cfg.network.allow_insecure_loopback = true;
-    seed_cfg.providers.bootstrap_admin_password =
-        Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
     let seed_auth = Authority::new(platform, seed_cfg).await?;
-    let seed_srv = Arc::clone(&seed_auth)
-        .serve("127.0.0.1:0".parse().unwrap())
+    let actor = ActorAuthority::root();
+    seed_auth.authz_store().upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: Some("Root".into()),
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    seed_auth.authz_store().upsert_policy(
+        &actor,
+        UpsertPolicyInput {
+            namespace: "root".into(),
+            name: "tbl-rw".into(),
+            description: None,
+            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:GetItem"],"Resource":"*"}]}"#.into(),
+        },
+    )?;
+    seed_auth.authz_store().upsert_role(
+        &actor,
+        UpsertRoleInput {
+            namespace: "root".into(),
+            name: "tbl-workload".into(),
+            description: None,
+            trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+            attached_policies: vec!["root/tbl-rw".into()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    let issued = seed_auth
+        .issue_verified_web_identity(VerifiedWebIdentityInput {
+            identity: Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: "https://idp.gamja.test".into(),
+                subject: "workload-tbl-1".into(),
+                display_name: Some("workload-tbl-1".into()),
+                email: None,
+                groups: Vec::new(),
+                roles: Vec::new(),
+                claims: BTreeMap::new(),
+                aud: vec!["gamja-sts".into()],
+                tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                source_identity: None,
+            },
+            token_exp: now_secs() + 3600,
+            email_verified: Some(true),
+            role_arn: "arn:gamja:iam::root:role/tbl-workload",
+            session_name: "tbl-quarantine-session",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
         .await?;
-    let seed_addr = seed_srv.local_addr();
-    let org = "http://127.0.0.1:8080";
-    let (st, hdrs, lbody) = http(
-        seed_addr,
-        "POST",
-        "/auth/local/login",
-        &[("Content-Type", "application/json"), ("Origin", org)],
-        json!({"username":"admin","password":"GwTable-Admin-Pass-1234!"})
-            .to_string()
-            .as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let ck = hdrs
-        .iter()
-        .find(|(k, _)| k == "set-cookie")
-        .unwrap()
-        .1
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let csrf = serde_json::from_str::<Value>(&lbody).unwrap()["csrf_token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let sa_req = json!({
-        "name": "tbl-quarantine-sa",
-        "description": "quarantine sync e2e",
-        "policy_json": r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:GetItem"],"Resource":"*"}]}"#
-    })
-    .to_string();
-    let (st, _, r) = http(
-        seed_addr,
-        "POST",
-        "/auth/v1/static-keys",
-        &[
-            ("Content-Type", "application/json"),
-            ("Cookie", &ck),
-            ("Origin", org),
-            ("X-CSRF-Token", &csrf),
-        ],
-        sa_req.as_bytes(),
-    )
-    .await;
-    assert_eq!(st, 201);
-    let v: Value = serde_json::from_str(&r).unwrap();
-    let sa_creds = Creds(
-        v["access_key"].as_str().unwrap().into(),
-        v["secret_access_key"].as_str().unwrap().into(),
-        None,
+    assert!(issued.credentials.access_key_id.starts_with("ASIA"));
+    let sts_creds = Creds(
+        issued.credentials.access_key_id.clone(),
+        issued
+            .credentials
+            .secret_access_key
+            .expose_secret()
+            .to_owned(),
+        Some(issued.credentials.session_token.clone()),
     );
-    seed_srv.shutdown().await?;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
     // Start a mock Agent exposing `/v1/platform-table/{rpc,ensure}` over mTLS.
@@ -263,7 +281,7 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
         }),
         ..TableGatewayConfig::default()
     };
-    cfg.auth.public_origin = org.into();
+    cfg.auth.public_origin = "http://127.0.0.1:8080".into();
     cfg.auth.allow_insecure_loopback = true;
 
     let gw = crate::TableGatewayNode::start(cfg).await?;
@@ -275,13 +293,13 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     ));
 
     // 1. Before quarantine: SigV4 + IAM passes (request reaches table backend rather than AccessDeniedException).
-    let (_, pre_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    let (_, pre_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
     assert_ne!(pre_body["__type"].as_str(), deny.as_deref());
 
     // 2. Agent publishes principal in `_gamja.shield.quarantine` -> gw-table syncs & denies!
     let q = QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
-            principal_id: sa_creds.0.clone(),
+            principal_id: sts_creds.0.clone(),
             reason: "ransomware suspected".into(),
             worm_lock_id: None,
         },
@@ -292,7 +310,10 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     mem_tables.put_item(&PutItemReq {
         table_id: quarantine_tid,
         item: BTreeMap::from([
-            ("principal_id".into(), AttributeValue::S(sa_creds.0.clone())),
+            (
+                "principal_id".into(),
+                AttributeValue::S(sts_creds.0.clone()),
+            ),
             (
                 "record".into(),
                 AttributeValue::B(serde_json::to_vec(&q).unwrap()),
@@ -302,9 +323,9 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
         return_values: ReturnValues::None,
     })?;
     gw.sync_quarantine_now()?;
-    assert!(gw.authority().unwrap().is_quarantined(&sa_creds.0));
+    assert!(gw.authority().unwrap().is_quarantined(&sts_creds.0));
 
-    let (q_st, q_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    let (q_st, q_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
     assert_eq!(q_st, 400);
     assert_eq!(q_body["__type"].as_str(), deny.as_deref());
 
@@ -312,15 +333,15 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     mem_tables.delete_item(&DeleteItemReq {
         table_id: quarantine_tid,
         key: TableKey {
-            pk: KeyScalar::String(sa_creds.0.clone()),
+            pk: KeyScalar::String(sts_creds.0.clone()),
             sk: None,
         },
         condition: None,
         return_values: ReturnValues::None,
     })?;
     gw.sync_quarantine_now()?;
-    assert!(!gw.authority().unwrap().is_quarantined(&sa_creds.0));
-    let (_, post_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    assert!(!gw.authority().unwrap().is_quarantined(&sts_creds.0));
+    let (_, post_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
     assert_ne!(post_body["__type"].as_str(), deny.as_deref());
 
     gw.shutdown().await?;

@@ -198,6 +198,14 @@ impl ControllerClient {
         self.post_json("/v1/ctrl/hooks/dlq/replay", &req, None)
     }
 
+    pub fn test_hook(&self, hook_id: &str) -> Result<HookDeliveryRecord> {
+        let req = HookIdRequest {
+            hook_id: hook_id.to_owned(),
+        };
+        req.validate()?;
+        self.post_json("/v1/ctrl/hooks/test", &req, None)
+    }
+
     pub fn cluster_telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         let req = TelemetryQueryRequest { window };
         self.query_json("/v1/ctrl/ops/telemetry", &req, None)

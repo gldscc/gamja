@@ -1,21 +1,20 @@
-//! Webhook management, test dispatch, and DLQ/outbox replay (`gamja hook ...`).
+//! Webhook management, test dispatch, and DLQ/outbox replay (`gamja hook ...`)
+//! strictly over Controller `:7443` mTLS (`ControllerClient`).
 
 use super::parse_severity;
-use crate::{
-    ArgCursor, http_client::CliSessionClient, output::OutputFormat, remote::ConnectionFlags, text,
-};
+use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::events::{
-    HookConfig, HookEventFilter, HookTargetPreset, HookUpsertRequest, OutboxReplayRequest,
+    HookEventFilter, HookTargetPreset, HookUpsertRequest, OutboxReplayRequest,
 };
 use model::{Error, Result};
-use serde_json::{Value, json};
-use std::{ffi::OsString, time::Duration};
+use serde_json::json;
+use std::ffi::OsString;
 
 const HOOK_USAGE: &str = "Usage:
   gamja hook list
   gamja hook add --id <id> --name <name> --url <url> [--preset webhook|slack|discord|teams|pagerduty|opsgenie] [--secret <val>] [--dedup-secs <n>] [--min-severity info|warning|critical] [--event-type <pat>]... [--subject <pat>]... [--disabled]
   gamja hook delete <hook-id>
-  gamja hook test <hook-id> [--console <url>]
+  gamja hook test <hook-id>
   gamja hook dlq
   gamja hook replay <entry-id>";
 
@@ -32,34 +31,9 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
             ctrl.delete_hook(hook_id)?;
             format.present(&json!({ "deleted": true, "hook_id": hook_id }))
         }
-        [sub, id_os, rest @ ..] if sub == "test" => {
+        [sub, id_os] if sub == "test" => {
             let hook_id = text(id_os)?;
-            let console_override = parse_optional_console_flag(rest)?;
-            let hooks = ctrl.list_hooks()?;
-            let found: &HookConfig = hooks
-                .iter()
-                .find(|h| h.id == hook_id)
-                .ok_or(Error::NotFound)?;
-            found.validate()?;
-            if let Some(base) = console_override.or_else(|| conn.console_url.clone()) {
-                let client = CliSessionClient::builder(base)
-                    .timeout(Duration::from_secs(5))
-                    .build()?;
-                let resp =
-                    client.post_json("/console/api/hooks/test", &json!({ "hook_id": hook_id }))?;
-                if resp.status < 300 {
-                    let parsed: Value = serde_json::from_slice(&resp.body)
-                        .unwrap_or_else(|_| json!({ "status": resp.status }));
-                    return format.present(&parsed);
-                }
-            }
-            format.present(&json!({
-                "hook_id": found.id,
-                "preset": found.preset,
-                "url": found.url,
-                "validated": true,
-                "test_event_type": "io.gamja.hook.test",
-            }))
+            format.present(&ctrl.test_hook(hook_id)?)
         }
         [sub] if sub == "dlq" => format.present(&ctrl.list_hook_dlq()?),
         [sub, rest @ ..] if sub == "replay" => {
@@ -96,16 +70,6 @@ fn parse_preset(raw: &str) -> Result<HookTargetPreset> {
         _ => Err(Error::InvalidArgument(
             "invalid hook preset (expected webhook, slack, discord, teams, pagerduty, or opsgenie)"
                 .into(),
-        )),
-    }
-}
-
-fn parse_optional_console_flag(args: &[OsString]) -> Result<Option<String>> {
-    match args {
-        [] => Ok(None),
-        [flag, url] if flag == "--console" => Ok(Some(text(url)?.to_owned())),
-        _ => Err(Error::InvalidArgument(
-            "expected optional --console <url>".into(),
         )),
     }
 }

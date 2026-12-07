@@ -1,15 +1,16 @@
-//! COW Branch & Time-Travel CLI subcommands: `gamja branch {create, list, diff, merge, delete}`.
+//! COW Branch & Time-Travel CLI subcommands: `gamja branch {create, list, diff, merge, delete}`
+//! directly over cluster mTLS `:7000` (`BranchClient` via `AgentPool`).
 
-pub(crate) mod http;
-
-use self::http::BackendFlags;
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
-use contracts::branch::{
-    AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-    MergeBranchReq, MergeStrategy,
+use contracts::{
+    branch::{
+        AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+        MergeBranchReq, MergeStrategy,
+    },
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
-use model::encoding::uri_encode;
 use model::{Error, Result};
+use serde_json::json;
 use std::ffi::OsString;
 
 pub const BRANCH_USAGE: &str = "Usage:
@@ -19,11 +20,9 @@ pub const BRANCH_USAGE: &str = "Usage:
   gamja branch merge --source <branch> [--target <branch>] [--strategy fast-forward|source-wins|fail-on-conflict] [--json]
   gamja branch delete <branch-id> [--json]
 
-Target Flags (Console HTTP):
-  --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
-  --user-space                   Use /console/api/user/branches instead of /console/api/admin/branches
-  --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
+Target Flags (Cluster mTLS):
+  --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
+  --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut sub_os: Option<&OsString> = None;
@@ -65,8 +64,12 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
+fn unexpected_reply(expected: &'static str) -> Error {
+    Error::Corruption(format!("unexpected branch RPC reply (expected {expected})").into())
+}
+
 fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut branch_id: Option<String> = None;
     let mut parent_branch: Option<String> = None;
     let mut scope_raw: Option<String> = None;
@@ -74,17 +77,15 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--scope" => scope_raw = Some(cursor.next_string("--scope requires <kind>:<target>")?),
             "--parent" => {
-                parent_branch = Some(cursor.next_string("--parent requires a branch id")?)
+                parent_branch = Some(cursor.next_string("--parent requires a branch id")?);
             }
             "--as-of" => {
                 as_of_raw =
-                    Some(cursor.next_string("--as-of requires latest|gen:<n>|ts:<ms>|<ms>")?)
+                    Some(cursor.next_string("--as-of requires latest|gen:<n>|ts:<ms>|<ms>")?);
             }
             other if !other.starts_with('-') && branch_id.is_none() => {
                 branch_id = Some(other.to_owned());
@@ -108,58 +109,52 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     };
     req.validate()?;
 
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_backend()?;
-    out_fmt.present(&ep.post("", &req)?)
+    let client = conn.connect_agent_pool()?.branch_client()?;
+    match client.call(&BranchRpcReq::CreateBranch(req))? {
+        BranchRpcResp::CreatedBranch(branch) => out_fmt.present(&branch),
+        _ => Err(unexpected_reply("CreatedBranch")),
+    }
 }
 
 fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut scope_raw: Option<String> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--scope" => scope_raw = Some(cursor.next_string("--scope requires <kind>:<target>")?),
             _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
     let scope = scope_raw.as_deref().map(parse_scope).transpose()?;
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_backend()?;
-    let suffix = match &scope {
-        Some(s) => format!(
-            "?kind={}&target={}",
-            s.kind_str(),
-            uri_encode(s.target().as_bytes())
-        ),
-        None => String::new(),
-    };
-    out_fmt.present(&ep.get(&suffix)?)
+    let client = conn.connect_agent_pool()?.branch_client()?;
+    match client.call(&BranchRpcReq::ListBranches { scope })? {
+        BranchRpcResp::Branches(branches) => out_fmt.present(&json!({ "branches": branches })),
+        _ => Err(unexpected_reply("Branches")),
+    }
 }
 
 fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut source: Option<String> = None;
     let mut target: Option<String> = None;
     let mut prefix_hex: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--source" => source = Some(cursor.next_string("--source requires branch id")?),
             "--target" => target = Some(cursor.next_string("--target requires branch id")?),
             "--prefix-hex" => prefix_hex = Some(cursor.next_string("--prefix-hex requires hex")?),
@@ -188,26 +183,27 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         limit,
     };
     req.validate()?;
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_backend()?;
-    out_fmt.present(&ep.post("/diff", &req)?)
+    let client = conn.connect_agent_pool()?.branch_client()?;
+    match client.call(&BranchRpcReq::DiffBranches(req))? {
+        BranchRpcResp::Diff(entries) => out_fmt.present(&json!({ "entries": entries })),
+        _ => Err(unexpected_reply("Diff")),
+    }
 }
 
 fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut source: Option<String> = None;
     let mut target: Option<String> = None;
     let mut strategy = MergeStrategy::FailOnConflict;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--source" => source = Some(cursor.next_string("--source requires branch id")?),
             "--target" => target = Some(cursor.next_string("--target requires branch id")?),
             "--strategy" => {
@@ -239,42 +235,51 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         strategy,
     };
     req.validate()?;
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_backend()?;
-    out_fmt.present(&ep.post("/merge", &req)?)
+    let client = conn.connect_agent_pool()?.branch_client()?;
+    match client.call(&BranchRpcReq::MergeBranch(req))? {
+        BranchRpcResp::Merge(report) => out_fmt.present(&report),
+        _ => Err(unexpected_reply("Merge")),
+    }
 }
 
 fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut branch_id: Option<String> = None;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
-        if !flag.starts_with('-') && branch_id.is_none() {
-            branch_id = Some(flag.to_owned());
-        } else {
-            return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
+        match flag {
+            "--json" => json_flag = true,
+            other if !other.starts_with('-') && branch_id.is_none() => {
+                branch_id = Some(other.to_owned());
+            }
+            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
+    let parsed_id = BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
+        "branch delete requires <branch-id>".into(),
+    ))?)?;
     let req = DeleteBranchReq {
-        branch_id: BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
-            "branch delete requires <branch-id>".into(),
-        ))?)?,
+        branch_id: parsed_id.clone(),
     };
     req.validate()?;
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_backend()?;
-    out_fmt.present(&ep.post("/delete", &req)?)
+    let client = conn.connect_agent_pool()?.branch_client()?;
+    match client.call(&BranchRpcReq::DeleteBranch(req))? {
+        BranchRpcResp::Unit => out_fmt.present(&json!({
+            "deleted": true,
+            "branch_id": parsed_id,
+        })),
+        _ => Err(unexpected_reply("Unit")),
+    }
 }
 
 pub fn parse_scope(raw: &str) -> Result<BranchScope> {

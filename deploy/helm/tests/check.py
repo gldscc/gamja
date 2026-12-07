@@ -587,6 +587,7 @@ def main():
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxPatchBytes": 10737418240}},
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxSpoolBytes": 1024}},
         {"idVault": {"enabled": True, "replicaCount": 2}},
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "spoolSizeLimit": "1Gi"}},
     ]
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
