@@ -4,7 +4,7 @@ use crate::{
     auth::{RdsDataVerifier, RdsIamVerifier},
     config::RdbGatewayConfig,
     data_api::{
-        RdsDataApiApp,
+        DataApiOptions, RdsDataApiApp, TX_TOKEN_DOMAIN,
         secret::{HttpSecretsManagerResolver, SecretResolver},
         serve_data_api,
     },
@@ -110,14 +110,18 @@ impl RdbGatewayNode {
                 .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
             })
             .transpose()?;
-        let data_app = RdsDataApiApp::with_secret_resolver(
+        let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
+        let data_app = RdsDataApiApp::new(
             backend,
             data_verifier,
             secret_resolver,
-            config.cluster.clone(),
-            config.max_active_requests,
-            config.max_body_bytes,
-            Duration::from_secs(config.request_timeout_seconds),
+            DataApiOptions {
+                default_cluster: config.cluster.clone(),
+                tx_token_key,
+                max_active_requests: config.max_active_requests,
+                max_body_bytes: config.max_body_bytes,
+                request_timeout: Duration::from_secs(config.request_timeout_seconds),
+            },
         );
 
         let pg_listener = TcpListener::bind(config.bind).await?;

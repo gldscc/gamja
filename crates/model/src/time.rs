@@ -161,13 +161,18 @@ pub fn format_rfc3339_utc(unix_secs: u64) -> String {
     )
 }
 
-/// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
-pub fn format_amz_date(unix_secs: u64) -> String {
+/// Format Unix epoch seconds as an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`).
+pub fn format_amz_date_utc(unix_secs: u64) -> String {
     let dt = UtcDateTime::from_unix_secs(unix_secs);
     format!(
         "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
         dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
     )
+}
+
+/// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
+pub fn format_amz_date(unix_secs: u64) -> String {
+    format_amz_date_utc(unix_secs)
 }
 
 fn parse_ascii_digits_u64(raw: &str, err: &'static str) -> Result<u64> {
@@ -434,6 +439,7 @@ mod tests {
         for (ts, rfc, amz) in samples {
             assert_eq!(format_rfc3339_utc(ts), rfc);
             assert_eq!(format_amz_date(ts), amz);
+            assert_eq!(format_amz_date_utc(ts), amz);
             assert_eq!(parse_rfc3339_utc(rfc).unwrap(), ts);
             assert_eq!(parse_amz_date_utc(amz).unwrap(), ts);
         }

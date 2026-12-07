@@ -1,12 +1,11 @@
 use super::{
-    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
-    crypto::{hex_decode_32, sha256_hex},
+    SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD, crypto::sha256_hex,
 };
 use http::HeaderMap;
 use model::{
     crypto::ct_eq_32,
     encoding::{percent_decode_bytes, uri_encode_bytes},
-    hex::encode as hex_encode_lower,
+    hex::{decode_array_exact, encode as hex_encode_lower},
 };
 use sha2::{Digest, Sha256};
 
@@ -86,7 +85,7 @@ pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Erro
         ));
     }
 
-    let signature = hex_decode_32(sig).map_err(|_| {
+    let signature = decode_array_exact::<32>(sig, "invalid SigV4 hex signature").map_err(|_| {
         SigV4Error::new(
             SigV4ErrorKind::MalformedAuthorization,
             "invalid SigV4 hex signature",
@@ -107,12 +106,14 @@ pub(super) fn verify_payload_hash(headers: &HeaderMap, body: &[u8]) -> Result<St
     match single_header_str(headers, contracts::headers::amz::CONTENT_SHA256)? {
         Some(UNSIGNED_PAYLOAD) => Ok(UNSIGNED_PAYLOAD.to_owned()),
         Some(supplied) => {
-            let supplied_bytes = hex_decode_32(supplied).map_err(|_| {
-                SigV4Error::new(
-                    SigV4ErrorKind::PayloadDigestMismatch,
-                    "invalid x-amz-content-sha256 hex digest",
-                )
-            })?;
+            let supplied_bytes =
+                decode_array_exact::<32>(supplied, "invalid x-amz-content-sha256 hex digest")
+                    .map_err(|_| {
+                        SigV4Error::new(
+                            SigV4ErrorKind::PayloadDigestMismatch,
+                            "invalid x-amz-content-sha256 hex digest",
+                        )
+                    })?;
             let actual: [u8; 32] = Sha256::digest(body).into();
             if !ct_eq_32(&supplied_bytes, &actual) {
                 return Err(SigV4Error::new(
@@ -294,21 +295,18 @@ pub(super) fn single_header_str(
         .map_err(|_| SigV4Error::new(SigV4ErrorKind::InvalidHeader, "non-ASCII request header"))
 }
 
-/// Parse `YYYYMMDDTHHMMSSZ` and verify its `YYYYMMDD` prefix matches `expected_date`.
+/// Parse `YYYYMMDDTHHMMSSZ` via [`model::time::parse_amz_date_utc`] and verify its `YYYYMMDD`
+/// prefix matches `expected_date`.
 pub fn parse_amz_date(raw: &str, expected_date: &str) -> Result<u64, SigV4Error> {
-    if !raw.is_ascii()
-        || raw.len() != 16
-        || !raw.ends_with('Z')
-        || &raw[8..9] != "T"
-        || &raw[..8] != expected_date
-    {
+    let epoch = model::time::parse_amz_date_utc(raw)
+        .map_err(|_| SigV4Error::new(SigV4ErrorKind::InvalidDate, "invalid x-amz-date"))?;
+    if &raw[..8] != expected_date {
         return Err(SigV4Error::new(
             SigV4ErrorKind::InvalidDate,
             "invalid x-amz-date or credential date scope",
         ));
     }
-    model::time::parse_amz_date_utc(raw)
-        .map_err(|_| SigV4Error::new(SigV4ErrorKind::InvalidDate, "invalid x-amz-date"))
+    Ok(epoch)
 }
 
 pub(super) use model::time::now_secs;

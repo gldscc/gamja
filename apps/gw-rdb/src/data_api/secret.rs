@@ -6,7 +6,7 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::{authz::parse_arn, rdb::RdbPort};
 use model::{
     Result,
-    time::{format_rfc3339_utc, now_secs},
+    time::{format_amz_date_utc, now_secs},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -148,7 +148,7 @@ impl HttpSecretsManagerResolver {
             DataApiError::bad_request(format!("failed to encode secret request: {e}"))
         })?;
         let target = "secretsmanager.GetSecretValue";
-        let amz_date = amz_date_now();
+        let amz_date = format_amz_date_utc(now_secs());
         let body_hash = sha256_hex(&body_bytes);
 
         let mut signed_headers: Vec<(&str, &str)> = vec![
@@ -253,24 +253,5 @@ impl SecretResolver for HttpSecretsManagerResolver {
         Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
     > {
         Box::pin(async move { self.fetch_secret(secret_arn, creds).await })
-    }
-}
-
-fn amz_date_now() -> String {
-    let rfc = format_rfc3339_utc(now_secs());
-    let b = rfc.as_bytes();
-    if b.len() >= 20 {
-        format!(
-            "{}{}{}{}T{}{}{}Z",
-            &rfc[0..4],
-            &rfc[5..7],
-            &rfc[8..10],
-            "",
-            &rfc[11..13],
-            &rfc[14..16],
-            &rfc[17..19]
-        )
-    } else {
-        "19700101T000000Z".to_owned()
     }
 }

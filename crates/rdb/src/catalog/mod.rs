@@ -1,5 +1,6 @@
 //! Distributed SQL catalog persisted in `_gamja.rdb.{clusters,databases,schemas,tables,indexes,roles,snapshots}`
-//! via [`PlatformTableClient`] with optimistic schema-epoch caching.
+//! via [`PlatformTableClient`] with conditional CAS OID/epoch allocation and bounded
+//! epoch-keyed caches (`model::cache::ShardedCache`).
 
 pub mod codec;
 mod ops;
@@ -15,13 +16,13 @@ use codec::{CatalogRecord, decode_catalog_record, encode_catalog_record};
 use contracts::{
     rdb::{RdbError, RdbErrorCode, RdbResult},
     table::{
-        AttributeValue, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar, PlatformTableClient,
-        PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
+        AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
+        PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
         platform_specs::rdb_platform_table_specs,
     },
 };
-use model::{cache::ShardedCache, time::now_ms};
-use parking_lot::{Mutex, RwLock};
+use model::{Error, cache::ShardedCache, time::now_ms};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -29,6 +30,7 @@ use std::{
 
 const CATALOG_CACHE_CAP: usize = 4096;
 const FIRST_USER_OID: u32 = 16384;
+const MAX_CATALOG_CAS_RETRIES: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EnsuredRdbTables {
@@ -41,27 +43,39 @@ pub(super) struct EnsuredRdbTables {
     pub(super) snapshots: TableId,
 }
 
-/// Distributed `_gamja.rdb.*` catalog with schema-epoch caching.
+/// Distributed `_gamja.rdb.*` catalog with conditional CAS metadata updates and bounded
+/// live-`schema_epoch`-keyed caches.
 pub struct RdbCatalog {
     pub(super) client: PlatformTableClient,
     tables: Mutex<Option<EnsuredRdbTables>>,
-    bootstrapped: Mutex<BTreeMap<String, bool>>,
+    bootstrapped: ShardedCache<String, bool>,
+    bootstrap_scram_verifier: Option<String>,
     schema_epoch: AtomicU64,
-    pub(super) db_cache: ShardedCache<(String, String), DatabaseMeta>,
-    pub(super) table_cache: ShardedCache<(u32, String, String), TableMeta>,
-    pub(super) index_cache: RwLock<BTreeMap<u32, Vec<IndexMeta>>>,
+    pub(super) db_cluster_cache: ShardedCache<u32, String>,
+    pub(super) db_cache: ShardedCache<(u64, String, String), DatabaseMeta>,
+    pub(super) table_cache: ShardedCache<(u64, u32, String, String), TableMeta>,
+    pub(super) index_cache: ShardedCache<(u64, u32), Vec<IndexMeta>>,
 }
 
 impl RdbCatalog {
     pub fn new(client: PlatformTableClient) -> Self {
+        Self::with_bootstrap_scram_verifier(client, None)
+    }
+
+    pub fn with_bootstrap_scram_verifier(
+        client: PlatformTableClient,
+        bootstrap_scram_verifier: Option<String>,
+    ) -> Self {
         Self {
             client,
             tables: Mutex::new(None),
-            bootstrapped: Mutex::new(BTreeMap::new()),
+            bootstrapped: ShardedCache::new(CATALOG_CACHE_CAP),
+            bootstrap_scram_verifier,
             schema_epoch: AtomicU64::new(1),
+            db_cluster_cache: ShardedCache::new(CATALOG_CACHE_CAP),
             db_cache: ShardedCache::new(CATALOG_CACHE_CAP),
             table_cache: ShardedCache::new(CATALOG_CACHE_CAP),
-            index_cache: RwLock::new(BTreeMap::new()),
+            index_cache: ShardedCache::new(CATALOG_CACHE_CAP),
         }
     }
 
@@ -69,13 +83,47 @@ impl RdbCatalog {
         self.schema_epoch.load(Ordering::Acquire)
     }
 
+    /// Read the authoritative live `schema_epoch` for `cluster_id` from `_gamja.rdb.clusters`.
+    pub fn live_cluster_epoch(&self, cluster_id: &str) -> RdbResult<u64> {
+        let cid = normalize_ident(cluster_id, "default");
+        let tables = self.ensure_tables()?;
+        let resp = self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: tables.clusters,
+                key: TableKey {
+                    pk: KeyScalar::String(cid),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: Some("schema_epoch".into()),
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(RdbError::from_model_error)?;
+        if let Some(item) = resp.item
+            && let Some(AttributeValue::N(raw)) = item.get("schema_epoch")
+            && let Ok(ep) = raw.parse::<u64>()
+        {
+            self.schema_epoch.store(ep, Ordering::Release);
+            return Ok(ep);
+        }
+        Ok(self.schema_epoch.load(Ordering::Acquire))
+    }
+
+    pub(super) fn live_epoch_for_db(&self, db_id: u32) -> RdbResult<u64> {
+        if let Some(cid) = self.db_cluster_cache.get(&db_id) {
+            self.live_cluster_epoch(&cid)
+        } else {
+            self.live_cluster_epoch("default")
+        }
+    }
+
     pub(super) fn bump_epoch(&self, cluster_id: &str) -> RdbResult<u64> {
-        let mut cluster = self.get_or_init_cluster(cluster_id)?;
-        cluster.schema_epoch = cluster.schema_epoch.saturating_add(1);
-        self.save_cluster(&cluster)?;
-        self.schema_epoch
-            .store(cluster.schema_epoch, Ordering::Release);
-        Ok(cluster.schema_epoch)
+        self.cas_update_cluster(cluster_id, |cluster| {
+            cluster.schema_epoch = cluster.schema_epoch.saturating_add(1);
+            cluster.schema_epoch
+        })
     }
 
     pub(super) fn ensure_tables(&self) -> RdbResult<EnsuredRdbTables> {
@@ -104,29 +152,17 @@ impl RdbCatalog {
         Ok(ensured)
     }
 
-    /// Ensure default cluster, `postgres` database, `public` schema, `postgres` superuser, and `rds_iam` role exist.
+    /// Ensure default cluster, `postgres` database, `public` schema, `postgres` superuser
+    /// (with `rds_iam` membership and optional bootstrap SCRAM verifier), and `rds_iam` role exist.
     pub fn ensure_bootstrap(&self, cluster_id: &str) -> RdbResult<()> {
         let cid = normalize_ident(cluster_id, "default");
-        if self.bootstrapped.lock().get(&cid).copied().unwrap_or(false) {
+        if self.bootstrapped.get(&cid).unwrap_or(false) {
             return Ok(());
         }
         let _ = self.get_or_init_cluster(&cid)?;
-        if self.get_role(&cid, "postgres")?.is_none() {
-            let oid = self.alloc_oid(&cid)?;
-            self.put_role(&RoleMeta {
-                role_oid: oid,
-                cluster_id: cid.clone(),
-                name: "postgres".into(),
-                can_login: true,
-                is_superuser: true,
-                scram_verifier: None,
-                member_of: Vec::new(),
-                created_at_ms: now_ms(),
-            })?;
-        }
         if self.get_role(&cid, "rds_iam")?.is_none() {
             let oid = self.alloc_oid(&cid)?;
-            self.put_role(&RoleMeta {
+            let _ = self.put_role_if_absent(&RoleMeta {
                 role_oid: oid,
                 cluster_id: cid.clone(),
                 name: "rds_iam".into(),
@@ -137,9 +173,22 @@ impl RdbCatalog {
                 created_at_ms: now_ms(),
             })?;
         }
+        if self.get_role(&cid, "postgres")?.is_none() {
+            let oid = self.alloc_oid(&cid)?;
+            let _ = self.put_role_if_absent(&RoleMeta {
+                role_oid: oid,
+                cluster_id: cid.clone(),
+                name: "postgres".into(),
+                can_login: true,
+                is_superuser: true,
+                scram_verifier: self.bootstrap_scram_verifier.clone(),
+                member_of: vec!["rds_iam".into()],
+                created_at_ms: now_ms(),
+            })?;
+        }
         if self.get_database(&cid, "postgres")?.is_none() {
             let db_id = self.alloc_oid(&cid)?;
-            self.put_database(&DatabaseMeta {
+            if self.put_database_if_absent(&DatabaseMeta {
                 db_id,
                 cluster_id: cid.clone(),
                 name: "postgres".into(),
@@ -149,25 +198,27 @@ impl RdbCatalog {
                 base_snapshot_seq: 0,
                 extensions: Vec::new(),
                 created_at_ms: now_ms(),
-            })?;
-            let schema_oid = self.alloc_oid(&cid)?;
-            self.put_schema(&SchemaMeta {
-                schema_oid,
-                db_id,
-                name: "public".into(),
-                owner: "postgres".into(),
-            })?;
+            })? {
+                let schema_oid = self.alloc_oid(&cid)?;
+                self.put_schema(&SchemaMeta {
+                    schema_oid,
+                    db_id,
+                    name: "public".into(),
+                    owner: "postgres".into(),
+                })?;
+            }
         }
-        self.bootstrapped.lock().insert(cid, true);
+        self.bootstrapped.insert(cid, true);
         Ok(())
     }
 
+    /// Atomically allocate a strictly unique OID for `cluster_id` using conditional CAS retries.
     pub fn alloc_oid(&self, cluster_id: &str) -> RdbResult<u32> {
-        let mut cluster = self.get_or_init_cluster(cluster_id)?;
-        let oid = cluster.next_oid.max(FIRST_USER_OID);
-        cluster.next_oid = oid.saturating_add(1);
-        self.save_cluster(&cluster)?;
-        Ok(oid)
+        self.cas_update_cluster(cluster_id, |cluster| {
+            let oid = cluster.next_oid.max(FIRST_USER_OID);
+            cluster.next_oid = oid.saturating_add(1);
+            oid
+        })
     }
 
     pub fn require_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<DatabaseMeta> {
@@ -201,47 +252,100 @@ impl RdbCatalog {
         Ok(())
     }
 
+    fn cas_update_cluster<T>(
+        &self,
+        cluster_id: &str,
+        mut mutate: impl FnMut(&mut ClusterMeta) -> T,
+    ) -> RdbResult<T> {
+        let tables = self.ensure_tables()?;
+        let cid = normalize_ident(cluster_id, "default");
+        for attempt in 0..MAX_CATALOG_CAS_RETRIES {
+            let mut cluster = self.get_or_init_cluster(&cid)?;
+            let expected_epoch = cluster.schema_epoch;
+            let expected_next_oid = cluster.next_oid;
+            let out = mutate(&mut cluster);
+            let item = build_cluster_item(&cluster)?;
+            let cond = ConditionExpr {
+                expression: "schema_epoch = :expected_epoch AND next_oid = :expected_oid"
+                    .to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([
+                    (
+                        ":expected_epoch".to_owned(),
+                        AttributeValue::N(expected_epoch.to_string()),
+                    ),
+                    (
+                        ":expected_oid".to_owned(),
+                        AttributeValue::N(expected_next_oid.to_string()),
+                    ),
+                ]),
+            };
+            match self.put_raw_conditional(tables.clusters, item, Some(cond)) {
+                Ok(()) => {
+                    self.schema_epoch
+                        .store(cluster.schema_epoch, Ordering::Release);
+                    return Ok(out);
+                }
+                Err(Error::Conflict(_)) => {
+                    if attempt >= 2 {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
+                Err(err) => return Err(RdbError::from_model_error(err)),
+            }
+        }
+        Err(RdbError::serialization_failure(
+            "RDB catalog cluster CAS retry limit exceeded",
+        ))
+    }
+
     fn get_or_init_cluster(&self, cluster_id: &str) -> RdbResult<ClusterMeta> {
         let tables = self.ensure_tables()?;
         let cid = normalize_ident(cluster_id, "default");
-        let resp = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: tables.clusters,
-                key: TableKey {
-                    pk: KeyScalar::String(cid.clone()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(RdbError::from_model_error)?;
-        if let Some(item) = resp.item
-            && let CatalogRecord::Cluster(c) = decode_item_record(&item)?
-        {
-            self.schema_epoch.store(c.schema_epoch, Ordering::Release);
-            return Ok(c);
+        if let Some(existing) = self.load_cluster(tables.clusters, &cid)? {
+            self.schema_epoch
+                .store(existing.schema_epoch, Ordering::Release);
+            return Ok(existing);
         }
         let created = ClusterMeta {
-            cluster_id: cid,
+            cluster_id: cid.clone(),
             schema_epoch: 1,
             next_oid: FIRST_USER_OID,
             created_at_ms: now_ms(),
         };
-        self.save_cluster(&created)?;
-        Ok(created)
+        let item = build_cluster_item(&created)?;
+        let cond = ConditionExpr {
+            expression: "attribute_not_exists(cluster_id)".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
+        match self.put_raw_conditional(tables.clusters, item, Some(cond)) {
+            Ok(()) => {
+                self.schema_epoch
+                    .store(created.schema_epoch, Ordering::Release);
+                Ok(created)
+            }
+            Err(Error::Conflict(_)) => {
+                let winner = self
+                    .load_cluster(tables.clusters, &cid)?
+                    .ok_or_else(|| RdbError::internal("cluster disappeared during CAS init"))?;
+                self.schema_epoch
+                    .store(winner.schema_epoch, Ordering::Release);
+                Ok(winner)
+            }
+            Err(err) => Err(RdbError::from_model_error(err)),
+        }
     }
 
-    fn save_cluster(&self, c: &ClusterMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        let payload = encode_catalog_record(&CatalogRecord::Cluster(c.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert("cluster_id".into(), AttributeValue::S(c.cluster_id.clone()));
-        item.insert("payload".into(), AttributeValue::B(payload));
-        self.put_raw(tables.clusters, item)
+    fn load_cluster(&self, table_id: TableId, cid: &str) -> RdbResult<Option<ClusterMeta>> {
+        let Some(item) = self.get_raw(table_id, cid, None)? else {
+            return Ok(None);
+        };
+        match decode_item_record(&item)? {
+            CatalogRecord::Cluster(c) => Ok(Some(c)),
+            _ => Err(RdbError::internal("corrupt cluster catalog record")),
+        }
     }
 
     pub(super) fn get_raw(
@@ -272,15 +376,22 @@ impl RdbCatalog {
         table_id: TableId,
         item: BTreeMap<String, AttributeValue>,
     ) -> RdbResult<()> {
-        self.client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .map_err(RdbError::from_model_error)?;
+        self.put_raw_conditional(table_id, item, None)
+            .map_err(RdbError::from_model_error)
+    }
+
+    pub(super) fn put_raw_conditional(
+        &self,
+        table_id: TableId,
+        item: BTreeMap<String, AttributeValue>,
+        condition: Option<ConditionExpr>,
+    ) -> model::Result<()> {
+        self.client.tables().put_item(&PutItemReq {
+            table_id,
+            item,
+            condition,
+            return_values: ReturnValues::None,
+        })?;
         Ok(())
     }
 
@@ -345,6 +456,20 @@ impl RdbCatalog {
         }
         Ok(items)
     }
+}
+
+fn build_cluster_item(c: &ClusterMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let payload = encode_catalog_record(&CatalogRecord::Cluster(c.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert("cluster_id".into(), AttributeValue::S(c.cluster_id.clone()));
+    item.insert(
+        "schema_epoch".into(),
+        AttributeValue::N(c.schema_epoch.to_string()),
+    );
+    item.insert("next_oid".into(), AttributeValue::N(c.next_oid.to_string()));
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
 }
 
 pub(super) fn decode_item_record(

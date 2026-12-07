@@ -527,12 +527,15 @@ impl RdbEngine {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
             let store = self.store_for_table(root_db_id, table_oid)?;
             let tx_id = self.tx_manager.begin(
-                db.name.clone(),
-                db.branch_id.clone(),
-                session.isolation,
-                false,
-                store,
-            );
+                crate::mvcc::BeginTxParams {
+                    database: db.name.clone(),
+                    branch: db.branch_id.clone(),
+                    isolation: session.isolation,
+                    read_only: false,
+                    store,
+                },
+                self.slab.as_ref(),
+            )?;
             Ok((tx_id, true))
         }
     }

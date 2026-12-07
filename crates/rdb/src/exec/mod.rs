@@ -3,13 +3,18 @@
 pub mod ddl;
 pub mod dml;
 pub mod pg_catalog;
+mod projection;
 pub mod query;
+
+pub(crate) use projection::{empty_result, eval_projection_row, table_eval_columns};
 
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},
-    expr::{EvalContext, EvalRow, eval_expr},
-    mvcc::TxManager,
-    sql::{Statement, ast::SelectItem, parse_sql},
+    mvcc::{
+        BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, TxManager,
+        drain_outbox_for_store,
+    },
+    sql::{Statement, parse_sql},
     storage::{
         RdbStoreRouter,
         branch_io::{read_key, scan_prefix_all},
@@ -30,6 +35,7 @@ use contracts::{
     sqs::SqsPort,
     table::PlatformTableClient,
 };
+use model::time::{Clock, SystemClock};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::Store;
 
@@ -38,6 +44,9 @@ use volume::Store;
 pub struct RdbConfig {
     pub region: String,
     pub default_cluster: String,
+    pub max_active_txs: usize,
+    pub idle_in_transaction_timeout_ms: u64,
+    pub bootstrap_scram_verifier: Option<String>,
 }
 
 impl Default for RdbConfig {
@@ -45,6 +54,9 @@ impl Default for RdbConfig {
         Self {
             region: "us-east-1".into(),
             default_cluster: "default".into(),
+            max_active_txs: MAX_ACTIVE_TXS,
+            idle_in_transaction_timeout_ms: DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
+            bootstrap_scram_verifier: None,
         }
     }
 }
@@ -72,19 +84,68 @@ impl RdbEngine {
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
     ) -> Arc<Self> {
+        Self::open_with_clock(
+            store_router,
+            slab,
+            platform_tables,
+            sqs,
+            config,
+            Arc::new(SystemClock),
+        )
+    }
+
+    pub fn open_with_clock(
+        store_router: Arc<dyn RdbStoreRouter>,
+        slab: Arc<dyn SlabPort>,
+        platform_tables: PlatformTableClient,
+        sqs: Option<Arc<dyn SqsPort>>,
+        config: RdbConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         // Keep `open` strictly lazy w.r.t. `_gamja.rdb.*` platform-table creation so idle
         // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
-        // assigns cluster-authoritative IDs. Persisted `pgvector` indexes hydrate automatically
-        // from shard KV + `SlabFabric` on first query/DML/DDL or via `hydrate_vector_indexes`.
+        // assigns cluster-authoritative IDs. Persisted `commit_seq` recovers immediately from
+        // all mounted local shard stores so post-restart commits remain strictly monotonic.
+        let tx_manager = Arc::new(TxManager::with_limits(
+            config.max_active_txs,
+            config.idle_in_transaction_timeout_ms,
+            clock,
+        ));
+        let _ = tx_manager.recover_from_stores(&store_router.all_stores());
+        let catalog = Arc::new(RdbCatalog::with_bootstrap_scram_verifier(
+            platform_tables,
+            config.bootstrap_scram_verifier.clone(),
+        ));
         Arc::new(Self {
             store_router,
             slab,
-            catalog: Arc::new(RdbCatalog::new(platform_tables)),
-            tx_manager: Arc::new(TxManager::new()),
+            catalog,
+            tx_manager,
             vector_indexes: Arc::new(VectorIndexRegistry::new()),
             sqs,
             config,
         })
+    }
+
+    pub fn tx_manager(&self) -> &Arc<TxManager> {
+        &self.tx_manager
+    }
+
+    /// Reap idle-in-transaction abandoned sessions, releasing row locks and TOAST extents.
+    pub fn reap_idle_transactions(&self) -> usize {
+        self.tx_manager.reap_idle_transactions(self.slab.as_ref())
+    }
+
+    /// Drain committed but undelivered SQS outbox records across all mounted shard stores.
+    pub async fn drain_pending_outbox(&self) -> RdbResult<usize> {
+        let Some(sqs) = &self.sqs else {
+            return Ok(0);
+        };
+        let mut total = 0usize;
+        for store in self.store_router.all_stores() {
+            total += drain_outbox_for_store(&store, sqs.as_ref()).await?;
+        }
+        Ok(total)
     }
 
     pub fn catalog(&self) -> &Arc<RdbCatalog> {
@@ -256,6 +317,7 @@ impl RdbEngine {
         sql: &str,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
+        let _ = self.reap_idle_transactions();
         let stmt = parse_sql(sql)?;
         match stmt {
             Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
@@ -375,9 +437,16 @@ impl RdbEngine {
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_table(root_db_id, 0)?;
-        let tx_id = self
-            .tx_manager
-            .begin(db.name, db.branch_id, isolation, read_only, store);
+        let tx_id = self.tx_manager.begin(
+            BeginTxParams {
+                database: db.name,
+                branch: db.branch_id,
+                isolation,
+                read_only,
+                store,
+            },
+            self.slab.as_ref(),
+        )?;
         Ok(RdbBeginTxResp { tx_id })
     }
 }
@@ -422,6 +491,7 @@ impl RdbPort for RdbEngine {
         tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
         Box::pin(async move {
+            let _ = self.reap_idle_transactions();
             let _ = self
                 .tx_manager
                 .commit(tx_id, self.slab.as_ref(), self.sqs.as_ref())
@@ -435,7 +505,10 @@ impl RdbPort for RdbEngine {
         _session: &'a RdbSessionContext,
         tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
-        Box::pin(async move { self.tx_manager.rollback(tx_id, self.slab.as_ref()) })
+        Box::pin(async move {
+            let _ = self.reap_idle_transactions();
+            self.tx_manager.rollback(tx_id, self.slab.as_ref())
+        })
     }
 
     fn copy_in<'a>(
@@ -504,75 +577,4 @@ impl RdbPort for RdbEngine {
             })
         })
     }
-}
-
-pub(crate) fn empty_result(tag: RdbCommandTag, tx_id: Option<RdbTxId>) -> RdbQueryResult {
-    RdbQueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        command_tag: tag,
-        rows_affected: 0,
-        tx_id,
-    }
-}
-
-pub(crate) fn table_eval_columns(
-    tbl: &TableMeta,
-    alias: Option<&str>,
-) -> Vec<(Option<String>, String)> {
-    let qualifier = alias.unwrap_or(&tbl.name).to_owned();
-    tbl.columns
-        .iter()
-        .map(|c| (Some(qualifier.clone()), c.name.clone()))
-        .collect()
-}
-
-pub(crate) fn eval_projection_row(
-    items: &[SelectItem],
-    eval_cols: &[(Option<String>, String)],
-    values: &[RdbValue],
-    session: &RdbSessionContext,
-    params: &[RdbValue],
-    region: &str,
-) -> RdbResult<(Vec<RdbColumnMeta>, RdbRow)> {
-    let erow = EvalRow {
-        columns: eval_cols,
-        values,
-    };
-    let mut cols = Vec::new();
-    let mut out = Vec::new();
-    let mut dummy = Vec::new();
-    for item in items {
-        match item {
-            SelectItem::Wildcard => {
-                for ((_, name), v) in eval_cols.iter().zip(values.iter()) {
-                    cols.push(RdbColumnMeta::simple(name, v.inferred_type(), true));
-                    out.push(v.clone());
-                }
-            }
-            SelectItem::QualifiedWildcard(q) => {
-                for ((t, name), v) in eval_cols.iter().zip(values.iter()) {
-                    if t.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(q)) {
-                        cols.push(RdbColumnMeta::simple(name, v.inferred_type(), true));
-                        out.push(v.clone());
-                    }
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let mut ctx = EvalContext {
-                    session,
-                    params,
-                    region,
-                    outbox: &mut dummy,
-                };
-                let val = eval_expr(expr, &erow, &mut ctx)?;
-                let name = alias
-                    .clone()
-                    .unwrap_or_else(|| query::default_expr_name(expr));
-                cols.push(RdbColumnMeta::simple(name, val.inferred_type(), true));
-                out.push(val);
-            }
-        }
-    }
-    Ok((cols, RdbRow { values: out }))
 }

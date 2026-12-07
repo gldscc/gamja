@@ -23,10 +23,15 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let stack = LiveRdbStack::start().await;
     let pg_addr = stack.gw.pg_addr();
 
-    // Bootstrap roles via loopback superuser `postgres`.
-    let mut admin = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+    // 0. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
+    let no_pw_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
         .await
-        .expect("loopback postgres bootstrap");
+        .err()
+        .expect("passwordless loopback postgres login must fail closed");
+    assert_eq!(no_pw_err.0, "28P01");
+
+    // Bootstrap roles via authenticated IAM SigV4 `postgres` superuser over TLS.
+    let mut admin = stack.connect_postgres_iam("postgres").await;
     let r1 = admin
         .simple_query(
             "CREATE ROLE scram_user WITH LOGIN PASSWORD 'super-secret-pw'; \
@@ -220,11 +225,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
 #[tokio::test]
 async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
     let stack = LiveRdbStack::start().await;
-    let pg_addr = stack.gw.pg_addr();
 
-    let mut client = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
-        .await
-        .unwrap();
+    let mut client = stack.connect_postgres_iam("postgres").await;
 
     // 1. Create database, extensions, table, and pgvector HNSW index.
     let ddl = client
@@ -236,9 +238,7 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
         .await;
     assert!(ddl.error_sqlstate.is_none(), "{ddl:?}");
 
-    let mut prod = PgTestClient::connect_plain(pg_addr, "postgres", "prod", None)
-        .await
-        .unwrap();
+    let mut prod = stack.connect_postgres_iam("prod").await;
     let tbl = prod
         .simple_query(
             "CREATE TABLE items (id INT PRIMARY KEY, label TEXT NOT NULL, emb vector(3)); \
@@ -387,9 +387,7 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
         .await;
     assert!(branch_ddl.error_sqlstate.is_none(), "{branch_ddl:?}");
 
-    let mut pr_branch = PgTestClient::connect_plain(pg_addr, "postgres", "pr_123", None)
-        .await
-        .unwrap();
+    let mut pr_branch = stack.connect_postgres_iam("pr_123").await;
     assert!(
         pr_branch
             .simple_query(
@@ -792,14 +790,11 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
     });
 
     let stack = LiveRdbStack::start_with_id_vault(Some(format!("http://{sm_addr}"))).await;
-    let pg_addr = stack.gw.pg_addr();
     let data_addr = stack.gw.data_api_addr();
     let authority = stack.authority();
 
-    // Create DB role `app_secret_user` with SCRAM-SHA-256 password via postgres superuser.
-    let mut su = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
-        .await
-        .unwrap();
+    // Create DB role `app_secret_user` with SCRAM-SHA-256 password via IAM-authenticated postgres superuser.
+    let mut su = stack.connect_postgres_iam("postgres").await;
     let r = su
         .simple_query("CREATE ROLE app_secret_user LOGIN PASSWORD 'Secret-Role-Password-123!'")
         .await;
@@ -884,4 +879,199 @@ fn config_env_overrides_and_validation_rules() {
         _ => None,
     });
     assert!(bad_tls.is_err());
+}
+
+#[tokio::test]
+async fn data_api_stateless_cross_pod_transaction_conformance() {
+    let stack = LiveRdbStack::start().await;
+    let gw_b = stack.start_replica_gw().await;
+    let pod_a_addr = stack.gw.data_api_addr();
+    let pod_b_addr = gw_b.data_api_addr();
+    let authority = stack.authority();
+
+    // Create a non-default database so cross-pod token recovery of `database` is proven!
+    let mut su = stack.connect_postgres_iam("postgres").await;
+    assert!(
+        su.simple_query("CREATE DATABASE crosspod")
+            .await
+            .error_sqlstate
+            .is_none()
+    );
+    let mut cp_conn = stack.connect_postgres_iam("crosspod").await;
+    assert!(
+        cp_conn
+            .simple_query("CREATE TABLE ledger (id INT PRIMARY KEY, label TEXT NOT NULL)")
+            .await
+            .error_sqlstate
+            .is_none()
+    );
+
+    let resource_arn = "arn:aws:rds:us-east-1:root:cluster:default";
+    let secret_arn = "arn:aws:secretsmanager:us-east-1:root:secret:crosspod-secret";
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-data:*","Resource":"{resource_arn}"}},{{"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":"{secret_arn}"}}]}}"#
+    );
+    let (ak, sk) = mint_akia_key(&authority, "rds-data-crosspod", &policy).await;
+    stack.sync_gw_authz();
+    if let Some(auth_b) = gw_b.authority() {
+        let _ = auth_b.sync_authz_epoch();
+        auth_b.authorizer().invalidate_cache();
+        auth_b.authorizer().record_security_sync();
+    }
+
+    // 1. BeginTransaction on Pod A targeting `database = "crosspod"`.
+    let (st, _, begin_json) = send_rds_data_request(
+        pod_a_addr,
+        "/BeginTransaction",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "database": "crosspod"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "begin on Pod A failed: {begin_json}");
+    let tx_token = begin_json["transactionId"].as_str().unwrap().to_owned();
+    assert!(tx_token.starts_with("tx-"));
+
+    // 2. ExecuteStatement on Pod B WITHOUT passing `database`: Pod B recovers `crosspod` from HMAC token!
+    let (st, _, exec_json) = send_rds_data_request(
+        pod_b_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "transactionId": tx_token,
+            "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
+            "parameters": [
+                {"name": "id", "value": {"longValue": 1}},
+                {"name": "label", "value": {"stringValue": "via-pod-b"}}
+            ]
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "execute on Pod B failed: {exec_json}");
+
+    // 3. BatchExecuteStatement on Pod B within the same cross-pod transaction.
+    let (st, _, batch_json) = send_rds_data_request(
+        pod_b_addr,
+        "/BatchExecute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "transactionId": tx_token,
+            "sql": "INSERT INTO ledger (id, label) VALUES (:id, :label)",
+            "parameterSets": [
+                [{"name": "id", "value": {"longValue": 2}}, {"name": "label", "value": {"stringValue": "batch-b1"}}],
+                [{"name": "id", "value": {"longValue": 3}}, {"name": "label", "value": {"stringValue": "batch-b2"}}]
+            ]
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "batch execute on Pod B failed: {batch_json}");
+
+    // 4. CommitTransaction on Pod B!
+    let (st, _, commit_json) = send_rds_data_request(
+        pod_b_addr,
+        "/CommitTransaction",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "transactionId": tx_token
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "commit on Pod B failed: {commit_json}");
+
+    // Verify all 3 rows are durably visible on Pod A!
+    let (st, _, sel_json) = send_rds_data_request(
+        pod_a_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "database": "crosspod",
+            "sql": "SELECT id, label FROM ledger ORDER BY id ASC"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "select on Pod A failed: {sel_json}");
+    assert_eq!(sel_json["records"].as_array().unwrap().len(), 3);
+
+    // 5. Cross-pod rollback (Begin on Pod B -> Insert on Pod A -> Rollback on Pod A).
+    let (st, _, rb_begin) = send_rds_data_request(
+        pod_b_addr,
+        "/BeginTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let rb_tok = rb_begin["transactionId"].as_str().unwrap();
+    let (st, _, _) = send_rds_data_request(
+        pod_a_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "transactionId": rb_tok,
+            "sql": "INSERT INTO ledger (id, label) VALUES (99, 'rolled-back')"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _, _) = send_rds_data_request(
+        pod_a_addr,
+        "/RollbackTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tok}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Tampered transactionId MUST fail closed with 400 BadRequestException.
+    let mut tampered = tx_token.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'a' { 'b' } else { 'a' });
+    let (st, err_type, _) = send_rds_data_request(
+        pod_b_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "transactionId": tampered,
+            "sql": "SELECT 1"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(err_type.as_deref(), Some("BadRequestException"));
+
+    gw_b.shutdown().await.unwrap();
+    stack.shutdown().await;
 }

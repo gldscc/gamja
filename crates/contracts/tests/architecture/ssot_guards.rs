@@ -4592,3 +4592,112 @@ fn wave12b_oidc_shield_event_guards() {
         0
     );
 }
+
+fn scan_wave13a_rust_source(rel: &str, content: &str, check_amz_date_now: bool) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        if rel.starts_with("apps/gw-rdb/") && idents.contains(&"TxRegistry") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden pod-local `TxRegistry` in apps/gw-rdb (use stateless HMAC `StatelessTxToken`)"
+            ));
+        }
+        if rel.starts_with("apps/gw-rdb/src/pgwire/")
+            && idents.contains(&"allows_insecure_loopback")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden passwordless `allows_insecure_loopback` bypass in pgwire auth_flow"
+            ));
+        }
+        if rel.starts_with("crates/auth/") && trimmed.contains("fn hex_decode_32") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `fn hex_decode_32` in crates/auth (use `model::hex::decode_array_exact::<32>`)"
+            ));
+        }
+        if check_amz_date_now && trimmed.contains("fn amz_date_now") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `fn amz_date_now` (use `model::time::format_amz_date_utc(model::time::now_secs())`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave13a_rdb_mvcc_auth_guards() {
+    let root = workspace_root();
+    let prod_files = collect_production_rs_files(&root);
+    assert!(
+        prod_files.len() > 100,
+        "expected >100 production Rust files, found {}",
+        prod_files.len()
+    );
+
+    let mut violations = Vec::new();
+    for (rel, path) in &prod_files {
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13a_rust_source(rel, &content, true));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13A RDB MVCC/Stateless-Tx/Auth SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all four banned patterns and ignores comments / string literals / #[cfg(test)].
+    let bad_gw_rdb = r#"
+        // TxRegistry in comment is ignored.
+        struct TxRegistry;
+        fn use_it() { let _ = "TxRegistry in string"; }
+        #[cfg(test)]
+        fn ok_test() { struct TxRegistry; }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-rdb/src/data_api/mod.rs", bad_gw_rdb, true).len(),
+        1
+    );
+
+    let bad_pgwire = r#"
+        // allows_insecure_loopback in comment is ignored.
+        fn auth() {
+            if ctx.iam_verifier.allows_insecure_loopback() {
+                let _ = "allows_insecure_loopback";
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-rdb/src/pgwire/auth_flow.rs", bad_pgwire, true).len(),
+        1
+    );
+
+    let bad_auth = r#"
+        // fn hex_decode_32 in comment is ignored.
+        pub fn hex_decode_32(_s: &str) -> [u8; 32] { [0; 32] }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("crates/auth/src/sigv4/crypto.rs", bad_auth, true).len(),
+        1
+    );
+
+    let bad_amz_date = r#"
+        // fn amz_date_now in comment is ignored.
+        fn amz_date_now() -> String { String::new() }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-s3/src/kms.rs", bad_amz_date, true).len(),
+        1
+    );
+}
