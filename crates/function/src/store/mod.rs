@@ -1,2 +1,14 @@
-//! Durable adapters for [`crate::ports::FunctionMetadataStore`] (over `_gamja.lambda.*` platform
-//! tables) and [`crate::ports::CodeBundleStore`] (over the `protocol:lambda` object scope).
+//! Durable Lambda metadata and code bundle adapters.
+#![forbid(unsafe_code)]
+
+mod children;
+mod code;
+mod metadata;
+mod rows;
+
+pub use code::ObjectCodeBundleStore;
+pub use metadata::PlatformFunctionMetadataStore;
+
+fn service_error(error: impl std::fmt::Display) -> crate::LambdaError {
+    crate::LambdaError::Service(error.to_string())
+}
