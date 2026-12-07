@@ -7,7 +7,7 @@ use contracts::{
     block::BlockOwner,
     containers::{Directory, UploadActivity},
     files::FilesPort,
-    replication::{QuorumReplica, ShardStore},
+    replication::QuorumReplica,
 };
 use model::{DatasetId, Error, Result};
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
@@ -275,25 +275,19 @@ impl DataPlaneServices {
     }
 }
 
-/// Tier 1 quorum consensus and Tier 2 erasure shard replication services mounted on `:7000`.
+/// Tier 1 quorum consensus replication service mounted on `:7000`.
 #[derive(Clone, Default)]
 pub struct ReplicationPlaneServices {
     pub quorum: Option<Arc<dyn QuorumReplica>>,
-    pub shards: Option<Arc<dyn ShardStore>>,
 }
 
 impl ReplicationPlaneServices {
     pub fn is_empty(&self) -> bool {
-        self.quorum.is_none() && self.shards.is_none()
+        self.quorum.is_none()
     }
 
     pub fn with_quorum(mut self, quorum: Arc<dyn QuorumReplica>) -> Self {
         self.quorum = Some(quorum);
-        self
-    }
-
-    pub fn with_shards(mut self, shards: Arc<dyn ShardStore>) -> Self {
-        self.shards = Some(shards);
         self
     }
 

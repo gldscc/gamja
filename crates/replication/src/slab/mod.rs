@@ -20,6 +20,7 @@ mod degrade;
 mod delta;
 mod dir;
 pub mod format;
+mod healer_ops;
 pub mod packer;
 pub mod reader;
 mod reader_repair;
@@ -49,6 +50,9 @@ pub use packer::{PackedStripe, StagedChunk, StripePacker};
 pub use reader::{ReadOpts, ReadStats, Reader};
 pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_16K, ALIGNED_FRAME_64K, slice_aligned_frames};
 pub use store::{SlabConfig, SlabFabric, SlabStats};
-pub use topology::{PlacementPlan, plan_placement, select_profile};
-pub use transport::{LocalTransport, ShardAppendItem, ShardTransport};
+pub use topology::{
+    PlacementPlan, parse_manual_erasure_profile, plan_placement, plan_placement_with_policy,
+    select_profile,
+};
+pub use transport::{LocalSlabShard, LocalTransport, ShardAppendItem, ShardTransport};
 pub use writer::{StripeDir, StripeRecord, write_packed_stripe};

@@ -1,7 +1,7 @@
 use super::{
     admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker,
-    quota::AgentQuotaRuntime, shield::AgentShieldRuntime, telemetry::AgentTelemetryEngine,
-    tree::TreeSyncState,
+    quota::AgentQuotaRuntime, shield::AgentShieldRuntime, slab::SlabPlane,
+    telemetry::AgentTelemetryEngine, tree::TreeSyncState,
 };
 use crate::{
     block::BlockHandle,
@@ -15,9 +15,10 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use contracts::{
-    agent::{MaintenanceKind, NodeState},
+    agent::{MaintenanceKind, NodeState, SealSegmentReport},
     controller::TreePosition,
-    replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
+    replication::ReplicaId,
+    slab::SlabId,
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
@@ -56,6 +57,7 @@ pub(super) struct DataPlaneHandles {
     pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
+    pub(super) slab_plane: Arc<SlabPlane>,
 }
 
 /// Lifecycle, supervision, telemetry, and server handles for an [`AgentNode`].
@@ -141,16 +143,6 @@ impl AgentNode {
             .and_then(BlockHandle::cold_stats)
     }
 
-    pub fn seal_segment_bytes(
-        &self,
-        segment: SegmentId,
-        bytes: &[u8],
-        scheme: Option<ErasureScheme>,
-    ) -> Result<StripeManifest> {
-        self.replication_ref()?
-            .seal_segment_bytes(segment, bytes, scheme)
-    }
-
     pub fn auto_seal_stats(&self) -> Option<contracts::replication::AutoSealStats> {
         self.data.replication.as_ref().map(|r| r.auto_seal_stats())
     }
@@ -159,7 +151,7 @@ impl AgentNode {
         self.data.replication.as_ref().map(|r| r.orphan_gc_stats())
     }
 
-    pub fn trigger_auto_seal(&self) -> Result<replication::AutoSealReport> {
+    pub fn trigger_auto_seal(&self) -> Result<SealSegmentReport> {
         self.replication_ref()?.trigger_auto_seal()
     }
 
@@ -167,15 +159,16 @@ impl AgentNode {
         self.replication_ref()?.trigger_orphan_gc()
     }
 
-    pub fn retire_stripe(&self, segment: SegmentId) -> Result<replication::RetireStripeReport> {
-        self.replication_ref()?.retire_stripe(segment)
+    pub fn retire_slab(&self, slab_id: SlabId) -> Result<replication::RetireSlabReport> {
+        self.replication_ref()?.retire_slab(slab_id)
     }
 
-    pub fn local_shards(&self) -> Option<Arc<replication::LocalShardStore>> {
-        self.data
-            .replication
-            .as_ref()
-            .map(|r| r.local_shards().clone())
+    pub fn slab_fabric(&self) -> &Arc<replication::SlabFabric> {
+        &self.data.slab_plane.fabric
+    }
+
+    pub fn local_transport(&self) -> &Arc<replication::LocalTransport> {
+        self.data.slab_plane.local_transport()
     }
 
     pub fn pool_runtime(&self) -> Option<Arc<pool::approval::Runtime>> {
@@ -335,14 +328,9 @@ impl AgentNode {
     /// Execute one bounded `P2` idle bit-rot scrub pass across local extents and Tier 2 stripes.
     pub fn trigger_scrub(&self) -> Result<ScrubReport> {
         let _guard = self.runtime.maintenance.enter(MaintenanceKind::Scrub);
-        if let Some(repl) = &self.data.replication {
-            let stores = repl.shard_store_map();
-            self.runtime
-                .scrubber
-                .scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
-        } else {
-            self.runtime.scrubber.scrub_once(None, None)
-        }
+        self.runtime
+            .scrubber
+            .scrub_once(Some(self.data.slab_plane.fabric.as_ref()))
     }
 
     pub fn fatal_error(&self) -> Option<Error> {

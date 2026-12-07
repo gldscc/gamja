@@ -155,8 +155,13 @@ impl ReplicationCluster {
 
     pub fn status(&self) -> Result<ReplicationStatus> {
         self.reconcile_deposed();
-        let (local_shards, local_shard_bytes) = self.engines.local_shards.stats()?;
-        let stripe_manifests = self.engines.runtime.count_stripe_manifests()?;
+        let local_entries = self.engines.local_shards.list_local_shards()?;
+        let local_shards = u64::try_from(local_entries.len()).unwrap_or(u64::MAX);
+        let local_shard_bytes = local_entries
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
+        let stripe_manifests =
+            u64::try_from(self.engines.slab_fabric.directory().slab_count()).unwrap_or(u64::MAX);
         let last_reconcile = self.repair.healer.last_report();
         let applied_order = self.engines.applier.applied_order();
         let (role, coordinator, peers_snapshot) = {
@@ -178,7 +183,7 @@ impl ReplicationCluster {
             local_shard_bytes,
             stripe_manifests,
             last_reconcile,
-            auto_seal: self.repair.auto_sealer.stats(),
+            auto_seal: self.auto_seal_stats(),
             orphan_gc: self.repair.orphan_gc.stats_snapshot(),
         })
     }
@@ -235,7 +240,6 @@ impl ReplicationCluster {
 mod tests {
     use super::*;
     use crate::config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole};
-    use arc_swap::ArcSwap;
     use contracts::{
         agent::{PromotePeer, PromoteTermRequest},
         replication::{
@@ -244,7 +248,6 @@ mod tests {
         },
     };
     use gateway_kit::ShutdownSignal;
-    use placement::PlacementPolicy;
     use pool::approval::{Owner, Runtime};
     use replication::{ApprovalApplyPort, CatchupLog, ReplState, ReplicaApplier};
     use std::sync::atomic::AtomicU32;
@@ -349,7 +352,6 @@ mod tests {
         let l_srv = transport::start_replication(
             transport::ServerConfig::loopback(0, TEST_TOKEN),
             Some(l_applier),
-            None,
         )?;
 
         // 2. Build a lagging peer holding only order 1 so follower makes partial progress (0 -> 1)
@@ -384,7 +386,6 @@ mod tests {
         let s_srv = transport::start_replication(
             transport::ServerConfig::loopback(0, TEST_TOKEN),
             Some(s_applier),
-            None,
         )?;
 
         // 3. Open follower ReplicationCluster with both peers.
@@ -412,9 +413,32 @@ mod tests {
             erasure: ErasureScheme::RS_2_1,
             reconcile: ReconcilePolicy::default(),
         };
+        let f_local = Arc::new(replication::LocalTransport::open(
+            dir.path().join("f-slabs"),
+        )?);
+        let f_target = placement::replication::ReplicaTarget {
+            replica: follower_id,
+            pool: "pool".into(),
+            node: "follower".into(),
+            zone: None,
+            rack: Some("r1".into()),
+            backing_devices: Vec::new(),
+            capacity_bytes: 64 << 20,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: placement::MediaClass::default(),
+            tier_role: placement::TierRole::default(),
+            labels: Default::default(),
+            primary_affinity: placement::default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        };
+        let f_fabric = Arc::new(replication::SlabFabric::new(
+            replication::SlabConfig::new(vec![f_target]),
+            Arc::clone(&f_local) as Arc<dyn replication::ShardTransport>,
+        )?);
         let cluster = ReplicationCluster::open(crate::lifecycle::cluster::ReplicationOpenParams {
             node_id: "follower",
-            rack: "r1",
             config: &f_cfg,
             ec: &EcSettings::default(),
             owner: &f_owner,
@@ -422,7 +446,8 @@ mod tests {
             bearer: Some(TEST_TOKEN),
             heartbeat_wake: ShutdownSignal::new(),
             rebalance_throttle_mbps: Arc::new(AtomicU32::new(0)),
-            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
+            slab_fabric: f_fabric,
+            local_shards: f_local,
         })?;
 
         // Even though `stale` advanced order 0 -> 1, `leader` has pruned past 1 so

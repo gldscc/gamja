@@ -412,6 +412,17 @@ fn lrc_12_2_2_and_rs_4_2_repair_with_straggler_quorum() -> Result<()> {
             self.inner
                 .read_range(replica, slab_id, shard_index, offset, len)
         }
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
         fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
             self.inner.delete_shard(replica, slab_id, shard_index)
         }
@@ -716,6 +727,17 @@ fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<(
             self.inner
                 .read_range(replica, slab_id, shard_index, offset, len)
         }
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
         fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
             self.inner.delete_shard(replica, slab_id, shard_index)
         }
@@ -969,6 +991,17 @@ fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<(
             self.inner
                 .read_range(replica, slab_id, shard_index, offset, len)
         }
+        fn repair_range(
+            &self,
+            replica: ReplicaId,
+            slab_id: SlabId,
+            shard_index: u8,
+            offset: u64,
+            data: &[u8],
+        ) -> Result<()> {
+            self.inner
+                .repair_range(replica, slab_id, shard_index, offset, data)
+        }
         fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
             self.inner.delete_shard(replica, slab_id, shard_index)
         }
@@ -1056,6 +1089,18 @@ impl ShardTransport for ToggleFailWriteTransport {
     ) -> Result<Vec<u8>> {
         self.inner
             .read_range(replica, slab_id, shard_index, offset, len)
+    }
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
     }
 
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
@@ -1202,5 +1247,74 @@ fn multi_stripe_append_batch_and_pin_release_batch_coalesce_cleanly() -> Result<
     for (actual, expected) in got.iter().zip(chunks.iter()) {
         assert_eq!(actual.as_ref(), expected.as_slice());
     }
+    Ok(())
+}
+
+#[test]
+fn sf90_placement_policy_and_local_shard_scan_and_repair_range() -> Result<()> {
+    let dir = TempDir::new()?;
+    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let mut targets: Vec<ReplicaTarget> = (1..=6)
+        .map(|i| {
+            let mut t = make_target(i, 100 - i, false);
+            t.zone = Some(if i <= 3 {
+                "zone-a".into()
+            } else {
+                "zone-b".into()
+            });
+            t.rack = Some(format!("rack-{}", (i - 1) % 3));
+            t
+        })
+        .collect();
+    // Put zone-a + manual rs_2_1 -> selects 3 nodes inside zone-a (even though 6 nodes exist).
+    let mut policy = placement::PlacementPolicy::default();
+    policy
+        .required_labels
+        .insert("zone".into(), "zone-a".into());
+    policy
+        .preferred_labels
+        .insert("erasure_policy".into(), "rs_2_1".into());
+    policy
+        .preferred_labels
+        .insert("failure_domain".into(), "rack".into());
+
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.fault_tolerance = 1;
+    cfg.placement_policy.store(Arc::new(policy));
+    let fabric = SlabFabric::new(cfg, Arc::clone(&local) as Arc<dyn ShardTransport>)?;
+    assert_eq!(fabric.current_profile()?, ErasureProfile::RS_2_1);
+
+    let data = pseudo_random(777, 128 * 1024);
+    let ptr = fabric.put(&data)?;
+    assert_eq!(fabric.directory().slab_count(), 1);
+    let ids = fabric.directory().list_slab_ids(None, 8);
+    assert_eq!(ids, vec![ptr.slab_id]);
+    let stripes = fabric.directory().slab_stripes(ptr.slab_id);
+    assert_eq!(stripes.len(), 1);
+    let loc = &stripes[0].location;
+    assert_eq!(loc.shards.len(), 3);
+    for s in &loc.shards {
+        let rep = ReplicaId(s.replica);
+        let tgt = targets.iter().find(|t| t.replica == rep).unwrap();
+        assert_eq!(tgt.zone.as_deref(), Some("zone-a"));
+    }
+
+    let discovered = local.list_local_shards()?;
+    assert_eq!(discovered.len(), 3);
+    // Corrupt shard 1 on disk, reconstruct via SlabFabric, and repair_range in-place.
+    let disk_off = stripes[0].shard_disk_offsets[1].unwrap();
+    let shard_len = stripes[0].header.shard_bytes as usize;
+    let rep1 = ReplicaId(loc.shards[1].replica);
+    local.repair_range(rep1, ptr.slab_id, 1, disk_off, &vec![0xAA; shard_len])?;
+    let recon = fabric.reconstruct_stripe_shards(&stripes[0], &[])?;
+    assert_eq!(recon.originally_valid, vec![true, false, true]);
+    local.repair_range(rep1, ptr.slab_id, 1, disk_off, &recon.shards[1])?;
+    let recon_after = fabric.reconstruct_stripe_shards(&stripes[0], &[])?;
+    assert_eq!(recon_after.originally_valid, vec![true, true, true]);
+    assert_eq!(
+        fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
+        data.as_slice()
+    );
+    targets.clear();
     Ok(())
 }

@@ -198,19 +198,15 @@ pub(super) fn spawn_background_workers(
     if config.gc.scrub_interval_secs > 0 {
         let scrub_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
         let scrub_worker_ref = data.scrubber.clone();
-        let scrub_repl = repl_shield.replication.clone();
+        let scrub_fabric = storage.slab_plane.fabric.clone();
         let scrub_maint = storage.maintenance.clone();
         let scrub_interval = Duration::from_secs(config.gc.scrub_interval_secs);
         workers.spawn_periodic("gamja-scrubber", scrub_interval, move || {
             let _lease = &scrub_lease;
             let _guard = scrub_maint.enter(MaintenanceKind::Scrub);
-            if let Some(repl) = &scrub_repl {
-                let stores = repl.shard_store_map();
-                scrub_worker_ref.scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
-            } else {
-                scrub_worker_ref.scrub_once(None, None)
-            }
-            .map(|_| ())
+            scrub_worker_ref
+                .scrub_once(Some(scrub_fabric.as_ref()))
+                .map(|_| ())
         })?;
     }
 

@@ -102,6 +102,7 @@ impl<T> SlotWindow<T> {
     }
 
     /// Create a lazily allocated projection window that reserves zero bytes until first insert.
+    #[cfg(test)]
     pub(crate) fn lazy(store: Arc<Store>, label: &'static str) -> Self {
         Self {
             store,

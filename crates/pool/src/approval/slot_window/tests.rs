@@ -3,12 +3,11 @@ use crate::{
     Pool,
     approval::{Footprint, Resource},
     files_approval, object_approval,
-    test_support::{create_file_inode, create_image, grp_id, rep_id, seg_id, setup_block_vol},
+    test_support::{create_file_inode, create_image, setup_block_vol},
 };
 use bytes::Bytes;
 use contracts::{
     block::{Access as BlockAccess, BlockOwner, SECTOR_BYTES},
-    replication::{ErasureScheme, ShardDigest, ShardPlacement, StripeManifest, StripeState},
     routing::ShardId,
 };
 use filesystem::BLOCK_BYTES;
@@ -220,35 +219,10 @@ fn slot_window_wraparound_replaces_and_retires_across_slot_cycles() -> Result<()
     Ok(())
 }
 
-fn make_manifest(seg_byte: u8, epoch: u64) -> StripeManifest {
-    let scheme = ErasureScheme::RS_2_1;
-    StripeManifest {
-        version: StripeManifest::VERSION,
-        segment: seg_id(seg_byte),
-        group: grp_id(1),
-        manifest_epoch: epoch,
-        scheme,
-        segment_bytes: 4096,
-        shard_bytes: scheme.shard_bytes_for(4096).unwrap(),
-        segment_digest: ShardDigest::from_bytes(&[seg_byte, epoch as u8]),
-        shards: (0..scheme.total_shards())
-            .map(|i| ShardPlacement {
-                shard_index: i as u8,
-                replica: rep_id((i + 1) as u8),
-                node: format!("node-{i}"),
-                digest: ShardDigest::from_bytes(&[i as u8, epoch as u8]),
-            })
-            .collect(),
-        state: StripeState::Sealed,
-        hot_local_released: false,
-    }
-}
-
 enum ViewCmd {
     Block(crate::block::approval::Mutation),
     Files(Box<files_approval::Mutation>),
     S3(Box<object_approval::Mutation>),
-    Manifest(Box<StripeManifest>, Option<u64>),
 }
 
 struct StopOnDrop<'a>(&'a AtomicBool);
@@ -265,7 +239,6 @@ struct SharedViewsHarness {
     block_owner: crate::block::NativeBlockShard,
     inode: u64,
     block_access: BlockAccess,
-    seg: contracts::replication::SegmentId,
 }
 
 impl SharedViewsHarness {
@@ -287,7 +260,6 @@ impl SharedViewsHarness {
             Pool::open_shared::<ViewCmd, 4>(std::slice::from_ref(&image), None, Limits::default())?;
         let files = bound.pool.filesystem(FILES_DS, false)?;
         let block_owner = crate::block::NativeBlockShard::new(bound.pool.store.clone(), ShardId(2));
-        let seg = make_manifest(1, 1).segment;
         Ok(Self {
             _dir: dir,
             bound,
@@ -295,7 +267,6 @@ impl SharedViewsHarness {
             block_owner,
             inode,
             block_access,
-            seg,
         })
     }
 
@@ -311,13 +282,11 @@ impl SharedViewsHarness {
                     Block(crate::block::approval::PreparedStage),
                     Files(Box<files_approval::PreparedStage>),
                     S3(Box<object_approval::PreparedStage>),
-                    Manifest(replication::ManifestPreparedStage),
                 }
                 enum Context {
                     Block(crate::block::approval::PreparedContext),
                     Files(files_approval::PreparedContext),
                     S3(Box<object_approval::PreparedContext>),
-                    Manifest(crate::approval::manifests::ManifestPreparedContext),
                 }
                 let mut receipts = Vec::with_capacity(items.len());
                 let mut stages = Vec::with_capacity(items.len());
@@ -344,16 +313,11 @@ impl SharedViewsHarness {
                                 .unwrap();
                             (Stage::S3(Box::new(s)), Context::S3(Box::new(c)))
                         }
-                        ViewCmd::Manifest(m, exp) => {
-                            let (s, c) = shared.manifests.prepare_batch(&m, exp).unwrap();
-                            (Stage::Manifest(s), Context::Manifest(c))
-                        }
                     };
                     stages.push(stage);
                     contexts.push(ctx);
                 }
-                let (mut bf, mut ff, mut sf, mut mf) =
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut bf, mut ff, mut sf) = (Vec::new(), Vec::new(), Vec::new());
                 let mut parts = Vec::with_capacity(stages.len());
                 for (idx, st) in stages.iter_mut().enumerate() {
                     match st {
@@ -372,11 +336,6 @@ impl SharedViewsHarness {
                             sf = it.collect();
                             parts.push((idx, ep, enc, d, 2u8));
                         }
-                        Stage::Manifest(s) => {
-                            let (ep, enc, b) = s.batch_parts();
-                            mf = vec![b];
-                            parts.push((idx, ep, enc, &[][..], 3u8));
-                        }
                     }
                 }
                 let mut records: Vec<_> = parts
@@ -390,8 +349,7 @@ impl SharedViewsHarness {
                             frames: match kind {
                                 0 => &bf,
                                 1 => &ff,
-                                2 => &sf,
-                                _ => &mf,
+                                _ => &sf,
                             },
                         },
                     )
@@ -402,7 +360,6 @@ impl SharedViewsHarness {
                             Context::Block(c) => c.project(&shared.block, payload, record),
                             Context::Files(c) => c.project(&shared.files, payload, record),
                             Context::S3(c) => c.project(&shared.objects, payload, record),
-                            Context::Manifest(c) => c.project(&shared.manifests, payload, record),
                         }
                     });
                 let mut out = BatchOutcomes::new();
@@ -413,7 +370,7 @@ impl SharedViewsHarness {
                                 c.record_access(&self.block_owner);
                                 Ok(())
                             }
-                            Context::Files(..) | Context::Manifest(..) => Ok(()),
+                            Context::Files(..) => Ok(()),
                             Context::S3(c) => c.take_object().map(|o| {
                                 *s3_version = Some(o.version);
                             }),
@@ -498,26 +455,6 @@ impl SharedViewsHarness {
             .prepared(receipt, ViewCmd::S3(Box::new(mutation)))
     }
 
-    fn enqueue_manifest(&self, mepoch: u64) -> Result<()> {
-        let receipt = self
-            .bound
-            .shared
-            .executor
-            .register(Footprint::Single([Access {
-                resource: Resource::StripeManifest(self.seg.0),
-                start: 0,
-                end: 1,
-                write: true,
-            }]))?;
-        self.bound.shared.executor.prepared(
-            receipt,
-            ViewCmd::Manifest(
-                Box::new(make_manifest(1, mepoch)),
-                (mepoch > 1).then_some(mepoch - 1),
-            ),
-        )
-    }
-
     fn read_s3_step(&self, last_s3: &mut u64) -> Result<()> {
         let (pool, shared) = (&self.bound.pool, &self.bound.shared);
         let info = shared.objects.head(pool, S3_DS, S3_KEY)?;
@@ -575,19 +512,6 @@ impl SharedViewsHarness {
         Ok(())
     }
 
-    fn read_manifest_step(&self, last_m: &mut u64) -> Result<()> {
-        let shared = &self.bound.shared;
-        if let Some(m) = shared.manifests.get(self.seg)? {
-            assert!(
-                m.manifest_epoch >= *last_m
-                    && shared.manifests.list(None, 16)?.len() == 1
-                    && shared.manifests.count()? >= 1
-            );
-            *last_m = m.manifest_epoch;
-        }
-        Ok(())
-    }
-
     fn run_with_readers(
         &self,
         reader_kinds: &[u8],
@@ -604,15 +528,14 @@ impl SharedViewsHarness {
                 .map(|kind| {
                     let (stop, observed_reads, ready) = (&stop, &observed_reads, &ready);
                     scope.spawn(move || -> Result<()> {
-                        let (mut buf, mut fbuf, mut last_s3, mut last_m) =
-                            ([0u8; 2 * SECTOR_BYTES], [0u8; 512], 0u64, 0u64);
+                        let (mut buf, mut fbuf, mut last_s3) =
+                            ([0u8; 2 * SECTOR_BYTES], [0u8; 512], 0u64);
                         ready.wait();
                         while !stop.load(Ordering::Acquire) {
                             match kind {
                                 0 => self.read_s3_step(&mut last_s3)?,
                                 1 => self.read_files_step(&mut fbuf)?,
-                                2 => self.read_block_step(&mut buf)?,
-                                _ => self.read_manifest_step(&mut last_m)?,
+                                _ => self.read_block_step(&mut buf)?,
                             }
                             observed_reads.fetch_add(1, Ordering::Relaxed);
                         }
@@ -700,43 +623,15 @@ fn concurrent_files_and_block_projection_reads_and_retirement() -> Result<()> {
 }
 
 #[test]
-fn concurrent_manifest_projection_reads_and_retirement() -> Result<()> {
-    let fx = SharedViewsHarness::open()?;
-    let mut s3_version = None;
-    let reads = fx.run_with_readers(&[3, 3], || {
-        for round in 2..=25u64 {
-            fx.enqueue_manifest(round - 1)?;
-            fx.dispatch(&mut s3_version)?;
-            if round % 3 == 0 {
-                let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
-            }
-        }
-        Ok(())
-    })?;
-    assert!(reads > 0);
-    assert_eq!(
-        fx.bound
-            .shared
-            .manifests
-            .get(fx.seg)?
-            .unwrap()
-            .manifest_epoch,
-        24
-    );
-    Ok(())
-}
-
-#[test]
-fn concurrent_all_4_views_batched_commit_and_retire() -> Result<()> {
+fn concurrent_all_3_views_batched_commit_and_retire() -> Result<()> {
     let fx = SharedViewsHarness::open()?;
     let mut s3_version = fx.seed_s3()?;
-    let reads = fx.run_with_readers(&[0, 1, 2, 3, 0, 1, 2, 3], || {
+    let reads = fx.run_with_readers(&[0, 1, 2, 0, 1, 2], || {
         for round in 2..=25u64 {
             let byte = round as u8;
             fx.enqueue_block(byte)?;
             fx.enqueue_files(byte)?;
             fx.enqueue_s3(ObjectCondition::Version(s3_version.unwrap()), byte)?;
-            fx.enqueue_manifest(round - 1)?;
             fx.dispatch(&mut s3_version)?;
             if round % 3 == 0 {
                 let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
@@ -765,15 +660,6 @@ fn concurrent_all_4_views_batched_commit_and_retire() -> Result<()> {
             .head(&fx.bound.pool, S3_DS, S3_KEY)?
             .application_metadata,
         [25u8]
-    );
-    assert_eq!(
-        fx.bound
-            .shared
-            .manifests
-            .get(fx.seg)?
-            .unwrap()
-            .manifest_epoch,
-        24
     );
     Ok(())
 }

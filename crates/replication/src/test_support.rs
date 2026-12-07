@@ -2,20 +2,17 @@
 use super::*;
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
-    ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, SegmentId,
-    ShardKey, ShardMeta, ShardStore, StripeManifest,
+    AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+    ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
 };
 use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
+    collections::BTreeMap,
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -34,10 +31,6 @@ pub(crate) fn rep_id(n: u8) -> ReplicaId {
 
 pub(crate) fn grp_id(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
-}
-
-pub(crate) fn seg_id(n: u8) -> SegmentId {
-    SegmentId(id16(n))
 }
 
 pub(crate) fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -182,181 +175,6 @@ impl QuorumReplica for FaultyQuorumPeer {
             return Err(sim_offline("simulated peer offline"));
         }
         self.inner_arc()?.fetch_log(request)
-    }
-}
-
-pub(crate) struct InstrumentedShardStore {
-    pub(crate) inner: Arc<LocalShardStore>,
-    offline: AtomicBool,
-    get_calls: AtomicUsize,
-    head_calls: AtomicUsize,
-    put_calls: AtomicUsize,
-}
-
-impl InstrumentedShardStore {
-    pub(crate) fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            offline: AtomicBool::new(false),
-            get_calls: AtomicUsize::new(0),
-            head_calls: AtomicUsize::new(0),
-            put_calls: AtomicUsize::new(0),
-        })
-    }
-
-    pub(crate) fn set_offline(&self, v: bool) {
-        self.offline.store(v, Ordering::Release);
-    }
-
-    pub(crate) fn reset_counts(&self) {
-        self.get_calls.store(0, Ordering::Release);
-        self.head_calls.store(0, Ordering::Release);
-        self.put_calls.store(0, Ordering::Release);
-    }
-
-    pub(crate) fn get_calls(&self) -> usize {
-        self.get_calls.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn put_calls(&self) -> usize {
-        self.put_calls.load(Ordering::Acquire)
-    }
-
-    fn check(&self) -> Result<()> {
-        if self.offline.load(Ordering::Acquire) {
-            Err(sim_offline("simulated shard node offline"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl ShardStore for InstrumentedShardStore {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
-    }
-
-    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        self.put_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.put_shard(meta, input)
-    }
-
-    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
-        self.get_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.get_shard(key, output)
-    }
-
-    fn get_shard_range(
-        &self,
-        key: ShardKey,
-        off: u64,
-        len: u64,
-        out: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        self.get_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.get_shard_range(key, off, len, out)
-    }
-
-    fn head_shard(&self, key: ShardKey, verify: bool) -> Result<ShardMeta> {
-        self.head_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.head_shard(key, verify)
-    }
-
-    fn delete_shard(&self, key: ShardKey) -> Result<()> {
-        self.check()?;
-        self.inner.delete_shard(key)
-    }
-}
-
-pub(crate) fn flip_bit_on_disk(path: &Path, payload_offset: u64) -> Result<()> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    file.seek(SeekFrom::Start(4096 + payload_offset))?;
-    let mut byte = [0u8; 1];
-    file.read_exact(&mut byte)?;
-    byte[0] ^= 0x80;
-    file.seek(SeekFrom::Start(4096 + payload_offset))?;
-    file.write_all(&byte)?;
-    file.sync_data()?;
-    Ok(())
-}
-
-pub(crate) struct ShardCluster {
-    pub(crate) targets: Vec<ReplicaTarget>,
-    pub(crate) raw_stores: BTreeMap<ReplicaId, Arc<LocalShardStore>>,
-    pub(crate) inst_stores: BTreeMap<ReplicaId, Arc<InstrumentedShardStore>>,
-    pub(crate) stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-}
-
-impl ShardCluster {
-    pub(crate) fn open(dir: &Path, store: &Arc<Store>, count: u8, racks: u8) -> Result<Self> {
-        let mut targets = Vec::new();
-        let mut raw_stores = BTreeMap::new();
-        let mut inst_stores = BTreeMap::new();
-        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-        for idx in 1..=count {
-            let rack = if racks == 0 {
-                format!("rack-{idx}")
-            } else {
-                format!("rack-{}", (idx - 1) % racks)
-            };
-            targets.push(make_target(idx, &rack));
-            let local = Arc::new(LocalShardStore::open(
-                rep_id(idx),
-                dir.join(format!("shards-{idx:02}")),
-                store.clone(),
-            )?);
-            let inst = InstrumentedShardStore::new(local.clone());
-            raw_stores.insert(rep_id(idx), local);
-            inst_stores.insert(rep_id(idx), inst.clone());
-            stores.insert(rep_id(idx), inst);
-        }
-        Ok(Self {
-            targets,
-            raw_stores,
-            inst_stores,
-            stores,
-        })
-    }
-
-    pub(crate) fn reset_counts(&self) {
-        self.inst_stores.values().for_each(|s| s.reset_counts());
-    }
-
-    pub(crate) fn snapshot(&self) -> ClusterSnapshot {
-        ClusterSnapshot {
-            targets: self.targets.clone(),
-            stores: self.stores.clone(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn seal(
-        &self,
-        sealer: &SegmentSealer,
-        group: ReplicaGroupId,
-        seg: SegmentId,
-        scheme: ErasureScheme,
-        payload: &[u8],
-        manifests: &dyn ManifestStore,
-        exclude: &BTreeSet<ReplicaId>,
-    ) -> Result<StripeManifest> {
-        sealer.seal_bytes(
-            payload,
-            SealRequest {
-                group,
-                segment: seg,
-                scheme,
-                targets: &self.targets,
-                exclude_replicas: exclude,
-                stores: &self.stores,
-                manifests,
-            }
-            .with_cluster_map(None),
-        )
     }
 }
 

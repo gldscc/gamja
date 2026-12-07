@@ -55,6 +55,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) scrub_iops_limit: Arc<AtomicU32>,
     pub(in crate::runtime) rebalance_throttle_mbps: Arc<AtomicU32>,
     pub(in crate::runtime) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
+    pub(in crate::runtime) slab_fabric: Arc<replication::SlabFabric>,
 }
 
 impl AgentAdminService {
@@ -122,7 +123,17 @@ impl AgentAdminService {
     }
 
     pub(in crate::runtime) fn set_placement_policy(&self, policy: placement::PlacementPolicy) {
-        self.placement_policy.store(Arc::new(policy));
+        if **self.placement_policy.load() == policy {
+            return;
+        }
+        if let Err(err) = self.slab_fabric.update_placement_policy(policy.clone()) {
+            self.placement_policy.store(Arc::new(policy));
+            model::log::warn(
+                "gamja-agent",
+                "failed to rotate slab fabric after placement policy update",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {

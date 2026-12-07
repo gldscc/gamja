@@ -190,6 +190,14 @@ impl ClusterMap {
         Ok(Some(indices))
     }
 
+    /// Select disjoint target indices seeded with existing surviving shards/nodes.
+    pub fn select_remaining_target_indices(
+        &self,
+        req: ReplacementRequest<'_>,
+    ) -> Result<Vec<usize>> {
+        self.select_replacement_indices(req)
+    }
+
     pub(crate) fn select_replacement_indices(
         &self,
         req: ReplacementRequest<'_>,
@@ -244,12 +252,13 @@ impl ClusterMap {
     }
 }
 
-pub(crate) struct ReplacementRequest<'a> {
-    pub(crate) key: ChunkId,
-    pub(crate) count: usize,
-    pub(crate) required_bytes: u64,
-    pub(crate) policy: &'a PlacementPolicy,
-    pub(crate) exclude_replicas: &'a BTreeSet<ReplicaId>,
-    pub(crate) surviving_nodes: &'a [&'a str],
-    pub(crate) surviving_replicas: &'a [ReplicaId],
+/// Seeded disjoint placement request excluding surviving nodes/replicas/devices.
+pub struct ReplacementRequest<'a> {
+    pub key: ChunkId,
+    pub count: usize,
+    pub required_bytes: u64,
+    pub policy: &'a PlacementPolicy,
+    pub exclude_replicas: &'a BTreeSet<ReplicaId>,
+    pub surviving_nodes: &'a [&'a str],
+    pub surviving_replicas: &'a [ReplicaId],
 }

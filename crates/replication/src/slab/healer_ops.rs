@@ -1,0 +1,233 @@
+//! `SlabFabric` verification, RS/LRC reconstruction, healed-slab WAL commits, and GC helpers
+//! consumed by `BitRotScrubber`, `SelfHealer`, and `OrphanShardGc`.
+#![forbid(unsafe_code)]
+
+use super::{
+    format::{ErasureProfile, SegmentHeader, SlabShardStripeFrame},
+    store::SlabFabric,
+    writer::{StripeRecord, get_lrc_codec, get_rs_codec},
+};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabId, SlabLoc},
+};
+use erasure::reconstruct_verified;
+use model::{ChunkId, Error, Result, crypto::ct_eq, exec::global_fanout_pool, io, time::now_ms};
+use placement::ClusterMap;
+use std::sync::Arc;
+
+/// Output of [`SlabFabric::reconstruct_stripe_shards`] for scrubbers and self-healers.
+pub struct ReconstructedStripe {
+    /// Complete digest-verified shard buffers `0..total_shards`.
+    pub shards: Vec<Vec<u8>>,
+    /// Per-shard integrity prior to reconstruction (`false` for missing/corrupt/skipped).
+    pub originally_valid: Vec<bool>,
+}
+
+impl ErasureProfile {
+    /// Return whether `present` satisfies RS data threshold or an exact LRC decode plan.
+    pub fn is_recoverable(self, present: &[bool]) -> Result<bool> {
+        let total = self.total_shards();
+        if present.len() != total {
+            return Err(Error::InvalidArgument(
+                "present shard bitmap length disagrees with erasure profile".into(),
+            ));
+        }
+        match self {
+            Self::Single => Ok(present[0]),
+            Self::Rs { data_shards, .. } => {
+                Ok(present.iter().filter(|&&ok| ok).count() >= usize::from(data_shards))
+            }
+            Self::Lrc {
+                data_shards,
+                local_parities,
+                global_parities,
+            } => {
+                let lrc = get_lrc_codec(data_shards, local_parities, global_parities)?;
+                Ok(lrc.plan_reconstruct(present).is_ok())
+            }
+        }
+    }
+}
+
+impl SlabFabric {
+    /// Snapshot the cached [`ClusterMap`] for replacement planning, or build one on demand.
+    pub fn cluster_map_snapshot(&self) -> Result<ClusterMap> {
+        let cfg = self.config.read();
+        if let Some(map) = &cfg.cluster_map {
+            return Ok(map.clone());
+        }
+        ClusterMap::build(1, cfg.targets.clone(), Default::default())
+    }
+
+    /// Retire an empty or superseded slab in `StripeDir`, `CasIndex`, and `MetaWal`.
+    /// Returns `Ok(None)` if `slab_id` is currently active or already removed.
+    pub fn retire_slab_for_gc(&self, slab_id: SlabId) -> Result<Option<Arc<SlabLoc>>> {
+        if slab_id == self.active_slab_id() {
+            return Ok(None);
+        }
+        let Some(loc) = self.directory.remove_slab(slab_id) else {
+            return Ok(None);
+        };
+        self.delta_index.invalidate_slab(slab_id);
+        self.slab_plans.lock().remove(&slab_id);
+        self.cas.mark_slab_retired(slab_id);
+        if let Some(wal) = &self.wal {
+            wal.record_retire_slab(slab_id)?;
+            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+        }
+        Ok(Some(loc))
+    }
+
+    /// Atomically persist repaired shard locations, offsets, and digests into `StripeDir` and `MetaWal`.
+    pub fn commit_healed_slab(
+        &self,
+        slab_id: SlabId,
+        new_location: Arc<SlabLoc>,
+        new_stripes: Vec<Arc<StripeRecord>>,
+    ) -> Result<bool> {
+        self.delta_index.invalidate_slab(slab_id);
+        let updated =
+            self.directory
+                .replace_slab_records(slab_id, new_location, new_stripes.clone());
+        if !updated {
+            return Ok(false);
+        }
+        self.slab_plans.lock().remove(&slab_id);
+        if let Some(wal) = &self.wal {
+            wal.record_healed_slab(&new_stripes)?;
+            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+        }
+        Ok(true)
+    }
+
+    /// Read all shards of `record` (skipping `skip_indices`), verify every shard against
+    /// `record.shard_digests` via `model::crypto::ct_eq`, and reconstruct missing/corrupt
+    /// shards using `crates/erasure`.
+    pub fn reconstruct_stripe_shards(
+        &self,
+        record: &StripeRecord,
+        skip_indices: &[usize],
+    ) -> Result<ReconstructedStripe> {
+        let profile = record.header.profile;
+        let total = profile.total_shards();
+        let shard_len = record.header.shard_bytes as usize;
+        if record.location.shards.len() != total
+            || record.shard_disk_offsets.len() != total
+            || record.shard_digests.len() != total
+        {
+            return Err(Error::Corruption(
+                "slab stripe metadata length disagrees with profile total shards".into(),
+            ));
+        }
+
+        let slab_id = record.header.slab_id;
+        let mut jobs = Vec::with_capacity(total);
+        for s in 0..total {
+            let offset = if skip_indices.contains(&s) {
+                None
+            } else {
+                record.shard_disk_offsets[s]
+            };
+            let replica = ReplicaId(record.location.shards[s].replica);
+            let transport = Arc::clone(&self.transport);
+            jobs.push((s, offset, replica, transport));
+        }
+
+        let io_class = io::current();
+        let fetched =
+            global_fanout_pool().map(jobs, move |(s, maybe_off, replica, transport)| {
+                io::with_class(io_class, || {
+                    let Some(off) = maybe_off else {
+                        return (s, None);
+                    };
+                    match transport.read_range(replica, slab_id, s as u8, off, shard_len) {
+                        Ok(buf) if buf.len() == shard_len => (s, Some(buf)),
+                        _ => (s, None),
+                    }
+                })
+            })?;
+
+        let mut shards: Vec<Vec<u8>> = (0..total).map(|_| Vec::new()).collect();
+        let mut valid = vec![false; total];
+        for (s, maybe_buf) in fetched {
+            if let Some(buf) = maybe_buf {
+                let actual = ChunkId::from_bytes(&buf);
+                if ct_eq(&actual.0, &record.shard_digests[s].0) {
+                    shards[s] = buf;
+                    valid[s] = true;
+                }
+            }
+        }
+        if valid.iter().all(|&ok| ok) {
+            return Ok(ReconstructedStripe {
+                shards,
+                originally_valid: valid,
+            });
+        }
+
+        for (idx, shard) in shards.iter_mut().enumerate() {
+            if !valid[idx] {
+                shard.resize(shard_len, 0);
+            }
+        }
+
+        let present = valid.clone();
+        match profile {
+            ErasureProfile::Single => {
+                return Err(Error::Corruption(
+                    "single-replica slab shard failed verification; unrecoverable".into(),
+                ));
+            }
+            ErasureProfile::Rs {
+                data_shards,
+                parity_shards,
+            } => {
+                let rs = get_rs_codec(data_shards, parity_shards)?;
+                reconstruct_verified(rs.as_ref(), &mut shards, &present, &record.shard_digests)?;
+            }
+            ErasureProfile::Lrc {
+                data_shards,
+                local_parities,
+                global_parities,
+            } => {
+                let lrc = get_lrc_codec(data_shards, local_parities, global_parities)?;
+                reconstruct_verified(lrc.as_ref(), &mut shards, &present, &record.shard_digests)?;
+            }
+        }
+
+        Ok(ReconstructedStripe {
+            shards,
+            originally_valid: present,
+        })
+    }
+
+    /// Encode an on-disk [`SegmentHeader`] for appending repaired shards onto replacement nodes.
+    pub fn encode_segment_header(
+        slab_id: SlabId,
+        shard_index: u8,
+        profile: ErasureProfile,
+        epoch: u64,
+        location: &SlabLoc,
+    ) -> Result<Vec<u8>> {
+        SegmentHeader {
+            version: SegmentHeader::VERSION,
+            slab_id,
+            shard_index,
+            profile,
+            epoch,
+            created_at_ms: now_ms(),
+            location: location.clone(),
+        }
+        .encode()
+    }
+
+    /// Encode an on-disk [`SlabShardStripeFrame`] matching an existing [`StripeRecord`].
+    pub fn encode_stripe_frame(record: &StripeRecord) -> Result<Vec<u8>> {
+        SlabShardStripeFrame {
+            header: record.header,
+            shard_digests: record.shard_digests.iter().map(|c| c.0).collect(),
+        }
+        .encode()
+    }
+}

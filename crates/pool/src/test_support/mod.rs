@@ -7,7 +7,7 @@ use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     block::{Access, Attachment, VolumeId},
     frames::{FrameCredit, FrameSink},
-    replication::{ReplicaGroupId, ReplicaId, SegmentId},
+    replication::{ReplicaGroupId, ReplicaId},
     routing::{OwnerEpoch, ShardId},
 };
 
@@ -33,9 +33,6 @@ pub(crate) fn rep_id(n: u8) -> ReplicaId {
 }
 pub(crate) fn grp_id(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
-}
-pub(crate) fn seg_id(n: u8) -> SegmentId {
-    SegmentId(id16(n))
 }
 
 pub(crate) fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {

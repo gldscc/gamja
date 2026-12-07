@@ -92,12 +92,7 @@ pub mod opcode {
     pub const TABLE_OP: u8 = 0x31;
     pub const TABLE_SPLIT: u8 = 0x32;
 
-    // P2: Background EC shards / scrub / GC / telemetry / vector compaction
-    pub const SHARD_PUT: u8 = 0x40;
-    pub const SHARD_GET: u8 = 0x41;
-    pub const SHARD_GET_RANGE: u8 = 0x42;
-    pub const SHARD_HEAD: u8 = 0x43;
-    pub const SHARD_DELETE: u8 = 0x44;
+    // P2: Background scrub / GC / telemetry / vector compaction
     pub const AGENT_TELEMETRY: u8 = 0x45;
     pub const TABLE_ADMIN: u8 = 0x46;
 

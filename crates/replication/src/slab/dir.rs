@@ -50,7 +50,16 @@ impl StripeDir {
             location: Arc::clone(&record.location),
             stripes: Vec::new(),
         });
-        record.location = Arc::clone(&entry.location);
+        if entry.location != record.location {
+            entry.location = Arc::clone(&record.location);
+            for existing in &mut entry.stripes {
+                let mut cloned = (**existing).clone();
+                cloned.location = Arc::clone(&entry.location);
+                *existing = Arc::new(cloned);
+            }
+        } else {
+            record.location = Arc::clone(&entry.location);
+        }
         let arc_rec = Arc::new(record);
         if entry
             .stripes
@@ -114,6 +123,54 @@ impl StripeDir {
             .write()
             .remove(&slab_id)
             .map(|e| e.location)
+    }
+
+    pub fn slab_count(&self) -> usize {
+        self.shards.iter().map(|s| s.read().len()).sum()
+    }
+
+    /// Return at most `limit` active slab IDs strictly greater than `after` in ascending order.
+    pub fn list_slab_ids(&self, after: Option<SlabId>, limit: usize) -> Vec<SlabId> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.read();
+            for &id in guard.keys() {
+                if after.is_none_or(|cursor| id > cursor) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.truncate(limit);
+        ids
+    }
+
+    /// Snapshot committed stripe records belonging to `slab_id` in offset order.
+    pub fn slab_stripes(&self, slab_id: SlabId) -> Vec<Arc<StripeRecord>> {
+        self.shards[dir_shard(slab_id)]
+            .read()
+            .get(&slab_id)
+            .map(|e| e.stripes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Atomically replace `slab_id`'s placement and stripe records after healing/relocation.
+    pub fn replace_slab_records(
+        &self,
+        slab_id: SlabId,
+        new_location: Arc<SlabLoc>,
+        new_stripes: Vec<Arc<StripeRecord>>,
+    ) -> bool {
+        let mut guard = self.shards[dir_shard(slab_id)].write();
+        let Some(entry) = guard.get_mut(&slab_id) else {
+            return false;
+        };
+        entry.location = new_location;
+        entry.stripes = new_stripes;
+        true
     }
 
     /// Snapshot all active stripe records in deterministic `(SlabId, logical_offset)` order.

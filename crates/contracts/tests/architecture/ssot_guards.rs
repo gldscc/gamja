@@ -38,8 +38,8 @@ use super::{
 const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
     "apps/gw-table/src/",
     "crates/table/src/engine/hybrid_search/",
-    "crates/replication/src/reader/",
-    "crates/replication/src/sealer/",
+    "crates/replication/src/slab/",
+    "crates/replication/src/healer/",
     "crates/vector/src/spfresh/",
     "crates/erasure/src/",
     "apps/agent/src/lifecycle/",
@@ -2826,4 +2826,102 @@ fn foundation_b_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comme
     "#;
     let hits = scan_foundation_b_prod_purged_locks("crates/pool/src/lib.rs", sample);
     assert_eq!(hits.len(), 8, "unexpected Foundation-B hits: {hits:?}");
+}
+
+fn scan_foundation_c_prod_purged_locks(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let mut sanitized = masked
+            .replace("MaintenanceKind::AutoSealer", "")
+            .replace("Self::AutoSealer", "");
+        if rel == "crates/contracts/src/agent/telemetry.rs" && sanitized.trim() == "AutoSealer," {
+            sanitized.clear();
+        }
+        let idents = rust_identifiers(&sanitized);
+        if code.contains("GJSHD001") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden purged Foundation-C magic token `GJSHD001`"
+            ));
+        }
+        for ident in [
+            "StripeManifest",
+            "ShardStore",
+            "LocalShardStore",
+            "ErasureReader",
+            "SegmentSealer",
+            "AutoSealer",
+            "ManifestStore",
+            "ReplicationShardHeader",
+            "ReplicationManifestMutation",
+            "ReplicationManifest",
+        ] {
+            if idents.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged Foundation-C identifier `{ident}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn foundation_c_purge_and_slab_ssot_guards() {
+    let root = workspace_root();
+    for removed in [
+        "crates/replication/src/sealer",
+        "crates/replication/src/auto_sealer",
+        "crates/replication/src/reader",
+        "crates/replication/src/shard_store",
+        "crates/replication/src/reader_test.rs",
+        "crates/replication/src/state/view.rs",
+        "crates/pool/src/approval/manifests.rs",
+        "crates/contracts/src/replication/erasure/manifest.rs",
+        "crates/contracts/src/replication/erasure/shard.rs",
+    ] {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Foundation-C path must not be reintroduced"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_foundation_c_prod_purged_locks(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Foundation-C SSOT purge violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn foundation_c_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let sample = r#"
+        // StripeManifest ShardStore AutoSealer GJSHD001 in comment must be ignored.
+        use contracts::agent::MaintenanceKind;
+        fn ok_wire() { let _ = MaintenanceKind::AutoSealer; }
+        struct Bad { a: StripeManifest, b: LocalShardStore, c: ErasureReader, d: SegmentSealer }
+        fn bad_more(e: AutoSealer, f: &dyn ShardStore, g: &dyn ManifestStore) {}
+        const M: &[u8] = b"GJSHD001";
+        enum BadMagic { ReplicationShardHeader, ReplicationManifestMutation, ReplicationManifest }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = "GJSHD001";
+            }
+        }
+    "#;
+    let hits = scan_foundation_c_prod_purged_locks("crates/replication/src/lib.rs", sample);
+    assert_eq!(hits.len(), 11, "unexpected Foundation-C hits: {hits:?}");
 }

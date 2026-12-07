@@ -16,8 +16,7 @@ use nfs::remote::RemoteMountRouter;
 use pki::{PeerRole, peer_principal, peer_writer_identity};
 use pool::Pool;
 use std::{
-    collections::BTreeMap,
-    io::{Cursor, Read, Write},
+    io::Cursor,
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
@@ -70,50 +69,6 @@ impl QuorumReplica for MockQuorum {
             batches: vec![],
             has_more: false,
         })
-    }
-}
-
-struct MockShards(ReplicaId, Mutex<BTreeMap<ShardKey, (ShardMeta, Vec<u8>)>>);
-impl ShardStore for MockShards {
-    fn replica_id(&self) -> ReplicaId {
-        self.0
-    }
-    fn put_shard(&self, m: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        m.validate()?;
-        let mut d = vec![];
-        input.read_to_end(&mut d)?;
-        self.1.lock().unwrap().insert(m.key, (m, d));
-        Ok(())
-    }
-    fn get_shard(&self, k: ShardKey, out: &mut dyn Write) -> Result<ShardMeta> {
-        let g = self.1.lock().unwrap();
-        let (m, d) = g.get(&k).ok_or(Error::NotFound)?;
-        out.write_all(d)?;
-        Ok(*m)
-    }
-    fn get_shard_range(
-        &self,
-        k: ShardKey,
-        off: u64,
-        len: u64,
-        out: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        let g = self.1.lock().unwrap();
-        let (m, d) = g.get(&k).ok_or(Error::NotFound)?;
-        out.write_all(&d[off as usize..(off + len) as usize])?;
-        Ok(*m)
-    }
-    fn head_shard(&self, k: ShardKey, _: bool) -> Result<ShardMeta> {
-        self.1
-            .lock()
-            .unwrap()
-            .get(&k)
-            .map(|(m, _)| *m)
-            .ok_or(Error::NotFound)
-    }
-    fn delete_shard(&self, k: ShardKey) -> Result<()> {
-        self.1.lock().unwrap().remove(&k);
-        Ok(())
     }
 }
 
@@ -409,7 +364,6 @@ impl MtlsAgentFixture {
             })
             .with_block_admin(BlockAdminPeer::role_authorized(bo.clone(), false))
             .with_quorum(Arc::new(MockQuorum(ReplicaId(id16(1)), AtomicU64::new(0))))
-            .with_shards(Arc::new(MockShards(ReplicaId(id16(1)), Mutex::default())))
             .with_objects(
                 ObjectServices::scoped()
                     .with_scope("user", pool.user_objects())
@@ -560,22 +514,13 @@ fn mtls_replication_quorum_and_shard_store_spiffe_rbac() -> Result<()> {
             durable_order: 1
         }
     );
-    let sb = vec![0x33u8; 4096];
-    let sk = ShardKey {
-        segment: SegmentId(id16(8)),
-        shard_index: 0,
-    };
-    let sm = ShardMeta {
-        key: sk,
-        len: 4096,
-        digest: ShardDigest::from_bytes(&sb),
-        manifest_epoch: 1,
-    };
-    repl.put_shard(sm, &mut sb.as_slice())?;
-    let mut gs = vec![];
-    assert!(repl.get_shard(sk, &mut gs)? == sm && gs == sb);
     assert!(matches!(
-        gw_s3.repl(a, rid)?.head_shard(sk, false),
+        gw_s3.repl(a, rid)?.read_fence(ReadFenceRequest {
+            group: ReplicaGroupId(id16(2)),
+            term: AuthorityTerm(4),
+            leader: ReplicaId(id16(1)),
+            read_order: 1,
+        }),
         Err(Error::Unauthorized)
     ));
     fx.shutdown()?;

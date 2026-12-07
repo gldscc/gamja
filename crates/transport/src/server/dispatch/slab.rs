@@ -5,7 +5,7 @@ use crate::{
         SlabAppendItem,
         slab::{
             PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD,
-            PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_READ_RANGE,
+            PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
         },
     },
     rpc::frame::QosTier,
@@ -63,6 +63,15 @@ pub trait SlabRpcHandler: Send + Sync + 'static {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>>;
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()>;
 
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()>;
 
@@ -125,6 +134,16 @@ impl RpcServiceExtension for SlabRpcExtension {
             .with_qos(QosTier::P1)
             .with_io_class(Class::Other)
             .with_max_body_bytes(256),
+        )?;
+        router.register(
+            ExtensionRoute::new(
+                PATH_SLAB_REPAIR_RANGE,
+                self.rbac.clone(),
+                Arc::new(RepairRangeHandler(Arc::clone(&self.handler))),
+            )
+            .with_qos(QosTier::P1)
+            .with_io_class(Class::Background)
+            .with_max_body_bytes(crate::wire::MAX_MESSAGE),
         )?;
         router.register(
             ExtensionRoute::new(
@@ -253,6 +272,23 @@ impl CustomRouteHandler for ReadRangeHandler {
     }
 }
 
+struct RepairRangeHandler(Arc<dyn SlabRpcHandler>);
+
+impl CustomRouteHandler for RepairRangeHandler {
+    fn handle(&self, ctx: ExtensionContext) -> CustomRouteFuture {
+        let handler = Arc::clone(&self.0);
+        Box::pin(run_blocking(move || {
+            let mut r = BinaryReader::new(&ctx.body, "slab_repair_range");
+            let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
+            let offset = r.read_u64_be()?;
+            let data = r.read_bytes_u32(MAX_STRIPE_BODY_BYTES, "slab_repair_data", Endian::Big)?;
+            r.finish()?;
+            handler.repair_range(replica, slab_id, shard_index, offset, data)?;
+            Ok(Bytes::new())
+        }))
+    }
+}
+
 struct DeleteShardHandler(Arc<dyn SlabRpcHandler>);
 
 impl CustomRouteHandler for DeleteShardHandler {
@@ -319,6 +355,17 @@ mod tests {
             len: usize,
         ) -> Result<Vec<u8>> {
             Ok(vec![0u8; len])
+        }
+
+        fn repair_range(
+            &self,
+            _replica: ReplicaId,
+            _slab_id: SlabId,
+            _shard_index: u8,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<()> {
+            Ok(())
         }
 
         fn delete_shard(

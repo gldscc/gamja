@@ -1,51 +1,70 @@
-//! Replacement shard planning for healing and rebalancing degraded erasure stripes.
+//! Replacement shard planning for healing and rebalancing degraded erasure slabs.
 
 use super::{PlacementPolicy, PlannedShard, ReplicaTarget, replacement_key};
 use crate::hierarchy::ClusterMap;
-use contracts::replication::{ReplicaId, StripeManifest};
+use contracts::replication::ReplicaId;
+use contracts::slab::SlabLoc;
 use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl ClusterMap {
-    /// Select replacement targets for `missing_indices` in an existing [`StripeManifest`].
+    /// Select replacement targets for `missing_indices` in an existing [`SlabLoc`].
     pub fn plan_replacement(
         &self,
-        manifest: &StripeManifest,
+        slab_loc: &SlabLoc,
+        shard_bytes: u64,
+        epoch: u64,
         missing_indices: &[u8],
         policy: &PlacementPolicy,
         exclude_replicas: &BTreeSet<ReplicaId>,
     ) -> Result<Vec<PlannedShard>> {
-        manifest.validate()?;
         policy.validate()?;
+        if slab_loc.shards.is_empty() {
+            return Err(Error::InvalidArgument(
+                "slab location must contain at least one shard".into(),
+            ));
+        }
+        if shard_bytes == 0 {
+            return Err(Error::InvalidArgument(
+                "shard replacement requires non-zero shard_bytes".into(),
+            ));
+        }
         if missing_indices.is_empty() {
             return Err(Error::InvalidArgument(
                 "shard replacement requires at least one missing shard index".into(),
             ));
         }
-        let total = manifest.scheme.total_shards();
+        let mut present_indices = BTreeSet::new();
+        for shard in &slab_loc.shards {
+            if !present_indices.insert(shard.index) {
+                return Err(Error::InvalidArgument(
+                    "duplicate shard index in slab location".into(),
+                ));
+            }
+        }
         let mut missing = BTreeSet::new();
         for &idx in missing_indices {
-            if usize::from(idx) >= total || !missing.insert(idx) {
+            if !present_indices.contains(&idx) || !missing.insert(idx) {
                 return Err(Error::InvalidArgument(
                     "invalid or duplicate missing shard index for replacement".into(),
                 ));
             }
         }
 
-        let mut surviving_nodes = Vec::with_capacity(manifest.shards.len());
-        let mut surviving_replicas = Vec::with_capacity(manifest.shards.len());
-        for placement in &manifest.shards {
-            if missing.contains(&placement.shard_index) {
+        let mut surviving_nodes = Vec::with_capacity(slab_loc.shards.len());
+        let mut surviving_replicas = Vec::with_capacity(slab_loc.shards.len());
+        for shard in &slab_loc.shards {
+            if missing.contains(&shard.index) {
                 continue;
             }
-            surviving_replicas.push(placement.replica);
-            surviving_nodes.push(placement.node.as_str());
+            surviving_replicas.push(ReplicaId(shard.replica));
+            surviving_nodes.push(shard.node.as_str());
         }
 
         let indices = self.select_replacement_indices(crate::hierarchy::ReplacementRequest {
-            key: replacement_key(manifest.segment, manifest.manifest_epoch),
+            key: replacement_key(slab_loc.slab_id, epoch),
             count: missing.len(),
-            required_bytes: manifest.shard_bytes,
+            required_bytes: shard_bytes,
             policy,
             exclude_replicas,
             surviving_nodes: &surviving_nodes,
@@ -64,15 +83,19 @@ impl ClusterMap {
     }
 }
 
-/// Deterministically select replacement targets for `missing_indices` in an existing [`StripeManifest`].
+/// Deterministically select replacement targets for `missing_indices` in an existing [`SlabLoc`].
 pub fn plan_shard_replacement(
-    manifest: &StripeManifest,
+    slab_loc: &SlabLoc,
+    shard_bytes: u64,
+    epoch: u64,
     missing_indices: &[u8],
     targets: &[ReplicaTarget],
     exclude_replicas: &BTreeSet<ReplicaId>,
 ) -> Result<Vec<PlannedShard>> {
     plan_shard_replacement_with_policy(
-        manifest,
+        slab_loc,
+        shard_bytes,
+        epoch,
         missing_indices,
         targets,
         exclude_replicas,
@@ -82,12 +105,21 @@ pub fn plan_shard_replacement(
 
 /// Deterministically select replacement targets under an explicit [`PlacementPolicy`].
 pub fn plan_shard_replacement_with_policy(
-    manifest: &StripeManifest,
+    slab_loc: &SlabLoc,
+    shard_bytes: u64,
+    epoch: u64,
     missing_indices: &[u8],
     targets: &[ReplicaTarget],
     exclude_replicas: &BTreeSet<ReplicaId>,
     policy: &PlacementPolicy,
 ) -> Result<Vec<PlannedShard>> {
     let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
-    cluster.plan_replacement(manifest, missing_indices, policy, exclude_replicas)
+    cluster.plan_replacement(
+        slab_loc,
+        shard_bytes,
+        epoch,
+        missing_indices,
+        policy,
+        exclude_replicas,
+    )
 }

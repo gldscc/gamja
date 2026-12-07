@@ -118,7 +118,6 @@ impl AutoSealWorker {
         store: &volume::Store,
         interval: Duration,
     ) -> Result<Self> {
-        let cluster_for_stop = cluster.clone();
         let worker = spawn_cluster_worker(
             "gamja-ec-auto-seal",
             cluster,
@@ -134,8 +133,7 @@ impl AutoSealWorker {
                     );
                 }
             },
-        )?
-        .with_on_shutdown(move || cluster_for_stop.request_auto_seal_stop());
+        )?;
         Ok(Self {
             worker: Some(worker),
         })

@@ -1,5 +1,5 @@
 use super::*;
-use contracts::replication::{ShardDigest, ShardPlacement, StripeManifest, StripeState};
+use contracts::slab::{ShardLoc, SlabId, SlabLoc};
 
 fn b16(n: u8) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -115,31 +115,22 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
     ];
     targets[2].unhealthy = true;
 
-    let d = ShardDigest::from_bytes(b"data");
-    let shard = |idx, r, node: &str| ShardPlacement {
-        shard_index: idx,
-        replica: replica(r),
+    let shard = |index, r, node: &str| ShardLoc {
+        index,
+        replica: b16(r),
         node: node.into(),
-        digest: d,
     };
-    let manifest = StripeManifest {
-        version: StripeManifest::VERSION,
-        segment: segment(11),
-        group: group(1),
-        manifest_epoch: 1,
-        scheme: ErasureScheme::RS_2_1,
-        segment_bytes: 8192,
-        shard_bytes: 4096,
-        segment_digest: d,
+    let slab_loc = SlabLoc {
+        slab_id: SlabId(11),
+        primary_node: "node-a".into(),
+        primary_replica: b16(1),
         shards: vec![
             shard(0, 1, "node-a"),
             shard(1, 2, "node-b"),
             shard(2, 3, "node-c"),
         ],
-        state: StripeState::Sealed,
-        hot_local_released: true,
     };
-    let repl = plan_shard_replacement(&manifest, &[2], &targets, &BTreeSet::new())?;
+    let repl = plan_shard_replacement(&slab_loc, 4096, 1, &[2], &targets, &BTreeSet::new())?;
     assert_eq!(repl.len(), 1);
     assert_eq!(
         (
@@ -152,7 +143,7 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
 
     targets.pop();
     assert!(matches!(
-        plan_shard_replacement(&manifest, &[2], &targets, &BTreeSet::new()),
+        plan_shard_replacement(&slab_loc, 4096, 1, &[2], &targets, &BTreeSet::new()),
         Err(Error::ResourceExhausted(_))
     ));
 

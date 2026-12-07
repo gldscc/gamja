@@ -2,25 +2,46 @@ use super::*;
 use crate::{
     Pool,
     test_support::{
-        create_image, grp_id, pattern_bytes,
-        replication::{ShardCluster, flip_bit_on_disk},
-        seg_id,
+        create_image, make_target, pattern_bytes, rep_id, replication::flip_bit_on_disk,
     },
 };
-use contracts::replication::{ErasureScheme, ShardKey, ShardMeta};
+use contracts::replication::ReplicaId;
+use contracts::slab::{SlabId, SlabPort};
 use model::{DatasetId, ObjectCondition, exec::global_fanout_pool};
 use parking_lot::Condvar;
-use replication::{ErasureReader, ReplState, SegmentSealer};
+use placement::PlacementPolicy;
+use replication::{LocalTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
-    collections::BTreeSet,
-    io::{Read, Write},
     sync::atomic::{AtomicBool, AtomicUsize},
     time::{Duration, Instant},
 };
 
+fn build_slab_fabric(
+    dir: &std::path::Path,
+    nodes: u8,
+    erasure_tag: &str,
+    transport: Option<Arc<dyn ShardTransport>>,
+) -> Result<(Arc<LocalTransport>, Arc<SlabFabric>)> {
+    let local = Arc::new(LocalTransport::open(dir.join("slabs"))?);
+    let targets: Vec<_> = (1..=nodes)
+        .map(|i| make_target(i, &format!("rack-{}", (i - 1) % 4)))
+        .collect();
+    let mut policy = PlacementPolicy::default();
+    policy
+        .preferred_labels
+        .insert("erasure_policy".into(), erasure_tag.into());
+    let mut cfg = SlabConfig::new(targets);
+    cfg.fault_tolerance = 1;
+    cfg.primary_hint = Some(rep_id(1));
+    cfg.placement_policy.store(Arc::new(policy));
+    let tx = transport.unwrap_or_else(|| Arc::clone(&local) as Arc<dyn ShardTransport>);
+    let fabric = Arc::new(SlabFabric::new(cfg, tx)?);
+    Ok((local, fabric))
+}
+
 fn run_repair(
     nodes: u8,
-    scheme: ErasureScheme,
+    erasure_tag: &str,
     grp_n: u8,
     payload_len: usize,
     victim_idx: usize,
@@ -53,30 +74,21 @@ fn run_repair(
         pool.checkpoint()?;
     }
 
-    let cluster = ShardCluster::open(dir.path(), &store, nodes, 3)?;
-    let repl_state = ReplState::new(store.clone());
-    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let (local, fabric) = build_slab_fabric(dir.path(), nodes, erasure_tag, None)?;
     let payload = pattern_bytes(payload_len, grp_n as u64);
-    let manifest = cluster.seal(
-        &sealer,
-        grp_id(grp_n),
-        seg_id(grp_n),
-        scheme,
-        &payload,
-        &repl_state,
-        &BTreeSet::new(),
-    )?;
+    let ptr = fabric.put(&payload)?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert!(!stripes.is_empty());
 
-    let victim = &manifest.shards[victim_idx];
+    let victim_loc = &stripes[0].location.shards[victim_idx];
+    let victim_off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + offset;
     flip_bit_on_disk(
-        &cluster.raw_stores[&victim.replica].shard_path(contracts::replication::ShardKey {
-            segment: manifest.segment,
-            shard_index: victim.shard_index,
-        }),
-        offset,
+        &local.shard_path(ReplicaId(victim_loc.replica), slab_id, victim_loc.index),
+        victim_off,
     )?;
 
-    let scrubber = BitRotScrubber::new(store.clone())?;
+    let scrubber = BitRotScrubber::new(store)?;
     if with_extents {
         let ext_report = scrubber.scrub_extents()?;
         assert!(ext_report.extents_checked >= 2 && ext_report.corruptions_detected == 0);
@@ -87,15 +99,12 @@ fn run_repair(
         );
     }
 
-    let report = scrubber.scrub_tier2_stripes(&repl_state, &cluster.stores)?;
+    let report = scrubber.scrub_tier2_stripes(&fabric)?;
     assert_eq!(
-        (
-            report.shards_checked,
-            report.corruptions_detected,
-            report.corruptions_repaired
-        ),
-        (nodes as u64, 1, 1)
+        (report.corruptions_detected, report.corruptions_repaired),
+        (1, 1)
     );
+    assert!(report.shards_checked >= u64::from(nodes));
     assert!(
         report
             .events
@@ -115,22 +124,27 @@ fn run_repair(
         );
     }
 
-    let (reconstructed, read_report) =
-        ErasureReader::new(store, cluster.stores).read_segment_to_vec(&manifest)?;
-    assert_eq!(reconstructed, payload);
-    assert!(!read_report.degraded && read_report.corrupted_shards.is_empty());
+    assert_eq!(
+        fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
+        payload.as_slice()
+    );
+    let clean = scrubber.scrub_tier2_stripes(&fabric)?;
+    assert_eq!(
+        (clean.corruptions_detected, clean.corruptions_repaired),
+        (0, 0)
+    );
     Ok(())
 }
 
 #[test]
 fn bitrot_scrubber_detects_and_repairs_silent_rs42_shard_corruption_and_scrubs_extents()
 -> Result<()> {
-    run_repair(6, ErasureScheme::RS_4_2, 1, 260 * 1024, 1, 128, true)
+    run_repair(6, "rs_4_2", 1, 260 * 1024, 1, 128, true)
 }
 
 #[test]
 fn bitrot_scrubber_repairs_lrc_12_2_2_silent_shard_corruption() -> Result<()> {
-    run_repair(16, ErasureScheme::LRC_12_2_2, 2, 780 * 1024, 3, 512, false)
+    run_repair(16, "lrc_12_2_2", 2, 780 * 1024, 3, 512, false)
 }
 
 #[test]
@@ -203,7 +217,7 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
     // Override to 2 extents/tick: next tick checks exactly 2 extents and does not complete pass.
     dynamic_limit.store(2, Ordering::Release);
     assert_eq!(scrubber.effective_max_extents_per_tick(), 2);
-    let tick1 = scrubber.scrub_once(None, None)?;
+    let tick1 = scrubber.scrub_once(None)?;
     assert_eq!(tick1.extents_checked, 2);
     assert!(
         !tick1
@@ -215,7 +229,7 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
     // Tighten live to 1 extent/tick: immediately honored on the very next tick.
     dynamic_limit.store(1, Ordering::Release);
     assert_eq!(scrubber.effective_max_extents_per_tick(), 1);
-    let tick2 = scrubber.scrub_once(None, None)?;
+    let tick2 = scrubber.scrub_once(None)?;
     assert_eq!(tick2.extents_checked, 1);
 
     // Values above 4096 clamp to 4096.
@@ -228,7 +242,7 @@ fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()>
         scrubber.effective_max_extents_per_tick(),
         total_pages as usize + 4
     );
-    let tick3 = scrubber.scrub_once(None, None)?;
+    let tick3 = scrubber.scrub_once(None)?;
     assert_eq!(tick3.extents_checked, total_pages - 3);
     assert!(
         tick3
@@ -417,102 +431,122 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-struct InstrumentedShardStore {
-    inner: Arc<dyn ShardStore>,
+struct InstrumentedSlabTransport {
+    inner: Arc<LocalTransport>,
     stats: Arc<ParallelProbeStats>,
-    unavailable: bool,
+    unavailable_replica: Option<ReplicaId>,
+    wait_replica: Option<ReplicaId>,
+    signal_replica: Option<ReplicaId>,
     wait_for_peer: Option<Arc<OneShotSignal>>,
     signal_peer: Option<Arc<OneShotSignal>>,
     wait_once: AtomicBool,
+    gate_enabled: AtomicBool,
 }
 
-impl InstrumentedShardStore {
+impl InstrumentedSlabTransport {
     fn new(
-        inner: Arc<dyn ShardStore>,
+        inner: Arc<LocalTransport>,
         stats: Arc<ParallelProbeStats>,
-        unavailable: bool,
-        wait_for_peer: Option<Arc<OneShotSignal>>,
-        signal_peer: Option<Arc<OneShotSignal>>,
+        unavailable_replica: Option<ReplicaId>,
+        wait_replica: Option<ReplicaId>,
+        signal_replica: Option<ReplicaId>,
+        signal: Option<Arc<OneShotSignal>>,
     ) -> Self {
-        let has_wait = wait_for_peer.is_some();
         Self {
             inner,
             stats,
-            unavailable,
-            wait_for_peer,
-            signal_peer,
-            wait_once: AtomicBool::new(has_wait),
+            unavailable_replica,
+            wait_replica,
+            signal_replica,
+            wait_for_peer: wait_replica.and(signal.clone()),
+            signal_peer: signal_replica.and(signal),
+            wait_once: AtomicBool::new(true),
+            gate_enabled: AtomicBool::new(false),
         }
-    }
-
-    fn unavailable_err() -> Error {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "simulated unavailable shard store",
-        ))
     }
 }
 
-impl ShardStore for InstrumentedShardStore {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
+impl ShardTransport for InstrumentedSlabTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        self.inner.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
     }
 
-    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        self.inner.put_shard(meta, input)
-    }
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        if self.gate_enabled.load(Ordering::Acquire) {
+            if io::current() != io::Class::Background {
+                self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
+            }
+            let current = self.stats.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            let _guard = InFlightGuard(&self.stats.in_flight);
+            self.stats
+                .max_in_flight
+                .fetch_max(current, Ordering::AcqRel);
 
-    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
-        if io::current() != io::Class::Background {
-            self.stats.non_background_io.fetch_add(1, Ordering::Relaxed);
+            if !self.stats.gate.arrive_and_wait(Duration::from_secs(5)) {
+                self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
+            }
+            if self.wait_replica == Some(replica)
+                && let Some(peer) = &self.wait_for_peer
+                && self.wait_once.swap(false, Ordering::AcqRel)
+                && !peer.wait(Duration::from_secs(5))
+            {
+                self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
+            }
         }
-        let current = self.stats.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = InFlightGuard(&self.stats.in_flight);
-        self.stats
-            .max_in_flight
-            .fetch_max(current, Ordering::AcqRel);
-
-        if !self.stats.gate.arrive_and_wait(Duration::from_secs(5)) {
-            self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
+        if self.unavailable_replica == Some(replica) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "simulated unavailable slab peer",
+            )));
         }
-        if let Some(peer) = &self.wait_for_peer
-            && self.wait_once.swap(false, Ordering::AcqRel)
-            && !peer.wait(Duration::from_secs(5))
+        let result = self
+            .inner
+            .read_range(replica, slab_id, shard_index, offset, len);
+        if self.gate_enabled.load(Ordering::Acquire)
+            && self.signal_replica == Some(replica)
+            && let Some(peer) = &self.signal_peer
         {
-            self.stats.gate_timeouts.fetch_add(1, Ordering::AcqRel);
-        }
-        if self.unavailable {
-            return Err(Self::unavailable_err());
-        }
-        let result = self.inner.get_shard(key, output);
-        if let Some(peer) = &self.signal_peer {
             peer.signal();
         }
         result
     }
 
-    fn get_shard_range(
+    fn repair_range(
         &self,
-        key: ShardKey,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
         offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        if self.unavailable {
-            return Err(Self::unavailable_err());
-        }
-        self.inner.get_shard_range(key, offset, length, output)
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
     }
 
-    fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
-        if self.unavailable {
-            return Err(Self::unavailable_err());
-        }
-        self.inner.head_shard(key, verify_checksum)
-    }
-
-    fn delete_shard(&self, key: ShardKey) -> Result<()> {
-        self.inner.delete_shard(key)
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        self.inner.delete_shard(replica, slab_id, shard_index)
     }
 }
 
@@ -528,38 +562,8 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     let pool = Pool::open(&[img], volume::Limits::default())?;
     let store = pool.raw_store();
 
-    let scheme = ErasureScheme::Rs {
-        data_shards: 4,
-        parity_shards: 3,
-    };
-    let total_shards = scheme.total_shards();
-    let cluster = ShardCluster::open(dir.path(), &store, total_shards as u8, 3)?;
-    let repl_state = ReplState::new(store.clone());
-    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
-    let payload = pattern_bytes(256 * 1024, 42);
-    let manifest = cluster.seal(
-        &sealer,
-        grp_id(7),
-        seg_id(7),
-        scheme,
-        &payload,
-        &repl_state,
-        &BTreeSet::new(),
-    )?;
-
-    // Corrupt shards 1 and 4 on disk; mark shard 5 unavailable. With RS(4,3) (m=3),
-    // both corrupt shards must be repaired while excluding the unavailable shard.
-    for victim_idx in [1usize, 4usize] {
-        let victim = &manifest.shards[victim_idx];
-        flip_bit_on_disk(
-            &cluster.raw_stores[&victim.replica].shard_path(ShardKey {
-                segment: manifest.segment,
-                shard_index: victim.shard_index,
-            }),
-            128,
-        )?;
-    }
-
+    let total_shards = 7usize;
+    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
     let expected_concurrency = (global_fanout_pool().active_workers() + 1).min(total_shards);
     assert!(
         expected_concurrency >= 2,
@@ -567,29 +571,44 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     );
 
     let stats = Arc::new(ParallelProbeStats::new(expected_concurrency));
-    // Force shard 1 to finish its verification check strictly AFTER shard 4 completes,
-    // proving repair ordering still follows deterministic placement order ([1, 4]).
-    let shard4_checked = Arc::new(OneShotSignal::new());
-    let mut wrapped_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-    for placement in &manifest.shards {
-        let inner = Arc::clone(&cluster.stores[&placement.replica]);
-        let unavailable = placement.shard_index == 5;
-        let wait_for_peer = (placement.shard_index == 1).then(|| Arc::clone(&shard4_checked));
-        let signal_peer = (placement.shard_index == 4).then(|| Arc::clone(&shard4_checked));
-        wrapped_stores.insert(
-            placement.replica,
-            Arc::new(InstrumentedShardStore::new(
-                inner,
-                Arc::clone(&stats),
-                unavailable,
-                wait_for_peer,
-                signal_peer,
-            )),
-        );
+    let signal = Arc::new(OneShotSignal::new());
+    let (_, fab_probe) = build_slab_fabric(dir.path(), 7, "rs_4_3", None)?;
+    let payload = pattern_bytes(60 * 1024, 42);
+    let _ptr0 = fab_probe.put(&payload)?;
+    let slab0 = fab_probe.seal_active_slab()?;
+    let stripes0 = fab_probe.directory().slab_stripes(slab0);
+    let loc0 = &stripes0[0].location;
+    let rep1 = ReplicaId(loc0.shards[1].replica);
+    let rep4 = ReplicaId(loc0.shards[4].replica);
+    let rep5 = ReplicaId(loc0.shards[5].replica);
+
+    let tx = Arc::new(InstrumentedSlabTransport::new(
+        Arc::clone(&local),
+        Arc::clone(&stats),
+        Some(rep5),
+        Some(rep1),
+        Some(rep4),
+        Some(signal),
+    ));
+    let (_, fabric) = build_slab_fabric(dir.path(), 7, "rs_4_3", Some(tx.clone()))?;
+    let ptr = fabric.put(&payload)?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 1);
+
+    for victim_idx in [1usize, 4usize] {
+        let victim = &stripes[0].location.shards[victim_idx];
+        let off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + 128;
+        flip_bit_on_disk(
+            &local.shard_path(ReplicaId(victim.replica), slab_id, victim.index),
+            off,
+        )?;
     }
 
-    let scrubber = BitRotScrubber::new(store.clone())?;
-    let report = scrubber.scrub_tier2_stripes(&repl_state, &wrapped_stores)?;
+    tx.gate_enabled.store(true, Ordering::Release);
+    let scrubber = BitRotScrubber::new(store)?;
+    let report = scrubber.scrub_tier2_stripes(&fabric)?;
+    tx.gate_enabled.store(false, Ordering::Release);
 
     assert_eq!(stats.gate_timeouts.load(Ordering::Acquire), 0);
     assert_eq!(stats.non_background_io.load(Ordering::Relaxed), 0);
@@ -616,93 +635,9 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
         })
         .collect();
     assert_eq!(repaired_order, vec![1, 4]);
-
-    // Second pass with shard 5 completely omitted from `stores` verifies missing-store
-    // placements still count as checked/unavailable while present shards run concurrently.
-    let present_shards = total_shards - 1;
-    let pass2_concurrency = (global_fanout_pool().active_workers() + 1).min(present_shards);
-    let pass2_stats = Arc::new(ParallelProbeStats::new(pass2_concurrency));
-    let mut partial_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-    for placement in &manifest.shards {
-        if placement.shard_index == 5 {
-            continue;
-        }
-        partial_stores.insert(
-            placement.replica,
-            Arc::new(InstrumentedShardStore::new(
-                Arc::clone(&cluster.stores[&placement.replica]),
-                Arc::clone(&pass2_stats),
-                false,
-                None,
-                None,
-            )),
-        );
-    }
-
-    let pass2_report = scrubber.scrub_tier2_stripes(&repl_state, &partial_stores)?;
-    assert_eq!(pass2_stats.gate_timeouts.load(Ordering::Acquire), 0);
-    assert!(pass2_stats.max_in_flight.load(Ordering::Acquire) >= pass2_concurrency);
     assert_eq!(
-        (
-            pass2_report.shards_checked,
-            pass2_report.corruptions_detected,
-            pass2_report.corruptions_repaired,
-        ),
-        (total_shards as u64, 0, 0)
+        fabric.get_extent_bypass_cache(&ptr)?.as_ref(),
+        payload.as_slice()
     );
-
-    let (reconstructed, read_report) =
-        ErasureReader::new(store, cluster.stores).read_segment_to_vec(&manifest)?;
-    assert_eq!(reconstructed, payload);
-    assert!(!read_report.degraded && read_report.corrupted_shards.is_empty());
-    Ok(())
-}
-
-#[test]
-fn scrub_repair_buffer_deletes_temp_file_on_drop_and_sweeps_stale_temps() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let img = create_image(
-        dir.path(),
-        "scrub-tmp.img",
-        16 << 20,
-        volume::Limits::default(),
-    )?;
-    let pool = Pool::open(&[img], volume::Limits::default())?;
-    let tmp_dir = dir.path().join("scrub-tmp");
-    std::fs::create_dir_all(&tmp_dir)?;
-
-    // Plant an unrelated file and a stale scrub temp file.
-    let keep_file = tmp_dir.join("keep-me.txt");
-    let stale_tmp = tmp_dir.join("gamja-scrub-repair-deadbeef00000001.tmp");
-    model::fs::atomic_write(&keep_file, b"keep", None)?;
-    model::fs::atomic_write(&stale_tmp, b"stale", None)?;
-
-    // Dropping `ScrubRepairBuffer` directly (simulating repair error before `into_reader`)
-    // must delete its temp file immediately!
-    let mut buf = super::tier2::ScrubRepairBuffer::new_in(
-        &pool,
-        super::MAX_IN_MEMORY_REPAIR_BYTES + 4096,
-        &tmp_dir,
-    )?;
-    buf.write_all(b"partial-repair-bytes")?;
-    let active_count = std::fs::read_dir(&tmp_dir)?
-        .filter_map(std::result::Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("gamja-scrub-repair-"))
-        })
-        .count();
-    assert!(active_count >= 1);
-    drop(buf);
-
-    // Explicitly sweep stale files with max_age = 0 and verify zero scrub temp files remain
-    // while `keep-me.txt` is preserved.
-    super::tier2::sweep_stale_repair_temps_in(&tmp_dir, Duration::ZERO);
-    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir)?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(remaining, vec!["keep-me.txt".to_owned()]);
     Ok(())
 }

@@ -1,25 +1,24 @@
-//! Standalone COW `volume::Store` persistence for Tier 1 metadata, Tier 2 stripe
-//! manifests, and pending shard deletions.
+//! Standalone COW `volume::Store` persistence for Tier 1 metadata and pending slab shard
+//! deletions.
 
 use super::{
-    MAX_MANIFEST_SCAN_LIMIT, MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, ManifestStore,
-    PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, ReplMeta, STRIPE_PREFIX,
-    StoredPendingShardDelete,
+    MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, PENDING_SHARD_DELETE_PREFIX, PendingShardDelete,
+    ReplMeta, StoredPendingShardDelete,
     codec::{
-        check_manifest_cas, decode_manifest, decode_meta, decode_pending_delete,
-        decode_pending_delete_key, decode_stripe_key, encode_manifest, encode_meta,
-        encode_pending_delete, pending_delete_key, stripe_key,
+        decode_meta, decode_pending_delete, decode_pending_delete_key, encode_meta,
+        encode_pending_delete, pending_delete_key,
     },
 };
 use crate::WRITE_WAIT;
-use contracts::replication::{
-    AuthorityTerm, ReplicaGroupId, ReplicaId, SegmentId, ShardKey, StripeManifest,
+use contracts::{
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+    slab::SlabId,
 };
 use model::{Error, Result};
 use std::sync::Arc;
 use volume::Store;
 
-/// Durable Tier 1 metadata and Tier 2 `StripeManifest` table backed by `volume::Store`.
+/// Durable Tier 1 metadata and pending slab shard deletion queue backed by `volume::Store`.
 #[derive(Clone)]
 pub struct ReplState {
     store: Arc<Store>,
@@ -180,105 +179,6 @@ impl ReplState {
         })
     }
 
-    /// Load one Tier 2 `StripeManifest` by `SegmentId`.
-    pub fn get_stripe_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
-        segment.validate()?;
-        let key = stripe_key(segment);
-        let Some(raw) = self.store.get(&key)? else {
-            return Ok(None);
-        };
-        let manifest = decode_manifest(&raw)?;
-        if manifest.segment != segment {
-            return Err(Error::Corruption(
-                "stripe manifest key does not match payload segment ID".into(),
-            ));
-        }
-        Ok(Some(manifest))
-    }
-
-    /// Atomically insert or CAS-update a `StripeManifest` in `Store` keyed by `manifest_epoch`.
-    ///
-    /// - `expected_epoch == None`: fresh creation (`manifest_epoch == 1`), or idempotent if identical.
-    /// - `expected_epoch == Some(prev)`: existing manifest MUST have `manifest_epoch == prev` and
-    ///   new manifest MUST have `manifest_epoch == prev + 1`.
-    pub fn put_stripe_manifest_cas(
-        &self,
-        manifest: &StripeManifest,
-        expected_epoch: Option<u64>,
-    ) -> Result<()> {
-        manifest.validate()?;
-        let key = stripe_key(manifest.segment);
-        let encoded = encode_manifest(manifest)?;
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let existing = match tx.get(&key)? {
-                Some(raw) => Some(decode_manifest(&raw)?),
-                None => None,
-            };
-            check_manifest_cas(existing.as_ref(), manifest, expected_epoch)?;
-            if existing.as_ref() == Some(manifest) {
-                return Ok(());
-            }
-            tx.put(&key, &encoded)
-        })
-    }
-
-    /// Delete a `StripeManifest` with optional `expected_epoch` CAS guard.
-    pub fn delete_stripe_manifest(
-        &self,
-        segment: SegmentId,
-        expected_epoch: Option<u64>,
-    ) -> Result<bool> {
-        segment.validate()?;
-        let key = stripe_key(segment);
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let Some(raw) = tx.get(&key)? else {
-                return Ok(false);
-            };
-            let existing = decode_manifest(&raw)?;
-            if let Some(expected) = expected_epoch
-                && existing.manifest_epoch != expected
-            {
-                return Err(Error::Conflict(
-                    "stripe manifest epoch mismatch on delete".into(),
-                ));
-            }
-            tx.delete(&key)?;
-            Ok(true)
-        })
-    }
-
-    /// Bounded lexicographic prefix scan of Tier 2 `StripeManifest` records.
-    pub fn list_stripe_manifests(
-        &self,
-        after: Option<SegmentId>,
-        limit: usize,
-    ) -> Result<Vec<StripeManifest>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        if let Some(seg) = after {
-            seg.validate()?;
-        }
-        let capped = limit.min(MAX_MANIFEST_SCAN_LIMIT);
-        let snap = self.store.snapshot()?;
-        list_manifests_in_snapshot(&snap, after, capped)
-    }
-
-    /// Count all persisted Tier 2 `StripeManifest` entries in bounded streaming memory.
-    pub fn count_stripe_manifests(&self) -> Result<u64> {
-        let snap = self.store.snapshot()?;
-        let mut export = snap.export(Some(STRIPE_PREFIX))?;
-        let mut count = 0u64;
-        while let Some(row) = export.next_row()? {
-            if !row.key().starts_with(STRIPE_PREFIX) {
-                break;
-            }
-            count = count.saturating_add(1);
-        }
-        Ok(count)
-    }
-
-    /// Durably enqueue one obsolete shard for grace-windowed deletion.
     /// Durably enqueue one obsolete shard with its known payload byte size for telemetry.
     pub fn enqueue_pending_shard_delete_with_bytes(
         &self,
@@ -306,7 +206,8 @@ impl ReplState {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut written = 0usize;
             for &(entry, shard_bytes) in entries {
-                let key = pending_delete_key(entry.key, entry.target_replica);
+                let key =
+                    pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
                 let merged = match tx.get(&key)? {
                     Some(raw) => {
                         let existing = decode_pending_delete(&raw)?;
@@ -363,9 +264,12 @@ impl ReplState {
             if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
                 break;
             }
-            let (expected_shard, expected_replica) = decode_pending_delete_key(row.key())?;
+            let (expected_slab, expected_shard, expected_replica) =
+                decode_pending_delete_key(row.key())?;
             let stored = decode_pending_delete(row.value())?;
-            if stored.entry.key != expected_shard || stored.entry.target_replica != expected_replica
+            if stored.entry.slab_id != expected_slab
+                || stored.entry.shard_index != expected_shard
+                || stored.entry.target_replica != expected_replica
             {
                 return Err(Error::Corruption(
                     "pending shard delete key disagrees with stored payload".into(),
@@ -379,12 +283,17 @@ impl ReplState {
     /// Remove one completed or superseded entry from `\x80repl/pending-shard-delete/v1/`.
     pub fn remove_pending_shard_delete(
         &self,
-        key: ShardKey,
+        slab_id: SlabId,
+        shard_index: u8,
         target_replica: ReplicaId,
     ) -> Result<bool> {
-        key.validate()?;
+        if slab_id.0 == 0 {
+            return Err(Error::InvalidArgument(
+                "pending shard delete slab_id must be nonzero".into(),
+            ));
+        }
         target_replica.validate()?;
-        let db_key = pending_delete_key(key, target_replica);
+        let db_key = pending_delete_key(slab_id, shard_index, target_replica);
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             if tx.get(&db_key)?.is_none() {
                 return Ok(false);
@@ -407,64 +316,4 @@ impl ReplState {
         }
         Ok(count)
     }
-}
-
-impl ManifestStore for ReplState {
-    fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
-        self.get_stripe_manifest(segment)
-    }
-
-    fn list_manifests(
-        &self,
-        after: Option<SegmentId>,
-        limit: usize,
-    ) -> Result<Vec<StripeManifest>> {
-        self.list_stripe_manifests(after, limit)
-    }
-
-    fn commit_manifest(
-        &self,
-        manifest: &StripeManifest,
-        expected_epoch: Option<u64>,
-    ) -> Result<()> {
-        self.put_stripe_manifest_cas(manifest, expected_epoch)
-    }
-
-    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
-        self.delete_stripe_manifest(segment, expected_epoch)
-    }
-
-    fn count_manifests(&self) -> Result<u64> {
-        self.count_stripe_manifests()
-    }
-}
-
-pub fn list_manifests_in_snapshot(
-    snapshot: &volume::Snapshot,
-    after: Option<SegmentId>,
-    limit: usize,
-) -> Result<Vec<StripeManifest>> {
-    let cursor = match after {
-        Some(seg) => stripe_key(seg).to_vec(),
-        None => STRIPE_PREFIX.to_vec(),
-    };
-    let mut export = volume::Export::from_snapshot(snapshot, Some(&cursor))?;
-    let mut out = Vec::new();
-    while out.len() < limit {
-        let Some(row) = export.next_row()? else {
-            break;
-        };
-        if !row.key().starts_with(STRIPE_PREFIX) {
-            break;
-        }
-        let seg = decode_stripe_key(row.key())?;
-        let manifest = decode_manifest(row.value())?;
-        if manifest.segment != seg {
-            return Err(Error::Corruption(
-                "stripe manifest key disagrees with stored segment ID".into(),
-            ));
-        }
-        out.push(manifest);
-    }
-    Ok(out)
 }

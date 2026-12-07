@@ -1,74 +1,163 @@
-use super::{ClusterSnapshot, MAX_IN_MEMORY_HEAL_BYTES};
-use contracts::replication::{ReplicaId, ShardKey, StripeManifest};
-use model::{Error, Result, STRIPE_CHUNK_BYTES};
+//! Shard health probing and cluster node counting for `SlabFabric` self-healing.
+
+use crate::slab::{SlabFabric, StripeRecord};
+use contracts::{replication::ReplicaId, slab::SlabId};
+use model::{ChunkId, Error, crypto::ct_eq, exec::global_fanout_pool};
 use placement::replication::ReplicaTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    sync::Arc,
 };
-use volume::{Store, budget::MemoryLease};
 
-pub(super) struct StripeProbe {
+pub(super) struct SlabProbe {
     pub(super) present: Vec<bool>,
     pub(super) corrupt_online: Vec<u8>,
     pub(super) missing_or_unreachable: Vec<u8>,
     pub(super) not_found_online: BTreeSet<u8>,
 }
 
-pub(super) fn probe_stripe(
-    manifest: &StripeManifest,
-    cluster: &ClusterSnapshot,
+pub(super) fn probe_slab(
+    fabric: &SlabFabric,
+    slab_id: SlabId,
+    stripes: &[Arc<StripeRecord>],
+    target_by_replica: &BTreeMap<ReplicaId, &ReplicaTarget>,
     verify_checksums: bool,
-) -> StripeProbe {
-    let total = manifest.scheme.total_shards();
-    let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
-        cluster.targets.iter().map(|t| (t.replica, t)).collect();
+) -> SlabProbe {
+    let Some(first) = stripes.first() else {
+        return SlabProbe {
+            present: Vec::new(),
+            corrupt_online: Vec::new(),
+            missing_or_unreachable: Vec::new(),
+            not_found_online: BTreeSet::new(),
+        };
+    };
+    let loc = Arc::clone(&first.location);
+    let total = loc.shards.len();
+    let transport = Arc::clone(fabric.transport());
+
+    let mut candidate_indices = Vec::new();
     let mut present = vec![false; total];
     let mut corrupt_online = Vec::new();
     let mut missing_or_unreachable = Vec::new();
     let mut not_found_online = BTreeSet::new();
 
-    for (idx, placement) in manifest.shards.iter().enumerate() {
-        let target_unhealthy = target_by_replica
-            .get(&placement.replica)
-            .is_some_and(|t| t.unhealthy);
-        if target_unhealthy {
+    for idx in 0..total {
+        let rep = ReplicaId(loc.shards[idx].replica);
+        let unhealthy =
+            target_by_replica.get(&rep).is_some_and(|t| t.unhealthy) || !transport.is_healthy(rep);
+        if unhealthy {
             missing_or_unreachable.push(idx as u8);
             continue;
         }
-        let Some(client) = cluster.stores.get(&placement.replica) else {
+        let all_offsets = stripes
+            .iter()
+            .all(|s| s.shard_disk_offsets.get(idx).copied().flatten().is_some());
+        if !all_offsets {
+            not_found_online.insert(idx as u8);
             missing_or_unreachable.push(idx as u8);
             continue;
-        };
-        let key = ShardKey {
-            segment: manifest.segment,
-            shard_index: idx as u8,
-        };
-        match client.head_shard(key, verify_checksums) {
-            Ok(meta) if meta.len == manifest.shard_bytes && meta.digest == placement.digest => {
-                present[idx] = true;
+        }
+        candidate_indices.push((idx, rep));
+    }
+
+    let stripes_arc: Vec<Arc<StripeRecord>> = stripes.to_vec();
+    let jobs: Vec<_> = candidate_indices
+        .into_iter()
+        .map(|(idx, rep)| (idx, rep, Arc::clone(&transport), stripes_arc.clone()))
+        .collect();
+
+    let outcomes = global_fanout_pool()
+        .map(jobs, move |(idx, rep, transport, stripes)| {
+            if !verify_checksums {
+                return match transport.describe_slab(rep, slab_id) {
+                    Ok(Some(payload)) => {
+                        let ok = stripes.iter().all(|s| {
+                            let expected_off = s.shard_disk_offsets[idx];
+                            payload.stripes.iter().any(|ps| {
+                                usize::from(ps.shard_index) == idx
+                                    && ps.frame.header.logical_offset == s.header.logical_offset
+                                    && Some(ps.disk_offset) == expected_off
+                            })
+                        });
+                        if ok {
+                            ProbeStatus::Healthy
+                        } else {
+                            ProbeStatus::NotFoundOnline
+                        }
+                    }
+                    Ok(None) => ProbeStatus::NotFoundOnline,
+                    Err(_) => ProbeStatus::Unreachable,
+                };
             }
-            Ok(_) | Err(Error::Corruption(_)) => {
-                corrupt_online.push(idx as u8);
+
+            for s in &stripes {
+                let Some(off) = s.shard_disk_offsets[idx] else {
+                    return ProbeStatus::NotFoundOnline;
+                };
+                let len = s.header.shard_bytes as usize;
+                match transport.read_range(rep, slab_id, idx as u8, off, len) {
+                    Ok(buf) => {
+                        if buf.len() != len
+                            || !ct_eq(&ChunkId::from_bytes(&buf).0, &s.shard_digests[idx].0)
+                        {
+                            return ProbeStatus::CorruptOnline;
+                        }
+                    }
+                    Err(Error::NotFound) => return ProbeStatus::NotFoundOnline,
+                    Err(Error::Corruption(_)) => return ProbeStatus::CorruptOnline,
+                    Err(_) => return ProbeStatus::Unreachable,
+                }
             }
-            Err(Error::NotFound) => {
+            ProbeStatus::Healthy
+        })
+        .unwrap_or_default();
+
+    for (pos, status) in outcomes.into_iter().enumerate() {
+        let idx = loc
+            .shards
+            .iter()
+            .filter(|sh| {
+                let rep = ReplicaId(sh.replica);
+                let unhealthy = target_by_replica.get(&rep).is_some_and(|t| t.unhealthy)
+                    || !transport.is_healthy(rep);
+                let all_off = stripes.iter().all(|s| {
+                    s.shard_disk_offsets
+                        .get(usize::from(sh.index))
+                        .copied()
+                        .flatten()
+                        .is_some()
+                });
+                !unhealthy && all_off
+            })
+            .nth(pos)
+            .map_or(pos, |s| usize::from(s.index));
+        match status {
+            ProbeStatus::Healthy => present[idx] = true,
+            ProbeStatus::CorruptOnline => corrupt_online.push(idx as u8),
+            ProbeStatus::NotFoundOnline => {
                 not_found_online.insert(idx as u8);
                 missing_or_unreachable.push(idx as u8);
             }
-            Err(_) => {
-                missing_or_unreachable.push(idx as u8);
-            }
+            ProbeStatus::Unreachable => missing_or_unreachable.push(idx as u8),
         }
     }
 
-    StripeProbe {
+    corrupt_online.sort_unstable();
+    missing_or_unreachable.sort_unstable();
+    SlabProbe {
         present,
         corrupt_online,
         missing_or_unreachable,
         not_found_online,
     }
+}
+
+#[derive(Clone, Copy)]
+enum ProbeStatus {
+    Healthy,
+    CorruptOnline,
+    NotFoundOnline,
+    Unreachable,
 }
 
 pub(super) fn count_cluster_nodes(targets: &[ReplicaTarget]) -> (usize, usize) {
@@ -82,125 +171,4 @@ pub(super) fn count_cluster_nodes(targets: &[ReplicaTarget]) -> (usize, usize) {
     let total = nodes.len();
     let unhealthy = nodes.values().filter(|&&bad| bad).count();
     (unhealthy, total)
-}
-
-pub(crate) struct TempHealFile {
-    file: Option<File>,
-    path: PathBuf,
-}
-
-impl TempHealFile {
-    fn create() -> Result<Self> {
-        let nonce = crate::sealer::random_nonce_u64()?;
-        let path = std::env::temp_dir().join(format!("gamja-tier2-heal-{nonce:016x}.tmp"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        Ok(Self {
-            file: Some(file),
-            path,
-        })
-    }
-
-    fn file_mut(&mut self) -> std::io::Result<&mut File> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("heal temp file closed"))
-    }
-}
-
-impl Drop for TempHealFile {
-    fn drop(&mut self) {
-        let _ = self.file.take();
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-pub(crate) enum HealBuffer {
-    Memory { bytes: Vec<u8>, _lease: MemoryLease },
-    TempFile(TempHealFile),
-}
-
-impl HealBuffer {
-    #[cfg(test)]
-    pub(crate) fn temp_path_for_test(&self) -> Option<&std::path::Path> {
-        match self {
-            Self::TempFile(temp) => Some(temp.path.as_path()),
-            Self::Memory { .. } => None,
-        }
-    }
-
-    pub(crate) fn new(store: &Store, shard_bytes: u64) -> Result<Self> {
-        if shard_bytes <= MAX_IN_MEMORY_HEAL_BYTES
-            && let Ok(lease) = store.reserve_memory(shard_bytes as usize)
-        {
-            return Ok(Self::Memory {
-                bytes: Vec::with_capacity(shard_bytes as usize),
-                _lease: lease,
-            });
-        }
-        Ok(Self::TempFile(TempHealFile::create()?))
-    }
-
-    pub(super) fn into_reader(mut self) -> Result<HealReader> {
-        match &mut self {
-            Self::Memory { .. } => {
-                let Self::Memory { bytes, _lease } = self else {
-                    unreachable!();
-                };
-                Ok(HealReader::Memory {
-                    cursor: std::io::Cursor::new(bytes),
-                    _lease,
-                })
-            }
-            Self::TempFile(temp) => {
-                let file = temp.file_mut()?;
-                file.flush()?;
-                file.seek(SeekFrom::Start(0))?;
-                let Self::TempFile(temp) = self else {
-                    unreachable!();
-                };
-                Ok(HealReader::TempFile(temp))
-            }
-        }
-    }
-}
-
-impl Write for HealBuffer {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Memory { bytes, .. } => {
-                bytes.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            Self::TempFile(temp) => temp.file_mut()?.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Memory { .. } => Ok(()),
-            Self::TempFile(temp) => temp.file_mut()?.flush(),
-        }
-    }
-}
-
-pub(super) enum HealReader {
-    Memory {
-        cursor: std::io::Cursor<Vec<u8>>,
-        _lease: MemoryLease,
-    },
-    TempFile(TempHealFile),
-}
-
-impl Read for HealReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let cap = buf.len().min(STRIPE_CHUNK_BYTES);
-        match self {
-            Self::Memory { cursor, .. } => cursor.read(&mut buf[..cap]),
-            Self::TempFile(temp) => temp.file_mut()?.read(&mut buf[..cap]),
-        }
-    }
 }

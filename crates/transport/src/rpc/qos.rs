@@ -508,7 +508,6 @@ mod tests {
             ("/v1/objects/write", QosTier::P1),
             ("/v1/files/read", QosTier::P1),
             ("/v1/metadata", QosTier::P1),
-            ("/v1/repl/shard/put", QosTier::P2),
             ("/v1/agent/telemetry", QosTier::P2),
             ("/v1/table/admin", QosTier::P2),
         ] {

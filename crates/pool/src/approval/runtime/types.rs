@@ -6,7 +6,6 @@ use contracts::files::FileAttributes;
 use contracts::{
     admission::Credit,
     block::{Access, Attachment, VolumeId},
-    replication::{SegmentId, StripeManifest},
     routing::OwnerEpoch,
 };
 use model::{
@@ -44,8 +43,6 @@ pub(in crate::approval) enum Action {
     Files(Arc<Files>, Box<files::Mutation>, FileCheck, bool),
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
-    StripeManifest(Box<StripeManifest>, Option<u64>),
-    DeleteStripeManifest(SegmentId, Option<u64>),
     TableKvBatch(u64, Bytes),
 }
 
@@ -60,9 +57,7 @@ impl Action {
     pub(super) fn class(&self) -> Class {
         match self {
             Self::Block(..) | Self::Flush(..) => Class::Block,
-            Self::Control(..) | Self::StripeManifest(..) | Self::DeleteStripeManifest(..) => {
-                Class::Control
-            }
+            Self::Control(..) => Class::Control,
             Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
             Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
         }

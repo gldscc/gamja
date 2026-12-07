@@ -11,7 +11,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     BlobPort, NamespacePort, ObjectService,
     block::{BlockOwner, ReadySectorPairing},
-    replication::{QuorumReplica, ShardStore},
+    replication::QuorumReplica,
 };
 use model::{Error, Result};
 use std::{sync::Arc, thread, time::Duration};
@@ -245,12 +245,11 @@ pub fn start_block_tls(
 pub(crate) fn start_replication_server(
     config: ServerConfig,
     quorum: Option<Arc<dyn QuorumReplica>>,
-    shards: Option<Arc<dyn ShardStore>>,
     tls: Option<(tokio_rustls::TlsAcceptor, Arc<rustls::ServerConfig>)>,
 ) -> Result<ServerHandle> {
-    if quorum.is_none() && shards.is_none() {
+    if quorum.is_none() {
         return Err(Error::InvalidArgument(
-            "replication server requires at least a quorum or shard service".into(),
+            "replication server requires a quorum service".into(),
         ));
     }
     if tls.is_none() && !config.bind.ip().is_loopback() {
@@ -261,9 +260,6 @@ pub(crate) fn start_replication_server(
     let mut services = MultiplexServices::default();
     if let Some(quorum) = quorum {
         services = services.with_quorum(quorum);
-    }
-    if let Some(shards) = shards {
-        services = services.with_shards(shards);
     }
     let (acceptor, quic_cfg) = match tls {
         Some((a, q)) => (Some(a), Some(q)),

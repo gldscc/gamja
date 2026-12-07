@@ -7,27 +7,29 @@ use contracts::{
     events::EventSeverity,
     ops::ClusterFeatureGate,
     replication::{
-        AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica,
-        ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
-        ReplicatedBatch, SegmentId, ShardKey, ShardStore,
+        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+        ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
     },
+    slab::SlabPort,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
-use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
+use placement::{
+    MediaClass, PlacementPolicy, TierRole, default_primary_affinity, replication::ReplicaTarget,
+};
 use pool::{
     BitRotScrubber, IlmAction, IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, Pool,
     QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
     approval::{Owner, Runtime},
 };
 use replication::{
-    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ErasureReader, LocalShardStore, QuorumConfig,
-    QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier, SealRequest, SegmentSealer,
+    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, LocalTransport, QuorumConfig, QuorumCoordinator,
+    QuorumPeer, ReplState, ReplicaApplier, ShardTransport, SlabConfig, SlabFabric,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    collections::BTreeMap,
+    fs::OpenOptions,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
@@ -481,11 +483,8 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     );
     let dir = tempfile::tempdir()?;
     let store = Pool::create_image(dir.path().join("scrub.img"), 128 << 20, lim)?.raw_store();
-    let (mut tgts, mut locs, mut stores) = (
-        vec![],
-        BTreeMap::new(),
-        BTreeMap::<ReplicaId, Arc<dyn ShardStore>>::new(),
-    );
+    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let mut tgts = Vec::with_capacity(6);
     for i in 1..=6u8 {
         tgts.push(ReplicaTarget {
             replica: rid(i),
@@ -504,38 +503,32 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
             draining: false,
             unhealthy: false,
         });
-        let l = Arc::new(LocalShardStore::open(
-            rid(i),
-            dir.path().join(format!("s-{i}")),
-            store.clone(),
-        )?);
-        locs.insert(rid(i), l.clone());
-        stores.insert(rid(i), l);
     }
-    let (rs, data) = (
-        ReplState::new(store.clone()),
-        (0..(260 * 1024))
-            .map(|i| ((i * 31) ^ (i >> 3)) as u8)
-            .collect::<Vec<_>>(),
-    );
+    let data: Vec<u8> = (0..(260 * 1024))
+        .map(|i| ((i * 31) ^ (i >> 3)) as u8)
+        .collect();
     let want = sha(&data);
-    let m = SegmentSealer::new(store.clone(), dir.path().join("tmp"))?.seal_bytes(
-        &data,
-        SealRequest {
-            group: gid(14),
-            segment: SegmentId(id16(14)),
-            scheme: ErasureScheme::RS_4_2,
-            targets: &tgts,
-            exclude_replicas: &BTreeSet::new(),
-            stores: &stores,
-            manifests: &rs,
-        },
-    )?;
-    let vp = locs[&m.shards[0].replica].shard_path(ShardKey {
-        segment: m.segment,
-        shard_index: m.shards[0].shard_index,
-    });
-    let pos = off.min(fs::metadata(&vp)?.len().saturating_sub(clen as u64 + 1));
+    let mut cfg = SlabConfig::new(tgts);
+    cfg.cache_budget_bytes = 0;
+    cfg.fault_tolerance = 1;
+    cfg.placement_policy.store(Arc::new(PlacementPolicy {
+        preferred_labels: BTreeMap::from([("erasure_policy".into(), "rs_4_2".into())]),
+        ..PlacementPolicy::default()
+    }));
+    let fabric = Arc::new(SlabFabric::new(
+        cfg,
+        Arc::clone(&local) as Arc<dyn ShardTransport>,
+    )?);
+    let ptr = fabric.put(&data)?;
+    let slab_id = fabric.seal_active_slab()?;
+    let stripes = fabric.directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 1);
+    let rec = &stripes[0];
+    let victim_replica = ReplicaId(rec.location.shards[0].replica);
+    let vp = local.shard_path(victim_replica, slab_id, rec.location.shards[0].index);
+    let shard_base = rec.shard_disk_offsets[0].unwrap();
+    let pos =
+        shard_base + off.min(u64::from(rec.header.shard_bytes).saturating_sub(clen as u64 + 1));
     let mut f = OpenOptions::new().read(true).write(true).open(&vp)?;
     let mut buf = vec![0u8; clen];
     f.seek(SeekFrom::Start(pos))?;
@@ -545,16 +538,13 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     f.write_all(&buf)?;
     f.sync_data()?;
 
-    let (reader, bad) = (
-        Arc::new(ErasureReader::new(store.clone(), stores.clone())),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    let bad = Arc::new(AtomicUsize::new(0));
     thread::scope(|s| {
         for _ in 0..4 {
-            let (r, mr, b) = (&reader, &m, &bad);
+            let (fab, p, b) = (&fabric, &ptr, &bad);
             s.spawn(move || {
                 for _ in 0..(reads / 4) {
-                    if sha(&r.read_segment_to_vec(mr).unwrap().0) != want {
+                    if sha(&fab.get(p).unwrap()) != want {
                         b.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -563,7 +553,7 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     });
     assert_eq!(bad.load(Ordering::Acquire), 0);
     let scrubber = BitRotScrubber::new(store)?;
-    let rep = scrubber.scrub_tier2_stripes(&rs, &stores)?;
+    let rep = scrubber.scrub_tier2_stripes(&fabric)?;
     assert_eq!(
         (
             rep.shards_checked,
@@ -576,13 +566,11 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
         |e| e.event_type == "scrub.corruption_repaired" && e.severity == EventSeverity::Warning
     ));
     assert_eq!(
-        scrubber
-            .scrub_tier2_stripes(&rs, &stores)?
-            .corruptions_detected,
+        scrubber.scrub_tier2_stripes(&fabric)?.corruptions_detected,
         0
     );
-    let (rec, post) = reader.read_segment_to_vec(&m)?;
-    assert!(sha(&rec) == want && !post.degraded && post.corrupted_shards.is_empty());
+    let rec_bytes = fabric.get_extent_bypass_cache(&ptr)?;
+    assert_eq!(sha(&rec_bytes), want);
     Ok(())
 }
 

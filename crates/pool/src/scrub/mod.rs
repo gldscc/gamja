@@ -1,5 +1,5 @@
 //! `P2` background idle bit-rot scrubber across local physical payload extents and Tier 2
-//! erasure-coded [`contracts::replication::StripeManifest`] shards.
+//! `SlabFabric` erasure-coded stripes.
 #![forbid(unsafe_code)]
 
 mod extents;
@@ -11,23 +11,19 @@ mod tests;
 use crate::{IntoPoolStorageAccess, PoolStorageAccess};
 use contracts::{
     events::{CloudEvent, EventSeverity},
-    replication::{ReplicaId, ShardStore},
+    slab::SlabId,
 };
 use model::{Error, Result, io};
 use parking_lot::Mutex;
-use replication::ManifestStore;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
+use replication::SlabFabric;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 const DEFAULT_MAX_EXTENTS_PER_TICK: usize = 1024;
 const DEFAULT_MAX_STRIPES_PER_TICK: usize = 64;
 const MAX_DYNAMIC_EXTENTS_PER_TICK: usize = 4096;
-const MAX_IN_MEMORY_REPAIR_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Configuration bounds for [`BitRotScrubber`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,7 +176,7 @@ pub struct ScrubReport {
 struct ScrubCursors {
     extent_offset: usize,
     locator_after: Option<Vec<u8>>,
-    stripe_after: Option<contracts::replication::SegmentId>,
+    slab_after: Option<SlabId>,
 }
 
 /// Bounded `P2` idle bit-rot scrubber decoupled behind [`PoolStorageAccess`],
@@ -241,27 +237,20 @@ impl BitRotScrubber {
         io::with_class(io::Class::Background, || self.scrub_extents_inner())
     }
 
-    /// Run one bounded `P2` scrub pass over Tier 2 [`contracts::replication::StripeManifest`] shards, repairing any
-    /// silently bit-rotted shard via [`replication::ErasureReader::read_shard_repaired`] + [`ShardStore::put_shard`].
-    pub fn scrub_tier2_stripes(
-        &self,
-        manifests: &dyn ManifestStore,
-        stores: &BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-    ) -> Result<ScrubReport> {
+    /// Run one bounded `P2` scrub pass over Tier 2 `SlabFabric` shards, verifying BLAKE3
+    /// digests against `StripeRecord.shard_digests` (`ct_eq`) and repairing silently bit-rotted
+    /// shards via `crates/erasure` reconstruction + `ShardTransport::repair_range`.
+    pub fn scrub_tier2_stripes(&self, fabric: &SlabFabric) -> Result<ScrubReport> {
         io::with_class(io::Class::Background, || {
-            self.scrub_tier2_stripes_inner(manifests, stores)
+            self.scrub_tier2_stripes_inner(fabric)
         })
     }
 
-    /// Run both local extent scrubbing and (when provided) Tier 2 stripe scrubbing in one tick.
-    pub fn scrub_once(
-        &self,
-        manifests: Option<&dyn ManifestStore>,
-        stores: Option<&BTreeMap<ReplicaId, Arc<dyn ShardStore>>>,
-    ) -> Result<ScrubReport> {
+    /// Run both local extent scrubbing and (when provided) Tier 2 `SlabFabric` scrubbing in one tick.
+    pub fn scrub_once(&self, fabric: Option<&SlabFabric>) -> Result<ScrubReport> {
         let mut combined = self.scrub_extents()?;
-        if let (Some(manifests), Some(stores)) = (manifests, stores) {
-            let tier2 = self.scrub_tier2_stripes(manifests, stores)?;
+        if let Some(fabric) = fabric {
+            let tier2 = self.scrub_tier2_stripes(fabric)?;
             combined.extents_checked = combined
                 .extents_checked
                 .saturating_add(tier2.extents_checked);
