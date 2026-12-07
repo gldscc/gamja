@@ -1,6 +1,7 @@
 //! Unified lightweight `hyper` + `rustls` HTTP/1.1 client SSOT.
 
 mod config;
+mod egress;
 mod execution;
 mod pool;
 mod request;
@@ -13,6 +14,7 @@ mod tests;
 
 pub use bytes::Bytes;
 pub use config::{HostResolver, HttpClientConfig, HttpClientError, ResolveFuture, TlsMode};
+pub use egress::{EgressPolicy, MAX_EGRESS_REDIRECTS, RedirectMode, SafeEgressClient};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 pub use request::HttpRequest;
 pub use response::{HttpBlockingStream, HttpResponse};

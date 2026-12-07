@@ -290,3 +290,49 @@ pub(super) const GATEWAY_RDB_POLICY_JSON: &str = r#"{
     }
   ]
 }"#;
+
+pub(super) const GATEWAY_LAMBDA_POLICY_JSON: &str = r#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GatewayLambdaRpcRoutes",
+      "Effect": "Allow",
+      "Action": "peer:RpcInvoke",
+      "Resource": [
+        "arn:gamja:rpc:::/v1/platform-table/rpc",
+        "arn:gamja:rpc:::/v1/platform-table/ensure",
+        "arn:gamja:rpc:::/v1/objects",
+        "arn:gamja:rpc:::/v1/objects/read",
+        "arn:gamja:rpc:::/v1/objects/write",
+        "arn:gamja:rpc:::/v1/objects/activation",
+        "arn:gamja:rpc:::/v1/objects/clone",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
+      ]
+    },
+    {
+      "Sid": "GatewayLambdaObjectScope",
+      "Effect": "Allow",
+      "Action": "peer:ObjectScope",
+      "Resource": "arn:gamja:object-scope:::protocol:lambda"
+    },
+    {
+      "Sid": "GatewayLambdaPlatformTableReadWrite",
+      "Effect": "Allow",
+      "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
+      "Resource": [
+        "arn:gamja:platform-table:::service/lambda/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
+    },
+    {
+      "Sid": "GatewayLambdaPlatformTableReadOnly",
+      "Effect": "Allow",
+      "Action": "peer:PlatformTableRead",
+      "Resource": [
+        "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/shield/*"
+      ]
+    }
+  ]
+}"#;

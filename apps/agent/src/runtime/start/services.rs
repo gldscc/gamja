@@ -46,6 +46,7 @@ pub(super) struct DataServices {
     pub(super) s3_parts: Arc<dyn ObjectService>,
     pub(super) web_parts: Arc<dyn ObjectService>,
     pub(super) registry_objects: Arc<dyn ObjectService>,
+    pub(super) lambda_objects: Arc<dyn ObjectService>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Arc<MicroStoreTableRouter>,
@@ -112,6 +113,10 @@ pub(super) fn init_data_services(
         Arc::clone(router),
         "registry",
     )?);
+    let lambda_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::protocol(
+        Arc::clone(router),
+        "lambda",
+    )?);
 
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
@@ -168,6 +173,7 @@ pub(super) fn init_data_services(
             s3_parts,
             web_parts,
             registry_objects,
+            lambda_objects,
             table_router,
             quota,
             ilm,
@@ -439,7 +445,8 @@ pub(super) fn init_replication_and_shield(
         .with_scope("user", user_objects.clone())
         .with_scope("tenant:s3-parts", data.s3_parts.clone())
         .with_scope("tenant:web-multipart-parts", data.web_parts.clone())
-        .with_scope("protocol:registry", data.registry_objects.clone());
+        .with_scope("protocol:registry", data.registry_objects.clone())
+        .with_scope("protocol:lambda", data.lambda_objects.clone());
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);

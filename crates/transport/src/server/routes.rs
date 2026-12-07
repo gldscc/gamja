@@ -543,6 +543,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
+        PeerRole::GatewayLambda,
         PeerRole::CsiController,
     ];
 
@@ -565,7 +566,7 @@ mod tests {
         }
     }
 
-    const ALL_ROLES: [PeerRole; 15] = [
+    const ALL_ROLES: [PeerRole; 16] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
@@ -578,6 +579,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
+        PeerRole::GatewayLambda,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,

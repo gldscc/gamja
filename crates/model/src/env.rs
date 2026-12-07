@@ -46,6 +46,7 @@ pub const REGISTRY_PUBLIC_ORIGIN: &str = "GAMJA_REGISTRY_PUBLIC_ORIGIN";
 pub const WEBDAV_BIND: &str = "GAMJA_WEBDAV_BIND";
 pub const TABLE_BIND: &str = "GAMJA_TABLE_BIND";
 pub const SQS_BIND: &str = "GAMJA_SQS_BIND";
+pub const LAMBDA_BIND: &str = "GAMJA_LAMBDA_BIND";
 pub const RDB_ADDR: &str = "GAMJA_RDB_ADDR";
 pub const RDB_BIND: &str = "GAMJA_RDB_BIND";
 pub const RDB_DATA_API_ADDR: &str = "GAMJA_RDB_DATA_API_ADDR";
