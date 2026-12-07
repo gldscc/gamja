@@ -276,3 +276,45 @@ fn control_class_reserves_headroom_when_general_budget_is_exhausted() {
     drop(fill);
     assert_eq!(budget.stats().used_bytes, 0);
 }
+
+#[test]
+fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let sys = |cg: Option<u64>, host: Option<u64>| SystemMemory::from_parts(host, host, cg, None);
+
+    let c512 = sys(Some(512 * MIB), Some(32 * GIB));
+    assert_eq!(
+        Limits::auto_budget_bytes(c512),
+        ((512 * MIB * 65 / 100) as usize) & !4095
+    );
+    Limits::from_system_memory(c512).validate().unwrap();
+    assert!(
+        Limits::auto_budget_bytes(sys(Some(4 * GIB), Some(64 * GIB))) > MAX_AUTO_HOST_MEMORY_BYTES
+    );
+    for (cg, host, expected) in [
+        (
+            Some(64 * GIB),
+            Some(GIB),
+            ((GIB * 65 / 100) as usize) & !4095,
+        ),
+        (Some(24 * MIB), Some(16 * GIB), MIN_AUTO_MEMORY_BYTES),
+        (Some(2 * MIB), Some(16 * GIB), Limits::min_memory_bytes()),
+        (None, Some(32 * GIB), MAX_AUTO_HOST_MEMORY_BYTES),
+        (None, Some(4 * GIB), GIB as usize),
+        (None, Some(64 * MIB), MIN_AUTO_MEMORY_BYTES),
+        (None, None, MIN_AUTO_MEMORY_BYTES),
+    ] {
+        assert_eq!(Limits::auto_budget_bytes(sys(cg, host)), expected);
+    }
+    let b16 = Limits::auto_budget_bytes(sys(Some(16 * MIB), Some(16 * GIB)));
+    assert!(b16 < MIN_AUTO_MEMORY_BYTES && b16 >= Limits::min_memory_bytes());
+
+    let detected = Limits::detect_system_memory();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(detected.host_available_bytes.is_some());
+    let _ = detected;
+    let limits = Limits::from_system();
+    limits.validate().unwrap();
+    assert!(limits.memory_bytes >= Limits::min_memory_bytes());
+}

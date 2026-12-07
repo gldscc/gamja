@@ -8,7 +8,7 @@ use crate::server::{
     BlockAdminPeer, ControllerHandler, ExtensionRoute, MultiplexRouter, RpcServiceExtension,
     TableServices,
 };
-use contracts::{BlobPort, NamespacePort, agent::AgentAdmin, replication::QuorumReplica};
+use contracts::{agent::AgentAdmin, replication::QuorumReplica};
 use model::Result;
 use std::sync::Arc;
 
@@ -81,16 +81,6 @@ impl MultiplexServices {
 
     pub fn with_agent_admin(mut self, agent_admin: Arc<dyn AgentAdmin>) -> Self {
         self.control.agent_admin = Some(agent_admin);
-        self
-    }
-
-    pub fn with_metadata(mut self, metadata: Arc<dyn NamespacePort + Send + Sync>) -> Self {
-        self.data.metadata = Some(metadata);
-        self
-    }
-
-    pub fn with_blob(mut self, blob: Arc<dyn BlobPort + Send + Sync>) -> Self {
-        self.data.blob = Some(blob);
         self
     }
 
@@ -196,16 +186,6 @@ impl MultiplexServicesBuilder {
 
     pub fn with_agent_admin(mut self, agent_admin: Arc<dyn AgentAdmin>) -> Self {
         self.services = self.services.with_agent_admin(agent_admin);
-        self
-    }
-
-    pub fn with_metadata(mut self, metadata: Arc<dyn NamespacePort + Send + Sync>) -> Self {
-        self.services = self.services.with_metadata(metadata);
-        self
-    }
-
-    pub fn with_blob(mut self, blob: Arc<dyn BlobPort + Send + Sync>) -> Self {
-        self.services = self.services.with_blob(blob);
         self
     }
 

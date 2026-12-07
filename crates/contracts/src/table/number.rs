@@ -20,17 +20,6 @@ pub fn encode_canonical_number(raw: &str, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn encode_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
-    for &byte in bytes {
-        if byte == 0x00 {
-            out.extend_from_slice(&[0x00, 0xFF]);
-        } else {
-            out.push(byte);
-        }
-    }
-    out.extend_from_slice(&[0x00, 0x00]);
-}
-
 /// Normalized finite base-10 scientific representation `sign * 0.<digits> * 10^exponent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CanonicalNumber {

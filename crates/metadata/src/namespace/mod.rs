@@ -99,8 +99,8 @@ impl NamespacePort for MetadataStore {
         let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
         decode_description(value.value(), dataset, key)
     }
-    fn publication_metadata(&self) -> Option<&dyn contracts::NamespacePublication> {
-        Some(self)
+    fn publication_metadata(&self) -> &dyn contracts::NamespacePublication {
+        self
     }
     fn commit_object(
         &self,

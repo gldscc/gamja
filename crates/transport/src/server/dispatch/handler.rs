@@ -1,9 +1,9 @@
 use super::super::{
-    ResponseBody, ServerState, agent, blob, block, catalog, files, metadata, objects, rbac,
+    ResponseBody, ServerState, agent, block, catalog, files, objects, rbac,
     registry::{ExtensionContext, ExtensionRoute},
     routes::{
-        self, AgentRoute, BlobRoute, BlockRoute, FilesRoute, ObjectRoute, ReplicationRoute,
-        RouteId, TableRoute,
+        self, AgentRoute, BlockRoute, FilesRoute, ObjectRoute, ReplicationRoute, RouteId,
+        TableRoute,
     },
     table, work,
 };
@@ -130,10 +130,6 @@ async fn dispatch_authorized_route(
 ) -> Response<ResponseBody> {
     match route_id {
         RouteId::Control => dispatch_control(request, state).await,
-        RouteId::Metadata => dispatch_metadata(request, state).await,
-        RouteId::BlobPrepare => dispatch_blob(BlobRoute::Prepare, request, state).await,
-        RouteId::BlobRead => dispatch_blob(BlobRoute::Read, request, state).await,
-        RouteId::BlobApply => dispatch_blob(BlobRoute::Apply, request, state).await,
         RouteId::ObjectsCall => {
             dispatch_objects(ObjectRoute::Call, request, authorized, state).await
         }
@@ -185,39 +181,6 @@ async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<
         crate::control::dispatch(bytes, handler.as_ref())
     })
     .await
-}
-
-async fn dispatch_metadata(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(service) = state.services.data.metadata.clone() else {
-        return reject_pre_body(
-            request.into_body(),
-            reply_error(Error::InvalidArgument("unknown RPC service path".into())),
-        )
-        .await;
-    };
-    work::message_class(request.into_body(), state, Class::Other, move |bytes| {
-        metadata::dispatch(service.as_ref(), bytes)
-    })
-    .await
-}
-
-async fn dispatch_blob(
-    route: BlobRoute,
-    request: RpcRequest,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    let Some(service) = state.services.data.blob.clone() else {
-        return reject_pre_body(
-            request.into_body(),
-            reply_error(Error::InvalidArgument("unknown RPC service path".into())),
-        )
-        .await;
-    };
-    match route {
-        BlobRoute::Prepare => blob::prepare(request, service, state).await,
-        BlobRoute::Read => blob::read(request, service, state).await,
-        BlobRoute::Apply => blob::apply(request, service, state).await,
-    }
 }
 
 async fn dispatch_catalog(

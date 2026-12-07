@@ -1,24 +1,9 @@
 use crate::PoolStorageAccess;
+pub use contracts::ops::{IlmAction, IlmRule};
 use model::Result;
 use serde::{Deserialize, Serialize};
 
 pub const MS_PER_DAY: u64 = 86_400_000;
-
-/// Lifecycle action performed by an [`IlmRule`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum IlmAction {
-    TransitionCold { after_days: u32 },
-    Expire { after_days: u32 },
-}
-
-/// Information Lifecycle Management rule matching keys starting with `prefix`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IlmRule {
-    pub id: String,
-    pub prefix: String,
-    pub action: IlmAction,
-    pub enabled: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum IlmStorageClass {

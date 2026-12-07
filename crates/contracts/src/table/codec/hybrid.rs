@@ -34,6 +34,10 @@ impl Writer<'_> {
                 self.u8(3);
                 self.bool(*b);
             }
+            PayloadValue::TagSet(tags) => {
+                self.u8(4);
+                self.vec(tags, |w, t| w.str(t))?;
+            }
         }
         Ok(())
     }
@@ -77,6 +81,25 @@ impl Writer<'_> {
             PayloadPredicate::Or(preds) => {
                 self.u8(6);
                 self.vec(preds, Self::write_payload_predicate)?;
+            }
+            PayloadPredicate::RangeBounds {
+                attribute,
+                min,
+                min_inclusive,
+                max,
+                max_inclusive,
+            } => {
+                self.u8(7);
+                self.str(attribute)?;
+                self.opt(min.as_ref(), |w, &v| w.f64(v))?;
+                self.bool(*min_inclusive);
+                self.opt(max.as_ref(), |w, &v| w.f64(v))?;
+                self.bool(*max_inclusive);
+            }
+            PayloadPredicate::TagContainsAll { attribute, tags } => {
+                self.u8(8);
+                self.str(attribute)?;
+                self.vec(tags, |w, t| w.str(t))?;
             }
         }
         Ok(())
@@ -193,6 +216,9 @@ impl<'a> Reader<'a> {
             1 => PayloadValue::Int(self.i64()?),
             2 => PayloadValue::Float(self.f64()?),
             3 => PayloadValue::Bool(self.bool()?),
+            4 => PayloadValue::TagSet(
+                self.vec(MAX_PAYLOAD_LIST_LEN, |r| r.str(MAX_PAYLOAD_STR_BYTES))?,
+            ),
             _ => return Err(Error::corruption("unknown payload value tag")),
         };
         v.validate()?;
@@ -231,6 +257,17 @@ impl<'a> Reader<'a> {
             6 => PayloadPredicate::Or(self.vec(MAX_PAYLOAD_LIST_LEN, |r| {
                 r.read_payload_predicate(depth + 1)
             })?),
+            7 => PayloadPredicate::RangeBounds {
+                attribute: self.str(255)?,
+                min: self.opt(Self::f64)?,
+                min_inclusive: self.bool()?,
+                max: self.opt(Self::f64)?,
+                max_inclusive: self.bool()?,
+            },
+            8 => PayloadPredicate::TagContainsAll {
+                attribute: self.str(255)?,
+                tags: self.vec(MAX_PAYLOAD_LIST_LEN, |r| r.str(MAX_PAYLOAD_STR_BYTES))?,
+            },
             _ => return Err(Error::corruption("unknown payload predicate tag")),
         };
         pred.validate()?;

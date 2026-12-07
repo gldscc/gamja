@@ -3609,3 +3609,238 @@ fn wave10c_guard_detector_catches_violations_and_allows_cli_storage() {
         "Use GJSA or GJAS via /auth/service-accounts with GAMJA_AGENT_TOKEN (MtlsAndBearer)";
     assert_eq!(scan_wave10c_doc_text("deploy/README.md", bad_doc).len(), 5);
 }
+
+// ============================================================================
+// Wave 11C Permanent Regression Guards:
+//   - Dead `/v1/metadata/*` & `/v1/blob/*` RPC stack purge
+//   - Duplicate `SystemMemory`, `ManifestRole`, `IlmAction`, `DistanceMetric`,
+//     `PayloadFieldType`, `PayloadValue`, `PayloadPredicate`, `parse_vector_text`,
+//     `encode_escaped_bytes` bans
+//   - Ad-hoc `AgentClient::with_tls` ban outside `crates/transport`
+// ============================================================================
+
+const WAVE11C_PURGED_PATHS: &[&str] = &[
+    "crates/volume/src/budget/system.rs",
+    "crates/pool/src/storage/config.rs",
+    "crates/transport/src/client/metadata.rs",
+    "crates/transport/src/client/metadata",
+    "crates/transport/src/client/blob.rs",
+    "crates/transport/src/server/metadata.rs",
+    "crates/transport/src/server/blob.rs",
+];
+
+const WAVE11C_BANNED_RPC_TOKENS: &[&str] = &[
+    "MetadataClient",
+    "BlobClient",
+    "start_metadata",
+    "start_blob",
+    "/v1/metadata",
+    "/v1/blob",
+];
+
+fn line_declares_type(masked_line: &str, keyword: &str, name: &str) -> bool {
+    let tokens: Vec<&str> = masked_line
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    tokens.windows(2).any(|w| w[0] == keyword && w[1] == name)
+}
+
+fn scan_wave11c_rust_source(rel: &str, content: &str, is_prod_file: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    for (line_no, code) in strip_rust_comments(&all_lines) {
+        if code.trim().is_empty() {
+            continue;
+        }
+        for token in WAVE11C_BANNED_RPC_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 11C purged RPC token `{token}`"
+                ));
+            }
+        }
+    }
+    if !is_prod_file {
+        return violations;
+    }
+    let prod_lines = extract_production_lines(content);
+    for (line_no, code) in strip_rust_comments(&prod_lines) {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        if rel != "crates/model/src/sys_mem.rs"
+            && line_declares_type(&masked, "struct", "SystemMemory")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `struct SystemMemory` (use canonical `model::sys_mem::SystemMemory`)"
+            ));
+        }
+        if rel != "crates/contracts/src/authz/manifest.rs"
+            && line_declares_type(&masked, "struct", "ManifestRole")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `struct ManifestRole` (use canonical `contracts::authz::ManifestRole`)"
+            ));
+        }
+        if rel != "crates/contracts/src/ops/lifecycle.rs"
+            && line_declares_type(&masked, "enum", "IlmAction")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `enum IlmAction` (use canonical `contracts::ops::IlmAction`)"
+            ));
+        }
+        if rel != "crates/contracts/src/rdb/vector_text.rs"
+            && line_declares_fn(&masked, "parse_vector_text")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `fn parse_vector_text` (use canonical `contracts::rdb::parse_vector_text`)"
+            ));
+        }
+        if rel != "crates/contracts/src/table/order_key.rs"
+            && line_declares_fn(&masked, "encode_escaped_bytes")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `fn encode_escaped_bytes` (use canonical `contracts::table::encode_escaped_bytes`)"
+            ));
+        }
+        if rel != "crates/contracts/src/table/schema/indexes.rs"
+            && line_declares_type(&masked, "enum", "DistanceMetric")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `enum DistanceMetric` (use canonical `contracts::table::DistanceMetric`)"
+            ));
+        }
+        if rel != "crates/contracts/src/table/schema/indexes.rs"
+            && line_declares_type(&masked, "enum", "PayloadFieldType")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `enum PayloadFieldType` (use canonical `contracts::table::PayloadFieldType`)"
+            ));
+        }
+        if rel != "crates/contracts/src/table/dto_hybrid.rs"
+            && line_declares_type(&masked, "enum", "PayloadPredicate")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `enum PayloadPredicate` (use canonical `contracts::table::PayloadPredicate`)"
+            ));
+        }
+        if rel != "crates/contracts/src/table/dto_hybrid.rs"
+            && line_declares_type(&masked, "enum", "PayloadValue")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `enum PayloadValue` (use canonical `contracts::table::PayloadValue`)"
+            ));
+        }
+        if !rel.starts_with("crates/transport/") && masked.contains("AgentClient::with_tls") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden ad-hoc `AgentClient::with_tls` outside `crates/transport` (use `DirectPeerPool` / `AgentPool`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave11c_transport_pool_dto_guards() {
+    let root = workspace_root();
+    for removed in WAVE11C_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 11C module must not be reintroduced"
+        );
+    }
+
+    let mut all_rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut all_rs_paths);
+    }
+    let prod_files: std::collections::HashSet<String> = collect_production_rs_files(&root)
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
+
+    let mut violations = Vec::new();
+    for path in &all_rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let is_prod = prod_files.contains(&rel);
+        violations.extend(scan_wave11c_rust_source(&rel, &content, is_prod));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 11C transport/pool/DTO SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wave11c_guard_detector_catches_synthetic_violations_and_allows_ssot_owners() {
+    let bad_src = r#"
+        // MetadataClient BlobClient /v1/metadata /v1/blob SystemMemory in comments are ignored.
+        pub struct SystemMemory { pub bytes: u64 }
+        pub struct ManifestRole { pub name: String }
+        pub enum IlmAction { Expire }
+        pub fn parse_vector_text(_s: &str) {}
+        pub fn encode_escaped_bytes(_b: &[u8]) {}
+        pub enum DistanceMetric { L2 }
+        pub enum PayloadFieldType { Keyword }
+        pub enum PayloadPredicate { And }
+        pub enum PayloadValue { Bool(bool) }
+        fn f() {
+            let _ = ("/v1/metadata", "/v1/blob/prepare");
+            let _ = (MetadataClient::new, BlobClient::new, start_metadata, start_blob);
+            let _ = AgentClient::with_tls(cfg, ca, cert, key);
+        }
+    "#;
+    let hits = scan_wave11c_rust_source("apps/cli/src/bad.rs", bad_src, true);
+    assert_eq!(hits.len(), 16, "unexpected Wave 11C guard hits: {hits:?}");
+
+    assert!(
+        scan_wave11c_rust_source(
+            "crates/model/src/sys_mem.rs",
+            "pub struct SystemMemory {}",
+            true
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_wave11c_rust_source(
+            "crates/contracts/src/authz/manifest.rs",
+            "pub struct ManifestRole {}",
+            true
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_wave11c_rust_source(
+            "crates/contracts/src/ops/lifecycle.rs",
+            "pub enum IlmAction {}",
+            true
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_wave11c_rust_source(
+            "crates/contracts/src/rdb/vector_text.rs",
+            "pub fn parse_vector_text() {}",
+            true
+        )
+        .is_empty()
+    );
+}

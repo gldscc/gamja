@@ -8,7 +8,7 @@ use model::IntHashMap;
 
 use super::{ApproxCandidate, RerankCandidate, ShortlistEntry, push_bounded};
 use crate::{
-    DistanceMetric, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
+    DistanceMetric, DistanceMetricExt, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
     fastscan::FASTSCAN_BLOCK_LANES,
     quantizer::read_f32_le,
     rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},

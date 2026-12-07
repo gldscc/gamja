@@ -3,7 +3,6 @@
 //!
 //! Calls are synchronous and blocking. Async adapters must execute them on bounded workers.
 
-pub mod config;
 mod decision;
 mod object;
 pub use object::ObjectCommitParams;
@@ -40,7 +39,6 @@ pub struct ReconcileBatch {
     pub next_cursor: Option<OperationCursor>,
     pub scanned: usize,
     pub applied: usize,
-    pub pending: usize,
 }
 
 pub struct Storage<M, B> {

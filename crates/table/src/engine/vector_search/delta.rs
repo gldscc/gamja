@@ -12,7 +12,7 @@ use std::{
     collections::{BinaryHeap, HashSet},
     sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
-use vector::{DistanceMetric, DocBitset};
+use vector::{DistanceMetric, DistanceMetricExt, DocBitset};
 use volume::Snapshot;
 
 const VEC_DELTA_UNKNOWN: u32 = 0x00FF_FFFF;

@@ -4,7 +4,8 @@ pub use super::number::{
     MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, cmp_number_str, encode_canonical_number,
 };
 use super::{
-    number::{CanonicalNumber, encode_escaped_bytes},
+    number::CanonicalNumber,
+    order_key::encode_escaped_bytes,
     schema::{AttributeType, KeySchema, MAX_VECTOR_DIMENSION},
 };
 use model::{Error, Result};

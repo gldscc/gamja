@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Bounded batch scanning and ILM policy evaluation for [`AgentIlmRuntime`].
 
-use super::{AgentIlmRuntime, IlmTickReport, STORAGE_CLASS_META_KEY, to_pool_rule};
+use super::{AgentIlmRuntime, IlmTickReport, STORAGE_CLASS_META_KEY};
 use crate::lifecycle::{
     dataset::{ResolvedDataset, resolve_target_datasets},
     worm_guard::{is_worm_protected, load_active_worm_locks, resolve_object_created_at_ms},
@@ -65,7 +65,6 @@ impl AgentIlmRuntime {
                 continue;
             }
             report.policies_evaluated += 1;
-            let pool_rules: Vec<IlmRule> = policy.rules.iter().map(to_pool_rule).collect();
             for target in &targets {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     stopped = true;
@@ -73,7 +72,7 @@ impl AgentIlmRuntime {
                 }
                 if self.evaluate_target_batch(
                     policy,
-                    &pool_rules,
+                    &policy.rules,
                     target,
                     &active_worm_locks,
                     now_ms,

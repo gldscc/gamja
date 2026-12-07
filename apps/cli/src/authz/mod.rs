@@ -7,108 +7,15 @@ use crate::{
     remote::ConnectionFlags,
 };
 use contracts::{
-    SecretString, authz::parse_json_or_yaml, serde_defaults::default_true,
-    validation::MAX_CONFIG_BYTES,
+    SecretString,
+    authz::{AuthzManifest, PolicyDocInput},
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 
 const AUTHZ_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PolicyDocInput {
-    JsonStr(String),
-    JsonObj(Value),
-}
-
-impl PolicyDocInput {
-    fn to_json_string(&self) -> Result<String> {
-        match self {
-            Self::JsonStr(s) => Ok(s.clone()),
-            Self::JsonObj(v) => serde_json::to_string(v).map_err(Error::backend),
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestFile {
-    #[serde(default)]
-    namespaces: Vec<ManifestNamespace>,
-    #[serde(default)]
-    policies: Vec<ManifestPolicy>,
-    #[serde(default)]
-    roles: Vec<ManifestRole>,
-    #[serde(default)]
-    resource_policies: Vec<ManifestResourcePolicy>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestNamespace {
-    namespace: String,
-    #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default, alias = "boundary_policy")]
-    boundary_policy_json: Option<PolicyDocInput>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestPolicy {
-    namespace: String,
-    name: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(alias = "policy", alias = "document")]
-    policy_json: PolicyDocInput,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestRole {
-    namespace: String,
-    name: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(alias = "trust_policy")]
-    trust_policy_json: PolicyDocInput,
-    #[serde(default)]
-    attached_policies: Vec<String>,
-    #[serde(default, alias = "inline_policy")]
-    inline_policy_json: Option<PolicyDocInput>,
-    #[serde(default)]
-    permission_boundary: Option<String>,
-    #[serde(default = "default_session_secs")]
-    max_session_secs: u64,
-    #[serde(default)]
-    allow_console_admin: bool,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestResourcePolicy {
-    bucket: String,
-    #[serde(default = "default_root")]
-    authoring_namespace: String,
-    #[serde(alias = "policy", alias = "document")]
-    policy_json: PolicyDocInput,
-}
-
-fn default_session_secs() -> u64 {
-    3_600
-}
-
-fn default_root() -> String {
-    "root".to_owned()
-}
 
 struct AuthOpts {
     username: String,
@@ -245,10 +152,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     }
     let path = file_path
         .ok_or_else(|| Error::InvalidArgument("missing required `-f <manifest>`".into()))?;
-    let raw = model::fs::read_text(&path, MAX_CONFIG_BYTES)?;
-    let val = parse_json_or_yaml(&raw)?;
-    let manifest: ManifestFile = serde_json::from_value(val)
-        .map_err(|e| Error::invalid_input("invalid authz manifest", e))?;
+    let manifest = AuthzManifest::from_file(&path)?;
 
     let client = resolve_client(conn, &auth)?;
     let mut query_parts = Vec::new();
@@ -269,7 +173,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         let payload = serde_json::json!({
             "display_name": ns.display_name,
             "description": ns.description,
-            "boundary_policy_json": ns.boundary_policy_json.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
+            "boundary_policy_json": ns.boundary_policy.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
         });
         let reply = put_json(
             &client,
@@ -281,7 +185,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     for pol in &manifest.policies {
         let payload = serde_json::json!({
             "description": pol.description,
-            "policy_json": pol.policy_json.to_json_string()?,
+            "policy_json": pol.policy.to_json_string()?,
         });
         let reply = put_json(
             &client,
@@ -296,9 +200,9 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     for role in &manifest.roles {
         let payload = serde_json::json!({
             "description": role.description,
-            "trust_policy_json": role.trust_policy_json.to_json_string()?,
+            "trust_policy_json": role.trust_policy.to_json_string()?,
             "attached_policies": role.attached_policies,
-            "inline_policy_json": role.inline_policy_json.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
+            "inline_policy_json": role.inline_policy.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
             "permission_boundary": role.permission_boundary,
             "max_session_secs": role.max_session_secs,
             "allow_console_admin": role.allow_console_admin,
@@ -317,7 +221,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     for rp in &manifest.resource_policies {
         let payload = serde_json::json!({
             "authoring_namespace": rp.authoring_namespace,
-            "policy_json": rp.policy_json.to_json_string()?,
+            "policy_json": rp.policy.to_json_string()?,
         });
         let reply = put_json(
             &client,
@@ -492,8 +396,7 @@ roles:
     attached_policies:
       - analytics/read-data
 "#;
-        let parsed: ManifestFile = serde_json::from_value(parse_json_or_yaml(yaml_raw)?)
-            .map_err(|e| Error::invalid_input("manifest parse", e))?;
+        let parsed = AuthzManifest::parse(yaml_raw)?;
         assert_eq!(parsed.namespaces.len(), 1);
         assert_eq!(parsed.policies.len(), 1);
         assert_eq!(parsed.roles.len(), 1);

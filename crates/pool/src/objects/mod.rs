@@ -72,17 +72,6 @@ impl SmallObjects {
         }
         self.conditional(dataset, key, condition)
     }
-    fn put_small_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-        encode: impl Fn() -> Result<EncodedBlob>,
-    ) -> Result<ObjectInfo> {
-        self.small_put(dataset, key, condition, metadata, encode)
-    }
-
     fn small_put(
         &self,
         dataset: DatasetId,
@@ -284,7 +273,7 @@ impl ObjectService for SmallObjects {
         if bytes.len() > self.threshold {
             return self.inner.put_object(d, k, &mut bytes, condition, metadata);
         }
-        self.put_small_bytes(d, k, condition, metadata, || {
+        self.small_put(d, k, condition, metadata, || {
             self.blob.encode_small(d, bytes)
         })
     }
@@ -308,7 +297,7 @@ impl ObjectService for SmallObjects {
         }
         self.check_put(d, k, condition, metadata)?;
         let bytes = input.into_bytes();
-        self.put_small_bytes(d, k, condition, metadata, || {
+        self.small_put(d, k, condition, metadata, || {
             self.blob.encode_frozen_small(d, &bytes)
         })
     }

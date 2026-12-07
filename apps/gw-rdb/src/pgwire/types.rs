@@ -1,6 +1,6 @@
 //! PostgreSQL v3 OID type size table and text/binary value encoding & decoding.
 
-use contracts::rdb::{RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbError, RdbResult, RdbValue, parse_vector_text};
 use model::hex;
 
 /// Microseconds between Unix epoch (`1970-01-01`) and PostgreSQL epoch (`2000-01-01`).
@@ -235,23 +235,4 @@ fn parse_timestamp_us(raw: &str) -> RdbResult<i64> {
     Err(RdbError::invalid_text_rep(format!(
         "invalid timestamp: {raw}"
     )))
-}
-
-fn parse_vector_text(raw: &str) -> RdbResult<Vec<f32>> {
-    let inner = raw
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| RdbError::invalid_text_rep(format!("invalid vector literal: {raw}")))?;
-    if inner.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    inner
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<f32>()
-                .map_err(|_| RdbError::invalid_text_rep(format!("invalid vector element: {s}")))
-        })
-        .collect()
 }

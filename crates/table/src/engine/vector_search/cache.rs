@@ -25,7 +25,7 @@ use std::{
     },
 };
 use vector::{
-    Error as VecError,
+    DistanceMetricExt, Error as VecError,
     spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId},
 };
 use volume::Snapshot;

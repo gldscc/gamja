@@ -7,9 +7,9 @@ use std::{
 };
 
 use crate::{
-    BatchQuery, CascadeStats, DistanceMetric, Error, FastScanBlock32, FwhtRotator,
-    MicroBatchConfig, MicroBatchFusion, Quantizer, QuantizerKind, QueryLut4, RaBitQ4Quantizer,
-    RawEncoding, SearchHit, SearchParams, SearchScratch,
+    BatchQuery, CascadeStats, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32,
+    FwhtRotator, MicroBatchConfig, MicroBatchFusion, Quantizer, QuantizerKind, QueryLut4,
+    RaBitQ4Quantizer, RawEncoding, SearchHit, SearchParams, SearchScratch,
     quantizer::read_f32_le,
     rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
     simd,

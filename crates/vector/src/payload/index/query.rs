@@ -5,7 +5,7 @@
 
 use std::ops::Bound;
 
-use super::super::{DocIdSet, PayloadPredicate, PayloadQueryValue, intersect_sorted};
+use super::super::{DocIdSet, PayloadPredicate, PayloadValue, intersect_sorted};
 use super::{FieldIndex, OrderedNumeric, PayloadIndex};
 use crate::{Error, Result};
 
@@ -13,20 +13,29 @@ impl PayloadIndex {
     /// Evaluates `predicate` and returns the matching [`DocIdSet`].
     pub fn evaluate(&self, predicate: &PayloadPredicate) -> Result<DocIdSet> {
         match predicate {
-            PayloadPredicate::Eq { field, value } => self.eval_eq(field, value),
-            PayloadPredicate::In { field, values } => self.eval_in(field, values),
+            PayloadPredicate::Eq { attribute, value } => self.eval_eq(attribute, value),
+            PayloadPredicate::In { attribute, values } => self.eval_in(attribute, values),
             PayloadPredicate::Range {
-                field,
+                attribute,
+                min,
+                max,
+            } => self.eval_range(attribute, *min, true, *max, true),
+            PayloadPredicate::RangeBounds {
+                attribute,
                 min,
                 min_inclusive,
                 max,
                 max_inclusive,
-            } => self.eval_range(field, *min, *min_inclusive, *max, *max_inclusive),
-            PayloadPredicate::BoolEq { field, value } => {
-                self.eval_eq(field, &PayloadQueryValue::Bool(*value))
+            } => self.eval_range(attribute, *min, *min_inclusive, *max, *max_inclusive),
+            PayloadPredicate::BoolEq { attribute, value } => {
+                self.eval_eq(attribute, &PayloadValue::Bool(*value))
             }
-            PayloadPredicate::TagContainsAny { field, tags } => self.eval_tags_any(field, tags),
-            PayloadPredicate::TagContainsAll { field, tags } => self.eval_tags_all(field, tags),
+            PayloadPredicate::TagContainsAny { attribute, tags } => {
+                self.eval_tags_any(attribute, tags)
+            }
+            PayloadPredicate::TagContainsAll { attribute, tags } => {
+                self.eval_tags_all(attribute, tags)
+            }
             PayloadPredicate::And(children) => self.eval_and(children),
             PayloadPredicate::Or(children) => self.eval_or(children),
         }
@@ -36,22 +45,27 @@ impl PayloadIndex {
     #[cfg(test)]
     pub(crate) fn estimate_cardinality(&self, predicate: &PayloadPredicate) -> Result<usize> {
         match predicate {
-            PayloadPredicate::Eq { field, value } => self.count_eq(field, value),
-            PayloadPredicate::BoolEq { field, value } => {
-                self.count_eq(field, &PayloadQueryValue::Bool(*value))
+            PayloadPredicate::Eq { attribute, value } => self.count_eq(attribute, value),
+            PayloadPredicate::BoolEq { attribute, value } => {
+                self.count_eq(attribute, &PayloadValue::Bool(*value))
             }
             PayloadPredicate::Range {
-                field,
+                attribute,
+                min,
+                max,
+            } => self.count_range(attribute, *min, true, *max, true),
+            PayloadPredicate::RangeBounds {
+                attribute,
                 min,
                 min_inclusive,
                 max,
                 max_inclusive,
-            } => self.count_range(field, *min, *min_inclusive, *max, *max_inclusive),
+            } => self.count_range(attribute, *min, *min_inclusive, *max, *max_inclusive),
             _ => Ok(self.evaluate(predicate)?.len()),
         }
     }
 
-    fn eval_eq(&self, field: &str, value: &PayloadQueryValue) -> Result<DocIdSet> {
+    fn eval_eq(&self, field: &str, value: &PayloadValue) -> Result<DocIdSet> {
         let Some(fidx) = self.fields.get(field) else {
             return Ok(DocIdSet::empty());
         };
@@ -59,14 +73,14 @@ impl PayloadIndex {
         Ok(DocIdSet::from_sorted(slice.to_vec()))
     }
 
-    fn count_eq(&self, field: &str, value: &PayloadQueryValue) -> Result<usize> {
+    fn count_eq(&self, field: &str, value: &PayloadValue) -> Result<usize> {
         let Some(fidx) = self.fields.get(field) else {
             return Ok(0);
         };
         Ok(lookup_eq_slice(fidx, value)?.len())
     }
 
-    fn eval_in(&self, field: &str, values: &[PayloadQueryValue]) -> Result<DocIdSet> {
+    fn eval_in(&self, field: &str, values: &[PayloadValue]) -> Result<DocIdSet> {
         let Some(fidx) = self.fields.get(field) else {
             return Ok(DocIdSet::empty());
         };
@@ -223,16 +237,18 @@ impl PayloadIndex {
 
     fn and_child_priority(&self, pred: &PayloadPredicate) -> (u8, usize) {
         match pred {
-            PayloadPredicate::Eq { field, value } => (0, self.count_eq(field, value).unwrap_or(0)),
-            PayloadPredicate::BoolEq { field, value } => (
+            PayloadPredicate::Eq { attribute, value } => {
+                (0, self.count_eq(attribute, value).unwrap_or(0))
+            }
+            PayloadPredicate::BoolEq { attribute, value } => (
                 0,
-                self.count_eq(field, &PayloadQueryValue::Bool(*value))
+                self.count_eq(attribute, &PayloadValue::Bool(*value))
                     .unwrap_or(0),
             ),
-            PayloadPredicate::TagContainsAll { field, tags } => {
+            PayloadPredicate::TagContainsAll { attribute, tags } => {
                 let est = if tags.is_empty() {
                     self.live_docs.len()
-                } else if let Some(FieldIndex::TagSet(map)) = self.fields.get(field.as_str()) {
+                } else if let Some(FieldIndex::TagSet(map)) = self.fields.get(attribute.as_str()) {
                     tags.iter()
                         .map(|t| map.get(t).map_or(0, Vec::len))
                         .min()
@@ -242,8 +258,8 @@ impl PayloadIndex {
                 };
                 (0, est)
             }
-            PayloadPredicate::In { field, values } => {
-                let est = if let Some(fidx) = self.fields.get(field.as_str()) {
+            PayloadPredicate::In { attribute, values } => {
+                let est = if let Some(fidx) = self.fields.get(attribute.as_str()) {
                     values
                         .iter()
                         .map(|v| lookup_eq_slice(fidx, v).map_or(0, |s| s.len()))
@@ -253,15 +269,18 @@ impl PayloadIndex {
                 };
                 (1, est)
             }
-            PayloadPredicate::TagContainsAny { field, tags } => {
-                let est = if let Some(FieldIndex::TagSet(map)) = self.fields.get(field.as_str()) {
+            PayloadPredicate::TagContainsAny { attribute, tags } => {
+                let est = if let Some(FieldIndex::TagSet(map)) = self.fields.get(attribute.as_str())
+                {
                     tags.iter().map(|t| map.get(t).map_or(0, Vec::len)).sum()
                 } else {
                     0
                 };
                 (1, est)
             }
-            PayloadPredicate::Range { .. } | PayloadPredicate::And(_) => (2, usize::MAX),
+            PayloadPredicate::Range { .. }
+            | PayloadPredicate::RangeBounds { .. }
+            | PayloadPredicate::And(_) => (2, usize::MAX),
             PayloadPredicate::Or(_) => (3, usize::MAX),
         }
     }
@@ -272,22 +291,22 @@ impl PayloadIndex {
         child: &PayloadPredicate,
     ) -> Result<DocIdSet> {
         match child {
-            PayloadPredicate::Eq { field, value } => {
-                let Some(fidx) = self.fields.get(field.as_str()) else {
+            PayloadPredicate::Eq { attribute, value } => {
+                let Some(fidx) = self.fields.get(attribute.as_str()) else {
                     return Ok(DocIdSet::empty());
                 };
                 let slice = lookup_eq_slice(fidx, value)?;
                 Ok(acc.intersect_sorted_slice(slice))
             }
-            PayloadPredicate::BoolEq { field, value } => {
-                let Some(fidx) = self.fields.get(field.as_str()) else {
+            PayloadPredicate::BoolEq { attribute, value } => {
+                let Some(fidx) = self.fields.get(attribute.as_str()) else {
                     return Ok(DocIdSet::empty());
                 };
-                let slice = lookup_eq_slice(fidx, &PayloadQueryValue::Bool(*value))?;
+                let slice = lookup_eq_slice(fidx, &PayloadValue::Bool(*value))?;
                 Ok(acc.intersect_sorted_slice(slice))
             }
-            PayloadPredicate::TagContainsAll { field, tags } if !tags.is_empty() => {
-                let Some(fidx) = self.fields.get(field.as_str()) else {
+            PayloadPredicate::TagContainsAll { attribute, tags } if !tags.is_empty() => {
+                let Some(fidx) = self.fields.get(attribute.as_str()) else {
                     return Ok(DocIdSet::empty());
                 };
                 let FieldIndex::TagSet(map) = fidx else {
@@ -372,17 +391,22 @@ fn empty_bounds(lo: &Bound<OrderedNumeric>, hi: &Bound<OrderedNumeric>) -> bool 
     }
 }
 
-fn lookup_eq_slice<'a>(fidx: &'a FieldIndex, value: &PayloadQueryValue) -> Result<&'a [u32]> {
+fn lookup_eq_slice<'a>(fidx: &'a FieldIndex, value: &PayloadValue) -> Result<&'a [u32]> {
     match (fidx, value) {
-        (FieldIndex::Keyword(map), PayloadQueryValue::Keyword(k)) => {
+        (FieldIndex::Keyword(map), PayloadValue::Keyword(k)) => {
             Ok(map.get(k).map_or(&[], Vec::as_slice))
         }
-        (FieldIndex::Numeric(map), PayloadQueryValue::Numeric(n)) => {
-            let ord = OrderedNumeric::new(*n)?;
+        (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
+            let n = v.as_f64().ok_or_else(|| {
+                Error::InvalidArgument(
+                    "payload predicate value type does not match field type".into(),
+                )
+            })?;
+            let ord = OrderedNumeric::new(n)?;
             Ok(map.get(&ord).map_or(&[], Vec::as_slice))
         }
-        (FieldIndex::Bool(buckets), PayloadQueryValue::Bool(b)) => Ok(&buckets[usize::from(*b)]),
-        (FieldIndex::TagSet(map), PayloadQueryValue::Keyword(tag)) => {
+        (FieldIndex::Bool(buckets), PayloadValue::Bool(b)) => Ok(&buckets[usize::from(*b)]),
+        (FieldIndex::TagSet(map), PayloadValue::Keyword(tag)) => {
             Ok(map.get(tag).map_or(&[], Vec::as_slice))
         }
         _ => Err(Error::InvalidArgument(

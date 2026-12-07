@@ -1,6 +1,8 @@
 use super::*;
 use crate::rpc::frame::{FLAG_FIN, FrameHeader, QosTier, opcode};
-use model::Error;
+use model::{
+    ChunkId, CommittedObject, Error, ObjectInfo, ObjectPage, OperationId, PreparedReceipt,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc,
@@ -11,13 +13,18 @@ struct Watching {
     calls: AtomicUsize,
 }
 
-impl BlobPort for Watching {
-    fn prepare(
+impl ObjectService for Watching {
+    fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+        Err(Error::NotFound)
+    }
+    fn put_object(
         &self,
         dataset_id: DatasetId,
-        operation_id: OperationId,
+        key: &str,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+        _: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _ = self.started.send(());
         let (mut buf, mut hash, mut len) = ([0u8; 1024], blake3::Hasher::new(), 0);
@@ -29,18 +36,36 @@ impl BlobPort for Watching {
             hash.update(&buf[..n]);
             len += n as u64;
         }
-        Ok(PreparedReceipt {
-            dataset_id,
-            operation_id,
-            content_hash: ChunkId(*hash.finalize().as_bytes()),
-            logical_bytes: len,
-        })
+        let digest = ChunkId(*hash.finalize().as_bytes());
+        ObjectInfo::from_blob(
+            CommittedObject {
+                dataset_id,
+                key: key.to_owned(),
+                generation: 1,
+                receipt: PreparedReceipt {
+                    dataset_id,
+                    operation_id: OperationId(1),
+                    content_hash: digest,
+                    logical_bytes: len,
+                },
+            },
+            metadata.to_vec(),
+        )
     }
-    fn read_range(&self, _: &PreparedReceipt, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
+    fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)
     }
-    fn apply_decision(&self, _: &OperationDecision) -> Result<()> {
-        Ok(())
+    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+        Err(Error::NotFound)
+    }
+    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+        Ok(ObjectPage {
+            objects: vec![],
+            next_cursor: None,
+        })
+    }
+    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+        Err(Error::NotFound)
     }
 }
 
@@ -52,28 +77,39 @@ fn admission(workers: usize, connections: usize) -> Result<()> {
     });
     let mut cfg = config();
     (cfg.max_workers, cfg.max_connections) = (workers, connections);
-    let srv = start_blob(cfg, backend.clone())?;
-    let mut e = Encoder::request(wire::PREPARE);
+    let srv = start_objects(cfg, backend.clone(), 1)?;
+    let mut e = Encoder::request(wire::WRITE_OBJECT);
     e.dataset(DatasetId(7));
-    e.operation(OperationId(1));
-    let prefix = e.finish()?;
+    e.string("held")?;
+    e.condition(ObjectCondition::Any);
+    e.metadata(&[])?;
+    let header = e.finish()?;
+    let mut prefix = Vec::with_capacity(4 + header.len());
+    prefix.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    prefix.extend_from_slice(&header);
     let mut held = send_frame(
         srv.address(),
-        "/v1/blob/prepare",
+        "/v1/objects/write",
         &prefix,
         Some(TOKEN),
-        &[],
+        &[(contracts::headers::OWNER_EPOCH, "1")],
         Some(prefix.len() as u64 + 1),
         false,
     )?;
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let cli = BlobClient::new(srv.address(), TOKEN)?;
+    let cli = ObjectClient::with_config(ClientConfig::new(srv.address(), TOKEN), 1)?;
     assert!(matches!(
-        cli.prepare(DatasetId(7), OperationId(2), &mut std::io::empty()),
+        cli.put_object(
+            DatasetId(7),
+            "second",
+            &mut std::io::empty(),
+            ObjectCondition::Any,
+            &[]
+        ),
         Err(Error::ResourceExhausted(_) | Error::OutcomeUnknown(_))
     ));
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
-    let fin = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::BLOB_PREPARE, 1, 1, 1024)?;
+    let fin = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::OBJECTS_WRITE, 1, 1, 1024)?;
     held.write_all(&fin.encode())?;
     held.write_all(b"x")?;
     assert_eq!(read_gjrpc_resp(&mut held)?.0, 200);
@@ -88,11 +124,11 @@ fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Res
     let (_dir, pool) = mk_pool();
     let objects = pool.user_objects();
     let (ds, key) = (DatasetId(7), "persistent");
-    objects.put_object_bytes(ds, key, b"content", model::ObjectCondition::Any, &[])?;
+    objects.put_object_bytes(ds, key, b"content", ObjectCondition::Any, &[])?;
 
     let mut cfg = config();
     cfg.request_timeout = Duration::from_millis(300);
-    let srv = crate::start_objects(cfg, objects, 1)?;
+    let srv = start_objects(cfg, objects, 1)?;
     let mut e = Encoder::request(wire::HEAD);
     e.dataset(ds);
     e.string(key)?;

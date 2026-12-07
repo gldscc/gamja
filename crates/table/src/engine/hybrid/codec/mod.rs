@@ -14,11 +14,10 @@ pub use sparse::{
 };
 
 use contracts::table::{
-    PayloadFieldType as CType, PayloadPredicate as CPred, PayloadValue as CVal, SparseMetric,
-    TableSchema,
+    PayloadFieldType, PayloadPredicate, PayloadValue, SparseMetric, TableSchema,
 };
 use model::{Error, Result};
-use vector::{Bm25Params, PayloadPredicate as VPred, PayloadQueryValue as VQVal};
+use vector::Bm25Params;
 
 /// Converts contracts `SparseMetric` into `vector::Bm25Params`.
 pub fn to_bm25_params(metric: SparseMetric) -> Result<Bm25Params> {
@@ -31,86 +30,58 @@ pub fn to_bm25_params(metric: SparseMetric) -> Result<Bm25Params> {
     }
 }
 
-/// Validates and converts a `contracts::table::PayloadPredicate` into `vector::PayloadPredicate`.
-pub fn convert_payload_predicate(pred: &CPred, schema: &TableSchema) -> Result<VPred> {
+/// Validates a canonical `PayloadPredicate` against `schema.payload_indexes`.
+pub fn validate_payload_predicate(pred: &PayloadPredicate, schema: &TableSchema) -> Result<()> {
     match pred {
-        CPred::Eq { attribute, value } => {
+        PayloadPredicate::Eq { attribute, value } => {
             let ftype = lookup_field_type(schema, attribute)?;
-            Ok(VPred::Eq {
-                field: attribute.clone(),
-                value: convert_query_value(ftype, value)?,
-            })
+            validate_query_value(ftype, value)
         }
-        CPred::In { attribute, values } => {
+        PayloadPredicate::In { attribute, values } => {
             let ftype = lookup_field_type(schema, attribute)?;
-            let values = values
-                .iter()
-                .map(|v| convert_query_value(ftype, v))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(VPred::In {
-                field: attribute.clone(),
-                values,
-            })
+            for v in values {
+                validate_query_value(ftype, v)?;
+            }
+            Ok(())
         }
-        CPred::Range {
+        PayloadPredicate::Range { attribute, .. }
+        | PayloadPredicate::RangeBounds { attribute, .. } => require_type(
+            schema,
             attribute,
-            min,
-            max,
-        } => {
-            require_type(
-                schema,
-                attribute,
-                CType::Numeric,
-                "Range predicate requires Numeric payload index",
-            )?;
-            Ok(VPred::Range {
-                field: attribute.clone(),
-                min: *min,
-                min_inclusive: true,
-                max: *max,
-                max_inclusive: true,
-            })
+            PayloadFieldType::Numeric,
+            "Range predicate requires Numeric payload index",
+        ),
+        PayloadPredicate::BoolEq { attribute, .. } => require_type(
+            schema,
+            attribute,
+            PayloadFieldType::Bool,
+            "BoolEq predicate requires Bool payload index",
+        ),
+        PayloadPredicate::TagContainsAny { attribute, .. } => require_type(
+            schema,
+            attribute,
+            PayloadFieldType::TagSet,
+            "TagContainsAny predicate requires TagSet payload index",
+        ),
+        PayloadPredicate::TagContainsAll { attribute, .. } => require_type(
+            schema,
+            attribute,
+            PayloadFieldType::TagSet,
+            "TagContainsAll predicate requires TagSet payload index",
+        ),
+        PayloadPredicate::And(children) | PayloadPredicate::Or(children) => {
+            for child in children {
+                validate_payload_predicate(child, schema)?;
+            }
+            Ok(())
         }
-        CPred::BoolEq { attribute, value } => {
-            require_type(
-                schema,
-                attribute,
-                CType::Bool,
-                "BoolEq predicate requires Bool payload index",
-            )?;
-            Ok(VPred::BoolEq {
-                field: attribute.clone(),
-                value: *value,
-            })
-        }
-        CPred::TagContainsAny { attribute, tags } => {
-            require_type(
-                schema,
-                attribute,
-                CType::TagSet,
-                "TagContainsAny predicate requires TagSet payload index",
-            )?;
-            Ok(VPred::TagContainsAny {
-                field: attribute.clone(),
-                tags: tags.clone(),
-            })
-        }
-        CPred::And(children) => Ok(VPred::And(convert_children(children, schema)?)),
-        CPred::Or(children) => Ok(VPred::Or(convert_children(children, schema)?)),
     }
-}
-
-fn convert_children(children: &[CPred], schema: &TableSchema) -> Result<Vec<VPred>> {
-    children
-        .iter()
-        .map(|c| convert_payload_predicate(c, schema))
-        .collect()
 }
 
 fn require_type(
     schema: &TableSchema,
     attr: &str,
-    expected: CType,
+    expected: PayloadFieldType,
     msg: &'static str,
 ) -> Result<()> {
     if lookup_field_type(schema, attr)? != expected {
@@ -119,7 +90,7 @@ fn require_type(
     Ok(())
 }
 
-fn lookup_field_type(schema: &TableSchema, attribute: &str) -> Result<CType> {
+fn lookup_field_type(schema: &TableSchema, attribute: &str) -> Result<PayloadFieldType> {
     schema
         .payload_indexes
         .iter()
@@ -130,19 +101,19 @@ fn lookup_field_type(schema: &TableSchema, attribute: &str) -> Result<CType> {
         ))
 }
 
-fn convert_query_value(ftype: CType, value: &CVal) -> Result<VQVal> {
+fn validate_query_value(ftype: PayloadFieldType, value: &PayloadValue) -> Result<()> {
     match (ftype, value) {
-        (CType::Keyword | CType::TagSet, CVal::Keyword(s)) => Ok(VQVal::Keyword(s.clone())),
-        (CType::Numeric, CVal::Int(i)) => Ok(VQVal::Numeric(*i as f64)),
-        (CType::Numeric, CVal::Float(f)) => {
+        (PayloadFieldType::Keyword | PayloadFieldType::TagSet, PayloadValue::Keyword(_))
+        | (PayloadFieldType::Numeric, PayloadValue::Int(_))
+        | (PayloadFieldType::Bool, PayloadValue::Bool(_)) => Ok(()),
+        (PayloadFieldType::Numeric, PayloadValue::Float(f)) => {
             if !f.is_finite() {
                 return Err(Error::InvalidArgument(
                     "payload float value must be finite".into(),
                 ));
             }
-            Ok(VQVal::Numeric(*f))
+            Ok(())
         }
-        (CType::Bool, CVal::Bool(b)) => Ok(VQVal::Bool(*b)),
         _ => Err(Error::InvalidArgument(
             "payload predicate value type does not match PayloadIndexSpec".into(),
         )),

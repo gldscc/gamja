@@ -31,7 +31,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::{AgentClient, ClientConfig, ControllerClient, DEFAULT_PKI_DIR};
+use transport::{AgentClient, ClientConfig, ControllerClient, DEFAULT_PKI_DIR, DirectPeerPool};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionFlags {
@@ -222,7 +222,8 @@ impl ConnectionFlags {
                 "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
             ))?;
         let (ca, cert, key) = read_tls_dir(dir)?;
-        AgentClient::with_tls(ClientConfig::mtls(addr), &ca, &cert, &key)
+        let pool = DirectPeerPool::new_mtls(&ca, &cert, &key)?;
+        pool.agent_client(addr, ClientConfig::mtls(addr).timeout)
     }
 }
 

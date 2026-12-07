@@ -1,8 +1,11 @@
 #![allow(clippy::disallowed_types)]
 use super::*;
-use crate::BlobClient;
-use contracts::BlobPort;
-use model::{ChunkId, DatasetId, OperationDecision, OperationId, PreparedReceipt};
+use crate::{ClientConfig, ObjectClient};
+use contracts::ObjectService;
+use model::{
+    ChunkId, CommittedObject, DatasetId, ObjectCondition, ObjectInfo, ObjectPage, OperationId,
+    PreparedReceipt,
+};
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr},
@@ -12,20 +15,25 @@ use std::{
     },
 };
 
-struct ConcurrentBlob {
+struct ConcurrentObjects {
     target: usize,
     active: AtomicUsize,
     peak: AtomicUsize,
     arrived: Mutex<usize>,
     cv: Condvar,
 }
-impl BlobPort for ConcurrentBlob {
-    fn prepare(
+impl ObjectService for ConcurrentObjects {
+    fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+        Err(Error::NotFound)
+    }
+    fn put_object(
         &self,
         ds: DatasetId,
-        op: OperationId,
+        key: &str,
         input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
+        _: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(cur, Ordering::SeqCst);
         let mut g = self.arrived.lock().unwrap();
@@ -53,18 +61,36 @@ impl BlobPort for ConcurrentBlob {
             len += n as u64;
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(PreparedReceipt {
-            dataset_id: ds,
-            operation_id: op,
-            content_hash: ChunkId(*hash.finalize().as_bytes()),
-            logical_bytes: len,
-        })
+        let digest = ChunkId(*hash.finalize().as_bytes());
+        ObjectInfo::from_blob(
+            CommittedObject {
+                dataset_id: ds,
+                key: key.to_owned(),
+                generation: 1,
+                receipt: PreparedReceipt {
+                    dataset_id: ds,
+                    operation_id: OperationId(1),
+                    content_hash: digest,
+                    logical_bytes: len,
+                },
+            },
+            metadata.to_vec(),
+        )
     }
-    fn read_range(&self, _: &PreparedReceipt, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
+    fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
         Err(Error::NotFound)
     }
-    fn apply_decision(&self, _: &OperationDecision) -> Result<()> {
-        Ok(())
+    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+        Err(Error::NotFound)
+    }
+    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+        Ok(ObjectPage {
+            objects: vec![],
+            next_cursor: None,
+        })
+    }
+    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+        Err(Error::NotFound)
     }
 }
 
@@ -78,30 +104,34 @@ fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
     const TOK: &str = "0123456789abcdef0123456789abcdef";
     let mut cfg = ServerConfig::loopback(0, TOK);
     (cfg.max_connections, cfg.max_workers, cfg.request_timeout) = (16, 8, Duration::from_secs(5));
-    let be = Arc::new(ConcurrentBlob {
+    let be = Arc::new(ConcurrentObjects {
         target: 4,
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         arrived: Mutex::new(0),
         cv: Condvar::new(),
     });
-    let srv = start_blob(cfg, be.clone())?;
+    let srv = start_objects(cfg, be.clone(), 1)?;
     let addr = srv.address();
     thread::scope(|s| -> Result<()> {
         let hs: Vec<_> = (0..4)
             .map(|i| {
                 s.spawn(move || -> Result<()> {
-                    let p = format!("concurrent-blob-{i}");
-                    let r = BlobClient::new(addr, TOK)?.prepare(
-                        DatasetId(7),
-                        OperationId((i + 1) as u128),
-                        &mut p.as_bytes(),
-                    )?;
+                    let p = format!("concurrent-object-{i}");
+                    let key = format!("obj-{i}");
+                    let r = ObjectClient::with_config(ClientConfig::new(addr, TOK), 1)?
+                        .put_object(
+                            DatasetId(7),
+                            &key,
+                            &mut p.as_bytes(),
+                            ObjectCondition::Any,
+                            &[],
+                        )?;
                     assert_eq!(
-                        (r.logical_bytes, r.content_hash),
+                        (r.size, r.content_hash),
                         (
                             p.len() as u64,
-                            ChunkId(*blake3::hash(p.as_bytes()).as_bytes())
+                            Some(ChunkId(*blake3::hash(p.as_bytes()).as_bytes()))
                         )
                     );
                     Ok(())

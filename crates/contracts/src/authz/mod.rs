@@ -10,6 +10,7 @@ pub mod condition;
 pub mod condition_eval;
 pub mod context;
 pub mod eval;
+pub mod manifest;
 pub mod policy;
 pub mod principal;
 pub mod quota;
@@ -35,6 +36,10 @@ pub use context::{
     MAX_EFFECTIVE_STATEMENTS, RequestContext,
 };
 pub use eval::{evaluate, evaluate_trust_policy, needs};
+pub use manifest::{
+    AuthzManifest, ManifestNamespace, ManifestPolicy, ManifestResourcePolicy, ManifestRole,
+    PolicyDocInput,
+};
 pub use policy::{
     CompiledActionPattern, CompiledPolicy, CompiledStatement, Effect, LintIssue, LintReport,
     LintSeverity, POLICY_VERSION, PolicyBounds, PolicyKind, PrincipalMatcher,

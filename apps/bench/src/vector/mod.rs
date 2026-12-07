@@ -23,8 +23,8 @@ use serde::Serialize;
 use std::{collections::HashSet, fs, sync::Arc, time::Instant};
 use table::engine::TableEngine;
 use vector::{
-    FilterExecutionPlan, OptimizerConfig, PayloadIndex, PayloadPredicate as VecPayloadPred,
-    PayloadQueryValue, SearchParams, SearchScratch, max_sim_exact, plan_filter, simd,
+    FilterExecutionPlan, OptimizerConfig, PayloadIndex, SearchParams, SearchScratch, max_sim_exact,
+    plan_filter, simd,
     sparse::{BlockMaxWandIndex, rrf_fuse, tokenize_unicode_cjk},
     spfresh::{CentroidDirectory, InMemoryPostingStorage, search_spfresh},
 };
@@ -359,9 +359,9 @@ fn bench_payload_filter(
     }
     let tbl_elapsed = nanos(tbl_wall);
 
-    let vec_pred = VecPayloadPred::Eq {
-        field: "tier".into(),
-        value: PayloadQueryValue::Keyword("needle".into()),
+    let vec_pred = PayloadPredicate::Eq {
+        attribute: "tier".into(),
+        value: PayloadValue::Keyword("needle".into()),
     };
     let mut pre_series = Series::new(nq);
     let mut pre_matched = 0usize;

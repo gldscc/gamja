@@ -21,6 +21,7 @@ pub mod spfresh;
 #[cfg(test)]
 mod tests;
 
+pub use contracts::table::{DistanceMetric, QuantizationKind as QuantizerKind};
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
@@ -31,8 +32,7 @@ pub use multivec::{
 };
 pub use payload::{
     DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
-    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadQueryValue, PayloadValue,
-    PlannedFilter, plan_filter,
+    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadValue, PlannedFilter, plan_filter,
 };
 pub use quantizer::{
     Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery, Quantizer,
@@ -54,62 +54,19 @@ pub use spfresh::search::{
     search_spfresh_with_cascade,
 };
 
-/// Distance metric used by a vector index and search query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DistanceMetric {
-    /// Squared Euclidean distance (`sum((a[i] - b[i])^2)`). Smaller is closer.
-    L2 = 0,
-    /// Cosine distance (`1.0 - cosine_similarity(a, b)`). Smaller is closer.
-    Cosine = 1,
-    /// Negative inner product (`-dot(a, b)`). Smaller means higher inner product.
-    Dot = 2,
+/// SIMD distance evaluation extension for canonical [`DistanceMetric`].
+pub trait DistanceMetricExt {
+    /// Computes exact SIMD distance between `a` and `b` (smaller is closer).
+    fn distance(self, a: &[f32], b: &[f32]) -> f32;
 }
 
-impl DistanceMetric {
-    /// Decodes a metric tag byte, rejecting unknown values fail-closed.
-    pub fn from_u8(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::L2),
-            1 => Ok(Self::Cosine),
-            2 => Ok(Self::Dot),
-            _ => Err(Error::Corruption(
-                format!("unknown distance metric tag {tag}").into(),
-            )),
-        }
-    }
-
-    /// Computes exact SIMD distance between `a` and `b` (smaller is closer).
-    pub fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+impl DistanceMetricExt for DistanceMetric {
+    #[inline]
+    fn distance(self, a: &[f32], b: &[f32]) -> f32 {
         match self {
             Self::L2 => simd::l2_squared_f32(a, b),
             Self::Cosine => simd::cosine_distance_f32(a, b),
             Self::Dot => -simd::dot_f32(a, b),
-        }
-    }
-}
-
-/// Quantization scheme applied to posting codes in a vector index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum QuantizerKind {
-    Float32 = 0,
-    Float16 = 1,
-    Int8Scalar = 2,
-    RaBitQ4 = 3,
-}
-
-impl QuantizerKind {
-    /// Decodes a quantizer tag byte, rejecting unknown values fail-closed.
-    pub fn from_u8(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::Float32),
-            1 => Ok(Self::Float16),
-            2 => Ok(Self::Int8Scalar),
-            3 => Ok(Self::RaBitQ4),
-            _ => Err(Error::Corruption(
-                format!("unknown quantizer kind tag {tag}").into(),
-            )),
         }
     }
 }

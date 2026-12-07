@@ -86,10 +86,6 @@ pub mod opcode {
     pub const FILES_READ: u8 = 0x29;
     pub const FILES_WRITE: u8 = 0x2A;
     pub const CATALOG: u8 = 0x2C;
-    pub const METADATA: u8 = 0x2D;
-    pub const BLOB_PREPARE: u8 = 0x2E;
-    pub const BLOB_READ: u8 = 0x2F;
-    pub const BLOB_APPLY: u8 = 0x30;
     pub const TABLE_OP: u8 = 0x31;
     pub const TABLE_SPLIT: u8 = 0x32;
 

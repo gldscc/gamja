@@ -22,11 +22,10 @@ pub use bootstrap::{
     agents_to_endpoints, bootstrap, pinned_tls_client_config, write_pki_files_atomic,
 };
 pub use client::{
-    AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
-    BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
-    FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledTableClient, RdbPeerClient, SlabAppendItem,
-    SlabClient, SqsRpcClient, TableClient,
+    AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminClient, BlockClient,
+    CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher, FilesClient,
+    ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
+    PooledTableClient, RdbPeerClient, SlabAppendItem, SlabClient, SqsRpcClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
@@ -68,9 +67,9 @@ pub use server::{
     FilesAdmissionHook, FilesDatasetResolver, FilesServices, MAX_EXTENSION_PATH_LEN, MemoryReserve,
     MultiplexRouter, MultiplexServices, MultiplexServicesBuilder, ObjectScopeResolver,
     ObjectServices, QosTier, ReplicationPlaneServices, RpcServiceExtension, ServerConfig,
-    ServerHandle, TableServices, TableSplitPort, authorize_platform_table_peer, start_blob,
-    start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
-    start_multiplex_tls, start_objects, start_objects_tls,
+    ServerHandle, TableServices, TableSplitPort, authorize_platform_table_peer, start_block,
+    start_block_tls, start_controller_tls, start_multiplex, start_multiplex_tls, start_objects,
+    start_objects_tls,
 };
 pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 

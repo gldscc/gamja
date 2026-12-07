@@ -96,9 +96,7 @@ impl RpcRoute {
             DispatchTarget::Table(
                 TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
             ) => Self::TableAdmin,
-            DispatchTarget::Control | DispatchTarget::Metadata | DispatchTarget::Blob(_) => {
-                Self::Other
-            }
+            DispatchTarget::Control => Self::Other,
         }
     }
 

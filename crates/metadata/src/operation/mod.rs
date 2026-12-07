@@ -1,11 +1,10 @@
 use crate::MetadataStore;
 use crate::format::*;
-use contracts::{MAX_DECISION_BATCH, MetadataPort};
+use contracts::MetadataPort;
 use model::*;
-use std::ops::Bound;
 impl MetadataPort for MetadataStore {
-    fn decision_outbox(&self) -> Option<&dyn contracts::DecisionOutbox> {
-        Some(self)
+    fn decision_outbox(&self) -> &dyn contracts::DecisionOutbox {
+        self
     }
 
     fn begin_upload(&self, request: &UploadRequest) -> Result<()> {
@@ -90,31 +89,6 @@ impl MetadataPort for MetadataStore {
             .get(namespace_key.as_slice())?
             .ok_or(Error::NotFound)?;
         decode_object(value.value(), dataset, key)
-    }
-
-    fn scan_decisions(
-        &self,
-        after: Option<OperationCursor>,
-        limit: usize,
-    ) -> Result<Vec<OperationDecision>> {
-        if limit == 0 || limit > MAX_DECISION_BATCH {
-            return Err(Error::InvalidArgument(
-                "decision batch must contain 1..=128 entries".into(),
-            ));
-        }
-        let transaction = self.database.begin_read()?;
-        let table = transaction.open_table(OPERATIONS)?;
-        let encoded_cursor = after.map(|(dataset, operation)| operation_key(dataset, operation));
-        let start = encoded_cursor
-            .as_ref()
-            .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
-        let mut result = Vec::with_capacity(limit);
-        for entry in table.range::<&[u8]>((start, Bound::Unbounded))?.take(limit) {
-            let (key, value) = entry?;
-            let (dataset, operation) = decode_operation_key(key.value())?;
-            result.push(decode_operation(value.value(), dataset, operation)?.decision()?);
-        }
-        Ok(result)
     }
 }
 

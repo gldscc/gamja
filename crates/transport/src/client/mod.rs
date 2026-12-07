@@ -1,9 +1,7 @@
 mod agent;
-mod blob;
 mod block;
 mod catalog;
 mod files;
-mod metadata;
 mod objects;
 mod pool;
 mod pool_wrappers;
@@ -14,11 +12,9 @@ mod table;
 mod table_pooled;
 
 pub use agent::AgentClient;
-pub use blob::BlobClient;
 pub use block::{BlockAdminClient, BlockClient};
 pub use catalog::CatalogClient;
 pub use files::FilesClient;
-pub use metadata::MetadataClient;
 pub use objects::{CloneCapabilities, ObjectClient};
 pub use pool::{
     AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
@@ -100,15 +96,6 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    fn new(config: ClientConfig) -> Result<Self> {
-        if !config.address.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback RPC requires TLS".into(),
-            ));
-        }
-        Self::build(config, None, None)
-    }
-
     pub(crate) fn peer(config: ClientConfig, tls: Option<ClientTlsConfig>) -> Result<Self> {
         if tls.is_none() && !config.address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
@@ -257,14 +244,6 @@ impl Connection {
             headers.insert(contracts::headers::DATASET, ds.clone());
         }
         Ok(headers)
-    }
-
-    fn call<T>(
-        &self,
-        encoder: Encoder,
-        parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.message("/v1/metadata", encoder, parse)
     }
 
     pub(crate) fn message<T>(

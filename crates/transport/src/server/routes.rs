@@ -33,13 +33,6 @@ pub(crate) enum RouteRbacPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlobRoute {
-    Prepare,
-    Read,
-    Apply,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObjectRoute {
     Call,
     Read,
@@ -106,10 +99,6 @@ pub(crate) enum RouteId {
     FilesRead,
     FilesWrite,
     Catalog,
-    Metadata,
-    BlobPrepare,
-    BlobRead,
-    BlobApply,
     TableOp,
     TableSplit,
     TableAdmin,
@@ -139,16 +128,12 @@ impl RouteId {
             Self::FilesRead => 16,
             Self::FilesWrite => 17,
             Self::Catalog => 18,
-            Self::Metadata => 19,
-            Self::BlobPrepare => 20,
-            Self::BlobRead => 21,
-            Self::BlobApply => 22,
-            Self::TableOp => 23,
-            Self::TableSplit => 24,
-            Self::AgentTelemetry => 25,
-            Self::TableAdmin => 26,
-            Self::PlatformTableOp => 27,
-            Self::PlatformTableEnsure => 28,
+            Self::TableOp => 19,
+            Self::TableSplit => 20,
+            Self::AgentTelemetry => 21,
+            Self::TableAdmin => 22,
+            Self::PlatformTableOp => 23,
+            Self::PlatformTableEnsure => 24,
         }
     }
 }
@@ -157,8 +142,6 @@ impl RouteId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchTarget {
     Control,
-    Metadata,
-    Blob(BlobRoute),
     Objects(ObjectRoute),
     Files(FilesRoute),
     Catalog,
@@ -354,38 +337,6 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         qos: QosTier::P1,
         rbac: RouteRbacPolicy::Catalog,
         target: DispatchTarget::Catalog,
-    },
-    RpcRoute {
-        id: RouteId::Metadata,
-        path: "/v1/metadata",
-        opcode: opcode::METADATA,
-        qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Metadata,
-    },
-    RpcRoute {
-        id: RouteId::BlobPrepare,
-        path: "/v1/blob/prepare",
-        opcode: opcode::BLOB_PREPARE,
-        qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Blob(BlobRoute::Prepare),
-    },
-    RpcRoute {
-        id: RouteId::BlobRead,
-        path: "/v1/blob/read",
-        opcode: opcode::BLOB_READ,
-        qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Blob(BlobRoute::Read),
-    },
-    RpcRoute {
-        id: RouteId::BlobApply,
-        path: "/v1/blob/apply",
-        opcode: opcode::BLOB_APPLY,
-        qos: QosTier::P1,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Blob(BlobRoute::Apply),
     },
     RpcRoute {
         id: RouteId::TableOp,
@@ -598,8 +549,6 @@ mod tests {
         match route.target {
             DispatchTarget::Replication
             | DispatchTarget::Control
-            | DispatchTarget::Metadata
-            | DispatchTarget::Blob(_)
             | DispatchTarget::Table(TableRoute::Split) => ROLES_AGENT_OR_CONTROLLER,
             DispatchTarget::Agent(AgentRoute::ReadOnly) => ROLES_AGENT_READ,
             DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => ROLES_CSI_NODE,
@@ -643,7 +592,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 29);
+        assert_eq!(ROUTE_TABLE.len(), 25);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -694,10 +643,6 @@ mod tests {
             opcode::FILES_READ,
             opcode::FILES_WRITE,
             opcode::CATALOG,
-            opcode::METADATA,
-            opcode::BLOB_PREPARE,
-            opcode::BLOB_READ,
-            opcode::BLOB_APPLY,
             opcode::TABLE_OP,
             opcode::TABLE_SPLIT,
             opcode::AGENT_TELEMETRY,
@@ -851,9 +796,7 @@ mod tests {
                 DispatchTarget::Table(
                     TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
                 ) => MetricsRpcRoute::TableAdmin,
-                DispatchTarget::Control | DispatchTarget::Metadata | DispatchTarget::Blob(_) => {
-                    MetricsRpcRoute::Other
-                }
+                DispatchTarget::Control => MetricsRpcRoute::Other,
             };
             assert_eq!(
                 MetricsRpcRoute::from_path(route.path),

@@ -212,7 +212,8 @@ impl PayloadIndex {
                     }
                     PayloadValue::Keyword(s.clone())
                 }
-                PayloadValue::Numeric(n) => PayloadValue::Numeric(OrderedNumeric::new(*n)?.0),
+                PayloadValue::Int(i) => PayloadValue::Float(OrderedNumeric::new(*i as f64)?.0),
+                PayloadValue::Float(n) => PayloadValue::Float(OrderedNumeric::new(*n)?.0),
                 PayloadValue::Bool(b) => PayloadValue::Bool(*b),
                 PayloadValue::TagSet(tags) => {
                     if tags.len() > self.limits.max_tags_per_doc {
@@ -365,7 +366,10 @@ fn posting_len(val: &PayloadValue) -> usize {
 fn values_equal(a: &PayloadValue, b: &PayloadValue) -> bool {
     match (a, b) {
         (PayloadValue::Keyword(x), PayloadValue::Keyword(y)) => x == y,
-        (PayloadValue::Numeric(x), PayloadValue::Numeric(y)) => x.to_bits() == y.to_bits(),
+        (
+            a @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
+            b @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
+        ) => a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits),
         (PayloadValue::Bool(x), PayloadValue::Bool(y)) => x == y,
         (PayloadValue::TagSet(x), PayloadValue::TagSet(y)) => x == y,
         _ => false,
@@ -436,8 +440,9 @@ fn term_posting_len(fidx: Option<&FieldIndex>, val: &PayloadValue) -> usize {
     match (fidx, val) {
         (FieldIndex::Keyword(m), PayloadValue::Keyword(s))
         | (FieldIndex::TagSet(m), PayloadValue::Keyword(s)) => m.get(s).map_or(0, Vec::len),
-        (FieldIndex::Numeric(m), PayloadValue::Numeric(n)) => OrderedNumeric::new(*n)
-            .ok()
+        (FieldIndex::Numeric(m), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => v
+            .as_f64()
+            .and_then(|n| OrderedNumeric::new(n).ok())
             .and_then(|ord| m.get(&ord))
             .map_or(0, Vec::len),
         (FieldIndex::Bool(_), PayloadValue::Bool(_)) => 2,
@@ -529,8 +534,11 @@ fn insert_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) 
             insert_sorted_unique(map.entry(s.clone()).or_default(), doc_id);
             Ok(())
         }
-        (FieldIndex::Numeric(map), PayloadValue::Numeric(n)) => {
-            let ord = OrderedNumeric::new(*n)?;
+        (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| Error::InvalidArgument("payload field type mismatch".into()))?;
+            let ord = OrderedNumeric::new(n)?;
             insert_sorted_unique(map.entry(ord).or_default(), doc_id);
             Ok(())
         }
@@ -560,9 +568,10 @@ fn remove_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) 
             }
             removed
         }
-        (FieldIndex::Numeric(map), PayloadValue::Numeric(n)) => {
+        (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
             let mut removed = 0usize;
-            if let Ok(ord) = OrderedNumeric::new(*n)
+            if let Some(n) = v.as_f64()
+                && let Ok(ord) = OrderedNumeric::new(n)
                 && let Some(list) = map.get_mut(&ord)
             {
                 removed = usize::from(remove_sorted(list, doc_id));

@@ -5,7 +5,10 @@
 //! operation fails closed without releasing secret/token material.
 
 use crate::tables::VaultStore;
-use contracts::table::AttributeValue;
+use contracts::{
+    audit::{AuditHashBuilder, GENESIS_HASH, HashChain},
+    table::AttributeValue,
+};
 use model::{Error, Result, hex::encode as hex_encode, time::now_ms};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -45,8 +48,7 @@ struct AuditHead {
 #[derive(Default)]
 struct ChainState {
     loaded: bool,
-    seq: u64,
-    head_hash: [u8; 32],
+    chain: HashChain,
 }
 
 /// Fail-closed `BLAKE3` hash-chained audit writer and verifier.
@@ -74,14 +76,13 @@ impl AuditLog {
                 PK_AUDIT_HEAD,
                 SK_HEAD,
             )? {
-                guard.seq = head.seq;
-                guard.head_hash = head.head_hash;
+                guard.chain = HashChain::from_head(head.seq, head.head_hash);
             }
             guard.loaded = true;
         }
-        let next_seq = guard.seq.saturating_add(1);
+        let (next_seq, prev_hash) = guard.chain.checked_next()?;
         let ts_ms = now_ms();
-        let entry_hash = compute_entry_hash(&guard.head_hash, next_seq, ts_ms, &input);
+        let entry_hash = compute_entry_hash(&prev_hash, next_seq, ts_ms, &input);
         let event = AuditEvent {
             seq: next_seq,
             timestamp_ms: ts_ms,
@@ -90,7 +91,7 @@ impl AuditLog {
             action: input.action.to_owned(),
             target: input.target.to_owned(),
             outcome: input.outcome.to_owned(),
-            prev_hash_hex: hex_encode(&guard.head_hash),
+            prev_hash_hex: hex_encode(&prev_hash),
             entry_hash_hex: hex_encode(&entry_hash),
         };
         let sk = format!("{next_seq:020}");
@@ -109,8 +110,7 @@ impl AuditLog {
             },
             |_| {},
         )?;
-        guard.seq = next_seq;
-        guard.head_hash = entry_hash;
+        guard.chain.commit(next_seq, entry_hash);
         Ok(event)
     }
 
@@ -138,7 +138,7 @@ impl AuditLog {
     /// Re-compute and verify the contiguous `BLAKE3` hash chain from sequence 1.
     pub fn verify_chain(&self) -> Result<u64> {
         let events = self.list(0, 1024)?;
-        let mut expected_prev = [0u8; 32];
+        let mut expected_prev = GENESIS_HASH;
         let mut expected_seq = 0u64;
         for ev in &events {
             expected_seq = expected_seq.saturating_add(1);
@@ -175,11 +175,10 @@ fn compute_entry_hash(
     timestamp_ms: u64,
     input: &AuditInput<'_>,
 ) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"gamja-vault-audit-v1");
-    h.update(prev_hash);
-    h.update(&seq.to_be_bytes());
-    h.update(&timestamp_ms.to_be_bytes());
+    let mut h = AuditHashBuilder::new(b"gamja-vault-audit-v1");
+    h.push_bytes(prev_hash)
+        .push_u64_be(seq)
+        .push_u64_be(timestamp_ms);
     for field in [
         input.tenant,
         input.actor,
@@ -187,8 +186,7 @@ fn compute_entry_hash(
         input.target,
         input.outcome,
     ] {
-        h.update(&(field.len() as u32).to_be_bytes());
-        h.update(field.as_bytes());
+        h.push_str_u32_be(field);
     }
-    *h.finalize().as_bytes()
+    h.finalize()
 }

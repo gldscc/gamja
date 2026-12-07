@@ -9,7 +9,7 @@ use super::{
 use crate::{metrics::RpcMetrics, wire};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    BlobPort, NamespacePort, ObjectService,
+    ObjectService,
     block::{BlockOwner, ReadySectorPairing},
     replication::QuorumReplica,
 };
@@ -143,28 +143,6 @@ pub(crate) fn start_control(
         config,
         MultiplexServices::default().with_control(handler),
         tls,
-    )
-}
-
-pub fn start_metadata(
-    config: ServerConfig,
-    service: Arc<dyn NamespacePort + Send + Sync>,
-) -> Result<ServerHandle> {
-    start_multiplex_internal(
-        config,
-        MultiplexServices::default().with_metadata(service),
-        None,
-    )
-}
-
-pub fn start_blob(
-    config: ServerConfig,
-    service: Arc<dyn BlobPort + Send + Sync>,
-) -> Result<ServerHandle> {
-    start_multiplex_internal(
-        config,
-        MultiplexServices::default().with_blob(service),
-        None,
     )
 }
 

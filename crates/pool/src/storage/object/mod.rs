@@ -92,12 +92,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
             &PreparedReceipt,
         ) -> Result<CommittedObject>,
     ) -> Result<ObjectInfo> {
-        let publication = self
-            .metadata
-            .publication_metadata()
-            .ok_or(Error::InvalidArgument(
-                "publication ledger unavailable".into(),
-            ))?;
+        let publication = self.metadata.publication_metadata();
         if let Some(object) = publication.lookup_publication(request)? {
             return Ok(object);
         }
@@ -155,9 +150,7 @@ where
             .map(|_| self as &dyn contracts::frames::VerifiedFrameSource)
     }
     fn publication(&self) -> Option<&dyn ObjectPublication> {
-        self.metadata
-            .publication_metadata()
-            .map(|_| self as &dyn ObjectPublication)
+        Some(self)
     }
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         let (object, metadata) = self.metadata.describe_object(dataset, key)?;
@@ -264,9 +257,6 @@ where
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         self.metadata
             .publication_metadata()
-            .ok_or(Error::InvalidArgument(
-                "publication ledger unavailable".into(),
-            ))?
             .lookup_publication(request)
     }
     fn put_object_once(

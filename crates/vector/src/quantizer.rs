@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    DistanceMetric, Error, QuantizerKind, RaBitQ4Quantizer, Result,
+    DistanceMetric, DistanceMetricExt, Error, QuantizerKind, RaBitQ4Quantizer, Result,
     f16::{decode_f16_le, encode_f16_le},
     fastscan::QueryLut4,
     simd,

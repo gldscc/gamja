@@ -12,8 +12,9 @@ use std::{
 };
 
 use crate::{
-    DistanceMetric, Error, Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, KmeansConfig,
-    Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, SearchParams, SearchScratch,
+    DistanceMetric, DistanceMetricExt, Error, Float16Quantizer, Float32Quantizer,
+    Int8ScalarQuantizer, KmeansConfig, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding,
+    SearchParams, SearchScratch,
     f16::{f16_to_f32, f32_to_f16},
     kmeans::train_kmeans,
     simd as simd_ops,

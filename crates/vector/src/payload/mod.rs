@@ -9,84 +9,13 @@ pub mod optimizer;
 
 use std::collections::BTreeMap;
 
+pub use contracts::table::{PayloadFieldType, PayloadPredicate, PayloadValue};
 pub use doc_id::DocIdAllocator;
 pub use index::{PayloadIndex, PayloadIndexLimits};
 pub use optimizer::{FilterExecutionPlan, OptimizerConfig, PlannedFilter, plan_filter};
 
 const DENSE_BITSET_CAP_BITS: usize = 16_777_216;
 const DENSE_BITSET_CAP_WORDS: usize = DENSE_BITSET_CAP_BITS / 64;
-
-/// Indexed payload field type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadFieldType {
-    Keyword,
-    Numeric,
-    Bool,
-    TagSet,
-}
-
-/// Typed payload value stored for a document field.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PayloadValue {
-    Keyword(String),
-    Numeric(f64),
-    Bool(bool),
-    TagSet(Vec<String>),
-}
-
-impl PayloadValue {
-    /// Returns the corresponding [`PayloadFieldType`].
-    pub const fn field_type(&self) -> PayloadFieldType {
-        match self {
-            Self::Keyword(_) => PayloadFieldType::Keyword,
-            Self::Numeric(_) => PayloadFieldType::Numeric,
-            Self::Bool(_) => PayloadFieldType::Bool,
-            Self::TagSet(_) => PayloadFieldType::TagSet,
-        }
-    }
-}
-
-/// Scalar value used in equality and `In` predicates.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PayloadQueryValue {
-    Keyword(String),
-    Numeric(f64),
-    Bool(bool),
-}
-
-/// Composable boolean and range payload filter predicate.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PayloadPredicate {
-    Eq {
-        field: String,
-        value: PayloadQueryValue,
-    },
-    In {
-        field: String,
-        values: Vec<PayloadQueryValue>,
-    },
-    Range {
-        field: String,
-        min: Option<f64>,
-        min_inclusive: bool,
-        max: Option<f64>,
-        max_inclusive: bool,
-    },
-    BoolEq {
-        field: String,
-        value: bool,
-    },
-    TagContainsAny {
-        field: String,
-        tags: Vec<String>,
-    },
-    TagContainsAll {
-        field: String,
-        tags: Vec<String>,
-    },
-    And(Vec<PayloadPredicate>),
-    Or(Vec<PayloadPredicate>),
-}
 
 /// Compact dense bitset over `u32` document IDs backed by `u64` words with a bounded
 /// dense slice (`<= 2 MiB`) and sparse overflow map for high/sparse document IDs.

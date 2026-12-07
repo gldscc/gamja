@@ -1,6 +1,6 @@
 use super::mtls_pair;
 use crate::{
-    ControllerHttpResponse, MultiplexServices, ServerConfig,
+    ControllerHttpResponse, MultiplexServices, ObjectClient, ObjectServices, ServerConfig,
     rpc::{
         RpcClient, RpcRequestBody,
         frame::{
@@ -12,12 +12,14 @@ use crate::{
     },
     start_multiplex, start_multiplex_tls, wire,
 };
+use contracts::ObjectService;
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
-use model::{DatasetId, OperationId, Result};
+use model::{DatasetId, ObjectCondition, Result};
 use pki::PeerRole;
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    num::NonZeroU64,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -77,7 +79,7 @@ fn spawn_tcp_forwarder(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
 
 #[test]
 fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
-    let p = mtls_pair("gjrpc01-test", PeerRole::Agent, PeerRole::Controller)?;
+    let p = mtls_pair("gjrpc01-test", PeerRole::Agent, PeerRole::Agent)?;
     let dir = tempfile::tempdir()?;
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
@@ -89,7 +91,10 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
     let srv = start_multiplex_tls(
         cfg,
         MultiplexServices::default()
-            .with_blob(pool.blob())
+            .with_objects(ObjectServices::single(
+                pool.user_objects(),
+                NonZeroU64::new(1).unwrap(),
+            ))
             .with_control(Arc::new(|_| Ok(()))),
         &p.srv_cert,
         &p.srv_key,
@@ -147,44 +152,26 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
     stop.store(true, Ordering::Relaxed);
 
     // 2. Reader streaming upload/download boundary integrity over QUIC mTLS.
-    for (op_id, len) in [
-        (1u128, 0usize),
+    let oc = ObjectClient::with_tls(
+        crate::ClientConfig::mtls(addr),
+        1,
+        &p.ca_pem,
+        &p.cli_cert,
+        &p.cli_key,
+    )?;
+    for (idx, len) in [
+        (1u32, 0usize),
         (2, STREAM_CHUNK_BYTES),
         (3, STREAM_CHUNK_BYTES * 4 + 333),
     ] {
-        let mut pfx = wire::Encoder::request(wire::PREPARE);
-        pfx.dataset(DatasetId(7));
-        pfx.operation(OperationId(op_id));
-        let pb = pfx.finish()?;
+        let key = format!("quic-stream-{idx}");
         let payload: Vec<u8> = (0..len).map(|i| ((i * 13) % 251) as u8).collect();
-        let mut ch = Read::chain(pb.as_slice(), payload.as_slice());
-        let resp = rpc.send(
-            "/v1/blob/prepare",
-            &h,
-            RpcRequestBody::Reader(&mut ch),
-            None,
-        )?;
-        assert_eq!(resp.status, 200);
-        let mut rb = vec![];
-        resp.into_reader().read_to_end(&mut rb)?;
-        let mut dec = wire::Decoder::response(&rb)?;
-        let receipt = dec.receipt()?;
-        dec.finish()?;
-        assert_eq!(receipt.logical_bytes, len as u64);
+        let mut reader = payload.as_slice();
+        let obj = oc.put_object(DatasetId(7), &key, &mut reader, ObjectCondition::Any, &[])?;
+        assert_eq!(obj.size, len as u64);
 
-        let mut rr = wire::Encoder::request(wire::RANGE);
-        rr.receipt(&receipt);
-        rr.u64(0);
-        rr.u64(receipt.logical_bytes);
-        let rbytes = rr.finish()?;
-        let rresp = rpc.send(
-            "/v1/blob/read",
-            &h,
-            RpcRequestBody::Owned(bytes::Bytes::from(rbytes.clone())),
-            Some(rbytes.len() as u64),
-        )?;
         let mut dl = vec![];
-        wire::stream::decode(&mut rresp.into_reader(), receipt.logical_bytes, &mut dl)?;
+        oc.get_range(&obj, 0, obj.size, &mut dl)?;
         assert_eq!(dl, payload);
     }
     srv.shutdown()

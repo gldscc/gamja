@@ -12,10 +12,7 @@ use self::{
     },
 };
 use crate::{
-    engine::{
-        TableEngine, WriteContext, WriteOpKind,
-        codec::{to_vector_metric, to_vector_quantizer},
-    },
+    engine::{TableEngine, WriteContext, WriteOpKind},
     keys,
 };
 use contracts::table::{CompactVectorsResp, TableId};
@@ -149,11 +146,7 @@ impl<'a> SpfreshMaintainer<'a> {
             .ok_or(Error::InvalidArgument("vector index not found".into()))?;
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let dim = vidx.dimension as usize;
-        let config = SpfreshConfig::new(
-            dim,
-            to_vector_metric(vidx.metric),
-            to_vector_quantizer(vidx.quantization),
-        );
+        let config = SpfreshConfig::new(dim, vidx.metric, vidx.quantization);
         Ok((
             IndexTarget {
                 table_id,

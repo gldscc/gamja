@@ -6,8 +6,7 @@ use super::{
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
-        codec::to_vector_metric,
-        hybrid::codec::{convert_payload_predicate, extract_payload_attrs},
+        hybrid::codec::{extract_payload_attrs, validate_payload_predicate},
     },
     keys,
 };
@@ -17,7 +16,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BinaryHeap;
-use vector::{DistanceMetric, PayloadPredicate as VPayloadPredicate};
+use vector::DistanceMetric;
 use volume::Snapshot;
 
 pub(super) struct MultiVecPlan;
@@ -27,7 +26,6 @@ pub(super) struct MultiVecPrepared<'a> {
     mv_spec: &'a MultiVectorIndexSpec,
     metric: DistanceMetric,
     q_refs: Vec<&'a [f32]>,
-    v_pred: Option<VPayloadPredicate>,
 }
 
 pub(super) struct MultiVecState {
@@ -74,11 +72,9 @@ impl QueryPlan for MultiVecPlan {
                 ));
             }
         }
-        let v_pred = req
-            .payload_filter
-            .as_ref()
-            .map(|p| convert_payload_predicate(p, schema))
-            .transpose()?;
+        if let Some(p) = req.payload_filter.as_ref() {
+            validate_payload_predicate(p, schema)?;
+        }
         let row_pfx = keys::row_prefix(req.table_id)?;
         let row_end = keys::prefix_end(&row_pfx);
         let q_refs: Vec<&[f32]> = req.query_vectors.iter().map(Vec::as_slice).collect();
@@ -88,9 +84,8 @@ impl QueryPlan for MultiVecPlan {
             prepared: MultiVecPrepared {
                 req,
                 mv_spec,
-                metric: to_vector_metric(mv_spec.metric),
+                metric: mv_spec.metric,
                 q_refs,
-                v_pred,
             },
             state: MultiVecState {
                 heap: BinaryHeap::with_capacity(req.top_k),
@@ -108,7 +103,7 @@ impl QueryPlan for MultiVecPlan {
     ) -> Result<()> {
         let item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
         state.total_rows += 1;
-        if let Some(pred) = &prepared.v_pred {
+        if let Some(pred) = prepared.req.payload_filter.as_ref() {
             let attrs = extract_payload_attrs(&item, row.schema)?;
             if !matches_payload_pred(&attrs, pred) {
                 return Ok(());

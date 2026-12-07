@@ -1,22 +1,16 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-mod capabilities;
 mod concurrency;
 mod errors;
-mod roundtrip;
 mod rpc_mux;
 mod security;
 mod streaming;
 
 use crate::{
-    BlobClient, ClientConfig, MetadataClient, ServerConfig, ServerHandle, start_blob,
-    start_metadata,
+    ClientConfig, ObjectClient, ServerConfig, ServerHandle, start_objects,
     wire::{self, Encoder},
 };
-use contracts::{BlobPort, MetadataPort, NamespacePort};
-use model::{
-    ChunkId, CommittedObject, DatasetId, OperationDecision, OperationId, PreparedReceipt, Result,
-    UploadRequest,
-};
+use contracts::ObjectService;
+use model::{DatasetId, ObjectCondition, Result};
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream},
@@ -93,48 +87,17 @@ fn mk_pool() -> (tempfile::TempDir, pool::Pool) {
     (dir, p)
 }
 
-fn blob_server() -> (
+fn object_server() -> (
     tempfile::TempDir,
-    Arc<pool::blob::NativeBlob>,
+    Arc<dyn ObjectService>,
     ServerHandle,
-    BlobClient,
+    ObjectClient,
 ) {
     let (dir, p) = mk_pool();
-    let b = p.blob();
-    let s = start_blob(config(), b.clone()).unwrap();
-    let c = BlobClient::new(s.address(), TOKEN).unwrap();
-    (dir, b, s, c)
-}
-
-fn metadata_server() -> (
-    tempfile::TempDir,
-    Arc<metadata::MetadataStore>,
-    ServerHandle,
-    MetadataClient,
-) {
-    let (dir, p) = mk_pool();
-    let b = p.metadata();
-    let s = start_metadata(config(), b.clone()).unwrap();
-    let c = MetadataClient::new(s.address(), TOKEN).unwrap();
-    (dir, b, s, c)
-}
-
-fn request(operation_id: OperationId, key: &str) -> UploadRequest {
-    UploadRequest {
-        dataset_id: DatasetId(7),
-        operation_id,
-        key: key.into(),
-        expected_generation: 0,
-    }
-}
-
-fn committed(receipt: &PreparedReceipt) -> OperationDecision {
-    OperationDecision::Committed(CommittedObject {
-        dataset_id: receipt.dataset_id,
-        key: "file".into(),
-        generation: 1,
-        receipt: receipt.clone(),
-    })
+    let svc = p.user_objects();
+    let s = start_objects(config(), svc.clone(), 1).unwrap();
+    let c = ObjectClient::with_config(ClientConfig::new(s.address(), TOKEN), 1).unwrap();
+    (dir, svc, s, c)
 }
 
 fn encode_req_head(
@@ -226,8 +189,14 @@ fn send_frame(
     Ok(s)
 }
 
-fn raw(addr: SocketAddr, path: &str, body: &[u8], tok: Option<&str>) -> Result<(u16, Vec<u8>)> {
-    let mut s = send_frame(addr, path, body, tok, &[], None, true)?;
+fn raw(
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    tok: Option<&str>,
+    extra: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>)> {
+    let mut s = send_frame(addr, path, body, tok, extra, None, true)?;
     read_gjrpc_resp(&mut s)
 }
 
@@ -252,17 +221,17 @@ fn raw_with_headers(
     read_gjrpc_resp(&mut s)
 }
 
-fn lost_reply(addr: SocketAddr, path: &str, body: &[u8]) -> Result<()> {
-    let s = send_frame(addr, path, body, Some(TOKEN), &[], None, true)?;
+fn lost_reply(addr: SocketAddr, path: &str, body: &[u8], extra: &[(&str, &str)]) -> Result<()> {
+    let s = send_frame(addr, path, body, Some(TOKEN), extra, None, true)?;
     s.shutdown(Shutdown::Both)?;
     Ok(())
 }
 
-fn retry_prepare(client: &BlobClient, op: OperationId, bytes: &[u8]) -> Result<PreparedReceipt> {
+fn retry_put(client: &ObjectClient, key: &str, bytes: &[u8]) -> Result<model::ObjectInfo> {
     let mut last = model::Error::OutcomeUnknown("retry budget exhausted".into());
     for _ in 0..100 {
-        match client.prepare(DatasetId(7), op, &mut &bytes[..]) {
-            Ok(r) => return Ok(r),
+        match client.put_object_bytes(DatasetId(7), key, bytes, ObjectCondition::Any, &[]) {
+            Ok(info) => return Ok(info),
             Err(e @ (model::Error::ResourceExhausted(_) | model::Error::OutcomeUnknown(_))) => {
                 last = e;
                 std::thread::sleep(Duration::from_millis(10));

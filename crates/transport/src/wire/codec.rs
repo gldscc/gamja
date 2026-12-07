@@ -1,10 +1,7 @@
 use super::{
     MAX_MESSAGE, MAX_STRING, REQUEST_MAGIC, RESPONSE_MAGIC, RESPONSE_PREFIX_BYTES, VERSION,
 };
-use model::{
-    ChunkId, CommittedObject, DatasetId, Error, NamespacePage, ObjectCondition, ObjectVersion,
-    OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
-};
+use model::{ChunkId, DatasetId, Error, ObjectCondition, ObjectVersion, Result};
 
 pub(crate) struct Encoder {
     bytes: Vec<u8>,
@@ -66,9 +63,6 @@ impl Encoder {
     pub fn raw_slice(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
     }
-    pub fn operation(&mut self, id: OperationId) {
-        self.bytes.extend_from_slice(&id.0.to_le_bytes())
-    }
     pub fn string(&mut self, s: &str) -> Result<()> {
         if s.len() > MAX_STRING {
             return Err(Error::InvalidArgument("RPC string exceeds limit".into()));
@@ -98,14 +92,6 @@ impl Encoder {
         Ok(())
     }
 
-    pub fn request_value(&mut self, r: &UploadRequest) -> Result<()> {
-        r.validate()?;
-        self.dataset(r.dataset_id);
-        self.operation(r.operation_id);
-        self.string(&r.key)?;
-        self.u64(r.expected_generation);
-        Ok(())
-    }
     pub fn publication_request(&mut self, request: &model::PublicationRequest) -> Result<()> {
         request.validate()?;
         self.dataset(request.dataset_id);
@@ -133,51 +119,6 @@ impl Encoder {
                 self.bytes.extend_from_slice(&version.0)
             }
         }
-    }
-    pub fn receipt(&mut self, r: &PreparedReceipt) {
-        self.dataset(r.dataset_id);
-        self.operation(r.operation_id);
-        self.bytes.extend_from_slice(&r.content_hash.0);
-        self.u64(r.logical_bytes)
-    }
-    pub fn object(&mut self, o: &CommittedObject) -> Result<()> {
-        self.dataset(o.dataset_id);
-        self.string(&o.key)?;
-        self.u64(o.generation);
-        self.receipt(&o.receipt);
-        Ok(())
-    }
-    pub fn decision(&mut self, d: &OperationDecision) -> Result<()> {
-        match d {
-            OperationDecision::Pending(r) => {
-                self.u8(0);
-                self.request_value(r)?
-            }
-            OperationDecision::Committed(o) => {
-                self.u8(1);
-                self.object(o)?
-            }
-            OperationDecision::Aborted(r) => {
-                self.u8(2);
-                self.request_value(r)?
-            }
-        }
-        Ok(())
-    }
-    pub fn page(&mut self, page: &NamespacePage) -> Result<()> {
-        if page.objects.len() > contracts::MAX_OBJECT_BATCH {
-            return Err(Error::Corruption(
-                "backend object batch exceeds contract".into(),
-            ));
-        }
-        self.u32(model::binary::checked_u32_len(
-            page.objects.len(),
-            "RPC namespace page count",
-        )?);
-        for object in &page.objects {
-            self.object(object)?
-        }
-        self.optional_string(page.next_cursor.as_deref())
     }
     pub fn finish(self) -> Result<Vec<u8>> {
         if self.bytes.len() > MAX_MESSAGE {
@@ -251,9 +192,6 @@ impl<'a> Decoder<'a> {
     pub fn dataset(&mut self) -> Result<DatasetId> {
         Ok(DatasetId(self.u64()?))
     }
-    pub fn operation(&mut self) -> Result<OperationId> {
-        Ok(OperationId(model::binary::read_u128_le(self.take(16)?)?))
-    }
     pub fn string(&mut self) -> Result<String> {
         let length = self.u32()? as usize;
         if length > MAX_STRING {
@@ -281,16 +219,6 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    pub fn request_value(&mut self) -> Result<UploadRequest> {
-        let request = UploadRequest {
-            dataset_id: self.dataset()?,
-            operation_id: self.operation()?,
-            key: self.string()?,
-            expected_generation: self.u64()?,
-        };
-        request.validate()?;
-        Ok(request)
-    }
     pub fn publication_request(&mut self) -> Result<model::PublicationRequest> {
         let request = model::PublicationRequest {
             dataset_id: self.dataset()?,
@@ -323,50 +251,6 @@ impl<'a> Decoder<'a> {
                 "invalid RPC object condition".into(),
             )),
         }
-    }
-    pub fn receipt(&mut self) -> Result<PreparedReceipt> {
-        Ok(PreparedReceipt {
-            dataset_id: self.dataset()?,
-            operation_id: self.operation()?,
-            content_hash: ChunkId(model::binary::read_bytes(self.take(32)?)?),
-            logical_bytes: self.u64()?,
-        })
-    }
-    pub fn object(&mut self) -> Result<CommittedObject> {
-        let object = CommittedObject {
-            dataset_id: self.dataset()?,
-            key: self.string()?,
-            generation: self.u64()?,
-            receipt: self.receipt()?,
-        };
-        if object.dataset_id != object.receipt.dataset_id || object.generation == 0 {
-            return Err(Error::Corruption("invalid remote object identity".into()));
-        }
-        Ok(object)
-    }
-    pub fn decision(&mut self) -> Result<OperationDecision> {
-        match self.u8()? {
-            0 => Ok(OperationDecision::Pending(self.request_value()?)),
-            1 => Ok(OperationDecision::Committed(self.object()?)),
-            2 => Ok(OperationDecision::Aborted(self.request_value()?)),
-            _ => Err(Error::InvalidArgument("invalid decision tag".into())),
-        }
-    }
-    pub fn page(&mut self) -> Result<NamespacePage> {
-        let count = self.u32()? as usize;
-        if count > contracts::MAX_OBJECT_BATCH {
-            return Err(Error::Corruption(
-                "remote object batch exceeds limit".into(),
-            ));
-        }
-        let mut objects = Vec::with_capacity(count);
-        for _ in 0..count {
-            objects.push(self.object()?)
-        }
-        Ok(NamespacePage {
-            objects,
-            next_cursor: self.optional_string()?,
-        })
     }
     pub fn finish(self) -> Result<()> {
         if self.position != self.bytes.len() {

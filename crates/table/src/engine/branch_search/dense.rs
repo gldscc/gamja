@@ -4,7 +4,6 @@ use super::{PreparedBranchScan, QueryPlan, RowVisitCtx, TopKEntry, push_top_k};
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
-        codec::to_vector_metric,
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
     expr::CompiledFilter,
@@ -16,7 +15,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BinaryHeap;
-use vector::DistanceMetric;
+use vector::{DistanceMetric, DistanceMetricExt};
 use volume::Snapshot;
 
 pub(super) struct DensePlan;
@@ -113,7 +112,7 @@ impl QueryPlan for DensePlan {
             prepared: DensePrepared {
                 req,
                 vidx,
-                metric: to_vector_metric(vidx.metric),
+                metric: vidx.metric,
                 filter,
             },
             state: DenseState {
