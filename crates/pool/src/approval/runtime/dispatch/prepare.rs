@@ -106,24 +106,6 @@ impl Runtime {
                         PreparedContext::Put(Box::new(ctx)),
                     )
                 }),
-            Action::StripeManifest(manifest, expected_epoch) => shared
-                .manifests
-                .prepare_batch(&manifest, expected_epoch)
-                .map(|(stage, ctx)| {
-                    (
-                        PreparedStage::Manifest(Box::new(stage)),
-                        PreparedContext::Manifest(ctx),
-                    )
-                }),
-            Action::DeleteStripeManifest(segment, expected_epoch) => shared
-                .manifests
-                .prepare_delete_batch(segment, expected_epoch)
-                .map(|(stage, ctx)| {
-                    (
-                        PreparedStage::Manifest(Box::new(stage)),
-                        PreparedContext::Manifest(ctx),
-                    )
-                }),
             Action::TableKvBatch(table_id, encoded_ops) => {
                 crate::approval::table_kv::prepare_batch(&pool.store, table_id, encoded_ops).map(
                     |(stage, ctx)| {

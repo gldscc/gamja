@@ -183,52 +183,55 @@ fn discover_linux_devices(known: &[PathBuf]) -> Vec<String> {
     }
 }
 
-/// Inspect replication stripe manifests and local shard directories, returning a JSON report.
+/// Inspect replication metadata and local slab shard directories, returning a JSON report.
 pub fn inspect_stripes(config_path: &Path) -> Result<String> {
     let cfg = OfflineConfig::read(config_path)?;
     let offline = cfg.open_offline()?;
-    let (meta, stripes) = offline.inspect_replication_stripes(4096)?;
+    let meta = offline.inspect_replication_meta()?;
     let (local_shards, local_shard_bytes) = cfg
         .replication
         .as_ref()
         .and_then(|r| r.shard_directory.as_deref())
-        .map(inspect_shard_directory)
+        .map(inspect_slab_directory)
         .transpose()?
         .unwrap_or((0, 0));
     let summary = serde_json::json!({
         "group": encode_hex(&offline.id()),
         "meta": meta,
-        "stripe_count": stripes.len(),
         "local_shards": local_shards,
         "local_shard_bytes": local_shard_bytes,
-        "stripes": stripes,
     });
     to_pretty_json(&summary)
 }
 
-fn inspect_shard_directory(root: &Path) -> Result<(u64, u64)> {
-    const SHARD_HEADER_BYTES: u64 = 4096;
-    if !root.is_dir() {
-        return Ok((0, 0));
-    }
-    let mut count = 0u64;
-    let mut bytes = 0u64;
-    for bucket in std::fs::read_dir(root)? {
-        let bucket = bucket?;
-        if !bucket.file_type()?.is_dir() {
+fn inspect_slab_directory(root: &Path) -> Result<(u64, u64)> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => return Err(Error::Io(err)),
+    };
+    let (mut count, mut bytes) = (0u64, 0u64);
+    for rep_entry in entries {
+        let rep_entry = rep_entry?;
+        if !rep_entry.file_type()?.is_dir() {
             continue;
         }
-        for entry in std::fs::read_dir(bucket.path())? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str()
-                && name.ends_with(".shard")
-                && !name.starts_with(".tmp-")
+        let sub = match std::fs::read_dir(rep_entry.path()) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(Error::Io(err)),
+        };
+        for file_entry in sub {
+            let file_entry = file_entry?;
+            let name = file_entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with("slab-") && n.ends_with(".slab"))
+                && let Ok(meta) = file_entry.metadata()
+                && meta.is_file()
             {
-                let len = entry.metadata()?.len();
-                if len >= SHARD_HEADER_BYTES {
-                    count = count.saturating_add(1);
-                    bytes = bytes.saturating_add(len - SHARD_HEADER_BYTES);
-                }
+                count = count.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
             }
         }
     }

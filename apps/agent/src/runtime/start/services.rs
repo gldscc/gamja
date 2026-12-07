@@ -313,14 +313,13 @@ pub(super) fn init_replication_and_shield(
 ) -> Result<(ReplicationAndShield, MultiplexServices)> {
     let tls_tuple = storage.tls_tuple();
     let rebalance_throttle_mbps = Arc::new(AtomicU32::new(0));
-    let placement_policy = Arc::new(ArcSwap::from_pointee(placement::PlacementPolicy::default()));
+    let placement_policy = Arc::clone(&storage.placement_policy);
     let replication = config
         .replication
         .as_ref()
         .map(|repl_cfg| {
             ReplicationCluster::open(crate::lifecycle::ReplicationOpenParams {
                 node_id: &config.identity.node_id,
-                rack: &config.identity.rack,
                 config: repl_cfg,
                 ec: &config.ec,
                 owner: storage.owner.as_ref(),
@@ -328,16 +327,15 @@ pub(super) fn init_replication_and_shield(
                 bearer: storage.bearer_token.as_deref().map(String::as_str),
                 heartbeat_wake: storage.heartbeat_wake.clone(),
                 rebalance_throttle_mbps: Arc::clone(&rebalance_throttle_mbps),
-                placement_policy: Arc::clone(&placement_policy),
+                slab_fabric: Arc::clone(&storage.slab_plane.fabric),
+                local_shards: Arc::clone(storage.slab_plane.local_transport()),
             })
         })
         .transpose()?;
     if let Some(repl) = &replication {
         repl.set_maintenance_tracker(storage.maintenance.clone());
         *storage.repl_slot.lock() = Some(repl.clone());
-        services = services
-            .with_quorum(repl.quorum_service())
-            .with_shards(repl.shard_service());
+        services = services.with_quorum(repl.quorum_service());
     }
 
     let shield = Arc::new(AgentShieldRuntime::new(
@@ -383,6 +381,7 @@ pub(super) fn init_replication_and_shield(
         scrub_iops_limit: Arc::clone(&data.scrub_iops_limit),
         rebalance_throttle_mbps,
         placement_policy,
+        slab_fabric: Arc::clone(&storage.slab_plane.fabric),
     });
 
     services = services

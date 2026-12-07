@@ -11,6 +11,7 @@ use pki::ClientTlsConfig;
 pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
 pub(crate) const PATH_SLAB_APPEND_BATCH: &str = "/v1/slab/append_batch";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
+pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
 pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
 const MAX_HEADER_BYTES: usize = 4096;
@@ -172,6 +173,36 @@ impl SlabClient {
             ));
         }
         Ok(reply)
+    }
+
+    pub fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.len() > MAX_INLINE_STRIPE_BYTES {
+            return Err(Error::InvalidArgument(
+                "slab shard repair exceeds single RPC frame limit".into(),
+            ));
+        }
+        let mut w = BinaryWriter::with_capacity(40 + data.len());
+        w.write_bytes(&replica.0);
+        w.write_u64_be(slab_id.0);
+        w.write_u8(shard_index);
+        w.write_u64_be(offset);
+        w.write_bytes_u32(
+            data,
+            MAX_INLINE_STRIPE_BYTES,
+            "slab_repair_data",
+            Endian::Big,
+        )?;
+        let _ = self
+            .connection
+            .raw_binary(PATH_SLAB_REPAIR_RANGE, w.into_bytes(), 16)?;
+        Ok(())
     }
 
     pub fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {

@@ -211,11 +211,11 @@ pub(super) fn stripe_key(segment: SegmentId) -> ChunkId {
     ChunkId::from_bytes(&input)
 }
 
-pub(super) fn replacement_key(segment: SegmentId, manifest_epoch: u64) -> ChunkId {
-    let mut input = [0u8; 43];
+pub(super) fn replacement_key(slab_id: contracts::slab::SlabId, epoch: u64) -> ChunkId {
+    let mut input = [0u8; 35];
     input[..19].copy_from_slice(b"gamja/repl/heal1/v1");
-    input[19..35].copy_from_slice(&segment.0);
-    input[35..].copy_from_slice(&manifest_epoch.to_be_bytes());
+    input[19..27].copy_from_slice(&slab_id.0.to_be_bytes());
+    input[27..].copy_from_slice(&epoch.to_be_bytes());
     ChunkId::from_bytes(&input)
 }
 

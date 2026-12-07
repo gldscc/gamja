@@ -34,20 +34,6 @@ pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=ut
 const ROUTE_GROUP_COUNT: usize = RpcRoute::ALL.len();
 const SERVER_ROUTE_COUNT: usize = ROUTE_TABLE.len();
 
-const fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
-    if haystack.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if haystack[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Multiplexed `:7000` route groups tracked in `gamja_rpc_*` counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -55,16 +41,15 @@ pub(crate) enum RpcRoute {
     Block = 0,
     BlockAdmin = 1,
     ReplQuorum = 2,
-    ReplShard = 3,
-    Objects = 4,
-    State = 5,
-    Files = 6,
-    Catalog = 7,
-    AgentRead = 8,
-    AgentAdmin = 9,
-    Table = 10,
-    TableAdmin = 11,
-    Other = 12,
+    Objects = 3,
+    State = 4,
+    Files = 5,
+    Catalog = 6,
+    AgentRead = 7,
+    AgentAdmin = 8,
+    Table = 9,
+    TableAdmin = 10,
+    Other = 11,
 }
 
 impl RpcRoute {
@@ -72,7 +57,6 @@ impl RpcRoute {
         Self::Block,
         Self::BlockAdmin,
         Self::ReplQuorum,
-        Self::ReplShard,
         Self::Objects,
         Self::State,
         Self::Files,
@@ -89,7 +73,6 @@ impl RpcRoute {
             Self::Block => "block",
             Self::BlockAdmin => "block_admin",
             Self::ReplQuorum => "repl_quorum",
-            Self::ReplShard => "repl_shard",
             Self::Objects => "objects",
             Self::State => "state",
             Self::Files => "files",
@@ -106,13 +89,7 @@ impl RpcRoute {
         match route.target {
             DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => Self::Block,
             DispatchTarget::Block(BlockRoute::Admin) => Self::BlockAdmin,
-            DispatchTarget::Replication => {
-                if starts_with_bytes(route.path.as_bytes(), b"/v1/repl/quorum/") {
-                    Self::ReplQuorum
-                } else {
-                    Self::ReplShard
-                }
-            }
+            DispatchTarget::Replication => Self::ReplQuorum,
             DispatchTarget::Objects(_) => Self::Objects,
             DispatchTarget::State => Self::State,
             DispatchTarget::Files(_) => Self::Files,

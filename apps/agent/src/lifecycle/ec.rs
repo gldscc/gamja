@@ -2,30 +2,18 @@ use super::cluster::ReplicationCluster;
 use super::workers::OrphanGcTickReport;
 use contracts::{
     agent::{MaintenanceKind, SealSegmentReport, SealSegmentRequest},
-    replication::{
-        ErasureScheme, MAX_SEGMENT_BYTES, ReconcileReport, ReplicaId, SegmentId, ShardKey,
-        ShardStore, StripeManifest,
-    },
+    replication::ReconcileReport,
+    slab::{SlabId, SlabPort},
 };
-use model::{Error, Result};
-use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
-use replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport, SealRequest};
-use std::{collections::BTreeMap, sync::Arc};
-
-const PROBE_KEY: ShardKey = ShardKey {
-    segment: SegmentId([0xff; 16]),
-    shard_index: 0,
-};
+use model::Result;
+use replication::RetireSlabReport;
 
 impl ReplicationCluster {
     pub fn trigger_reconcile(&self) -> Result<ReconcileReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::Rebalance);
         let _guard = self.locks.reconcile_lock.lock();
-        let snapshot = self.build_cluster_snapshot()?;
-        self.repair
-            .healer
-            .sweep(self.engines.runtime.as_ref(), &snapshot)
+        self.repair.healer.sweep()
     }
 
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
@@ -33,56 +21,17 @@ impl ReplicationCluster {
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
         let _guard = self.locks.auto_seal_lock.lock();
-        let snapshot = self.build_cluster_snapshot()?;
-        let report = self.repair.auto_sealer.sweep_store_with_options(
-            self.engines.runtime.as_ref(),
-            &snapshot,
-            Some(self.engines.local_shards.as_ref()),
-            req.segment,
-            req.scheme,
-            req.dry_run,
-        )?;
-        let detail = if req.dry_run {
-            let manifests = self.engines.runtime.count_stripe_manifests()?;
-            format!(
-                "dry_run ok; existing stripe manifests={manifests} inspected={} already_sealed={} skipped_insufficient_domains={}",
-                report.segments_inspected,
-                report.segments_already_sealed,
-                report.skipped_insufficient_domains
-            )
-        } else if report.segments_sealed > 0 {
-            format!(
-                "sealed {} closed segment(s) ({} bytes)",
-                report.segments_sealed, report.bytes_sealed
-            )
-        } else if report.skipped_insufficient_domains > 0 {
-            format!(
-                "skipped {} closed segment(s): insufficient healthy disjoint failure domains",
-                report.skipped_insufficient_domains
-            )
-        } else {
-            "no unsealed closed segments queued".into()
-        };
-        Ok(SealSegmentReport {
-            segments_sealed: report.segments_sealed,
-            bytes_sealed: report.bytes_sealed,
-            detail,
-        })
+        self.seal_active_and_compact(req.dry_run)
     }
 
-    pub fn trigger_auto_seal(&self) -> Result<AutoSealReport> {
+    pub fn trigger_auto_seal(&self) -> Result<SealSegmentReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
         let _guard = self.locks.auto_seal_lock.lock();
-        let snapshot = self.build_cluster_snapshot()?;
-        self.repair.auto_sealer.sweep_store(
-            self.engines.runtime.as_ref(),
-            &snapshot,
-            Some(self.engines.local_shards.as_ref()),
-        )
+        self.seal_active_and_compact(false)
     }
 
-    pub fn try_auto_seal_tick(&self) -> Result<Option<AutoSealReport>> {
+    pub fn try_auto_seal_tick(&self) -> Result<Option<SealSegmentReport>> {
         if self.require_active_primary().is_err() {
             return Ok(None);
         }
@@ -90,15 +39,73 @@ impl ReplicationCluster {
             return Ok(None);
         };
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
-        let snapshot = self.build_cluster_snapshot()?;
-        self.repair
-            .auto_sealer
-            .sweep_store(
-                self.engines.runtime.as_ref(),
-                &snapshot,
-                Some(self.engines.local_shards.as_ref()),
+        self.seal_active_and_compact(false).map(Some)
+    }
+
+    fn seal_active_and_compact(&self, dry_run: bool) -> Result<SealSegmentReport> {
+        if dry_run {
+            let slabs = self.engines.slab_fabric.directory().slab_count();
+            let stats = self.auto_seal_stats();
+            return Ok(SealSegmentReport {
+                segments_sealed: 0,
+                bytes_sealed: 0,
+                detail: format!(
+                    "dry_run ok; indexed_slabs={slabs} sealed_slabs_total={} sealed_bytes_total={}",
+                    stats.sealed_segments_total, stats.sealed_bytes_total
+                ),
+            });
+        }
+
+        let sealed_slab = match self.engines.slab_fabric.seal_active_slab() {
+            Ok(id) => id,
+            Err(err) => {
+                self.repair.auto_seal_stats.lock().errors_total += 1;
+                return Err(err);
+            }
+        };
+        let compact = match self.engines.slab_fabric.compact() {
+            Ok(rep) => rep,
+            Err(err) => {
+                self.repair.auto_seal_stats.lock().errors_total += 1;
+                return Err(err);
+            }
+        };
+
+        let sealed_stripes = self
+            .engines
+            .slab_fabric
+            .directory()
+            .slab_stripes(sealed_slab);
+        let (segments_sealed, bytes_sealed) = if sealed_stripes.is_empty() {
+            (0u64, 0u64)
+        } else {
+            let bytes = sealed_stripes.iter().fold(0u64, |acc, rec| {
+                let stripe_bytes = u64::from(rec.header.shard_bytes)
+                    .saturating_mul(u64::try_from(rec.location.shards.len()).unwrap_or(0));
+                acc.saturating_add(stripe_bytes)
+            });
+            (1u64, bytes)
+        };
+        if segments_sealed > 0 || compact.compacted_slabs > 0 {
+            let mut stats = self.repair.auto_seal_stats.lock();
+            stats.sealed_segments_total =
+                stats.sealed_segments_total.saturating_add(segments_sealed);
+            stats.sealed_bytes_total = stats.sealed_bytes_total.saturating_add(bytes_sealed);
+            stats.last_seal_unix_ms = self.engines.clock.now_ms();
+        }
+        let detail = if segments_sealed > 0 || compact.compacted_slabs > 0 {
+            format!(
+                "sealed {segments_sealed} slab(s) ({bytes_sealed} bytes), compacted={} (reclaimed={} bytes)",
+                compact.compacted_slabs, compact.reclaimed_bytes
             )
-            .map(Some)
+        } else {
+            "no unsealed active slab bytes queued".into()
+        };
+        Ok(SealSegmentReport {
+            segments_sealed,
+            bytes_sealed,
+            detail,
+        })
     }
 
     pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
@@ -113,12 +120,12 @@ impl ReplicationCluster {
         self.run_orphan_gc_locked().map(Some)
     }
 
-    pub fn retire_stripe(&self, segment: SegmentId) -> Result<RetireStripeReport> {
+    pub fn retire_slab(&self, slab_id: SlabId) -> Result<RetireSlabReport> {
         self.require_active_primary()?;
         let _guard = self.locks.orphan_gc_lock.lock();
-        self.repair.orphan_gc.retire_stripe(
-            self.engines.runtime.as_ref(),
-            segment,
+        self.repair.orphan_gc.retire_slab(
+            &self.engines.slab_fabric,
+            slab_id,
             self.engines.clock.now_ms(),
         )
     }
@@ -127,137 +134,22 @@ impl ReplicationCluster {
         self.engines.runtime.require_healthy()?;
         let now_ms = self.engines.clock.now_ms();
         let pending_sweep = if self.require_active_primary().is_ok() {
-            let stores = self.shard_store_map();
-            Some(self.repair.orphan_gc.sweep_pending_deletes_checked(
-                &stores,
-                Some(self.engines.runtime.as_ref()),
-                now_ms,
-            )?)
+            Some(
+                self.repair
+                    .orphan_gc
+                    .sweep_pending_deletes(&self.engines.slab_fabric, now_ms)?,
+            )
         } else {
             None
         };
         let reverse_scrub = self.repair.orphan_gc.reverse_scrub_local(
             &self.engines.local_shards,
-            self.engines.runtime.as_ref(),
+            &self.engines.slab_fabric,
             now_ms,
         )?;
         Ok(OrphanGcTickReport {
             pending_sweep,
             reverse_scrub,
         })
-    }
-
-    pub fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
-        let state = self.role.role_state.load();
-        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-        stores.insert(
-            self.meta.config.replica_id,
-            self.engines.local_shards.clone(),
-        );
-        for peer in &state.peers {
-            stores.insert(peer.config.replica_id, peer.client.clone());
-        }
-        stores
-    }
-
-    pub fn seal_segment_bytes(
-        &self,
-        segment: SegmentId,
-        bytes: &[u8],
-        scheme: Option<ErasureScheme>,
-    ) -> Result<StripeManifest> {
-        self.require_active_primary()?;
-        let _guard = self.locks.reconcile_lock.lock();
-        let snapshot = self.build_cluster_snapshot()?;
-        let exclude = std::collections::BTreeSet::new();
-        self.repair.sealer.seal_bytes(
-            bytes,
-            SealRequest {
-                group: self.meta.config.group_id,
-                segment,
-                scheme: scheme.unwrap_or(self.meta.config.erasure),
-                targets: &snapshot.targets,
-                exclude_replicas: &exclude,
-                stores: &snapshot.stores,
-                manifests: self.engines.runtime.as_ref(),
-            }
-            .with_cluster_map(None),
-        )
-    }
-
-    fn build_cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        let peers = self.role.role_state.load().peers.clone();
-        let (_, local_shard_bytes) = self.engines.local_shards.stats()?;
-        let pool_capacity: u64 = self
-            .engines
-            .runtime
-            .pool()
-            .stats()
-            .map(|stats| stats.devices.iter().map(|d| d.capacity).sum())
-            .unwrap_or(0);
-        let local_capacity = pool_capacity.max(MAX_SEGMENT_BYTES.saturating_mul(2));
-        let local_unavailable = local_shard_bytes.min(local_capacity.saturating_sub(1));
-
-        let probe_targets: Vec<_> = peers
-            .iter()
-            .map(|peer| (peer.config.unhealthy, peer.client.clone()))
-            .collect();
-        let reachability = model::exec::global_fanout_pool()
-            .map(probe_targets, |(statically_unhealthy, client)| {
-                if statically_unhealthy {
-                    return false;
-                }
-                matches!(
-                    client.head_shard(PROBE_KEY, false),
-                    Ok(_) | Err(Error::NotFound)
-                )
-            })
-            .unwrap_or_else(|_| vec![false; peers.len()]);
-
-        let mut targets = Vec::with_capacity(1 + peers.len());
-        let mut stores = BTreeMap::<_, Arc<dyn ShardStore>>::new();
-        targets.push(ReplicaTarget {
-            replica: self.meta.config.replica_id,
-            pool: self.meta.pool_id_hex.clone(),
-            node: self.meta.node_id.clone(),
-            zone: None,
-            rack: self.meta.rack.clone(),
-            backing_devices: self.meta.config.backing_devices.clone(),
-            capacity_bytes: local_capacity,
-            unavailable_bytes: local_unavailable,
-            weight: 1,
-            media_class: MediaClass::default(),
-            tier_role: TierRole::default(),
-            labels: BTreeMap::new(),
-            primary_affinity: default_primary_affinity(),
-            draining: false,
-            unhealthy: false,
-        });
-        stores.insert(
-            self.meta.config.replica_id,
-            self.engines.local_shards.clone(),
-        );
-
-        for (peer, reachable) in peers.iter().zip(reachability) {
-            targets.push(ReplicaTarget {
-                replica: peer.config.replica_id,
-                pool: peer.config.pool_id_hex(),
-                node: peer.config.node.clone(),
-                zone: None,
-                rack: peer.config.rack.clone(),
-                backing_devices: peer.config.backing_devices.clone(),
-                capacity_bytes: peer.config.capacity_bytes,
-                unavailable_bytes: peer.config.unavailable_bytes,
-                weight: peer.config.weight,
-                media_class: MediaClass::default(),
-                tier_role: TierRole::default(),
-                labels: BTreeMap::new(),
-                primary_affinity: default_primary_affinity(),
-                draining: peer.config.draining,
-                unhealthy: peer.config.unhealthy || !reachable,
-            });
-            stores.insert(peer.config.replica_id, peer.client.clone());
-        }
-        Ok(ClusterSnapshot { targets, stores })
     }
 }

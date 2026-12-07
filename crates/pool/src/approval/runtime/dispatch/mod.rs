@@ -21,7 +21,6 @@ pub(super) enum PreparedStage {
     Block(block::approval::PreparedStage),
     Files(Box<files::PreparedStage>),
     Put(Box<s3::PreparedStage>),
-    Manifest(Box<replication::ManifestPreparedStage>),
     TableKv(Box<crate::approval::table_kv::TableKvPreparedStage>),
 }
 
@@ -32,7 +31,6 @@ pub(super) enum PreparedContext {
     ),
     Files(files::PreparedContext),
     Put(Box<s3::PreparedContext>),
-    Manifest(crate::approval::manifests::ManifestPreparedContext),
     TableKv(crate::approval::table_kv::TableKvPreparedContext),
 }
 

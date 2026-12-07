@@ -211,6 +211,30 @@ impl ShardTransport for PeerTransport {
         self.note_peer_result(replica, res)
     }
 
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        if replica == self.local_replica {
+            return self
+                .local
+                .repair_range(replica, slab_id, shard_index, offset, data);
+        }
+        let addr = self.peer_addr(replica)?;
+        let res = self.pool.slab_client(addr, self.rpc_timeout)?.repair_range(
+            replica,
+            slab_id,
+            shard_index,
+            offset,
+            data,
+        );
+        self.note_peer_result(replica, res)
+    }
+
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         if replica == self.local_replica {
             return self.local.delete_shard(replica, slab_id, shard_index);
@@ -267,6 +291,7 @@ struct SyncedTopology {
 /// Combined live `SlabFabric` + RPC extension handles owned by `StoragePlane`.
 pub(crate) struct SlabPlane {
     pub(crate) fabric: Arc<SlabFabric>,
+    pub(crate) local: Arc<LocalTransport>,
     pub(crate) transport: Arc<PeerTransport>,
     pub(crate) rpc_handler: Arc<SlabRpcService>,
     local_target: ReplicaTarget,
@@ -280,6 +305,7 @@ impl SlabPlane {
         pool_id: [u8; 16],
         tls: Option<(&[u8], &[u8], &[u8])>,
         bearer: Option<&str>,
+        placement_policy: Arc<arc_swap::ArcSwap<placement::PlacementPolicy>>,
     ) -> Result<Self> {
         let local_replica = config
             .replication
@@ -289,12 +315,13 @@ impl SlabPlane {
             .unwrap_or_else(|| derive_replica_id(pool_id, &config.identity.node_id));
         let slab_root = resolve_slab_root(store, config.datasets.approval_directory.as_deref())?;
         let local = Arc::new(LocalTransport::open(&slab_root)?);
-        let peer_pool = Arc::new(match tls {
-            Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
-            None => match bearer {
-                Some(tok) => DirectPeerPool::new_plaintext_with_token(tok),
-                None => DirectPeerPool::new_plaintext(),
-            },
+        let peer_pool = Arc::new(match (tls, bearer) {
+            (Some((ca, cert, key)), Some(tok)) => {
+                DirectPeerPool::new_mtls_with_token(ca, cert, key, tok)?
+            }
+            (Some((ca, cert, key)), None) => DirectPeerPool::new_mtls(ca, cert, key)?,
+            (None, Some(tok)) => DirectPeerPool::new_plaintext_with_token(tok),
+            (None, None) => DirectPeerPool::new_plaintext(),
         });
 
         let store_stats = store.stats()?;
@@ -368,13 +395,15 @@ impl SlabPlane {
         fabric_cfg.cache_budget_bytes = store.limits().cache_bytes;
         fabric_cfg.volume_store = Some(Arc::clone(store));
         fabric_cfg.meta_root = Some(slab_root);
+        fabric_cfg.placement_policy = placement_policy;
         let fabric = Arc::new(SlabFabric::new(
             fabric_cfg,
             Arc::clone(&transport) as Arc<dyn ShardTransport>,
         )?);
-        let rpc_handler = Arc::new(SlabRpcService::new(local));
+        let rpc_handler = Arc::new(SlabRpcService::new(Arc::clone(&local)));
         Ok(Self {
             fabric,
+            local,
             transport,
             rpc_handler,
             local_target,
@@ -385,6 +414,10 @@ impl SlabPlane {
                 last_revision: 0,
             }),
         })
+    }
+
+    pub(crate) fn local_transport(&self) -> &Arc<LocalTransport> {
+        &self.local
     }
 
     pub(crate) fn sync_from_agents(
@@ -724,6 +757,7 @@ mod tests {
         )?);
         let plane = SlabPlane {
             fabric,
+            local: Arc::clone(&local_transport),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(local_transport)),
             local_target,
@@ -876,6 +910,7 @@ mod tests {
         )?);
         let plane = SlabPlane {
             fabric,
+            local: Arc::clone(&l1),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(l1)),
             local_target,

@@ -1,27 +1,29 @@
-//! Tier 2 orphan shard auto-scrub and grace-windowed `DeleteShard` garbage collector.
+//! Tier 2 orphan shard auto-scrub and grace-windowed `delete_shard` garbage collector
+//! operating natively on [`SlabFabric`], `StripeDir`, and [`LocalTransport`].
 //!
-//! Protects in-flight readers holding prior `StripeManifest` epochs by deferring remote
-//! `DeleteShard` execution and local reverse-scrub deletions past a configurable grace window
+//! Protects in-flight readers holding prior `SlabLoc` epochs by deferring remote
+//! `delete_shard` execution and local reverse-scrub deletions past a configurable grace window
 //! (default **5 minutes = `300_000 ms`**):
 //!
 //! 1. **Durable `pending_shard_delete` queue** (`\x80repl/pending-shard-delete/v1/` in [`ReplState`]):
-//!    populated by [`super::SelfHealer`] upon shard relocation and by [`OrphanShardGc::retire_stripe`]
-//!    upon Online GC / operator stripe retirement.
-//! 2. **Remote `DeleteShard` sweep** ([`OrphanShardGc::sweep_pending_deletes`]): executes
-//!    `ShardStore::delete_shard` only once `now_ms >= grace_until_ms`; removes queue entries on
+//!    populated by [`super::SelfHealer`] upon shard relocation and by [`OrphanShardGc::retire_slab`]
+//!    upon Online GC / operator slab retirement.
+//! 2. **Remote `delete_shard` sweep** ([`OrphanShardGc::sweep_pending_deletes`]): executes
+//!    `ShardTransport::delete_shard` only once `now_ms >= grace_until_ms`; removes queue entries on
 //!    `Ok(())` or `Error::NotFound`, and retains entries for retry on transient failures.
 //! 3. **Fail-closed local reverse-scrub** ([`OrphanShardGc::reverse_scrub_local`]): scans
-//!    [`LocalShardStore::list_local_shards`] against committed Tier 1 `StripeManifest`s and deletes
-//!    ONLY shards that are BOTH unreferenced (missing manifest, retired stripe, shard index no
-//!    longer assigned to `local_store.replica()`, or BLAKE3/length mismatch with committed manifest)
-//!    AND older than `grace_window_ms`. If ANY manifest lookup fails, deletes NOTHING.
+//!    [`LocalTransport::list_local_shards`] against `SlabFabric::directory()` (and peer
+//!    `describe_slab` for peer-created slabs) and deletes ONLY shards that are BOTH unreferenced
+//!    AND older than `grace_window_ms`. If ANY peer reference check fails, deletes NOTHING.
 
 use super::{
-    LocalShardStore, ManifestStore, OrphanReason, PendingShardDelete, ReplState,
+    OrphanReason, PendingShardDelete, ReplState,
+    slab::{LocalSlabShard, LocalTransport, ShardTransport, SlabFabric},
     state::MAX_PENDING_DELETE_SCAN_LIMIT,
 };
-use contracts::replication::{
-    OrphanShardGcStats, ReplicaId, SegmentId, ShardKey, ShardStore, StripeManifest, StripeState,
+use contracts::{
+    replication::{OrphanShardGcStats, ReplicaId},
+    slab::{SlabId, SlabLoc},
 };
 use model::{Error, Result, io};
 use std::{
@@ -46,7 +48,7 @@ pub struct OrphanShardGcConfig {
     /// Minimum grace window in milliseconds before obsolete remote or aged local orphan shards
     /// are deleted (default: `300_000 ms` = 5 minutes).
     pub grace_window_ms: u64,
-    /// Maximum remote `DeleteShard` RPCs executed per `sweep_pending_deletes` tick.
+    /// Maximum `delete_shard` RPCs executed per `sweep_pending_deletes` tick.
     pub max_deletes_per_sweep: usize,
 }
 
@@ -73,9 +75,9 @@ impl OrphanShardGcConfig {
     }
 }
 
-/// Summary of one [`OrphanShardGc::retire_stripe`] operation.
+/// Summary of one [`OrphanShardGc::retire_slab`] operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RetireStripeReport {
+pub struct RetireSlabReport {
     pub retired: bool,
     pub enqueued_shards: u64,
     pub grace_until_ms: u64,
@@ -157,108 +159,94 @@ impl OrphanShardGc {
         }
     }
 
-    /// Durably enqueue relocated obsolete `(ShardKey, old_replica)` copies into
+    /// Durably enqueue relocated obsolete `(slab_id, shard_index, old_replica)` copies into
     /// `\x80repl/pending-shard-delete/v1/` with the configured grace window so
-    /// in-flight readers referencing prior manifest epochs complete cleanly.
+    /// in-flight readers referencing prior slab locations complete cleanly.
     pub fn enqueue_relocated_shards(
         &self,
-        old_manifest: &StripeManifest,
+        slab_id: SlabId,
+        shard_bytes: u64,
+        old_location: &SlabLoc,
         relocated: &[(u8, ReplicaId)],
         enqueue_ms: u64,
     ) -> Result<usize> {
         let grace_until_ms = enqueue_ms.saturating_add(self.config.grace_window_ms);
         let mut entries = Vec::new();
         for &(shard_idx, new_replica) in relocated {
-            let old_replica = old_manifest.shards[usize::from(shard_idx)].replica;
+            let Some(old_shard) = old_location.shards.get(usize::from(shard_idx)) else {
+                continue;
+            };
+            let old_replica = ReplicaId(old_shard.replica);
             if new_replica != old_replica {
                 entries.push((
                     PendingShardDelete {
-                        key: ShardKey {
-                            segment: old_manifest.segment,
-                            shard_index: shard_idx,
-                        },
+                        slab_id,
+                        shard_index: shard_idx,
                         target_replica: old_replica,
                         enqueued_at_ms: enqueue_ms,
                         grace_until_ms,
                         reason: OrphanReason::HealerRelocated,
                     },
-                    old_manifest.shard_bytes,
+                    shard_bytes,
                 ));
             }
         }
         self.state.enqueue_shard_deletes(&entries)
     }
 
-    /// Retire a Tier 2 stripe for Online GC or operator reclamation:
-    /// 1. Atomically deletes the committed `StripeManifest` with CAS `Some(manifest_epoch)`.
-    /// 2. Durably enqueues every obsolete `(ShardKey, replica)` into `pending_shard_delete`
+    /// Retire a Tier 2 slab for Online GC or operator reclamation:
+    /// 1. Atomically retires the slab from `StripeDir` + `MetaWal`.
+    /// 2. Durably enqueues every `(slab_id, shard_index, replica)` into `pending_shard_delete`
     ///    with `grace_until_ms = now_ms + grace_window_ms`.
-    ///
-    /// Manifest deletion executes FIRST so a CAS conflict or failure can never enqueue deletion
-    /// of shards belonging to an active manifest; a crash between steps 1 and 2 is recovered
-    /// safely by `reverse_scrub_local` after the grace window elapses.
-    pub fn retire_stripe(
+    pub fn retire_slab(
         &self,
-        manifest_store: &dyn ManifestStore,
-        segment: SegmentId,
+        fabric: &SlabFabric,
+        slab_id: SlabId,
         now_ms: u64,
-    ) -> Result<RetireStripeReport> {
-        segment.validate()?;
-        let Some(manifest) = manifest_store.get_manifest(segment)? else {
-            return Ok(RetireStripeReport::default());
-        };
-        let removed = manifest_store.delete_manifest(segment, Some(manifest.manifest_epoch))?;
-        if !removed {
-            return Ok(RetireStripeReport::default());
+    ) -> Result<RetireSlabReport> {
+        if slab_id.0 == 0 {
+            return Err(Error::InvalidArgument("slab_id must be nonzero".into()));
         }
+        let stripe_bytes: u64 = fabric
+            .directory()
+            .slab_stripes(slab_id)
+            .iter()
+            .map(|r| u64::from(r.header.shard_bytes))
+            .sum();
+        let Some(loc) = fabric.retire_slab_for_gc(slab_id)? else {
+            return Ok(RetireSlabReport::default());
+        };
         let grace_until_ms = now_ms.saturating_add(self.config.grace_window_ms);
-        let entries: Vec<(PendingShardDelete, u64)> = manifest
+        let entries: Vec<(PendingShardDelete, u64)> = loc
             .shards
             .iter()
-            .map(|placement| {
+            .map(|shard| {
                 (
                     PendingShardDelete {
-                        key: ShardKey {
-                            segment,
-                            shard_index: placement.shard_index,
-                        },
-                        target_replica: placement.replica,
+                        slab_id,
+                        shard_index: shard.index,
+                        target_replica: ReplicaId(shard.replica),
                         enqueued_at_ms: now_ms,
                         grace_until_ms,
                         reason: OrphanReason::StripeRetired,
                     },
-                    manifest.shard_bytes,
+                    stripe_bytes,
                 )
             })
             .collect();
         let count = self.state.enqueue_shard_deletes(&entries)?;
-        Ok(RetireStripeReport {
+        Ok(RetireSlabReport {
             retired: true,
             enqueued_shards: count as u64,
             grace_until_ms,
         })
     }
 
-    /// Execute `ShardStore::delete_shard` for every durable pending delete entry whose grace
+    /// Execute `ShardTransport::delete_shard` for every durable pending delete entry whose grace
     /// window has elapsed (`now_ms >= grace_until_ms`).
-    ///
-    /// Removes the durable queue entry on `Ok(())` or `Error::NotFound`, and retains it for
-    /// automatic retry on any transient RPC/IO error.
     pub fn sweep_pending_deletes(
         &self,
-        stores: &BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-        now_ms: u64,
-    ) -> Result<SweepPendingDeletesReport> {
-        self.sweep_pending_deletes_checked(stores, None, now_ms)
-    }
-
-    /// Defense-in-depth variant of [`Self::sweep_pending_deletes`] that also verifies each
-    /// matured entry against `manifests` (when provided) before deleting, ensuring a shard
-    /// relocated back onto `target_replica` in a newer manifest epoch is never deleted.
-    pub fn sweep_pending_deletes_checked(
-        &self,
-        stores: &BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-        manifests: Option<&dyn ManifestStore>,
+        fabric: &SlabFabric,
         now_ms: u64,
     ) -> Result<SweepPendingDeletesReport> {
         io::with_class(io::Class::Background, || {
@@ -266,7 +254,6 @@ impl OrphanShardGc {
             let pending = self
                 .state
                 .list_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
-            let mut manifest_cache: BTreeMap<SegmentId, Option<StripeManifest>> = BTreeMap::new();
             let mut processed_rpcs = 0usize;
 
             for (entry, shard_bytes) in pending {
@@ -280,39 +267,38 @@ impl OrphanShardGc {
                 }
 
                 // Defense-in-depth: if the shard is actively assigned to `target_replica` in the
-                // latest committed manifest, drop the obsolete pending-delete entry without
-                // touching the live shard. Fail closed on manifest lookup failure!
-                if let Some(mstore) = manifests {
-                    let manifest_opt = match manifest_cache.entry(entry.key.segment) {
-                        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(v) => {
-                            let loaded = mstore.get_manifest(entry.key.segment)?;
-                            v.insert(loaded)
-                        }
-                    };
-                    let still_assigned = manifest_opt.as_ref().is_some_and(|m| {
-                        m.state != StripeState::Retired
-                            && m.shards
-                                .get(usize::from(entry.key.shard_index))
-                                .is_some_and(|p| p.replica == entry.target_replica)
-                    });
-                    if still_assigned {
-                        self.state
-                            .remove_pending_shard_delete(entry.key, entry.target_replica)?;
-                        report.cleared_reassigned += 1;
-                        continue;
-                    }
+                // live `StripeDir`, drop the obsolete pending-delete entry without touching the shard.
+                let still_assigned =
+                    fabric
+                        .directory()
+                        .locate_arc(entry.slab_id)
+                        .is_some_and(|loc| {
+                            loc.shards
+                                .get(usize::from(entry.shard_index))
+                                .is_some_and(|s| s.replica == entry.target_replica.0)
+                        });
+                if still_assigned {
+                    self.state.remove_pending_shard_delete(
+                        entry.slab_id,
+                        entry.shard_index,
+                        entry.target_replica,
+                    )?;
+                    report.cleared_reassigned += 1;
+                    continue;
                 }
 
-                let Some(store) = stores.get(&entry.target_replica) else {
-                    report.retryable_failures += 1;
-                    continue;
-                };
                 processed_rpcs += 1;
-                match store.delete_shard(entry.key) {
+                match fabric.transport().delete_shard(
+                    entry.target_replica,
+                    entry.slab_id,
+                    entry.shard_index,
+                ) {
                     Ok(()) | Err(Error::NotFound) => {
-                        self.state
-                            .remove_pending_shard_delete(entry.key, entry.target_replica)?;
+                        self.state.remove_pending_shard_delete(
+                            entry.slab_id,
+                            entry.shard_index,
+                            entry.target_replica,
+                        )?;
                         report.deleted += 1;
                         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(shard_bytes);
                         self.deleted_remote_shards_total
@@ -329,81 +315,88 @@ impl OrphanShardGc {
         })
     }
 
-    /// Periodic fail-closed reverse-scrub of [`LocalShardStore`] against committed Tier 1
-    /// `StripeManifest`s.
+    /// Periodic fail-closed reverse-scrub of [`LocalTransport`] against `SlabFabric::directory()`.
     ///
     /// Executes in two strict phases:
-    /// - **Phase 1 (Read-Only Classification)**: verifies EVERY local shard against `manifest_view`.
-    ///   If ANY manifest lookup fails, returns `Err` immediately and deletes **NOTHING**.
-    /// - **Phase 2 (Deletion)**: deletes ONLY shards that are BOTH unreferenced (missing manifest,
-    ///   retired stripe, shard index no longer assigned to `local_store.replica()`, or BLAKE3 /
-    ///   length mismatch with committed manifest) AND older than `config.grace_window_ms`
-    ///   (`now_ms >= mtime_unix_ms + grace_window_ms`).
+    /// - **Phase 1 (Read-Only Classification)**: verifies EVERY local shard against local
+    ///   `StripeDir` (or owner's `describe_slab` for peer-created slabs). If ANY peer reference
+    ///   lookup fails, returns `Err` immediately and deletes **NOTHING**.
+    /// - **Phase 2 (Deletion)**: deletes ONLY shards that are BOTH unreferenced AND older than
+    ///   `config.grace_window_ms` (`now_ms >= modified_ms + grace_window_ms`).
     pub fn reverse_scrub_local(
         &self,
-        local_store: &LocalShardStore,
-        manifest_view: &dyn ManifestStore,
+        local: &LocalTransport,
+        fabric: &SlabFabric,
         now_ms: u64,
     ) -> Result<ReverseScrubReport> {
         io::with_class(io::Class::Background, || {
-            let entries = local_store.list_local_shards()?;
+            let entries = local.list_local_shards()?;
             let mut report = ReverseScrubReport::default();
-            let mut manifest_cache: BTreeMap<SegmentId, Option<StripeManifest>> = BTreeMap::new();
-            let mut to_delete = Vec::new();
-            let local_replica = local_store.replica();
+            let mut to_delete: Vec<LocalSlabShard> = Vec::new();
+            let mut peer_loc_cache: BTreeMap<(ReplicaId, SlabId), Option<SlabLoc>> =
+                BTreeMap::new();
+            let active_slab = fabric.active_slab_id();
+            let local_prefix = fabric.replica_prefix();
 
-            // Phase 1: fail-closed classification against committed Tier 1 manifests.
+            // Phase 1: fail-closed classification.
             for entry in entries {
                 report.scanned_shards += 1;
-                let manifest_opt = match manifest_cache.entry(entry.key.segment) {
-                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(v) => {
-                        // Fail-closed: propagate any manifest store lookup error BEFORE any delete!
-                        let loaded = manifest_view.get_manifest(entry.key.segment)?;
-                        v.insert(loaded)
+                let mut referenced = false;
+
+                if entry.slab_id == active_slab {
+                    referenced = true;
+                } else if let Some(loc) = fabric.directory().locate_arc(entry.slab_id) {
+                    referenced = loc
+                        .shards
+                        .get(usize::from(entry.shard_index))
+                        .is_some_and(|s| s.replica == entry.replica.0);
+                } else if (entry.slab_id.0 >> 32) as u32 != local_prefix {
+                    // Shard may belong to a peer-owned slab whose `StripeDir` lives on its primary.
+                    // Fail closed if we cannot read the header or reach the primary peer!
+                    if let Ok(seg_hdr) = local.read_local_segment_header(
+                        entry.replica,
+                        entry.slab_id,
+                        entry.shard_index,
+                    ) {
+                        let primary = ReplicaId(seg_hdr.location.primary_replica);
+                        if primary != entry.replica {
+                            let peer_loc = match peer_loc_cache.entry((primary, entry.slab_id)) {
+                                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                                std::collections::btree_map::Entry::Vacant(v) => {
+                                    let payload =
+                                        fabric.transport().describe_slab(primary, entry.slab_id)?;
+                                    v.insert(payload.map(|p| p.location))
+                                }
+                            };
+                            referenced = peer_loc.as_ref().is_some_and(|loc| {
+                                loc.shards
+                                    .get(usize::from(entry.shard_index))
+                                    .is_some_and(|s| s.replica == entry.replica.0)
+                            });
+                        }
                     }
-                };
+                }
 
-                let is_referenced = manifest_opt.as_ref().is_some_and(|manifest| {
-                    manifest.state != StripeState::Retired
-                        && manifest
-                            .shards
-                            .get(usize::from(entry.key.shard_index))
-                            .is_some_and(|placement| {
-                                placement.replica == local_replica
-                                    && entry.digest == Some(placement.digest)
-                                    && entry.payload_bytes == manifest.shard_bytes
-                            })
-                });
-
-                if is_referenced {
+                if referenced {
                     report.kept_referenced += 1;
                     continue;
                 }
 
-                // Strictly fail-closed age check: if `now_ms < mtime_unix_ms` (clock skew or
-                // concurrently written shard) OR `age < grace_window_ms`, preserve the shard!
                 let past_grace = now_ms
-                    .checked_sub(entry.mtime_unix_ms)
+                    .checked_sub(entry.modified_ms)
                     .is_some_and(|age| age >= self.config.grace_window_ms);
                 if !past_grace {
                     report.deferred_grace += 1;
                     continue;
                 }
-
                 to_delete.push(entry);
             }
 
             // Phase 2: delete only confirmed aged unreferenced orphan shards.
             for orphan in to_delete {
-                local_store.delete_shard(orphan.key)?;
-                let reclaimed = if orphan.payload_bytes > 0 {
-                    orphan.payload_bytes
-                } else {
-                    orphan.file_bytes
-                };
+                local.delete_shard(orphan.replica, orphan.slab_id, orphan.shard_index)?;
                 report.deleted_orphans += 1;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(reclaimed);
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan.size_bytes);
             }
 
             if report.deleted_orphans > 0 {

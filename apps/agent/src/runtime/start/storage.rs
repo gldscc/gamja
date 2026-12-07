@@ -3,6 +3,7 @@ use crate::{
     config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
     lifecycle::{ApprovalWorkers, ReplicationCluster},
 };
+use arc_swap::ArcSwap;
 use contracts::admission::Credits;
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
@@ -21,6 +22,7 @@ pub(super) struct StoragePlane {
     pub(super) bearer_token: Option<Zeroizing<String>>,
     pub(super) owner: Arc<pool::approval::Owner>,
     pub(super) slab_plane: Arc<SlabPlane>,
+    pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
     pub(super) pool_id: [u8; 16],
     pub(super) credits: Option<Arc<Credits>>,
     pub(super) heartbeat_wake: ShutdownSignal,
@@ -125,12 +127,14 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .as_ref()
             .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
     };
+    let placement_policy = Arc::new(ArcSwap::from_pointee(placement::PlacementPolicy::default()));
     let slab_plane = Arc::new(SlabPlane::open(
         config,
         &raw_store,
         pool_id,
         tls_pem,
         bearer_token.as_deref().map(String::as_str),
+        Arc::clone(&placement_policy),
     )?);
     *slab_slot.lock() = Some(Arc::clone(&slab_plane));
 
@@ -198,6 +202,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bearer_token,
         owner,
         slab_plane,
+        placement_policy,
         pool_id,
         credits,
         heartbeat_wake,

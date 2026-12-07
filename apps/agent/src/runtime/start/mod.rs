@@ -50,6 +50,7 @@ impl AgentNode {
                 snapshot_scheduler: data.snapshot_scheduler,
                 shield: repl_shield.shield,
                 replication: repl_shield.replication,
+                slab_plane: storage.slab_plane,
             },
             runtime: RuntimeSupervision {
                 drain_timeout: Duration::from_secs(config.network.drain_timeout_seconds),

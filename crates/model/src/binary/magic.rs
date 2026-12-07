@@ -118,14 +118,8 @@ define_magics! {
     // --- Replication & Erasure (crates/replication) ---
     /// Replication catchup log frame (`crates/replication/src/catchup/mod.rs`).
     ReplicationCatchupFrame => b"GJCL0001",
-    /// Replication shard store file header (`crates/replication/src/shard_store/header.rs`).
-    ReplicationShardHeader => b"GJSHD001",
-    /// Replication stripe manifest Tier 1 approval mutation tag (`crates/replication/src/state/mod.rs`).
-    ReplicationManifestMutation => b"RPL1",
     /// Replication metadata sealed frame (`crates/replication/src/state/mod.rs`).
     ReplicationMeta => b"RPM1",
-    /// Replication stripe manifest sealed frame (`crates/replication/src/state/mod.rs`).
-    ReplicationManifest => b"RSM1",
     /// Replication pending shard-delete sealed frame (`crates/replication/src/state/mod.rs`).
     ReplicationPendingDelete => b"RPD1",
     /// SlabFabric 64 MiB shard slab segment file header (`crates/replication/src/slab/format.rs`).
@@ -335,7 +329,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 88);
+        assert_eq!(Magic::ALL.len(), 85);
     }
 
     #[test]

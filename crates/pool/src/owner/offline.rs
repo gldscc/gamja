@@ -101,33 +101,9 @@ impl OfflinePool {
         self.pool().move_settled_files_to(target.pool(), dataset)
     }
 
-    /// Inspect persisted Tier 1 replication metadata and up to `max_stripes` Tier 2
-    /// [`contracts::replication::StripeManifest`] entries from this settled offline pool.
-    pub fn inspect_replication_stripes(
-        &self,
-        max_stripes: usize,
-    ) -> Result<(
-        Option<replication::ReplMeta>,
-        Vec<contracts::replication::StripeManifest>,
-    )> {
-        let state = replication::ReplState::new(self.raw_store());
-        let meta = state.load_meta()?;
-        let mut stripes = Vec::new();
-        let mut cursor = None;
-        while stripes.len() < max_stripes {
-            let page_limit = (max_stripes - stripes.len()).min(256);
-            let page = state.list_stripe_manifests(cursor, page_limit)?;
-            if page.is_empty() {
-                break;
-            }
-            let page_len = page.len();
-            cursor = page.last().map(|m| m.segment);
-            stripes.extend(page);
-            if page_len < page_limit {
-                break;
-            }
-        }
-        Ok((meta, stripes))
+    /// Inspect persisted Tier 1 replication metadata from this settled offline pool.
+    pub fn inspect_replication_meta(&self) -> Result<Option<replication::ReplMeta>> {
+        replication::ReplState::new(self.raw_store()).load_meta()
     }
 }
 

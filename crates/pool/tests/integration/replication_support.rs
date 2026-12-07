@@ -1,22 +1,19 @@
 use crate::support::create_image;
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
-    ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, SegmentId,
-    ShardKey, ShardMeta, ShardStore, StripeManifest,
+    AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
+    ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
 };
 use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::approval::{Owner, Runtime};
 use replication::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -35,10 +32,6 @@ pub fn rep_id(n: u8) -> ReplicaId {
 
 pub fn grp_id(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
-}
-
-pub fn seg_id(n: u8) -> SegmentId {
-    SegmentId(id16(n))
 }
 
 pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
@@ -125,8 +118,10 @@ impl DispatchWorkers {
     }
 }
 
+#[allow(dead_code)]
 pub struct ManualClock(pub AtomicU64);
 
+#[allow(dead_code)]
 impl ManualClock {
     pub fn new(start_ms: u64) -> Arc<Self> {
         Arc::new(Self(AtomicU64::new(start_ms)))
@@ -244,107 +239,6 @@ impl QuorumReplica for FaultyQuorumPeer {
     }
 }
 
-pub struct InstrumentedShardStore {
-    pub inner: Arc<LocalShardStore>,
-    offline: AtomicBool,
-    get_calls: AtomicUsize,
-    head_calls: AtomicUsize,
-    put_calls: AtomicUsize,
-}
-
-impl InstrumentedShardStore {
-    pub fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            offline: AtomicBool::new(false),
-            get_calls: AtomicUsize::new(0),
-            head_calls: AtomicUsize::new(0),
-            put_calls: AtomicUsize::new(0),
-        })
-    }
-
-    fn check(&self) -> Result<()> {
-        if self.offline.load(Ordering::Acquire) {
-            Err(sim_offline("simulated shard node offline"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl ShardStore for InstrumentedShardStore {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
-    }
-
-    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        self.put_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.put_shard(meta, input)
-    }
-
-    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
-        self.get_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.get_shard(key, output)
-    }
-
-    fn get_shard_range(
-        &self,
-        key: ShardKey,
-        off: u64,
-        len: u64,
-        out: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        self.get_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.get_shard_range(key, off, len, out)
-    }
-
-    fn head_shard(&self, key: ShardKey, verify: bool) -> Result<ShardMeta> {
-        self.head_calls.fetch_add(1, Ordering::AcqRel);
-        self.check()?;
-        self.inner.head_shard(key, verify)
-    }
-
-    fn delete_shard(&self, key: ShardKey) -> Result<()> {
-        self.check()?;
-        self.inner.delete_shard(key)
-    }
-}
-
-pub struct FailingManifestStore;
-
-impl ManifestStore for FailingManifestStore {
-    fn get_manifest(&self, _: SegmentId) -> Result<Option<StripeManifest>> {
-        Err(sim_offline("simulated manifest outage"))
-    }
-    fn list_manifests(&self, _: Option<SegmentId>, _: usize) -> Result<Vec<StripeManifest>> {
-        Err(sim_offline("simulated manifest outage"))
-    }
-    fn commit_manifest(&self, _: &StripeManifest, _: Option<u64>) -> Result<()> {
-        Err(sim_offline("simulated manifest outage"))
-    }
-    fn delete_manifest(&self, _: SegmentId, _: Option<u64>) -> Result<bool> {
-        Err(sim_offline("simulated manifest outage"))
-    }
-    fn count_manifests(&self) -> Result<u64> {
-        Err(sim_offline("simulated manifest outage"))
-    }
-}
-
-pub fn flip_bit_on_disk(path: &Path, payload_offset: u64) -> Result<()> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    file.seek(SeekFrom::Start(4096 + payload_offset))?;
-    let mut byte = [0u8; 1];
-    file.read_exact(&mut byte)?;
-    byte[0] ^= 0x80;
-    file.seek(SeekFrom::Start(4096 + payload_offset))?;
-    file.write_all(&byte)?;
-    file.sync_data()?;
-    Ok(())
-}
-
 pub struct ReplicaNode {
     pub img: PathBuf,
     pub rt: Arc<Runtime>,
@@ -429,72 +323,6 @@ pub fn start_quorum(
     primary.applier.attach_coordinator(&coord);
     primary.rt.attach_quorum(coord.clone())?;
     Ok(coord)
-}
-
-pub struct ShardCluster {
-    pub targets: Vec<ReplicaTarget>,
-    pub raw_stores: BTreeMap<ReplicaId, Arc<LocalShardStore>>,
-    pub stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-}
-
-impl ShardCluster {
-    pub fn open(dir: &Path, store: &Arc<volume::Store>, count: u8, racks: u8) -> Result<Self> {
-        let mut targets = Vec::new();
-        let mut raw_stores = BTreeMap::new();
-        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-        for idx in 1..=count {
-            let rack = if racks == 0 {
-                format!("rack-{idx}")
-            } else {
-                format!("rack-{}", (idx - 1) % racks)
-            };
-            targets.push(make_target(idx, &rack));
-            let local = Arc::new(LocalShardStore::open(
-                rep_id(idx),
-                dir.join(format!("shards-{idx:02}")),
-                store.clone(),
-            )?);
-            let inst = InstrumentedShardStore::new(local.clone());
-            raw_stores.insert(rep_id(idx), local);
-            stores.insert(rep_id(idx), inst);
-        }
-        Ok(Self {
-            targets,
-            raw_stores,
-            stores,
-        })
-    }
-
-    pub fn seal(
-        &self,
-        sealer: &SegmentSealer,
-        group: ReplicaGroupId,
-        seg: SegmentId,
-        scheme: ErasureScheme,
-        payload: &[u8],
-        manifests: &dyn ManifestStore,
-    ) -> Result<StripeManifest> {
-        let exclude = BTreeSet::new();
-        sealer.seal_bytes(
-            payload,
-            SealRequest {
-                group,
-                segment: seg,
-                scheme,
-                targets: &self.targets,
-                exclude_replicas: &exclude,
-                stores: &self.stores,
-                manifests,
-            },
-        )
-    }
-
-    pub fn snapshot(&self) -> ClusterSnapshot {
-        ClusterSnapshot {
-            targets: self.targets.clone(),
-            stores: self.stores.clone(),
-        }
-    }
 }
 
 pub fn dummy_batch(

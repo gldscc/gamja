@@ -4,28 +4,24 @@ use super::{
     RoleCoordinatorState,
 };
 use crate::{
-    config::{EcSettings, ReplicationConfig, ReplicationRole, encode_hex},
+    config::{EcSettings, ReplicationConfig, ReplicationRole},
     lifecycle::promote::probe_higher_peer_term,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use contracts::replication::AuthorityTerm;
+use contracts::replication::{AuthorityTerm, AutoSealStats};
 use model::Result;
 use parking_lot::Mutex;
 use pool::approval::Runtime;
 use replication::{
-    AutoSealer, AutoSealerConfig, CatchupLog, Clock, LocalShardStore, OrphanShardGc,
-    OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplMeta, ReplState,
-    ReplicaApplier, SegmentSealer, SelfHealer, SystemClock,
+    CatchupLog, Clock, OrphanShardGc, OrphanShardGcConfig, QuorumConfig, QuorumCoordinator,
+    QuorumPeer, ReplMeta, ReplState, ReplicaApplier, SelfHealer, SlabFabric, SystemClock,
 };
 use std::sync::{Arc, atomic::AtomicU32};
-use volume::Store;
 use zeroize::Zeroizing;
 
 struct RepairComponents {
     clock: Arc<dyn Clock>,
     healer: Arc<SelfHealer>,
-    sealer: Arc<SegmentSealer>,
-    auto_sealer: Arc<AutoSealer>,
     orphan_gc: Arc<OrphanShardGc>,
 }
 
@@ -130,37 +126,13 @@ fn init_primary_coordinator(
 }
 
 fn build_repair_components(
-    store: Arc<Store>,
+    slab_fabric: &Arc<SlabFabric>,
     config: &ReplicationConfig,
     ec: &EcSettings,
     state: &Arc<ReplState>,
     rebalance_throttle_mbps: Arc<AtomicU32>,
-    placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
 ) -> Result<RepairComponents> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let healer = Arc::new(
-        SelfHealer::new(store.clone(), config.reconcile.clone(), clock.clone())?
-            .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?
-            .with_rebalance_throttle(rebalance_throttle_mbps)
-            .with_placement_policy(Arc::clone(&placement_policy)),
-    );
-    let sealer = Arc::new(
-        SegmentSealer::new(store.clone(), config.shard_directory.clone())?
-            .with_placement_policy(Arc::clone(&placement_policy)),
-    );
-    let mut auto_seal_cfg =
-        AutoSealerConfig::new(config.group_id, config.replica_id, config.erasure);
-    auto_seal_cfg.max_bytes_per_sec = ec.auto_seal_max_bytes_per_sec();
-    let auto_sealer = Arc::new(
-        AutoSealer::new(
-            store,
-            sealer.clone(),
-            config.shard_directory.clone(),
-            auto_seal_cfg,
-            clock.clone(),
-        )?
-        .with_placement_policy(placement_policy),
-    );
     let orphan_gc = Arc::new(OrphanShardGc::new(
         state.clone(),
         OrphanShardGcConfig {
@@ -168,11 +140,19 @@ fn build_repair_components(
             ..OrphanShardGcConfig::default()
         },
     )?);
+    let healer = Arc::new(
+        SelfHealer::new(
+            Arc::clone(slab_fabric),
+            Arc::clone(&orphan_gc),
+            config.reconcile.clone(),
+            Arc::clone(&clock),
+        )?
+        .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?
+        .with_rebalance_throttle(rebalance_throttle_mbps),
+    );
     Ok(RepairComponents {
         clock,
         healer,
-        sealer,
-        auto_sealer,
         orphan_gc,
     })
 }
@@ -195,7 +175,6 @@ impl ReplicationCluster {
     pub fn open(params: ReplicationOpenParams<'_>) -> Result<Arc<Self>> {
         let ReplicationOpenParams {
             node_id,
-            rack,
             config,
             ec,
             owner,
@@ -203,21 +182,16 @@ impl ReplicationCluster {
             bearer,
             heartbeat_wake,
             rebalance_throttle_mbps,
-            placement_policy,
+            slab_fabric,
+            local_shards,
         } = params;
         let runtime = owner.runtime().clone();
         let store = owner.raw_store();
-        let pool_id_hex = encode_hex(&owner.id());
 
         let state = Arc::new(ReplState::new(store.clone()));
-        let local_shards = Arc::new(LocalShardStore::open(
-            config.replica_id,
-            config.shard_directory.clone(),
-            store.clone(),
-        )?);
         let catchup = Arc::new(CatchupLog::open(
             config.catchup_directory.clone(),
-            store.clone(),
+            store,
             config.max_catchup_bytes,
         )?);
 
@@ -241,14 +215,8 @@ impl ReplicationCluster {
             None
         };
 
-        let repair = build_repair_components(
-            store,
-            config,
-            ec,
-            &state,
-            rebalance_throttle_mbps,
-            placement_policy,
-        )?;
+        let repair =
+            build_repair_components(&slab_fabric, config, ec, &state, rebalance_throttle_mbps)?;
         let peer_tls = tls.map(|(ca, cert, key)| PeerTls {
             ca: ca.to_vec(),
             cert: cert.to_vec(),
@@ -260,20 +228,18 @@ impl ReplicationCluster {
                 config: config.clone(),
                 ec: *ec,
                 node_id: node_id.to_owned(),
-                rack: (!rack.is_empty()).then(|| rack.to_owned()),
-                pool_id_hex,
             },
             engines: ReplicationEngines {
                 runtime,
                 clock: repair.clock,
+                slab_fabric,
                 local_shards,
                 applier,
             },
             repair: RepairEngines {
                 healer: repair.healer,
-                sealer: repair.sealer,
-                auto_sealer: repair.auto_sealer,
                 orphan_gc: repair.orphan_gc,
+                auto_seal_stats: Mutex::new(AutoSealStats::default()),
             },
             role: RoleCoordinatorState {
                 role_state: ArcSwap::from_pointee(ActiveRoleState {

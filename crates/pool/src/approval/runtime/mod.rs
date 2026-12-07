@@ -118,8 +118,8 @@ impl Runtime {
         self.bound.shared.executor.projected_order()
     }
 
-    /// Project every committed replicated entry through `order` into Block, Files, S3, Tier 2
-    /// StripeManifest and table KV views, returning the new projected order.
+    /// Project every committed replicated entry through `order` into Block, Files, S3, and
+    /// table KV views, returning the new projected order.
     pub fn project_through(&self, order: u64) -> Result<u64> {
         let shared = &self.bound.shared;
         let projected = shared

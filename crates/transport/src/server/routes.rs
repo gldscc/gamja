@@ -78,15 +78,10 @@ pub(crate) enum TableRoute {
 /// Typed route variant for `/v1/repl/*` handlers (eliminates secondary path-string matching).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ReplicationRoute {
-    QuorumReplicate,
-    QuorumFence,
-    QuorumFetch,
-    QuorumVote,
-    ShardPut,
-    ShardGet,
-    ShardGetRange,
-    ShardHead,
-    ShardDelete,
+    Replicate,
+    Fence,
+    Fetch,
+    Vote,
 }
 
 /// Exhaustive typed identifier for every built-in route in [`ROUTE_TABLE`].
@@ -122,10 +117,10 @@ pub(crate) enum RouteId {
 impl RouteId {
     const fn ordinal(self) -> usize {
         match self {
-            Self::Replication(ReplicationRoute::QuorumReplicate) => 0,
-            Self::Replication(ReplicationRoute::QuorumFence) => 1,
-            Self::Replication(ReplicationRoute::QuorumFetch) => 2,
-            Self::Replication(ReplicationRoute::QuorumVote) => 3,
+            Self::Replication(ReplicationRoute::Replicate) => 0,
+            Self::Replication(ReplicationRoute::Fence) => 1,
+            Self::Replication(ReplicationRoute::Fetch) => 2,
+            Self::Replication(ReplicationRoute::Vote) => 3,
             Self::AgentStatus => 4,
             Self::AgentAdmin => 5,
             Self::Control => 6,
@@ -148,13 +143,8 @@ impl RouteId {
             Self::BlobApply => 23,
             Self::TableOp => 24,
             Self::TableSplit => 25,
-            Self::Replication(ReplicationRoute::ShardPut) => 26,
-            Self::Replication(ReplicationRoute::ShardGet) => 27,
-            Self::Replication(ReplicationRoute::ShardGetRange) => 28,
-            Self::Replication(ReplicationRoute::ShardHead) => 29,
-            Self::Replication(ReplicationRoute::ShardDelete) => 30,
-            Self::AgentTelemetry => 31,
-            Self::TableAdmin => 32,
+            Self::AgentTelemetry => 26,
+            Self::TableAdmin => 27,
         }
     }
 }
@@ -194,7 +184,7 @@ pub(crate) struct RpcRoute {
 pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
     // P0: Consensus / fencing / liveness / admin / control
     RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::QuorumReplicate),
+        id: RouteId::Replication(ReplicationRoute::Replicate),
         path: "/v1/repl/quorum/replicate",
         opcode: opcode::QUORUM_REPLICATE,
         qos: QosTier::P0,
@@ -202,7 +192,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::QuorumFence),
+        id: RouteId::Replication(ReplicationRoute::Fence),
         path: "/v1/repl/quorum/fence",
         opcode: opcode::QUORUM_FENCE,
         qos: QosTier::P0,
@@ -210,7 +200,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::QuorumFetch),
+        id: RouteId::Replication(ReplicationRoute::Fetch),
         path: "/v1/repl/quorum/fetch",
         opcode: opcode::QUORUM_FETCH,
         qos: QosTier::P0,
@@ -218,7 +208,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Replication,
     },
     RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::QuorumVote),
+        id: RouteId::Replication(ReplicationRoute::Vote),
         path: "/v1/repl/quorum/vote",
         opcode: opcode::QUORUM_VOTE,
         qos: QosTier::P0,
@@ -402,47 +392,7 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Table(TableRoute::Split),
     },
-    // P2: Background EC shards / scrub / GC / telemetry / table admin
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::ShardPut),
-        path: "/v1/repl/shard/put",
-        opcode: opcode::SHARD_PUT,
-        qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::ShardGet),
-        path: "/v1/repl/shard/get",
-        opcode: opcode::SHARD_GET,
-        qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::ShardGetRange),
-        path: "/v1/repl/shard/get_range",
-        opcode: opcode::SHARD_GET_RANGE,
-        qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::ShardHead),
-        path: "/v1/repl/shard/head",
-        opcode: opcode::SHARD_HEAD,
-        qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::ShardDelete),
-        path: "/v1/repl/shard/delete",
-        opcode: opcode::SHARD_DELETE,
-        qos: QosTier::P2,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
+    // P2: Background scrub / GC / telemetry / table admin
     RpcRoute {
         id: RouteId::AgentTelemetry,
         path: wire::agent::PATH_TELEMETRY,
@@ -662,7 +612,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 33);
+        assert_eq!(ROUTE_TABLE.len(), 28);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -720,11 +670,6 @@ mod tests {
             opcode::BLOB_APPLY,
             opcode::TABLE_OP,
             opcode::TABLE_SPLIT,
-            opcode::SHARD_PUT,
-            opcode::SHARD_GET,
-            opcode::SHARD_GET_RANGE,
-            opcode::SHARD_HEAD,
-            opcode::SHARD_DELETE,
             opcode::AGENT_TELEMETRY,
             opcode::TABLE_ADMIN,
         ];
@@ -894,10 +839,7 @@ mod tests {
                     MetricsRpcRoute::Block
                 }
                 DispatchTarget::Block(BlockRoute::Admin) => MetricsRpcRoute::BlockAdmin,
-                DispatchTarget::Replication if route.path.starts_with("/v1/repl/quorum/") => {
-                    MetricsRpcRoute::ReplQuorum
-                }
-                DispatchTarget::Replication => MetricsRpcRoute::ReplShard,
+                DispatchTarget::Replication => MetricsRpcRoute::ReplQuorum,
                 DispatchTarget::Objects(_) => MetricsRpcRoute::Objects,
                 DispatchTarget::State => MetricsRpcRoute::State,
                 DispatchTarget::Files(_) => MetricsRpcRoute::Files,
@@ -941,15 +883,10 @@ mod tests {
         assert_eq!(
             repl_routes,
             HashSet::from([
-                ReplicationRoute::QuorumReplicate,
-                ReplicationRoute::QuorumFence,
-                ReplicationRoute::QuorumFetch,
-                ReplicationRoute::QuorumVote,
-                ReplicationRoute::ShardPut,
-                ReplicationRoute::ShardGet,
-                ReplicationRoute::ShardGetRange,
-                ReplicationRoute::ShardHead,
-                ReplicationRoute::ShardDelete,
+                ReplicationRoute::Replicate,
+                ReplicationRoute::Fence,
+                ReplicationRoute::Fetch,
+                ReplicationRoute::Vote,
             ])
         );
 

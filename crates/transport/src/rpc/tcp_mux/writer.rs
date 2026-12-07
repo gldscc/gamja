@@ -190,7 +190,7 @@ mod tests {
                 sched
                     .push(
                         QosTier::P2,
-                        mk_frame(QosTier::P2, opcode::SHARD_PUT, 1, 4096, 0x22),
+                        mk_frame(QosTier::P2, opcode::AGENT_TELEMETRY, 1, 4096, 0x22),
                     )
                     .unwrap();
                 sched

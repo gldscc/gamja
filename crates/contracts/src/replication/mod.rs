@@ -5,7 +5,7 @@
 //!   deterministic logical-ID apply, and bounded log catch-up.
 //! - **Tier 2 (Sealed Immutable 64 MiB Segments)**: Erasure coding (`RS(k, m)` including
 //!   pure-XOR `RS(2, 1)`, and `LRC(k, l, r)` such as `LRC(12, 2, 2)`) with BLAKE3-verified
-//!   content-addressed shard storage, atomic Tier 1 `StripeManifest` commits, and
+//!   content-addressed shard storage, atomic Tier 1 metadata commits, and
 //!   bounded self-healing reconciliation with safety brakes.
 //!
 //! Pure contracts only: no TCP addresses, filesystem paths, or DB transactions cross
@@ -16,10 +16,7 @@ mod erasure;
 mod quorum;
 mod reconcile;
 
-pub use erasure::{
-    AutoSchemeResolution, ErasurePolicy, ErasureScheme, ShardDigest, ShardKey, ShardMeta,
-    ShardPlacement, ShardStore, StripeManifest, StripeState, resolve_scheme,
-};
+pub use erasure::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme};
 pub use quorum::{
     FetchLogReply, FetchLogRequest, LogCursor, QuorumReplica, ReadFenceReply, ReadFenceRequest,
     ReplicateReply, ReplicatedBatch, ReplicatedEntry,
@@ -267,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn stripe_manifest_and_auto_erasure_policy_bounds() -> Result<()> {
+    fn erasure_scheme_and_auto_erasure_policy_bounds() -> Result<()> {
         let scheme = ErasureScheme::RS_2_1;
         scheme.validate()?;
         assert_eq!(
@@ -298,42 +295,6 @@ mod tests {
             .validate()
             .is_err()
         );
-
-        let d = ShardDigest::from_bytes(b"shard");
-        let manifest = StripeManifest {
-            version: StripeManifest::VERSION,
-            segment: SegmentId(id16(9)),
-            group: ReplicaGroupId(id16(1)),
-            manifest_epoch: 1,
-            scheme,
-            segment_bytes: 101,
-            shard_bytes: 51,
-            segment_digest: ShardDigest::from_bytes(b"whole"),
-            shards: ["node-a", "node-b", "node-c"]
-                .iter()
-                .enumerate()
-                .map(|(i, n)| ShardPlacement {
-                    shard_index: i as u8,
-                    replica: ReplicaId(id16((i + 1) as u8)),
-                    node: (*n).into(),
-                    digest: d,
-                })
-                .collect(),
-            state: StripeState::Sealed,
-            hot_local_released: false,
-        };
-        manifest.validate()?;
-        assert_eq!(manifest.shard_meta(1)?.len, 51);
-        for mutate in [
-            (|m: &mut StripeManifest| m.shards[2].node = "node-a".into())
-                as fn(&mut StripeManifest),
-            |m| m.shards[2].replica = ReplicaId(id16(1)),
-            |m| m.shard_bytes = 50,
-        ] {
-            let mut bad = manifest.clone();
-            mutate(&mut bad);
-            assert!(matches!(bad.validate(), Err(Error::InvalidArgument(_))));
-        }
 
         let policy = ReconcilePolicy::default();
         policy.validate()?;

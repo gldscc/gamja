@@ -1,13 +1,11 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
 mod files;
-pub mod manifests;
 mod objects;
 mod owner;
 mod runtime;
 pub(crate) mod slot_window;
 mod table_kv;
 pub use bytes::Bytes;
-pub use manifests::ManifestView;
 pub use owner::Owner;
 pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
@@ -31,7 +29,6 @@ pub enum Resource {
     FilesInode(u64),
     FilesData(u64, u64),
     Object(u64, ObjectKey),
-    StripeManifest([u8; 16]),
     TableKv(u64),
 }
 
@@ -120,7 +117,6 @@ pub struct Shared<D, const SLOTS: usize> {
     pub block: block::approval::View,
     pub files: files_approval::View,
     pub objects: object_approval::View,
-    pub manifests: ManifestView,
     pub executor: Executor<Footprint, D, SLOTS>,
 }
 
@@ -129,10 +125,9 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let block = block::approval::View::new(pool.store.clone())?;
         let files = files_approval::View::new(pool.store.clone())?;
         let objects = object_approval::View::new(pool.store.clone())?;
-        let manifests = ManifestView::new(pool.store.clone());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             project_decision(
-                (&block, &files, &objects, &manifests),
+                (&block, &files, &objects),
                 &pool.store,
                 payload,
                 record,
@@ -148,7 +143,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             block,
             files,
             objects,
-            manifests,
             executor: Executor::new(journal)?,
         })
     }
@@ -162,7 +156,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         decision: Decision<'_>,
     ) -> Result<()> {
         project_decision(
-            (&self.block, &self.files, &self.objects, &self.manifests),
+            (&self.block, &self.files, &self.objects),
             store,
             payload,
             record,
@@ -214,8 +208,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
-                } else if replication::matches_manifest_decision(&decision) {
-                    replication::checkpoint_manifest(tx, &pool.store, payload, record, decision)
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else {
@@ -225,8 +217,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             |cut| {
                 self.block.retire(cut)?;
                 self.files.retire(cut)?;
-                self.objects.retire(cut)?;
-                self.manifests.retire(cut)
+                self.objects.retire(cut)
             },
         )
     }
@@ -234,11 +225,10 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 
 /// The single dispatch of a committed approval decision to the view that owns its kind.
 fn project_decision(
-    (block, files, objects, manifests): (
+    (block, files, objects): (
         &block::approval::View,
         &files_approval::View,
         &object_approval::View,
-        &ManifestView,
     ),
     store: &Store,
     payload: Payload<'_>,
@@ -251,8 +241,6 @@ fn project_decision(
         files.project(payload, record, decision)
     } else if object_approval::matches(&decision) {
         objects.project(payload, record, decision)
-    } else if replication::matches_manifest_decision(&decision) {
-        manifests.project(payload, record, decision)
     } else if table_kv::matches(&decision) {
         table_kv::project(store, payload, record, decision)
     } else {

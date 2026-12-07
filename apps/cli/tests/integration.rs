@@ -122,10 +122,9 @@ fn slim_cli_offline_storage_and_topology_commands_work() {
     assert!(cli(&format!("storage info {cs}"), None).contains("kernel_backing_devices="));
     let dev = clij(&format!("storage inspect-devices {cs}"), None);
     assert!(dev["pool_id"].is_string() && dev["candidates"][0]["state"] == "matching_member");
-    assert_eq!(
-        clij(&format!("storage inspect-stripes {cs}"), None)["stripe_count"],
-        0
-    );
+    let stripes = clij(&format!("storage inspect-stripes {cs}"), None);
+    assert_eq!(stripes["local_shards"], 0);
+    assert_eq!(stripes["local_shard_bytes"], 0);
     cli(&format!("storage gc-offline {cs}"), None);
     cli(&format!("storage gc-physical {cs}"), None);
     assert!(cli(&format!("storage join-image {cs} {i2} 33554432"), None).contains("device="));

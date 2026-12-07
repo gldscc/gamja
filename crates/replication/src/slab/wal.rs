@@ -187,6 +187,43 @@ impl MetaWal {
         write_and_sync(&mut st, w.as_bytes())
     }
 
+    /// Atomically commit healed slab locations/digests/offsets without inflating CAS bytes.
+    pub(super) fn record_healed_slab(&self, records: &[Arc<StripeRecord>]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.state.lock();
+        let mut w = BinaryWriter::with_capacity(256 + records.len() * 320);
+        let mut seen = HashSet::with_capacity(1);
+        encode_frame_with(&mut w, &mut seen, |w, seen| {
+            w.write_u32_be(checked_op_count(records.len())?);
+            for rec in records {
+                let include_loc = seen.insert(rec.header.slab_id);
+                w.write_u8(OP_CHECKPOINT_STRIPE);
+                encode_stripe_record(w, rec, include_loc)?;
+            }
+            Ok(())
+        })?;
+        for id in seen {
+            st.logged_slabs.insert(id);
+        }
+        write_and_sync(&mut st, w.as_bytes())
+    }
+
+    /// Atomically persist explicit slab retirement triggered by GC or self-healing.
+    pub(super) fn record_retire_slab(&self, retired_slab: SlabId) -> Result<()> {
+        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 16 + 32);
+        let mut dummy_seen = HashSet::new();
+        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
+            w.write_u32_be(1);
+            w.write_u8(OP_RETIRE_SLAB);
+            w.write_u64_be(retired_slab.0);
+            Ok(())
+        })?;
+        let mut st = self.state.lock();
+        write_and_sync(&mut st, w.as_bytes())
+    }
+
     pub(super) fn checkpoint_if_needed(&self, directory: &StripeDir, cas: &CasIndex) -> Result<()> {
         let mut st = self.state.lock();
         if st.wal_bytes <= WAL_CHECKPOINT_THRESHOLD_BYTES {

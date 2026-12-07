@@ -64,6 +64,18 @@ impl SlabRpcHandler for SlabRpcService {
             .read_range(replica, slab_id, shard_index, offset, len)
     }
 
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.local
+            .repair_range(replica, slab_id, shard_index, offset, data)
+    }
+
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.local.delete_shard(replica, slab_id, shard_index)
     }

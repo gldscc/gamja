@@ -6,13 +6,8 @@ use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::*;
 use model::{ChunkId, Error, Result};
 use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 const TOKEN: &str = "replication-transport-test-bearer-token-32b";
@@ -27,9 +22,6 @@ fn rep(n: u8) -> ReplicaId {
 }
 fn grp(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
-}
-fn seg(n: u8) -> SegmentId {
-    SegmentId(id16(n))
 }
 
 fn mk_entry(order: u64, payload: Vec<u8>) -> ReplicatedEntry {
@@ -141,81 +133,11 @@ impl QuorumReplica for MockQuorum {
     }
 }
 
-struct MockShards(
-    ReplicaId,
-    Mutex<BTreeMap<ShardKey, (ShardMeta, Vec<u8>)>>,
-    AtomicBool,
-);
-impl MockShards {
-    fn new(id: ReplicaId) -> Self {
-        Self(id, Mutex::default(), AtomicBool::new(false))
-    }
-}
-impl ShardStore for MockShards {
-    fn replica_id(&self) -> ReplicaId {
-        self.0
-    }
-    fn put_shard(&self, m: ShardMeta, input: &mut dyn Read) -> Result<()> {
-        m.validate()?;
-        let mut d = vec![];
-        input.read_to_end(&mut d)?;
-        if d.len() as u64 != m.len {
-            return Err(Error::InvalidArgument("len".into()));
-        }
-        if ShardDigest::from_bytes(&d) != m.digest {
-            return Err(Error::Corruption("digest".into()));
-        }
-        self.1.lock().unwrap().insert(m.key, (m, d));
-        Ok(())
-    }
-    fn get_shard(&self, k: ShardKey, out: &mut dyn Write) -> Result<ShardMeta> {
-        let g = self.1.lock().unwrap();
-        let (m, d) = g.get(&k).ok_or(Error::NotFound)?;
-        let mut buf = d.clone();
-        if self.2.load(Ordering::Relaxed) {
-            buf[0] ^= 0x5a;
-        }
-        out.write_all(&buf)?;
-        Ok(*m)
-    }
-    fn get_shard_range(
-        &self,
-        k: ShardKey,
-        off: u64,
-        len: u64,
-        out: &mut dyn Write,
-    ) -> Result<ShardMeta> {
-        let g = self.1.lock().unwrap();
-        let (m, d) = g.get(&k).ok_or(Error::NotFound)?;
-        out.write_all(&d[off as usize..(off + len) as usize])?;
-        Ok(*m)
-    }
-    fn head_shard(&self, k: ShardKey, verify: bool) -> Result<ShardMeta> {
-        let g = self.1.lock().unwrap();
-        let (m, d) = g.get(&k).ok_or(Error::NotFound)?;
-        if verify && ShardDigest::from_bytes(d) != m.digest {
-            return Err(Error::Corruption("bit-rot".into()));
-        }
-        Ok(*m)
-    }
-    fn delete_shard(&self, k: ShardKey) -> Result<()> {
-        self.1.lock().unwrap().remove(&k);
-        Ok(())
-    }
-}
-
 #[test]
 fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
-    // 1. All 8 RPCs + BLAKE3 corruption checks over loopback.
-    let (q1, s1) = (
-        Arc::new(MockQuorum::new(rep(2), 1)),
-        Arc::new(MockShards::new(rep(2))),
-    );
-    let srv = start_replication(
-        ServerConfig::loopback(0, TOKEN),
-        Some(q1.clone()),
-        Some(s1.clone()),
-    )?;
+    // 1. All 4 Tier-1 Quorum RPCs + bounds over loopback.
+    let q1 = Arc::new(MockQuorum::new(rep(2), 1));
+    let srv = start_replication(ServerConfig::loopback(0, TOKEN), Some(q1.clone()))?;
     let cli = ReplicationClient::with_config(rep(2), ClientConfig::new(srv.address(), TOKEN))?;
 
     let b1 = mk_batch(
@@ -304,46 +226,6 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
             && fetched.batches == vec![b1]
     );
 
-    let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
-    let key = ShardKey {
-        segment: seg(9),
-        shard_index: 2,
-    };
-    let meta = ShardMeta {
-        key,
-        len: data.len() as u64,
-        digest: ShardDigest::from_bytes(&data),
-        manifest_epoch: 1,
-    };
-    let bad_meta = ShardMeta {
-        digest: ShardDigest::from_bytes(b"bad"),
-        ..meta
-    };
-    assert!(matches!(
-        cli.put_shard(bad_meta, &mut data.as_slice()),
-        Err(Error::Corruption(_))
-    ));
-    cli.put_shard(meta, &mut data.as_slice())?;
-    assert!(cli.head_shard(key, false)? == meta && cli.head_shard(key, true)? == meta);
-    let (mut got, mut sub) = (vec![], vec![]);
-    assert!(cli.get_shard(key, &mut got)? == meta && got == data);
-    assert!(
-        cli.get_shard_range(key, 65_000, 100_000, &mut sub)? == meta
-            && sub == data[65_000..165_000]
-    );
-    s1.2.store(true, Ordering::Relaxed);
-    assert!(matches!(
-        cli.get_shard(key, &mut vec![]),
-        Err(Error::Corruption(_))
-    ));
-    s1.2.store(false, Ordering::Relaxed);
-    s1.1.lock().unwrap().get_mut(&key).unwrap().1[0] ^= 0xff;
-    assert!(matches!(
-        cli.head_shard(key, true),
-        Err(Error::Corruption(_))
-    ));
-    cli.delete_shard(key)?;
-    assert!(matches!(cli.head_shard(key, false), Err(Error::NotFound)));
     srv.shutdown()?;
 
     // 2. mTLS + Bearer enforcement & non-loopback plaintext rejection.
@@ -353,7 +235,6 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
     let msrv = start_replication_tls(
         scfg,
         Some(Arc::new(MockQuorum::new(rep(3), 1))),
-        Some(Arc::new(MockShards::new(rep(3)))),
         &pair.srv_cert,
         &pair.srv_key,
         &pair.ca_pem,
@@ -365,7 +246,14 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         &pair.cli_cert,
         &pair.cli_key,
     )?;
-    assert!(matches!(mcli.head_shard(key, false), Err(Error::NotFound)));
+    assert_eq!(
+        mcli.read_fence(fq)?,
+        ReadFenceReply::Confirmed {
+            term: AuthorityTerm(1),
+            durable_order: 0,
+            durable_term: AuthorityTerm::ZERO,
+        }
+    );
     let bad_tok = ReplicationClient::with_tls(
         rep(3),
         ClientConfig::new(msrv.address(), "wrong-token-of-sufficient-length-32b"),
@@ -373,17 +261,14 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         &pair.cli_cert,
         &pair.cli_key,
     )?;
-    assert!(matches!(
-        bad_tok.head_shard(key, false),
-        Err(Error::Unauthorized)
-    ));
+    assert!(matches!(bad_tok.read_fence(fq), Err(Error::Unauthorized)));
     msrv.shutdown()?;
 
     let non_lb = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 9443);
     let mut bad_srv = ServerConfig::loopback(9443, TOKEN);
     bad_srv.bind = non_lb;
     assert!(matches!(
-        start_replication(bad_srv, Some(q1), None),
+        start_replication(bad_srv, Some(q1)),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
@@ -391,12 +276,11 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         Err(Error::InvalidArgument(_))
     ));
 
-    // 3. MemoryReserve O(64 KiB) streaming + max_stream_bytes bounds.
-    let (q3, s3, peak, denied) = (
+    // 3. MemoryReserve stream bounds.
+    let (q3, peak, denied) = (
         Arc::new(MockQuorum::new(rep(2), 1)),
-        Arc::new(MockShards::new(rep(2))),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     );
     let (pr, dr) = (peak.clone(), denied.clone());
     let mut cfg = ServerConfig::loopback(0, TOKEN);
@@ -409,26 +293,8 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         }
         Ok(Box::new(()))
     }));
-    let bsrv = start_replication(cfg, Some(q3.clone()), Some(s3))?;
+    let bsrv = start_replication(cfg, Some(q3.clone()))?;
     let bcli = ReplicationClient::with_config(rep(2), ClientConfig::new(bsrv.address(), TOKEN))?;
-    let big = vec![0x77u8; 1536 * 1024];
-    let bmeta = ShardMeta {
-        key: ShardKey {
-            segment: seg(7),
-            shard_index: 0,
-        },
-        len: big.len() as u64,
-        digest: ShardDigest::from_bytes(&big),
-        manifest_epoch: 1,
-    };
-    bcli.put_shard(bmeta, &mut big.as_slice())?;
-    let mut out = vec![];
-    bcli.get_shard(bmeta.key, &mut out)?;
-    assert!(
-        out == big
-            && peak.load(Ordering::SeqCst) <= 512 * 1024
-            && denied.load(Ordering::SeqCst) == 0
-    );
     assert!(
         matches!(
             bcli.replicate_batch(&mk_batch(
@@ -441,13 +307,6 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
         ) && denied.load(Ordering::SeqCst) == 1
             && q3.2.lock().unwrap().is_empty()
     );
-    let mut small_cfg = ClientConfig::new(bsrv.address(), TOKEN);
-    small_cfg.max_stream_bytes = 1024;
-    let scli = ReplicationClient::with_config(rep(2), small_cfg)?;
-    assert!(matches!(
-        scli.put_shard(bmeta, &mut big.as_slice()),
-        Err(Error::ResourceExhausted(_))
-    ));
     bsrv.shutdown()?;
 
     // 4. FetchLog wire streaming bounds.

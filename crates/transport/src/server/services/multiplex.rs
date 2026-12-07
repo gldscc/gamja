@@ -8,11 +8,7 @@ use crate::server::{
     BlockAdminPeer, ControllerHandler, ExtensionRoute, MultiplexRouter, RpcServiceExtension,
     TableServices,
 };
-use contracts::{
-    BlobPort, NamespacePort,
-    agent::AgentAdmin,
-    replication::{QuorumReplica, ShardStore},
-};
+use contracts::{BlobPort, NamespacePort, agent::AgentAdmin, replication::QuorumReplica};
 use model::Result;
 use std::sync::Arc;
 
@@ -85,11 +81,6 @@ impl MultiplexServices {
 
     pub fn with_quorum(mut self, quorum: Arc<dyn QuorumReplica>) -> Self {
         self.replication.quorum = Some(quorum);
-        self
-    }
-
-    pub fn with_shards(mut self, shards: Arc<dyn ShardStore>) -> Self {
-        self.replication.shards = Some(shards);
         self
     }
 
@@ -210,11 +201,6 @@ impl MultiplexServicesBuilder {
 
     pub fn with_quorum(mut self, quorum: Arc<dyn QuorumReplica>) -> Self {
         self.services = self.services.with_quorum(quorum);
-        self
-    }
-
-    pub fn with_shards(mut self, shards: Arc<dyn ShardStore>) -> Self {
-        self.services = self.services.with_shards(shards);
         self
     }
 

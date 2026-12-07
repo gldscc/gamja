@@ -204,14 +204,14 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
         .unwrap()
     };
     for i in 1..=5u32 {
-        let h2 = enc_h("/v1/repl/shard/put");
+        let h2 = enc_h(crate::wire::agent::PATH_TELEMETRY);
         sched.push(
             QosTier::P2,
             (
                 FrameHeader::new(
                     QosTier::P2,
                     FLAG_FIN,
-                    opcode::SHARD_PUT,
+                    opcode::AGENT_TELEMETRY,
                     i,
                     h2.len() as u32,
                     64,

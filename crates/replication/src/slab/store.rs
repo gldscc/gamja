@@ -10,11 +10,12 @@ use super::{
     format::ErasureProfile,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
-    topology::{PlacementPlan, plan_placement},
+    topology::{PlacementPlan, plan_placement_with_policy},
     transport::{LocalTransport, ShardTransport},
     wal::MetaWal,
     writer::{StripeDir, StripeRecord, write_packed_stripes_batch},
 };
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
@@ -22,7 +23,7 @@ use contracts::{
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock};
-use placement::{ClusterMap, replication::ReplicaTarget};
+use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -50,6 +51,7 @@ pub struct SlabConfig {
     pub max_slab_bytes: Option<u64>,
     pub fastcdc_params: FastCdcParams,
     pub meta_root: Option<PathBuf>,
+    pub placement_policy: Arc<ArcSwap<PlacementPolicy>>,
 }
 
 impl SlabConfig {
@@ -65,6 +67,7 @@ impl SlabConfig {
             max_slab_bytes: None,
             fastcdc_params: FastCdcParams::DEFAULT,
             meta_root: None,
+            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
         }
     }
 }
@@ -278,6 +281,46 @@ impl SlabFabric {
         &self.directory
     }
 
+    /// Expose the shard transport for scrubbers, self-healing, and reverse-scrubbing.
+    pub fn transport(&self) -> &Arc<dyn ShardTransport> {
+        &self.transport
+    }
+
+    /// Expose the shared hedged stripe reader.
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// Return the local replica ID prefix used when minting local `SlabId`s.
+    pub fn replica_prefix(&self) -> u32 {
+        self.replica_prefix
+    }
+
+    /// Return the currently active slab ID staged inside `StripePacker`.
+    pub fn active_slab_id(&self) -> SlabId {
+        self.packer.lock().active_slab_id()
+    }
+
+    /// Snapshot the current configured placement targets.
+    pub fn targets_snapshot(&self) -> Vec<ReplicaTarget> {
+        self.config.read().targets.clone()
+    }
+
+    /// Load the active [`PlacementPolicy`] governing new slab placement (`SF-90`).
+    pub fn placement_policy(&self) -> Arc<PlacementPolicy> {
+        self.config.read().placement_policy.load_full()
+    }
+
+    /// Update the live [`PlacementPolicy`] and seal/rotate the active slab so subsequent writes
+    /// pick up the updated policy immediately (`SF-90`).
+    pub fn update_placement_policy(&self, policy: PlacementPolicy) -> Result<()> {
+        policy.validate()?;
+        let _ = self.seal_active_slab()?;
+        self.config.read().placement_policy.store(Arc::new(policy));
+        self.slab_plans.lock().clear();
+        Ok(())
+    }
+
     pub fn stats(&self) -> SlabStats {
         SlabStats {
             cas_epoch: self.cas.epoch(),
@@ -372,12 +415,14 @@ impl SlabFabric {
         }
         let plan = {
             let cfg = self.config.read();
-            Arc::new(plan_placement(
+            let policy = cfg.placement_policy.load();
+            Arc::new(plan_placement_with_policy(
                 slab_id,
                 &cfg.targets,
                 cfg.cluster_map.as_ref(),
                 cfg.primary_hint,
                 cfg.fault_tolerance,
+                &policy,
             )?)
         };
         let mut plans = self.slab_plans.lock();
@@ -520,15 +565,17 @@ impl SlabFabric {
         Ok(())
     }
 
-    /// Return the active [`ErasureProfile`] for the current cluster topology.
+    /// Return the active [`ErasureProfile`] for the current cluster topology and [`PlacementPolicy`].
     pub fn current_profile(&self) -> Result<ErasureProfile> {
         let cfg = self.config.read();
-        let plan = plan_placement(
+        let policy = cfg.placement_policy.load();
+        let plan = plan_placement_with_policy(
             SlabId(1),
             &cfg.targets,
             cfg.cluster_map.as_ref(),
             cfg.primary_hint,
             cfg.fault_tolerance,
+            &policy,
         )?;
         Ok(plan.profile)
     }

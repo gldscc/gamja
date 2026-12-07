@@ -8,14 +8,13 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::MaintenanceKind,
-    replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica, ShardStore},
+    replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica},
 };
 use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
 use pool::approval::{Owner, Runtime};
 use replication::{
-    AutoSealer, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator, ReplicaApplier,
-    SegmentSealer, SelfHealer,
+    Clock, LocalTransport, OrphanShardGc, QuorumCoordinator, ReplicaApplier, SelfHealer, SlabFabric,
 };
 use std::{
     sync::{Arc, atomic::AtomicU32},
@@ -44,29 +43,27 @@ pub(super) struct ActiveRoleState {
     pub(super) peers: Vec<PeerEndpoint>,
 }
 
-/// Static cluster identity, failure-domain rack, and replication/EC policies.
+/// Static cluster identity and replication/EC policies.
 pub(super) struct ClusterMeta {
     pub(super) config: ReplicationConfig,
     pub(super) ec: EcSettings,
     pub(super) node_id: String,
-    pub(super) rack: Option<String>,
-    pub(super) pool_id_hex: String,
 }
 
-/// Core consensus, log, shard store, and applier runtime engines.
+/// Core consensus, log, slab fabric, and applier runtime engines.
 pub(super) struct ReplicationEngines {
     pub(super) runtime: Arc<Runtime>,
     pub(super) clock: Arc<dyn Clock>,
-    pub(super) local_shards: Arc<LocalShardStore>,
+    pub(super) slab_fabric: Arc<SlabFabric>,
+    pub(super) local_shards: Arc<LocalTransport>,
     pub(super) applier: Arc<ReplicaApplier>,
 }
 
 /// Background healing, sealing, and orphan-shard garbage collection engines.
 pub(super) struct RepairEngines {
     pub(super) healer: Arc<SelfHealer>,
-    pub(super) sealer: Arc<SegmentSealer>,
-    pub(super) auto_sealer: Arc<AutoSealer>,
     pub(super) orphan_gc: Arc<OrphanShardGc>,
+    pub(super) auto_seal_stats: Mutex<AutoSealStats>,
 }
 
 /// Active quorum role state, serialized transition lock, and retired coordinators.
@@ -103,7 +100,6 @@ pub struct ReplicationCluster {
 
 pub struct ReplicationOpenParams<'a> {
     pub node_id: &'a str,
-    pub rack: &'a str,
     pub config: &'a ReplicationConfig,
     pub ec: &'a EcSettings,
     pub owner: &'a Owner,
@@ -111,7 +107,8 @@ pub struct ReplicationOpenParams<'a> {
     pub bearer: Option<&'a str>,
     pub heartbeat_wake: ShutdownSignal,
     pub rebalance_throttle_mbps: Arc<AtomicU32>,
-    pub placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
+    pub slab_fabric: Arc<SlabFabric>,
+    pub local_shards: Arc<LocalTransport>,
 }
 
 impl ReplicationCluster {
@@ -150,10 +147,6 @@ impl ReplicationCluster {
         self.engines.applier.clone()
     }
 
-    pub fn shard_service(&self) -> Arc<dyn ShardStore> {
-        self.engines.local_shards.clone()
-    }
-
     pub fn role(&self) -> ReplicationRole {
         self.reconcile_deposed();
         self.role.role_state.load().role
@@ -174,19 +167,19 @@ impl ReplicationCluster {
             .then(|| Duration::from_secs(self.meta.ec.orphan_scrub_interval_secs))
     }
 
-    pub fn request_auto_seal_stop(&self) {
-        self.repair.auto_sealer.request_stop();
-    }
-
     pub fn auto_seal_stats(&self) -> AutoSealStats {
-        self.repair.auto_sealer.stats()
+        *self.repair.auto_seal_stats.lock()
     }
 
     pub fn orphan_gc_stats(&self) -> OrphanShardGcStats {
         self.repair.orphan_gc.stats_snapshot()
     }
 
-    pub fn local_shards(&self) -> &Arc<LocalShardStore> {
+    pub fn slab_fabric(&self) -> &Arc<SlabFabric> {
+        &self.engines.slab_fabric
+    }
+
+    pub fn local_transport(&self) -> &Arc<LocalTransport> {
         &self.engines.local_shards
     }
 }

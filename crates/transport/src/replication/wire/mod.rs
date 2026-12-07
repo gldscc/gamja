@@ -1,4 +1,4 @@
-//! Binary wire framing for Tier 1 Quorum and Tier 2 ShardStore replication RPCs.
+//! Binary wire framing for Tier 1 Quorum replication RPCs.
 
 mod batch;
 mod stream;
@@ -11,11 +11,11 @@ use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES,
     MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
-    ReplicaId, ReplicateReply, SegmentId, ShardDigest, ShardKey, ShardMeta,
+    ReplicaId, ReplicateReply,
 };
 use model::{
-    ChunkId, Error, Result,
-    binary::{ByteCursor, read_bytes, read_u16_le},
+    Error, Result,
+    binary::{read_bytes, read_u16_le},
 };
 use std::io::Write;
 
@@ -23,20 +23,10 @@ pub(crate) const PATH_QUORUM_REPLICATE: &str = "/v1/repl/quorum/replicate";
 pub(crate) const PATH_QUORUM_FENCE: &str = "/v1/repl/quorum/fence";
 pub(crate) const PATH_QUORUM_FETCH: &str = "/v1/repl/quorum/fetch";
 pub(crate) const PATH_QUORUM_VOTE: &str = "/v1/repl/quorum/vote";
-pub(crate) const PATH_SHARD_PUT: &str = "/v1/repl/shard/put";
-pub(crate) const PATH_SHARD_GET: &str = "/v1/repl/shard/get";
-pub(crate) const PATH_SHARD_GET_RANGE: &str = "/v1/repl/shard/get_range";
-pub(crate) const PATH_SHARD_HEAD: &str = "/v1/repl/shard/head";
-pub(crate) const PATH_SHARD_DELETE: &str = "/v1/repl/shard/delete";
 
 pub(crate) const CMD_REPLICATE_BATCH: u8 = 40;
 pub(crate) const CMD_READ_FENCE: u8 = 41;
 pub(crate) const CMD_FETCH_LOG: u8 = 42;
-pub(crate) const CMD_PUT_SHARD: u8 = 43;
-pub(crate) const CMD_GET_SHARD: u8 = 44;
-pub(crate) const CMD_GET_SHARD_RANGE: u8 = 45;
-pub(crate) const CMD_HEAD_SHARD: u8 = 46;
-pub(crate) const CMD_DELETE_SHARD: u8 = 47;
 pub(crate) const CMD_REQUEST_VOTE: u8 = 48;
 
 pub(crate) const REQUEST_HEADER_BYTES: usize = 11;
@@ -47,8 +37,6 @@ pub(crate) const ENTRY_PAYLOAD_HEADER_BYTES: usize = 40;
 pub(crate) const REPLICATE_ENVELOPE_OVERHEAD: usize = REPLICATE_PREFIX_BYTES
     + MAX_BATCH_ENTRIES * (ENTRY_META_HEADER_BYTES + MAX_ENTRY_BYTES + ENTRY_PAYLOAD_HEADER_BYTES);
 
-pub(crate) const SHARD_META_BYTES: usize = 65;
-pub(crate) const PUT_SHARD_PREFIX_BYTES: usize = REQUEST_HEADER_BYTES + SHARD_META_BYTES;
 pub(crate) const FETCH_LOG_REPLY_HEADER_BYTES: usize = 29;
 pub(crate) const MAX_FETCH_LOG_WIRE_BYTES: u64 = FETCH_LOG_REPLY_HEADER_BYTES as u64
     + (MAX_FETCH_LOG_ENTRIES as u64)
@@ -81,85 +69,6 @@ pub(crate) fn verify_request_header(
         ));
     }
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// ShardKey / ShardMeta codecs
-// ---------------------------------------------------------------------------
-
-pub(crate) fn encode_shard_key(encoder: &mut Encoder, key: ShardKey) -> Result<()> {
-    key.validate()?;
-    encoder.fixed(&key.segment.0);
-    encoder.u8(key.shard_index);
-    Ok(())
-}
-
-pub(crate) fn decode_shard_key(decoder: &mut Decoder<'_>) -> Result<ShardKey> {
-    let segment = SegmentId(read_bytes(decoder.take(16)?)?);
-    let shard_index = decoder.u8()?;
-    let key = ShardKey {
-        segment,
-        shard_index,
-    };
-    key.validate()?;
-    Ok(key)
-}
-
-pub(crate) fn encode_shard_meta_bytes(meta: ShardMeta) -> Result<[u8; SHARD_META_BYTES]> {
-    meta.validate()?;
-    let mut out = [0u8; SHARD_META_BYTES];
-    out[..16].copy_from_slice(&meta.key.segment.0);
-    out[16] = meta.key.shard_index;
-    out[17..25].copy_from_slice(&meta.len.to_le_bytes());
-    out[25..57].copy_from_slice(meta.digest.as_bytes());
-    out[57..65].copy_from_slice(&meta.manifest_epoch.to_le_bytes());
-    Ok(out)
-}
-
-pub(crate) fn decode_shard_meta_bytes(bytes: &[u8; SHARD_META_BYTES]) -> Result<ShardMeta> {
-    let mut cur = ByteCursor::new(bytes);
-    let segment = SegmentId(cur.read_bytes()?);
-    let shard_index = cur.read_u8()?;
-    let len = cur.read_u64_le()?;
-    let digest = ShardDigest(ChunkId(cur.read_bytes()?));
-    let manifest_epoch = cur.read_u64_le()?;
-    let meta = ShardMeta {
-        key: ShardKey {
-            segment,
-            shard_index,
-        },
-        len,
-        digest,
-        manifest_epoch,
-    };
-    meta.validate()?;
-    Ok(meta)
-}
-
-pub(crate) fn encode_shard_meta(encoder: &mut Encoder, meta: ShardMeta) -> Result<()> {
-    let bytes = encode_shard_meta_bytes(meta)?;
-    encoder.fixed(&bytes);
-    Ok(())
-}
-
-pub(crate) fn decode_shard_meta(decoder: &mut Decoder<'_>) -> Result<ShardMeta> {
-    let bytes: [u8; SHARD_META_BYTES] = read_bytes(decoder.take(SHARD_META_BYTES)?)?;
-    decode_shard_meta_bytes(&bytes)
-}
-
-pub(crate) fn encode_put_shard_prefix(meta: ShardMeta) -> Result<Vec<u8>> {
-    let mut prefix = Vec::with_capacity(PUT_SHARD_PREFIX_BYTES);
-    prefix.extend_from_slice(&encode_request_header(CMD_PUT_SHARD));
-    prefix.extend_from_slice(&encode_shard_meta_bytes(meta)?);
-    Ok(prefix)
-}
-
-pub(crate) fn decode_put_shard_prefix(bytes: &[u8; PUT_SHARD_PREFIX_BYTES]) -> Result<ShardMeta> {
-    let mut cur = ByteCursor::new(bytes);
-    let hdr: [u8; REQUEST_HEADER_BYTES] = cur.read_bytes()?;
-    verify_request_header(&hdr, CMD_PUT_SHARD)?;
-    let meta: [u8; SHARD_META_BYTES] = cur.read_bytes()?;
-    decode_shard_meta_bytes(&meta)
 }
 
 // ---------------------------------------------------------------------------

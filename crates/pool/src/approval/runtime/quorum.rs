@@ -1,7 +1,6 @@
 use super::{Action, QuorumMode, Runtime};
 use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
-use contracts::replication::{SegmentId, StripeManifest};
 use model::{Error, Result};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -125,88 +124,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Atomically commit a Tier 2 [`StripeManifest`] with CAS guard on `expected_epoch`.
-    ///
-    /// When Tier 1 Quorum replication is attached, commits through the replicated `b"RPL1"`
-    /// approval path so all quorum replicas receive and persist the manifest; in standalone
-    /// mode, commits directly to `Store` metadata.
-    pub fn commit_stripe_manifest(
-        &self,
-        manifest: StripeManifest,
-        expected_epoch: Option<u64>,
-    ) -> Result<()> {
-        self.require_writable()?;
-        manifest.validate()?;
-        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return replication::ReplState::new(self.bound.pool.store.clone())
-                .put_stripe_manifest_cas(&manifest, expected_epoch);
-        }
-        let footprint = Footprint::Single([volume::journal::approval::Access {
-            resource: Resource::StripeManifest(manifest.segment.0),
-            start: 0,
-            end: 1,
-            write: true,
-        }]);
-        let pending = self.admit(footprint, None, 0)?;
-        pending
-            .submit(
-                Action::StripeManifest(Box::new(manifest), expected_epoch),
-                0,
-            )?
-            .blocking_wait()
-    }
-
-    pub fn get_stripe_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
-        self.require_healthy()?;
-        self.bound.shared.manifests.get(segment)
-    }
-
-    pub fn list_stripe_manifests(
-        &self,
-        after: Option<SegmentId>,
-        limit: usize,
-    ) -> Result<Vec<StripeManifest>> {
-        self.require_healthy()?;
-        self.bound.shared.manifests.list(after, limit)
-    }
-
-    pub fn count_stripe_manifests(&self) -> Result<u64> {
-        self.require_healthy()?;
-        self.bound.shared.manifests.count()
-    }
-
-    /// Atomically delete a Tier 2 [`StripeManifest`] with optional CAS `expected_epoch`.
-    ///
-    /// Routes through Tier 1 Quorum `b"RPL1"` approval when quorum replication is attached so
-    /// all quorum followers drop the retired manifest deterministically.
-    pub fn delete_stripe_manifest(
-        &self,
-        segment: SegmentId,
-        expected_epoch: Option<u64>,
-    ) -> Result<bool> {
-        self.require_writable()?;
-        segment.validate()?;
-        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return replication::ReplState::new(self.bound.pool.store.clone())
-                .delete_stripe_manifest(segment, expected_epoch);
-        }
-        let footprint = Footprint::Single([volume::journal::approval::Access {
-            resource: Resource::StripeManifest(segment.0),
-            start: 0,
-            end: 1,
-            write: true,
-        }]);
-        let pending = self.admit(footprint, None, 0)?;
-        match pending
-            .submit(Action::DeleteStripeManifest(segment, expected_epoch), 0)?
-            .blocking_wait()
-        {
-            Ok(()) => Ok(true),
-            Err(Error::NotFound) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Atomically commit a `TKV1` raw-KV table/vector mutation batch (`\x82tbl/` namespace only).
     ///
     /// In `QuorumMode::Standalone`, applies directly inside `pool.store.transaction_wait`.
@@ -297,35 +214,5 @@ impl replication::ApprovalApplyPort for Runtime {
 
     fn notify_checkpoint_if_needed(&self) {
         Runtime::notify_checkpoint_if_needed(self);
-    }
-}
-
-impl replication::ManifestStore for Runtime {
-    fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
-        self.get_stripe_manifest(segment)
-    }
-
-    fn list_manifests(
-        &self,
-        after: Option<SegmentId>,
-        limit: usize,
-    ) -> Result<Vec<StripeManifest>> {
-        self.list_stripe_manifests(after, limit)
-    }
-
-    fn commit_manifest(
-        &self,
-        manifest: &StripeManifest,
-        expected_epoch: Option<u64>,
-    ) -> Result<()> {
-        self.commit_stripe_manifest(manifest.clone(), expected_epoch)
-    }
-
-    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
-        self.delete_stripe_manifest(segment, expected_epoch)
-    }
-
-    fn count_manifests(&self) -> Result<u64> {
-        self.count_stripe_manifests()
     }
 }

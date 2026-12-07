@@ -2,32 +2,33 @@
 //! Tier 2 `RS(2,1)` / `LRC(12,2,2)` repair, auto-seal, and orphan GC durability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, env_cfg, free_addrs, gid, http_get, make_target, rid, sid, sign_leaf};
+use super::{ProcessGuard, env_cfg, free_addrs, gid, http_get, make_target, rid, sign_leaf};
 use contracts::{
-    ObjectService,
     agent::{AgentAdmin, SealSegmentRequest},
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     replication::{
-        AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-        ReplicaGroupId, ReplicaId, ReplicaRole, ShardDigest, ShardKey, ShardMeta, ShardStore,
-        StripeState,
+        AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId,
+        ReplicaRole,
     },
     routing::{OwnerEpoch, ShardId},
+    slab::{SlabId, SlabPort},
 };
 use gamja_agent::{AgentConfig, AgentNode, config::EcSettings};
 use model::{DatasetId, Error, ObjectCondition, Result};
 use pki::{CaAuthority, PeerRole, now_secs};
+use placement::PlacementPolicy;
 use pool::{
     Pool,
     approval::{Owner, Runtime},
 };
 use replication::{
-    ApprovalApplyPort, CatchupLog, ErasureReader, LocalShardStore, QuorumConfig, QuorumCoordinator,
-    QuorumPeer, ReplState, ReplicaApplier, ReplicatedLog, SealRequest, SegmentSealer,
-    read_closed_segment_bytes, segment_id_for_ref,
+    ApprovalApplyPort, CatchupLog, LocalTransport, QuorumConfig, QuorumCoordinator, QuorumPeer,
+    ReplState, ReplicaApplier, ReplicatedLog, ShardAppendItem, ShardTransport, SlabConfig,
+    SlabFabric,
+    slab::{ErasureProfile, SlabDescribePayload},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr},
@@ -40,8 +41,9 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AgentClient, BlockClient, ClientConfig, ObjectClient, ReplicationClient, ServerConfig,
-    ServerHandle, bootstrap::write_pki_files_atomic, start_replication,
+    AgentClient, BlockClient, ClientConfig, DirectPeerPool, ExtensionRbacPolicy, MultiplexServices,
+    ReplicationClient, ServerConfig, ServerHandle, SlabAppendItem, SlabRpcExtension,
+    SlabRpcHandler, bootstrap::write_pki_files_atomic, start_multiplex, start_replication,
 };
 use volume::Limits;
 
@@ -146,7 +148,7 @@ impl QuorumTcpCluster {
                 Arc::new(ReplState::new(raw)),
                 cl,
             )?);
-            start_replication(ServerConfig::loopback(0, tok), Some(app), None)
+            start_replication(ServerConfig::loopback(0, tok), Some(app))
         };
         let (srv_f1, srv_f2) = (mk_srv(2, &rt_f1, "cl-f1")?, mk_srv(3, &rt_f2, "cl-f2")?);
         let mk_cli = |id, a| -> Result<Arc<ReplicationClient>> {
@@ -220,12 +222,12 @@ impl QuorumTcpCluster {
     }
 }
 
-pub(crate) struct CountingShardStore {
-    inner: Arc<LocalShardStore>,
+pub(crate) struct CountingSlabHandler {
+    inner: Arc<LocalTransport>,
     reads: AtomicUsize,
 }
-impl CountingShardStore {
-    pub(crate) fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
+impl CountingSlabHandler {
+    pub(crate) fn new(inner: Arc<LocalTransport>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             reads: AtomicUsize::new(0),
@@ -238,32 +240,161 @@ impl CountingShardStore {
         self.reads.load(Ordering::Acquire)
     }
 }
-impl ShardStore for CountingShardStore {
-    fn replica_id(&self) -> ReplicaId {
-        self.inner.replica_id()
-    }
-    fn put_shard(&self, m: ShardMeta, i: &mut dyn Read) -> Result<()> {
-        self.inner.put_shard(m, i)
-    }
-    fn get_shard(&self, k: ShardKey, o: &mut dyn Write) -> Result<ShardMeta> {
-        self.reads.fetch_add(1, Ordering::AcqRel);
-        self.inner.get_shard(k, o)
-    }
-    fn get_shard_range(
+impl SlabRpcHandler for CountingSlabHandler {
+    fn append_stripe(
         &self,
-        k: ShardKey,
-        off: u64,
-        len: u64,
-        o: &mut dyn Write,
-    ) -> Result<ShardMeta> {
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        self.inner.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
+        let local: Vec<ShardAppendItem<'_>> = items
+            .iter()
+            .map(|i| ShardAppendItem {
+                replica: i.replica,
+                slab_id: i.slab_id,
+                shard_index: i.shard_index,
+                segment_header: i.segment_header,
+                stripe_header: i.stripe_header,
+                data: i.data,
+            })
+            .collect();
+        self.inner.append_batch(&local)
+    }
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
         self.reads.fetch_add(1, Ordering::AcqRel);
-        self.inner.get_shard_range(k, off, len, o)
+        self.inner
+            .read_range(replica, slab_id, shard_index, offset, len)
     }
-    fn head_shard(&self, k: ShardKey, v: bool) -> Result<ShardMeta> {
-        self.inner.head_shard(k, v)
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
     }
-    fn delete_shard(&self, k: ShardKey) -> Result<()> {
-        self.inner.delete_shard(k)
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        self.inner.delete_shard(replica, slab_id, shard_index)
+    }
+    fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
+        match self.inner.describe_slab(replica, slab_id)? {
+            Some(payload) => payload.encode(),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+struct TcpSlabClientTransport {
+    pool: Arc<DirectPeerPool>,
+    addrs: HashMap<ReplicaId, SocketAddr>,
+    timeout: Duration,
+}
+impl TcpSlabClientTransport {
+    fn peer(&self, replica: ReplicaId) -> Result<SocketAddr> {
+        self.addrs
+            .get(&replica)
+            .copied()
+            .ok_or_else(|| Error::NotFound)
+    }
+}
+impl ShardTransport for TcpSlabClientTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let addr = self.peer(replica)?;
+        self.pool.slab_client(addr, self.timeout)?.append_stripe(
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        )
+    }
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let addr = self.peer(replica)?;
+        self.pool.slab_client(addr, self.timeout)?.read_range(
+            replica,
+            slab_id,
+            shard_index,
+            offset,
+            len,
+        )
+    }
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let addr = self.peer(replica)?;
+        self.pool.slab_client(addr, self.timeout)?.repair_range(
+            replica,
+            slab_id,
+            shard_index,
+            offset,
+            data,
+        )
+    }
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        let addr = self.peer(replica)?;
+        self.pool
+            .slab_client(addr, self.timeout)?
+            .delete_shard(replica, slab_id, shard_index)
+    }
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        let addr = self.peer(replica)?;
+        let raw = self
+            .pool
+            .slab_client(addr, self.timeout)?
+            .describe_slab(replica, slab_id)?;
+        if raw.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(SlabDescribePayload::decode(&raw)?))
+        }
     }
 }
 
@@ -271,7 +402,6 @@ struct NodeFix {
     image: PathBuf,
     cfg_path: PathBuf,
     config: AgentConfig,
-    shards: PathBuf,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,8 +465,13 @@ fn prep_node(
         image,
         cfg_path,
         config,
-        shards,
     }
+}
+
+fn node_slab_dir(image: &Path) -> PathBuf {
+    let mut os = image.canonicalize().unwrap().into_os_string();
+    os.push(".slab");
+    PathBuf::from(os)
 }
 
 fn find_shard(root: &Path) -> Option<PathBuf> {
@@ -347,7 +482,7 @@ fn find_shard(root: &Path) -> Option<PathBuf> {
         for e in fs::read_dir(b.path()).ok()?.flatten() {
             if e.file_name()
                 .to_str()
-                .is_some_and(|n| n.ends_with(".shard") && !n.starts_with(".tmp-"))
+                .is_some_and(|n| n.ends_with(".slab") && !n.starts_with(".tmp-"))
             {
                 return Some(e.path());
             }
@@ -448,12 +583,25 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let oa = adm1.replication_status().unwrap().unwrap().committed_order;
     assert!(oa >= 1);
 
-    let seg = sid(0x2a);
-    let m = primary
-        .seal_segment_bytes(seg, &pat(192 * 1024, 0x73), Some(ErasureScheme::RS_2_1))
+    let slab_payload = pat(60 * 1024, 0x73);
+    let slab_ptr = primary.slab_fabric().put(&slab_payload).unwrap();
+    let slab_id = primary.slab_fabric().seal_active_slab().unwrap();
+    let stripes = primary.slab_fabric().directory().slab_stripes(slab_id);
+    assert_eq!(stripes.len(), 1);
+    let (s2_pos, s2_idx) = stripes[0]
+        .location
+        .shards
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| (ReplicaId(s.replica) == rid(2)).then_some((i, s.index)))
         .unwrap();
-    assert!(m.manifest_epoch == 1 && m.hot_local_released && m.shards.len() == 3);
-    flip_shard_byte(&find_shard(&ns[1].shards).unwrap(), 4096 + 17);
+    let node2_slab_path = LocalTransport::open(node_slab_dir(&ns[1].image))
+        .unwrap()
+        .shard_path(rid(2), slab_id, s2_idx);
+    flip_shard_byte(
+        &node2_slab_path,
+        stripes[0].shard_disk_offsets[s2_pos].unwrap() + 17,
+    );
     let h = adm1.trigger_reconcile().unwrap();
     assert!(
         (
@@ -468,11 +616,15 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         (ok.stripes_healthy, ok.stripes_degraded, ok.shards_repaired) == (1, 0, 0)
             && mk_adm(a[1]).trigger_reconcile().is_err()
     );
+    assert_eq!(
+        primary
+            .slab_fabric()
+            .get_extent_bypass_cache(&slab_ptr)
+            .unwrap()
+            .as_ref(),
+        slab_payload.as_slice()
+    );
 
-    let k0 = ShardKey {
-        segment: seg,
-        shard_index: 0,
-    };
     assert!(matches!(
         ReplicationClient::with_tls(
             rid(1),
@@ -482,7 +634,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
             &ag_k
         )
         .unwrap()
-        .head_shard(k0, false),
+        .read_fence(rf(gid(1), 1, 1, 1)),
         Err(Error::Unauthorized)
     ));
     assert!(
@@ -494,7 +646,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
             &rog_k
         )
         .unwrap()
-        .head_shard(k0, false)
+        .read_fence(rf(gid(1), 1, 1, 1))
         .is_err()
     );
     assert!(matches!(
@@ -539,15 +691,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
             .read(access, 0, &mut got)
             .unwrap();
         assert_eq!(got, exp);
-        let ss = ReplState::new(off.raw_store())
-            .list_stripe_manifests(None, 64)
-            .unwrap();
-        assert!(
-            ss.len() == 1
-                && ss[0].manifest_epoch == 2
-                && ss[0].state == StripeState::Sealed
-                && find_shard(&f.shards).is_some()
-        );
+        assert!(find_shard(&node_slab_dir(&f.image)).is_some());
     }
 }
 
@@ -630,64 +774,68 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
     // 2. Real TCP Tier 2 LRC(12,2,2) seal + exact k/l=6 local XOR repair + 3-shard degraded read.
     {
         let dir = tempfile::tempdir()?;
-        let store = Pool::create_image(dir.path().join("meta.img"), 64 << 20, Limits::default())?
-            .raw_store();
-        let rs = Arc::new(ReplState::new(store.clone()));
-        let (mut cs, mut ss, mut ts, mut map) = (vec![], vec![], vec![], BTreeMap::new());
+        let (mut cs, mut ss, mut ts, mut addrs) = (vec![], vec![], vec![], HashMap::new());
         for i in 1..=16u8 {
-            let l = Arc::new(LocalShardStore::open(
-                rid(i),
-                dir.path().join(format!("s-{i:02}")),
-                store.clone(),
-            )?);
-            let c = CountingShardStore::new(l);
-            let s = start_replication(ServerConfig::loopback(0, TOK), None, Some(c.clone()))?;
-            map.insert(
-                rid(i),
-                Arc::new(ReplicationClient::with_config(
-                    rid(i),
-                    ClientConfig::new(s.address(), TOK),
-                )?) as Arc<dyn ShardStore>,
-            );
+            let l = Arc::new(LocalTransport::open(dir.path().join(format!("s-{i:02}")))?);
+            let c = CountingSlabHandler::new(l);
+            let s = start_multiplex(
+                ServerConfig::loopback(0, TOK),
+                MultiplexServices::builder()
+                    .with_extension(
+                        &SlabRpcExtension::new(Arc::clone(&c) as Arc<dyn SlabRpcHandler>)
+                            .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
+                    )?
+                    .build(),
+            )?;
+            addrs.insert(rid(i), s.address());
             ts.push(make_target(i, 4));
             cs.push(c);
             ss.push(Some(s));
         }
-        let (seg, data) = (sid(0x55), pat(384 * 1024, 0x91));
-        let exclude = BTreeSet::new();
-        let req = SealRequest {
-            group: gid(5),
-            segment: seg,
-            scheme: ErasureScheme::LRC_12_2_2,
-            targets: &ts,
-            exclude_replicas: &exclude,
-            stores: &map,
-            manifests: rs.as_ref(),
-        }
-        .with_cluster_map(None);
-        let m =
-            SegmentSealer::new(store.clone(), dir.path().join("scr"))?.seal_bytes(&data, req)?;
-        let s0 = (m.shards[0].replica.0[15] - 1) as usize;
+        let transport = Arc::new(TcpSlabClientTransport {
+            pool: Arc::new(DirectPeerPool::new_plaintext_with_token(TOK)),
+            addrs,
+            timeout: Duration::from_secs(5),
+        });
+        let mut cfg = SlabConfig::new(ts);
+        cfg.fault_tolerance = 1;
+        cfg.cache_budget_bytes = 0;
+        cfg.placement_policy.store(Arc::new(PlacementPolicy {
+            preferred_labels: BTreeMap::from([("erasure_policy".into(), "lrc_12_2_2".into())]),
+            ..PlacementPolicy::default()
+        }));
+        let fabric = SlabFabric::new(cfg, transport)?;
+        // 12 incompressible 4 KiB chunks pack into 1 LRC(12,2,2) stripe (`shard_bytes == 4096`),
+        // so `ptrs[0]` lives wholly in Shard 0 and triggers exact k/l=6 local XOR repair.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<u8> = (0..(12 * 4096))
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (x >> 56) as u8
+            })
+            .collect();
+        let ptrs = fabric.put_aligned(&data, 4096)?;
+        let slab_id = fabric.seal_active_slab()?;
+        let stripes = fabric.directory().slab_stripes(slab_id);
+        assert_eq!(stripes.len(), 1);
+        let loc = &stripes[0].location;
+        let s0 = (loc.shards[0].replica[15] - 1) as usize;
         ss[s0].take().unwrap().shutdown()?;
         cs.iter().for_each(|c| c.reset());
-        let reader = ErasureReader::new(store, map);
-        let mut rep0 = Vec::new();
-        let rr = reader.read_shard_repaired(&m, 0, &mut rep0)?;
-        assert!(
-            rep0 == data[..32 * 1024]
-                && rr.degraded
-                && rr.local_lrc_repair
-                && rr.shards_read.len() == 6
-        );
+        let got0 = fabric.get_extent_bypass_cache(&ptrs[0])?;
+        assert_eq!(got0.as_ref(), &data[..4096]);
         assert_eq!(cs.iter().map(|c| c.reads()).sum::<usize>(), 6);
         for s in [6, 14] {
-            ss[(m.shards[s].replica.0[15] - 1) as usize]
-                .take()
-                .unwrap()
-                .shutdown()?;
+            let idx = (loc.shards[s].replica[15] - 1) as usize;
+            if let Some(srv) = ss[idx].take() {
+                srv.shutdown()?;
+            }
         }
-        let (rec, sr) = reader.read_segment_to_vec(&m)?;
-        assert!(rec == data && sr.degraded);
+        let mut recovered = Vec::with_capacity(data.len());
+        for p in &ptrs {
+            recovered.extend_from_slice(&fabric.get_extent_bypass_cache(p)?);
+        }
+        assert_eq!(recovered, data);
         for s in ss.into_iter().flatten() {
             s.shutdown()?;
         }
@@ -774,46 +922,12 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let primary = AgentNode::start(fixes[0].config.clone()).unwrap();
     let maddr = primary.metrics_addr().unwrap();
 
-    let seg_payload = pat(160 * 1024 + 23, 0x6d);
-    ObjectClient::with_config(ClientConfig::new(a[0], TOK), 1)
-        .unwrap()
-        .with_scope("user")
-        .unwrap()
-        .put_object_bytes(
-            DatasetId(10),
-            "auto.bin",
-            &seg_payload,
-            ObjectCondition::Missing,
-            &[],
-        )
-        .unwrap();
-    let rt1 = primary.pool_runtime().unwrap();
-    rt1.pool()
-        .raw_store()
-        .transaction(|tx| {
-            for (idx, chunk) in seg_payload.chunks(64 * 1024).enumerate() {
-                tx.put(format!("test/auto-seal-seg/{idx:02}").as_bytes(), chunk)?;
-            }
-            tx.append_bytes(&seg_payload).map(|_| ())
-        })
-        .unwrap();
-    while rt1.checkpoint(rt1.checkpoint_batch_limit()).unwrap() != 0 {}
-    drop(rt1);
-    let store1 = primary.raw_store().unwrap();
-    store1.seal_active_data_segments().unwrap();
-    let snap = store1.snapshot().unwrap();
-    let seg_ref = snap
-        .allocated_closed_segments(snap.generation() + 1)
-        .unwrap()[0];
-    let (seg_id, exp) = (
-        segment_id_for_ref(gid(1), seg_ref),
-        read_closed_segment_bytes(&snap, seg_ref).unwrap(),
-    );
-    drop(snap);
+    let exp = pat(60 * 1024, 0x6d);
+    let ptr = primary.slab_fabric().put(&exp).unwrap();
 
     let adm = AgentClient::with_config(ClientConfig::new(a[0], TOK)).unwrap();
     let sreq = |dry_run| SealSegmentRequest {
-        segment: Some(seg_id),
+        segment: None,
         scheme: None,
         dry_run,
     };
@@ -822,60 +936,57 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     assert_eq!(
         (
             s1.segments_sealed,
-            s1.bytes_sealed,
             adm.seal_segment(sreq(false)).unwrap().segments_sealed
         ),
-        (1, exp.len() as u64, 0)
+        (1, 0)
     );
+    assert!(s1.bytes_sealed > 0);
 
-    let mv1 = primary
-        .pool_runtime()
-        .unwrap()
-        .get_stripe_manifest(seg_id)
-        .unwrap()
-        .unwrap();
-    let vp = mv1
+    let slab_id = ptr.slab_id;
+    let stripes1 = primary.slab_fabric().directory().slab_stripes(slab_id);
+    assert_eq!(stripes1.len(), 1);
+    let vp = stripes1[0]
+        .location
         .shards
         .iter()
-        .find(|p| p.replica != rid(1))
+        .find(|p| ReplicaId(p.replica) != rid(1))
         .unwrap()
         .clone();
-    let (vkey, okey, obytes) = (
-        ShardKey {
-            segment: seg_id,
-            shard_index: vp.shard_index,
-        },
-        ShardKey {
-            segment: sid(0xfe),
-            shard_index: 0,
-        },
-        pat(64 * 1024, 0xaa),
-    );
+
+    // Write an unreferenced orphan slab file directly onto primary's LocalTransport.
+    let orphan_slab = SlabId(0xdead_beef_0000_0001);
+    let obytes = pat(64 * 1024, 0xaa);
+    let mut oloc = (*stripes1[0].location).clone();
+    oloc.slab_id = orphan_slab;
+    oloc.primary_replica = rid(1).0;
+    oloc.primary_node = "node-1".into();
+    oloc.shards.truncate(1);
+    oloc.shards[0].replica = rid(1).0;
+    oloc.shards[0].node = "node-1".into();
+    oloc.shards[0].index = 0;
+    let oseg_hdr =
+        SlabFabric::encode_segment_header(orphan_slab, 0, ErasureProfile::Single, 1, &oloc)
+            .unwrap();
+    let oframe = SlabFabric::encode_stripe_frame(&stripes1[0]).unwrap();
     primary
-        .local_shards()
-        .unwrap()
-        .put_shard(
-            ShardMeta {
-                key: okey,
-                len: obytes.len() as u64,
-                digest: ShardDigest::from_bytes(&obytes),
-                manifest_epoch: 1,
-            },
-            &mut std::io::Cursor::new(&obytes),
-        )
+        .local_transport()
+        .append_stripe(rid(1), orphan_slab, 0, &oseg_hdr, &oframe, &obytes)
         .unwrap();
-    let fidx = (vp.replica.0[15] - 2) as usize;
+
+    let fidx = (vp.replica[15] - 2) as usize;
+    let v_path = fols[fidx].as_ref().unwrap().local_transport().shard_path(
+        ReplicaId(vp.replica),
+        slab_id,
+        vp.index,
+    );
+    let o_path = primary.local_transport().shard_path(rid(1), orphan_slab, 0);
+    let o_bytes = fs::metadata(&o_path).unwrap().len();
+    let expected_reclaimed = u64::from(stripes1[0].header.shard_bytes) + o_bytes;
+
     fols[fidx].take().unwrap().shutdown().unwrap();
     assert_eq!(adm.trigger_reconcile().unwrap().shards_repaired, 1);
-    let mv2 = primary
-        .pool_runtime()
-        .unwrap()
-        .get_stripe_manifest(seg_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        mv2.manifest_epoch == 2 && mv2.shards[usize::from(vp.shard_index)].replica != vp.replica
-    );
+    let stripes2 = primary.slab_fabric().directory().slab_stripes(slab_id);
+    assert!(stripes2[0].location.shards[usize::from(vp.index)].replica != vp.replica);
     fols[fidx] = Some(AgentNode::start(fixes[fidx + 1].config.clone()).unwrap());
     assert!(
         http_get(maddr, "/metrics")
@@ -893,48 +1004,29 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         ),
         (1, 1)
     );
-    let vlocal = fols[fidx].as_ref().unwrap().local_shards().unwrap();
-    assert!(
-        matches!(vlocal.head_shard(vkey, false), Err(Error::NotFound))
-            && matches!(
-                primary.local_shards().unwrap().head_shard(okey, false),
-                Err(Error::NotFound)
-            )
-    );
-
-    let tcp_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = (0..4)
-        .map(|i| {
-            let mut c = ClientConfig::new(a[i], TOK);
-            c.timeout = Duration::from_secs(3);
-            (
-                rid((i + 1) as u8),
-                Arc::new(ReplicationClient::with_config(rid((i + 1) as u8), c).unwrap())
-                    as Arc<dyn ShardStore>,
-            )
-        })
-        .collect();
+    assert!(!v_path.exists() && !o_path.exists());
     assert_eq!(
-        ErasureReader::new(store1.clone(), tcp_stores)
-            .read_segment_to_vec(&mv2)
+        primary
+            .slab_fabric()
+            .get_extent_bypass_cache(&ptr)
             .unwrap()
-            .0,
-        exp
+            .as_ref(),
+        exp.as_slice()
     );
 
     let prom = http_get(maddr, "/metrics").unwrap().1;
     for s in [
         "gamja_ec_auto_sealed_segments_total 1".into(),
-        format!("gamja_ec_auto_sealed_bytes_total {}", exp.len()),
+        format!("gamja_ec_auto_sealed_bytes_total {}", s1.bytes_sealed),
         "gamja_ec_orphan_pending_deletes 0".into(),
         "gamja_ec_orphan_deleted_total 2".into(),
         format!(
             "gamja_ec_orphan_reclaimed_bytes_total {}",
-            mv1.shard_bytes + obytes.len() as u64
+            expected_reclaimed
         ),
     ] {
         assert!(prom.contains(&s), "missing {s}");
     }
-    drop(store1);
     primary.shutdown().unwrap();
     for n in fols.into_iter().flatten() {
         n.shutdown().unwrap();

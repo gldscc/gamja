@@ -26,7 +26,7 @@ use contracts::{
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
-    replication::{ReplicaGroupId, ReplicaId, SegmentId},
+    replication::{ReplicaGroupId, ReplicaId},
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -64,9 +64,6 @@ pub(crate) fn rid(n: u8) -> ReplicaId {
 }
 pub(crate) fn gid(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
-}
-pub(crate) fn sid(n: u8) -> SegmentId {
-    SegmentId(id16(n))
 }
 
 pub(crate) fn base_cfg(image: &Path, token: &str, metrics: bool) -> AgentConfig {
