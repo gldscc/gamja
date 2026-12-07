@@ -41,18 +41,11 @@ spec:
             - {name: config, mountPath: /etc/gamja, readOnly: true}
             {{- if eq .Values.storage.volumeMode "Filesystem" }}
             - {name: data, mountPath: /var/lib/gamja/data, readOnly: true}
-            {{- else if include "gamja.useApprovalPvc" . }}
-            - {name: approval, mountPath: /var/lib/gamja/approval, readOnly: true}
             {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "gamja.claim" . }}
-        {{- if include "gamja.useApprovalPvc" . }}
-        - name: approval
-          persistentVolumeClaim:
-            claimName: {{ include "gamja.approvalClaim" . }}
-        {{- end }}
         {{- include "gamja.memberClaims" . | trim | nindent 8 }}
         - name: config
           configMap:

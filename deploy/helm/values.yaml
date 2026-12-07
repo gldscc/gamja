@@ -57,24 +57,19 @@ csi:
   enabled: false
 
 # Cluster connectivity:
-# - mode: "cluster" -> connects to deploy/controller (`:7443` mTLS + auto-enroll PKI)
+# - mode: "cluster" -> connects to deploy/controller (`:7443` mTLS + zero-touch K8s SA JWT enrollment)
 # - mode: "direct"  -> single-node bypass directly to `<fullname>-agent:7000` via static mTLS Secret
 connection:
   mode: cluster
   controllerSeeds:
     - https://gamja-controller.gamja-control.svc.cluster.local:7443
-  # Optional Secret names holding one-time GAMJA_JOIN_TOKEN (key: join-token) for initial enrollment.
-  joinTokenSecrets:
-    agent: ""
-    console: ""
-    autopilot: ""
-    gwS3: ""
-    gwNfs: ""
-    gwRegistry: ""
-    gwWebdav: ""
-    gwTable: ""
-    gwSqs: ""
-    idVault: ""
+  # Controller Root CA SHA-256 pin (64 lowercase hex digits) for anti-MITM TLS verification
+  # during zero-touch Kubernetes ServiceAccount enrollment (`POST /v1/ctrl/enroll-k8s`).
+  controllerCaPin: ""
+  # Projected ServiceAccount token settings mounted read-only in `mode: cluster`.
+  k8sEnroll:
+    audience: gamja-enroll
+    expirationSeconds: 600
   # Required in `mode: direct`: existing Secret holding static ca.crt, tls.crt, tls.key.
   directTlsSecret: ""
 
@@ -123,7 +118,7 @@ agent:
     maxUnavailable: null
     unhealthyPodEvictionPolicy: ""
 
-# Retained storage claims for `gamja-agent` (raw Block + Filesystem approval PVC, or Filesystem image).
+# Retained storage claims for `gamja-agent` (self-contained raw Block PVC, or Filesystem image).
 storage:
   existingClaim: ""
   volumeMode: Block
@@ -135,10 +130,6 @@ storage:
   capacity: 100Gi
   accessMode: ReadWriteOncePod
   storageClass: null # null: cluster default; "": no dynamic provisioner
-  approvalSize: 1Gi
-  approvalStorageClass: null # null: cluster default; "": no dynamic provisioner
-  existingApprovalClaim: ""
-  legacyApprovalPvc: false
 
 # Shared authentication / OIDC / proxy trust settings consumed by Console & HTTP gateways.
 auth:
@@ -503,6 +494,7 @@ idVault:
   maxConnections: 64
   maxBlockingWorkers: 16
   drainTimeoutSeconds: 30
+  externalEgressCIDRs: [] # Optional IP CIDRs for external HTTPS/SMTP egress (443/587/465: SmtpTls, HttpWebhook, external OIDC JWKS).
   unsealKeySecret:
     name: ""
     key: ""
@@ -551,7 +543,7 @@ topologySpreadConstraints: []
 tolerations: []
 
 # 2-Zone NetworkPolicy:
-# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav; nfsCIDRs -> gw-nfs)
+# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / id-vault; nfsCIDRs -> gw-nfs)
 # - Zone 2 (gamja-agent:7000 ONLY from internal gateways/console/CSI/controller — NEVER from external ingress)
 networkPolicy:
   enabled: false
@@ -564,7 +556,7 @@ networkPolicy:
   metricsPodSelector: null
   internalPeers: [] # Additional NetworkPolicyPeer entries allowed to reach gamja-agent:7000 (e.g. controller/CSI ns)
 
-# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, optional gw-webdav).
+# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, id-vault).
 # Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
 ingress:
   enabled: false
@@ -576,6 +568,7 @@ ingress:
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
+  idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""
 
 # One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).

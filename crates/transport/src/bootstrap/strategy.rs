@@ -1,8 +1,9 @@
 //! Mode-specific bootstrap strategies (`DirectAgentStrategy` and `ClusterStrategy`).
 
 use super::{
-    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, PkiMaterial, TlsReloadCallback,
-    agents_to_endpoints_with_groups, parse_direct_agent_endpoint, pki_files::load_existing_pki,
+    ActiveBootstrapMode, BootstrapHandle, BootstrapMode, DEFAULT_K8S_SA_TOKEN_FILE,
+    ENV_K8S_SA_TOKEN_FILE, PkiMaterial, TlsReloadCallback, agents_to_endpoints_with_groups,
+    config::resolve_ca_pin_with, parse_direct_agent_endpoint, pki_files::load_existing_pki,
     renew_and_reload, resolve_first_addr, sleep_interruptible, write_pki_files_atomic,
 };
 use crate::{
@@ -11,12 +12,12 @@ use crate::{
 };
 use constant_time_eq::constant_time_eq_32;
 use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
-use model::{Error, Result};
+use model::{Error, Result, env, fs::read_text};
 use parking_lot::RwLock;
 use pki::{JoinToken, cert_pem_sha256_pin, now_secs};
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,9 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
+
+/// Maximum bounded byte length accepted when reading a projected K8s ServiceAccount JWT file.
+const MAX_K8S_SA_TOKEN_BYTES: usize = 16 * 1024;
 
 /// Strategy interface implemented by each concrete [`BootstrapMode`].
 pub(super) trait BootstrapStrategy {
@@ -43,6 +47,8 @@ pub(super) struct DirectAgentStrategy {
 pub(super) struct ClusterStrategy {
     controller_seeds: Vec<String>,
     join_token: Option<Zeroizing<String>>,
+    k8s_sa_token_file: Option<PathBuf>,
+    ca_sha256_pin: Option<[u8; 32]>,
     pki_dir: PathBuf,
     node_id: String,
     dns_names: Vec<String>,
@@ -80,6 +86,33 @@ pub(super) fn execute_mode(
         } => ClusterStrategy {
             controller_seeds,
             join_token,
+            k8s_sa_token_file: None,
+            ca_sha256_pin: None,
+            pki_dir,
+            node_id,
+            dns_names,
+            ip_addrs,
+            renew_before_secs,
+            discover_wait_ms,
+            background_poll_interval,
+        }
+        .execute(on_tls_reload),
+        BootstrapMode::ClusterK8s {
+            controller_seeds,
+            k8s_sa_token_file,
+            ca_sha256_pin,
+            pki_dir,
+            node_id,
+            dns_names,
+            ip_addrs,
+            renew_before_secs,
+            discover_wait_ms,
+            background_poll_interval,
+        } => ClusterStrategy {
+            controller_seeds,
+            join_token: None,
+            k8s_sa_token_file: Some(k8s_sa_token_file),
+            ca_sha256_pin: Some(ca_sha256_pin),
             pki_dir,
             node_id,
             dns_names,
@@ -197,9 +230,19 @@ impl ClusterStrategy {
         if let Some(existing) = load_existing_pki(&self.pki_dir)? {
             return Ok(existing);
         }
-        let raw_token = self.join_token.as_ref().ok_or(Error::InvalidArgument(
-            "missing persisted PKI files in GAMJA_PKI_DIR and no GAMJA_JOIN_TOKEN provided".into(),
-        ))?;
+        if let Some(raw_token) = self.join_token.as_ref() {
+            return self.enroll_with_join_token(raw_token);
+        }
+        if let Some(token_path) = self.resolve_k8s_sa_token_file()? {
+            return self.enroll_with_k8s_sa_token(&token_path);
+        }
+        Err(Error::InvalidArgument(
+            "missing persisted PKI files in GAMJA_PKI_DIR and neither K8s SA token nor GAMJA_JOIN_TOKEN provided"
+                .into(),
+        ))
+    }
+
+    fn enroll_with_join_token(&self, raw_token: &str) -> Result<PkiMaterial> {
         let parsed = JoinToken::parse(raw_token)?;
         let (reply, keypair) = ControllerClient::enroll_with_token(
             &self.controller_seeds,
@@ -213,6 +256,62 @@ impl ClusterStrategy {
         if !constant_time_eq_32(&returned_pin, &parsed.ca_sha256_pin) {
             return Err(Error::Unauthorized);
         }
+        self.persist_enrolled_pki(reply, keypair)
+    }
+
+    fn enroll_with_k8s_sa_token(&self, token_path: &Path) -> Result<PkiMaterial> {
+        let ca_pin = match self.ca_sha256_pin {
+            Some(pin) => pin,
+            None => resolve_ca_pin_with(&self.pki_dir, &|k| std::env::var(k).ok())?.ok_or(
+                Error::InvalidArgument(
+                    "K8s SA enrollment requires GAMJA_CA_SHA256_PIN, GAMJA_CA_CERT_FILE, or ca.crt in GAMJA_PKI_DIR"
+                        .into(),
+                ),
+            )?,
+        };
+        let jwt = Zeroizing::new(read_text(token_path, MAX_K8S_SA_TOKEN_BYTES)?);
+        let (reply, keypair) = ControllerClient::enroll_with_k8s_sa(
+            &self.controller_seeds,
+            ca_pin,
+            jwt.trim(),
+            &self.node_id,
+            self.dns_names.clone(),
+            self.ip_addrs.clone(),
+        )?;
+        self.persist_enrolled_pki(reply, keypair)
+    }
+
+    fn resolve_k8s_sa_token_file(&self) -> Result<Option<PathBuf>> {
+        if let Some(path) = &self.k8s_sa_token_file {
+            if !path.is_absolute() {
+                return Err(Error::InvalidArgument(
+                    "k8s_sa_token_file must be an absolute path".into(),
+                ));
+            }
+            return Ok(Some(path.clone()));
+        }
+        if let Some(raw) = std::env::var(ENV_K8S_SA_TOKEN_FILE)
+            .ok()
+            .or_else(|| std::env::var(env::K8S_ENROLL_TOKEN_FILE).ok())
+            .filter(|v| !v.trim().is_empty())
+        {
+            let path = PathBuf::from(raw.trim());
+            if !path.is_absolute() {
+                return Err(Error::InvalidArgument(
+                    "GAMJA_K8S_SA_TOKEN_FILE must be an absolute path".into(),
+                ));
+            }
+            return Ok(Some(path));
+        }
+        let default_path = Path::new(DEFAULT_K8S_SA_TOKEN_FILE);
+        Ok(default_path.is_file().then(|| default_path.to_path_buf()))
+    }
+
+    fn persist_enrolled_pki(
+        &self,
+        reply: contracts::controller::EnrollReply,
+        keypair: pki::GeneratedKeypair,
+    ) -> Result<PkiMaterial> {
         write_pki_files_atomic(
             &self.pki_dir,
             reply.ca_cert_pem.as_bytes(),

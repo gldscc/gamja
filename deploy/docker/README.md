@@ -116,12 +116,20 @@ docker compose --env-file .env --profile webdav up -d gamja-gw-webdav
 docker compose --env-file .env --profile table up -d gamja-gw-table
 ```
 
-`gamja-proxy` forwards requests carrying `X-Amz-Target` or matching `/v1/tables/*` to `gamja-gw-table:8000` over HTTPS on `:443`.
+`gamja-proxy` forwards requests carrying `X-Amz-Target: DynamoDB_*` or `GamjaVector_*` to `gamja-gw-table:8000` over HTTPS on `:443`.
 
-### 4.5 Start All Profiles Together
+### 4.5 IdP + Vault KMS/Secrets/STS (`--profile id-vault`)
 
 ```sh
-docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table up -d
+docker compose --env-file .env --profile id-vault up -d gamja-id
+```
+
+`gamja-proxy` forwards `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-id:8084` before `@table_target`.
+
+### 4.6 Start All Profiles Together
+
+```sh
+docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile id-vault up -d
 ```
 
 ## 5. Console Login and S3 Client Access
@@ -137,7 +145,7 @@ curl --cacert ./local-ca.crt https://localhost/console/
 ```
 
 - Trust `./local-ca.crt` in your browser and open `https://localhost/console/`. The recovery username is `admin` and the password is in `secrets/admin-password`.
-- Configure S3 clients with `AWS_CA_BUNDLE=./local-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) match before `/console/*`, `/v2/*`, `/dav/*`, and `/v1/tables/*` and route to `gamja-gw-s3:9000`.
+- Configure S3 clients with `AWS_CA_BUNDLE=./local-ca.crt` and path-style endpoint `https://localhost`. Signed S3 requests (`Authorization: ...s3/aws4_request` or presigned queries) match before `/console/*`, `/v2/*`, `/dav/*`, and `gamja-id` / `gamja-gw-table` routes and route to `gamja-gw-s3:9000`.
 - Cluster admin actions in Console (join tokens, node cordon/drain, online GC, replication step-down/promote) are gated by Pure Role-Only IAM (`Authorizer`), `Origin`/CSRF checks, 60-second HMAC 2-step Preview/Confirm, and the controller's BLAKE3 hash-chained audit log.
 - Declarative IAM namespaces, managed policies, and External-IdP variable-templated roles are managed via `gamja authz apply -f authz.yaml` and traced with `gamja authz explain`.
 

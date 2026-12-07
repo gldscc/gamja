@@ -131,6 +131,21 @@ impl BootstrapSettings {
                 agent_token: None,
                 agent_token_file: None,
             },
+            BootstrapMode::ClusterK8s {
+                controller_seeds,
+                pki_dir,
+                node_id,
+                ..
+            } => Self {
+                controller_seeds,
+                join_token: None,
+                pki_dir: Some(pki_dir),
+                node_id: Some(node_id),
+                agent_addr: None,
+                tls_dir: None,
+                agent_token: None,
+                agent_token_file: None,
+            },
             BootstrapMode::DirectAgent {
                 agent_addr,
                 tls_dir,
@@ -208,7 +223,9 @@ mod tests {
                 assert_eq!(pki_dir, &PathBuf::from(DEFAULT_PKI_DIR));
                 assert_eq!(node_id, "gamja-gw-s3");
             }
-            BootstrapMode::DirectAgent { .. } => panic!("expected cluster mode"),
+            BootstrapMode::DirectAgent { .. } | BootstrapMode::ClusterK8s { .. } => {
+                panic!("expected cluster mode")
+            }
         }
         let roundtrip = BootstrapSettings::from_bootstrap_config(cfg);
         assert_eq!(roundtrip.node_id.as_deref(), Some("gamja-gw-s3"));

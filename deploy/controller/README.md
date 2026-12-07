@@ -21,6 +21,21 @@ helm upgrade --install gamja-controller oci://ghcr.io/gldscc/charts/gamja-contro
 - Single-node mode (`replicas: 1`) auto-generates its Root CA and controller certificate on first startup.
 - Three-node mode (`replicas: 3`) requires initializing the ensemble PKI once with `gamja-controller init` and placing the generated `/var/lib/gamja/controller/pki` files into each replica's PVC before starting.
 
+## Zero-Touch Kubernetes SA Auto-Enrollment (`k8sEnroll`)
+
+Enable `k8sEnroll.enabled: true` so `deploy/helm` Pods enroll automatically via `POST /v1/ctrl/enroll-k8s` using read-only projected `serviceAccountToken`s (`audience: gamja-enroll`, `expirationSeconds: 600`) without manual `GAMJA_JOIN_TOKEN` Secrets:
+
+```yaml
+k8sEnroll:
+  enabled: true
+  namespace: storage
+  fullnamePrefix: gamja
+  audience: gamja-enroll
+  issuers:
+    - https://kubernetes.default.svc.cluster.local
+  jwksConfigMap: k8s-oidc-jwks
+```
+
 ## Production HA & Prometheus Operator Observability
 
 Both HA disruption/placement controls and Prometheus Operator scraping are **opt-in (`enabled: false` by default)** so single-node clusters and clusters without Prometheus Operator CRDs stay compatible:

@@ -27,6 +27,19 @@ storage:
   storageClass: null # null: cluster default; "": no dynamic provisioner
   accessMode: ReadWriteOnce
 
+# Zero-touch Kubernetes Projected ServiceAccount JWT Auto-Enrollment (`POST /v1/ctrl/enroll-k8s`).
+k8sEnroll:
+  enabled: false
+  namespace: storage
+  fullnamePrefix: gamja
+  audience: gamja-enroll
+  issuers:
+    - https://kubernetes.default.svc.cluster.local
+  jwksUrl: ""
+  jwksConfigMap: ""
+  jwksKey: jwks.json
+  jwksEgressCIDRs: [] # Optional IP CIDRs for external HTTPS JWKS fetches over TCP 443.
+
 # Each entry allows matching Pods (e.g. agents, gateways, console, CSI) to reach :7443 mTLS.
 # Must list at least one explicit client selector when networkPolicy.enabled is true.
 networkPolicy:

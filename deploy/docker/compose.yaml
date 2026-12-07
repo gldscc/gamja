@@ -241,7 +241,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Optional Protocol Gateways (`--profile nfs|registry|webdav|table`)
+  # Optional Protocol Gateways & IdP/Vault (`--profile nfs|registry|webdav|table|sqs|id-vault`)
   # ---------------------------------------------------------------------------
   gamja-gw-nfs:
     <<: *security
@@ -454,7 +454,7 @@ services:
       GAMJA_NODE_ID: ${GAMJA_ID_VAULT_NODE_ID:-gamja-id-vault-1}
       GAMJA_ID_VAULT_BIND: 0.0.0.0:8084
       GAMJA_METRICS_BIND: 0.0.0.0:9090
-      GAMJA_ID_VAULT_ISSUER: ${GAMJA_ID_VAULT_ISSUER:-https://localhost/idp}
+      GAMJA_ID_VAULT_ISSUER: ${GAMJA_ID_VAULT_ISSUER:-https://localhost}
       GAMJA_ID_VAULT_REGION: ${GAMJA_ID_VAULT_REGION:-us-east-1}
       GAMJA_ID_VAULT_MAX_CONNECTIONS: ${GAMJA_ID_VAULT_MAX_CONNECTIONS:-64}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}

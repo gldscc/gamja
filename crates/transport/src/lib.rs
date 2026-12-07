@@ -18,8 +18,8 @@ mod wire;
 
 pub use bootstrap::{
     ActiveBootstrapMode, BootstrapConfig, BootstrapHandle, BootstrapMode, BootstrapSettings,
-    DEFAULT_PKI_DIR, PinnedCaVerifier, PkiMaterial, TlsReloadCallback, agents_to_endpoints,
-    bootstrap, pinned_tls_client_config, write_pki_files_atomic,
+    DEFAULT_K8S_SA_TOKEN_FILE, DEFAULT_PKI_DIR, PinnedCaVerifier, PkiMaterial, TlsReloadCallback,
+    agents_to_endpoints, bootstrap, pinned_tls_client_config, write_pki_files_atomic,
 };
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,

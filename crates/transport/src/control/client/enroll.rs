@@ -6,12 +6,15 @@ use super::{
     rpc::{build_mtls_http_client, normalize_seeds},
 };
 use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
-use contracts::controller::{EnrollReply, EnrollRequest, RenewReply, RenewRequest};
+use constant_time_eq::constant_time_eq_32;
+use contracts::controller::{
+    EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
+};
 use model::{Error, Result};
 use parking_lot::RwLock;
 use pki::{
-    GeneratedKeypair, JoinToken, enroll_pop_message, generate_keypair_and_pop, peer_principal,
-    renew_pop_message,
+    GeneratedKeypair, JoinToken, cert_pem_sha256_pin, enroll_k8s_pop_message, enroll_pop_message,
+    generate_keypair_and_pop, peer_principal, renew_pop_message,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -62,6 +65,67 @@ impl ControllerClient {
         )?;
         let reply: EnrollReply = serde_json::from_slice(&reply)
             .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
+        Ok((reply, keypair))
+    }
+
+    /// Zero-touch Kubernetes first-boot enrollment over pinned-CA TLS (`POST /v1/ctrl/enroll-k8s`).
+    ///
+    /// Generates an ECDSA P-256 keypair locally (private key never leaves this node), signs the
+    /// enrollment Proof-of-Possession over the projected ServiceAccount JWT via
+    /// [`pki::enroll_k8s_pop_message`], and validates the controller certificate chain strictly
+    /// against `ca_sha256_pin` using [`crate::bootstrap::PinnedCaVerifier`].
+    pub fn enroll_with_k8s_sa(
+        seeds: &[String],
+        ca_sha256_pin: [u8; 32],
+        jwt: &str,
+        node_id: &str,
+        dns_names: Vec<String>,
+        ip_addrs: Vec<String>,
+    ) -> Result<(EnrollReply, GeneratedKeypair)> {
+        if ca_sha256_pin == [0; 32] {
+            return Err(Error::InvalidArgument(
+                "controller CA SHA-256 pin must be nonzero".into(),
+            ));
+        }
+        let jwt = jwt.trim();
+        if jwt.is_empty() {
+            return Err(Error::InvalidArgument(
+                "Kubernetes ServiceAccount JWT must be non-empty".into(),
+            ));
+        }
+        let seeds = normalize_seeds(seeds)?;
+        let keypair = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(jwt, pk))?;
+        let req = EnrollK8sRequest {
+            jwt: jwt.to_owned(),
+            node_id: node_id.to_owned(),
+            dns_names,
+            ip_addrs,
+            pubkey_sec1: keypair.pubkey_sec1.clone(),
+            pop_signature: keypair.pop_signature.clone(),
+        };
+        req.validate()?;
+        let body = serde_json::to_vec(&req).map_err(Error::backend)?;
+
+        let reply = deliver(
+            seeds,
+            Replay::Idempotent,
+            |origin| {
+                pinned_https_post_json(
+                    origin,
+                    "/v1/ctrl/enroll-k8s",
+                    ca_sha256_pin,
+                    &body,
+                    DEFAULT_CTRL_TIMEOUT,
+                )
+            },
+            |_| {},
+        )?;
+        let reply: EnrollReply = serde_json::from_slice(&reply)
+            .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
+        let returned_pin = cert_pem_sha256_pin(reply.ca_cert_pem.as_bytes())?;
+        if !constant_time_eq_32(&returned_pin, &ca_sha256_pin) {
+            return Err(Error::Unauthorized);
+        }
         Ok((reply, keypair))
     }
 

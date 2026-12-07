@@ -24,6 +24,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- if eq .Values.connection.mode "cluster" }}
+      serviceAccountName: {{ $fullname }}-agent
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ int .Values.agent.terminationGracePeriodSeconds }}
       securityContext:
@@ -72,14 +75,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.agent }}
-            - name: GAMJA_JOIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.connection.joinTokenSecrets.agent | quote }}
-                  key: join-token
-                  optional: true
-            {{- end }}
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- range .Values.agent.extraEnv }}
             - name: {{ .name }}
               value: {{ .value | quote }}
@@ -119,12 +115,10 @@ spec:
               mountPath: /run/gamja/pki
             - name: tmp
               mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
             {{- if eq .Values.storage.volumeMode "Filesystem" }}
             - name: data
               mountPath: /var/lib/gamja/data
-            {{- else if include "gamja.useApprovalPvc" . }}
-            - name: approval
-              mountPath: /var/lib/gamja/approval
             {{- end }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
@@ -144,15 +138,11 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
         {{- if or .Values.storage.existingClaim (eq .Values.storage.claimMode "standalone") }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "gamja.claim" . }}
-        {{- end }}
-        {{- if and (include "gamja.useApprovalPvc" .) (or .Values.storage.existingApprovalClaim (eq .Values.storage.claimMode "standalone") (eq (int .Values.agent.replicaCount) 1)) }}
-        - name: approval
-          persistentVolumeClaim:
-            claimName: {{ include "gamja.approvalClaim" . }}
         {{- end }}
         {{- include "gamja.memberClaims" . | trim | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
@@ -174,18 +164,5 @@ spec:
         resources:
           requests:
             storage: {{ .Values.storage.capacity | quote }}
-    {{- if and (include "gamja.useApprovalPvc" .) (gt (int .Values.agent.replicaCount) 1) (empty .Values.storage.existingApprovalClaim) }}
-    - metadata:
-        name: approval
-      spec:
-        volumeMode: Filesystem
-        accessModes: [{{ .Values.storage.accessMode }}]
-        {{- if ne .Values.storage.approvalStorageClass nil }}
-        storageClassName: {{ .Values.storage.approvalStorageClass | quote }}
-        {{- end }}
-        resources:
-          requests:
-            storage: {{ .Values.storage.approvalSize | quote }}
-    {{- end }}
   {{- end }}
 {{- end }}

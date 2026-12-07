@@ -60,20 +60,13 @@
           "maxItems": 7,
           "items": { "type": "string", "pattern": "^https://[^ ]+$" }
         },
-        "joinTokenSecrets": {
+        "controllerCaPin": { "type": "string", "pattern": "^$|^[0-9a-f]{64}$" },
+        "k8sEnroll": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "agent": { "type": "string" },
-            "console": { "type": "string" },
-            "autopilot": { "type": "string" },
-            "gwS3": { "type": "string" },
-            "gwNfs": { "type": "string" },
-            "gwRegistry": { "type": "string" },
-            "gwWebdav": { "type": "string" },
-            "gwTable": { "type": "string" },
-            "gwSqs": { "type": "string" },
-            "idVault": { "type": "string" }
+            "audience": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "expirationSeconds": { "type": "integer", "minimum": 600, "maximum": 3600 }
           }
         },
         "directTlsSecret": { "type": "string" }
@@ -153,11 +146,7 @@
         "claimMode": { "enum": ["standalone", "template"] },
         "capacity": { "type": "string", "minLength": 1 },
         "accessMode": { "enum": ["ReadWriteOncePod", "ReadWriteOnce"] },
-        "storageClass": { "type": ["string", "null"] },
-        "approvalSize": { "type": "string", "minLength": 1 },
-        "approvalStorageClass": { "type": ["string", "null"] },
-        "existingApprovalClaim": { "type": "string", "maxLength": 253 },
-        "legacyApprovalPvc": { "type": "boolean" }
+        "storageClass": { "type": ["string", "null"] }
       }
     },
     "auth": {
@@ -464,6 +453,7 @@
         "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
         "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "externalEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "unsealKeySecret": { "$ref": "#/definitions/secretKeyRef" },
         "resources": { "type": "object" },
         "affinity": { "type": "object" },
@@ -526,6 +516,7 @@
         "webdavHost": { "type": "string" },
         "tableHost": { "type": "string" },
         "sqsHost": { "type": "string" },
+        "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" }
       }
     },
