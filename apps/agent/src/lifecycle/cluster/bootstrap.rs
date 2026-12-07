@@ -11,7 +11,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::replication::{AuthorityTerm, AutoSealStats};
 use model::Result;
 use parking_lot::Mutex;
-use pool::approval::Runtime;
+use pool::MicroStoreRouter;
 use replication::{
     CatchupLog, Clock, OrphanShardGc, OrphanShardGcConfig, QuorumConfig, QuorumCoordinator,
     QuorumPeer, ReplMeta, ReplState, ReplicaApplier, SelfHealer, SlabFabric, SystemClock,
@@ -49,7 +49,7 @@ fn resolve_initial_role(
     config: &ReplicationConfig,
     existing_meta: Option<ReplMeta>,
     peers: &[PeerEndpoint],
-    runtime: &Runtime,
+    microstore_router: &MicroStoreRouter,
     state: &ReplState,
 ) -> Result<ReplicationRole> {
     let mut live_role = config.role;
@@ -89,7 +89,7 @@ fn resolve_initial_role(
             config.replica_id,
             AuthorityTerm(config.term),
         )?;
-        runtime.set_follower_mode();
+        microstore_router.set_all_follower_mode();
     }
     Ok(live_role)
 }
@@ -97,7 +97,7 @@ fn resolve_initial_role(
 fn init_primary_coordinator(
     config: &ReplicationConfig,
     peers: &[PeerEndpoint],
-    runtime: &Arc<Runtime>,
+    microstore_router: &MicroStoreRouter,
     state: &Arc<ReplState>,
     applier: &Arc<ReplicaApplier>,
 ) -> Result<Arc<QuorumCoordinator>> {
@@ -121,7 +121,7 @@ fn init_primary_coordinator(
         applier.replicated_log().clone(),
     )?;
     applier.attach_coordinator(&coord);
-    runtime.attach_quorum(coord.clone())?;
+    microstore_router.attach_quorum_all(&coord)?;
     Ok(coord)
 }
 
@@ -177,7 +177,7 @@ impl ReplicationCluster {
             node_id,
             config,
             ec,
-            owner,
+            microstore_router,
             tls,
             bearer,
             heartbeat_wake,
@@ -185,8 +185,11 @@ impl ReplicationCluster {
             slab_fabric,
             local_shards,
         } = params;
-        let runtime = owner.runtime().clone();
-        let store = owner.raw_store();
+        microstore_router.project_secondary_tails()?;
+        microstore_router.install_shard_replication_router();
+        let primary_shard = microstore_router.primary_shard();
+        let runtime = primary_shard.owner.runtime().clone();
+        let store = primary_shard.store.clone();
 
         let state = Arc::new(ReplState::new(store.clone()));
         let catchup = Arc::new(CatchupLog::open(
@@ -197,7 +200,8 @@ impl ReplicationCluster {
 
         let existing_meta = state.load_meta()?;
         let peers = connect_peers(config, tls, bearer)?;
-        let live_role = resolve_initial_role(config, existing_meta, &peers, &runtime, &state)?;
+        let live_role =
+            resolve_initial_role(config, existing_meta, &peers, &microstore_router, &state)?;
 
         let applier = Arc::new(ReplicaApplier::new(
             config.group_id,
@@ -209,7 +213,11 @@ impl ReplicationCluster {
 
         let coordinator = if live_role == ReplicationRole::Primary {
             Some(init_primary_coordinator(
-                config, &peers, &runtime, &state, &applier,
+                config,
+                &peers,
+                &microstore_router,
+                &state,
+                &applier,
             )?)
         } else {
             None
@@ -230,6 +238,7 @@ impl ReplicationCluster {
                 node_id: node_id.to_owned(),
             },
             engines: ReplicationEngines {
+                microstore_router,
                 runtime,
                 clock: repair.clock,
                 slab_fabric,

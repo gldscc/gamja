@@ -1,4 +1,3 @@
-use crate::PoolStorageAccess;
 pub use contracts::ops::{IlmAction, IlmRule};
 use model::Result;
 use serde::{Deserialize, Serialize};
@@ -81,15 +80,15 @@ impl IlmEvaluator {
         plan
     }
 
-    /// Evaluate lifecycle rules through a [`PoolStorageAccess`] port, skipping background
-    /// lifecycle planning while the underlying pool storage is fenced or draining.
-    pub fn evaluate_for_storage(
-        storage: &dyn PoolStorageAccess,
+    /// Evaluate lifecycle rules against a shard's `volume::Store`, skipping background
+    /// lifecycle planning while the underlying shard store is fenced or draining.
+    pub fn evaluate_for_store(
+        store: &volume::Store,
         rules: &[IlmRule],
         objects: &[IlmObject],
         now_ms: u64,
     ) -> Result<IlmPlan> {
-        if storage.is_fenced() || storage.is_draining() {
+        if store.is_fenced() || store.is_draining() {
             return Ok(IlmPlan::default());
         }
         Ok(Self::evaluate(rules, objects, now_ms))

@@ -1,5 +1,5 @@
 //! `P2` 60-second `_gamja_ops` rollup aggregator/downsampler (`b"\x82ops/{1m,5m,1h}/..."`)
-//! backed by [`PoolStorageAccess`] with non-blocking fallback to [`TelemetryRingBuffer`].
+//! backed by a shard's `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
 #![forbid(unsafe_code)]
 
 mod storage;
@@ -12,7 +12,7 @@ pub use types::{
     TelemetrySample, decode_rollup_key, encode_rollup_key,
 };
 
-use crate::{IntoPoolStorageAccess, PoolStorageAccess, telemetry_ring::TelemetryRingBuffer};
+use crate::telemetry_ring::TelemetryRingBuffer;
 use model::{Result, io};
 use parking_lot::Mutex;
 use std::{
@@ -21,26 +21,36 @@ use std::{
 };
 use types::MAX_PENDING_BUCKETS;
 
-/// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler decoupled behind
-/// [`PoolStorageAccess`] (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
+/// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler backed by a shard's `volume::Store`
+/// (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
 pub struct TelemetryRollupStore {
-    pub(super) storage: Arc<dyn PoolStorageAccess>,
+    pub(super) store: Arc<volume::Store>,
     pub(super) ring: Arc<TelemetryRingBuffer>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
     pub(super) replayed_ring_seq: AtomicU64,
     pub(super) corrupt_ring_envelopes: AtomicU64,
+    #[cfg(test)]
+    pub(super) test_fault: std::sync::atomic::AtomicU8,
 }
 
 impl TelemetryRollupStore {
-    /// Construct a rollup store backed by any [`PoolStorageAccess`] port (such as `Arc<Pool>` or `Arc<volume::Store>`).
-    pub fn new(storage: impl IntoPoolStorageAccess, ring: Arc<TelemetryRingBuffer>) -> Self {
+    /// Construct a rollup store backed by a shard's `volume::Store`.
+    pub fn new(store: Arc<volume::Store>, ring: Arc<TelemetryRingBuffer>) -> Self {
         Self {
-            storage: storage.into_storage_access(),
+            store,
             ring,
             pending: Mutex::new(BTreeMap::new()),
             replayed_ring_seq: AtomicU64::new(0),
             corrupt_ring_envelopes: AtomicU64::new(0),
+            #[cfg(test)]
+            test_fault: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    pub(super) fn checkpoint_batch_limit(&self) -> usize {
+        16usize
+            .min(self.store.limits().max_write_operations.saturating_sub(3))
+            .max(1)
     }
 
     /// Cumulative number of spilled ring records rejected due to corrupt or unknown envelopes.
@@ -49,9 +59,9 @@ impl TelemetryRollupStore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Borrow the underlying [`PoolStorageAccess`] port.
-    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
-        &self.storage
+    /// Borrow the underlying `volume::Store`.
+    pub fn store(&self) -> &Arc<volume::Store> {
+        &self.store
     }
 
     pub fn ring(&self) -> &Arc<TelemetryRingBuffer> {

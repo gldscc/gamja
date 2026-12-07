@@ -10,7 +10,7 @@ use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
     MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
-    ReplicaId, ReplicateReply, ReplicatedBatch,
+    ReplicaId, ReplicateReply, ReplicatedBatch, encode_shard_route,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -473,15 +473,22 @@ impl ReplicaApplier {
         let prefix = batch.prev_order + matched as u64;
         self.log.commit_through(batch.leader_commit.min(prefix))?;
 
+        let wrapped_mutations: Vec<Option<Vec<u8>>> = batch.entries[matched..]
+            .iter()
+            .map(|entry| {
+                (entry.shard_id > 0).then(|| encode_shard_route(entry.shard_id, &entry.mutation))
+            })
+            .collect();
         let records: Vec<ReplicatedRecord<'_>> = batch.entries[matched..]
             .iter()
-            .map(|entry| ReplicatedRecord {
+            .zip(wrapped_mutations.iter())
+            .map(|(entry, wrapped)| ReplicatedRecord {
                 order: entry.order,
                 epoch: entry.epoch,
                 term: batch.entry_term.get(),
                 origin_incarnation: entry.origin_incarnation,
                 origin_sequence: entry.origin_sequence,
-                mutation: &entry.mutation,
+                mutation: wrapped.as_deref().unwrap_or(&entry.mutation),
                 payload: entry.payload.as_ref(),
             })
             .collect();

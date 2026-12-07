@@ -6,6 +6,7 @@ use contracts::{
     rdb::RdbPort,
     slab::SlabPort,
     sqs::SqsPort,
+    storage::KvDurabilityPort,
     table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
 use model::Result;
@@ -25,6 +26,16 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
         let shard = self.router.shard_for_key_healthy(shard_key)?;
         Ok(Arc::clone(&shard.store))
+    }
+
+    fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
+        let id = store.id();
+        let shards = self.router.shards();
+        let shard = shards
+            .iter()
+            .find(|s| s.store.id() == id)
+            .ok_or_else(|| model::Error::Conflict("RDB shard store not found in router".into()))?;
+        Ok(shard.kv_durability())
     }
 
     fn all_stores(&self) -> Vec<Arc<Store>> {

@@ -746,7 +746,7 @@ mod tests {
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
         let storage = Arc::new(CountingUserObjects {
-            inner: pool.user_objects(),
+            inner: pool.offline_user_objects(),
             get_range_calls: AtomicUsize::new(0),
         });
         let mut cfg = Config::new(persistent);

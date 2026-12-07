@@ -219,6 +219,10 @@ impl BlockContainer {
         &self.superblock
     }
 
+    pub(crate) fn raw_file(&self) -> &IoFile {
+        &self.file
+    }
+
     pub fn layout(&self) -> &BlockLayout {
         &self.layout
     }
@@ -341,7 +345,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("self-contained.img");
         let group = crate::device::Group::create_self_contained_image(&img, 16 << 20)?;
-        assert!(group.block_container().is_some());
+        assert_eq!(group.block_container().superblock().capacity, 16 << 20);
         let store = crate::transaction::Store::new(group, crate::budget::Limits::default())?;
         store.put_kv(b"k1", b"v1")?;
         drop(store);
@@ -353,7 +357,7 @@ mod tests {
         }
 
         let reopened = crate::device::Group::open(&[img])?;
-        assert!(reopened.block_container().is_some());
+        assert_eq!(reopened.block_container().superblock().capacity, 16 << 20);
         let reopened_store =
             crate::transaction::Store::new(reopened, crate::budget::Limits::default())?;
         assert_eq!(
@@ -368,7 +372,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("journal-container.img");
         let group = crate::device::Group::create_self_contained_image(&img, 16 << 20)?;
-        let container = group.block_container().expect("block container").clone();
+        let container = Arc::clone(group.block_container());
         let store = Arc::new(crate::transaction::Store::new(
             group,
             crate::budget::Limits::default(),
@@ -386,7 +390,7 @@ mod tests {
         drop((s0, s1, store, container));
 
         let reopened = crate::device::Group::open(&[img])?;
-        let reopened_container = reopened.block_container().expect("block container").clone();
+        let reopened_container = Arc::clone(reopened.block_container());
         let reopened_store = Arc::new(crate::transaction::Store::new(
             reopened,
             crate::budget::Limits::default(),

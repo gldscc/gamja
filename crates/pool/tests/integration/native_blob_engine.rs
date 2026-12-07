@@ -304,7 +304,7 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         Some(Arc::clone(&fabric)),
     )?;
     let store = pool.raw_store();
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
 
     // Build a deterministic 384 KiB incompressible payload so FastCDC slices multiple content-defined chunks.
     let mut base = vec![0u8; 384 * 1024];

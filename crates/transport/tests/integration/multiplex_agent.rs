@@ -356,7 +356,7 @@ impl MtlsAgentFixture {
             volume::Limits::default(),
         )?);
         let (sid, vid, ep) = (ShardId(7), VolumeId(id16(5)), OwnerEpoch(3));
-        let bo = Arc::new(pool.block_owner(sid));
+        let bo = Arc::new(pool.offline_block_owner(sid));
         bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
 
         let cat = Arc::new(MockCatalog::new(vec![
@@ -374,7 +374,7 @@ impl MtlsAgentFixture {
             .with_quorum(Arc::new(MockQuorum(ReplicaId(id16(1)), AtomicU64::new(0))))
             .with_objects(
                 ObjectServices::scoped()
-                    .with_scope("user", pool.user_objects())
+                    .with_scope("user", pool.offline_user_objects())
                     .with_scope("tenant:s3-parts", pool.tenant_protocol_objects("s3-parts")?)
                     .with_scope("protocol:registry", pool.protocol_objects("registry")?)
                     .with_scope(
@@ -503,6 +503,7 @@ fn mtls_replication_quorum_and_shard_store_spiffe_rbac() -> Result<()> {
         entry_term: AuthorityTerm(4),
         leader_commit: 0,
         entries: vec![ReplicatedEntry {
+            shard_id: 0,
             order: 1,
             epoch: 1,
             origin_incarnation: id16(3),
@@ -901,7 +902,7 @@ impl LoopbackServerFixture {
         let (fp, tbl, uo, admin) = (
             sp.files_port(DatasetId(12), true)?,
             Arc::new(LoopbackTable::default()),
-            sp.user_objects(),
+            sp.offline_user_objects(),
             Arc::new(MockAdmin::new()),
         );
         let (denials, credits) = (

@@ -10,8 +10,8 @@ pub(super) const MAX_MERGED_SCAN: usize = 4096;
 
 pub(super) use read::{list_dir, list_dir_page, load_inode, lookup_child};
 pub(super) use write::{
-    OverlayRename, OverlayWriteContext, create_entry_overlay, rename_entry_overlay,
-    unlink_entry_overlay, write_file_overlay,
+    OverlayRename, OverlayStoreContext, OverlayWriteContext, create_entry_overlay,
+    rename_entry_overlay, unlink_entry_overlay, write_file_overlay,
 };
 
 pub(super) fn decode_inode_id(bytes: &[u8]) -> Result<u64> {
@@ -133,8 +133,13 @@ mod tests {
             },
         )?)?;
         let cow_dir = lookup_child(&store, &cow_ref, 1, "dir")?;
+        let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
+            std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
         let created = create_entry_overlay(
-            &store,
+            OverlayStoreContext {
+                store: &store,
+                durability: &durability,
+            },
             &cow_ref,
             cow_dir.inode,
             "zzz-extra.txt",

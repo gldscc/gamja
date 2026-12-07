@@ -390,6 +390,7 @@ mod tests {
                 entry_term: AuthorityTerm(3),
                 leader_commit: 42,
                 entries: vec![ReplicatedEntry {
+                    shard_id: 0,
                     order: 43,
                     epoch: 3,
                     origin_incarnation: [9u8; 16],

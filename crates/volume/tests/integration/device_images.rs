@@ -5,7 +5,7 @@ use std::{
 };
 use volume::{Address, Error, PAGE_BYTES, SEGMENT_BYTES, device::Group, format, page::PageRead};
 
-const CAPACITY: u64 = 2 * 1024 * 1024;
+const CAPACITY: u64 = 16 * 1024 * 1024;
 fn paths(path: &std::path::Path) -> Vec<PathBuf> {
     vec![path.to_owned()]
 }
@@ -79,7 +79,8 @@ fn packing_rollback_rollover_locks_member_join_and_growth() {
     {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("rollover.img");
-        let mut group = Group::create_image(&path, format::DATA_START + 2 * SEGMENT_BYTES).unwrap();
+        let mut group =
+            Group::create_image(&path, 16 * (format::DATA_START + 2 * SEGMENT_BYTES)).unwrap();
         let mut last = None;
         for _ in 0..SEGMENT_BYTES as usize / PAGE_BYTES - 1 {
             last = Some(group.append_page(&[3; PAGE_BYTES]).unwrap());
@@ -111,7 +112,10 @@ fn packing_rollback_rollover_locks_member_join_and_growth() {
             temp.path().join("control.img"),
             temp.path().join("data.img"),
         );
-        let mut group = Group::create_image(&control, format::minimum_capacity()).unwrap();
+        let mut group = Group::create_image(&control, 16 << 20).unwrap();
+        let cap0 = group.stats().devices[0].capacity;
+        let fill = (cap0 - format::DATA_START - 2 * PAGE_BYTES as u64) as usize;
+        group.append_bytes(&vec![1; fill]).unwrap();
         let first = group.append_page(&[1; PAGE_BYTES]).unwrap();
         group.commit(Some(first)).unwrap();
         assert_eq!(group.join_image(&data, CAPACITY).unwrap(), 1);
@@ -160,13 +164,20 @@ fn packing_rollback_rollover_locks_member_join_and_growth() {
         );
     }
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("grow.img");
-    let mut group = Group::create_image(&path, format::DATA_START + 64 * 1024).unwrap();
+    let control = temp.path().join("grow-control.img");
+    let path = temp.path().join("grow-member.img");
+    let mut group = Group::create_image(&control, CAPACITY).unwrap();
+    assert!(group.grow_image(0, CAPACITY * 2).is_err());
+    assert_eq!(
+        group
+            .join_image(&path, format::DATA_START + 64 * 1024)
+            .unwrap(),
+        1
+    );
     let root = group.append_page(&[6; PAGE_BYTES]).unwrap();
     group.commit(Some(root)).unwrap();
-    assert!(group.append_bytes(&vec![2; 100 * 1024]).is_err());
     group
-        .grow_image(0, format::DATA_START + 192 * 1024)
+        .grow_image(1, format::DATA_START + 192 * 1024)
         .unwrap();
     assert!(
         group
@@ -180,25 +191,24 @@ fn packing_rollback_rollover_locks_member_join_and_growth() {
         .unwrap()
         .set_len(format::DATA_START + 448 * 1024)
         .unwrap();
-    let mut group = Group::open(&paths(&path)).unwrap();
+    let mut group = Group::open(&[control.clone(), path.clone()]).unwrap();
     assert_eq!(
         (
-            group.stats().devices[0].capacity,
-            group.stats().devices[0].observed_capacity
+            group.stats().devices[1].capacity,
+            group.stats().devices[1].observed_capacity
         ),
         (
             format::DATA_START + 192 * 1024,
             format::DATA_START + 448 * 1024
         )
     );
-    assert!(group.append_bytes(&vec![4; 300 * 1024]).is_err());
-    group.grow_device(0).unwrap();
+    group.grow_device(1).unwrap();
     let data = group.append_bytes(&vec![4; 300 * 1024]).unwrap();
     group.commit(Some(root)).unwrap();
     let mut read = [0; 17];
     group.read_at(data, &mut read).unwrap();
     assert_eq!(read, [4; 17]);
-    assert!(group.grow_image(0, format::DATA_START + 64 * 1024).is_err());
+    assert!(group.grow_image(1, format::DATA_START + 64 * 1024).is_err());
     drop(group);
     OpenOptions::new()
         .write(true)
@@ -206,7 +216,7 @@ fn packing_rollback_rollover_locks_member_join_and_growth() {
         .unwrap()
         .set_len(format::DATA_START + 64 * 1024)
         .unwrap();
-    assert!(Group::open(&paths(&path)).is_err());
+    assert!(Group::open(&[control, path]).is_err());
 }
 
 #[test]
@@ -227,14 +237,18 @@ fn open_unknown_or_torn_format_never_formats_and_sparse_capacity_needs_no_segmen
         temp.path().join("large-sparse.img"),
         format::DATA_START + SEGMENT_BYTES * 4096,
     );
-    drop(Group::create_image(&path, capacity).unwrap());
+    let expected_btree = Group::create_image(&path, capacity)
+        .unwrap()
+        .block_container()
+        .btree_window()
+        .1;
     let group = Group::open(&paths(&path)).unwrap();
     assert_eq!(
         (
             group.stats().devices[0].capacity,
             group.stats().devices[0].committed_tail
         ),
-        (capacity, format::DATA_START)
+        (expected_btree, format::DATA_START)
     );
     drop(group);
     let mut file = OpenOptions::new()

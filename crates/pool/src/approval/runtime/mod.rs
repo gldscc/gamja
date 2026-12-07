@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -37,8 +37,21 @@ pub(crate) use types::Job;
 use types::{Control, QuorumMode, Reply, SLOTS};
 use volume::{
     Limits,
-    journal::approval::{BarrierGuard, LogEntry, PendingStatus, ReplicatedRecord},
+    journal::approval::{ApprovalJournal, BarrierGuard, LogEntry, PendingStatus, ReplicatedRecord},
 };
+
+/// Decoded payload and identity of a committed `GJS1` secondary-shard decision forwarded from Shard 0.
+pub struct RoutedShardEntry<'a> {
+    pub epoch: u64,
+    pub term: u64,
+    pub origin_incarnation: [u8; 16],
+    pub origin_sequence: u64,
+    pub mutation: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+/// Callback installed on Shard 0's [`Runtime`] to project committed `GJS1` entries onto secondary shards.
+pub type ShardProjectHook = Arc<dyn Fn(u32, RoutedShardEntry<'_>) -> Result<()> + Send + Sync>;
 
 const QUORUM_LOCK_LEVEL: u8 = 5;
 const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
@@ -46,6 +59,9 @@ const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
+    shard_id: AtomicU32,
+    shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
+    routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     checkpoint_wakeup: Condvar,
     #[allow(clippy::disallowed_types)]
@@ -73,6 +89,9 @@ impl Runtime {
         let has_recovered_pending = !bound.shared.executor.pending_status()?.is_empty();
         let runtime = Arc::new(Self {
             bound,
+            shard_id: AtomicU32::new(0),
+            shard_router: parking_lot::RwLock::new(None),
+            routed_apply_lock: parking_lot::Mutex::new(()),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
@@ -83,6 +102,55 @@ impl Runtime {
         });
         super::files::install_files_approval(&runtime)?;
         Ok(runtime)
+    }
+
+    pub fn set_shard_id(&self, shard_id: u32) {
+        self.shard_id.store(shard_id, Ordering::Release);
+    }
+
+    pub fn shard_id(&self) -> u32 {
+        self.shard_id.load(Ordering::Acquire)
+    }
+
+    pub fn set_shard_project_hook(&self, hook: ShardProjectHook) {
+        *self.shard_router.write() = Some(hook);
+    }
+
+    pub(super) fn shard_project_hook(&self) -> Option<ShardProjectHook> {
+        self.shard_router.read().clone()
+    }
+
+    /// Durably append and project one committed `GJS1` decision routed from Shard 0 onto this
+    /// secondary shard's own embedded `BlockContainer` approval journal and `Store`.
+    pub fn apply_routed_entry(&self, entry: RoutedShardEntry<'_>) -> Result<()> {
+        let _guard = self.routed_apply_lock.lock();
+        let next_order = self.last_order().saturating_add(1);
+        let term = entry.term.max(self.last_term()).max(1);
+        let record = ReplicatedRecord {
+            order: next_order,
+            epoch: entry.epoch,
+            term,
+            origin_incarnation: entry.origin_incarnation,
+            origin_sequence: entry.origin_sequence,
+            mutation: entry.mutation,
+            payload: entry.payload,
+        };
+        let mut attempts = 0usize;
+        loop {
+            match self.append_replicated_batch(std::slice::from_ref(&record)) {
+                Ok(_) => break,
+                Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
+                    attempts += 1;
+                    let limit = self.checkpoint_batch_limit();
+                    if self.checkpoint(limit)? == 0 {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.project_through(next_order)?;
+        Ok(())
     }
 
     fn fence_poisoned(&self, message: &'static str) -> Error {
@@ -121,11 +189,29 @@ impl Runtime {
     /// Project every committed replicated entry through `order` into Block, Files, S3, and
     /// table KV views, returning the new projected order.
     pub fn project_through(&self, order: u64) -> Result<u64> {
+        self.project_through_skipping_routed(order, u64::MAX)
+    }
+
+    /// Project every committed replicated entry through `order`, skipping `GJS1` secondary-shard
+    /// fan-out for entries with `decision.order >= skip_routed_from`.
+    pub fn project_through_skipping_routed(
+        &self,
+        order: u64,
+        skip_routed_from: u64,
+    ) -> Result<u64> {
         let shared = &self.bound.shared;
+        let router = self.shard_project_hook();
         let projected = shared
             .executor
             .project_through(order, |payload, record, decision| {
-                shared.project(&self.bound.pool.store, payload, record, decision)
+                shared.project_with_router(
+                    &self.bound.pool.store,
+                    payload,
+                    record,
+                    decision,
+                    router.as_ref(),
+                    skip_routed_from,
+                )
             })?;
         self.notify_checkpoint_progress();
         self.notify_checkpoint_if_needed();

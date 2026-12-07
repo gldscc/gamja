@@ -29,6 +29,8 @@ use std::{
 /// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
 pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
+    /// Serializes global Raft order assignment + quorum replication across all `MicroStoreShard`s.
+    batch_order: parking_lot::Mutex<()>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for quorum worker handles.
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -119,6 +121,7 @@ impl QuorumCoordinator {
 
         let coordinator = Arc::new(Self {
             shared,
+            batch_order: parking_lot::Mutex::new(()),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for quorum worker handles.
             workers: Mutex::new(handles),
         });
@@ -195,6 +198,12 @@ impl QuorumCoordinator {
     /// (as opposed to a same-term `planned_step_down`).
     pub fn is_deposed_by_higher_term(&self) -> bool {
         self.current_term() > self.shared.identity.term
+    }
+
+    /// Acquire the node-wide Raft batch-order serialization lock so Shard 0 and secondary
+    /// shards `1..K-1` append and replicate contiguous global orders without races.
+    pub fn lock_batch_order(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.batch_order.lock()
     }
 
     pub fn replicated_log(&self) -> &Arc<ReplicatedLog> {

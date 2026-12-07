@@ -27,7 +27,7 @@ impl WormLockStore {
         Vec<WormObjectEntry>,
     )> {
         let lock = self.get_worm_lock(lock_id)?;
-        let snap = self.storage.snapshot()?;
+        let snap = self.store.snapshot()?;
         let header_raw = snap
             .get(&worm_snap_key(lock_id))?
             .ok_or_else(|| Error::Corruption("missing WORM snapshot manifest header".into()))?;

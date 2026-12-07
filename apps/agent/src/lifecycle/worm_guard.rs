@@ -4,7 +4,7 @@
 use super::dataset::{ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY};
 use contracts::{object_meta::ObjectMeta, security_shield::WormLockRecord};
 use model::{ObjectInfo, Result, time::parse_rfc3339_utc};
-use pool::{PoolStorageAccess, WormLockStore};
+use pool::WormLockStore;
 use std::sync::Arc;
 
 const OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY: &str = "x-amz-object-lock-retain-until-date";
@@ -29,10 +29,10 @@ pub(super) fn resolve_object_created_at_ms(
 }
 
 pub(super) fn load_active_worm_locks(
-    storage: &Arc<dyn PoolStorageAccess>,
+    store: &Arc<volume::Store>,
     now_ms: u64,
 ) -> Result<Vec<WormLockRecord>> {
-    let locks = WormLockStore::new(Arc::clone(storage)).list_worm_locks()?;
+    let locks = WormLockStore::new(Arc::clone(store)).list_worm_locks()?;
     Ok(locks
         .into_iter()
         .filter(|lock| {

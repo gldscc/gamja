@@ -343,7 +343,7 @@ impl NativeBlob {
 mod test_support {
     use super::*;
     use contracts::replication::ReplicaId;
-    use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig};
+    use replication::slab::{BlockTransport, ShardTransport, SlabConfig};
     use std::path::PathBuf;
 
     pub(super) fn default_slab_root(store: &Store) -> Result<PathBuf> {
@@ -358,40 +358,28 @@ mod test_support {
     }
 
     pub(super) fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
-        if let Some(container) = store.block_container() {
-            let replica = ReplicaId(container.replica_id());
-            let transport = Arc::new(BlockTransport::new());
-            transport.register_disk(
-                replica,
-                Arc::clone(container.slab_region()),
-                container.disk_id(),
-            );
-            let capacity_bytes = container.superblock().capacity.max(1);
-            let target = local_replica_target(replica, &container.pool_id(), capacity_bytes);
-            let mut cfg = SlabConfig::new(vec![target]);
-            cfg.fault_tolerance = 0;
-            cfg.primary_hint = Some(replica);
-            cfg.cache_budget_bytes = store.limits().cache_bytes;
-            cfg.volume_store = Some(Arc::clone(store));
-            cfg.meta_ring = Some(Arc::clone(
-                container.ring_wal(volume::block_container::RingLane::MetaWal),
-            ));
-            return Ok(Arc::new(SlabFabric::new(
-                cfg,
-                transport as Arc<dyn ShardTransport>,
-            )?));
-        }
-
-        let root = default_slab_root(store)?;
-        let transport = Arc::new(LocalTransport::open(&root)?);
-        let capacity_bytes = sum_backing_capacity(store).max(1);
-        let target = local_replica_target(ReplicaId(store.id()), &store.id(), capacity_bytes);
+        let container = store.block_container();
+        let replica = ReplicaId(container.replica_id());
+        let transport = Arc::new(BlockTransport::new());
+        transport.register_disk(
+            replica,
+            Arc::clone(container.slab_region()),
+            container.disk_id(),
+        );
+        let capacity_bytes = container.superblock().capacity.max(1);
+        let target = local_replica_target(replica, &container.pool_id(), capacity_bytes);
         let mut cfg = SlabConfig::new(vec![target]);
         cfg.fault_tolerance = 0;
+        cfg.primary_hint = Some(replica);
         cfg.cache_budget_bytes = store.limits().cache_bytes;
         cfg.volume_store = Some(Arc::clone(store));
-        cfg.meta_root = Some(root);
-        Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+        cfg.meta_ring = Some(Arc::clone(
+            container.ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
+        Ok(Arc::new(SlabFabric::new(
+            cfg,
+            transport as Arc<dyn ShardTransport>,
+        )?))
     }
 
     fn local_replica_target(

@@ -12,7 +12,7 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
-use pool::approval::{Owner, Runtime};
+use pool::{MicroStoreRouter, approval::Runtime};
 use replication::{
     Clock, OrphanShardGc, QuorumCoordinator, ReplicaApplier, SelfHealer, ShardTransport, SlabFabric,
 };
@@ -52,6 +52,7 @@ pub(super) struct ClusterMeta {
 
 /// Core consensus, log, slab fabric, and applier runtime engines.
 pub(super) struct ReplicationEngines {
+    pub(super) microstore_router: Arc<MicroStoreRouter>,
     pub(super) runtime: Arc<Runtime>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) slab_fabric: Arc<SlabFabric>,
@@ -102,7 +103,7 @@ pub struct ReplicationOpenParams<'a> {
     pub node_id: &'a str,
     pub config: &'a ReplicationConfig,
     pub ec: &'a EcSettings,
-    pub owner: &'a Owner,
+    pub microstore_router: Arc<MicroStoreRouter>,
     pub tls: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     pub bearer: Option<&'a str>,
     pub heartbeat_wake: ShutdownSignal,

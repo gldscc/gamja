@@ -33,7 +33,7 @@ fn aligned_types_and_pool_enforce_4kib_alignment_reuse_and_lease_accounting() ->
 
     let dir = tempfile::tempdir()?;
     let store = Store::new(
-        Group::create_image(dir.path().join("lease.img"), 8 << 20)?,
+        Group::create_image(dir.path().join("lease.img"), 16 << 20)?,
         Limits {
             cache_bytes: 0,
             ..Limits::default()

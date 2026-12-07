@@ -18,7 +18,6 @@ pub(super) struct StoragePlane {
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
-    pub(super) owner: Arc<pool::approval::Owner>,
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
     pub(super) pool_id: [u8; 16],
@@ -32,6 +31,10 @@ pub(super) struct StoragePlane {
 }
 
 impl StoragePlane {
+    pub(super) fn primary_owner(&self) -> Arc<pool::approval::Owner> {
+        self.microstore_router.primary_owner()
+    }
+
     pub(super) fn tls_tuple(&self) -> Option<(&[u8], &[u8], &[u8])> {
         if let Some(ref pki) = self.pki_material {
             Some((
@@ -95,11 +98,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         volume::device::Group::open(&config.datasets.devices)?,
         limits.clone(),
     )?;
-    if raw_store.block_container().is_none()
-        && let Some(wal_dir) = config.datasets.metadata_directory.as_deref()
-    {
-        raw_store.attach_overlay_wal_dir(wal_dir)?;
-    }
     let memtable_budget = usize::try_from(zero_knob.memtable_budget_bytes)
         .unwrap_or(usize::MAX)
         .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
@@ -172,14 +170,21 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let microstore_config = config.storage.build_microstore_config(None, limits);
     let microstore_router = open_microstore_router(config, &owner, &slab_plane, microstore_config)?;
+    microstore_router.install_shard_replication_router();
     slab_plane.attach_microstore_router(&microstore_router);
     for shard in microstore_router.shards().iter() {
         slab_plane.register_local_disk(shard);
     }
 
-    let approval_workers =
-        ApprovalWorkers::start(&[(owner.as_ref(), config.network.max_blocking_workers)])?;
-    let root_files = open_root_files(config, &owner)?;
+    let approval_workers = {
+        let shards = microstore_router.shards();
+        let worker_specs: Vec<(&pool::approval::Owner, usize)> = shards
+            .iter()
+            .map(|s| (s.owner.as_ref(), config.network.max_blocking_workers))
+            .collect();
+        ApprovalWorkers::start(&worker_specs)?
+    };
+    let root_files = open_root_files(config, microstore_router.primary_owner().as_ref())?;
 
     Ok(StoragePlane {
         zero_knob,
@@ -188,7 +193,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bootstrap_handle,
         pki_material,
         static_tls,
-        owner,
         slab_plane,
         placement_policy,
         pool_id,

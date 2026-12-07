@@ -210,13 +210,52 @@ impl Runtime {
         let payload_bytes = replicated_payload_bytes(records);
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
         let wire_payloads = build_wire_payloads(records, fast_wire);
+        let shard_id = self.shard_id();
+        let _order_guard = coord.lock_batch_order();
+        if shard_id > 0 {
+            let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;
+            let routed_items: Vec<replication::RoutedShardItem<'_>> = records
+                .iter()
+                .zip(wire_payloads)
+                .enumerate()
+                .map(|(idx, (rec, payload))| replication::RoutedShardItem {
+                    epoch: rec.epoch,
+                    origin_incarnation,
+                    origin_sequence: first_origin_seq + idx as u64,
+                    mutation: &rec.encoded[Decision::HEADER_BYTES..],
+                    payload,
+                })
+                .collect();
+            let global_entries =
+                coord
+                    .replicated_log()
+                    .append_routed_entries(shard_id, term, &routed_items)?;
+            let first_global_order = global_entries.first().map_or(0, |entry| entry.order);
+            let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
+            coord.replicate_entries(global_entries)?;
+            let committed = publication.commit_batch(records, project_fn)?;
+            if last_global_order > 0 {
+                coord
+                    .replicated_log()
+                    .mark_routed_projected(last_global_order, first_global_order)?;
+            }
+            return Ok(committed);
+        }
         let shared = &self.bound.shared;
+        let router = self.shard_project_hook();
         publication.commit_batch_replicated(
             term.get(),
             records,
             |_lane, published| replicate_published_entries(coord, published, wire_payloads),
             |payload, record, decision| {
-                shared.project(&self.bound.pool.store, payload, record, decision)
+                shared.project_with_router(
+                    &self.bound.pool.store,
+                    payload,
+                    record,
+                    decision,
+                    router.as_ref(),
+                    u64::MAX,
+                )
             },
             project_fn,
         )
@@ -316,6 +355,7 @@ fn replicate_published_entries(
             .origin
             .ok_or_else(|| Error::Corruption("replicated decision missing origin".into()))?;
         entries.push(ReplicatedEntry {
+            shard_id: 0,
             order: decision.order,
             epoch: decision.epoch,
             origin_incarnation,

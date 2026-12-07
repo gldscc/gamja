@@ -9,10 +9,11 @@ use branch::{BranchView, View, keys as bkeys, pin_cache_for_store};
 use contracts::{
     branch::{AsOfPoint, BranchId},
     slab::ExtentPtr,
+    storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{Result, time::now_ms};
 use std::sync::Arc;
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
+use volume::{KvOp, Snapshot, Store};
 
 /// Clamp an RDB `AS OF SYSTEM TIME` generation to `Latest` when it is at or beyond the latest
 /// known store/branch generation (preserving SQL `AS OF SYSTEM TIME <large_seq>` semantics while
@@ -117,17 +118,31 @@ pub struct CommitOutcome {
 }
 
 /// Atomically commit `mutations`, monotonic `RDB_COMMIT_SEQ_KEY`, and any transactional
-/// `outbox_records` to `store` at `commit_seq` in a single `Store::commit_kv_ops` WAL batch.
-///
-/// Uses canonical `crates/branch` (`pin_cache_for_store` + `\x82branch_hist/` + `\x82br/`):
-/// - On `main` with `0` active branch pins: writes `0` history/ts keys and returns overwritten
-///   row TOAST pointers in [`CommitOutcome::retired_toast_to_release`].
-/// - On `main` with active branch pins: preserves pre-images in `\x82branch_hist/` and retains
-///   their TOAST pointers until the pinning branch is dropped and pruned (zero Use-After-Free!).
-/// - On a COW branch: only releases TOAST pointers owned by this branch's own prior overlay,
-///   never releasing parent/main-owned TOAST pointers.
+/// `outbox_records` to `store` at `commit_seq` in a single atomic WAL batch.
 pub fn commit_branch_mutations(
     store: &Arc<Store>,
+    branch_name: Option<&str>,
+    commit_seq: u64,
+    mutations: &[LogicalMutation],
+    outbox_records: &[(Vec<u8>, Vec<u8>)],
+) -> Result<CommitOutcome> {
+    commit_branch_mutations_durable(
+        store,
+        &NoopKvDurabilityPort,
+        0,
+        branch_name,
+        commit_seq,
+        mutations,
+        outbox_records,
+    )
+}
+
+/// Atomically commit `mutations`, monotonic `RDB_COMMIT_SEQ_KEY`, and any transactional
+/// `outbox_records` through shard-scoped [`KvDurabilityPort`] (`TKV1`) at `commit_seq`.
+pub fn commit_branch_mutations_durable(
+    store: &Arc<Store>,
+    durability: &dyn KvDurabilityPort,
+    scope_id: u64,
     branch_name: Option<&str>,
     commit_seq: u64,
     mutations: &[LogicalMutation],
@@ -234,8 +249,38 @@ pub fn commit_branch_mutations(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    store.commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+    crate::storage::commit_rdb_kv_ops_durable(store, durability, scope_id, &kv_ops)?;
     Ok(CommitOutcome {
         retired_toast_to_release,
     })
+}
+
+/// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated
+/// earlier in a transaction that was subsequently overwritten or deleted before `COMMIT`.
+pub(crate) fn superseded_intra_tx_toast(
+    writes: &std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    committed_allocs: &[ExtentPtr],
+) -> Result<Vec<ExtentPtr>> {
+    let mut live_counts: std::collections::HashMap<ExtentPtr, usize> =
+        std::collections::HashMap::new();
+    for (k, v) in writes {
+        if is_rdb_row_key(k)
+            && let Some(raw) = v.as_deref()
+        {
+            for ptr in collect_toast_ptrs_raw(raw)? {
+                *live_counts.entry(ptr).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut superseded = Vec::new();
+    for &ptr in committed_allocs {
+        if let Some(cnt) = live_counts.get_mut(&ptr)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+        } else {
+            superseded.push(ptr);
+        }
+    }
+    Ok(superseded)
 }

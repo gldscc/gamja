@@ -9,9 +9,10 @@ pub mod tuple;
 
 pub use gc_roots::{RdbExtentRootVisitor, visit_rdb_snapshot_extents};
 
+use contracts::storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops};
 use model::Result;
 use std::sync::Arc;
-use volume::Store;
+use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
 
 /// Deterministic multi-disk shard router for `crates/rdb`.
 ///
@@ -20,6 +21,11 @@ use volume::Store;
 pub trait RdbStoreRouter: Send + Sync {
     /// Resolve the healthy [`volume::Store`] owning the logical database/table shard key.
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>>;
+
+    /// Resolve the shard-scoped [`KvDurabilityPort`] owning `store` (defaults to standalone no-op).
+    fn durability_for_store(&self, _store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
+        Ok(Arc::new(NoopKvDurabilityPort))
+    }
 
     /// Return all locally mounted healthy shard stores for startup recovery
     /// (`commit_seq` monotonic hydration and persisted SQS outbox drain).
@@ -59,4 +65,29 @@ impl RdbStoreRouter for SingleStoreRouter {
     fn all_stores(&self) -> Vec<Arc<Store>> {
         vec![Arc::clone(&self.store)]
     }
+}
+
+/// Commit a pure-KV batch through shard-scoped [`KvDurabilityPort`] (`TKV1`), falling back to
+/// local `Store::commit_kv_ops` when `durability` returns `Ok(false)` (standalone no-op).
+pub(crate) fn commit_rdb_kv_ops_durable(
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    scope_id: u64,
+    ops: &[KvOp<'_>],
+) -> Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    durability.before_write(scope_id)?;
+    let encoded = encode_tkv1_ops(
+        ops.iter().map(|op| match *op {
+            KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+            KvOp::Delete(k) => KvBatchOp::Delete(k),
+        }),
+        ops.len() * 64,
+    )?;
+    if !durability.commit_kv_ops(scope_id, &encoded)? {
+        store.commit_kv_ops(ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+    }
+    durability.after_commit(scope_id, store.generation()?)
 }

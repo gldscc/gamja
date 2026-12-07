@@ -6,8 +6,34 @@ use super::{
 };
 use crate::controller::{VoteReply, VoteRequest};
 use bytes::Bytes;
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, binary::Magic};
 use serde::{Deserialize, Serialize};
+
+/// Byte length of the `GJS1` multi-shard routing header (`magic(4) || shard_id_be(4)`).
+pub const SHARD_ROUTE_HEADER_BYTES: usize = 8;
+
+/// Wrap a raw approval mutation in a `GJS1` shard-routing envelope for `shard_id > 0`.
+pub fn encode_shard_route(shard_id: u32, mutation: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SHARD_ROUTE_HEADER_BYTES + mutation.len());
+    out.extend_from_slice(&Magic::PoolShardRoute.as_4());
+    out.extend_from_slice(&shard_id.to_be_bytes());
+    out.extend_from_slice(mutation);
+    out
+}
+
+/// Returns `true` when `mutation` carries a `GJS1` multi-shard routing envelope.
+pub fn is_shard_route(mutation: &[u8]) -> bool {
+    mutation.len() >= SHARD_ROUTE_HEADER_BYTES && &mutation[..4] == Magic::PoolShardRoute.as_bytes()
+}
+
+/// Decode a `GJS1` multi-shard routing envelope into `(shard_id, inner_mutation)`.
+pub fn decode_shard_route(mutation: &[u8]) -> Option<(u32, &[u8])> {
+    if !is_shard_route(mutation) {
+        return None;
+    }
+    let shard_id = u32::from_be_bytes([mutation[4], mutation[5], mutation[6], mutation[7]]);
+    Some((shard_id, &mutation[SHARD_ROUTE_HEADER_BYTES..]))
+}
 
 /// One logical approval entry inside a [`ReplicatedBatch`].
 ///
@@ -17,6 +43,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplicatedEntry {
+    /// Target `MicroStoreShard` identifier (`0` for the primary shard).
+    #[serde(default)]
+    pub shard_id: u32,
     /// Strictly increasing global approval decision order assigned by the Primary.
     pub order: u64,
     /// Protocol epoch (block owner epoch, files generation, or S3 routing epoch).
@@ -192,6 +221,7 @@ impl ReplicatedBatch {
                 .to_be_bytes(),
         );
         for entry in &self.entries {
+            buf.extend_from_slice(&entry.shard_id.to_be_bytes());
             buf.extend_from_slice(&entry.order.to_be_bytes());
             buf.extend_from_slice(&entry.epoch.to_be_bytes());
             buf.extend_from_slice(&entry.origin_incarnation);

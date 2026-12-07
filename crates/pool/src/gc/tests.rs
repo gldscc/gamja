@@ -48,7 +48,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         );
         let (prepared, shared);
         {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             pool.user_objects().put_object(
                 DatasetId(1),
                 "dead",
@@ -146,7 +146,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         let ds = DatasetId(7);
         let (first, second, other, prepared_alias, canonical);
         {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             let objs = pool.user_objects();
             let source = objs.put_object(
                 ds,
@@ -282,7 +282,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         let image = dir.path().join("corrupt-shared.img");
         let object;
         {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             let src = pool.user_objects().put_object(
                 DatasetId(7),
                 "source",
@@ -395,7 +395,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     let limits = volume::Limits::default();
     let (dataset, bucket) = (DatasetId(11), DatasetId(12));
     let (inode, access) = {
-        let pool = Pool::create_image(&paths[0], 320 << 20, limits.clone())?;
+        let pool = Pool::create_image(&paths[0], 768 << 20, limits.clone())?;
         let inode = create_file_inode(&pool, dataset, "file")?;
         let (_, access) = setup_block_vol(
             &pool,
@@ -626,7 +626,7 @@ fn offline_and_online_gc_protect_live_out_of_line_rows_and_reclaim_once_deleted(
 
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("extent-gc.img");
-    let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+    let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
     let objs = pool.user_objects();
     let keys: Vec<Vec<u8>> = (0..8u32)
         .map(|i| format!("vec/1/{i:02}").into_bytes())
@@ -784,7 +784,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
 
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("parity.img");
-    let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+    let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
     let objs = pool.user_objects();
 
     // 1. Live object, shared clone + deleted source, dead unshared object, and already-retired op.

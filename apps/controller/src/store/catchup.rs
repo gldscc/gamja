@@ -297,6 +297,7 @@ mod tests {
             entry_term: AuthorityTerm(1),
             leader_commit: prev,
             entries: vec![ReplicatedEntry {
+                shard_id: 0,
                 order,
                 epoch: 1,
                 origin_incarnation: [1; 16],

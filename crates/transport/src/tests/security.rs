@@ -153,7 +153,7 @@ fn mtls_is_default_auth_mode_and_plaintext_rejects_mtls_and_non_loopback() -> Re
     use std::net::{IpAddr, Ipv4Addr};
     assert_eq!(crate::AuthMode::default(), crate::AuthMode::MtlsPrincipal);
     let (_dir, pool) = mk_pool();
-    let be = pool.user_objects();
+    let be = pool.offline_user_objects();
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let non_lb = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7000);
     assert!(matches!(

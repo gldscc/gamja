@@ -67,8 +67,8 @@ impl NodeHousekeeping {
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
         }
-        let engine = Arc::new(OnlineGcEngine::for_pool(
-            shard.pool.as_ref(),
+        let engine = Arc::new(OnlineGcEngine::for_runtime(
+            Arc::clone(shard.runtime()),
             self.gc_config.clone(),
         )?);
         guard.insert(shard.shard_id, Arc::clone(&engine));

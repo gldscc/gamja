@@ -6,8 +6,7 @@ use super::catalog::{
     read_main_last_write_gen_snap, record_main_preimage_op,
 };
 use crate::branch::commit::{
-    BranchDurabilityBridge, OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay,
-    lock_two_overlays,
+    OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay, lock_two_overlays,
 };
 use branch::{
     codec::{State, encode_ref},
@@ -19,6 +18,7 @@ use contracts::branch::{
     BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchStatus, DiffBranchReq,
     MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
+use contracts::storage::KvDurabilityPort;
 use model::{Error, Result};
 use std::{cmp::Ordering, sync::Arc};
 use volume::{Snapshot, Store};
@@ -216,15 +216,15 @@ fn classify_diff(
     Ok(Some(entry))
 }
 
-/// Atomically merge `source_branch` into `target_branch` through [`BranchDurabilityBridge`].
+/// Atomically merge `source_branch` into `target_branch` through [`KvDurabilityPort`].
 pub(super) fn merge_branch(
     store: &Arc<Store>,
-    bridge: &dyn BranchDurabilityBridge,
+    bridge: &dyn KvDurabilityPort,
     pin_cache: &BranchPinPresenceCache,
     req: &MergeBranchReq,
     now_ms: u64,
 ) -> Result<MergeReport> {
-    bridge.before_write()?;
+    bridge.before_write(0)?;
     let _catalog_guard = lock_catalog();
     let _overlay_locks = if req.target_branch.is_main() {
         (lock_overlay(&req.source_branch), None)

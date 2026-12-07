@@ -126,6 +126,15 @@ impl BlockSlabRegion {
             .map(|e| e.written_bytes)
     }
 
+    /// Physical byte offset of `(slab_id, shard_index)`'s slot inside the backing container.
+    pub fn slot_physical_offset(&self, slab_id: u64, shard_index: u8) -> Option<u64> {
+        self.index
+            .read()
+            .entries
+            .get(&(slab_id, shard_index))
+            .map(|e| self.slab_region.offset + u64::from(e.slot_index) * self.slab_slot_bytes)
+    }
+
     pub fn append_stripe(
         &self,
         slab_id: u64,

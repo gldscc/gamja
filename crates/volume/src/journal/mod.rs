@@ -13,8 +13,8 @@ use crate::device::frame_io as frames;
 use format::{Cursor, HEADER, Identity, Page};
 pub use format::{Extent, MAX_MUTATION_BYTES, Record, RecordData};
 use fs_ops::{
-    create_directory, lock, next_owner, offsets, open_file, page_at, prepare_instance_path,
-    proof_slot, sync_created_parent, sync_parent,
+    create_directory, lock, next_owner, offsets, open_file, page_at, proof_slot,
+    sync_created_parent,
 };
 pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
@@ -31,10 +31,9 @@ use model::lock_order::{OrderedMutex, OrderedMutexGuard};
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for journal shard writer serialization.
 use std::{
-    fs::{self, File},
+    fs::File,
     ops::Deref,
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -147,66 +146,6 @@ impl Shard {
         let prepared = Self::prepare_payload(directory, store.clone(), shard)?;
         let [shard] = Self::bind_prepared([prepared], &store, |_| Ok(()))?;
         Ok(shard)
-    }
-
-    /// Prepare two private lanes, then publish both zero cursors and the application binding.
-    /// The callback only stages records in the supplied transaction and receives the durable path.
-    pub fn create_segmented_pair_with_binding(
-        anchor: &Path,
-        store: Arc<Store>,
-        shards: [u16; 2],
-        bind: impl FnOnce(&mut Transaction<'_>, &Path) -> Result<()>,
-    ) -> Result<[Self; 2]> {
-        if !anchor.is_absolute()
-            || shards[0] == shards[1]
-            || !shards.into_iter().all(Segments::supports_shard)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid segmented journal pair".into(),
-            ));
-        }
-        let snapshot = store.snapshot()?;
-        for shard in shards {
-            if store.inner.journal.segments[usize::from(shard)]
-                .get()
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "Pool already has this shard address space".into(),
-                ));
-            }
-            if snapshot
-                .get(&Identity::checkpoint_key_for(shard))?
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "Pool already has this shard binding".into(),
-                ));
-            }
-        }
-        drop(snapshot);
-
-        let (_, directory) = prepare_instance_path(anchor)?;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(&directory)?;
-        sync_parent(&directory)?;
-
-        let prepare = |lane: usize| {
-            Self::prepare_payload(
-                &directory.join(lane.to_string()),
-                store.clone(),
-                shards[lane],
-            )
-        };
-        Self::bind_prepared([prepare(0)?, prepare(1)?], &store, |tx| {
-            bind(tx, &directory)
-        })
-    }
-
-    /// Resolve the exact instance published by the application binding.
-    pub fn instance_directory(anchor: &Path, instance: u128) -> PathBuf {
-        anchor.join(format!("instance-{instance:032x}"))
     }
 
     fn bind_prepared<const N: usize>(

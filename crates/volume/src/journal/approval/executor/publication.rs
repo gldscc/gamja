@@ -48,6 +48,12 @@ impl BatchPublication<'_> {
         self.lane.operation_id_at(survivor_offset, part)
     }
 
+    /// Return the reserved lane's `(origin_incarnation, first_origin_sequence)` pair matching
+    /// [`Self::operation_id`] so secondary-shard Tier-1 replication preserves exact operation IDs.
+    pub fn origin_identity(&self) -> Result<([u8; 16], u64)> {
+        self.lane.origin_identity()
+    }
+
     /// Persist all surviving mutations in one contiguous group-commit batch (one proof barrier)
     /// and project every durable record into the caller's read views before advancing visibility.
     pub fn commit_batch(

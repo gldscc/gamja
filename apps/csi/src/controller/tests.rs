@@ -430,7 +430,7 @@ fn open_owner(
     size: u64,
 ) -> model::Result<Arc<NativeBlockShard>> {
     let pool = pool::Pool::create_image(dir.path().join(name), size, Limits::default())?;
-    Ok(Arc::new(pool.block_owner(ShardId(shard))))
+    Ok(Arc::new(pool.offline_block_owner(ShardId(shard))))
 }
 
 fn mk_route(owner: &NativeBlockShard, epoch: u64, port: u16) -> Route {

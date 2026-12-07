@@ -1,80 +1,19 @@
 #![forbid(unsafe_code)]
-//! Durability bridge and atomic `TKV1` / `Store` commit SSOT for COW branches.
+//! Atomic `TKV1` / `Store` commit SSOT for COW branches over [`contracts::storage::KvDurabilityPort`].
 
-use crate::{
-    WRITE_WAIT,
-    approval::{Runtime, is_allowed_tkv1_kv_key},
+use crate::{WRITE_WAIT, approval::is_allowed_tkv1_kv_key};
+use contracts::{
+    branch::BranchId,
+    storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
 };
-use bytes::Bytes;
-use contracts::{branch::BranchId, table::TKV1_MAGIC};
-use model::{CachePadded, Error, Result};
+use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard};
-use std::sync::Arc;
 use volume::{KvOp, Store};
 
 const OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_CATALOG_LOCK: Mutex<()> = Mutex::new(());
 static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; OVERLAY_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; OVERLAY_LOCK_SHARDS];
-
-const TKV1_OP_PUT: u8 = 1;
-const TKV1_OP_DELETE: u8 = 2;
-
-/// Extension hook routing COW branch catalog and overlay mutations through writer fencing
-/// and Tier-1 quorum replication (`pool::approval::Runtime`).
-pub trait BranchDurabilityBridge: Send + Sync {
-    /// Gates a branch mutation before staging or committing.
-    fn before_write(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Commits a `TKV1` raw-KV batch through Tier-1 quorum replication.
-    ///
-    /// Returns `Ok(true)` when the bridge replicated and projected the batch onto `store`,
-    /// or `Ok(false)` to fall back to the local `Store` commit path.
-    fn commit_kv_ops(&self, _encoded_ops: &[u8]) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Invoked after a branch mutation commits at `generation`.
-    fn after_commit(&self, _generation: u64) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Default standalone [`BranchDurabilityBridge`] falling back to local `volume::Store` writes.
-#[derive(Debug, Default)]
-pub struct NoopBranchBridge;
-
-impl BranchDurabilityBridge for NoopBranchBridge {}
-
-/// [`BranchDurabilityBridge`] backed by `pool::approval::Runtime` for Tier-1 fencing and replication.
-#[derive(Clone)]
-pub struct PoolApprovalBranchBridge {
-    runtime: Arc<Runtime>,
-}
-
-impl PoolApprovalBranchBridge {
-    pub fn new(runtime: Arc<Runtime>) -> Self {
-        Self { runtime }
-    }
-
-    pub fn runtime(&self) -> &Arc<Runtime> {
-        &self.runtime
-    }
-}
-
-impl BranchDurabilityBridge for PoolApprovalBranchBridge {
-    fn before_write(&self) -> Result<()> {
-        self.runtime.require_writable()
-    }
-
-    fn commit_kv_ops(&self, encoded_ops: &[u8]) -> Result<bool> {
-        self.runtime
-            .commit_table_kv_batch(0, Bytes::copy_from_slice(encoded_ops))?;
-        Ok(true)
-    }
-}
 
 pub(crate) enum OwnedKvOp {
     Put(Vec<u8>, Vec<u8>),
@@ -134,42 +73,14 @@ pub(super) fn lock_two_overlays(
     }
 }
 
-fn encode_tkv1_from_kv_ops(ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
-    let count = u32::try_from(ops.len())
-        .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32".into()))?;
-    let total_bytes: usize = 8 + ops
-        .iter()
-        .map(|op| match op {
-            KvOp::Put(k, v) => 1 + 4 + k.len() + 4 + v.len(),
-            KvOp::Delete(k) => 1 + 4 + k.len(),
-        })
-        .sum::<usize>();
-    let mut out = Vec::with_capacity(total_bytes);
-    out.extend_from_slice(TKV1_MAGIC);
-    out.extend_from_slice(&count.to_be_bytes());
-    for op in ops {
-        match op {
-            KvOp::Put(k, v) => {
-                let klen = u32::try_from(k.len())
-                    .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32".into()))?;
-                let vlen = u32::try_from(v.len())
-                    .map_err(|_| Error::InvalidArgument("TKV1 value length exceeds u32".into()))?;
-                out.push(TKV1_OP_PUT);
-                out.extend_from_slice(&klen.to_be_bytes());
-                out.extend_from_slice(k);
-                out.extend_from_slice(&vlen.to_be_bytes());
-                out.extend_from_slice(v);
-            }
-            KvOp::Delete(k) => {
-                let klen = u32::try_from(k.len())
-                    .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32".into()))?;
-                out.push(TKV1_OP_DELETE);
-                out.extend_from_slice(&klen.to_be_bytes());
-                out.extend_from_slice(k);
-            }
-        }
-    }
-    Ok(out)
+fn encode_kv_ops_batch(ops: &[KvOp<'_>]) -> Result<Vec<u8>> {
+    encode_tkv1_ops(
+        ops.iter().map(|op| match *op {
+            KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+            KvOp::Delete(k) => KvBatchOp::Delete(k),
+        }),
+        ops.len() * 64,
+    )
 }
 
 fn apply_local_kv_ops(store: &Store, ops: &[KvOp<'_>], needs_cow: bool) -> Result<()> {
@@ -188,44 +99,44 @@ fn apply_local_kv_ops(store: &Store, ops: &[KvOp<'_>], needs_cow: bool) -> Resul
     })
 }
 
-/// Commit pure-KV branch overlay operations through `bridge`, falling back to `Store` WAL when unbridged.
+/// Commit pure-KV branch overlay operations through `durability`, falling back to `Store` WAL when unbridged.
 pub(super) fn commit_kv_ops(
     store: &Store,
-    bridge: &dyn BranchDurabilityBridge,
+    durability: &dyn KvDurabilityPort,
     ops: &[KvOp<'_>],
 ) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
-    bridge.before_write()?;
-    let encoded = encode_tkv1_from_kv_ops(ops)?;
-    if !bridge.commit_kv_ops(&encoded)? {
+    durability.before_write(0)?;
+    let encoded = encode_kv_ops_batch(ops)?;
+    if !durability.commit_kv_ops(0, &encoded)? {
         apply_local_kv_ops(store, ops, false)?;
     }
-    bridge.after_commit(store.generation()?)
+    durability.after_commit(0, store.generation()?)
 }
 
-/// Commit owned branch catalog/pre-image/merge operations through `bridge` (with `TKV1` quorum replication
+/// Commit owned branch catalog/pre-image/merge operations through `durability` (with `TKV1` quorum replication
 /// whenever all keys belong to `TKV1`-replicated namespaces, or gated local CoW transaction otherwise).
 pub(super) fn commit_branch_ops(
     store: &Store,
-    bridge: &dyn BranchDurabilityBridge,
+    durability: &dyn KvDurabilityPort,
     ops: &[OwnedKvOp],
     needs_cow: bool,
 ) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
-    bridge.before_write()?;
+    durability.before_write(0)?;
     let kv_ops: Vec<KvOp<'_>> = ops.iter().map(OwnedKvOp::as_kv_op).collect();
     let tkv1_eligible = ops.iter().all(|op| is_allowed_tkv1_kv_key(op.key()));
     if tkv1_eligible {
-        let encoded = encode_tkv1_from_kv_ops(&kv_ops)?;
-        if !bridge.commit_kv_ops(&encoded)? {
+        let encoded = encode_kv_ops_batch(&kv_ops)?;
+        if !durability.commit_kv_ops(0, &encoded)? {
             apply_local_kv_ops(store, &kv_ops, needs_cow)?;
         }
     } else {
         apply_local_kv_ops(store, &kv_ops, needs_cow)?;
     }
-    bridge.after_commit(store.generation()?)
+    durability.after_commit(0, store.generation()?)
 }

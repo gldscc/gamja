@@ -379,7 +379,7 @@ fn slim_cli_offline_storage_and_topology_commands_work() {
         img2.to_str().unwrap(),
         cfg.to_str().unwrap(),
     );
-    cli(&format!("storage create-image {is} 268435456"), None);
+    cli(&format!("storage create-image {is} 536870912"), None);
     std::fs::write(&cfg, format!("devices = [{is:?}]\n")).unwrap();
     assert!(cli(&format!("storage info {cs}"), None).contains("kernel_backing_devices="));
     let dev = clij(&format!("storage inspect-devices {cs}"), None);

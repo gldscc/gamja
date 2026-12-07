@@ -29,7 +29,7 @@ const ACCESS: Access = Access {
         writer: [5; 16],
     },
 };
-const CAPACITY: u64 = 1 << 30;
+const CAPACITY: u64 = 768 << 20;
 
 fn fixture(path: &Path, bytes: usize) -> Result<(Pool, NativeBlockShard, Scope)> {
     let img = create_image(

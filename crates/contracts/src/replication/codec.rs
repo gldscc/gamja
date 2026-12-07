@@ -17,7 +17,7 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
     let mut total = 76usize;
     for entry in &batch.entries {
         total = total
-            .checked_add(40 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
+            .checked_add(44 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
             .ok_or(Error::InvalidArgument(
                 "replicated batch encoding overflow".into(),
             ))?;
@@ -34,6 +34,7 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
     for entry in &batch.entries {
         let mut_len = checked_u32_len(entry.mutation.len(), "replicated_entry_mutation")?;
         let payload_len = checked_u32_len(entry.payload.len(), "replicated_entry_payload")?;
+        out.extend_from_slice(&entry.shard_id.to_be_bytes());
         out.extend_from_slice(&entry.order.to_be_bytes());
         out.extend_from_slice(&entry.epoch.to_be_bytes());
         out.extend_from_slice(&entry.origin_incarnation);
@@ -65,6 +66,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
     }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
+        let shard_id = cursor.read_u32_be()?;
         let order = cursor.read_u64_be()?;
         let epoch = cursor.read_u64_be()?;
         let origin_incarnation = cursor.read_bytes::<16>()?;
@@ -85,6 +87,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
         let payload_hash = ChunkId(cursor.read_bytes::<32>()?);
         let payload = Bytes::copy_from_slice(cursor.read_slice(payload_len)?);
         entries.push(ReplicatedEntry {
+            shard_id,
             order,
             epoch,
             origin_incarnation,
@@ -126,6 +129,7 @@ mod tests {
             leader_commit: 9,
             entries: vec![
                 ReplicatedEntry {
+                    shard_id: 0,
                     order: 11,
                     epoch: 2,
                     origin_incarnation: [4; 16],
@@ -135,6 +139,7 @@ mod tests {
                     payload: p1,
                 },
                 ReplicatedEntry {
+                    shard_id: 3,
                     order: 12,
                     epoch: 2,
                     origin_incarnation: [4; 16],

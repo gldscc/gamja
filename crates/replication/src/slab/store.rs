@@ -585,14 +585,7 @@ impl SlabFabric {
     }
 }
 
-fn query_volume_capacity(store: Option<&Arc<Store>>) -> u64 {
-    store.and_then(|s| s.stats().ok()).map_or(0, |st| {
-        st.devices
-            .into_iter()
-            .map(|d| d.capacity)
-            .fold(0u64, u64::saturating_add)
-    })
-}
+pub(super) use super::degrade::{query_volume_capacity, resolve_cluster_map};
 
 struct StripeCommitAcc<'a> {
     epoch: u64,
@@ -600,19 +593,4 @@ struct StripeCommitAcc<'a> {
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
     committed_records: Vec<Arc<StripeRecord>>,
     committed_with_refs: Vec<(ExtentPtr, u64)>,
-}
-
-pub(super) fn resolve_cluster_map(
-    targets: &[ReplicaTarget],
-    existing: Option<ClusterMap>,
-) -> Result<Option<ClusterMap>> {
-    match existing {
-        Some(map) => Ok(Some(map)),
-        None if targets.len() > 1 => Ok(Some(ClusterMap::build(
-            1,
-            targets.to_vec(),
-            Default::default(),
-        )?)),
-        None => Ok(None),
-    }
 }

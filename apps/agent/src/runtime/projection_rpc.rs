@@ -35,7 +35,7 @@ impl AgentProjectionRpc {
     }
 
     fn store_for_shard(shard: &MicroStoreShard) -> ProjectionStore {
-        shard.pool.projection_store()
+        shard.projection_store()
     }
 }
 

@@ -39,11 +39,12 @@ pub(crate) fn encode_batch_body_header(
 fn encode_entry_meta_header(entry: &ReplicatedEntry) -> Result<[u8; ENTRY_META_HEADER_BYTES]> {
     let mutation_len = checked_u32_len(entry.mutation.len(), "replicated entry mutation length")?;
     let mut buf = [0u8; ENTRY_META_HEADER_BYTES];
-    buf[..8].copy_from_slice(&entry.order.to_le_bytes());
-    buf[8..16].copy_from_slice(&entry.epoch.to_le_bytes());
-    buf[16..32].copy_from_slice(&entry.origin_incarnation);
-    buf[32..40].copy_from_slice(&entry.origin_sequence.to_le_bytes());
-    buf[40..44].copy_from_slice(&mutation_len.to_le_bytes());
+    buf[..4].copy_from_slice(&entry.shard_id.to_le_bytes());
+    buf[4..12].copy_from_slice(&entry.order.to_le_bytes());
+    buf[12..20].copy_from_slice(&entry.epoch.to_le_bytes());
+    buf[20..36].copy_from_slice(&entry.origin_incarnation);
+    buf[36..44].copy_from_slice(&entry.origin_sequence.to_le_bytes());
+    buf[44..48].copy_from_slice(&mutation_len.to_le_bytes());
     Ok(buf)
 }
 
@@ -230,6 +231,7 @@ pub(crate) fn read_batch_body(
         let mut meta_buf = [0u8; ENTRY_META_HEADER_BYTES];
         input.read_exact(&mut meta_buf)?;
         let mut mcur = ByteCursor::new(&meta_buf);
+        let shard_id = mcur.read_u32_le()?;
         let order = mcur.read_u64_le()?;
         let epoch = mcur.read_u64_le()?;
         let origin_incarnation: [u8; 16] = mcur.read_bytes()?;
@@ -286,6 +288,7 @@ pub(crate) fn read_batch_body(
         }
 
         entries.push(ReplicatedEntry {
+            shard_id,
             order,
             epoch,
             origin_incarnation,
@@ -317,6 +320,7 @@ mod tests {
     #[test]
     fn encode_batch_body_header_fails_closed_when_entry_count_exceeds_u16() {
         let entry = ReplicatedEntry {
+            shard_id: 0,
             order: 1,
             epoch: 1,
             origin_incarnation: [1u8; 16],

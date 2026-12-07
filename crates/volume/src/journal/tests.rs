@@ -7,8 +7,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    fs::OpenOptions,
-    os::unix::ffi::OsStrExt,
+    fs::{self, OpenOptions},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -69,29 +68,21 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
         );
     }
 
-    const SHARDS: [u16; 2] = [2, 3];
+    const SHARDS: [u16; 2] = [0, 1];
     const ROOT_PATH: &[u8] = b"test/journal-pair/path";
     let bind =
-        |tx: &mut Transaction<'_>, path: &Path| tx.put(ROOT_PATH, path.as_os_str().as_bytes());
+        |tx: &mut Transaction<'_>, instance: u128| tx.put(ROOT_PATH, &instance.to_be_bytes());
     let measured = tempfile::tempdir()?;
-    let (store, anchor) = (
-        create_pool(measured.path()),
-        measured.path().join("sidecar"),
-    );
+    let store = create_pool(measured.path());
+    let container = Arc::clone(store.block_container());
     let before = store.generation()?;
-    let mut abandoned = None;
     assert!(matches!(
-        Shard::create_segmented_pair_with_binding(&anchor, store.clone(), SHARDS, |tx, path| {
-            abandoned = Some(path.to_owned());
-            assert!(path.join("0/publication").is_file() && path.join("1/publication").is_file());
-            bind(tx, path)?;
+        Shard::create_embedded_pair_with_binding(&container, store.clone(), SHARDS, |tx, inst| {
+            bind(tx, inst)?;
             Err(Error::Conflict("injected before binding".into()))
         }),
         Err(Error::Conflict(_))
     ));
-    let abandoned = abandoned.unwrap();
-    let sentinel = abandoned.join("keep");
-    fs::write(&sentinel, b"unpublished sibling")?;
     assert!(
         store.generation()? == before
             && SHARDS
@@ -104,12 +95,8 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
         tx.inject_fault(None)?;
         tx.abort()?;
     }
-    let both = Shard::create_segmented_pair_with_binding(&anchor, store.clone(), SHARDS, bind)?;
-    assert!(
-        store.generation()? == before + 1
-            && both.iter().all(|s| !s.has_pending().unwrap())
-            && model::fs::read_bounded(&sentinel, 64)? == b"unpublished sibling"
-    );
+    let both = Shard::create_embedded_pair_with_binding(&container, store.clone(), SHARDS, bind)?;
+    assert!(store.generation()? == before + 1 && both.iter().all(|s| !s.has_pending().unwrap()));
     let events = store.inner.group.lock().unwrap().io_events();
     assert!(events > 4);
 
@@ -119,20 +106,21 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
         (events, FaultAction::FailAfter, true, true),
     ] {
         let root = tempfile::tempdir()?;
-        let (store, anchor) = (create_pool(root.path()), root.path().join("sidecar"));
+        let store = create_pool(root.path());
+        let container = Arc::clone(store.block_container());
         {
             let mut tx = store.begin_write()?;
             tx.inject_fault(Some(FaultInjection { event, action }))?;
             tx.abort()?;
         }
         let mut unknown = None;
-        let result = Shard::create_segmented_pair_with_binding(
-            &anchor,
+        let result = Shard::create_embedded_pair_with_binding(
+            &container,
             store.clone(),
             SHARDS,
-            |tx, path| {
-                unknown = Some(path.to_owned());
-                bind(tx, path)
+            |tx, inst| {
+                unknown = Some(inst);
+                bind(tx, inst)
             },
         );
         assert!(if ambiguous {
@@ -147,29 +135,28 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
                 .is_none()
         }));
         drop(store);
+        drop(container);
 
         let store = reopen_pool(root.path());
+        let container = Arc::clone(store.block_container());
         for id in SHARDS {
             assert_eq!(Shard::has_binding(&store, id)?, durable);
         }
         if durable {
             assert_eq!(
                 store.get(ROOT_PATH)?.as_deref(),
-                Some(unknown.as_os_str().as_bytes())
+                Some(unknown.to_be_bytes().as_slice())
             );
-            for (lane, id) in SHARDS.into_iter().enumerate() {
-                assert!(
-                    !Shard::open(&unknown.join(lane.to_string()), store.clone(), id)?
-                        .has_pending()?
-                );
+            for id in SHARDS {
+                assert!(!Shard::open_embedded(&container, store.clone(), id, true)?.has_pending()?);
             }
         } else {
             assert!(store.get(ROOT_PATH)?.is_none());
             let both =
-                Shard::create_segmented_pair_with_binding(&anchor, store.clone(), SHARDS, bind)?;
+                Shard::create_embedded_pair_with_binding(&container, store.clone(), SHARDS, bind)?;
             assert!(
                 both.iter().all(|s| !s.has_pending().unwrap())
-                    && store.get(ROOT_PATH)?.as_deref() != Some(unknown.as_os_str().as_bytes())
+                    && store.get(ROOT_PATH)?.as_deref() != Some(unknown.to_be_bytes().as_slice())
             );
         }
     }

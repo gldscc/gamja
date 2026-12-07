@@ -109,10 +109,19 @@ impl Runtime {
         }
     }
 
-    /// Confirm linearizable Primary authority with Tier 1 quorum at the current `last_order`.
+    /// Confirm linearizable Primary authority with Tier 1 quorum at the current committed order.
     /// Zero overhead (`Ok(())`) when quorum replication is not attached.
     pub fn read_fence(&self) -> Result<()> {
-        self.read_fence_at(self.last_order())
+        self.require_healthy()?;
+        if let QuorumMode::Primary(coord) = self.quorum_mode()? {
+            let order = if self.shard_id() == 0 {
+                self.last_order()
+            } else {
+                coord.committed_order()
+            };
+            coord.read_fence(order)?;
+        }
+        Ok(())
     }
 
     /// Confirm linearizable Primary authority with Tier 1 quorum at `order`.
@@ -152,6 +161,26 @@ impl Runtime {
     }
 }
 
+impl contracts::storage::KvDurabilityPort for Runtime {
+    fn read_fence(&self, _scope_id: u64, _key_hint: Option<&[u8]>) -> Result<()> {
+        if self.is_follower() {
+            return Err(Error::Conflict(
+                "Tier 1 replica is a Follower; reads must route to the active Primary".into(),
+            ));
+        }
+        Runtime::read_fence(self)
+    }
+
+    fn before_write(&self, _scope_id: u64) -> Result<()> {
+        self.require_writable()
+    }
+
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        self.commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
+        Ok(true)
+    }
+}
+
 impl replication::ApprovalApplyPort for Runtime {
     fn last_order(&self) -> u64 {
         Runtime::last_order(self)
@@ -178,6 +207,10 @@ impl replication::ApprovalApplyPort for Runtime {
 
     fn project_through(&self, order: u64) -> Result<u64> {
         Runtime::project_through(self, order)
+    }
+
+    fn project_through_skipping_routed(&self, order: u64, skip_routed_from: u64) -> Result<u64> {
+        Runtime::project_through_skipping_routed(self, order, skip_routed_from)
     }
 
     fn truncate_after(&self, order: u64) -> Result<()> {

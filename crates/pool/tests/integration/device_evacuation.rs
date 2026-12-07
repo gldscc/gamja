@@ -32,15 +32,16 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
     }
     let directory = tempfile::tempdir().unwrap();
     let [a, b, c] = ["a", "b", "c"].map(|n| directory.path().join(n));
-    let pool = pool::Pool::create_image(&a, 2 << 20, Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&a, 16 << 20, Limits::default()).unwrap();
     pool.raw_store().join_online_image(&b, 512 << 20).unwrap();
-    let source = pattern_bytes(4 << 20, 0x123456789abcdef);
+    let object_body = pattern_bytes(512 * 1024, 0x123456789abcdef);
+    let source = pattern_bytes(6 << 20, 0x123456789abcdef);
     let object = pool
         .objects()
         .put_object(
             DatasetId(1),
             "body",
-            &mut std::io::Cursor::new(&source),
+            &mut std::io::Cursor::new(&object_body),
             ObjectCondition::Missing,
             &[],
         )
@@ -74,7 +75,7 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
     assert!(!child.wait().unwrap().success() && killed_during_copy);
 
     let pool = pool::Pool::open(&[a.clone(), b.clone(), c.clone()], Limits::default()).unwrap();
-    assert_eq!(read_object(pool.objects().as_ref(), &object), source);
+    assert_eq!(read_object(pool.objects().as_ref(), &object), object_body);
     pool.drain(Duration::from_secs(3)).unwrap();
     assert!(
         pool::evacuation::remove(&pool, 1, |_, _| Ok(()))
@@ -91,7 +92,10 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
         (before.unique_chunks, before.stored_chunk_bytes),
         (after.unique_chunks, after.stored_chunk_bytes)
     );
-    assert_eq!(read_object(reopened.objects().as_ref(), &object), source);
+    assert_eq!(
+        read_object(reopened.objects().as_ref(), &object),
+        object_body
+    );
     for (k, expected_chunk) in &seeded_rows {
         assert_eq!(
             reopened.raw_store().get(k).unwrap().unwrap().as_ref(),
@@ -109,20 +113,21 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
 
     let dir = tempfile::tempdir().unwrap();
     let [a, b, c] = ["a", "b", "c"].map(|n| dir.path().join(n));
-    let pool = pool::Pool::create_image(&a, 2 << 20, Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&a, 16 << 20, Limits::default()).unwrap();
     pool.raw_store().join_online_image(&b, 512 << 20).unwrap();
-    // Write ~3.6 MiB of incompressible bytes (member 0 holds ~2 MiB, so >1.5 MiB lands on member 1)
+    // Write ~6.4 MiB of incompressible bytes (member 0 btree_region holds ~4 MiB, so >2 MiB lands on member 1)
     // forcing a 1 MB/s throttle to pace past its initial 1_000_000-byte burst.
-    let mut source = vec![0u8; 3_600 * 1024];
+    let mut source = vec![0u8; 6_400 * 1024];
     for (idx, chunk) in source.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         *chunk = model::splitmix64((idx as u64).wrapping_add(0x99aa_bbcc_ddee_ff01)).to_le_bytes();
     }
+    let object_body = source[..512 * 1024].to_vec();
     let object = pool
         .objects()
         .put_object(
             DatasetId(1),
             "throttled-body",
-            &mut std::io::Cursor::new(&source),
+            &mut std::io::Cursor::new(&object_body),
             ObjectCondition::Missing,
             &[],
         )
@@ -153,7 +158,10 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
     // Reopen without member 1, join member d, and verify limit=0 runs uncapped.
     let d = dir.path().join("d");
     let reopened = pool::Pool::open(&[a.clone(), c.clone()], Limits::default()).unwrap();
-    assert_eq!(read_object(reopened.objects().as_ref(), &object), source);
+    assert_eq!(
+        read_object(reopened.objects().as_ref(), &object),
+        object_body
+    );
     reopened
         .raw_store()
         .join_online_image(&d, 512 << 20)
@@ -166,5 +174,8 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
     drop(reopened);
 
     let final_pool = pool::Pool::open(&[a, d], Limits::default()).unwrap();
-    assert_eq!(read_object(final_pool.objects().as_ref(), &object), source);
+    assert_eq!(
+        read_object(final_pool.objects().as_ref(), &object),
+        object_body
+    );
 }

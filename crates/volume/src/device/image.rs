@@ -61,10 +61,11 @@ impl Store {
                 "image copy requires a regular member".into(),
             ));
         }
-        let file = &device.physical.file;
+        let file = group.block_container().raw_file();
         let metadata = file.metadata()?;
         let length = metadata.len();
-        if length != device.physical.capacity {
+        let expected_length = group.block_container().superblock().capacity;
+        if length != expected_length {
             return Err(Error::Conflict("owned image size changed".into()));
         }
         let result = inspect(

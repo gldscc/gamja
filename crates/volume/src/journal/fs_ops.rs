@@ -1,14 +1,13 @@
 //! Filesystem, directory-fd, proof-slot offset, and owner identity helpers for journal shards.
 
-use super::{SLOTS, Shard, format::Page};
+use super::{SLOTS, format::Page};
 use crate::{
     Error, PAGE_BYTES, Result, Store,
     device::{AlignedPage, IoFile, direct_io},
 };
 use std::{
     fs::{self, File},
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -89,31 +88,6 @@ pub(in crate::journal) fn sync_created_parent(path: &Path, parent: Option<IoFile
         return Ok(());
     }
     sync_parent(path)
-}
-
-pub(in crate::journal) fn prepare_instance_path(anchor: &Path) -> Result<(u128, PathBuf)> {
-    match fs::DirBuilder::new().mode(0o700).create(anchor) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(anchor)?.is_dir() {
-                return Err(Error::InvalidArgument(
-                    "journal anchor is not a directory".into(),
-                ));
-            }
-        }
-        Err(error) => return Err(error.into()),
-    }
-    sync_parent(anchor)?;
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| Error::Io(std::io::Error::other(error.to_string())))?;
-    let instance = u128::from_be_bytes(nonce);
-    if instance == 0 {
-        return Err(Error::ResourceExhausted(
-            "empty journal instance identity".into(),
-        ));
-    }
-    Ok((instance, Shard::instance_directory(anchor, instance)))
 }
 
 pub(in crate::journal) fn next_owner() -> Result<u64> {

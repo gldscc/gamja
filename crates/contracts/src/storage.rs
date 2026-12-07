@@ -1,0 +1,319 @@
+//! Canonical pure-KV durability port ([`KvDurabilityPort`]) and `TKV1` binary batch codec SSOT
+//! shared across all 7 pure-KV engines (`Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, `Catalog`).
+#![forbid(unsafe_code)]
+
+use model::{
+    Error, Result,
+    binary::{BinaryReader, Magic, checked_u32_len},
+};
+
+/// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` pure-KV batches.
+pub const TKV1_MAGIC: &[u8; 4] = &Magic::TableKvMutation.as_4();
+/// Wire operation tag for `TKV1` KV put.
+pub const TKV1_OP_PUT: u8 = 1;
+/// Wire operation tag for `TKV1` KV delete.
+pub const TKV1_OP_DELETE: u8 = 2;
+
+/// Reserved `volume::Store` keyspace prefix for all table engine records.
+pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
+/// Reserved `volume::Store` keyspace prefix for per-branch overlays.
+pub const BRANCH_OVERLAY_PREFIX: &[u8] = b"\x82br/";
+/// Reserved `volume::Store` keyspace prefix for branch catalog/pin/history metadata.
+pub const BRANCH_META_PREFIX: &[u8] = b"\x82branch";
+/// Reserved `volume::Store` keyspace prefix for Auto-RAG metadata/index/DLQ records.
+pub const AUTO_RAG_KEY_PREFIX: &[u8] = b"\x82rag";
+/// Reserved `volume::Store` keyspace prefixes for RDB SQL rows, indexes, sequences, outbox, and vector indexes.
+pub const RDB_KEY_PREFIX: &[u8] = b"\x82rdb/";
+pub const RDB_DATA_PREFIX: &[u8] = b"\x83rdb/";
+pub const RDB_INTERNAL_PREFIX: &[u8] = b"\x83rdb_";
+/// Reserved `volume::Store` keyspace prefixes for SQS queue cells and deduplication records.
+pub const SQS_KEY_PREFIX: &[u8] = b"\x82sqs/";
+pub const SQS_CELL_PREFIX: &[u8] = b"SQS1\0";
+/// Reserved `volume::Store` keyspace prefixes for unified projection catalogs and virtual inodes.
+pub const PROJ_KEY_PREFIX: &[u8] = b"\x82proj/";
+pub const PROJ_INODE_KEY_PREFIX: &[u8] = b"\x82proj_inode/";
+/// Reserved `volume::Store` keyspace prefixes for container catalog KV records.
+pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
+pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
+
+/// Returns `true` when `key` belongs to one of the 7 authoritative pure-KV engine namespaces
+/// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
+pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
+    key.starts_with(TABLE_KEY_PREFIX)
+        || key.starts_with(BRANCH_OVERLAY_PREFIX)
+        || key.starts_with(BRANCH_META_PREFIX)
+        || key.starts_with(AUTO_RAG_KEY_PREFIX)
+        || key.starts_with(RDB_KEY_PREFIX)
+        || key.starts_with(RDB_DATA_PREFIX)
+        || key.starts_with(RDB_INTERNAL_PREFIX)
+        || key.starts_with(SQS_KEY_PREFIX)
+        || key.starts_with(SQS_CELL_PREFIX)
+        || key.starts_with(PROJ_KEY_PREFIX)
+        || key.starts_with(PROJ_INODE_KEY_PREFIX)
+        || key.starts_with(CAT_KEY_PREFIX)
+        || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
+}
+
+/// Canonical pure-KV durability, fencing, and Tier-1 quorum replication port across
+/// `Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, and `Catalog`.
+pub trait KvDurabilityPort: Send + Sync {
+    /// Enforce linearizability (e.g., quorum `ReadFence`) before serving a consistent read.
+    fn read_fence(&self, scope_id: u64, key_hint: Option<&[u8]>) -> Result<()> {
+        let _ = (scope_id, key_hint);
+        Ok(())
+    }
+
+    /// Gate a mutation before acquiring local write locks or staging a KV batch.
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        let _ = scope_id;
+        Ok(())
+    }
+
+    /// Commit a `TKV1` binary KV batch through writer fencing and Tier-1 quorum replication.
+    ///
+    /// Returns `Ok(true)` when the port replicated and projected the batch onto the shard `Store`,
+    /// or `Ok(false)` when running unbridged/standalone so the caller commits directly to `Store`.
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        let _ = (scope_id, encoded_ops);
+        Ok(false)
+    }
+
+    /// Invoked after a KV batch commits at storage `generation`.
+    fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
+        let _ = (scope_id, generation);
+        Ok(())
+    }
+}
+
+/// Standalone local [`KvDurabilityPort`] for unit tests without a Tier-1 approval runtime.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopKvDurabilityPort;
+
+impl KvDurabilityPort for NoopKvDurabilityPort {}
+
+/// Borrowed `TKV1` mutation operation decoded from or encoded into a `TKV1` batch frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvBatchOp<'a> {
+    Put(&'a [u8], &'a [u8]),
+    Delete(&'a [u8]),
+}
+
+/// Owned `TKV1` mutation operation for standalone codec round-trip proofs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedKvBatchOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+impl OwnedKvBatchOp {
+    pub fn as_borrowed(&self) -> KvBatchOp<'_> {
+        match self {
+            Self::Put(k, v) => KvBatchOp::Put(k, v),
+            Self::Delete(k) => KvBatchOp::Delete(k),
+        }
+    }
+}
+
+/// Storage-agnostic bounds enforced when decoding and validating a `TKV1` batch frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tkv1Limits {
+    pub max_transfer_bytes: usize,
+    pub max_ops: usize,
+    pub max_write_bytes: usize,
+    pub max_key_bytes: usize,
+    pub max_value_bytes: usize,
+}
+
+impl Default for Tkv1Limits {
+    fn default() -> Self {
+        Self {
+            max_transfer_bytes: 16 * 1024 * 1024,
+            max_ops: 65_536,
+            max_write_bytes: 16 * 1024 * 1024,
+            max_key_bytes: 8192,
+            max_value_bytes: 65_536,
+        }
+    }
+}
+
+/// Encode `ops` into the canonical `TKV1` binary batch format.
+pub fn encode_tkv1_ops<'a, I>(ops: I, capacity_hint: usize) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = KvBatchOp<'a>>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let iter = ops.into_iter();
+    let count = u32::try_from(iter.len())
+        .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32".into()))?;
+    let mut out = Vec::with_capacity(capacity_hint.max(8));
+    out.extend_from_slice(TKV1_MAGIC);
+    out.extend_from_slice(&count.to_be_bytes());
+    for op in iter {
+        match op {
+            KvBatchOp::Put(key, value) => {
+                let klen = checked_u32_len(key.len(), "TKV1 key")?;
+                let vlen = checked_u32_len(value.len(), "TKV1 value")?;
+                out.push(TKV1_OP_PUT);
+                out.extend_from_slice(&klen.to_be_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&vlen.to_be_bytes());
+                out.extend_from_slice(value);
+            }
+            KvBatchOp::Delete(key) => {
+                let klen = checked_u32_len(key.len(), "TKV1 key")?;
+                out.push(TKV1_OP_DELETE);
+                out.extend_from_slice(&klen.to_be_bytes());
+                out.extend_from_slice(key);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encode owned operations via [`encode_tkv1_ops`].
+pub fn encode_tkv1_owned(ops: &[OwnedKvBatchOp]) -> Result<Vec<u8>> {
+    encode_tkv1_ops(ops.iter().map(OwnedKvBatchOp::as_borrowed), 64)
+}
+
+/// Single-pass `TKV1` decoder mapping directly into caller-owned operation values.
+pub fn decode_tkv1_with<'a, T>(
+    bytes: &'a [u8],
+    limits: &Tkv1Limits,
+    is_allowed_kv_key: impl Fn(&[u8]) -> bool,
+    mut on_op: impl FnMut(&'a [u8], Option<&'a [u8]>) -> T,
+) -> Result<Vec<T>> {
+    if bytes.len() > limits.max_transfer_bytes {
+        return Err(Error::InvalidArgument(
+            "TKV1 batch exceeds store transfer limit".into(),
+        ));
+    }
+    let mut reader = BinaryReader::new(bytes, "TKV1 batch");
+    reader.expect_magic(TKV1_MAGIC)?;
+    let count = reader.read_u32_be()? as usize;
+    if count > limits.max_ops {
+        return Err(Error::InvalidArgument(
+            "TKV1 batch operation count exceeds store write limit".into(),
+        ));
+    }
+
+    let mut ops = Vec::with_capacity(count.min(256));
+    let mut write_ops = 0usize;
+    let mut write_bytes = 0usize;
+
+    for _ in 0..count {
+        let tag = reader.read_u8()?;
+        let klen = reader.read_u32_be()? as usize;
+        if klen > limits.max_key_bytes {
+            return Err(Error::InvalidArgument(
+                "TKV1 key exceeds max key bytes".into(),
+            ));
+        }
+        let key = reader.read_slice(klen)?;
+        if !is_allowed_kv_key(key) {
+            return Err(Error::InvalidArgument(
+                "TKV1 key outside authoritative pure-KV engine namespaces".into(),
+            ));
+        }
+        write_bytes = write_bytes.saturating_add(key.len());
+
+        let mapped = match tag {
+            TKV1_OP_PUT => {
+                let vlen = reader.read_u32_be()? as usize;
+                if vlen > limits.max_value_bytes {
+                    return Err(Error::InvalidArgument(
+                        "TKV1 value exceeds max value bytes".into(),
+                    ));
+                }
+                let val = reader.read_slice(vlen)?;
+                write_ops = write_ops.saturating_add(1);
+                write_bytes = write_bytes.saturating_add(vlen);
+                on_op(key, Some(val))
+            }
+            TKV1_OP_DELETE => {
+                write_ops = write_ops.saturating_add(1);
+                on_op(key, None)
+            }
+            _ => {
+                return Err(Error::Corruption("unknown TKV1 operation tag".into()));
+            }
+        };
+        ops.push(mapped);
+    }
+
+    reader.finish()?;
+    if write_ops > limits.max_ops || write_bytes > limits.max_write_bytes {
+        return Err(Error::InvalidArgument(
+            "TKV1 batch write cost exceeds store write limit".into(),
+        ));
+    }
+    Ok(ops)
+}
+
+/// Decode and validate a `TKV1` binary batch frame against `limits` and key-namespace rules.
+pub fn decode_tkv1_ops<'a>(
+    bytes: &'a [u8],
+    limits: &Tkv1Limits,
+    is_allowed_kv_key: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<KvBatchOp<'a>>> {
+    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |key, val| match val {
+        Some(v) => KvBatchOp::Put(key, v),
+        None => KvBatchOp::Delete(key),
+    })
+}
+
+/// Decode owned operations via [`decode_tkv1_ops`].
+pub fn decode_tkv1_owned(
+    bytes: &[u8],
+    limits: &Tkv1Limits,
+    is_allowed_kv_key: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<OwnedKvBatchOp>> {
+    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |key, val| match val {
+        Some(v) => OwnedKvBatchOp::Put(key.to_vec(), v.to_vec()),
+        None => OwnedKvBatchOp::Delete(key.to_vec()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::{assert_rejects_legacy_json, assert_unchecksummed_codec_contract};
+
+    #[test]
+    fn tkv1_codec_satisfies_binary_contract_and_covers_all_seven_engines() {
+        let sample = vec![
+            OwnedKvBatchOp::Put(b"\x82tbl/1/item/a".to_vec(), b"tbl-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82br/dev\0k".to_vec(), b"br-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82rag_policy/p1".to_vec(), b"rag-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82rdb/r/1".to_vec(), b"rdb-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x83rdb/r/2".to_vec(), b"rdb-data".to_vec()),
+            OwnedKvBatchOp::Put(b"\x83rdb_ob/1".to_vec(), b"rdb-ob".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82sqs/q1".to_vec(), b"sqs-val".to_vec()),
+            OwnedKvBatchOp::Put(b"SQS1\0m\0abcdefgh".to_vec(), b"sqs-cell".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82proj/p1".to_vec(), b"proj-val".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82proj_inode/p1\0i1".to_vec(), b"inode".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82cat/c1".to_vec(), b"cat-val".to_vec()),
+            OwnedKvBatchOp::Delete(b"\x81pool/protocol/v1/\x0acontainers\0old".to_vec()),
+        ];
+
+        assert_unchecksummed_codec_contract(
+            &sample,
+            Magic::TableKvMutation,
+            |ops| encode_tkv1_owned(ops),
+            |bytes| decode_tkv1_owned(bytes, &Tkv1Limits::default(), is_authoritative_kv_key),
+        );
+        assert_rejects_legacy_json(|bytes| {
+            decode_tkv1_owned(bytes, &Tkv1Limits::default(), is_authoritative_kv_key)
+        });
+
+        // Unauthorized namespaces must still fail closed.
+        let bad = encode_tkv1_owned(&[OwnedKvBatchOp::Put(
+            b"\x80pool/secret".to_vec(),
+            b"bad".to_vec(),
+        )])
+        .unwrap();
+        assert!(matches!(
+            decode_tkv1_owned(&bad, &Tkv1Limits::default(), is_authoritative_kv_key),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}

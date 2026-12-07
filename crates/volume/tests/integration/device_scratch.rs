@@ -4,7 +4,7 @@ use volume::{PAGE_BYTES, SEGMENT_BYTES, format};
 
 #[test]
 fn scratch_pages_span_segments_stay_unacknowledged_on_abort_and_preserve_payload_tail() {
-    let cap = format::DATA_START + 5 * SEGMENT_BYTES;
+    let cap = 8 * (format::DATA_START + 5 * SEGMENT_BYTES);
     {
         let dir = tempfile::tempdir().unwrap();
         let store = create_arc_store(&dir.path().join("scratch.img"), cap, Default::default());

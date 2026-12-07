@@ -184,6 +184,8 @@ define_magics! {
     PoolBlockApprovalRef => b"BAR1",
     /// Pool files Tier 1 approval mutation tag (`crates/pool/src/owner/files_approval/range.rs`).
     PoolFilesApproval => b"NFS2",
+    /// Pool multi-shard Tier 1 approval routing envelope (`crates/contracts/src/replication/quorum.rs`).
+    PoolShardRoute => b"GJS1",
     /// Pool native blob stage v2 shared-manifest record (`crates/pool/src/blob/format.rs`).
     PoolBlobStageV2 => b"NBS2",
     /// Pool GC mark bitmap page header (`crates/pool/src/gc/mark/mod.rs`).
@@ -369,7 +371,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 102);
+        assert_eq!(Magic::ALL.len(), 103);
     }
 
     #[test]

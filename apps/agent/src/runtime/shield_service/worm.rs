@@ -19,7 +19,7 @@ impl AgentShieldRpc {
     fn worm_store_for_shard(shard: &MicroStoreShard) -> WormLockStore {
         WormLockStore::with_slab(
             Arc::clone(&shard.store),
-            Arc::clone(shard.pool.blob().slab()),
+            Arc::clone(shard.pool().blob().slab()),
         )
     }
 

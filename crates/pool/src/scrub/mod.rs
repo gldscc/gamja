@@ -8,7 +8,6 @@ mod tier2;
 #[cfg(test)]
 mod tests;
 
-use crate::{IntoPoolStorageAccess, PoolStorageAccess};
 use contracts::{
     events::{CloudEvent, EventSeverity},
     slab::SlabId,
@@ -179,10 +178,10 @@ struct ScrubCursors {
     slab_after: Option<SlabId>,
 }
 
-/// Bounded `P2` idle bit-rot scrubber decoupled behind [`PoolStorageAccess`],
+/// Bounded `P2` idle bit-rot scrubber over a shard's `volume::Store`,
 /// verifying committed payload extents and Tier 2 shards.
 pub struct BitRotScrubber {
-    storage: Arc<dyn PoolStorageAccess>,
+    store: Arc<volume::Store>,
     config: ScrubConfig,
     dynamic_iops_limit: Arc<AtomicU32>,
     cursors: Mutex<ScrubCursors>,
@@ -190,16 +189,16 @@ pub struct BitRotScrubber {
 }
 
 impl BitRotScrubber {
-    /// Construct a scrubber using any [`PoolStorageAccess`] implementation (e.g. `Arc<Pool>` or `Arc<volume::Store>`).
-    pub fn new(storage: impl IntoPoolStorageAccess) -> Result<Self> {
-        Self::with_config(storage, ScrubConfig::default())
+    /// Construct a scrubber over a shard's `volume::Store`.
+    pub fn new(store: Arc<volume::Store>) -> Result<Self> {
+        Self::with_config(store, ScrubConfig::default())
     }
 
-    /// Construct a scrubber with an explicit [`ScrubConfig`] over a [`PoolStorageAccess`] port.
-    pub fn with_config(storage: impl IntoPoolStorageAccess, config: ScrubConfig) -> Result<Self> {
+    /// Construct a scrubber with an explicit [`ScrubConfig`] over a shard's `volume::Store`.
+    pub fn with_config(store: Arc<volume::Store>, config: ScrubConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
-            storage: storage.into_storage_access(),
+            store,
             config,
             dynamic_iops_limit: Arc::new(AtomicU32::new(0)),
             cursors: Mutex::new(ScrubCursors::default()),
@@ -223,9 +222,9 @@ impl BitRotScrubber {
         }
     }
 
-    /// Borrow the underlying [`PoolStorageAccess`] port.
-    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
-        &self.storage
+    /// Borrow the underlying `volume::Store`.
+    pub fn store(&self) -> &Arc<volume::Store> {
+        &self.store
     }
 
     pub fn config(&self) -> &ScrubConfig {

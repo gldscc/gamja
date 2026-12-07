@@ -10,7 +10,7 @@ fn one_raw_image_owns_objects_and_inode_blocks() {
     let path = dir.path().join("volume.img");
     {
         let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let body = vec![b'a'; 200_000];
         let object = objects
             .put_object(
@@ -55,15 +55,7 @@ fn one_raw_image_owns_objects_and_inode_blocks() {
             .map(|e| e.unwrap().file_name())
             .collect();
         entries.sort();
-        assert_eq!(
-            entries,
-            vec![
-                std::ffi::OsString::from("volume.img"),
-                std::ffi::OsString::from("volume.img.overlay.wal"),
-                std::ffi::OsString::from("volume.img.slab"),
-                std::ffi::OsString::from("volume.img.store-approval")
-            ]
-        );
+        assert_eq!(entries, vec![std::ffi::OsString::from("volume.img")]);
     }
     let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(2), false).unwrap();
@@ -81,7 +73,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
     {
         let pool = Pool::create_image(&first, 16 << 20, volume::Limits::default()).unwrap();
         id = pool.id();
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         objects
             .put_object(
                 DatasetId(1),
@@ -105,7 +97,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
     }
     let pool = Pool::open(&[second.clone(), first.clone()], volume::Limits::default()).unwrap();
     assert_eq!(pool.id(), id);
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     let object = objects.head_object(DatasetId(1), "before").unwrap();
     let mut bytes = Vec::new();
     objects

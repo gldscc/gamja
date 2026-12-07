@@ -3,11 +3,11 @@
 
 mod write;
 
-use crate::{
-    approval::Runtime,
-    branch::commit::{BranchDurabilityBridge, NoopBranchBridge, PoolApprovalBranchBridge},
+use crate::approval::Runtime;
+use contracts::{
+    branch::{AsOfPoint, BranchId},
+    storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
-use contracts::branch::{AsOfPoint, BranchId};
 use model::Result;
 use std::sync::Arc;
 use volume::{Snapshot, Store};
@@ -16,7 +16,7 @@ use volume::{Snapshot, Store};
 #[derive(Clone)]
 pub struct BranchOverlayView {
     inner: branch::OverlayView,
-    bridge: Arc<dyn BranchDurabilityBridge>,
+    bridge: Arc<dyn KvDurabilityPort>,
 }
 
 impl BranchOverlayView {
@@ -24,19 +24,19 @@ impl BranchOverlayView {
     pub fn open(store: Arc<Store>, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
         Ok(Self {
             inner: branch::OverlayView::open(store, branch_id, as_of)?,
-            bridge: Arc::new(NoopBranchBridge),
+            bridge: Arc::new(NoopKvDurabilityPort),
         })
     }
 
-    /// Attach a [`BranchDurabilityBridge`] (builder-style).
-    pub fn with_bridge(mut self, bridge: Arc<dyn BranchDurabilityBridge>) -> Self {
+    /// Attach a [`KvDurabilityPort`] (builder-style).
+    pub fn with_bridge(mut self, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         self.bridge = bridge;
         self
     }
 
     /// Attach a `pool::approval::Runtime` for Tier-1 fencing and replication (builder-style).
     pub fn with_approval_runtime(self, runtime: Arc<Runtime>) -> Self {
-        self.with_bridge(Arc::new(PoolApprovalBranchBridge::new(runtime)))
+        self.with_bridge(runtime)
     }
 
     /// Attach an exact pinned base `Snapshot` matching `as_of_generation` for direct base reads.

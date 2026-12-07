@@ -194,6 +194,7 @@ pub(crate) fn dummy_batch(
         entry_term: AuthorityTerm(term),
         leader_commit: order,
         entries: vec![contracts::replication::ReplicatedEntry {
+            shard_id: 0,
             order,
             epoch: 1,
             origin_incarnation: [1; 16],

@@ -12,7 +12,6 @@ mod writer;
 
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -124,22 +123,13 @@ impl DeltaOverlayManager {
         limits: &Limits,
         budget: &Budget,
         lock_domain: LockDomain,
-        wal_dir: Option<&Path>,
     ) -> Result<Self> {
-        let (control_path, is_image, group_id) = group.control_device_info();
         let container = group.block_container();
-        let (mut wal, recovered) = OverlayWal::open_and_replay(
-            control_path,
-            is_image,
-            group_id,
-            wal_dir,
-            container.as_ref(),
-        )?;
+        let (mut wal, recovered) = OverlayWal::open_and_replay(container)?;
         let wal_enabled = wal.is_enabled();
         let mut threshold = default_flush_threshold_bytes(limits);
-        if let Some(ring_cap) = wal.ring_capacity() {
-            threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
-        }
+        let ring_cap = wal.ring_capacity();
+        threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
         let bg_flush = Arc::new(bg_flush::BgFlusher::new());
         let mut charged = 0usize;
         if !recovered.is_empty() {
@@ -237,10 +227,6 @@ impl DeltaOverlayManager {
 
     pub(crate) fn is_wal_enabled(&self) -> bool {
         self.wal_enabled.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_wal_enabled(&self, enabled: bool) {
-        self.wal_enabled.store(enabled, Ordering::Release);
     }
 
     pub(crate) fn has_pending(&self) -> bool {

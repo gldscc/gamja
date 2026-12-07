@@ -177,7 +177,7 @@ impl TableRuntime {
     {
         config.partition_id.validate()?;
         config.group_id.validate()?;
-        let bridge = Arc::new(PoolDurabilityBridge::for_store(runtime.clone(), &store));
+        let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
             .with_partition_id(config.partition_id)?;
         let gsi_sink = make_gsi_sink(engine.clone());

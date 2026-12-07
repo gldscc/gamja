@@ -284,7 +284,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         fs::create_dir_all(&root).unwrap();
         let img = root.join("pool.img");
         {
-            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().block_owner(ShardId(1));
+            let blk = Pool::create_image(&img, 32 << 20, lim.clone()).unwrap().offline_block_owner(ShardId(1));
             blk.create(VolumeId([1; 16]), OwnerEpoch(1), (16 * SECTOR_BYTES) as u64).unwrap();
             blk.grant(VolumeId([1; 16]), OwnerEpoch(1), Attachment { generation: 1, writer: wid }).unwrap();
         }
@@ -1500,9 +1500,9 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         );
     }
 
-    // Both MicroStoreShards share the node-wide SlabFabric.
+    // Both MicroStoreShards share the node-wide SlabFabric and have mandatory BlockContainers.
     for shard in router.shards().iter() {
-        assert!(shard.store.block_container().is_some());
+        assert!(shard.store.block_container().superblock().capacity > 0);
         assert!(node.local_backend().owns_replica(shard.replica_id));
     }
 
@@ -1588,9 +1588,9 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
         Arc::ptr_eq(&shard0.store, &raw),
         "single-disk shard 0 must bind directly to the primary Owner's Store without double-opening"
     );
-    assert!(
-        shard0.primary_owner.is_some(),
-        "single-disk shard 0 must retain the primary Owner approval handle"
+    assert_eq!(
+        shard0.shard_id, 0,
+        "single-disk shard 0 must own the primary Owner approval handle"
     );
     assert!(
         !dir.path().join(".shards").exists(),

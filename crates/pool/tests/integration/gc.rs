@@ -15,13 +15,13 @@ use std::{
 };
 
 fn body(pool: &Pool, object: &ObjectInfo) -> Vec<u8> {
-    read_object(pool.user_objects().as_ref(), object)
+    read_object(pool.offline_user_objects().as_ref(), object)
 }
 
 #[test]
 fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_roots() {
     let dir = tempfile::tempdir().unwrap();
-    let image = create_image(dir.path(), "pool.img", 384 << 20, volume::Limits::default()).unwrap();
+    let image = create_image(dir.path(), "pool.img", 768 << 20, volume::Limits::default()).unwrap();
     let (live_bytes, dead_bytes, base_bytes, prepared_bytes, pending_bytes, detached_bytes) = (
         bytes(300_000, 1),
         bytes(1_400_000, 2),
@@ -41,7 +41,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
     let (original, current, prepared, inode, detached_receipt);
     {
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         original = objects
             .publication()
             .unwrap()
@@ -173,7 +173,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
 
     {
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         assert_eq!(
             (
                 body(&pool, &objects.head_object(DatasetId(1), "object").unwrap()),
@@ -312,10 +312,10 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
     }
 
     let tiny_img =
-        create_image(dir.path(), "tiny.img", 320 << 20, volume::Limits::default()).unwrap();
+        create_image(dir.path(), "tiny.img", 768 << 20, volume::Limits::default()).unwrap();
     for round in 0..4 {
         let pool = Pool::open(std::slice::from_ref(&tiny_img), volume::Limits::default()).unwrap();
-        pool.user_objects()
+        pool.offline_user_objects()
             .put_object(
                 DatasetId(1),
                 &format!("live-{round}"),
@@ -351,14 +351,14 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         let image = create_image(
             dir.path(),
             "mixed.img",
-            384 << 20,
+            768 << 20,
             volume::Limits::default(),
         )
         .unwrap();
         let (a, b) = (bytes(100_000, 40), bytes(110_000, 41));
         let seed = |dead: &str, dead_seed: u64, live: &str, live_bytes: &[u8]| {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-            let objs = pool.user_objects();
+            let objs = pool.offline_user_objects();
             objs.put_object(
                 DatasetId(1),
                 dead,
@@ -406,11 +406,17 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 (
                     body(
                         &pool,
-                        &pool.user_objects().head_object(DatasetId(1), "a").unwrap()
+                        &pool
+                            .offline_user_objects()
+                            .head_object(DatasetId(1), "a")
+                            .unwrap()
                     ),
                     body(
                         &pool,
-                        &pool.user_objects().head_object(DatasetId(1), "b").unwrap()
+                        &pool
+                            .offline_user_objects()
+                            .head_object(DatasetId(1), "b")
+                            .unwrap()
                     )
                 ),
                 (a.clone(), b.clone())
@@ -441,7 +447,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
             original = pool
-                .user_objects()
+                .offline_user_objects()
                 .put_object(
                     DatasetId(1),
                     "object",
@@ -473,7 +479,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         assert_eq!(
             Pool::open(&[image], volume::Limits::default())
                 .unwrap()
-                .user_objects()
+                .offline_user_objects()
                 .head_object(DatasetId(1), "object")
                 .unwrap(),
             original
@@ -505,7 +511,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
             for i in 0..extra_objects {
-                pool.user_objects()
+                pool.offline_user_objects()
                     .put_object_bytes(
                         DatasetId(1),
                         &format!("pad-{i:03}"),
@@ -515,7 +521,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                     )
                     .unwrap();
             }
-            pool.user_objects()
+            pool.offline_user_objects()
                 .put_object(
                     DatasetId(1),
                     "current",
@@ -535,7 +541,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
             body(
                 &pool,
                 &pool
-                    .user_objects()
+                    .offline_user_objects()
                     .head_object(DatasetId(1), "current")
                     .unwrap()
             ),
@@ -551,13 +557,13 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         let image = create_image(
             dir.path(),
             "online-concurrent.img",
-            384 << 20,
+            768 << 20,
             volume::Limits::default(),
         )
         .unwrap();
         let pool =
             Arc::new(Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap());
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let live_keep = bytes(200_000, 101);
         objects
             .put_object(
@@ -619,7 +625,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         let writer = std::thread::spawn({
             let (wp, ws, wc) = (pool.clone(), stop.clone(), writes_done.clone());
             move || {
-                let svc = wp.user_objects();
+                let svc = wp.offline_user_objects();
                 let mut seq = 0u64;
                 while !ws.load(Ordering::Acquire) {
                     let payload = format!("version-{seq:06}-payload-data").into_bytes();
@@ -652,7 +658,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 live_keep.clone(),
             );
             move || {
-                let svc = rp.user_objects();
+                let svc = rp.offline_user_objects();
                 while !rs.load(Ordering::Acquire) {
                     let info = svc.head_object(DatasetId(1), "keep-me").unwrap();
                     assert_eq!(body(&rp, &info), exp);
@@ -682,7 +688,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             body(
                 &reopened,
                 &reopened
-                    .user_objects()
+                    .offline_user_objects()
                     .head_object(DatasetId(1), "keep-me")
                     .unwrap()
             ),
@@ -690,7 +696,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         );
         for slot in 0..8u64.min(written) {
             let info = reopened
-                .user_objects()
+                .offline_user_objects()
                 .head_object(DatasetId(1), &format!("hot-{slot}"))
                 .unwrap();
             assert!(body(&reopened, &info).starts_with(b"version-"));
@@ -709,7 +715,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         )
         .unwrap();
         let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let (live60, dead40) = (bytes(600_000, 201), bytes(400_000, 202));
         objects
             .put_object(
@@ -924,7 +930,7 @@ fn online_gc_unified_extent_root_visitors_trace_builtin_and_registered_domains()
     .unwrap();
     let pool =
         Arc::new(Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap());
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     let payload = bytes(200_000, 11);
     objects
         .put_object(

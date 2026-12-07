@@ -524,6 +524,10 @@ impl RdbEngine {
         } else {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
             let store = self.store_for_table(root_db_id, table_oid)?;
+            let durability = self
+                .store_router
+                .durability_for_store(&store)
+                .map_err(RdbError::from_model_error)?;
             let tx_id = self.tx_manager.begin(crate::mvcc::BeginTxParams {
                 database: db.name.clone(),
                 branch: db.branch_id.clone(),
@@ -531,6 +535,7 @@ impl RdbEngine {
                 read_only: false,
                 store,
                 slab: std::sync::Arc::clone(&self.slab),
+                durability,
             })?;
             Ok((tx_id, true))
         }

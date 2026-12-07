@@ -6,6 +6,7 @@ use contracts::{
     BlobPort, OperationAllocator,
     files::FilesError,
     frames::FrameSink,
+    storage::{KvDurabilityPort, NoopKvDurabilityPort},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
         ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionPort, ProjectionRef,
@@ -22,6 +23,7 @@ pub struct ProjectionStore {
     pub(super) store: Arc<Store>,
     pub(super) blob: Arc<dyn BlobPort + Send + Sync>,
     pub(super) allocator: Arc<dyn OperationAllocator + Send + Sync>,
+    pub(super) durability: Arc<dyn KvDurabilityPort>,
     pub(super) clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(super) overlay_lock: Arc<Mutex<()>>,
 }
@@ -36,6 +38,7 @@ impl ProjectionStore {
             store,
             blob: blob_port,
             allocator,
+            durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
@@ -51,9 +54,16 @@ impl ProjectionStore {
             store,
             blob,
             allocator,
+            durability: Arc::new(NoopKvDurabilityPort),
             clock_ms: Arc::new(now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Attach a shard-scoped [`KvDurabilityPort`] for Tier-1 fencing and replication.
+    pub fn with_durability(mut self, durability: Arc<dyn KvDurabilityPort>) -> Self {
+        self.durability = durability;
+        self
     }
 
     /// Attach a deterministic millisecond clock (useful for tests).
@@ -233,6 +243,7 @@ impl ProjectionPort for ProjectionStore {
         overlay::write_file_overlay(
             overlay::OverlayWriteContext {
                 store: &self.store,
+                durability: &self.durability,
                 blob: self.blob.as_ref(),
                 allocator: self.allocator.as_ref(),
             },
@@ -257,7 +268,10 @@ impl ProjectionPort for ProjectionStore {
         record.rbac.authorize(principal, roles, true)?;
         let _guard = self.lock_overlay()?;
         overlay::create_entry_overlay(
-            &self.store,
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
             &record,
             parent_inode,
             name,
@@ -280,7 +294,10 @@ impl ProjectionPort for ProjectionStore {
         record.rbac.authorize(principal, roles, true)?;
         let _guard = self.lock_overlay()?;
         overlay::create_entry_overlay(
-            &self.store,
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
             &record,
             parent_inode,
             name,
@@ -301,7 +318,15 @@ impl ProjectionPort for ProjectionStore {
         let record = self.get_projection(projection_id)?;
         record.rbac.authorize(principal, roles, true)?;
         let _guard = self.lock_overlay()?;
-        overlay::unlink_entry_overlay(&self.store, &record, parent_inode, name)
+        overlay::unlink_entry_overlay(
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
+            &record,
+            parent_inode,
+            name,
+        )
     }
 
     fn rename_overlay(
@@ -317,7 +342,10 @@ impl ProjectionPort for ProjectionStore {
         record.rbac.authorize(actor.principal, actor.roles, true)?;
         let _guard = self.lock_overlay()?;
         overlay::rename_entry_overlay(
-            &self.store,
+            overlay::OverlayStoreContext {
+                store: &self.store,
+                durability: &self.durability,
+            },
             &record,
             overlay::OverlayRename {
                 src_parent: source_parent_inode,

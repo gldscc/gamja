@@ -11,7 +11,7 @@ fn online_expansion_spreads_segments_preserves_views_rejects_bad_media_and_fence
     {
         let dir = tempfile::tempdir()?;
         let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        let mut group = Group::create_image(&first, 128 << 20)?;
+        let mut group = Group::create_image(&first, 1024 << 20)?;
         let original = group.append_bytes(b"before growth")?;
         let block = vec![0u8; 1024 * 1024];
         let mut remaining = SEGMENT_BYTES as usize - PAGE_BYTES - b"before growth".len();
@@ -65,7 +65,8 @@ fn online_expansion_spreads_segments_preserves_views_rejects_bad_media_and_fence
             (store.join_online_image(&second, capacity)?, store.root()?),
             (1, root)
         );
-        let expanded = store.grow_online_image(0, 32 << 20)?;
+        let btree_cap0 = store.block_container().btree_window().1;
+        let expanded = store.grow_online_image(1, 32 << 20)?;
         assert_eq!(store.snapshot()?.generation(), expanded);
         store.transaction(|tx| tx.put(b"key", b"new"))?;
         assert!(
@@ -83,11 +84,11 @@ fn online_expansion_spreads_segments_preserves_views_rejects_bad_media_and_fence
                 + space.reusable_extent_bytes
                 + space.unallocated_extent_bytes
                 + space.reserved_bytes,
-            48 << 20
+            btree_cap0 + (32 << 20)
         );
         drop((snapshot, old));
         store.drain(std::time::Duration::from_secs(1))?;
-        assert!(store.grow_online_image(0, 64 << 20).is_err() && store.is_draining());
+        assert!(store.grow_online_image(1, 64 << 20).is_err() && store.is_draining());
         drop(store);
         assert_eq!(
             Store::new(Group::open(&[first, second])?, Limits::default())?

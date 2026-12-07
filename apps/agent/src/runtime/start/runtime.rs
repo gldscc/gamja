@@ -38,7 +38,7 @@ pub(super) fn start_rpc_and_metrics(
     let (ca, cert, key) = storage.tls_tuple().ok_or(Error::InvalidArgument(
         "gamja-agent requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
     ))?;
-    let store_for_mem = storage.owner.raw_store();
+    let store_for_mem = storage.primary_owner().raw_store();
     let mut server_cfg = ServerConfig::mtls(config.network.rpc_bind);
     server_cfg.allow_console_admin = config.security.allow_console_admin;
     server_cfg.max_workers = (config.network.max_blocking_workers * 2)
@@ -89,7 +89,7 @@ pub(super) fn start_rpc_and_metrics(
 
     let metrics = if let Some(metrics_bind) = config.network.metrics_bind {
         let admin_for_metrics = repl_shield.admin.clone();
-        let store_for_metrics = storage.owner.raw_store();
+        let store_for_metrics = storage.primary_owner().raw_store();
         let rpc_for_metrics = rpc_metrics.clone();
         let table_for_metrics = data.table_router.clone();
         let handle = start_metrics_server(
@@ -139,7 +139,7 @@ pub(super) fn spawn_background_workers(
     repl_shield: &ReplicationAndShield,
 ) -> Result<TaskSupervisor> {
     let workers = TaskSupervisor::new();
-    let raw_store = storage.owner.raw_store();
+    let raw_store = storage.primary_owner().raw_store();
 
     if let Some(repl) = &repl_shield.replication {
         if let Some(interval) = repl.sweep_interval() {

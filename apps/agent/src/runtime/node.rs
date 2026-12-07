@@ -48,7 +48,6 @@ pub(super) struct AgentIdentity {
 
 /// Owned data-plane storage engines, catalogs, and replication handles.
 pub(super) struct DataPlaneHandles {
-    pub(super) pool: Option<Arc<pool::approval::Owner>>,
     pub(super) microstore: Arc<MicroStoreRouter>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
@@ -76,6 +75,7 @@ pub(super) struct RuntimeSupervision {
     pub(super) metrics: Option<MetricsServerHandle>,
     pub(super) bootstrap: Option<BootstrapHandle>,
     pub(super) workers: TaskSupervisor,
+    pub(super) shut_down: bool,
 }
 
 /// Running standalone `gamja-agent` process/node handle.
@@ -132,7 +132,7 @@ impl AgentNode {
     }
 
     pub fn raw_store(&self) -> Option<Arc<volume::Store>> {
-        self.data.pool.as_ref().map(|owner| owner.raw_store())
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().raw_store())
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
@@ -179,7 +179,7 @@ impl AgentNode {
     }
 
     pub fn pool_runtime(&self) -> Option<Arc<pool::approval::Runtime>> {
-        self.data.pool.as_ref().map(|owner| owner.runtime().clone())
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().runtime().clone())
     }
 
     pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
@@ -236,10 +236,10 @@ impl AgentNode {
     }
 
     pub fn branch_store(&self) -> Result<pool::branch::BranchStore> {
-        let store = self
-            .raw_store()
-            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
-        Ok(pool::branch::BranchStore::new(store))
+        if self.runtime.shut_down {
+            return Err(Error::Conflict("agent pool store is stopped".into()));
+        }
+        Ok(self.data.microstore.primary_shard().branch_store())
     }
 
     pub fn block_owner(&self) -> Option<Arc<dyn contracts::block::BlockOwner>> {
@@ -341,6 +341,9 @@ impl AgentNode {
         let shards = self.data.microstore.shards();
         for &id in &ids {
             if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
+                if let Some(workers) = self.runtime.approval_workers.as_ref() {
+                    workers.attach_owner(shard.owner.as_ref(), 2)?;
+                }
                 self.data.slab_plane.register_local_disk(shard);
             }
         }
@@ -450,15 +453,6 @@ impl AgentNode {
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 
-        if self.data.pool.is_some() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            for shard in self.data.microstore.shards().iter() {
-                if shard.primary_owner.is_none() {
-                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
-                }
-            }
-        }
-
         if let Some(mut workers) = self.runtime.approval_workers.take() {
             capture(&mut failure, workers.shutdown());
         }
@@ -467,18 +461,17 @@ impl AgentNode {
             drop(repl);
         }
 
-        // Drain the primary Pool owner cleanly (note `self.runtime.admin` still holds an Arc<Owner>, so
-        // only drain via `drain_arc_for_maintenance` when refcount allows, otherwise `pool.drain`).
-        if let Some(owner) = self.data.pool.take() {
+        if !self.runtime.shut_down {
+            self.runtime.shut_down = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            capture(
-                &mut failure,
-                owner
-                    .raw_store()
-                    .drain(remaining.max(Duration::from_secs(1)))
-                    .map(|_| ()),
-            );
-            drop(owner);
+            let drain_wait = remaining.max(Duration::from_secs(1));
+            for shard in self.data.microstore.shards().iter() {
+                if shard.shard_id == 0 {
+                    capture(&mut failure, shard.store.drain(drain_wait).map(|_| ()));
+                } else {
+                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+                }
+            }
         }
 
         failure.map_or(Ok(()), Err)
@@ -487,7 +480,7 @@ impl AgentNode {
 
 impl Drop for AgentNode {
     fn drop(&mut self) {
-        if self.data.pool.is_some()
+        if !self.runtime.shut_down
             || self.runtime.metrics.is_some()
             || self.runtime.bootstrap.is_some()
             || !self.runtime.workers.is_empty()

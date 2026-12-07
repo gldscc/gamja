@@ -154,6 +154,7 @@ fn payload(order: u64) -> Bytes {
 fn entry(order: u64) -> ReplicatedEntry {
     let payload = payload(order);
     ReplicatedEntry {
+        shard_id: 0,
         order,
         epoch: 1,
         origin_incarnation: [1; 16],

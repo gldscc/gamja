@@ -598,13 +598,15 @@ fn corrupted_chosen_tree_root_is_rejected_instead_of_falling_back() {
     store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
     store.transaction(|tx| tx.put(b"key", b"new")).unwrap();
     let root = store.root().unwrap().unwrap();
+    let btree_base = store.block_container().btree_window().0;
     drop(store);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
-    let offset = volume::format::DATA_START
+    let offset = btree_base
+        + volume::format::DATA_START
         + root.segment * volume::SEGMENT_BYTES
         + root.offset as u64
         + 100;
@@ -927,8 +929,9 @@ fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
 #[test]
 fn delta_overlay_bulk_writes_memory_lease_consistency_and_cow_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let store = create(
+    let store = create_store(
         &dir.path().join("overlay-bulk-500.img"),
+        64 << 20,
         Limits::for_memory_budget(16 * 1024 * 1024).unwrap(),
     );
     let mut effective: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
@@ -1247,7 +1250,7 @@ fn delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery() {
     let limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
     let total_ops = 20_000u32;
     {
-        let store = create_store(&path, 256 * 1024 * 1024, limits.clone());
+        let store = create_store(&path, 2048 * 1024 * 1024, limits.clone());
         store.set_overlay_flush_threshold_bytes(256 * 1024).unwrap();
         let gen_start = store.generation().unwrap();
         for i in 0..total_ops {

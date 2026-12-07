@@ -465,7 +465,7 @@ fn chaos_gray_failure_nvme_slow_isolation_brake() -> Result<()> {
     drop(objs);
     w.stop()?;
     drop(rt);
-    let ro = Pool::open(&[img], lim)?.user_objects();
+    let ro = Pool::open(&[img], lim)?.offline_user_objects();
     for (k, h) in &map {
         assert_eq!(&sha(&get_obj(ro.as_ref(), ds, k)?), h);
     }
@@ -643,7 +643,7 @@ fn chaos_disk_full_quota_pressure_enforcement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("full.img");
     let pool = Pool::create_image(&img, 16 << 20, lim.clone())?;
-    let (objs, ds) = (pool.user_objects(), DatasetId(5));
+    let (objs, ds) = (pool.offline_user_objects(), DatasetId(5));
     let anchor = vec![0x44u8; 32 * 1024];
     objs.put_object_bytes(ds, "anchor", &anchor, ObjectCondition::Missing, &[])?;
     pool.checkpoint()?;
@@ -667,7 +667,7 @@ fn chaos_disk_full_quota_pressure_enforcement() -> Result<()> {
     drop((objs, pool));
     assert_eq!(
         sha(&get_obj(
-            Pool::open(&[img], lim)?.user_objects().as_ref(),
+            Pool::open(&[img], lim)?.offline_user_objects().as_ref(),
             ds,
             "anchor"
         )?),

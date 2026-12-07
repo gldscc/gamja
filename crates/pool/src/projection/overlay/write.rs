@@ -7,6 +7,7 @@ use crate::{branch::BranchOverlayView, projection::keys};
 use contracts::{
     BlobPort, OperationAllocator,
     files::FilesError,
+    storage::KvDurabilityPort,
     unified_view::{
         ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
         ProjectionRef, encode_receipt_span_bytes, validate_entry_name,
@@ -16,10 +17,18 @@ use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result};
 use std::{io::Cursor, sync::Arc};
 use volume::Store;
 
+/// Borrowed store and durability dependencies for projection overlay metadata mutations.
+#[derive(Clone, Copy)]
+pub(in crate::projection) struct OverlayStoreContext<'a> {
+    pub(in crate::projection) store: &'a Arc<Store>,
+    pub(in crate::projection) durability: &'a Arc<dyn KvDurabilityPort>,
+}
+
 /// Borrowed backend dependencies for writing bytes into a projection overlay.
 #[derive(Clone, Copy)]
 pub(in crate::projection) struct OverlayWriteContext<'a> {
     pub(in crate::projection) store: &'a Arc<Store>,
+    pub(in crate::projection) durability: &'a Arc<dyn KvDurabilityPort>,
     pub(in crate::projection) blob: &'a dyn BlobPort,
     pub(in crate::projection) allocator: &'a dyn OperationAllocator,
 }
@@ -42,7 +51,8 @@ pub(in crate::projection) fn write_file_overlay(
     now_secs: u64,
 ) -> Result<u64> {
     let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?;
+    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
+        .with_bridge(Arc::clone(ctx.durability));
     let ikey = keys::proj_inode_key(&record.projection_id, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
@@ -72,7 +82,7 @@ pub(in crate::projection) fn write_file_overlay(
 }
 
 pub(in crate::projection) fn create_entry_overlay(
-    store: &Arc<Store>,
+    ctx: OverlayStoreContext<'_>,
     record: &ProjectionRef,
     parent_inode: u64,
     name: &str,
@@ -82,7 +92,8 @@ pub(in crate::projection) fn create_entry_overlay(
 ) -> Result<ProjectedInode> {
     validate_entry_name(name)?;
     let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
+    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
+        .with_bridge(Arc::clone(ctx.durability));
     let parent = load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
@@ -125,14 +136,15 @@ pub(in crate::projection) fn create_entry_overlay(
 }
 
 pub(in crate::projection) fn unlink_entry_overlay(
-    store: &Arc<Store>,
+    ctx: OverlayStoreContext<'_>,
     record: &ProjectionRef,
     parent_inode: u64,
     name: &str,
 ) -> Result<()> {
     validate_entry_name(name)?;
     let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
+    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
+        .with_bridge(Arc::clone(ctx.durability));
     load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
@@ -162,7 +174,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
 }
 
 pub(in crate::projection) fn rename_entry_overlay(
-    store: &Arc<Store>,
+    ctx: OverlayStoreContext<'_>,
     record: &ProjectionRef,
     rename: OverlayRename<'_>,
     now_secs: u64,
@@ -176,7 +188,8 @@ pub(in crate::projection) fn rename_entry_overlay(
     validate_entry_name(src_name)?;
     validate_entry_name(dst_name)?;
     let branch_id = require_cow_branch(&record.mode)?;
-    let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
+    let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
+        .with_bridge(Arc::clone(ctx.durability));
 
     load_dir_inode(&view, &record.projection_id, src_parent)?;
     let dst_parent_inode = load_dir_inode(&view, &record.projection_id, dst_parent)?;

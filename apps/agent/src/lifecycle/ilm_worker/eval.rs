@@ -13,14 +13,8 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
-use pool::{
-    IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, IntoPoolStorageAccess,
-    quota_ilm::is_internal_system_key,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use pool::{IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
+use std::collections::{BTreeMap, BTreeSet};
 
 impl AgentIlmRuntime {
     /// Execute one bounded deterministic ILM sweep at `now_ms`, honoring optional `signal`.
@@ -40,11 +34,10 @@ impl AgentIlmRuntime {
         let mut active_worm_locks = Vec::new();
         let mut seen_locks = BTreeSet::new();
         for shard in self.router.healthy_shards() {
-            let shard_storage = Arc::clone(&shard.store).into_storage_access();
-            if shard_storage.is_fenced() || shard_storage.is_draining() {
+            if shard.store.is_fenced() || shard.store.is_draining() {
                 continue;
             }
-            for lock in load_active_worm_locks(&shard_storage, now_ms)? {
+            for lock in load_active_worm_locks(&shard.store, now_ms)? {
                 if seen_locks.insert(lock.lock_id.clone()) {
                     active_worm_locks.push(lock);
                 }
@@ -164,16 +157,12 @@ impl AgentIlmRuntime {
             });
         }
 
-        let target_storage = self.storage_for_dataset(target.dataset_id)?;
-        if target_storage.is_fenced() || target_storage.is_draining() {
+        let target_store = self.store_for_dataset(target.dataset_id)?;
+        if target_store.is_fenced() || target_store.is_draining() {
             return Ok(false);
         }
-        let plan = IlmEvaluator::evaluate_for_storage(
-            target_storage.as_ref(),
-            pool_rules,
-            &candidates,
-            now_ms,
-        )?;
+        let plan =
+            IlmEvaluator::evaluate_for_store(&target_store, pool_rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
         self.execute_expirations(policy, target, &plan.to_expire, &versions, report);
@@ -254,7 +243,7 @@ mod tests {
             None,
             uploads,
         )?;
-        let objects = owner.pool().user_objects();
+        let objects = owner.pool().offline_user_objects();
         let runtime = AgentIlmRuntime::new(
             router,
             owner.runtime().clone(),

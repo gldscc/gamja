@@ -1,4 +1,7 @@
 //! Multi-disk [`BlockOwner`] + [`BlockAdmin`] + [`BlockImport`] router sharded by [`VolumeId`].
+//!
+//! Every [`MicroStoreShard`] (`0..K-1`) serves block I/O uniformly through its own
+//! `pool::approval::Owner` (`pool::approval::Block`) with zero Shard-0 special-casing.
 #![forbid(unsafe_code)]
 
 use contracts::{
@@ -11,7 +14,7 @@ use contracts::{
 };
 use model::Result;
 use parking_lot::Mutex;
-use pool::{MicroStoreRouter, MicroStoreShard, block::NativeBlockShard};
+use pool::{MicroStoreRouter, MicroStoreShard, approval::Block as ApprovedBlock};
 use std::{collections::HashMap, sync::Arc};
 
 /// Static node-wide settings applied uniformly to every [`MicroStoreShard`] block owner.
@@ -23,21 +26,12 @@ pub struct MicroStoreBlockRouterConfig {
     pub standalone_attachment_recovery: bool,
 }
 
-/// Shared-approval [`BlockOwner`] + [`BlockAdmin`] handles bound to a shard's `BlockHandle`.
-#[derive(Clone)]
-pub struct ApprovalBlockBinding {
-    pub store_id: [u8; 16],
-    pub owner: Arc<dyn BlockOwner>,
-    pub admin: Arc<dyn BlockAdmin>,
-}
-
 /// Routes `:7000` [`BlockOwner`], [`BlockAdmin`], and [`BlockImport`] calls deterministically
-/// across healthy [`MicroStoreShard`]s by [`VolumeId`] with zero fallback.
+/// across healthy [`MicroStoreShard`]s by [`VolumeId`] through each shard's [`pool::approval::Owner`].
 pub struct MicroStoreBlockRouter {
     router: Arc<MicroStoreRouter>,
     config: MicroStoreBlockRouterConfig,
-    approval_block: Option<ApprovalBlockBinding>,
-    owners: Mutex<HashMap<(u32, ShardId), Arc<NativeBlockShard>>>,
+    owners: Mutex<HashMap<(u32, ShardId), Arc<ApprovedBlock>>>,
 }
 
 impl MicroStoreBlockRouter {
@@ -45,36 +39,20 @@ impl MicroStoreBlockRouter {
         Self {
             router,
             config,
-            approval_block: None,
             owners: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn with_approval_binding(mut self, binding: ApprovalBlockBinding) -> Self {
-        self.approval_block = Some(binding);
-        self
-    }
-
-    fn approval_for(
-        &self,
-        shard: &MicroStoreShard,
-        block_shard: ShardId,
-    ) -> Option<&ApprovalBlockBinding> {
-        let binding = self.approval_block.as_ref()?;
-        (shard.store.id() == binding.store_id && block_shard == self.config.shard_id)
-            .then_some(binding)
     }
 
     fn shard_owner(
         &self,
         shard: &MicroStoreShard,
         block_shard: ShardId,
-    ) -> Result<Arc<NativeBlockShard>> {
+    ) -> Result<Arc<ApprovedBlock>> {
         let mut guard = self.owners.lock();
         if let Some(existing) = guard.get(&(shard.shard_id, block_shard)) {
             return Ok(Arc::clone(existing));
         }
-        let mut owner = shard.pool.block_owner(block_shard);
+        let mut owner = shard.block_owner(block_shard);
         if let Some(cold) = self.config.cold {
             owner = owner.with_cold_storage(cold)?;
         }
@@ -90,33 +68,9 @@ impl MicroStoreBlockRouter {
         &self,
         volume: VolumeId,
         block_shard: ShardId,
-    ) -> Result<Arc<NativeBlockShard>> {
+    ) -> Result<Arc<ApprovedBlock>> {
         let shard = self.router.shard_for_key_healthy(&volume.0)?;
         self.shard_owner(&shard, block_shard)
-    }
-
-    fn resolved_block_owner(
-        &self,
-        volume: VolumeId,
-        block_shard: ShardId,
-    ) -> Result<Arc<dyn BlockOwner>> {
-        let shard = self.router.shard_for_key_healthy(&volume.0)?;
-        if let Some(binding) = self.approval_for(&shard, block_shard) {
-            return Ok(Arc::clone(&binding.owner));
-        }
-        Ok(self.shard_owner(&shard, block_shard)?)
-    }
-
-    fn resolved_block_admin(
-        &self,
-        volume: VolumeId,
-        block_shard: ShardId,
-    ) -> Result<Arc<dyn BlockAdmin>> {
-        let shard = self.router.shard_for_key_healthy(&volume.0)?;
-        if let Some(binding) = self.approval_for(&shard, block_shard) {
-            return Ok(Arc::clone(&binding.admin));
-        }
-        Ok(self.shard_owner(&shard, block_shard)?)
     }
 
     /// Resolve the backing [`volume::Store`] for `volume` via deterministic `VolumeId` routing.
@@ -164,9 +118,6 @@ impl MicroStoreBlockRouter {
 
 impl BlockOwner for MicroStoreBlockRouter {
     fn max_io_bytes(&self) -> usize {
-        if let Some(binding) = &self.approval_block {
-            return binding.owner.max_io_bytes();
-        }
         self.router
             .healthy_shards()
             .first()
@@ -175,27 +126,27 @@ impl BlockOwner for MicroStoreBlockRouter {
     }
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
-        self.resolved_block_owner(access.volume, access.shard)?
+        self.owner_for_volume(access.volume, access.shard)?
             .read(access, offset, output)
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        self.resolved_block_owner(access.volume, access.shard)?
+        self.owner_for_volume(access.volume, access.shard)?
             .write(access, offset, input)
     }
 
     fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        self.resolved_block_owner(access.volume, access.shard)?
+        self.owner_for_volume(access.volume, access.shard)?
             .write_and_flush(access, offset, input)
     }
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
-        self.resolved_block_owner(access.volume, access.shard)?
+        self.owner_for_volume(access.volume, access.shard)?
             .discard(access, offset, bytes)
     }
 
     fn flush(&self, access: Access) -> Result<()> {
-        self.resolved_block_owner(access.volume, access.shard)?
+        self.owner_for_volume(access.volume, access.shard)?
             .flush(access)
     }
 }
@@ -210,17 +161,17 @@ impl BlockAdmin for MicroStoreBlockRouter {
     }
 
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .create(volume, epoch, bytes)
     }
 
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .grant(volume, epoch, attachment)
     }
 
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .revoke(volume, epoch, attachment)
     }
 
@@ -230,18 +181,14 @@ impl BlockAdmin for MicroStoreBlockRouter {
 
     fn recover_attachment_capacity(&self) -> Result<()> {
         for ms in self.router.healthy_shards() {
-            if let Some(binding) = self.approval_for(&ms, self.config.shard_id) {
-                binding.admin.recover_attachment_capacity()?;
-            } else {
-                self.shard_owner(&ms, self.config.shard_id)?
-                    .recover_attachment_capacity()?;
-            }
+            self.shard_owner(&ms, self.config.shard_id)?
+                .recover_attachment_capacity()?;
         }
         Ok(())
     }
 
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .delete(volume, epoch)
     }
 
@@ -254,7 +201,7 @@ impl BlockAdmin for MicroStoreBlockRouter {
         request: RelocationRequest,
         action: RelocationAction,
     ) -> Result<RelocationState> {
-        self.resolved_block_admin(request.source.volume, request.source.shard)?
+        self.owner_for_volume(request.source.volume, request.source.shard)?
             .relocate(request, action)
     }
 
@@ -264,7 +211,7 @@ impl BlockAdmin for MicroStoreBlockRouter {
         epoch: OwnerEpoch,
         proof: Relocation,
     ) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .verify_relocation(volume, epoch, proof)
     }
 
@@ -275,7 +222,7 @@ impl BlockAdmin for MicroStoreBlockRouter {
         proof: Relocation,
         attachment: Attachment,
     ) -> Result<()> {
-        self.resolved_block_admin(volume, self.config.shard_id)?
+        self.owner_for_volume(volume, self.config.shard_id)?
             .activate_relocation(volume, epoch, proof, attachment)
     }
 }

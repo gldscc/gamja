@@ -122,7 +122,7 @@ fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Res
     admission(2, 1)?;
 
     let (_dir, pool) = mk_pool();
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     let (ds, key) = (DatasetId(7), "persistent");
     objects.put_object_bytes(ds, key, b"content", ObjectCondition::Any, &[])?;
 

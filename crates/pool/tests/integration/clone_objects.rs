@@ -62,7 +62,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     let four_chunk_body = vec![42; 1024 * 1024];
     let second_clone;
     {
-        let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default()).unwrap();
         let service = pool.tenant_protocol_objects("clone-role").unwrap();
         let other = pool.tenant_protocol_objects("other-role").unwrap();
         let (blob, store, cap) = (pool.blob(), pool.raw_store(), service.cloning().unwrap());

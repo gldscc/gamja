@@ -47,7 +47,7 @@ impl ReplicationCluster {
             self.role.role_state.store(Arc::new(next));
             taken
         };
-        let rt_old = self.engines.runtime.demote_to_follower();
+        let rt_old = self.engines.microstore_router.demote_all_to_follower();
         if let Some(coord) = detached {
             coord.step_down(higher_term);
             self.retire_coordinator(coord);
@@ -266,6 +266,7 @@ mod tests {
         let raw = vec![(order & 0xff) as u8; payload_bytes];
         let payload_hash = model::ChunkId::from_bytes(&raw);
         let entry = ReplicatedEntry {
+            shard_id: 0,
             order,
             epoch: 1,
             origin_incarnation: [9; 16],
@@ -395,7 +396,8 @@ mod tests {
             32 << 20,
             Limits::default(),
         )?);
-        let f_owner = Owner::open_for_serving(&[f_img], None, Limits::default())?;
+        let f_owner = Arc::new(Owner::open_for_serving(&[f_img], None, Limits::default())?);
+        let f_router = Arc::new(pool::MicroStoreRouter::for_primary_owner(f_owner)?);
         let f_cfg = ReplicationConfig {
             replica_id: follower_id,
             group_id: group,
@@ -441,7 +443,7 @@ mod tests {
             node_id: "follower",
             config: &f_cfg,
             ec: &EcSettings::default(),
-            owner: &f_owner,
+            microstore_router: f_router,
             tls: None,
             bearer: Some(TEST_TOKEN),
             heartbeat_wake: ShutdownSignal::new(),

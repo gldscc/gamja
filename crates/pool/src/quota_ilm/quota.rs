@@ -1,5 +1,5 @@
 use super::token_bucket::{AtomicTokenBucket, RateLimitDecision};
-use crate::PoolStorageAccess;
+use crate::MicroStoreRouter;
 pub use contracts::ops::QuotaRule;
 use model::{Error, Result};
 use parking_lot::RwLock;
@@ -363,10 +363,9 @@ impl QuotaEnforcer {
         })
     }
 
-    /// Query aggregate `(committed_bytes, total_capacity_bytes)` from a [`PoolStorageAccess`] port
-    /// without coupling [`QuotaEnforcer`] to `Pool` internals.
-    pub fn storage_capacity(storage: &dyn PoolStorageAccess) -> Result<(u64, u64)> {
-        let stats = storage.storage_stats()?;
+    /// Query aggregate `(committed_bytes, total_capacity_bytes)` from a shard's `volume::Store`.
+    pub fn storage_capacity(store: &volume::Store) -> Result<(u64, u64)> {
+        let stats = store.stats()?;
         let mut committed = 0u64;
         let mut capacity = 0u64;
         for dev in &stats.devices {
@@ -376,18 +375,31 @@ impl QuotaEnforcer {
         Ok((committed, capacity))
     }
 
-    /// Admit a prospective write against both the [`PoolStorageAccess`] availability gate
+    /// Query aggregate `(committed_bytes, total_capacity_bytes)` across all healthy shards in a
+    /// [`MicroStoreRouter`].
+    pub fn router_capacity(router: &MicroStoreRouter) -> Result<(u64, u64)> {
+        let mut committed = 0u64;
+        let mut capacity = 0u64;
+        for shard in router.healthy_shards() {
+            let (c, cap) = Self::storage_capacity(&shard.store)?;
+            committed = committed.saturating_add(c);
+            capacity = capacity.saturating_add(cap);
+        }
+        Ok((committed, capacity))
+    }
+
+    /// Admit a prospective write against both a shard store's availability gate
     /// (failing closed while fenced or draining) and this enforcer's quota/rate rules.
-    pub fn admit_write_for_storage(
+    pub fn admit_write_for_store(
         &self,
-        storage: &dyn PoolStorageAccess,
+        store: &volume::Store,
         scope: &QuotaScope,
         add_logical_bytes: u64,
         add_physical_bytes: u64,
         io_bytes: u64,
         now_ms: u64,
     ) -> Result<QuotaAdmission> {
-        if storage.is_fenced() || storage.is_draining() {
+        if store.is_fenced() || store.is_draining() {
             return Err(Error::ResourceExhausted(
                 "pool storage is fenced or draining".into(),
             ));

@@ -23,7 +23,6 @@ const TX_TOKEN_CACHE_CAP: usize = 4096;
 /// deterministically across healthy [`MicroStoreShard`]s by [`TableId`] with zero primary fallback.
 pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
-    pub(super) approval_runtime: Arc<pool::approval::Runtime>,
     pub(super) config: TableRuntimeConfig,
     pub(super) slab: Arc<dyn SlabPort>,
     pub(super) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
@@ -40,14 +39,12 @@ pub struct MicroStoreTableRouter {
 impl MicroStoreTableRouter {
     pub fn new(
         router: Arc<MicroStoreRouter>,
-        approval_runtime: Arc<pool::approval::Runtime>,
         config: TableRuntimeConfig,
         slab: Arc<dyn SlabPort>,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     ) -> Self {
         Self {
             router,
-            approval_runtime,
             config,
             slab,
             maintenance,
@@ -72,7 +69,7 @@ impl MicroStoreTableRouter {
         }
         let runtime = TableRuntime::open_with_slab_and_maintenance(
             Arc::clone(&shard.store),
-            Arc::clone(&self.approval_runtime),
+            Arc::clone(shard.runtime()),
             self.config.clone(),
             Arc::clone(&self.slab),
             |e| Arc::new(LocalGsiRecordSink::new(e)),
@@ -379,7 +376,7 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
         req: &EnsurePlatformTablesRequest,
     ) -> Result<EnsurePlatformTablesReply> {
         req.validate()?;
-        self.approval_runtime.require_healthy()?;
+        self.router.primary_shard().runtime().require_healthy()?;
 
         let _ddl = self.ddl_lock.lock();
         model::io::with_class(Class::Control, || {

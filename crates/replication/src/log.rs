@@ -19,7 +19,7 @@ use crate::catchup::FetchSlice;
 use bytes::Bytes;
 use contracts::replication::{
     AuthorityTerm, LogCursor, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReplicaGroupId, ReplicaId,
-    ReplicatedBatch, ReplicatedEntry,
+    ReplicatedBatch, ReplicatedEntry, decode_shard_route, encode_shard_route,
 };
 use model::{ChunkId, Error, Result};
 use parking_lot::Mutex;
@@ -27,7 +27,17 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
-use volume::journal::approval::{LogEntry, ReplicatedRecord};
+use volume::journal::approval::{ApprovalJournal, LogEntry, ReplicatedRecord};
+
+/// One logical mutation emitted by a secondary `MicroStoreShard` (`shard_id > 0`)
+/// to be sequenced and quorum-replicated through Shard 0's Raft log.
+pub struct RoutedShardItem<'a> {
+    pub epoch: u64,
+    pub origin_incarnation: [u8; 16],
+    pub origin_sequence: u64,
+    pub mutation: &'a [u8],
+    pub payload: Bytes,
+}
 
 /// Narrow hexagonal port onto the local approval journal (`pool::approval::Runtime`).
 pub trait ApprovalApplyPort: Send + Sync {
@@ -48,6 +58,13 @@ pub trait ApprovalApplyPort: Send + Sync {
 
     /// Project every held entry through `order` (the caller asserts it is committed).
     fn project_through(&self, order: u64) -> Result<u64>;
+
+    /// Project every held entry through `order`, skipping `GJS1` shard-routed fan-out for
+    /// entries with `entry.order >= skip_routed_from` (used on Primary right after a
+    /// secondary shard already projected its own committed batch locally).
+    fn project_through_skipping_routed(&self, order: u64, _skip_routed_from: u64) -> Result<u64> {
+        self.project_through(order)
+    }
 
     /// Remove the uncommitted suffix after `order`; refuses to cross the projected order.
     fn truncate_after(&self, order: u64) -> Result<()>;
@@ -177,6 +194,81 @@ impl ReplicatedLog {
         let _commit = self.commit.lock();
         self.archive_locked(order)?;
         self.journal()?.project_through(order)
+    }
+
+    /// Append a batch of `GJS1`-wrapped entries for secondary shard `shard_id > 0` onto the
+    /// authoritative Raft journal (retrying with checkpoints if the journal needs space) and
+    /// return the contiguous shippable [`ReplicatedEntry`] list with assigned global orders.
+    pub fn append_routed_entries(
+        &self,
+        shard_id: u32,
+        term: AuthorityTerm,
+        items: &[RoutedShardItem<'_>],
+    ) -> Result<Vec<ReplicatedEntry>> {
+        if shard_id == 0 || items.is_empty() {
+            return Err(Error::InvalidArgument(
+                "routed shard replication requires shard_id > 0 and non-empty items".into(),
+            ));
+        }
+        let _commit = self.commit.lock();
+        let journal = self.journal()?;
+        let base_order = journal.last_order();
+        let wrapped: Vec<Vec<u8>> = items
+            .iter()
+            .map(|item| encode_shard_route(shard_id, item.mutation))
+            .collect();
+        let records: Vec<ReplicatedRecord<'_>> = items
+            .iter()
+            .zip(wrapped.iter())
+            .enumerate()
+            .map(|(idx, (item, encoded_mutation))| ReplicatedRecord {
+                order: base_order + 1 + idx as u64,
+                epoch: item.epoch,
+                term: term.get(),
+                origin_incarnation: item.origin_incarnation,
+                origin_sequence: item.origin_sequence,
+                mutation: encoded_mutation,
+                payload: item.payload.as_ref(),
+            })
+            .collect();
+        let mut attempts = 0usize;
+        loop {
+            match journal.append_replicated_batch(&records) {
+                Ok(_) => break,
+                Err(error) if ApprovalJournal::needs_checkpoint(&error) && attempts < 8 => {
+                    attempts += 1;
+                    let limit = journal.checkpoint_batch_limit();
+                    if journal.checkpoint(limit)? == 0 {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let mut entries = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            entries.push(ReplicatedEntry {
+                shard_id,
+                order: base_order + 1 + idx as u64,
+                epoch: item.epoch,
+                origin_incarnation: item.origin_incarnation,
+                origin_sequence: item.origin_sequence,
+                mutation: item.mutation.to_vec(),
+                payload_hash: ChunkId::from_bytes(&item.payload),
+                payload: item.payload.clone(),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Advance projection through `order` on the authoritative Raft journal after a secondary
+    /// shard has already committed and projected its own `GJS1` orders starting at `skip_routed_from`.
+    pub fn mark_routed_projected(&self, order: u64, skip_routed_from: u64) -> Result<u64> {
+        let _commit = self.commit.lock();
+        let journal = self.journal()?;
+        let projected = journal.project_through_skipping_routed(order, skip_routed_from)?;
+        journal.notify_checkpoint_if_needed();
+        Ok(projected)
     }
 
     /// Remove the uncommitted suffix after `order`. Committed entries are never removed.
@@ -378,12 +470,17 @@ fn replicated_entry(entry: LogEntry) -> Result<ReplicatedEntry> {
     let payload = entry
         .payload
         .ok_or_else(|| Error::Corruption("replicated log entry read without its payload".into()))?;
+    let (shard_id, mutation) = match decode_shard_route(&entry.mutation) {
+        Some((shard_id, inner)) => (shard_id, inner.to_vec()),
+        None => (0, entry.mutation),
+    };
     Ok(ReplicatedEntry {
+        shard_id,
         order: entry.order,
         epoch: entry.epoch,
         origin_incarnation: entry.origin_incarnation,
         origin_sequence: entry.origin_sequence,
-        mutation: entry.mutation,
+        mutation,
         payload: Bytes::from(payload),
         payload_hash: ChunkId(entry.payload_hash),
     })
