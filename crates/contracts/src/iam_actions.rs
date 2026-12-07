@@ -69,6 +69,36 @@ pub mod s3 {
     pub const GET_BUCKET_POLICY: &str = "s3:GetBucketPolicy";
     pub const PUT_BUCKET_POLICY: &str = "s3:PutBucketPolicy";
     pub const DELETE_BUCKET_POLICY: &str = "s3:DeleteBucketPolicy";
+    pub const GET_BUCKET_NOTIFICATION: &str = "s3:GetBucketNotification";
+    pub const PUT_BUCKET_NOTIFICATION: &str = "s3:PutBucketNotification";
+}
+
+/// Canonical Amazon SQS IAM action identifiers.
+pub mod sqs {
+    pub const ALL: &str = "sqs:*";
+    pub const CREATE_QUEUE: &str = "sqs:CreateQueue";
+    pub const DELETE_QUEUE: &str = "sqs:DeleteQueue";
+    pub const GET_QUEUE_URL: &str = "sqs:GetQueueUrl";
+    pub const GET_QUEUE_ATTRIBUTES: &str = "sqs:GetQueueAttributes";
+    pub const SET_QUEUE_ATTRIBUTES: &str = "sqs:SetQueueAttributes";
+    pub const LIST_QUEUES: &str = "sqs:ListQueues";
+    pub const PURGE_QUEUE: &str = "sqs:PurgeQueue";
+    pub const SEND_MESSAGE: &str = "sqs:SendMessage";
+    pub const SEND_MESSAGE_BATCH: &str = "sqs:SendMessageBatch";
+    pub const RECEIVE_MESSAGE: &str = "sqs:ReceiveMessage";
+    pub const DELETE_MESSAGE: &str = "sqs:DeleteMessage";
+    pub const DELETE_MESSAGE_BATCH: &str = "sqs:DeleteMessageBatch";
+    pub const CHANGE_MESSAGE_VISIBILITY: &str = "sqs:ChangeMessageVisibility";
+    pub const CHANGE_MESSAGE_VISIBILITY_BATCH: &str = "sqs:ChangeMessageVisibilityBatch";
+    pub const ADD_PERMISSION: &str = "sqs:AddPermission";
+    pub const REMOVE_PERMISSION: &str = "sqs:RemovePermission";
+    pub const TAG_QUEUE: &str = "sqs:TagQueue";
+    pub const UNTAG_QUEUE: &str = "sqs:UntagQueue";
+    pub const LIST_QUEUE_TAGS: &str = "sqs:ListQueueTags";
+    pub const LIST_DEAD_LETTER_SOURCE_QUEUES: &str = "sqs:ListDeadLetterSourceQueues";
+    pub const START_MESSAGE_MOVE_TASK: &str = "sqs:StartMessageMoveTask";
+    pub const CANCEL_MESSAGE_MOVE_TASK: &str = "sqs:CancelMessageMoveTask";
+    pub const LIST_MESSAGE_MOVE_TASKS: &str = "sqs:ListMessageMoveTasks";
 }
 
 /// Canonical AWS STS IAM action identifiers.
@@ -209,6 +239,7 @@ const fn spec(
 /// Known IAM service prefixes recognized by the policy compiler.
 pub const KNOWN_SERVICES: &[&str] = &[
     "s3",
+    "sqs",
     "dynamodb",
     "vector",
     "gamjavector",
@@ -262,6 +293,32 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(s3::GET_BUCKET_POLICY, "bucket", true, &[]),
     spec(s3::PUT_BUCKET_POLICY, "bucket", false, &[]),
     spec(s3::DELETE_BUCKET_POLICY, "bucket", false, &[]),
+    spec(s3::GET_BUCKET_NOTIFICATION, "bucket", true, &[]),
+    spec(s3::PUT_BUCKET_NOTIFICATION, "bucket", false, &[]),
+    // sqs
+    spec(sqs::CREATE_QUEUE, "queue", false, TAG_REQ_KEYS),
+    spec(sqs::DELETE_QUEUE, "queue", false, &[]),
+    spec(sqs::GET_QUEUE_URL, "queue", true, &[]),
+    spec(sqs::GET_QUEUE_ATTRIBUTES, "queue", true, &[]),
+    spec(sqs::SET_QUEUE_ATTRIBUTES, "queue", false, &[]),
+    spec(sqs::LIST_QUEUES, "account", true, &[]),
+    spec(sqs::PURGE_QUEUE, "queue", false, &[]),
+    spec(sqs::SEND_MESSAGE, "queue", false, &[]),
+    spec(sqs::SEND_MESSAGE_BATCH, "queue", false, &[]),
+    spec(sqs::RECEIVE_MESSAGE, "queue", false, &[]),
+    spec(sqs::DELETE_MESSAGE, "queue", false, &[]),
+    spec(sqs::DELETE_MESSAGE_BATCH, "queue", false, &[]),
+    spec(sqs::CHANGE_MESSAGE_VISIBILITY, "queue", false, &[]),
+    spec(sqs::CHANGE_MESSAGE_VISIBILITY_BATCH, "queue", false, &[]),
+    spec(sqs::ADD_PERMISSION, "queue", false, &[]),
+    spec(sqs::REMOVE_PERMISSION, "queue", false, &[]),
+    spec(sqs::TAG_QUEUE, "queue", false, TAG_REQ_KEYS),
+    spec(sqs::UNTAG_QUEUE, "queue", false, TAG_REQ_KEYS),
+    spec(sqs::LIST_QUEUE_TAGS, "queue", true, &[]),
+    spec(sqs::LIST_DEAD_LETTER_SOURCE_QUEUES, "queue", true, &[]),
+    spec(sqs::START_MESSAGE_MOVE_TASK, "queue", false, &[]),
+    spec(sqs::CANCEL_MESSAGE_MOVE_TASK, "queue", false, &[]),
+    spec(sqs::LIST_MESSAGE_MOVE_TASKS, "queue", true, &[]),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),
@@ -579,6 +636,7 @@ mod tests {
         }
         for svc in [
             "s3",
+            "sqs",
             "dynamodb",
             "vector",
             "sts",

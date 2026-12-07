@@ -275,6 +275,9 @@ services:
   gamja-gw-table:
     environment:
       <<: *ha-seeds
+  gamja-gw-sqs:
+    environment:
+      <<: *ha-seeds
 
 volumes:
   controller-state-1:

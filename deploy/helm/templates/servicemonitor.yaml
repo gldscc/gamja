@@ -53,6 +53,9 @@ spec:
           {{- if .Values.table.enabled }}
           - gw-table
           {{- end }}
+          {{- if .Values.sqs.enabled }}
+          - gw-sqs
+          {{- end }}
   endpoints:
     - port: metrics
       path: /metrics

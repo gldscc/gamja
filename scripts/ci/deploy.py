@@ -23,6 +23,7 @@ MSA_COMPONENTS = (
     "gw-registry",
     "gw-webdav",
     "gw-table",
+    "gw-sqs",
     "csi",
     "cli",
 )
@@ -37,6 +38,7 @@ REQUIRED_BINARIES = (
     "gamja-gw-registry",
     "gamja-gw-webdav",
     "gamja-gw-table",
+    "gamja-gw-sqs",
     "gamja-csi",
     "gamja",
 )
@@ -127,6 +129,7 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-gw-registry": "gamja-gw-registry",
         "gamja-gw-webdav": "gamja-gw-webdav",
         "gamja-gw-table": "gamja-gw-table",
+        "gamja-gw-sqs": "gamja-gw-sqs",
     }
     binary_name = binary_map.get(service_name)
     if not binary_name:
@@ -143,7 +146,7 @@ def check_docker(bin_dir: Path):
     check_controller_configs(bin_dir)
 
     caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-console:8080"):
+    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-console:8080"):
         if upstream not in caddy:
             raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
 
@@ -156,10 +159,11 @@ def check_docker(bin_dir: Path):
         ("registry", ["-f", "compose.yaml", "--profile", "registry"], set(), {"gamja-gw-registry"}),
         ("webdav", ["-f", "compose.yaml", "--profile", "webdav"], set(), {"gamja-gw-webdav"}),
         ("table", ["-f", "compose.yaml", "--profile", "table"], set(), {"gamja-gw-table"}),
-        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-proxy"}),
-        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table"],
-         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "init-ha-controllers"}),
+        ("sqs", ["-f", "compose.yaml", "--profile", "sqs"], set(), {"gamja-gw-sqs"}),
+        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-proxy"}),
+        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
+         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "init-ha-controllers"}),
     ]
 
     for label, extra_args, nfs_enabled, expected_services in profiles:

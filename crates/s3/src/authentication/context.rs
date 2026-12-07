@@ -32,6 +32,8 @@ pub(super) fn action(operation: &str) -> Cow<'static, str> {
         "GetBucketPolicy" => Cow::Borrowed(s3_act::GET_BUCKET_POLICY),
         "PutBucketPolicy" => Cow::Borrowed(s3_act::PUT_BUCKET_POLICY),
         "DeleteBucketPolicy" => Cow::Borrowed(s3_act::DELETE_BUCKET_POLICY),
+        "GetBucketNotificationConfiguration" => Cow::Borrowed(s3_act::GET_BUCKET_NOTIFICATION),
+        "PutBucketNotificationConfiguration" => Cow::Borrowed(s3_act::PUT_BUCKET_NOTIFICATION),
         "GetObjectTagging" => Cow::Borrowed(s3_act::GET_OBJECT_TAGGING),
         "PutObjectTagging" => Cow::Borrowed(s3_act::PUT_OBJECT_TAGGING),
         "DeleteObjectTagging" => Cow::Borrowed(s3_act::DELETE_OBJECT_TAGGING),

@@ -30,6 +30,9 @@ spec:
         {{- if and .Values.table.enabled .Values.ingress.tableHost (ne .Values.ingress.tableHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.tableHost | quote }}
         {{- end }}
+        {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.sqsHost | quote }}
+        {{- end }}
   rules:
     {{- if .Values.console.enabled }}
     - host: {{ .Values.ingress.consoleHost | quote }}
@@ -93,5 +96,16 @@ spec:
               service:
                 name: {{ $fullname }}-gw-table
                 port: {name: table}
+    {{- end }}
+    {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.sqsHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-gw-sqs
+                port: {name: sqs}
     {{- end }}
 {{- end }}

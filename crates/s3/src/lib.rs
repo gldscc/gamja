@@ -4,6 +4,7 @@
 pub mod authentication;
 pub mod bucket;
 pub mod multipart;
+pub mod notification;
 pub mod object;
 pub mod server;
 #[cfg(test)]

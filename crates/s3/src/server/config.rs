@@ -23,6 +23,8 @@ pub struct S3SecurityConfig {
     pub bucket_directory: Option<Arc<dyn contracts::containers::Directory>>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub authorizer: Option<Arc<auth::authz::Authorizer>>,
+    pub notification_store: Option<Arc<dyn crate::notification::NotificationConfigStore>>,
+    pub notification_sink: Option<Arc<dyn crate::notification::SqsEventDispatcher>>,
     pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     pub trusted_proxy_cidrs: Vec<String>,
 }

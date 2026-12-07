@@ -12,6 +12,7 @@ Zone 1 Stateless Workloads:
   - Registry: {{ include "gamja.fullname" . }}-gw-registry ({{ ternary "enabled" "disabled" .Values.registry.enabled }})
   - WebDAV:   {{ include "gamja.fullname" . }}-gw-webdav ({{ ternary "enabled" "disabled" .Values.webdav.enabled }})
   - Table GW: {{ include "gamja.fullname" . }}-gw-table ({{ ternary "enabled" "disabled" .Values.table.enabled }})
+  - SQS GW:   {{ include "gamja.fullname" . }}-gw-sqs ({{ ternary "enabled" "disabled" .Values.sqs.enabled }})
 For an OnDelete agent upgrade, cordon/drain via `gamja node drain` before deleting the agent Pod.
 Stateless gateways and console support zero-downtime rolling updates without touching gamja-agent.
 {{- end }}

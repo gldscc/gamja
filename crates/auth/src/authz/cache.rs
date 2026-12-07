@@ -92,21 +92,36 @@ pub(crate) fn policy_cache_digest(kind: PolicyKind, json: &str) -> [u8; 32] {
 pub(crate) fn session_digest(
     inline_policy_json: Option<&str>,
     session_policy_json: Option<&str>,
+    resource_policy_json: Option<&str>,
+    resource_policy_namespace: Option<&str>,
 ) -> [u8; 32] {
-    match (inline_policy_json, session_policy_json) {
-        (None, None) => [0u8; 32],
-        (None, Some(json)) => Sha256::digest(json.as_bytes()).into(),
-        (Some(inline), sess) => {
-            let mut h = Sha256::new();
-            h.update([PolicyKind::Inline as u8]);
-            h.update(inline.as_bytes());
-            if let Some(s) = sess {
-                h.update([0xff, PolicyKind::Session as u8]);
-                h.update(s.as_bytes());
-            }
-            h.finalize().into()
-        }
+    if inline_policy_json.is_none()
+        && session_policy_json.is_none()
+        && resource_policy_json.is_none()
+        && resource_policy_namespace.is_none()
+    {
+        return [0u8; 32];
     }
+    let mut h = Sha256::new();
+    if let Some(inline) = inline_policy_json {
+        h.update([PolicyKind::Inline as u8]);
+        h.update((inline.len() as u64).to_be_bytes());
+        h.update(inline.as_bytes());
+    }
+    if let Some(sess) = session_policy_json {
+        h.update([0xff, PolicyKind::Session as u8]);
+        h.update((sess.len() as u64).to_be_bytes());
+        h.update(sess.as_bytes());
+    }
+    if let Some(res_pol) = resource_policy_json {
+        h.update([0xfe, PolicyKind::Resource as u8]);
+        let ns = resource_policy_namespace.unwrap_or("root");
+        h.update((ns.len() as u64).to_be_bytes());
+        h.update(ns.as_bytes());
+        h.update((res_pol.len() as u64).to_be_bytes());
+        h.update(res_pol.as_bytes());
+    }
+    h.finalize().into()
 }
 
 fn estimate_effective_set_bytes(set: &EffectiveSet) -> usize {

@@ -99,7 +99,8 @@ pub(super) fn init_data_services(
     let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
     let registry_objects = owner.protocol_objects("registry")?;
 
-    let (table_runtime, table_services) = open_table_services(owner.as_ref(), config, storage)?;
+    let (table_runtime, table_port, table_services) =
+        open_table_services(owner.as_ref(), config, storage)?;
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
         CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
@@ -113,11 +114,19 @@ pub(super) fn init_data_services(
 
     let housekeeping = open_housekeeping_engines(config, owner.as_ref(), storage)?;
 
+    let sqs_extension = crate::runtime::sqs::build_sqs_extension(
+        owner.raw_store(),
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        table_port,
+        Arc::clone(&table_runtime) as Arc<dyn contracts::table::PlatformTableEnsurePort>,
+    );
+
     let services = MultiplexServices::default()
         .with_files(files_services)
         .with_catalog(catalog_services)
         .with_table(table_services)
-        .with_extension(&storage.slab_plane.rpc_extension())?;
+        .with_extension(&storage.slab_plane.rpc_extension())?
+        .with_extension(&sqs_extension)?;
     let has_tls = storage.tls_tuple().is_some();
     let (block_handle, services) = attach_block_services(
         config,
@@ -191,7 +200,11 @@ fn open_table_services(
     owner: &pool::approval::Owner,
     config: &AgentConfig,
     storage: &StoragePlane,
-) -> Result<(Arc<TableRuntime>, TableServices)> {
+) -> Result<(
+    Arc<TableRuntime>,
+    Arc<dyn contracts::table::TablePort>,
+    TableServices,
+)> {
     let table_cfg = TableRuntimeConfig {
         group_id: config
             .replication
@@ -229,11 +242,12 @@ fn open_table_services(
             table_runtime.clone(),
         ),
     };
-    let table_services = TableServices::from_ports(table_port, vector_port, stream_port)
-        .with_directory(table_runtime.clone())
-        .with_split(table_runtime.clone())
-        .with_platform_ensure(table_runtime.clone());
-    Ok((table_runtime, table_services))
+    let table_services =
+        TableServices::from_ports(Arc::clone(&table_port), vector_port, stream_port)
+            .with_directory(table_runtime.clone())
+            .with_split(table_runtime.clone())
+            .with_platform_ensure(table_runtime.clone());
+    Ok((table_runtime, table_port, table_services))
 }
 
 fn build_files_services(

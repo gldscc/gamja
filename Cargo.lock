@@ -935,6 +935,7 @@ dependencies = [
  "replication",
  "serde",
  "serde_json",
+ "sqs",
  "table",
  "tempfile",
  "tokio",
@@ -1136,6 +1137,33 @@ dependencies = [
  "toml",
  "transport",
  "zeroize",
+]
+
+[[package]]
+name = "gamja-gw-sqs"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "gateway-kit",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "model",
+ "parking_lot 0.13.0",
+ "pki",
+ "serde",
+ "serde_json",
+ "streaming",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
+ "xmltree",
 ]
 
 [[package]]
@@ -3140,6 +3168,27 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sqs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "contracts",
+ "md-5",
+ "model",
+ "parking_lot 0.13.0",
+ "pki",
+ "serde",
+ "serde_json",
+ "sha2",
+ "table",
+ "tempfile",
+ "tokio",
+ "transport",
+ "volume",
 ]
 
 [[package]]

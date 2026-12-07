@@ -48,6 +48,20 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 				header_up X-Forwarded-Host {http.request.hostport}
 			}
 		}
+		@sqs_target header X-Amz-Target AmazonSQS.*
+		handle @sqs_target {
+			reverse_proxy gamja-gw-sqs:8085 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
+		@sqs_signed header_regexp sqs_auth Authorization "Credential=[^ ,]+/sqs/aws4_request[, ]"
+		handle @sqs_signed {
+			reverse_proxy gamja-gw-sqs:8085 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
 		@table_target header X-Amz-Target *
 		handle @table_target {
 			reverse_proxy gamja-gw-table:8000 {

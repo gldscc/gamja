@@ -18,7 +18,21 @@ impl S3 for Gateway {
         &self,
         req: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
-        crate::object::write::put(self, req).await
+        let bucket = req.input.bucket.clone();
+        let key = req.input.key.clone();
+        let size = req.input.content_length;
+        let res = crate::object::write::put(self, req).await?;
+        let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
+        crate::notification::emit_object_event(
+            self,
+            &bucket,
+            &key,
+            "s3:ObjectCreated:Put",
+            size,
+            etag,
+        )
+        .await;
+        Ok(res)
     }
     async fn get_object(
         &self,
@@ -36,19 +50,65 @@ impl S3 for Gateway {
         &self,
         req: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
-        crate::object::write::delete(self, req).await
+        let bucket = req.input.bucket.clone();
+        let key = req.input.key.clone();
+        let res = crate::object::write::delete(self, req).await?;
+        crate::notification::emit_object_event(
+            self,
+            &bucket,
+            &key,
+            "s3:ObjectRemoved:Delete",
+            None,
+            None,
+        )
+        .await;
+        Ok(res)
     }
     async fn delete_objects(
         &self,
         req: S3Request<DeleteObjectsInput>,
     ) -> S3Result<S3Response<DeleteObjectsOutput>> {
-        crate::object::write::delete_objects(self, req).await
+        let bucket = req.input.bucket.clone();
+        let res = crate::object::write::delete_objects(self, req).await?;
+        if let Some(ref deleted) = res.output.deleted {
+            for item in deleted {
+                if let Some(ref key) = item.key {
+                    crate::notification::emit_object_event(
+                        self,
+                        &bucket,
+                        key,
+                        "s3:ObjectRemoved:Delete",
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(res)
     }
     async fn copy_object(
         &self,
         req: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
-        crate::object::copy::copy(self, req).await
+        let bucket = req.input.bucket.clone();
+        let key = req.input.key.clone();
+        let res = crate::object::copy::copy(self, req).await?;
+        let etag = res
+            .output
+            .copy_object_result
+            .as_ref()
+            .and_then(|r| crate::notification::extract_etag(r.e_tag.as_ref()));
+        crate::notification::emit_object_event(
+            self,
+            &bucket,
+            &key,
+            "s3:ObjectCreated:Copy",
+            None,
+            etag,
+        )
+        .await;
+        Ok(res)
     }
     async fn list_objects_v2(
         &self,
@@ -96,7 +156,20 @@ impl S3 for Gateway {
         &self,
         req: S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
-        crate::multipart::complete(self, req).await
+        let bucket = req.input.bucket.clone();
+        let key = req.input.key.clone();
+        let res = crate::multipart::complete(self, req).await?;
+        let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
+        crate::notification::emit_object_event(
+            self,
+            &bucket,
+            &key,
+            "s3:ObjectCreated:CompleteMultipartUpload",
+            None,
+            etag,
+        )
+        .await;
+        Ok(res)
     }
     async fn abort_multipart_upload(
         &self,
@@ -133,5 +206,17 @@ impl S3 for Gateway {
         req: S3Request<DeleteBucketPolicyInput>,
     ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
         crate::bucket::delete_policy(self, req).await
+    }
+    async fn get_bucket_notification_configuration(
+        &self,
+        req: S3Request<GetBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
+        crate::notification::get_bucket_notification_configuration(self, req).await
+    }
+    async fn put_bucket_notification_configuration(
+        &self,
+        req: S3Request<PutBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
+        crate::notification::put_bucket_notification_configuration(self, req).await
     }
 }

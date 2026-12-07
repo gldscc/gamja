@@ -50,6 +50,7 @@ pub const REGISTRY_BIND: &str = "GAMJA_REGISTRY_BIND";
 pub const REGISTRY_PUBLIC_ORIGIN: &str = "GAMJA_REGISTRY_PUBLIC_ORIGIN";
 pub const WEBDAV_BIND: &str = "GAMJA_WEBDAV_BIND";
 pub const TABLE_BIND: &str = "GAMJA_TABLE_BIND";
+pub const SQS_BIND: &str = "GAMJA_SQS_BIND";
 
 // Structured daemon logging
 pub const LOG_FORMAT: &str = "GAMJA_LOG_FORMAT";

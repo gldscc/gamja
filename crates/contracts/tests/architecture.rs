@@ -71,6 +71,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gateway-kit", Layer::L4PoolAndControl),
     ("dashboard", Layer::L4PoolAndControl),
     ("hooks", Layer::L4PoolAndControl),
+    ("sqs", Layer::L4PoolAndControl),
     // L5: Stateless protocol wire adapters
     ("s3", Layer::L5Protocols),
     ("nfs", Layer::L5Protocols),
@@ -86,6 +87,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-gw-nfs", Layer::L6Binaries),
     ("gamja-gw-registry", Layer::L6Binaries),
     ("gamja-gw-s3", Layer::L6Binaries),
+    ("gamja-gw-sqs", Layer::L6Binaries),
     ("gamja-gw-table", Layer::L6Binaries),
     ("gamja-gw-webdav", Layer::L6Binaries),
     ("bench", Layer::L6Binaries),
@@ -136,6 +138,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "registry",
     "webdav",
     "gamja-gw-s3",
+    "gamja-gw-sqs",
     "gamja-gw-nfs",
     "gamja-gw-registry",
     "gamja-gw-webdav",

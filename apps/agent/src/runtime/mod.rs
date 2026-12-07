@@ -12,6 +12,7 @@ mod shield_service;
 mod slab;
 mod slab_backend;
 mod slab_rpc;
+pub mod sqs;
 mod start;
 mod telemetry;
 mod tree;

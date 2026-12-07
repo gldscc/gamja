@@ -1,0 +1,636 @@
+//! Dual wire (`awsJson1_0` + `2012-11-05` Query XML), SigV4 `"sqs"`, and HTTP/1.1 conformance
+//! tests for `gamja-gw-sqs`.
+
+use crate::{
+    auth_sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, SqsAuthContext, sign_v4},
+    config::SqsGatewayConfig,
+    error::SQS_JSON_CONTENT_TYPE,
+    gateway::router::{SqsGatewayApp, serve_http},
+};
+use contracts::sqs::{
+    AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
+    ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
+    ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, CreateQueueReq,
+    CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageBatchResultEntry,
+    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
+    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
+    ListQueuesReq, ListQueuesResp, MessageMoveTaskInfo, PurgeQueueReq, QueueAuthzInfo,
+    ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
+    SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
+    SetQueueAttributesReq, SqsError, SqsFuture, SqsMessage, SqsPort, StartMessageMoveTaskReq,
+    StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq, parse_queue_url_parts,
+};
+use http::{HeaderMap, HeaderValue};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+
+#[derive(Default)]
+struct QueueEntry {
+    url: String,
+    arn: String,
+    namespace: String,
+    attributes: BTreeMap<String, String>,
+    tags: BTreeMap<String, String>,
+    policy: Option<String>,
+    msgs: VecDeque<SqsMessage>,
+    next_seq: u64,
+}
+
+#[derive(Default)]
+struct StubSqsBackend {
+    queues: Mutex<HashMap<String, QueueEntry>>,
+}
+
+impl StubSqsBackend {
+    fn key(url: &str) -> Result<String, SqsError> {
+        let (ns, name) = parse_queue_url_parts(url, "root")?;
+        Ok(format!("{ns}/{name}"))
+    }
+}
+
+impl SqsPort for StubSqsBackend {
+    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
+        Box::pin(async move {
+            let ns = if req.namespace.is_empty() {
+                "root"
+            } else {
+                req.namespace.as_str()
+            };
+            let pk = format!("{ns}/{}", req.queue_name);
+            let url = format!(
+                "https://sqs.us-east-1.gamja.local/000000000000/{}",
+                req.queue_name
+            );
+            let arn = format!("arn:aws:sqs:us-east-1:{ns}:{}", req.queue_name);
+            let mut g = self.queues.lock();
+            g.entry(pk).or_insert_with(|| QueueEntry {
+                url: url.clone(),
+                arn: arn.clone(),
+                namespace: ns.to_owned(),
+                attributes: req.attributes.clone(),
+                tags: req.tags.clone(),
+                policy: req.attributes.get("Policy").cloned(),
+                msgs: VecDeque::new(),
+                next_seq: 1,
+            });
+            Ok(CreateQueueResp {
+                queue_url: url,
+                queue_arn: arn,
+            })
+        })
+    }
+
+    fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            self.queues
+                .lock()
+                .remove(&k)
+                .map(|_| ())
+                .ok_or_else(SqsError::non_existent_queue)
+        })
+    }
+
+    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
+        Box::pin(async move {
+            let pk = format!("root/{}", req.queue_name);
+            let g = self.queues.lock();
+            let q = g.get(&pk).ok_or_else(SqsError::non_existent_queue)?;
+            Ok(GetQueueUrlResp {
+                queue_url: q.url.clone(),
+            })
+        })
+    }
+
+    fn get_queue_attributes<'a>(
+        &'a self,
+        req: &'a GetQueueAttributesReq,
+    ) -> SqsFuture<'a, GetQueueAttributesResp> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let g = self.queues.lock();
+            let q = g.get(&k).ok_or_else(SqsError::non_existent_queue)?;
+            let mut attrs = q.attributes.clone();
+            attrs.insert("QueueArn".into(), q.arn.clone());
+            attrs.insert(
+                "ApproximateNumberOfMessages".into(),
+                q.msgs.len().to_string(),
+            );
+            Ok(GetQueueAttributesResp { attributes: attrs })
+        })
+    }
+
+    fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            for (ak, av) in &req.attributes {
+                q.attributes.insert(ak.clone(), av.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
+        Box::pin(async move {
+            let g = self.queues.lock();
+            let prefix = req.queue_name_prefix.as_deref().unwrap_or("");
+            let queue_urls = g
+                .iter()
+                .filter(|(pk, _)| {
+                    pk.ends_with(prefix)
+                        || pk.split('/').nth(1).is_some_and(|n| n.starts_with(prefix))
+                })
+                .map(|(_, q)| q.url.clone())
+                .collect();
+            Ok(ListQueuesResp {
+                queue_urls,
+                next_token: None,
+            })
+        })
+    }
+
+    fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            q.msgs.clear();
+            Ok(())
+        })
+    }
+
+    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            let id = q.next_seq;
+            q.next_seq += 1;
+            let msg_id = format!("msg-{id}");
+            let receipt = format!("rh-{id}");
+            let md5 = "5d41402abc4b2a76b9719d911017c592".to_owned();
+            let sequence_number = req.message_group_id.as_ref().map(|_| format!("{id:020}"));
+            q.msgs.push_back(SqsMessage {
+                message_id: msg_id.clone(),
+                receipt_handle: receipt,
+                md5_of_body: md5.clone(),
+                body: req.message_body.clone(),
+                attributes: BTreeMap::new(),
+                md5_of_message_attributes: None,
+                message_attributes: req.message_attributes.clone(),
+            });
+            Ok(SendMessageResp {
+                message_id: msg_id,
+                md5_of_message_body: md5,
+                md5_of_message_attributes: None,
+                md5_of_message_system_attributes: None,
+                sequence_number,
+            })
+        })
+    }
+
+    fn send_message_batch<'a>(
+        &'a self,
+        req: &'a SendMessageBatchReq,
+    ) -> SqsFuture<'a, SendMessageBatchResp> {
+        Box::pin(async move {
+            let mut successful = Vec::new();
+            for entry in &req.entries {
+                let single = self
+                    .send_message(&SendMessageReq {
+                        queue_url: req.queue_url.clone(),
+                        message_body: entry.message_body.clone(),
+                        ..Default::default()
+                    })
+                    .await?;
+                successful.push(SendMessageBatchResultEntry {
+                    id: entry.id.clone(),
+                    message_id: single.message_id,
+                    md5_of_message_body: single.md5_of_message_body,
+                    md5_of_message_attributes: None,
+                    md5_of_message_system_attributes: None,
+                    sequence_number: single.sequence_number,
+                });
+            }
+            Ok(SendMessageBatchResp {
+                successful,
+                failed: Vec::new(),
+            })
+        })
+    }
+
+    fn receive_message<'a>(
+        &'a self,
+        req: &'a ReceiveMessageReq,
+    ) -> SqsFuture<'a, ReceiveMessageResp> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let max = req.max_number_of_messages.unwrap_or(1) as usize;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            let mut messages = Vec::new();
+            while messages.len() < max {
+                let Some(m) = q.msgs.pop_front() else {
+                    break;
+                };
+                messages.push(m);
+            }
+            Ok(ReceiveMessageResp { messages })
+        })
+    }
+
+    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = Self::key(&req.queue_url)?;
+            Ok(())
+        })
+    }
+
+    fn delete_message_batch<'a>(
+        &'a self,
+        req: &'a DeleteMessageBatchReq,
+    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
+        Box::pin(async move {
+            Ok(DeleteMessageBatchResp {
+                successful: req
+                    .entries
+                    .iter()
+                    .map(|e| DeleteMessageBatchResultEntry { id: e.id.clone() })
+                    .collect(),
+                failed: Vec::new(),
+            })
+        })
+    }
+
+    fn change_message_visibility<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = Self::key(&req.queue_url)?;
+            Ok(())
+        })
+    }
+
+    fn change_message_visibility_batch<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityBatchReq,
+    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
+        Box::pin(async move {
+            Ok(ChangeMessageVisibilityBatchResp {
+                successful: req
+                    .entries
+                    .iter()
+                    .map(|e| ChangeMessageVisibilityBatchResultEntry { id: e.id.clone() })
+                    .collect(),
+                failed: Vec::new(),
+            })
+        })
+    }
+
+    fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            q.policy = Some(format!(r#"{{"Statement":[{{"Sid":"{}"}}]}}"#, req.label));
+            Ok(())
+        })
+    }
+
+    fn remove_permission<'a>(&'a self, _req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            q.tags.extend(req.tags.clone());
+            Ok(())
+        })
+    }
+
+    fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let mut g = self.queues.lock();
+            let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
+            for tk in &req.tag_keys {
+                q.tags.remove(tk);
+            }
+            Ok(())
+        })
+    }
+
+    fn list_queue_tags<'a>(
+        &'a self,
+        req: &'a ListQueueTagsReq,
+    ) -> SqsFuture<'a, ListQueueTagsResp> {
+        Box::pin(async move {
+            let k = Self::key(&req.queue_url)?;
+            let g = self.queues.lock();
+            let q = g.get(&k).ok_or_else(SqsError::non_existent_queue)?;
+            Ok(ListQueueTagsResp {
+                tags: q.tags.clone(),
+            })
+        })
+    }
+
+    fn list_dead_letter_source_queues<'a>(
+        &'a self,
+        _req: &'a ListDeadLetterSourceQueuesReq,
+    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
+        Box::pin(async move { Ok(ListDeadLetterSourceQueuesResp::default()) })
+    }
+
+    fn start_message_move_task<'a>(
+        &'a self,
+        _req: &'a StartMessageMoveTaskReq,
+    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
+        Box::pin(async move {
+            Ok(StartMessageMoveTaskResp {
+                task_handle: "mv-1".into(),
+            })
+        })
+    }
+
+    fn cancel_message_move_task<'a>(
+        &'a self,
+        _req: &'a CancelMessageMoveTaskReq,
+    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
+        Box::pin(async move {
+            Ok(CancelMessageMoveTaskResp {
+                approximate_number_of_messages_moved: 0,
+            })
+        })
+    }
+
+    fn list_message_move_tasks<'a>(
+        &'a self,
+        req: &'a ListMessageMoveTasksReq,
+    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
+        Box::pin(async move {
+            Ok(ListMessageMoveTasksResp {
+                results: vec![MessageMoveTaskInfo {
+                    task_handle: Some("mv-1".into()),
+                    status: "COMPLETED".into(),
+                    source_arn: req.source_arn.clone(),
+                    ..Default::default()
+                }],
+            })
+        })
+    }
+
+    fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
+        Box::pin(async move {
+            let k = Self::key(queue_url)?;
+            let g = self.queues.lock();
+            let q = g.get(&k).ok_or_else(SqsError::non_existent_queue)?;
+            Ok(QueueAuthzInfo {
+                queue_arn: q.arn.clone(),
+                namespace: q.namespace.clone(),
+                policy_json: q.policy.clone(),
+            })
+        })
+    }
+}
+
+async fn send_raw_http(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+#[test]
+fn config_env_overrides_and_validation() {
+    let cfg = SqsGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_SQS_BIND" => Some("127.0.0.1:8085".into()),
+        "GAMJA_SQS_REGION" => Some("ap-northeast-2".into()),
+        "GAMJA_SQS_REQUIRE_SIGV4" => Some("false".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.bind.port(), 8085);
+    assert_eq!(cfg.region, "ap-northeast-2");
+    assert!(!cfg.require_sigv4);
+}
+
+#[tokio::test]
+async fn dual_wire_json_and_query_xml_conformance_over_http() {
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", false, 300, None).unwrap());
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        32,
+        4 * 1024 * 1024,
+        Duration::from_secs(10),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http(
+        listener,
+        app,
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        stop_rx,
+    ));
+
+    // 1. awsJson1_0: CreateQueue -> SendMessage -> ReceiveMessage -> Missing Queue error
+    let (st, _, body) = send_raw_http(
+        addr,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.CreateQueue"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        br#"{"QueueName":"dual-wire-q","tags":{"env":"prod"}}"#,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let q_url = created["QueueUrl"].as_str().unwrap().to_owned();
+
+    let (st, _, _) = send_raw_http(
+        addr,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.SendMessage"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        serde_json::json!({
+            "QueueUrl": q_url,
+            "MessageBody": "hello",
+            "MessageAttributes": {
+                "trace": { "DataType": "String", "StringValue": "t1" }
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 2. Legacy 2012-11-05 Query XML: ReceiveMessage via QueueUrl inferred from URL path
+    let (st, _, xml_body) = send_raw_http(
+        addr,
+        "/000000000000/dual-wire-q",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&MessageAttributeName.1=All",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let doc = xmltree::Element::parse(xml_body.as_bytes()).unwrap();
+    assert_eq!(doc.name, "ReceiveMessageResponse");
+    let rec_res = doc.get_child("ReceiveMessageResult").unwrap();
+    let msg = rec_res.get_child("Message").unwrap();
+    assert_eq!(
+        msg.get_child("Body").unwrap().get_text().as_deref(),
+        Some("hello")
+    );
+
+    // 3. Exact AWS error code on both protocols
+    let (st, head, err_json) = send_raw_http(
+        addr,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.GetQueueUrl"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        br#"{"QueueName":"no-such-q"}"#,
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert!(head.contains("AWS.SimpleQueueService.NonExistentQueue;Sender"));
+    assert!(err_json.contains("QueueDoesNotExist"));
+
+    let (st, _, err_xml) = send_raw_http(
+        addr,
+        "/",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        b"Action=GetQueueUrl&Version=2012-11-05&QueueName=no-such-q",
+    )
+    .await;
+    assert_eq!(st, 400);
+    let edoc = xmltree::Element::parse(err_xml.as_bytes()).unwrap();
+    assert_eq!(edoc.name, "ErrorResponse");
+    assert_eq!(
+        edoc.get_child("Error")
+            .unwrap()
+            .get_child("Code")
+            .unwrap()
+            .get_text()
+            .as_deref(),
+        Some("AWS.SimpleQueueService.NonExistentQueue")
+    );
+
+    let _ = stop_tx.send(true);
+    srv.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sigv4_sqs_service_rejects_missing_or_wrong_scope() {
+    let verifier = SigV4Verifier::new("us-east-1", true, 300, None).unwrap();
+    let headers = HeaderMap::new();
+    let err = verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            },
+            "sqs:ListQueues",
+            false,
+            SqsAuthContext {
+                resource_arn: "*".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, contracts::sqs::SqsErrorCode::AccessDenied);
+
+    let mut bad_headers = HeaderMap::new();
+    let sig = sign_v4(
+        SigV4Credentials {
+            access_key: "AKIAEXAMPLENOTREAL",
+            secret_key: "secret",
+            region: "us-east-1",
+            service: "s3",
+        },
+        "POST",
+        "/",
+        "127.0.0.1:8085",
+        "20261207T000000Z",
+        Some("AmazonSQS.ListQueues"),
+        b"{}",
+    );
+    bad_headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(&sig).unwrap(),
+    );
+    let err2 = verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &bad_headers,
+                body: b"{}",
+            },
+            "sqs:ListQueues",
+            false,
+            SqsAuthContext {
+                resource_arn: "*".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code, contracts::sqs::SqsErrorCode::AccessDenied);
+}

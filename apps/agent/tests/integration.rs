@@ -20,6 +20,8 @@ mod runtime_features;
 mod shared_approval;
 #[path = "integration/shield_sync.rs"]
 mod shield_sync;
+#[path = "integration/sqs_rpc.rs"]
+mod sqs_rpc;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
 

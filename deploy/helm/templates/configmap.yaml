@@ -294,4 +294,30 @@ data:
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-table" $fullname)) | nindent 4 }}
   {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.sqs.enabled }}
+  gw-sqs.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.sqs.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.sqs.metricsPort) | quote }}
+    region = {{ .Values.sqs.region | quote }}
+    max_connections = {{ int .Values.sqs.maxConnections }}
+    max_active_requests = {{ int .Values.sqs.maxActiveRequests }}
+    max_blocking_workers = {{ int .Values.sqs.maxBlockingWorkers }}
+    max_body_bytes = {{ int .Values.sqs.maxBodyBytes }}
+    request_timeout_seconds = {{ int64 .Values.sqs.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.sqs.drainTimeoutSeconds }}
+
+    [auth]
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    {{- if .Values.auth.workloadOidcIssuers }}
+    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
+    {{- end }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-sqs" $fullname)) | nindent 4 }}
+  {{- end }}
 {{- end }}

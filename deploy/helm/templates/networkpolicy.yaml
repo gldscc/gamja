@@ -61,7 +61,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [console, gw-s3, gw-registry, gw-webdav, gw-table]
+        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs]
   policyTypes: [Ingress]
   ingress:
     {{- if $hasHttp }}
@@ -94,6 +94,9 @@ spec:
         {{- end }}
         {{- if .Values.table.enabled }}
         - {port: {{ int .Values.table.port }}, protocol: TCP}
+        {{- end }}
+        {{- if .Values.sqs.enabled }}
+        - {port: {{ int .Values.sqs.port }}, protocol: TCP}
         {{- end }}
     {{- end }}
     {{- if $hasMetrics }}

@@ -10,7 +10,9 @@ pub mod quic;
 mod runtime;
 pub mod tcp_mux;
 
-pub(crate) use runtime::{RpcRequestBody, RpcResponse, RpcResponseBody, block_on_rpc, rpc_runtime};
+pub(crate) use runtime::{
+    RpcRequestBody, RpcResponse, RpcResponseBody, block_on_rpc, rpc_runtime, spawn_on_rpc,
+};
 
 use self::{
     frame::{QosTier, RequestHead},
@@ -113,6 +115,42 @@ pub(crate) struct RpcClient {
     inner: Arc<RpcClientInner>,
 }
 
+async fn connect_session_async(
+    target: SocketAddr,
+    server_name: String,
+    tls: Option<ClientTlsConfig>,
+    prefer_quic: bool,
+    timeout: Duration,
+) -> Result<ActiveSession> {
+    if let Some(tls_cfg) = tls {
+        if prefer_quic {
+            match quic::connect_client(target, &server_name, tls_cfg.rpc_config.clone(), timeout)
+                .await
+            {
+                Ok((endpoint, conn)) => {
+                    return Ok(ActiveSession::Quic {
+                        _endpoint: endpoint,
+                        conn,
+                        next_stream_id: Arc::new(AtomicU32::new(1)),
+                    });
+                }
+                Err(QuicConnectFailure::Unauthorized) => {
+                    return Err(Error::Unauthorized);
+                }
+                Err(QuicConnectFailure::Unreachable) => {
+                    // Automatic TCP mTLS fallback when QUIC UDP is blocked/unreachable.
+                }
+            }
+        }
+        let mux =
+            TcpMuxClient::connect(target, &server_name, Some(tls_cfg.rpc_config), timeout).await?;
+        Ok(ActiveSession::TcpMux(mux))
+    } else {
+        let mux = TcpMuxClient::connect(target, &server_name, None, timeout).await?;
+        Ok(ActiveSession::TcpMux(mux))
+    }
+}
+
 impl RpcClient {
     pub(crate) fn new(
         target: SocketAddr,
@@ -195,42 +233,13 @@ impl RpcClient {
         let server_name = self.inner.server_name.clone();
         let tls = self.inner.tls.clone();
         let prefer_quic = self.inner.prefer_quic;
-
-        block_on_rpc(async move {
-            if let Some(tls_cfg) = tls {
-                if prefer_quic {
-                    match quic::connect_client(
-                        target,
-                        &server_name,
-                        tls_cfg.rpc_config.clone(),
-                        timeout,
-                    )
-                    .await
-                    {
-                        Ok((endpoint, conn)) => {
-                            return Ok(ActiveSession::Quic {
-                                _endpoint: endpoint,
-                                conn,
-                                next_stream_id: Arc::new(AtomicU32::new(1)),
-                            });
-                        }
-                        Err(QuicConnectFailure::Unauthorized) => {
-                            return Err(Error::Unauthorized);
-                        }
-                        Err(QuicConnectFailure::Unreachable) => {
-                            // Automatic TCP mTLS fallback when QUIC UDP is blocked/unreachable.
-                        }
-                    }
-                }
-                let mux =
-                    TcpMuxClient::connect(target, &server_name, Some(tls_cfg.rpc_config), timeout)
-                        .await?;
-                Ok(ActiveSession::TcpMux(mux))
-            } else {
-                let mux = TcpMuxClient::connect(target, &server_name, None, timeout).await?;
-                Ok(ActiveSession::TcpMux(mux))
-            }
-        })
+        block_on_rpc(connect_session_async(
+            target,
+            server_name,
+            tls,
+            prefer_quic,
+            timeout,
+        ))
     }
 
     fn get_or_connect(&self, lane_idx: usize, timeout: Duration) -> Result<Arc<ActiveSession>> {
@@ -367,6 +376,79 @@ impl RpcClient {
                 }
             }
         });
+        evict_after(
+            &self.inner.lanes[lane_idx].session,
+            &session,
+            ActiveSession::is_closed,
+            res,
+        )
+    }
+
+    pub(crate) async fn send_bytes_async(
+        &self,
+        path: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        timeout_override: Option<Duration>,
+    ) -> Result<RpcResponse> {
+        let timeout = timeout_override.unwrap_or(self.inner.timeout);
+        let lane_idx = self.select_lane();
+        let declared_len = Some(body.len() as u64);
+        let head_bytes = RequestHead::encode_parts(path, declared_len, headers)?;
+        let opcode = opcode_for_route(path);
+        let qos = tier_for_request(path, &body);
+
+        let inner = Arc::clone(&self.inner);
+        let session_existing = self.inner.lanes[lane_idx]
+            .session
+            .load_full()
+            .filter(|s| !s.is_closed());
+        let (session, res) = spawn_on_rpc(async move {
+            let session = match session_existing {
+                Some(s) => s,
+                None => {
+                    let connected = connect_session_async(
+                        inner.target,
+                        inner.server_name.clone(),
+                        inner.tls.clone(),
+                        inner.prefer_quic,
+                        timeout,
+                    )
+                    .await?;
+                    let arc = Arc::new(connected);
+                    inner.lanes[lane_idx].session.store(Some(Arc::clone(&arc)));
+                    arc
+                }
+            };
+            let call_res = match &*session {
+                ActiveSession::Quic {
+                    conn,
+                    next_stream_id,
+                    ..
+                } => {
+                    let sid = alloc_stream_id(next_stream_id);
+                    quic::execute_unary_or_stream(
+                        conn.clone(),
+                        quic::QuicCallSpec {
+                            stream_id: sid,
+                            opcode,
+                            qos,
+                            head_bytes,
+                            timeout,
+                        },
+                        None,
+                        Some(body),
+                    )
+                    .await
+                }
+                ActiveSession::TcpMux(mux) => {
+                    mux.execute(opcode, qos, head_bytes, None, Some(body), timeout)
+                        .await
+                }
+            };
+            Ok((session, call_res))
+        })
+        .await?;
         evict_after(
             &self.inner.lanes[lane_idx].session,
             &session,

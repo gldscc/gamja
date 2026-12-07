@@ -25,7 +25,7 @@ pub use client::{
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
     FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
     PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, SlabAppendItem,
-    SlabClient, StateClient, TableClient,
+    SlabClient, SqsRpcClient, StateClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
