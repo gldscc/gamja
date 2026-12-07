@@ -1,0 +1,353 @@
+//! Pure-Rust recursive-descent SQL parser entry point and token cursor helpers.
+
+mod ddl;
+mod dml;
+mod expr;
+
+use super::{
+    ast::Statement,
+    token::{Token, tokenize},
+};
+use contracts::rdb::{RdbColumnType, RdbError, RdbIsolationLevel, RdbResult};
+
+/// Parse one SQL string into a [`Statement`].
+pub fn parse_sql(sql: &str) -> RdbResult<Statement> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    if (parser.peek() == &Token::Eof || parser.consume_if(&Token::Semicolon))
+        && parser.peek() == &Token::Eof
+    {
+        return Ok(Statement::Empty);
+    }
+    let stmt = parser.parse_statement()?;
+    while parser.consume_if(&Token::Semicolon) {}
+    if parser.peek() != &Token::Eof {
+        return Err(RdbError::syntax(format!(
+            "unexpected trailing token {:?}",
+            parser.peek()
+        )));
+    }
+    Ok(stmt)
+}
+
+/// Parse a standalone SQL expression (for column `DEFAULT` and `CHECK` evaluation).
+pub fn parse_expr_str(raw: &str) -> RdbResult<super::ast::Expr> {
+    let tokens = tokenize(raw)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let e = parser.parse_expr()?;
+    if parser.peek() != &Token::Eof {
+        return Err(RdbError::syntax("unexpected trailing token in expression"));
+    }
+    Ok(e)
+}
+
+pub(super) struct Parser {
+    pub(super) tokens: Vec<Token>,
+    pub(super) pos: usize,
+}
+
+impl Parser {
+    pub(super) fn peek(&self) -> &Token {
+        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+    }
+
+    pub(super) fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens.get(self.pos + offset).unwrap_or(&Token::Eof)
+    }
+
+    pub(super) fn advance(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    pub(super) fn consume_if(&mut self, expected: &Token) -> bool {
+        if self.peek() == expected {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn consume_kw(&mut self, kw: &str) -> bool {
+        if self.peek().is_kw(kw) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn expect(&mut self, expected: &Token) -> RdbResult<()> {
+        if self.peek() == expected {
+            self.advance();
+            Ok(())
+        } else {
+            Err(RdbError::syntax(format!(
+                "expected {expected:?}, found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    pub(super) fn expect_kw(&mut self, kw: &str) -> RdbResult<()> {
+        if self.consume_kw(kw) {
+            Ok(())
+        } else {
+            Err(RdbError::syntax(format!(
+                "expected keyword {kw}, found {:?}",
+                self.peek()
+            )))
+        }
+    }
+
+    pub(super) fn expect_ident(&mut self) -> RdbResult<String> {
+        match self.advance() {
+            Token::Ident(s) => Ok(s.to_ascii_lowercase()),
+            Token::QuotedIdent(s) => Ok(s),
+            other => Err(RdbError::syntax(format!(
+                "expected identifier, found {other:?}"
+            ))),
+        }
+    }
+
+    pub(super) fn parse_qualified_name(&mut self) -> RdbResult<(Option<String>, String)> {
+        let first = self.expect_ident()?;
+        if self.consume_if(&Token::Dot) {
+            let second = self.expect_ident()?;
+            Ok((Some(first), second))
+        } else {
+            Ok((None, first))
+        }
+    }
+
+    pub(super) fn parse_column_type(&mut self) -> RdbResult<RdbColumnType> {
+        let name = self.expect_ident()?;
+        let mut base = match name.as_str() {
+            "bool" | "boolean" => RdbColumnType::Bool,
+            "int2" | "smallint" | "smallserial" => RdbColumnType::Int2,
+            "int" | "int4" | "integer" | "serial" => RdbColumnType::Int4,
+            "int8" | "bigint" | "bigserial" => RdbColumnType::Int8,
+            "float4" | "real" => RdbColumnType::Float4,
+            "float8" | "float" => RdbColumnType::Float8,
+            "double" => {
+                let _ = self.consume_kw("PRECISION");
+                RdbColumnType::Float8
+            }
+            "numeric" | "decimal" => {
+                self.skip_optional_type_modifiers()?;
+                RdbColumnType::Numeric
+            }
+            "text" | "varchar" | "char" | "character" | "citext" | "name" => {
+                if name == "character" {
+                    let _ = self.consume_kw("VARYING");
+                }
+                self.skip_optional_type_modifiers()?;
+                RdbColumnType::Text
+            }
+            "bytea" => RdbColumnType::Bytea,
+            "json" | "jsonb" => RdbColumnType::Jsonb,
+            "uuid" => RdbColumnType::Uuid,
+            "timestamp" => {
+                self.skip_optional_type_modifiers()?;
+                if self.consume_kw("WITH") {
+                    let _ = self.consume_kw("TIME");
+                    let _ = self.consume_kw("ZONE");
+                    RdbColumnType::Timestamptz
+                } else {
+                    if self.consume_kw("WITHOUT") {
+                        let _ = self.consume_kw("TIME");
+                        let _ = self.consume_kw("ZONE");
+                    }
+                    RdbColumnType::Timestamp
+                }
+            }
+            "timestamptz" => RdbColumnType::Timestamptz,
+            "vector" => {
+                let dim = if self.consume_if(&Token::LParen) {
+                    let d = match self.advance() {
+                        Token::IntLit(n) if n > 0 && n <= 16_384 => n as u32,
+                        other => {
+                            return Err(RdbError::syntax(format!(
+                                "invalid vector dimension {other:?}"
+                            )));
+                        }
+                    };
+                    self.expect(&Token::RParen)?;
+                    Some(d)
+                } else {
+                    None
+                };
+                RdbColumnType::Vector(dim)
+            }
+            other => {
+                return Err(RdbError::syntax(format!("unsupported SQL type '{other}'")));
+            }
+        };
+
+        if self.consume_if(&Token::LBracket) {
+            self.expect(&Token::RBracket)?;
+            base = RdbColumnType::Array(Box::new(base));
+        }
+        Ok(base)
+    }
+
+    fn skip_optional_type_modifiers(&mut self) -> RdbResult<()> {
+        if self.consume_if(&Token::LParen) {
+            let mut depth = 1usize;
+            while depth > 0 {
+                match self.advance() {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    Token::Eof => {
+                        return Err(RdbError::syntax("unterminated type modifier '('"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn parse_statement(&mut self) -> RdbResult<Statement> {
+        if self.consume_kw("BEGIN") || self.consume_kw("START") {
+            let _ = self.consume_kw("TRANSACTION") || self.consume_kw("WORK");
+            return self.parse_begin_options();
+        }
+        if self.consume_kw("COMMIT") || self.consume_kw("END") {
+            let _ = self.consume_kw("TRANSACTION") || self.consume_kw("WORK");
+            return Ok(Statement::Commit);
+        }
+        if self.consume_kw("ROLLBACK") || self.consume_kw("ABORT") {
+            let _ = self.consume_kw("TRANSACTION") || self.consume_kw("WORK");
+            if self.consume_kw("TO") {
+                let _ = self.consume_kw("SAVEPOINT");
+                return Ok(Statement::RollbackToSavepoint(self.expect_ident()?));
+            }
+            return Ok(Statement::Rollback);
+        }
+        if self.consume_kw("SAVEPOINT") {
+            return Ok(Statement::Savepoint(self.expect_ident()?));
+        }
+        if self.consume_kw("RELEASE") {
+            let _ = self.consume_kw("SAVEPOINT");
+            return Ok(Statement::ReleaseSavepoint(self.expect_ident()?));
+        }
+        if self.consume_kw("CREATE") {
+            return self.parse_create();
+        }
+        if self.consume_kw("ALTER") {
+            return self.parse_alter();
+        }
+        if self.consume_kw("DROP") {
+            return self.parse_drop();
+        }
+        if self.consume_kw("GRANT") {
+            return self.parse_grant_or_revoke(true);
+        }
+        if self.consume_kw("REVOKE") {
+            return self.parse_grant_or_revoke(false);
+        }
+        if self.consume_kw("INSERT") {
+            return Ok(Statement::Insert(self.parse_insert()?));
+        }
+        if self.consume_kw("UPDATE") {
+            return Ok(Statement::Update(self.parse_update()?));
+        }
+        if self.consume_kw("DELETE") {
+            return Ok(Statement::Delete(self.parse_delete()?));
+        }
+        if self.peek().is_kw("SELECT") || self.peek().is_kw("WITH") {
+            return Ok(Statement::Select(Box::new(self.parse_select()?)));
+        }
+        if self.consume_kw("COPY") {
+            return self.parse_copy();
+        }
+        if self.consume_kw("EXPLAIN") {
+            let _ = self.consume_kw("ANALYZE");
+            return Ok(Statement::Explain(Box::new(self.parse_statement()?)));
+        }
+        if self.consume_kw("SET") {
+            return self.parse_set();
+        }
+        if self.consume_kw("SHOW") {
+            let name = if self.consume_kw("TRANSACTION") {
+                if self.consume_kw("ISOLATION") {
+                    let _ = self.consume_kw("LEVEL");
+                    "transaction_isolation".into()
+                } else {
+                    "transaction".into()
+                }
+            } else {
+                self.expect_ident()?
+            };
+            return Ok(Statement::Show(name));
+        }
+        Err(RdbError::syntax(format!(
+            "unexpected statement token {:?}",
+            self.peek()
+        )))
+    }
+
+    fn parse_begin_options(&mut self) -> RdbResult<Statement> {
+        let mut isolation = None;
+        let mut read_only = false;
+        loop {
+            let _ = self.consume_if(&Token::Comma);
+            if self.consume_kw("ISOLATION") {
+                self.expect_kw("LEVEL")?;
+                if self.consume_kw("READ") {
+                    if self.consume_kw("COMMITTED") || self.consume_kw("UNCOMMITTED") {
+                        isolation = Some(RdbIsolationLevel::ReadCommitted);
+                    } else {
+                        return Err(RdbError::syntax("expected COMMITTED after READ"));
+                    }
+                } else if self.consume_kw("REPEATABLE") {
+                    self.expect_kw("READ")?;
+                    isolation = Some(RdbIsolationLevel::RepeatableRead);
+                } else if self.consume_kw("SERIALIZABLE") {
+                    isolation = Some(RdbIsolationLevel::Serializable);
+                } else {
+                    return Err(RdbError::syntax("unsupported isolation level"));
+                }
+            } else if self.consume_kw("READ") {
+                if self.consume_kw("ONLY") {
+                    read_only = true;
+                } else if self.consume_kw("WRITE") {
+                    read_only = false;
+                } else {
+                    return Err(RdbError::syntax("expected ONLY or WRITE after READ"));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::Begin {
+            isolation,
+            read_only,
+        })
+    }
+
+    fn parse_set(&mut self) -> RdbResult<Statement> {
+        let _ = self.consume_kw("LOCAL") || self.consume_kw("SESSION");
+        let name = self.expect_ident()?;
+        let _ = self.consume_if(&Token::Eq) || self.consume_kw("TO");
+        let mut parts = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            match self.advance() {
+                Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => parts.push(s),
+                Token::IntLit(n) => parts.push(n.to_string()),
+                Token::FloatLit(f) => parts.push(f.to_string()),
+                Token::Comma => parts.push(",".into()),
+                _ => {}
+            }
+        }
+        Ok(Statement::Set {
+            name,
+            value: parts.join(" "),
+        })
+    }
+}

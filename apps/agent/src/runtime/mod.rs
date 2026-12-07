@@ -8,6 +8,7 @@ pub mod microstore_routing;
 mod node;
 mod projection_rpc;
 pub mod quota;
+pub mod rdb;
 pub mod shield;
 mod shield_service;
 mod slab;

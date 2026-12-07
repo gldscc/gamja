@@ -263,6 +263,7 @@ pub(super) const GATEWAY_RDB_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
       "Resource": [
+        "arn:gamja:rpc:::/v1/rdb/*",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
         "arn:gamja:rpc:::/v1/shield/read",

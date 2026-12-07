@@ -1,4 +1,4 @@
-//! Canonical IAM action identifier modules (S3, SQS, STS, DynamoDB, Vector, Peer, Vault).
+//! Canonical IAM action identifier modules (S3, SQS, RDS, STS, DynamoDB, Vector, Peer, Vault).
 
 /// Canonical Amazon S3 IAM action identifiers.
 pub mod s3 {
@@ -199,4 +199,20 @@ pub mod pki {
 pub mod ssh {
     pub const ALL: &str = "ssh:*";
     pub const SIGN_KEY: &str = "ssh:SignKey";
+}
+
+/// Canonical AWS RDS IAM database authentication (`rds-db`) action identifiers.
+pub mod rds_db {
+    pub const ALL: &str = "rds-db:*";
+    pub const CONNECT: &str = "rds-db:connect";
+}
+
+/// Canonical AWS RDS Data API (`rds-data`) action identifiers.
+pub mod rds_data {
+    pub const ALL: &str = "rds-data:*";
+    pub const EXECUTE_STATEMENT: &str = "rds-data:ExecuteStatement";
+    pub const BATCH_EXECUTE_STATEMENT: &str = "rds-data:BatchExecuteStatement";
+    pub const BEGIN_TRANSACTION: &str = "rds-data:BeginTransaction";
+    pub const COMMIT_TRANSACTION: &str = "rds-data:CommitTransaction";
+    pub const ROLLBACK_TRANSACTION: &str = "rds-data:RollbackTransaction";
 }

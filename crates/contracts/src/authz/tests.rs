@@ -76,6 +76,10 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:webdav:::share/docs/sub",
         "arn:gamja:volumes::root:volume/vol-1",
         "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster/app_user",
+        "arn:gamja:rds-db:us-east-1:acme:dbuser:cluster-1/readonly",
+        "arn:aws:rds:us-east-1:000000000000:cluster:prod-cluster",
+        "arn:gamja:rds:us-east-1:acme:cluster:cluster-1",
     ] {
         assert!(parse_arn(valid).is_ok(), "failed to parse {valid}");
     }
@@ -88,6 +92,12 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:registry:::repository/../evil",
         "arn:gamja:platform-table:::service/idp",
         "arn:gamja:platform-table:::table/orders",
+        "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster",
+        "arn:aws:rds-db:us-east-1:000000000000:dbuser:/app_user",
+        "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster/a/b",
+        "arn:aws:rds-db:us-east-1:000000000000:cluster:prod-cluster",
+        "arn:aws:rds:us-east-1:000000000000:db:not-a-cluster",
+        "arn:aws:rds:us-east-1:000000000000:cluster:",
     ] {
         assert!(parse_arn(invalid).is_err(), "must reject {invalid}");
     }

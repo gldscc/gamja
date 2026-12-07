@@ -64,6 +64,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("filesystem", Layer::L3StorageFabric),
     ("objects", Layer::L3StorageFabric),
     ("table", Layer::L3StorageFabric),
+    ("rdb", Layer::L3StorageFabric),
     // L4: Multi-device pool & control-plane services
     ("pool", Layer::L4PoolAndControl),
     ("auth", Layer::L4PoolAndControl),
@@ -105,6 +106,7 @@ const STORAGE_ENGINES: &[&str] = &[
     "filesystem",
     "objects",
     "table",
+    "rdb",
     "pool",
 ];
 
@@ -117,6 +119,7 @@ const STORAGE_CORE_NO_JSON: &[&str] = &[
     "filesystem",
     "objects",
     "table",
+    "rdb",
     "vector",
     "erasure",
 ];
@@ -370,6 +373,7 @@ fn layer_constitution_and_domain_isolation() {
             "replication",
             "filesystem",
             "objects",
+            "rdb",
             "transport",
             "gateway-kit",
             "hooks",
@@ -380,6 +384,32 @@ fn layer_constitution_and_domain_isolation() {
             "nfs",
             "registry",
             "webdav",
+        ],
+        &mut violations,
+    );
+
+    let rdb_deps = transitive_workspace_deps("rdb", &members);
+    assert_forbidden_deps(
+        "rdb",
+        &rdb_deps,
+        &[
+            "pool",
+            "replication",
+            "filesystem",
+            "objects",
+            "table",
+            "sqs",
+            "transport",
+            "gateway-kit",
+            "hooks",
+            "auth",
+            "autopilot",
+            "dashboard",
+            "s3",
+            "nfs",
+            "registry",
+            "webdav",
+            "id-vault",
         ],
         &mut violations,
     );
@@ -432,6 +462,7 @@ fn layer_constitution_and_domain_isolation() {
         "branch",
         "erasure",
         "table",
+        "rdb",
         "vector",
     ];
     for &gw in PROTOCOL_GATEWAYS {

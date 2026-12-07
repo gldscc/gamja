@@ -241,6 +241,14 @@ define_magics! {
     /// SQS cell WAL/overlay message record header (`crates/sqs/src/cell/codec.rs`).
     SqsCellRecord => b"GJSQC1",
 
+    // --- RDB distributed MVCC SQL engine & RPC wire (crates/contracts, crates/rdb) ---
+    /// RDB internal `:7000` `/v1/rdb/*` RPC binary wire framing header (`crates/contracts/src/rdb/codec.rs`).
+    RdbRpcV1 => b"GJRDB1",
+    /// RDB compact schema-positional binary tuple record header (`crates/rdb/src/storage/tuple.rs`).
+    RdbTupleV1 => b"GJRDT1",
+    /// RDB sealed binary catalog record header (`crates/rdb/src/catalog/codec.rs`).
+    RdbCatalogV1 => b"GJRDC1",
+
     // --- MSA binaries (apps/controller, apps/csi) ---
     /// Controller catchup log frame header (`apps/controller/src/store/catchup.rs`).
     ControllerCatchupFrame => b"GJCC0001",
@@ -357,7 +365,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 97);
+        assert_eq!(Magic::ALL.len(), 100);
     }
 
     #[test]

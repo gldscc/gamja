@@ -25,8 +25,8 @@ pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
     FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledTableClient, SlabAppendItem, SlabClient,
-    SqsRpcClient, TableClient,
+    PooledFilesClient, PooledObjectClient, PooledTableClient, RdbPeerClient, SlabAppendItem,
+    SlabClient, SqsRpcClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
@@ -42,6 +42,7 @@ pub use ext_rpc::{
         AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler,
         ProjectionRpcExtension, ProjectionRpcHandler, ShieldRpcExtension, ShieldRpcHandler,
     },
+    rdb::RdbRpcExtension,
     unexpected_rpc_reply,
 };
 pub use http_server::{

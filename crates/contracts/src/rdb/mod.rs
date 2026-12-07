@@ -1,0 +1,37 @@
+//! Shared `gamja-rdb` distributed MVCC SQL contracts, SQLSTATE errors, wire DTOs,
+//! `RdbPort` trait, and `GJRDB1` BLAKE3-sealed binary RPC codec.
+
+pub mod codec;
+pub mod error;
+pub mod ports;
+pub mod types;
+
+pub use codec::{
+    MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, decode_rdb_request, decode_rdb_response,
+    encode_rdb_request, encode_rdb_response,
+};
+pub use error::{RdbError, RdbErrorCode, RdbResult};
+pub use ports::{RdbFuture, RdbPort};
+pub use types::{
+    RdbBatchExecuteResp, RdbBeginTxResp, RdbBranchSpec, RdbColumnMeta, RdbColumnType,
+    RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest,
+    RdbResponse, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+};
+
+pub const PATH_RDB_EXECUTE: &str = "/v1/rdb/execute";
+pub const PATH_RDB_BATCH: &str = "/v1/rdb/batch";
+pub const PATH_RDB_BEGIN: &str = "/v1/rdb/begin";
+pub const PATH_RDB_COMMIT: &str = "/v1/rdb/commit";
+pub const PATH_RDB_ROLLBACK: &str = "/v1/rdb/rollback";
+pub const PATH_RDB_COPY_IN: &str = "/v1/rdb/copy_in";
+pub const PATH_RDB_COPY_OUT: &str = "/v1/rdb/copy_out";
+pub const PATH_RDB_ROLE_INFO: &str = "/v1/rdb/role_info";
+
+/// Canonical `_gamja.rdb.*` platform table names.
+pub const RDB_CLUSTERS_TABLE: &str = "_gamja.rdb.clusters";
+pub const RDB_DATABASES_TABLE: &str = "_gamja.rdb.databases";
+pub const RDB_SCHEMAS_TABLE: &str = "_gamja.rdb.schemas";
+pub const RDB_TABLES_TABLE: &str = "_gamja.rdb.tables";
+pub const RDB_INDEXES_TABLE: &str = "_gamja.rdb.indexes";
+pub const RDB_ROLES_TABLE: &str = "_gamja.rdb.roles";
+pub const RDB_SNAPSHOTS_TABLE: &str = "_gamja.rdb.snapshots";

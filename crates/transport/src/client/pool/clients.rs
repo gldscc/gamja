@@ -3,8 +3,8 @@ use super::{
 };
 use crate::{
     client::{
-        AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, SqsRpcClient,
-        TableClient,
+        AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, RdbPeerClient,
+        SqsRpcClient, TableClient,
     },
     control::ControllerClient,
     server::rbac,
@@ -106,6 +106,17 @@ impl AgentPool {
 
     pub fn sqs_client_at(&self, address: SocketAddr) -> Result<SqsRpcClient> {
         Ok(SqsRpcClient::from_connection(
+            self.peer_connection(address)?,
+        ))
+    }
+
+    pub fn rdb_client(&self) -> Result<RdbPeerClient> {
+        let _ = self.primary_endpoint()?;
+        Ok(RdbPeerClient::from_pool(self.clone()))
+    }
+
+    pub fn rdb_client_at(&self, address: SocketAddr) -> Result<RdbPeerClient> {
+        Ok(RdbPeerClient::from_connection(
             self.peer_connection(address)?,
         ))
     }

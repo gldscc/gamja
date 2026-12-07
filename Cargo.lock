@@ -933,6 +933,7 @@ dependencies = [
  "pki",
  "placement",
  "pool",
+ "rdb",
  "replication",
  "serde",
  "serde_json",
@@ -2671,6 +2672,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core",
+]
+
+[[package]]
+name = "rdb"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "branch",
+ "bytes",
+ "contracts",
+ "getrandom 0.4.3",
+ "hmac",
+ "model",
+ "parking_lot 0.13.0",
+ "sha2",
+ "table",
+ "tempfile",
+ "tokio",
+ "vector",
+ "volume",
 ]
 
 [[package]]
