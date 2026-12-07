@@ -130,3 +130,54 @@ pub(super) fn check_anonymous_authorizer(
         Ok(decision.is_allow())
     })
 }
+
+pub(super) fn evaluate_authorizer_batch(
+    state: &State,
+    authorizer: &Authorizer,
+    principal: &Principal,
+    action: &str,
+    bucket: &str,
+    keys: &[&str],
+    transport: crate::server::ClientTransportMeta,
+) -> model::Result<Vec<bool>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wildcard_arn = format!("arn:aws:s3:::{bucket}/*");
+    if authorizer.covers_prefix_unconditionally(principal, action, &wildcard_arn)? {
+        return Ok(vec![true; keys.len()]);
+    }
+    let resources: Vec<String> = keys
+        .iter()
+        .map(|key| resource(Some(bucket), Some(key)))
+        .collect();
+    let loaders: Vec<_> = keys
+        .iter()
+        .map(|&key| {
+            move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
+                load_object_tags_lazy(state, Some(bucket), Some(key), needs)
+            }
+        })
+        .collect();
+    let mut allowed = Vec::with_capacity(keys.len());
+    for (res_chunk, loader_chunk) in resources
+        .chunks(auth::authz::MAX_CAPABILITIES_BATCH)
+        .zip(loaders.chunks(auth::authz::MAX_CAPABILITIES_BATCH))
+    {
+        let reqs: Vec<auth::authz::AuthzRequest<'_>> = res_chunk
+            .iter()
+            .zip(loader_chunk.iter())
+            .map(|(res, loader)| {
+                let mut req = auth::authz::AuthzRequest::new(action, res);
+                req.source_ip = transport.source_ip;
+                req.secure_transport = transport.secure_transport;
+                req.tag_loader = Some(loader as auth::authz::LazyTagLoader<'_>);
+                req
+            })
+            .collect();
+        for cap in authorizer.capabilities(principal, &reqs)? {
+            allowed.push(cap.decision.is_allow());
+        }
+    }
+    Ok(allowed)
+}

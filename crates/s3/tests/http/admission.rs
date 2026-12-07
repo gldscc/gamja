@@ -25,6 +25,22 @@ fn spools(path: &Path) -> Vec<std::fs::Metadata> {
         .collect()
 }
 
+fn reserve_tracker() -> (Arc<AtomicU64>, Arc<streaming::MemoryReserve>) {
+    struct Lease(Arc<AtomicU64>, u64);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+    let used = Arc::new(AtomicU64::new(0));
+    let u = used.clone();
+    let reserve = Arc::new(move |bytes: usize| {
+        u.fetch_add(bytes as u64, Ordering::Relaxed);
+        Ok(Box::new(Lease(u.clone(), bytes as u64)) as Box<dyn Send>)
+    });
+    (used, reserve)
+}
+
 struct PausedCleanup(
     Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     Mutex<std::sync::mpsc::Receiver<()>>,
@@ -58,21 +74,24 @@ impl StateStore for PausedCleanup {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation() {
-    // 1. Queued body waits without spooling until active client drops.
+    // 1. Queued body waits without staging until active client drops (0 temp files).
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
+    let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_secs(2), 1);
+        c.admission.memory_reserve = Some(reserve);
     })
     .await;
     let first = put_prefix(&srv, "active", b"ab", 1, "close").await;
     wait_for(Duration::from_secs(1), || {
-        spools(dir.path()).iter().any(|m| m.len() == 1)
+        reserved.load(Ordering::Relaxed) == 2
     })
     .await;
     let mut queued = put_prefix(&srv, "queued", b"cd", 2, "close").await;
     tokio::time::sleep(Duration::from_millis(25)).await;
-    assert_eq!(spools(dir.path()).len(), 1);
+    assert_eq!(reserved.load(Ordering::Relaxed), 2);
+    assert!(spools(dir.path()).is_empty());
     let r = tokio::time::timeout(Duration::from_millis(20), queued.read(&mut [0; 1])).await;
     assert!(r.is_err());
     drop(first);
@@ -87,15 +106,18 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     // 2. Admission timeout releases permit; started PUT finishes once after HTTP timeout.
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
+    let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_millis(100), 1);
+        c.admission.memory_reserve = Some(reserve);
     })
     .await;
     let active = put_prefix(&srv, "slow", b"ab", 1, "close").await;
     wait_for(Duration::from_secs(1), || {
-        spools(dir.path()).iter().any(|m| m.len() == 1)
+        reserved.load(Ordering::Relaxed) == 2
     })
     .await;
+    assert!(spools(dir.path()).is_empty());
     drop(put_prefix(&srv, "abandoned", b"cd", 2, "close").await);
     tokio::time::sleep(Duration::from_millis(160)).await;
     drop(active);
@@ -144,16 +166,19 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     // 4. Pressure rotation closes after first PUT without aborting body and serves second client.
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
+    let (reserved, reserve) = reserve_tracker();
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         c.limits.request_timeout = Duration::from_secs(3);
         (c.limits.max_active_requests, c.limits.max_connections) = (1, 1);
+        c.admission.memory_reserve = Some(reserve);
     })
     .await;
     let mut first = put_prefix(&srv, "active-first", b"abcdef", 3, "keep-alive").await;
     wait_for(Duration::from_secs(1), || {
-        spools(dir.path()).iter().any(|m| m.len() == 3)
+        reserved.load(Ordering::Relaxed) == 6
     })
     .await;
+    assert!(spools(dir.path()).is_empty());
     let mut second = put_prefix(&srv, "next-client", b"gh", 2, "close").await;
     let r = tokio::time::timeout(Duration::from_millis(30), first.read(&mut [0; 1])).await;
     assert!(r.is_err());

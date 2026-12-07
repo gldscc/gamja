@@ -12,56 +12,25 @@ pub(crate) fn cleanup_intent(
         Ok(()) | Err(model::Error::NotFound) => {}
         Err(error) => return Err(error.into()),
     }
-    if intent.bytes == 0 {
-        match state
-            .records
-            .apply(&[change(intent_key.into(), Some(raw), None)])
-        {
-            Ok(()) => return Ok(()),
-            Err(model::Error::Conflict(_)) => {
-                if state.records.load(intent_key)?.is_none() {
-                    return Ok(());
-                }
-                return Err(Error::busy());
+    match state
+        .records
+        .apply(&[change(intent_key.into(), Some(raw), None)])
+    {
+        Ok(()) => state.release_spool_quota(intent.bytes),
+        Err(model::Error::Conflict(_)) => {
+            if state.records.load(intent_key)?.is_none() {
+                return Ok(());
             }
-            Err(error @ model::Error::OutcomeUnknown(_)) => {
-                if state.records.load(intent_key)?.is_none() {
-                    return Ok(());
-                }
-                return Err(error.into());
-            }
-            Err(error) => return Err(error.into()),
+            Err(Error::busy())
         }
-    }
-    let _counter = state.lock_counter();
-    for _ in 0..8 {
-        let (mut counter, old) = storage::counters(state)?;
-        counter.bytes = counter
-            .bytes
-            .checked_sub(intent.bytes)
-            .ok_or_else(|| Error::new(500, "UNKNOWN", "intent quota underflow"))?;
-        let changes = [
-            change("control".into(), Some(&old), Some(encoded(&counter)?)),
-            change(intent_key.into(), Some(raw), None),
-        ];
-        match state.records.apply(&changes) {
-            Ok(()) => return Ok(()),
-            Err(model::Error::Conflict(_)) => {
-                if state.records.load(intent_key)?.is_none() {
-                    return Ok(());
-                }
-                continue;
+        Err(error @ model::Error::OutcomeUnknown(_)) => {
+            if state.records.load(intent_key)?.is_none() {
+                return Ok(());
             }
-            Err(error @ model::Error::OutcomeUnknown(_)) => {
-                if state.records.load(intent_key)?.is_none() {
-                    return Ok(());
-                }
-                return Err(error.into());
-            }
-            Err(error) => return Err(error.into()),
+            Err(error.into())
         }
+        Err(error) => Err(error.into()),
     }
-    Err(Error::busy())
 }
 
 pub(super) fn terminal(state: &State, value: &Upload, raw: &[u8]) -> Result<()> {
@@ -146,20 +115,14 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             Ok(()) | Err(model::Error::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        let _counter = state.lock_counter();
         let old = encoded(value)?;
         let mut next = value.clone();
         next.cleanup = index + 1;
         let mut done = false;
+        let mut released_here = false;
         for _ in 0..8 {
-            let (mut counter, raw) = storage::counters(state)?;
-            counter.bytes = counter
-                .bytes
-                .checked_sub(part.bytes)
-                .ok_or_else(|| Error::new(500, "UNKNOWN", "cleanup quota underflow"))?;
             let last = next.cleanup == next.parts;
             let changes = [
-                change("control".into(), Some(&raw), Some(encoded(&counter)?)),
                 change(key(&value.id), Some(&old), Some(encoded(&next)?)),
                 change(pkey.clone(), Some(&part_raw), None),
                 storage::any(
@@ -171,9 +134,10 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
                     None,
                 ),
             ];
-            match state.records.apply(&changes[..if last { 4 } else { 3 }]) {
+            match state.records.apply(&changes[..if last { 3 } else { 2 }]) {
                 Ok(()) => {
                     done = true;
+                    released_here = true;
                     break;
                 }
                 Err(model::Error::Conflict(_)) => {
@@ -192,6 +156,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
                     {
                         next = stored;
                         done = true;
+                        released_here = true;
                         break;
                     }
                     return Err(error.into());
@@ -201,6 +166,9 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
         }
         if !done {
             return Err(Error::busy());
+        }
+        if released_here {
+            state.release_spool_quota(part.bytes)?;
         }
         *value = next;
     }
@@ -238,6 +206,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             state.records.remove(&entry)?;
         }
     }
+    state.flush_spool_lease()?;
     let page = state.records.list("expiry/", None, limit)?;
     for entry in page.keys {
         let Some((_, tail)) = entry.split_once('/') else {
@@ -268,5 +237,6 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
                 .apply(&[storage::any(key(id), None), storage::any(entry, None)])?;
         }
     }
+    state.flush_spool_lease()?;
     Ok(())
 }

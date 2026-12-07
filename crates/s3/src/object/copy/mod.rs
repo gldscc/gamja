@@ -53,24 +53,17 @@ async fn try_clone_object(
 async fn copy_via_staging(
     gateway: &Gateway,
     destination: DatasetId,
-    mut candidate: CloneCandidate,
+    candidate: CloneCandidate,
 ) -> S3Result<u64> {
-    let size = candidate.source_object.size;
-    let staged = gateway
-        .download_staged(candidate.source_object, 0, size)
-        .await?;
-    candidate.meta.modified = now();
-    let modified = candidate.meta.modified;
     gateway
-        .put_staged(
+        .copy_object_streaming(
+            candidate.source_object,
             destination,
             candidate.target_key,
-            staged,
             candidate.meta,
             candidate.expected,
         )
-        .await?;
-    Ok(modified)
+        .await
 }
 
 pub(crate) async fn copy(

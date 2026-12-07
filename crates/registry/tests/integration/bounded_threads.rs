@@ -13,10 +13,9 @@ fn concurrent_multipart_publish_and_cross_repo_mounts_stay_on_bounded_blocking_p
     rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let p = pool(&dir.path().join("bounded.img"));
-        // Disable native cloning so multi-part uploads exercise `upload/finish/copy.rs::publish`
-        // and cross-repo mounts exercise `server/router/upload.rs::mount_blob` via Tokio `spawn_blocking`.
-        let mut hooked = HookObjects::new(p.tenant_protocol_objects("bounded-reg").unwrap());
-        hooked.allow_clone = false;
+        // Verify multi-part compose_objects and cross-repo clone_object mounts stay on Tokio's
+        // bounded blocking thread pool without spawning raw OS threads.
+        let hooked = HookObjects::new(p.tenant_protocol_objects("bounded-reg").unwrap());
         let recs = p.protocol_records("bounded-reg-state").unwrap();
         let srv = Running::with_stores(Arc::new(hooked), recs.clone(), |c| {
             c.storage_workers = 2;

@@ -11,16 +11,31 @@ use crate::{
     server::{StagedBody, State, random_id},
 };
 
-pub(super) struct PartCommit {
+pub(super) struct PartCommitMeta {
     pub(super) id: String,
     pub(super) bucket: String,
     pub(super) key: String,
     pub(super) principal: String,
     pub(super) part_number: i32,
+    pub(super) data: String,
     pub(super) bytes: u64,
     pub(super) etag: String,
     pub(super) checksums: BTreeMap<String, String>,
+}
+
+pub(super) struct PartCommit {
+    pub(super) meta: PartCommitMeta,
     pub(super) staged: StagedBody,
+}
+
+enum ReserveOutcome {
+    Replay,
+    Reserved {
+        dataset: u64,
+        intent_id: String,
+        previous: Box<Option<Loaded<PartRecord>>>,
+        branch: Option<contracts::branch::BranchSelector>,
+    },
 }
 
 pub(crate) async fn upload(
@@ -30,7 +45,7 @@ pub(crate) async fn upload(
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     authorize(&gateway.state, &req, &req.input.bucket, true)?;
     validate_upload_part_request(&req)?;
-    recover_before_stage(
+    let dataset = recover_before_stage(
         gateway,
         &req.input.upload_id,
         &req.input.bucket,
@@ -38,39 +53,106 @@ pub(crate) async fn upload(
         &principal,
     )
     .await?;
-    let staged = gateway
-        .receive_part(req.input.body, &req.headers, req.input.content_length)
+    let data = random_id()?;
+    let staging_key = data_key(&req.input.upload_id, &data);
+    let mut staged = gateway
+        .receive_part(
+            req.input.body,
+            &req.headers,
+            req.input.content_length,
+            (dataset, &staging_key),
+        )
         .await?;
-    let (etag, checksums) = validate_staged_part(
+    let (etag, checksums) = match validate_staged_part(
         &staged,
         req.input.content_length,
         &req.headers,
         req.trailing_headers,
-    )?;
+    ) {
+        Ok(validated) => validated,
+        Err(err) => {
+            staged.cleanup_uncommitted(gateway).await;
+            return Err(err);
+        }
+    };
     let bytes = staged.bytes;
     let output = checksums.clone();
     let response_etag = etag.clone();
-    let id = req.input.upload_id;
-    let lock = gateway.state.lock_upload(&id).await;
-    let state = gateway.state.clone();
     let commit = PartCommit {
-        id,
-        bucket: req.input.bucket,
-        key: req.input.key,
-        principal,
-        part_number: req.input.part_number,
-        bytes,
-        etag,
-        checksums,
+        meta: PartCommitMeta {
+            id: req.input.upload_id,
+            bucket: req.input.bucket,
+            key: req.input.key,
+            principal,
+            part_number: req.input.part_number,
+            data,
+            bytes,
+            etag,
+            checksums,
+        },
         staged,
     };
+    commit_staged_part(gateway, commit).await?;
+    Ok(upload_part_output(response_etag, &output))
+}
+
+pub(super) async fn commit_staged_part(gateway: &Gateway, mut commit: PartCommit) -> S3Result<()> {
+    let lock = gateway.state.lock_upload(&commit.meta.id).await;
+    let state = gateway.state.clone();
+    let meta = PartCommitMeta {
+        id: commit.meta.id.clone(),
+        bucket: commit.meta.bucket.clone(),
+        key: commit.meta.key.clone(),
+        principal: commit.meta.principal.clone(),
+        part_number: commit.meta.part_number,
+        data: commit.meta.data.clone(),
+        bytes: commit.meta.bytes,
+        etag: commit.meta.etag.clone(),
+        checksums: commit.meta.checksums.clone(),
+    };
+    let reserve_res = gateway
+        .blocking(move || prepare_part_commit(&state, &meta))
+        .await;
+    let (dataset, intent_id, previous, branch) = match reserve_res {
+        Ok(ReserveOutcome::Replay) => {
+            drop(lock);
+            commit.staged.cleanup_uncommitted(gateway).await;
+            return Ok(());
+        }
+        Ok(ReserveOutcome::Reserved {
+            dataset,
+            intent_id,
+            previous,
+            branch,
+        }) => (dataset, intent_id, *previous, branch),
+        Err(err) => {
+            drop(lock);
+            commit.staged.cleanup_uncommitted(gateway).await;
+            return Err(err);
+        }
+    };
+    // Once durable reservation exists, Drop must not refund a possibly committed private body.
+    commit.staged.handoff();
+    publish_part_payload(
+        gateway,
+        dataset,
+        &commit.meta.id,
+        &commit.meta.data,
+        commit.meta.bytes,
+        commit.staged,
+        branch.clone(),
+    )
+    .await?;
+    let state = gateway.state.clone();
+    let meta = commit.meta;
     gateway
         .blocking(move || {
             let _lock = lock;
-            commit_part_blocking(&state, commit)
+            with_upload_branch(branch.as_ref(), || {
+                finalize_part_commit(&state, dataset, &intent_id, &previous, meta)
+            })
         })
-        .await?;
-    Ok(upload_part_output(response_etag, &output))
+        .await
 }
 
 /// Recover a prior unacknowledged reservation before accepting another potentially large body.
@@ -80,7 +162,7 @@ pub(super) async fn recover_before_stage(
     bucket: &str,
     key: &str,
     principal: &str,
-) -> S3Result<()> {
+) -> S3Result<model::DatasetId> {
     let prelock = gateway.state.lock_upload(upload_id).await;
     let state = gateway.state.clone();
     let pre = (
@@ -102,69 +184,58 @@ pub(super) async fn recover_before_stage(
             {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
+            let dataset = model::DatasetId(upload.value.dataset);
             with_upload_branch(upload.value.session.branch.as_ref(), || {
                 quota::recover_inflight(&state, &upload)?;
-                Ok(())
+                Ok(dataset)
             })
         })
         .await
 }
 
-pub(super) fn commit_part_blocking(state: &State, mut commit: PartCommit) -> S3Result<()> {
-    let mut upload = load_upload(
-        state,
-        &commit.id,
-        &commit.bucket,
-        &commit.key,
-        &commit.principal,
-    )?;
+fn prepare_part_commit(state: &State, meta: &PartCommitMeta) -> S3Result<ReserveOutcome> {
+    let mut upload = load_upload(state, &meta.id, &meta.bucket, &meta.key, &meta.principal)?;
     if !matches!(upload.value.phase, Phase::Open) || upload.value.inflight.is_some() {
         return Err(s3s::s3_error!(OperationAborted));
     }
-    let snapshot_branch = upload.value.session.branch.clone();
-    let scope =
-        snapshot_branch.map(|branch| std::sync::Arc::new(branch) as crate::server::RequestScope);
-    crate::server::with_request_scope_sync(scope, move || {
-        let previous = load_part(state, &upload.value, commit.part_number)?;
+    let branch = upload.value.session.branch.clone();
+    with_upload_branch(branch.as_ref(), || {
+        let previous = load_part(state, &upload.value, meta.part_number)?;
         if previous.as_ref().is_some_and(|old| {
-            old.value.part.bytes == commit.bytes
-                && old.value.part.etag == commit.etag
-                && old.value.part.checksums.get("sha256") == commit.checksums.get("sha256")
+            old.value.part.bytes == meta.bytes
+                && old.value.part.etag == meta.etag
+                && old.value.part.checksums.get("sha256") == meta.checksums.get("sha256")
         }) {
-            return Ok(());
+            return Ok(ReserveOutcome::Replay);
         }
         let dataset = upload.value.dataset;
-        let (intent_id, data) = reserve_part_intent(
+        let intent_id = reserve_part_intent(
             state,
             &mut upload,
-            commit.part_number,
-            commit.bytes,
+            meta.part_number,
+            meta.bytes,
             &previous,
+            &meta.data,
         )?;
-        // Once durable reservation exists, Drop must not refund a possibly committed private body.
-        commit.staged.handoff();
-        write_part_payload(
-            state,
+        Ok(ReserveOutcome::Reserved {
             dataset,
-            &commit.id,
-            &data,
-            commit.bytes,
-            &mut commit.staged,
-        )?;
-        finalize_part_commit(state, dataset, &intent_id, data, &previous, commit)
+            intent_id,
+            previous: Box::new(previous),
+            branch: branch.clone(),
+        })
     })
 }
 
-fn reserve_part_intent(
+pub(super) fn reserve_part_intent(
     state: &State,
     upload: &mut Loaded<Upload>,
     part_number: i32,
     bytes: u64,
     previous: &Option<Loaded<PartRecord>>,
-) -> S3Result<(String, String)> {
+    data: &str,
+) -> S3Result<String> {
     let id = &upload.value.id;
     let intent_id = random_id()?;
-    let data = random_id()?;
     let charge = bytes
         .checked_add(PART_CHARGE)
         .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
@@ -173,7 +244,7 @@ fn reserve_part_intent(
         upload: id.clone(),
         part: part_number,
         dataset: upload.value.dataset,
-        new_data: data.clone(),
+        new_data: data.to_owned(),
         new_charge: charge,
         old_data: previous.as_ref().map(|old| old.value.part.data.clone()),
         old_charge: previous
@@ -197,7 +268,46 @@ fn reserve_part_intent(
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
-    Ok((intent_id, data))
+    Ok(intent_id)
+}
+
+async fn publish_part_payload(
+    gateway: &Gateway,
+    dataset: u64,
+    upload_id: &str,
+    data: &str,
+    bytes: u64,
+    mut staged: StagedBody,
+    branch: Option<contracts::branch::BranchSelector>,
+) -> S3Result<()> {
+    if staged.is_uploaded_part() {
+        return Ok(());
+    }
+    if let Some(session) = staged.take_prepared() {
+        let verified = contracts::puts::VerifiedPut {
+            condition: model::ObjectCondition::Missing,
+            metadata: Vec::new(),
+            hold: Box::new((staged, crate::server::hold_request())),
+        };
+        let info = session.publish(verified, gateway).await.map_err(error)?;
+        if info.size != bytes {
+            return Err(s3s::s3_error!(
+                InternalError,
+                "Private part length mismatch"
+            ));
+        }
+        return Ok(());
+    }
+    let state = gateway.state.clone();
+    let upload_id = upload_id.to_owned();
+    let data = data.to_owned();
+    gateway
+        .blocking(move || {
+            with_upload_branch(branch.as_ref(), || {
+                write_part_payload(&state, dataset, &upload_id, &data, bytes, &mut staged)
+            })
+        })
+        .await
 }
 
 fn write_part_payload(
@@ -209,27 +319,30 @@ fn write_part_payload(
     staged: &mut StagedBody,
 ) -> S3Result<()> {
     let key = data_key(upload_id, data);
+    let parts = &state.config.multipart.persistent_state.parts;
     let payload = if let Some(buffer) = staged.take_buffered() {
-        state
-            .config
-            .multipart
-            .persistent_state
-            .parts
+        buffer
+            .publish(
+                parts.as_ref(),
+                model::DatasetId(dataset),
+                &key,
+                model::ObjectCondition::Missing,
+                &[],
+            )
+            .map_err(error)?
+    } else if let Some(raw) = staged.take_in_memory() {
+        parts
             .put_object_bytes(
                 model::DatasetId(dataset),
                 &key,
-                buffer.as_slice(),
+                &raw,
                 model::ObjectCondition::Missing,
                 &[],
             )
             .map_err(error)?
     } else {
         let mut input = staged.reader()?;
-        state
-            .config
-            .multipart
-            .persistent_state
-            .parts
+        parts
             .put_object(
                 model::DatasetId(dataset),
                 &key,
@@ -248,22 +361,21 @@ fn write_part_payload(
     Ok(())
 }
 
-fn finalize_part_commit(
+pub(super) fn finalize_part_commit(
     state: &State,
     dataset: u64,
     intent_id: &str,
-    data: String,
     previous: &Option<Loaded<PartRecord>>,
-    commit: PartCommit,
+    meta: PartCommitMeta,
 ) -> S3Result<()> {
-    let mut reserved_upload = load::<Upload>(state, &upload_key(&commit.id))?
+    let mut reserved_upload = load::<Upload>(state, &upload_key(&meta.id))?
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
     if reserved_upload.value.inflight.as_deref() != Some(intent_id)
         || !matches!(reserved_upload.value.phase, Phase::Open)
     {
         return Err(s3s::s3_error!(OperationAborted));
     }
-    let persisted_intent = load::<Intent>(state, &intent_key(&commit.id, intent_id))?
+    let persisted_intent = load::<Intent>(state, &intent_key(&meta.id, intent_id))?
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
     let mut intent = persisted_intent.value;
     intent.published = true;
@@ -271,15 +383,15 @@ fn finalize_part_commit(
         dataset,
         part: StoredPart {
             version: 1,
-            number: commit.part_number,
-            data,
-            bytes: commit.bytes,
-            etag: commit.etag,
+            number: meta.part_number,
+            data: meta.data,
+            bytes: meta.bytes,
+            etag: meta.etag,
             modified: now(),
-            checksums: commit.checksums,
+            checksums: meta.checksums,
         },
     };
-    let key = part_key(&commit.id, commit.part_number);
+    let key = part_key(&meta.id, meta.part_number);
     let part_change = match previous {
         Some(old) => replacement(key, &old.bytes, Some(encode(&record)?)),
         None => missing(key, encode(&record)?),
@@ -292,12 +404,12 @@ fn finalize_part_commit(
         &[
             part_change,
             replacement(
-                intent_key(&commit.id, intent_id),
+                intent_key(&meta.id, intent_id),
                 &persisted_intent.bytes,
                 Some(encode(&intent)?),
             ),
         ],
     )?;
-    let _ = quota::recover_intent(state, &intent_key(&commit.id, intent_id));
+    let _ = quota::recover_intent(state, &intent_key(&meta.id, intent_id));
     Ok(())
 }

@@ -287,7 +287,14 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
         )
         .await;
     assert_eq!((rng.status, rng.body.as_slice()), (206, &full[4096..8192]));
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(
+        (
+            ctl(recs.as_ref()).0,
+            ctl(recs.as_ref()).1
+                - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
+        ),
+        (0, 0)
+    );
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -303,7 +310,14 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
     let cpart = pattern(32 * 1024, 303);
     assert_eq!(pod_a.patch(&cancel_loc, &cpart, None).await.status, 202);
     assert_eq!(pod_b.del(&path(&cancel_loc)).await.status, 204);
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(
+        (
+            ctl(recs.as_ref()).0,
+            ctl(recs.as_ref()).1
+                - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
+        ),
+        (0, 0)
+    );
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -350,8 +364,16 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
             .is_empty()
     );
     assert_eq!(pod_a.del(&path(&disc)).await.status, 204);
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(
+        (
+            ctl(recs.as_ref()).0,
+            ctl(recs.as_ref()).1
+                - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
+        ),
+        (0, 0)
+    );
 
     pod_a.stop().await;
     pod_b.stop().await;
+    assert_eq!(ctl(recs.as_ref()), (0, 0));
 }

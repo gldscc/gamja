@@ -222,7 +222,13 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         .await;
     assert_eq!(done.status, 201);
     assert_eq!(ssrv.get(&path(&done.location())).await.body, winner);
-    assert_eq!(ctl(srecs.as_ref()), (0, 0));
+    assert_eq!(
+        (
+            ctl(srecs.as_ref()).0,
+            ctl(srecs.as_ref()).1 - ssrv.gateway.leased_spool_bytes()
+        ),
+        (0, 0)
+    );
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -230,4 +236,5 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
             .is_empty()
     );
     ssrv.stop().await;
+    assert_eq!(ctl(srecs.as_ref()), (0, 0));
 }
