@@ -3,6 +3,10 @@
 
 #[path = "runtime_v8/bridges.rs"]
 mod bridges;
+#[path = "runtime_v8/credentials.rs"]
+mod credentials;
+#[path = "runtime_v8/sandbox.rs"]
+mod sandbox;
 #[path = "runtime_v8/support.rs"]
 mod support;
 
@@ -12,17 +16,25 @@ use function::{
     LambdaError,
     aws::types::LogType,
     ports::{FunctionErrorKind, FunctionRuntime, InvocationOutcome, RuntimePolicyConfig},
-    runtime::{AuthorityRoleAssumer, ExecutionCredentialCache},
+    runtime::run_sandbox_worker_stdio,
 };
 use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
 use serde_json::json;
 use std::{
-    collections::VecDeque,
     io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
-use support::{DENIED_ROLE, GOOD_ROLE, MockBridge, authority, bundle, request, runtime, value};
+use support::{MockBridge, SANDBOX_WORKER_ENV, bundle, request, runtime, value};
+
+/// Not a test: `support::sandbox_worker` re-executes this binary to run only this function. It is
+/// a no-op in an ordinary test run.
+#[test]
+fn __sandbox_worker_entry() {
+    if std::env::var_os(SANDBOX_WORKER_ENV).is_some() {
+        assert_eq!(run_sandbox_worker_stdio(), std::process::ExitCode::SUCCESS);
+    }
+}
 
 fn failed(outcome: InvocationOutcome, kind: &str) -> serde_json::Value {
     assert_eq!(outcome.function_error, Some(FunctionErrorKind::Unhandled));
@@ -367,118 +379,6 @@ async fn saturation_fails_immediately_while_first_invocation_is_active() {
     ));
     bridge.gate.as_ref().unwrap().notify_one();
     assert_eq!(value(&first.await.unwrap().unwrap()), true);
-}
-
-#[tokio::test]
-async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {
-    let authority = authority().await;
-    let runtime = function::runtime::V8FunctionRuntime::new(
-        "us-east-1".into(),
-        RuntimePolicyConfig::default(),
-        Arc::new(AuthorityRoleAssumer::new(authority)),
-        Arc::new(MockBridge::default()),
-    )
-    .unwrap();
-    let req = request(
-        r#"exports.handler = () => ({access: process.env.AWS_ACCESS_KEY_ID, token: !!process.env.AWS_SESSION_TOKEN, secret: !!process.env.AWS_SECRET_ACCESS_KEY});"#,
-    );
-    let first = value(&runtime.invoke(req.clone()).await.unwrap());
-    assert!(auth::sts::is_sts_access_key(
-        first["access"].as_str().unwrap()
-    ));
-    assert_eq!(first["secret"], true);
-    assert_eq!(first["token"], true);
-    assert_eq!(value(&runtime.invoke(req.clone()).await.unwrap()), first);
-    runtime.invalidate_credentials(&req.function_arn);
-    let replaced = value(&runtime.invoke(req.clone()).await.unwrap());
-    assert_ne!(replaced["access"], first["access"]);
-    let mut denied = req;
-    denied.role_arn = DENIED_ROLE.into();
-    assert!(matches!(
-        runtime.invoke(denied).await,
-        Err(LambdaError::AccessDenied(_))
-    ));
-}
-
-#[tokio::test]
-async fn concurrent_cache_misses_single_flight_and_evict() {
-    let cache =
-        ExecutionCredentialCache::new(Arc::new(AuthorityRoleAssumer::new(authority().await)), 1);
-    let (one, two) = tokio::join!(
-        cache.get("function-a", GOOD_ROLE, "lambda-a"),
-        cache.get("function-a", GOOD_ROLE, "lambda-a")
-    );
-    let old = one.unwrap();
-    assert!(Arc::ptr_eq(&old, &two.unwrap()));
-    cache
-        .get("function-b", GOOD_ROLE, "lambda-b")
-        .await
-        .unwrap();
-    assert!(!Arc::ptr_eq(
-        &old,
-        &cache
-            .get("function-a", GOOD_ROLE, "lambda-a")
-            .await
-            .unwrap()
-    ));
-}
-
-struct SequenceAssumer(
-    parking_lot::Mutex<VecDeque<function::LambdaResult<auth::TemporaryCredentials>>>,
-);
-
-#[async_trait::async_trait]
-impl function::runtime::RoleAssumer for SequenceAssumer {
-    async fn assume_execution_role(
-        &self,
-        _: &str,
-        _: &str,
-    ) -> function::LambdaResult<auth::sts::assume::AssumedRoleCredentials> {
-        self.0.lock().pop_front().unwrap().map(|credentials| {
-            auth::sts::assume::AssumedRoleCredentials {
-                credentials,
-                assumed_role_id: "sequence".into(),
-                assumed_role_arn: GOOD_ROLE.into(),
-            }
-        })
-    }
-}
-
-#[tokio::test]
-async fn cache_refreshes_near_expiry_and_never_caches_denial() {
-    let mut soon = support::credentials();
-    soon.expiration = model::time::now_secs() + 60;
-    let cache = ExecutionCredentialCache::new(
-        Arc::new(SequenceAssumer(parking_lot::Mutex::new(
-            [
-                Ok(soon),
-                Err(LambdaError::AccessDenied("role revoked".into())),
-                Ok(support::credentials()),
-            ]
-            .into(),
-        ))),
-        4,
-    );
-    let short_lived = cache
-        .get("function-a", GOOD_ROLE, "lambda-a")
-        .await
-        .unwrap();
-    assert!(matches!(
-        cache.get("function-a", GOOD_ROLE, "lambda-a").await,
-        Err(LambdaError::AccessDenied(_))
-    ));
-    let refreshed = cache
-        .get("function-a", GOOD_ROLE, "lambda-a")
-        .await
-        .unwrap();
-    assert!(refreshed.expiration > short_lived.expiration);
-    assert!(Arc::ptr_eq(
-        &refreshed,
-        &cache
-            .get("function-a", GOOD_ROLE, "lambda-a")
-            .await
-            .unwrap()
-    ));
 }
 
 #[tokio::test]

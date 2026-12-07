@@ -4,7 +4,8 @@ use auth::sigv4::SigV4Request;
 use bytes::Bytes;
 use function::{
     LambdaError,
-    aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
+    aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch, router::request_body_limit},
+    new_uuid_v4,
 };
 use gateway_kit::{
     http::{Http1ServerConfig, serve_http1},
@@ -12,16 +13,9 @@ use gateway_kit::{
 };
 use http::{Method, Request, Response};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use model::{Error, Result};
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use streaming::http::{BodyReadError, collect_limited_body};
 use tokio::{
     net::TcpListener,
@@ -29,13 +23,16 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+const BODY_PERMIT_BYTES: usize = 64 * 1024;
+const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
 pub struct LambdaGatewayApp {
     service: Arc<GatewayService>,
     verifier: GatewaySigV4Authorizer,
     active: Arc<Semaphore>,
     max_active_requests: u32,
     request_timeout: Duration,
-    sequence: AtomicU64,
+    body_budget: Arc<Semaphore>,
 }
 
 impl LambdaGatewayApp {
@@ -50,7 +47,12 @@ impl LambdaGatewayApp {
             active: Arc::new(Semaphore::new(config.max_active_requests)),
             max_active_requests: config.max_active_requests as u32,
             request_timeout: Duration::from_secs(config.request_timeout_seconds),
-            sequence: AtomicU64::new(1),
+            body_budget: Arc::new(Semaphore::new(
+                config
+                    .max_body_bytes
+                    .max(MIN_BODY_BUDGET_BYTES)
+                    .div_ceil(BODY_PERMIT_BYTES),
+            )),
         })
     }
 
@@ -72,7 +74,10 @@ impl LambdaGatewayApp {
         request: Request<Incoming>,
         peer: Option<SocketAddr>,
     ) -> LambdaHttpResponse {
-        let id = format!("gjlambda-{}", self.sequence.fetch_add(1, Ordering::Relaxed));
+        let id = match new_uuid_v4() {
+            Ok(id) => id,
+            Err(error) => return LambdaHttpResponse::error(&error, ""),
+        };
         let deadline = Instant::now() + self.request_timeout;
         let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() else {
             return LambdaHttpResponse::error(
@@ -81,14 +86,58 @@ impl LambdaGatewayApp {
             );
         };
         let (parts, body) = request.into_parts();
-        let limit = self.service.policy().max_body_bytes;
-        let body = match timeout_at(deadline, collect_limited_body(body, limit)).await {
+        match timeout_at(
+            deadline,
+            self.verifier.has_active_credential(&parts.headers),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                return LambdaHttpResponse::error(
+                    &LambdaError::AccessDenied("Missing or invalid AWS credentials".into()),
+                    &id,
+                );
+            }
+            Ok(Err(error)) => return LambdaHttpResponse::error(&LambdaError::from(error), &id),
+            Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
+        }
+        let policy = self.service.policy();
+        let limit = request_body_limit(
+            &parts.method,
+            parts.uri.path(),
+            policy.max_body_bytes,
+            policy.max_payload_bytes,
+        );
+        let declared = parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let exact_size = body.size_hint().exact();
+        if [declared, exact_size]
+            .into_iter()
+            .flatten()
+            .any(|len| len > limit as u64)
+        {
+            return LambdaHttpResponse::error(&body_too_large(limit), &id);
+        }
+        // HTTP framing guarantees the exact length when present. Chunked requests reserve
+        // their entire route limit so concurrent streams cannot collectively overrun the budget.
+        let reserved = exact_size.map_or(limit, |size| size as usize);
+        let Ok(body_permit) = Arc::clone(&self.body_budget)
+            .try_acquire_many_owned(reserved.div_ceil(BODY_PERMIT_BYTES) as u32)
+        else {
+            return LambdaHttpResponse::error(
+                &LambdaError::TooManyRequests("Gateway in-flight body budget exhausted".into()),
+                &id,
+            );
+        };
+        let body = match timeout_at(deadline, collect_limited_body(body, reserved)).await {
             Ok(Ok(body)) => body,
             Ok(Err(error)) => {
                 let error = if error == BodyReadError::TooLarge {
-                    LambdaError::RequestTooLarge(format!(
-                        "Request must be smaller than {limit} bytes"
-                    ))
+                    body_too_large(limit)
                 } else {
                     LambdaError::invalid("Could not read Lambda request body")
                 };
@@ -107,6 +156,7 @@ impl LambdaGatewayApp {
         // Keep tracking invocations and writes if the connection drops or the response times out.
         let task = tokio::spawn(async move {
             let _permit = permit;
+            let _body_permit = body_permit;
             self.dispatch(req, peer).await
         });
         match timeout_at(deadline, task).await {
@@ -154,6 +204,10 @@ impl LambdaGatewayApp {
         })
         .await
     }
+}
+
+fn body_too_large(limit: usize) -> LambdaError {
+    LambdaError::RequestTooLarge(format!("Request exceeds {limit} bytes"))
 }
 
 fn deadline_error() -> LambdaError {

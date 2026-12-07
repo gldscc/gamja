@@ -1,0 +1,318 @@
+use super::{
+    failed,
+    support::{
+        MockBridge, TEST_SECRET, TEST_TOKEN, request, runtime, runtime_with_worker, sandboxed,
+        value,
+    },
+};
+use function::{
+    LambdaError,
+    aws::types::LogType,
+    ports::{FunctionRuntime, InternalService, RuntimePolicyConfig},
+    runtime::{SandboxWorkerSpec, V8FunctionRuntime},
+};
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+async fn assert_healthy(runtime: &V8FunctionRuntime) {
+    let outcome = runtime
+        .invoke(request("exports.handler = event => event.text;"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.function_error, None, "{}", value(&outcome));
+    assert_eq!(value(&outcome), "hello");
+}
+
+#[tokio::test]
+async fn giant_array_aborts_only_its_own_sandbox() {
+    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let mut req = request(
+        r#"exports.handler = () => {
+          console.log("before");
+          const a = new Array(1e7).fill(1.5);
+          globalThis.b = a.concat(a,a,a,a,a,a,a,a,a,a,a);
+          const k = []; for (;;) k.push({});
+        };"#,
+    );
+    req.log_type = LogType::Tail;
+    req.deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = runtime.invoke(req).await.unwrap();
+    // Output up to the crash survives, because the worker streams it.
+    assert_eq!(outcome.log_tail.as_deref(), Some("before\n"));
+    let output = failed(outcome, "Sandbox.OutOfMemory");
+    // This message is the parent's: the worker died without reporting a result.
+    assert_eq!(
+        output["errorMessage"],
+        "Function exceeded memory limit and sandbox exited"
+    );
+    assert_healthy(&runtime).await;
+}
+
+#[tokio::test]
+async fn gradual_heap_exhaustion_and_infinite_loop_release_the_sandbox() {
+    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let mut req = request(
+        r#"exports.handler = () => { const keep = [];
+        while (true) keep.push(new Array(10000).fill("retained")); };"#,
+    );
+    req.memory_mb = 16;
+    failed(runtime.invoke(req).await.unwrap(), "Sandbox.OutOfMemory");
+    for source in [
+        r#"exports.handler = () => { console.log("spinning"); for (;;) {} };"#,
+        r#"exports.handler = () => { console.log("spinning"); return new Promise(() => {}); };"#,
+    ] {
+        let mut req = request(source);
+        req.log_type = LogType::Tail;
+        req.deadline = Instant::now() + Duration::from_secs(2);
+        let started = Instant::now();
+        let outcome = runtime.invoke(req).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(outcome.log_tail.as_deref(), Some("spinning\n"));
+        failed(outcome, "Sandbox.Timedout");
+    }
+    assert_healthy(&runtime).await;
+}
+
+/// Each snippet retains more off-heap memory than the function's 128 MiB.
+const OFF_HEAP: &[&str] = &[
+    "keep.push(new Uint8Array(512 * 1024 * 1024));",
+    "for (;;) keep.push(new ArrayBuffer(16 * 1024 * 1024));",
+    "for (;;) keep.push(new Uint8Array(16 * 1024 * 1024).fill(1));",
+    "keep.push(new Float64Array(17 * 1024 * 1024));",
+    "keep.push(new Float64Array(new Uint8Array(17 * 1024 * 1024)));",
+    "keep.push(new Float64Array({length: 17 * 1024 * 1024}));",
+    "const a = new ArrayBuffer(16 * 1024 * 1024); for (;;) keep.push(a.slice());",
+    "keep.push(new ArrayBuffer(1).transfer(512 * 1024 * 1024));",
+    "keep.push(new (class extends Uint8Array {})(512 * 1024 * 1024));",
+    "keep.push(new (Object.getPrototypeOf(new Uint8Array(1)).constructor)(512 * 1024 * 1024));",
+    "keep.push(Reflect.construct(new ArrayBuffer(1).constructor, [512 * 1024 * 1024]));",
+    // Without a constructor, species falls back to the engine's own intrinsic.
+    "const a = new Uint8Array(16 * 1024 * 1024); a.constructor = undefined; for (;;) keep.push(a.slice());",
+    "const a = new Uint8Array(16 * 1024 * 1024); for (;;) keep.push(a.toReversed());",
+    "const a = new Uint8Array(16 * 1024 * 1024); for (;;) keep.push(a.with(0, 1));",
+    "const s = 'A'.repeat(16 * 1024 * 1024); for (;;) keep.push(Uint8Array.fromBase64(s));",
+    "const s = 'A'.repeat(16 * 1024 * 1024); for (;;) keep.push(new TextEncoder().encode(s));",
+    // Nested coercions must not all pass the check before any of them allocates.
+    "const nest = n => n && keep.push(new Uint8Array({valueOf() { nest(n - 1); return 1; }, \
+       get length() { nest(n - 1); return 16 * 1024 * 1024; }})); nest(16);",
+];
+
+#[tokio::test]
+async fn array_buffer_exhaustion_is_rejected() {
+    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    for source in OFF_HEAP {
+        let mut req = request(&format!(
+            "exports.handler = () => {{ const keep = globalThis.keep = []; {source} \
+             return 'allocated'; }};"
+        ));
+        req.deadline = Instant::now() + Duration::from_secs(30);
+        let outcome = runtime.invoke(req).await.unwrap();
+        let (kind, message) = if source.contains("TextEncoder") {
+            ("Error", "cannot allocate encoded bytes")
+        } else {
+            (
+                "RangeError",
+                "Array buffer allocation exceeds the function memory limit",
+            )
+        };
+        assert!(outcome.function_error.is_some(), "{source}");
+        assert_eq!(failed(outcome, kind)["errorMessage"], message, "{source}");
+    }
+    assert_healthy(&runtime).await;
+}
+
+#[tokio::test]
+async fn wasm_and_shared_memory_are_unavailable() {
+    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    for source in [
+        "new WebAssembly.Memory({ initial: 8192 })",
+        "new SharedArrayBuffer(1)",
+    ] {
+        let source = format!("exports.handler = () => {{ {source}; return 'allocated'; }};");
+        let outcome = runtime.invoke(request(&source)).await.unwrap();
+        failed(outcome, "ReferenceError");
+    }
+    let outcome = runtime
+        .invoke(request(
+            "exports.handler = () => [typeof new ArrayBuffer(1, {maxByteLength: 9}).resize,
+               'WebAssembly' in globalThis, 'SharedArrayBuffer' in globalThis];",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(value(&outcome), json!(["undefined", false, false]));
+}
+
+#[tokio::test]
+async fn guarded_typed_arrays_keep_their_semantics_and_reclaim_garbage() {
+    let runtime = runtime(
+        RuntimePolicyConfig::default(),
+        Arc::new(MockBridge::default()),
+    );
+    let mut req = request(
+        r#"exports.handler = () => {
+          class Sub extends Uint8Array { total() { return this.reduce((a, b) => a + b, 0); } }
+          const a = new Uint8Array([3, 1, 2]);
+          const buffer = new Uint16Array([1, 2, 3]).buffer;
+          let churned = 0;
+          // 1 GiB in total, but never more than 16 MiB live.
+          for (let i = 0; i < 64; i++) churned += new Uint8Array(16 * 1024 * 1024).length;
+          return {
+            slice: [...a.slice(-2)], map: [...a.map(x => x * 2)], filter: [...a.filter(x => x > 1)],
+            sorted: [...a.toSorted()], reversed: [...a.toReversed()], with: [...a.with(-1, 9)],
+            big: String(new BigInt64Array([1n]).with(0, -5n)[0]),
+            from: [...Uint8Array.from(new Set([1, 2]), x => x + 1)], of: [...Float32Array.of(1.5)],
+            view: [...new Uint16Array(buffer, 2, 1)], sub: [...a.subarray(1)],
+            bufferSlice: buffer.slice(2).byteLength, transfer: buffer.transfer(4).byteLength,
+            detached: buffer.byteLength, iterable: [...new Uint8Array(new Set([7]))],
+            subclass: new Sub([1, 2]).total(), base64: [...Uint8Array.fromBase64("AQI=")],
+            names: [a.constructor.name, a.constructor === Uint8Array, a instanceof Uint8Array,
+                    a.buffer instanceof ArrayBuffer, Uint8Array.BYTES_PER_ELEMENT, ArrayBuffer.isView(a)],
+            empty: [new Uint8Array().length, new ArrayBuffer().byteLength],
+            errors: [() => Uint8Array(1), () => new Uint8Array(-1), () => a.map(1)].map(f => {
+              try { f(); return null; } catch (e) { return e.name; }
+            }), churned,
+          };
+        };"#,
+    );
+    req.deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = runtime.invoke(req).await.unwrap();
+    assert_eq!(outcome.function_error, None, "{}", value(&outcome));
+    assert_eq!(
+        value(&outcome),
+        json!({
+            "slice": [1, 2], "map": [6, 2, 4], "filter": [3, 2], "sorted": [1, 2, 3],
+            "reversed": [2, 1, 3], "with": [3, 1, 9], "big": "-5", "from": [2, 3], "of": [1.5],
+            "view": [2], "sub": [1, 2], "bufferSlice": 4, "transfer": 4, "detached": 0,
+            "iterable": [7], "subclass": 3, "base64": [1, 2],
+            "names": ["Uint8Array", true, true, true, 1, true], "empty": [0, 0],
+            "errors": ["TypeError", "RangeError", "TypeError"], "churned": 1_u64 << 30,
+        })
+    );
+}
+
+#[tokio::test]
+async fn host_calls_and_environment_cross_the_process_boundary() {
+    // The test runner always sets this, standing in for a gateway secret.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let bridge = Arc::new(MockBridge::default());
+    let runtime = sandboxed(true, bridge.clone());
+    let outcome = runtime
+        .invoke(request(
+            r#"exports.handler = async () => {
+          const blocked = await Promise.all([
+            "http://example.com/", "https://127.0.0.1/", "https://169.254.169.254/latest/meta-data/",
+          ].map(url => fetch(url).then(() => null, error => error.message)));
+          const response = await gamja.fetchInternal("s3", "/bucket/key?x=1", {
+            method: "PUT", headers: {"x-sent": "yes"}, body: new Uint8Array([0, 255, 10]),
+          });
+          const rejected = await Promise.all([["controller", "/"], ["s3", "/a/../b"]].map(
+            ([service, path]) => gamja.fetchInternal(service, path).then(() => false, () => true)));
+          return {blocked, rejected, status: response.status, header: response.headers.get("x-test"),
+                  body: await response.json(), env: process.env};
+        };"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outcome.function_error, None, "{}", value(&outcome));
+    let output = value(&outcome);
+    for message in output["blocked"].as_array().unwrap() {
+        let message = message.as_str().unwrap();
+        assert!(
+            !message.is_empty() && !message.contains("sandbox host"),
+            "{message}"
+        );
+    }
+    assert_eq!(output["rejected"], json!([true, true]));
+    assert_eq!(output["status"], 201);
+    assert_eq!(output["header"], "mock");
+    assert_eq!(output["body"], json!({"data":"✓"}));
+    assert_eq!(
+        output["env"],
+        json!({
+            "CUSTOM": "configured", "AWS_ACCESS_KEY_ID": "ASIA0000000000000001",
+            "AWS_SECRET_ACCESS_KEY": TEST_SECRET, "AWS_SESSION_TOKEN": TEST_TOKEN,
+            "AWS_REGION": "us-east-1", "AWS_LAMBDA_FUNCTION_NAME": "my-function",
+            "AWS_LAMBDA_FUNCTION_VERSION": "2", "AWS_LAMBDA_FUNCTION_MEMORY_SIZE": "128",
+            "_HANDLER": "index.handler",
+        })
+    );
+    let calls = bridge.calls.lock();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].service, InternalService::S3);
+    assert_eq!(
+        (calls[0].path.as_str(), calls[0].query.as_str()),
+        ("/bucket/key", "x=1")
+    );
+    assert_eq!(calls[0].headers["x-sent"], "yes");
+    assert_eq!(calls[0].body.as_ref(), [0, 255, 10]);
+    assert_eq!(calls[0].credentials.access_key_id, "ASIA0000000000000001");
+}
+
+fn shell(script: &str) -> SandboxWorkerSpec {
+    SandboxWorkerSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+        extra_env: vec![("ONLY".into(), "this".into())],
+    }
+}
+
+#[tokio::test]
+async fn worker_process_inherits_no_environment() {
+    // The "worker" succeeds only if the OS-level environment it was given is clean.
+    // It then sends a ready marker and a finished frame: 17 bytes of head, 4 of payload.
+    let script = r#"[ "$ONLY" = this ] && [ -z "${CARGO_MANIFEST_DIR+set}" ] && [ -z "${HOME+set}" ] &&
+        printf '\000gamja-sandbox-worker/1\n\021\000\000\000\004\000\000\000{"Finished":null}true'"#;
+    let runtime = runtime_with_worker(
+        RuntimePolicyConfig::default(),
+        Arc::new(MockBridge::default()),
+        shell(&format!("{script}; exec sleep 5")),
+    );
+    let outcome = runtime.invoke(request("")).await.unwrap();
+    assert_eq!(outcome.function_error, None, "{}", value(&outcome));
+    assert_eq!(value(&outcome), true);
+}
+
+#[tokio::test]
+async fn broken_workers_are_contained() {
+    let policy = RuntimePolicyConfig {
+        max_isolates: 1,
+        ..RuntimePolicyConfig::default()
+    };
+    let start = |spec| runtime_with_worker(policy.clone(), Arc::new(MockBridge::default()), spec);
+    let missing = SandboxWorkerSpec {
+        program: PathBuf::from("/nonexistent/worker"),
+        args: vec![],
+        extra_env: vec![],
+    };
+    // A worker that never starts is a platform fault, and must not consume the only permit.
+    for spec in [missing, shell("exit 0")] {
+        let runtime = start(spec);
+        for _ in 0..2 {
+            assert!(matches!(
+                runtime.invoke(request("")).await,
+                Err(LambdaError::Service(_))
+            ));
+        }
+    }
+    let ready = r"printf '\000gamja-sandbox-worker/1\n'";
+    for crash in [
+        "kill -ABRT $$",
+        "kill -KILL $$",
+        "exit 0",
+        "printf '%080d' 0",
+    ] {
+        let runtime = start(shell(&format!("{ready}; {crash}")));
+        for _ in 0..2 {
+            let outcome = runtime.invoke(request("")).await.unwrap();
+            failed(outcome, "Sandbox.OutOfMemory");
+        }
+    }
+    let runtime = start(shell("exec sleep 30"));
+    let mut req = request("");
+    req.deadline = Instant::now() + Duration::from_millis(200);
+    failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
+}

@@ -425,7 +425,7 @@ def main():
         "webdav": {"enabled": True},
         "table": {"enabled": True},
         "sqs": {"enabled": True},
-        "lambda": {"enabled": True, "internalGatewayAccess": {"enabled": True}},
+        "lambda": {"enabled": True, "enableIpv6Egress": True, "internalGatewayAccess": {"enabled": True}},
         "rdb": {"enabled": True},
         "idVault": {"enabled": True, "externalEgressCIDRs": ["198.51.100.0/24"]},
         "ingress": {
@@ -449,6 +449,14 @@ def main():
             "metricsCIDRs": ["10.240.99.0/24"],
         },
     })
+    lambda_egress = one(production, "NetworkPolicy", suffix="-gw-lambda-egress")["spec"]["egress"]
+    ipv6_blocks = [
+        peer["ipBlock"]
+        for rule in lambda_egress
+        for peer in rule.get("to", [])
+        if peer.get("ipBlock", {}).get("cidr") == "::/0"
+    ]
+    assert len(ipv6_blocks) == 1 and "2002::/16" in ipv6_blocks[0]["except"], ipv6_blocks
     check_agent_pod_security(production)
     assert set(config_map(production)) == {
         "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-lambda.toml", "gw-rdb.toml", "id-vault.toml",

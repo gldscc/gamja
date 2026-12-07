@@ -18,3 +18,13 @@ pub mod store;
 
 pub use aws::error::{LambdaError, LambdaResult};
 pub use service::LambdaService;
+
+/// Generate a random RFC 4122 version 4 UUID for Lambda requests and revisions.
+pub fn new_uuid_v4() -> LambdaResult<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| LambdaError::Service(format!("generate Lambda UUID: {e}")))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(contracts::rdb::types::format_uuid(bytes))
+}

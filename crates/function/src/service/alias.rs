@@ -1,6 +1,6 @@
 //! Alias operations.
 
-use super::{COMMIT_ATTEMPTS, LambdaService, new_revision_id, next_marker, update_in_progress};
+use super::{COMMIT_ATTEMPTS, LambdaService, next_marker, update_in_progress};
 use crate::{
     aws::{
         error::{LambdaError, LambdaResult},
@@ -41,7 +41,7 @@ where
                 .ok_or_else(|| missing_member("functionVersion"))?
                 .parse()?,
             description,
-            revision_id: new_revision_id()?,
+            revision_id: crate::new_uuid_v4()?,
         };
         self.metadata.create_alias(record.clone()).await?;
         Ok(self.alias_configuration(record))
@@ -106,7 +106,8 @@ where
             if let Some(expected) = &request.revision_id {
                 record.check_revision(expected)?;
             }
-            let current_revision = std::mem::replace(&mut record.revision_id, new_revision_id()?);
+            let current_revision =
+                std::mem::replace(&mut record.revision_id, crate::new_uuid_v4()?);
             record.target = target.unwrap_or(record.target);
             if let Some(description) = &request.description {
                 record.description.clone_from(description);

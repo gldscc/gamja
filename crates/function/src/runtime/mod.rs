@@ -3,10 +3,17 @@
 
 mod bundle;
 mod credentials;
+mod engine;
 mod host;
 mod internal_bridge;
+mod protocol;
+mod sandbox;
+mod services;
 mod v8_runtime;
+mod worker;
 
 pub use credentials::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer};
 pub use internal_bridge::{HttpInternalPlatformBridge, parse_internal_endpoint};
+pub use sandbox::SandboxWorkerSpec;
 pub use v8_runtime::V8FunctionRuntime;
+pub use worker::run_sandbox_worker_stdio;

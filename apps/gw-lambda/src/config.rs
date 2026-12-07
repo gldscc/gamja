@@ -216,6 +216,11 @@ impl LambdaGatewayConfig {
         self.authz.validate()?;
         self.auth.to_auth_config()?;
         self.runtime_policy().validate()?;
+        if self.runtime.max_isolates >= self.max_blocking_workers {
+            return Err(Error::InvalidArgument(
+                "runtime.max_isolates must be less than max_blocking_workers".into(),
+            ));
+        }
         if self.region.is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
@@ -245,5 +250,25 @@ impl LambdaGatewayConfig {
                 .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LambdaGatewayConfig;
+
+    #[test]
+    fn runtime_leaves_a_blocking_worker_available() {
+        let mut config = LambdaGatewayConfig::default();
+        assert!(config.validate().is_ok());
+        config.runtime.max_isolates = config.max_blocking_workers;
+        let Err(error) = config.validate() else {
+            panic!("equal isolate and blocking worker limits were accepted");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("runtime.max_isolates must be less than max_blocking_workers")
+        );
     }
 }

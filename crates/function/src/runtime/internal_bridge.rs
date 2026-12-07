@@ -124,10 +124,13 @@ fn sanitize(headers: &mut HeaderMap) {
                     | "trailer"
                     | "upgrade"
                     | "expect"
+                    | "forwarded"
+                    | "x-real-ip"
                     | amz::DATE
                     | amz::SECURITY_TOKEN
                     | amz::CONTENT_SHA256
             ) || name.as_str().starts_with("proxy-")
+                || name.as_str().starts_with("x-forwarded-")
         })
         .cloned()
         .collect();

@@ -160,6 +160,19 @@ impl ClassifiedLambdaRequest {
     }
 }
 
+/// Maximum HTTP body bytes allowed for the method and path before request parsing.
+pub fn request_body_limit(method: &Method, path: &str, code: usize, invoke: usize) -> usize {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    match (method.as_str(), decode_segments(path, FUNCTIONS_PREFIX)) {
+        ("POST", Ok(Some(segments))) if segments.is_empty() => code,
+        ("PUT", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "code" => code,
+        ("POST", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "invocations" => {
+            invoke
+        }
+        _ => 262_144,
+    }
+}
+
 /// Resolve a request's operation, IAM action, and target ARN for a caller in `namespace`.
 pub fn classify_request(
     req: &LambdaHttpRequest,

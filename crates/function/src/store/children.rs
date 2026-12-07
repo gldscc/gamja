@@ -5,7 +5,6 @@ use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction};
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
     rows::{Row, conflict, not_found},
-    service_error,
 };
 use crate::{
     LambdaError, LambdaResult,
@@ -36,7 +35,7 @@ impl PlatformFunctionMetadataStore {
                 (None, None) => self.aliases.existence(false),
             };
 
-            let mut actions = vec![self.replace_parent(key, &parent, &parent.record)?];
+            let mut actions = Vec::with_capacity(3);
             if let VersionRef::Published(version) = record.target {
                 let version_key = key.version(self, version);
                 self.versions
@@ -51,7 +50,8 @@ impl PlatformFunctionMetadataStore {
                     .item(alias_key.clone(), record, &record.revision_id)?,
                 condition: Some(condition),
             });
-            Ok(self.transact(actions)?.then_some(()))
+            let parent = self.replace_parent(key, &parent, &parent.record)?;
+            Ok(self.transact(actions, parent)?.then_some(()))
         })
     }
 
@@ -80,11 +80,13 @@ impl PlatformFunctionMetadataStore {
             )));
         }
         // A concurrent alias write changes the parent etag and invalidates the scan.
-        let committed = self.transact(vec![
+        let committed = self.transact(
+            vec![
+                self.versions
+                    .delete(version_key, Some(row.cas(&row.record.revision_id))),
+            ],
             self.replace_parent(key, parent, &parent.record)?,
-            self.versions
-                .delete(version_key, Some(row.cas(&row.record.revision_id))),
-        ])?;
+        )?;
         Ok(committed.then_some(DeleteFunctionResult {
             deleted_blob_keys: vec![row.record.code.blob_key],
         }))
@@ -112,15 +114,12 @@ impl PlatformFunctionMetadataStore {
         )?;
         if versions.has_more || aliases.has_more {
             // A series of independent deletes cannot fulfill the one-commit port contract.
-            return Err(service_error(
-                "Lambda function and children exceed the atomic table transaction limit",
-            ));
+            return Err(LambdaError::ResourceConflict(format!(
+                "Delete published versions or aliases before deleting a function with more than {capacity} children"
+            )));
         }
 
-        let mut actions = vec![self.functions.delete(
-            key.parent(self),
-            Some(parent.cas(&parent.record.revision_id)),
-        )];
+        let mut actions = Vec::with_capacity(versions.items.len() + aliases.items.len() + 1);
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
         for version in versions.items {
             actions.push(
@@ -132,8 +131,12 @@ impl PlatformFunctionMetadataStore {
         for alias in aliases.items {
             actions.push(self.aliases.delete(key.alias(self, &alias.name), None));
         }
+        let delete_parent = self.functions.delete(
+            key.parent(self),
+            Some(parent.cas(&parent.record.revision_id)),
+        );
         Ok(self
-            .transact(actions)?
+            .transact(actions, delete_parent)?
             .then_some(DeleteFunctionResult { deleted_blob_keys }))
     }
 }

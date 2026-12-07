@@ -1,35 +1,36 @@
-use super::{bundle::Bundle, internal_bridge::validate_target};
-use crate::ports::{
-    InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InternalService,
+//! Native functions exposed to the bootstrap script.
+
+use super::{
+    bundle::Bundle,
+    protocol::{HostCall, HostResponse},
+    services::{LOG_BYTES, MAX_URL_BYTES},
 };
-use auth::TemporaryCredentials;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use http::StatusCode;
 use serde_json::json;
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Instant};
 use tokio::runtime::Handle;
-use transport::http_client::{HttpRequest, SafeEgressClient};
 use v8::{FunctionCallbackArguments as Args, Local, PinScope, ReturnValue, Value};
 
-const LOG_BYTES: usize = 64 << 10;
 const MAX_HEADER_JSON_BYTES: usize = 64 << 10;
-const MAX_URL_BYTES: usize = 16 << 10;
+
+/// The engine's only way out of its isolate.
+pub(super) trait HostPort {
+    /// Perform one network call, blocking until it completes.
+    fn call(&self, call: HostCall) -> Result<HostResponse, String>;
+    fn log(&self, line: &str);
+}
 
 pub(super) struct Host {
     pub(super) bundle: Bundle,
-    pub(super) bridge: Arc<dyn InternalPlatformBridge>,
-    pub(super) credentials: Arc<TemporaryCredentials>,
-    pub(super) egress: Option<SafeEgressClient>,
+    pub(super) port: Rc<dyn HostPort>,
     pub(super) executor: Handle,
     pub(super) deadline: Instant,
+    /// Bounds the V8 heap and, separately, live array buffer bytes.
+    pub(super) memory_bytes: usize,
     pub(super) max_body_bytes: usize,
     pub(super) max_response_bytes: usize,
-    pub(super) logs: Option<RefCell<String>>,
+    pub(super) capture_logs: bool,
 }
 
 pub(super) fn bindings<'s>(scope: &mut PinScope<'s, '_>) -> Option<Local<'s, v8::Object>> {
@@ -104,24 +105,15 @@ fn resolve(scope: &mut PinScope, args: Args, mut out: ReturnValue) {
 }
 
 fn log(scope: &mut PinScope, args: Args, _: ReturnValue) {
-    let Ok(line) = string(scope, args.get(0), LOG_BYTES * 4) else {
+    let Some(host) = scope.get_slot::<Rc<Host>>().cloned() else {
         return;
     };
-    let Some(logs) = scope
-        .get_slot::<Rc<Host>>()
-        .and_then(|host| host.logs.as_ref())
-    else {
-        return;
-    };
-    let mut logs = logs.borrow_mut();
-    let line = model::text::truncate_utf8(&line, LOG_BYTES - 1);
-    let remove = (logs.len() + line.len() + 1).saturating_sub(LOG_BYTES);
-    if remove > 0 {
-        let boundary = logs.ceil_char_boundary(remove);
-        logs.drain(..boundary);
+    if host.capture_logs
+        && let Ok(line) = string(scope, args.get(0), LOG_BYTES * 4)
+    {
+        host.port
+            .log(model::text::truncate_utf8(&line, LOG_BYTES - 1));
     }
-    logs.push_str(line);
-    logs.push('\n');
 }
 
 fn remaining(scope: &mut PinScope, _: Args, mut out: ReturnValue) {
@@ -148,7 +140,33 @@ fn input_bytes(value: Local<Value>, max: usize) -> Result<Vec<u8>, &'static str>
     Ok(bytes)
 }
 
+/// Whether `bytes` more array buffer memory fits. V8 accounts live backing stores exactly, so
+/// garbage is collected before a request that would otherwise fit is refused.
+fn reserve(scope: &mut PinScope, bytes: usize) -> bool {
+    let limit = scope
+        .get_slot::<Rc<Host>>()
+        .map_or(0, |host| host.memory_bytes);
+    let Some(allowed) = limit.checked_sub(bytes) else {
+        return false;
+    };
+    if scope.get_heap_statistics().external_memory() <= allowed {
+        return true;
+    }
+    scope.low_memory_notification();
+    scope.get_heap_statistics().external_memory() <= allowed
+}
+
+pub(super) fn reserve_bytes(scope: &mut PinScope, args: Args, mut out: ReturnValue) {
+    // A float-to-int cast saturates, so oversized requests stay oversized.
+    let bytes = args.get(0).number_value(scope).unwrap_or(f64::INFINITY);
+    let reserved = reserve(scope, bytes.ceil() as usize);
+    out.set_bool(reserved);
+}
+
 fn byte_view<'s>(scope: &mut PinScope<'s, '_>, bytes: &[u8]) -> Option<Local<'s, v8::Uint8Array>> {
+    if !reserve(scope, bytes.len()) {
+        return None;
+    }
     let buffer = v8::ArrayBuffer::maybe_new(scope, bytes.len())?;
     for (target, &source) in buffer.get_backing_store().iter().zip(bytes) {
         target.set(source);
@@ -282,162 +300,72 @@ fn form(scope: &mut PinScope, args: Args, mut out: ReturnValue) {
     }
 }
 
-struct FetchInput {
-    method: Method,
-    target: String,
-    headers: HeaderMap,
-    body: Bytes,
-    timeout: Duration,
+fn external(scope: &mut PinScope, args: Args, out: ReturnValue) {
+    fetch(scope, &args, out, None);
 }
 
-impl FetchInput {
-    fn read(scope: &mut PinScope, args: &Args, host: &Host) -> Result<Self, &'static str> {
-        let target = string(scope, args.get(0), MAX_URL_BYTES)?;
-        let method = string(scope, args.get(1), 64)?
-            .parse()
-            .map_err(|_| "invalid HTTP method")?;
-        if matches!(method, Method::CONNECT | Method::TRACE) || method == "TRACK" {
-            return Err("forbidden HTTP method");
-        }
-        let raw = string(scope, args.get(2), MAX_HEADER_JSON_BYTES)?;
-        let pairs: Vec<(String, String)> =
-            serde_json::from_str(&raw).map_err(|_| "invalid HTTP headers")?;
-        let mut headers = HeaderMap::new();
-        for (name, value) in pairs {
-            let name = name
-                .parse::<HeaderName>()
-                .map_err(|_| "invalid HTTP header name")?;
-            let value = value
-                .parse::<HeaderValue>()
-                .map_err(|_| "invalid HTTP header value")?;
-            headers.append(name, value);
-        }
-        headers.remove(http::header::CONTENT_LENGTH);
-        let body = if args.get(3).is_undefined() {
-            Bytes::new()
-        } else {
-            Bytes::from(input_bytes(args.get(3), host.max_body_bytes)?)
-        };
-        let timeout = host.deadline.saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
-            return Err("invocation deadline elapsed");
-        }
-        Ok(Self {
-            method,
-            target,
-            headers,
-            body,
-            timeout,
-        })
+fn internal(scope: &mut PinScope, args: Args, out: ReturnValue) {
+    match string(scope, args.get(4), 16) {
+        Ok(service) => fetch(scope, &args, out, Some(service)),
+        Err(_) => fail(scope, "unknown internal gateway service"),
     }
 }
 
-fn external(scope: &mut PinScope, args: Args, mut out: ReturnValue) {
+fn fetch(scope: &mut PinScope, args: &Args, mut out: ReturnValue, service: Option<String>) {
     let Some(host) = scope.get_slot::<Rc<Host>>().cloned() else {
         return;
     };
-    let Some(client) = &host.egress else {
-        return fail(scope, "External egress is disabled");
-    };
-    let input = match FetchInput::read(scope, &args, &host) {
-        Ok(input) => input,
-        Err(err) => return fail(scope, err),
-    };
-    let req = HttpRequest {
-        method: input.method,
-        url: input.target,
-        headers: input.headers,
-        body: input.body,
-        timeout: None,
-        max_response_bytes: Some(host.max_response_bytes),
-    };
-    match client.send_blocking(req, Some(input.timeout)) {
-        Ok(response) => write_response(
-            scope,
-            &mut out,
-            InternalCallResponse {
-                status: response.status,
-                headers: response.headers,
-                body: response.body,
-            },
-        ),
-        Err(err) => fail(scope, &err.to_string()),
-    }
-}
-
-fn internal(scope: &mut PinScope, args: Args, mut out: ReturnValue) {
-    let Some(host) = scope.get_slot::<Rc<Host>>().cloned() else {
-        return;
-    };
-    let service = match string(scope, args.get(4), 16).as_deref() {
-        Ok("s3") => InternalService::S3,
-        Ok("sqs") => InternalService::Sqs,
-        Ok("table") => InternalService::Table,
-        _ => return fail(scope, "unknown internal gateway service"),
-    };
-    let input = match FetchInput::read(scope, &args, &host) {
-        Ok(input) => input,
-        Err(err) => return fail(scope, err),
-    };
-    let (path, query) = input.target.split_once('?').unwrap_or((&input.target, ""));
-    if let Err(err) = validate_target(path, query) {
-        return fail(scope, err.detail());
-    }
-    let request = InternalCallRequest {
-        service,
-        method: input.method,
-        path: path.to_owned(),
-        query: query.to_owned(),
-        headers: input.headers,
-        body: input.body,
-        credentials: host.credentials.clone(),
-        timeout: input.timeout,
-    };
-    let result = host.executor.block_on(async {
-        tokio::time::timeout_at(host.deadline.into(), host.bridge.call(request)).await
-    });
+    let result = host_call(scope, args, host.max_body_bytes, service)
+        .map_err(str::to_owned)
+        .and_then(|call| host.port.call(call));
     match result {
-        Ok(Ok(response)) if response.body.len() <= host.max_response_bytes => {
-            write_response(scope, &mut out, response)
-        }
-        Ok(Ok(_)) => fail(scope, "internal gateway response exceeds byte limit"),
-        Ok(Err(err)) => fail(scope, err.public_message()),
-        Err(_) => fail(scope, "internal gateway deadline elapsed"),
+        Ok(response) => write_response(scope, &mut out, &response),
+        Err(err) => fail(scope, &err),
     }
 }
 
-fn write_response(scope: &mut PinScope, out: &mut ReturnValue, response: InternalCallResponse) {
-    let headers: Vec<_> = response
-        .headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())))
-        .collect();
-    let Some(header_json) = serde_json::to_string(&headers)
+/// Only extracts and bounds the arguments; [`super::services`] validates them.
+fn host_call(
+    scope: &mut PinScope,
+    args: &Args,
+    max_body_bytes: usize,
+    service: Option<String>,
+) -> Result<HostCall, &'static str> {
+    let target = string(scope, args.get(0), MAX_URL_BYTES)?;
+    let method = string(scope, args.get(1), 64)?;
+    let headers = string(scope, args.get(2), MAX_HEADER_JSON_BYTES)?;
+    let body = if args.get(3).is_undefined() {
+        Bytes::new()
+    } else {
+        Bytes::from(input_bytes(args.get(3), max_body_bytes)?)
+    };
+    Ok(HostCall {
+        service,
+        target,
+        method,
+        headers: serde_json::from_str(&headers).map_err(|_| "invalid HTTP headers")?,
+        body,
+    })
+}
+
+fn write_response(scope: &mut PinScope, out: &mut ReturnValue, response: &HostResponse) {
+    let Some(headers) = serde_json::to_string(&response.headers)
         .ok()
         .and_then(|text| v8::String::new(scope, &text))
     else {
         return;
     };
-    let Some(status_text) = v8::String::new(
-        scope,
-        response.status.canonical_reason().unwrap_or_default(),
-    ) else {
+    let reason = StatusCode::from_u16(response.status)
+        .ok()
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or_default();
+    let Some(reason) = v8::String::new(scope, reason) else {
         return;
     };
-    let status = v8::Integer::new_from_unsigned(scope, response.status.as_u16().into());
-    let Some(bytes) = byte_view(scope, &response.body) else {
+    let status = v8::Integer::new_from_unsigned(scope, response.status.into());
+    let Some(body) = byte_view(scope, &response.body) else {
         return fail(scope, "cannot allocate response body");
     };
-    out.set(
-        v8::Array::new_with_elements(
-            scope,
-            &[
-                status.into(),
-                status_text.into(),
-                header_json.into(),
-                bytes.into(),
-            ],
-        )
-        .into(),
-    );
+    let parts = [status.into(), reason.into(), headers.into(), body.into()];
+    out.set(v8::Array::new_with_elements(scope, &parts).into());
 }

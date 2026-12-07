@@ -256,6 +256,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
 - "2001::/32"
 - "2001:2::/48"
 - "2001:db8::/32"
+- "2002::/16"
 - "fc00::/7"
 - "fe80::/10"
 - "fec0::/10"

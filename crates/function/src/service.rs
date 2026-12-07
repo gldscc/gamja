@@ -162,7 +162,7 @@ where
             )));
         }
 
-        let revision_id = new_revision_id()?;
+        let revision_id = crate::new_uuid_v4()?;
         let mut record = FunctionRecord {
             code: CodeArtifact {
                 blob_key: code_blob_key(ns, &name, &revision_id),
@@ -256,7 +256,7 @@ where
         // Reject a missing function or stale revision before uploading anything.
         self.load_at_revision(ns, name, expected).await?;
 
-        let revision_id = new_revision_id()?;
+        let revision_id = crate::new_uuid_v4()?;
         let code = self
             .store_bundle(code_blob_key(ns, name, &revision_id), bundle)
             .await?;
@@ -327,7 +327,7 @@ where
             self.validate_settings(&settings)?;
             let update = ConfigurationUpdate {
                 settings,
-                revision_id: new_revision_id()?,
+                revision_id: crate::new_uuid_v4()?,
                 last_modified_ms: now_ms(),
             };
             match self
@@ -535,16 +535,6 @@ fn update_in_progress(name: &str) -> LambdaError {
     LambdaError::ResourceConflict(format!(
         "The operation cannot be performed at this time. An update is in progress for resource: {name}"
     ))
-}
-
-/// Random RFC 4122 version 4 UUID.
-fn new_revision_id() -> LambdaResult<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| LambdaError::Service(format!("generate revision id: {e}")))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(contracts::rdb::types::format_uuid(bytes))
 }
 
 /// Lambda timestamp format, e.g. `2026-12-08T03:39:38.123+0000`.

@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "store_integration/delete_limit.rs"]
+mod delete_limit;
+#[path = "store_integration/sharded.rs"]
+mod sharded;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -452,6 +457,27 @@ async fn request(
     body: Value,
     status: u16,
 ) -> Value {
+    let response = dispatch_request(service, method, uri, body).await;
+    assert_eq!(
+        response.status.as_u16(),
+        status,
+        "{uri}: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    if response.body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&response.body)
+            .unwrap_or_else(|error| panic!("{uri} returned invalid JSON: {error}"))
+    }
+}
+
+async fn dispatch_request(
+    service: &Arc<TestService>,
+    method: Method,
+    uri: &str,
+    body: Value,
+) -> function::aws::LambdaHttpResponse {
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     let request = LambdaHttpRequest {
         request_id: "request".into(),
@@ -465,19 +491,7 @@ async fn request(
             Bytes::from(body.to_string())
         },
     };
-    let response = dispatch(service, &request, NS, |_| async { Ok(()) }).await;
-    assert_eq!(
-        response.status.as_u16(),
-        status,
-        "{uri}: {}",
-        String::from_utf8_lossy(&response.body)
-    );
-    if response.body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&response.body)
-            .unwrap_or_else(|error| panic!("{uri} returned invalid JSON: {error}"))
-    }
+    dispatch(service, &request, NS, |_| async { Ok(()) }).await
 }
 
 #[tokio::test]

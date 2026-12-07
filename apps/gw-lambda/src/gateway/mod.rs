@@ -6,7 +6,7 @@ pub use handler::{LambdaGatewayApp, serve_http};
 pub use service::build_service;
 
 use crate::config::LambdaGatewayConfig;
-use function::store::PlatformFunctionMetadataStore;
+use function::{runtime::SandboxWorkerSpec, store::PlatformFunctionMetadataStore};
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
@@ -72,7 +72,17 @@ impl LambdaGatewayNode {
                 .map_err(model::Error::backend)?
                 .map_err(service::startup_error)?;
         let objects = Arc::new(pool.pooled_objects(None, Some("protocol:lambda"))?);
-        let service = build_service(&config, metadata, objects, Arc::clone(&authority))?;
+        let service = build_service(
+            &config,
+            metadata,
+            objects,
+            Arc::clone(&authority),
+            SandboxWorkerSpec {
+                program: std::env::current_exe()?,
+                args: vec!["_sandbox-worker".into()],
+                extra_env: Vec::new(),
+            },
+        )?;
         let verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),
             &["lambda"],

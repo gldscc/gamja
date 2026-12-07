@@ -156,7 +156,7 @@ impl CompiledActionPattern {
 /// Compiled `Principal` / `NotPrincipal` matcher for Resource and Role Trust policies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrincipalMatcher {
-    /// `"*"` — matches any authenticated principal (NEVER `Anonymous`).
+    /// `"*"` — matches authenticated principals except services.
     AnyAuthenticated,
     Explicit {
         allow_anonymous: bool,
@@ -170,7 +170,9 @@ impl PrincipalMatcher {
     /// Evaluate whether `principal` satisfies this principal specification.
     pub fn matches(&self, principal: &Principal) -> bool {
         match self {
-            Self::AnyAuthenticated => principal.is_authenticated(),
+            Self::AnyAuthenticated => {
+                principal.is_authenticated() && principal.kind() != PrincipalKind::Service
+            }
             Self::Explicit {
                 allow_anonymous,
                 gamja_or_aws,

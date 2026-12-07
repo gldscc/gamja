@@ -11,7 +11,10 @@ use contracts::{
     table::{PlatformTableClient, TablePort, platform_specs::lambda_platform_table_specs},
     test_support::{MemObjects, MemTable},
 };
-use function::{aws::router::LAMBDA_SERVICE_PRINCIPAL, store::PlatformFunctionMetadataStore};
+use function::{
+    aws::router::LAMBDA_SERVICE_PRINCIPAL, runtime::SandboxWorkerSpec,
+    store::PlatformFunctionMetadataStore,
+};
 use gamja_gw_lambda::{
     LambdaGatewayConfig,
     gateway::{LambdaGatewayApp, build_service, serve_http},
@@ -81,7 +84,18 @@ impl Fixture {
         config.internal_gateways.s3_endpoint = Some(format!("http://{}", s3.addr));
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
-        let service = build_service(&config, metadata, objects.clone(), authority.clone()).unwrap();
+        let service = build_service(
+            &config,
+            metadata,
+            objects.clone(),
+            authority.clone(),
+            SandboxWorkerSpec {
+                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-lambda")),
+                args: vec!["_sandbox-worker".into()],
+                extra_env: Vec::new(),
+            },
+        )
+        .unwrap();
         let verifier = GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority));
         let app = LambdaGatewayApp::new(service, verifier, &config);
         let (stop, stopping) = watch::channel(false);
@@ -167,6 +181,10 @@ impl Fixture {
         request
             .headers
             .insert(http::header::AUTHORIZATION, signature.parse().unwrap());
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.gateway.addr
     }
 
     pub async fn send(&self, request: HttpRequest) -> HttpResponse {

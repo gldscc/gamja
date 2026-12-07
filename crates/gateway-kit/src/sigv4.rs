@@ -147,6 +147,18 @@ impl GatewaySigV4Authorizer {
         Ok(())
     }
 
+    /// Check that a SigV4 Authorization header names an active credential before reading a body.
+    /// The caller must still verify the full request signature.
+    pub async fn has_active_credential(&self, headers: &http::HeaderMap) -> model::Result<bool> {
+        let Ok(Some(access)) = auth::sigv4::authorization_access_key(headers) else {
+            return Ok(false);
+        };
+        let Some(authority) = &self.authority else {
+            return Ok(false);
+        };
+        Ok(authority.signing_session(access).await?.is_some())
+    }
+
     /// Verify SigV4 request signature, session token, expiry, staleness, and quarantine at `now_secs`.
     pub async fn verify_session_at(
         &self,

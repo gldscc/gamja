@@ -129,7 +129,7 @@ jobs:
           fi
 
   build-tests:
-    name: Build Test Archive & 11 MSA Binaries
+    name: Build Test Archive & 15 MSA Binaries
     needs: [web]
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
@@ -192,10 +192,10 @@ jobs:
           rustc --version
           cargo nextest --version
 
-      - name: Build workspace tests and 11 MSA binaries
+      - name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
-      - name: Archive workspace tests and 11 MSA binaries
+      - name: Archive workspace tests and 15 MSA binaries
         run: |
           cargo nextest archive \
             --config-file .config/nextest.toml \
@@ -450,7 +450,7 @@ jobs:
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
           npm --prefix crates/dashboard/web run build
 
-      - name: Build workspace tests and 11 MSA binaries
+      - name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
       - name: Run heavy soak & throughput stress suite

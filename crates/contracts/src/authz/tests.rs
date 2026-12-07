@@ -1203,6 +1203,15 @@ fn service_principal_trust_compilation_and_matching() {
     )
     .unwrap();
 
+    let wildcard = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
     let svc = |name: &str| {
         Principal::authenticated(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::Service,
@@ -1273,6 +1282,14 @@ fn service_principal_trust_compilation_and_matching() {
     );
     assert_eq!(
         evaluate_trust_policy(&multi, "trust", &req_events, &mut NoTrace),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard, "trust", &req_lambda, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard, "trust", &req_user, &mut NoTrace),
         Decision::Allow
     );
     assert_eq!(

@@ -249,7 +249,8 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         let _ = self.evict_one_entry();
     }
 
-    pub(super) fn evict_one_entry(&mut self) -> Option<(K, V)> {
+    /// Removes and returns one entry using the cache eviction policy.
+    pub fn evict_one_entry(&mut self) -> Option<(K, V)> {
         let len = self.slots.len();
         if len == 0 || self.index.is_empty() {
             return None;

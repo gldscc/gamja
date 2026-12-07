@@ -1,6 +1,6 @@
 //! Version publishing and listing.
 
-use super::{COMMIT_ATTEMPTS, LambdaService, new_revision_id, next_marker, update_in_progress};
+use super::{COMMIT_ATTEMPTS, LambdaService, next_marker, update_in_progress};
 use crate::{
     aws::{
         error::{LambdaError, LambdaResult},
@@ -54,7 +54,7 @@ where
                 Err(LambdaError::ResourceNotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
-            let version_revision_id = new_revision_id()?;
+            let version_revision_id = crate::new_uuid_v4()?;
             let code = self
                 .store_bundle(code_blob_key(ns, name, &version_revision_id), bundle)
                 .await?;
@@ -63,7 +63,7 @@ where
                 description: request.description.clone(),
                 code,
                 version_revision_id,
-                function_revision_id: new_revision_id()?,
+                function_revision_id: crate::new_uuid_v4()?,
                 last_modified_ms: now_ms(),
             };
             let published = self

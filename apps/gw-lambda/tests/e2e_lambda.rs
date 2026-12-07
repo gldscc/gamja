@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "e2e_lambda/defenses.rs"]
+mod defenses;
 #[path = "e2e_lambda/support.rs"]
 mod support;
 

@@ -10,11 +10,11 @@ use contracts::table::{
 };
 
 use super::{
-    rows::{Row, RowTable, condition_failed, conflict, not_found},
+    rows::{Row, RowTable, conflict, not_found, retry_item_lock},
     service_error,
 };
 use crate::{
-    LambdaResult,
+    LambdaError, LambdaResult,
     ports::{DeleteFunctionResult, FunctionMetadataStore, Page},
     record::{
         AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
@@ -110,16 +110,18 @@ impl PlatformFunctionMetadataStore {
         })
     }
 
-    pub(super) fn transact(&self, items: Vec<TransactWriteAction>) -> LambdaResult<bool> {
+    pub(super) fn transact(
+        &self,
+        mut items: Vec<TransactWriteAction>,
+        parent: TransactWriteAction,
+    ) -> LambdaResult<bool> {
+        // Make the new parent etag or deletion visible after all child actions.
+        items.push(parent);
         let request = TransactWriteReq {
             client_request_token: None,
             items,
         };
-        match self.client.tables().transact_write(&request) {
-            Ok(_) => Ok(true),
-            Err(error) if condition_failed(&error) => Ok(false),
-            Err(error) => Err(service_error(error)),
-        }
+        retry_item_lock(|| self.client.tables().transact_write(&request))
     }
 
     pub(super) fn retry<T>(
@@ -131,7 +133,9 @@ impl PlatformFunctionMetadataStore {
                 return Ok(result);
             }
         }
-        Err(service_error("Lambda metadata CAS retry budget exhausted"))
+        Err(LambdaError::PreconditionFailed(
+            "Lambda metadata changed concurrently; retry the request".into(),
+        ))
     }
 
     fn put(
@@ -140,16 +144,13 @@ impl PlatformFunctionMetadataStore {
         item: contracts::table::Item,
         condition: ConditionExpr,
     ) -> LambdaResult<bool> {
-        match self.client.tables().put_item(&PutItemReq {
+        let request = PutItemReq {
             table_id: table.id,
             item,
             condition: Some(condition),
             return_values: ReturnValues::None,
-        }) {
-            Ok(_) => Ok(true),
-            Err(error) if condition_failed(&error) => Ok(false),
-            Err(error) => Err(service_error(error)),
-        }
+        };
+        retry_item_lock(|| self.client.tables().put_item(&request))
     }
 
     fn mutate_latest<T>(
@@ -286,9 +287,8 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
                 let mut next = previous.record.clone();
                 let version = next.apply_publish(publish.clone())?;
                 let table = &store.versions;
-                let committed = store.transact(vec![
-                    store.replace_parent(&key, &previous, &next)?,
-                    TransactWriteAction::Put {
+                let committed = store.transact(
+                    vec![TransactWriteAction::Put {
                         table_id: table.id,
                         item: table.item(
                             key.version(&store, version.version),
@@ -296,8 +296,9 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
                             &version.revision_id,
                         )?,
                         condition: Some(table.existence(false)),
-                    },
-                ])?;
+                    }],
+                    store.replace_parent(&key, &previous, &next)?,
+                )?;
                 Ok(committed.then_some(version))
             })
         })
@@ -413,10 +414,10 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         self.blocking(move |store| {
             store.retry(|| {
                 let parent = store.require_function(&key)?;
-                let committed = store.transact(vec![
+                let committed = store.transact(
+                    vec![store.aliases.delete(alias_key.clone(), None)],
                     store.replace_parent(&key, &parent, &parent.record)?,
-                    store.aliases.delete(alias_key.clone(), None),
-                ])?;
+                )?;
                 Ok(committed.then_some(()))
             })
         })

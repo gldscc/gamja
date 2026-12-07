@@ -428,10 +428,8 @@ impl MtlsAgentFixture {
 fn mtls_rejects_client_certificate_without_spiffe_san() -> Result<()> {
     let fx = MtlsAgentFixture::start()?;
     let no_spiffe = fx.pki.issue_no_spiffe("legacy-client")?;
-    assert!(matches!(
-        no_spiffe.agent(fx.addr())?.status(),
-        Err(Error::Unauthorized)
-    ));
+    let status = no_spiffe.agent(fx.addr())?.status();
+    assert!(matches!(status, Err(Error::Unauthorized)), "{status:?}");
     assert!(matches!(
         peer_principal(&no_spiffe.cert_pem),
         Err(Error::Unauthorized)

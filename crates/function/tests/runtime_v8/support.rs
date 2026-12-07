@@ -13,7 +13,7 @@ use function::{
         InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
         InvocationRequest, RuntimePolicyConfig,
     },
-    runtime::{RoleAssumer, V8FunctionRuntime},
+    runtime::{RoleAssumer, SandboxWorkerSpec, V8FunctionRuntime},
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use parking_lot::Mutex;
@@ -84,7 +84,45 @@ impl InternalPlatformBridge for MockBridge {
 }
 
 pub fn runtime(policy: RuntimePolicyConfig, bridge: Arc<MockBridge>) -> V8FunctionRuntime {
-    V8FunctionRuntime::new("us-east-1".into(), policy, Arc::new(TestAssumer), bridge).unwrap()
+    runtime_with_worker(policy, bridge, sandbox_worker())
+}
+
+pub fn runtime_with_worker(
+    policy: RuntimePolicyConfig,
+    bridge: Arc<MockBridge>,
+    worker: SandboxWorkerSpec,
+) -> V8FunctionRuntime {
+    V8FunctionRuntime::new(
+        "us-east-1".into(),
+        policy,
+        Arc::new(TestAssumer),
+        bridge,
+        worker,
+    )
+    .unwrap()
+}
+
+pub const SANDBOX_WORKER_ENV: &str = "GAMJA_SANDBOX_WORKER";
+
+/// This test binary, re-executed as a sandbox worker.
+pub fn sandbox_worker() -> SandboxWorkerSpec {
+    SandboxWorkerSpec {
+        program: std::env::current_exe().unwrap(),
+        args: ["--exact", "__sandbox_worker_entry", "--nocapture"]
+            .map(String::from)
+            .into(),
+        extra_env: vec![(SANDBOX_WORKER_ENV.into(), "1".into())],
+    }
+}
+
+/// Runs each invocation in its own process. A single permit, so a leaked one fails the next call.
+pub fn sandboxed(egress_enabled: bool, bridge: Arc<MockBridge>) -> V8FunctionRuntime {
+    let policy = RuntimePolicyConfig {
+        max_isolates: 1,
+        egress_enabled,
+        ..RuntimePolicyConfig::default()
+    };
+    runtime(policy, bridge)
 }
 
 pub fn bundle(files: &[(&str, &str)]) -> Bytes {
@@ -129,8 +167,13 @@ pub fn value(outcome: &InvocationOutcome) -> Value {
 }
 
 pub async fn authority() -> Arc<Authority> {
+    authority_with_credential_limit(4096).await
+}
+
+pub async fn authority_with_credential_limit(max_credentials: u64) -> Arc<Authority> {
     let mut config = Config::new("http://127.0.0.1:39001").unwrap();
     config.network.allow_insecure_loopback = true;
+    config.limits.max_credentials = max_credentials;
     let table = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
     let authority = Authority::new(table, config).await.unwrap();
     let actor = ActorAuthority::root();

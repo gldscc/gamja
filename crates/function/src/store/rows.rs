@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{sync::Arc, thread, time::Duration};
 
 use contracts::table::{
     AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
@@ -17,10 +17,39 @@ const REVISION: &str = "revision_id";
 const ETAG: &str = "row_etag";
 const PAYLOAD: &str = "record";
 
-pub(super) fn condition_failed(error: &Error) -> bool {
+fn condition_failed(error: &Error) -> bool {
     TableConflict::of(error).is_some_and(|c| c.reason() == TableConflictReason::ConditionFailed)
         // The shared MemTable fake uses one sentinel for all failed conditions.
         || matches!(error, Error::Conflict(message) if message.as_ref() == "conditional check failed")
+}
+
+// ItemLocked rejects the write before it commits. Other TransactionConflict
+// reasons can come from commit, after a different shard has applied its action.
+#[allow(clippy::disallowed_methods)] // This backoff runs on a dedicated blocking worker.
+pub(super) fn retry_item_lock<T>(
+    mut write: impl FnMut() -> model::Result<T>,
+) -> LambdaResult<bool> {
+    const MAX_LOCK_RETRIES: u32 = 5;
+    for attempt in 0..=MAX_LOCK_RETRIES {
+        match write() {
+            Ok(_) => return Ok(true),
+            Err(error) if condition_failed(&error) => return Ok(false),
+            Err(error) if TableConflict::of(&error) == Some(TableConflict::ItemLocked) => {
+                if attempt == MAX_LOCK_RETRIES {
+                    break;
+                }
+                let mut jitter = [0];
+                let _ = getrandom::fill(&mut jitter);
+                thread::sleep(Duration::from_micros(
+                    (100 << attempt) + u64::from(jitter[0]),
+                ));
+            }
+            Err(error) => return Err(service_error(error)),
+        }
+    }
+    Err(LambdaError::PreconditionFailed(
+        "Lambda metadata is locked by a concurrent transaction; retry the request".into(),
+    ))
 }
 
 pub(super) fn not_found(kind: &str, name: &str) -> LambdaError {
@@ -236,6 +265,42 @@ impl RowTable {
                 });
             };
             query.exclusive_start_key = Some(cursor);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_locks_and_preserves_ambiguous_commit_errors() {
+        let mut attempts = 0;
+        assert!(
+            retry_item_lock(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(TableConflict::ItemLocked.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap()
+        );
+        assert_eq!(attempts, 2);
+
+        for conflict in [
+            TableConflict::PreparedItemChanged,
+            TableConflict::TransactionAborted,
+            TableConflict::TransactionCommitted,
+        ] {
+            let mut attempts = 0;
+            let result = retry_item_lock::<()>(|| {
+                attempts += 1;
+                Err(conflict.into())
+            });
+            assert!(matches!(result, Err(LambdaError::Service(_))));
+            assert_eq!(attempts, 1);
         }
     }
 }

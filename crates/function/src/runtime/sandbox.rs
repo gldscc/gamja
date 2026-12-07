@@ -1,0 +1,190 @@
+//! Gateway side of a sandboxed invocation: one child process per invocation, supervised until it
+//! finishes, dies, or is killed. Nothing the child does or sends can outlive or crash this side.
+
+use super::{
+    engine::{MIB, Watchdog},
+    protocol::{
+        ExecutionError, Invocation, SandboxRequest, WorkerMessage, read_frame, read_ready,
+        write_frame,
+    },
+    services::{HostServices, append_log},
+};
+use crate::ports::InvocationRequest;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use std::{
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// Room for the worker's own code, the unpacked bundle, and V8 bookkeeping above `memory_mb`.
+const RSS_OVERHEAD_BYTES: usize = 256 * MIB;
+const RSS_POLL: Duration = Duration::from_millis(20);
+const MAX_PROC_STATUS_BYTES: usize = 64 << 10;
+
+/// Command that starts a sandbox worker, i.e. a process that calls
+/// [`super::run_sandbox_worker_stdio`]. It receives `extra_env` and nothing else from the
+/// caller's environment, so `program` must be a path rather than a name to look up in `PATH`.
+#[derive(Clone, Debug)]
+pub struct SandboxWorkerSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum Killed {
+    Timeout,
+    Memory,
+}
+
+/// Kills and reaps the child on every exit path, including unwinding.
+struct Sandbox(Arc<Mutex<Child>>);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let mut child = self.0.lock();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Run one invocation in a new worker, returning its result and log tail. `Err` means that no
+/// worker could be started. Blocks, so it must run on a blocking thread.
+pub(super) fn run(
+    spec: &SandboxWorkerSpec,
+    invocation: &Invocation,
+    req: &InvocationRequest,
+    services: HostServices,
+    capture_logs: bool,
+) -> io::Result<(Result<Bytes, ExecutionError>, String)> {
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .env_clear()
+        .envs(spec.extra_env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    let pipes = child.stdin.take().zip(child.stdout.take());
+    let sandbox = Sandbox(Arc::new(Mutex::new(child)));
+    let (stdin, stdout) = pipes.ok_or_else(|| io::Error::other("worker pipes are missing"))?;
+    let (mut stdin, mut stdout) = (BufWriter::new(stdin), BufReader::new(stdout));
+
+    let killed = Arc::new(OnceLock::new());
+    let deadline = req.deadline;
+    let max_rss = req.memory_mb as usize * MIB + RSS_OVERHEAD_BYTES;
+    let _watchdog = Watchdog(services.executor.spawn({
+        let (child, killed) = (sandbox.0.clone(), killed.clone());
+        async move {
+            let cause = tokio::select! {
+                () = tokio::time::sleep_until(deadline.into()) => Killed::Timeout,
+                () = rss_exceeds(pid, max_rss) => Killed::Memory,
+            };
+            let _ = killed.set(cause);
+            // Closes the pipes, which unblocks the conversation below.
+            let _ = child.lock().kill();
+        }
+    }));
+
+    let mut logs = String::new();
+    let ready = read_ready(&mut stdout);
+    if let (Err(err), None) = (&ready, killed.get()) {
+        return Err(io::Error::new(err.kind(), err.to_string()));
+    }
+    let request = SandboxRequest {
+        invocation,
+        bundle_len: req.code_bytes.len(),
+        remaining_ms: u64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX),
+        capture_logs,
+    };
+    let finished = ready
+        .and_then(|()| write_frame(&mut stdin, &request, &[&req.code_bytes, &req.payload]))
+        .and_then(|()| converse(&mut stdin, &mut stdout, &services, &mut logs));
+    let result = match (killed.get(), finished) {
+        (Some(Killed::Timeout), _) => Err(ExecutionError::timeout()),
+        _ if Instant::now() >= deadline => Err(ExecutionError::timeout()),
+        (None, Ok(result)) => result,
+        (Some(Killed::Memory), _) | (None, Err(_)) => Err(ExecutionError::new(
+            "Sandbox.OutOfMemory",
+            "Function exceeded memory limit and sandbox exited",
+        )),
+    };
+    Ok((result, logs))
+}
+
+/// Serve the worker until it finishes. `Err` means it died or broke the protocol.
+fn converse(
+    stdin: &mut impl Write,
+    stdout: &mut impl Read,
+    services: &HostServices,
+    logs: &mut String,
+) -> io::Result<Result<Bytes, ExecutionError>> {
+    let max_blob = services.max_body_bytes.max(services.max_response_bytes);
+    loop {
+        let (message, blob) = read_frame(stdout, max_blob)?;
+        match message {
+            WorkerMessage::Log(line) => append_log(logs, &line),
+            WorkerMessage::Call(mut call) => {
+                call.body = blob;
+                let reply = services.call(call);
+                let body = reply.as_ref().map_or(&[][..], |response| &response.body);
+                write_frame(stdin, &reply, &[body])?;
+            }
+            WorkerMessage::Finished(None) if blob.len() > services.max_response_bytes => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            WorkerMessage::Finished(None) => return Ok(Ok(blob)),
+            WorkerMessage::Finished(Some(error)) => {
+                return Ok(Err(ExecutionError::new(&error.kind, &error.message)));
+            }
+        }
+    }
+}
+
+/// Resolve once the process holds more than `limit` bytes. Backstop for native memory that neither
+/// the V8 heap limit nor the array buffer budget covers. Never resolves without Linux procfs.
+async fn rss_exceeds(pid: u32, limit: usize) {
+    let path = format!("/proc/{pid}/status");
+    while let Some(rss) = model::fs::read_text(Path::new(&path), MAX_PROC_STATUS_BYTES)
+        .ok()
+        .as_deref()
+        .and_then(anonymous_rss)
+    {
+        if rss > limit {
+            return;
+        }
+        tokio::time::sleep(RSS_POLL).await;
+    }
+    std::future::pending().await
+}
+
+/// Anonymous resident bytes; file-backed pages are the worker binary shared by every sandbox.
+fn anonymous_rss(status: &str) -> Option<usize> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))?;
+    let kib: usize = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::anonymous_rss;
+
+    #[test]
+    fn parses_anonymous_rss() {
+        let status = "Name:\tworker\nVmRSS:\t  9000 kB\nRssAnon:\t    2048 kB\nRssFile:\t 1 kB\n";
+        assert_eq!(anonymous_rss(status), Some(2 << 20));
+        assert_eq!(anonymous_rss("Name:\tzombie\n"), None);
+    }
+}

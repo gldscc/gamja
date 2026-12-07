@@ -1,5 +1,6 @@
 use super::support::{
-    MockBridge, TEST_SECRET, TEST_TOKEN, authority, credentials, request, runtime, value,
+    MockBridge, TEST_SECRET, TEST_TOKEN, TestAssumer, authority, credentials, request, runtime,
+    sandbox_worker, value,
 };
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;
@@ -76,6 +77,7 @@ async fn internal_bridge_passes_role_target_and_fetch_like_response() {
         RuntimePolicyConfig::default(),
         Arc::new(AuthorityRoleAssumer::new(authority().await)),
         bridge.clone(),
+        sandbox_worker(),
     )
     .unwrap();
     let outcome = runtime.invoke(request(r#"
@@ -156,6 +158,12 @@ fn internal_request() -> InternalCallRequest {
         ("transfer-encoding", "chunked"),
         ("proxy-authorization", "fake"),
         ("content-length", "999"),
+        ("x-forwarded-for", "10.0.0.1"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-host", "spoofed.example"),
+        ("x-forwarded-anything", "spoofed"),
+        ("forwarded", "for=10.0.0.1;proto=https"),
+        ("x-real-ip", "10.0.0.1"),
         ("x-keep", "preserved"),
     ] {
         headers.insert(
@@ -229,6 +237,12 @@ async fn concrete_bridge_signs_wire_request_and_strips_caller_headers() {
         "proxy-authorization",
         "x-nominated",
         "content-length",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-forwarded-anything",
+        "forwarded",
+        "x-real-ip",
     ] {
         assert!(!headers.contains_key(stripped), "{wire}");
     }
@@ -293,4 +307,45 @@ async fn concrete_bridge_requires_configured_origin_and_caps_body() {
     );
     assert!(bridge.call(internal_request()).await.is_err());
     receiver.await.unwrap();
+}
+
+#[tokio::test]
+async fn function_cannot_spoof_forwarding_headers_at_an_internal_gateway() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let receiver = tokio::spawn(mock_http(listener, "200 OK"));
+    let client = HttpClient::new(HttpClientConfig::default()).unwrap();
+    let bridge = HttpInternalPlatformBridge::new(
+        "us-east-1".into(),
+        Some(endpoint),
+        None,
+        None,
+        client,
+        4096,
+    )
+    .unwrap();
+    let runtime = V8FunctionRuntime::new(
+        "us-east-1".into(),
+        RuntimePolicyConfig::default(),
+        Arc::new(TestAssumer),
+        Arc::new(bridge),
+        sandbox_worker(),
+    )
+    .unwrap();
+    let outcome = runtime
+        .invoke(request(
+            r#"exports.handler = async () => (await gamja.fetchInternal("s3", "/bucket/key", {headers: {
+              "X-Forwarded-For": "10.0.0.1", "X-Forwarded-Proto": "https",
+              "Forwarded": "for=10.0.0.1", "X-Real-Ip": "10.0.0.1", "X-Keep": "preserved",
+            }})).status;"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(value(&outcome), 200);
+    let wire = receiver.await.unwrap().to_ascii_lowercase();
+    assert!(wire.contains("x-keep: preserved"), "{wire}");
+    assert!(
+        !wire.contains("forwarded") && !wire.contains("x-real-ip"),
+        "{wire}"
+    );
 }

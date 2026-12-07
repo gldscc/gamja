@@ -2,7 +2,9 @@ use auth::Authority;
 use contracts::ObjectService;
 use function::{
     LambdaError, LambdaService,
-    runtime::{AuthorityRoleAssumer, HttpInternalPlatformBridge, V8FunctionRuntime},
+    runtime::{
+        AuthorityRoleAssumer, HttpInternalPlatformBridge, SandboxWorkerSpec, V8FunctionRuntime,
+    },
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use model::{DatasetId, Error, Result};
@@ -19,6 +21,7 @@ pub fn build_service(
     metadata: PlatformFunctionMetadataStore,
     objects: Arc<dyn ObjectService>,
     authority: Arc<Authority>,
+    worker: SandboxWorkerSpec,
 ) -> Result<Arc<GatewayService>> {
     let policy = config.runtime_policy();
     let bundles = ObjectCodeBundleStore::new(objects, DatasetId::SYSTEM, policy.code_cache_bytes);
@@ -37,6 +40,7 @@ pub fn build_service(
         policy.clone(),
         Arc::new(AuthorityRoleAssumer::new(authority)),
         Arc::new(bridge),
+        worker,
         config.egress.policy(),
     )
     .map_err(startup_error)?;
