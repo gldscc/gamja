@@ -2,14 +2,19 @@
 
 mod claims;
 mod discovery;
+pub(crate) mod idp_store;
 mod interactive;
 mod keys;
 mod verify;
-mod workload;
 
 use arc_swap::ArcSwap;
 use contracts::ops::MAX_WORKLOAD_OIDC_ISSUERS;
 use discovery::DiscoveryCache;
+pub use idp_store::validate_workload_issuer_list;
+pub(crate) use idp_store::{
+    IdpOidcStore, WORKLOAD_OIDC_CACHE_TTL, WORKLOAD_OIDC_REFRESH_COOLDOWN, algorithm_name,
+    parse_workload_algorithms,
+};
 pub use interactive::OidcConfig;
 pub(crate) use interactive::parse_oidc_algorithm;
 pub use jsonwebtoken::Algorithm as JwtAlgorithm;
@@ -26,8 +31,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
-pub use workload::WorkloadOidcConfig;
-pub(crate) use workload::algorithm_name;
 
 /// Maximum number of issuers cached simultaneously (1 Primary OIDC + 16 Workload OIDC).
 pub(crate) const MAX_CACHED_ISSUERS: usize = 1 + MAX_WORKLOAD_OIDC_ISSUERS;
@@ -128,13 +131,13 @@ impl<'a> IssuerSpec<'a> {
         }
     }
 
-    pub(super) fn from_workload(config: &'a WorkloadOidcConfig) -> Self {
+    pub(super) fn from_workload(config: &'a contracts::ops::WorkloadOidcIssuerConfig) -> Self {
         Self {
-            issuer: &config.issuer,
-            approved_endpoint_origins: &config.approved_endpoint_origins,
+            issuer: &config.issuer_url,
+            approved_endpoint_origins: &[],
             jwks_uri_override: config.jwks_uri_override.as_deref(),
-            cache_ttl: config.cache_ttl,
-            refresh_cooldown: config.refresh_cooldown,
+            cache_ttl: WORKLOAD_OIDC_CACHE_TTL,
+            refresh_cooldown: WORKLOAD_OIDC_REFRESH_COOLDOWN,
         }
     }
 

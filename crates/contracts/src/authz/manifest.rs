@@ -64,7 +64,7 @@ pub struct ManifestNamespace {
     pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default, alias = "boundary_policy_json")]
+    #[serde(default)]
     pub boundary_policy: Option<PolicyDocInput>,
 }
 
@@ -77,7 +77,6 @@ pub struct ManifestPolicy {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(alias = "policy_json", alias = "document")]
     pub policy: PolicyDocInput,
 }
 
@@ -90,11 +89,10 @@ pub struct ManifestRole {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(alias = "trust_policy_json")]
     pub trust_policy: PolicyDocInput,
     #[serde(default)]
     pub attached_policies: Vec<String>,
-    #[serde(default, alias = "inline_policy_json")]
+    #[serde(default)]
     pub inline_policy: Option<PolicyDocInput>,
     #[serde(default)]
     pub permission_boundary: Option<String>,
@@ -113,7 +111,6 @@ pub struct ManifestResourcePolicy {
     pub bucket: String,
     #[serde(default = "default_root_ns")]
     pub authoring_namespace: String,
-    #[serde(alias = "policy_json", alias = "document")]
     pub policy: PolicyDocInput,
 }
 

@@ -769,3 +769,127 @@ fn a33_controller_hook_upsert_preserves_existing_hmac_secret_when_omitted_empty_
     srv.abort();
     node.shutdown()
 }
+
+#[test]
+fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quarantines()
+-> Result<()> {
+    use contracts::{events::data_plane_events, security_shield::ShieldPolicy};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir()?;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "wave12b-webhook-e2e")?;
+    cfg.allow_loopback_hooks = true;
+    let seeds = vec![cfg.advertise_addr.clone()];
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let received_bodies: Arc<parking_lot::Mutex<Vec<String>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let rec_h = received_bodies.clone();
+    let (hook_url, srv) = rt.block_on(async move {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let rec_h = rec_h.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                        rec_h.lock().push(body.to_owned());
+                    }
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}/webhook"), h)
+    });
+
+    let node = ControllerNode::start(cfg)?;
+    let (admin, api) = (mk_admin(seeds, &init)?, ApiCaller::new(&node));
+
+    // 1. Register a webhook matching canonical data-plane `object.created` / `object.deleted`.
+    let hook_req: contracts::events::HookUpsertRequest = de(&format!(
+        r#"{{"id":"dp-obj-hook","name":"DataPlane Objects","preset":"webhook","url":"{hook_url}","secret":"dp-wh-secret-1234","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["object.created","object.deleted"],"min_severity":"info","subjects":[]}}}}"#
+    ));
+    admin.upsert_hook_with_loopback(&hook_req, true)?;
+
+    // 2. GatewayS3 peer ingests an `object.created` CloudEvent via `/v1/ctrl/events/ingest`.
+    let s3_peer = peer(PeerRole::GatewayS3, "gw-s3-1");
+    let obj_evt = CloudEvent::new(
+        "s3-evt-1700000000000-000001",
+        "gamja/gw-s3",
+        data_plane_events::OBJECT_CREATED,
+        1_700_000_000_000,
+        "finance/report.csv",
+        EventSeverity::Info,
+        json!({"bucket": "finance", "key": "report.csv", "dataset_id": 10, "size": 4096}),
+    );
+    let ingest_resp = api.post_json(&s3_peer, "/v1/ctrl/events/ingest", &obj_evt);
+    assert_eq!(ingest_resp.status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received_bodies.lock().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let delivered = received_bodies.lock().clone();
+    assert!(
+        delivered
+            .iter()
+            .any(|b| b.contains("object.created") && b.contains("finance/report.csv")),
+        "registered webhook must receive data-plane object.created event, got {delivered:?}"
+    );
+
+    // 3. Agent peer ingests a `RANSOMWARE_EVENT` -> controller increments alerts & auto-quarantines principal.
+    let policy = ShieldPolicy {
+        auto_quarantine_principal: true,
+        ..ShieldPolicy::default()
+    };
+    let ap = peer(PeerRole::CliAdmin, "bootstrap-admin");
+    assert_eq!(
+        api.post_json(&ap, "/v1/ctrl/ops/shield/policy", &policy)
+            .status,
+        200
+    );
+
+    let agent_peer = peer(PeerRole::Agent, "agent-1");
+    let shield_payload = contracts::security_shield::RansomwareAlertPayload {
+        principal_id: "static:AKIAEVIL000000000001".to_owned(),
+        bucket: "finance".to_owned(),
+        burst_ops: 12,
+        burst_bytes: 524_288,
+        observed_ratio_pct: 99,
+        window_secs: 30,
+        pre_infection_generation: 7,
+        sample_keys: vec!["docs/a.csv.locked".to_owned()],
+        detected_at_ms: 1_700_000_000_001,
+        overwrite_ops: 6,
+        delete_ops: 6,
+        extension_mutated_ops: 6,
+        ransom_note_detected: true,
+    };
+    let shield_evt = shield_payload
+        .to_cloud_event("shield-agent-1700000000001-000001", "gamja/agent/agent-1")?;
+    let shield_resp = api.post_json(&agent_peer, "/v1/ctrl/events/ingest", &shield_evt);
+    assert_eq!(shield_resp.status, 200);
+
+    let status = admin.shield_status()?;
+    assert!(status.suspected_alerts_total >= 1);
+    assert!(
+        status
+            .quarantined_principals
+            .iter()
+            .any(|q| q.target.principal_id == "static:AKIAEVIL000000000001"),
+        "controller must auto-quarantine offending principal on ingested ransomware alert"
+    );
+
+    srv.abort();
+    node.shutdown()
+}

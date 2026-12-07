@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     Authority, OidcConfig,
     sigv4::SigV4Request,
-    sts::{AssumeWebIdentityParams, assume::AssumeRoleRequest},
+    sts::assume::AssumeRoleRequest,
     test_support::{CountingMemTable, loopback_cfg, mem_tables, signed_sts_headers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -947,26 +947,38 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
     }));
 
     // 1. 299s rejected, 300s accepted, > role.max_session_secs (600) clamped to 600s!
+    let (identity, token_exp) = auth.verify_external_workload_token(&jwt).await?;
     assert!(matches!(
-        auth.assume_web_identity_params(AssumeWebIdentityParams {
-            token: &jwt,
+        auth.issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity: identity.clone(),
+            token_exp,
+            email_verified: None,
             role_arn: "arn:aws:iam::eng:role/deployer",
             session_name: "s-short",
             duration_seconds: Some(299),
-            ..Default::default()
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
         })
         .await,
         Err(Error::InvalidArgument(_))
     ));
     let c_clamped = auth
-        .assume_web_identity_params(AssumeWebIdentityParams {
-            token: &jwt,
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity: identity.clone(),
+            token_exp,
+            email_verified: None,
             role_arn: "arn:aws:iam::eng:role/deployer",
             session_name: "s-300",
             duration_seconds: Some(1_200),
-            ..Default::default()
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
         })
-        .await?;
+        .await?
+        .credentials;
     assert!(c_clamped.expiration <= now + 601);
 
     // 2. Evict StsSessionCache to prove `Issued` persists tags/claims/source_identity cleanly!
@@ -1002,27 +1014,36 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
     // 3. Explicit STS `Tags` fail-closed on `deployer` (no `sts:TagSession`) & succeed on `taggable`.
     let explicit_tags = vec![("env".to_owned(), "stage".to_owned())];
     assert!(matches!(
-        auth.assume_web_identity_params(AssumeWebIdentityParams {
-            token: &jwt,
+        auth.issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity: identity.clone(),
+            token_exp,
+            email_verified: None,
             role_arn: "arn:gamja:iam::eng:role/deployer",
             session_name: "s-notag",
             duration_seconds: Some(300),
+            session_policy_json: None,
             tags: &explicit_tags,
-            ..Default::default()
+            transitive_tag_keys: &[],
+            source_identity: None,
         })
         .await,
         Err(Error::Unauthorized)
     ));
     let tagged = auth
-        .assume_web_identity_params(AssumeWebIdentityParams {
-            token: &jwt,
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
             role_arn: "arn:gamja:iam::eng:role/taggable",
             session_name: "gamja-sess",
             duration_seconds: Some(300),
+            session_policy_json: None,
             tags: &explicit_tags,
-            ..Default::default()
+            transitive_tag_keys: &[],
+            source_identity: None,
         })
-        .await?;
+        .await?
+        .credentials;
     assert!(crate::sts::is_sts_access_key(&tagged.access_key_id));
     let tagged_sess = auth.signing_session(&tagged.access_key_id).await?.unwrap();
     assert_eq!(
@@ -1044,8 +1065,8 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
         Some(&c_clamped.session_token),
         &sigv4_body,
     );
-    let chained = auth
-        .assume_role_sigv4(
+    let (caller_ak, caller_sess) = auth
+        .verify_sigv4_session(
             SigV4Request {
                 method: "POST",
                 path: "/sts",
@@ -1053,6 +1074,15 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
                 headers: &hdrs,
                 body: &sigv4_body,
             },
+            "us-east-1",
+            &["sts"],
+        )
+        .await
+        .map_err(|_| Error::Unauthorized)?;
+    let chained = auth
+        .assume_role_with_session(
+            &caller_ak,
+            &caller_sess,
             AssumeRoleRequest {
                 role_arn: "arn:gamja:iam::eng:role/hop2",
                 role_session_name: "hop2-sess",
@@ -1093,7 +1123,7 @@ namespaces:
 policies:
   - namespace: data
     name: ro
-    policy_json:
+    policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow
@@ -1102,7 +1132,7 @@ policies:
 roles:
   - namespace: data
     name: reader
-    trust_policy_json:
+    trust_policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow

@@ -1247,22 +1247,25 @@ async fn console_workload_oidc_k8s_irsa_and_static_iam_keys() -> Result<()> {
     assert_eq!(sts.status, 404);
 
     // Authority in-process WebIdentity minting produces AWS-standard 20-char `ASIA...` credentials.
-    let creds = fx
-        .h
-        .node
-        .authority()
-        .unwrap()
-        .assume_web_identity_params(auth::sts::AssumeWebIdentityParams {
-            token: &jwt,
+    let authority = fx.h.node.authority().unwrap();
+    let (identity, token_exp) = authority.verify_external_workload_token(&jwt).await?;
+    let creds = authority
+        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
             role_arn: WORKLOAD_ROLE_ARN,
             session_name: "k8s-pod-session",
             duration_seconds: Some(900),
             session_policy_json: Some(
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#,
             ),
-            ..Default::default()
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
         })
-        .await?;
+        .await?
+        .credentials;
     assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
 
     // Unified static IAM key CRUD (`/auth/v1/static-keys`) mints AWS-standard 20-char `AKIA...` keys.

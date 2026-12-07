@@ -1,6 +1,6 @@
 //! Shared Role-First JWT / WebIdentity session resolution for protocol gateways.
 
-use crate::{Authority, http::front_door::ParsedAuthorization, sts::AssumeWebIdentityParams};
+use crate::{Authority, http::front_door::ParsedAuthorization, sts::VerifiedWebIdentityInput};
 use ::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::authz::Principal;
@@ -114,20 +114,37 @@ impl RoleSessionResolver {
             return Ok(Some(hit));
         }
 
-        let creds = match self
-            .authority
-            .assume_web_identity_params(AssumeWebIdentityParams {
-                token: jwt,
-                role_arn,
-                session_name: self.session_name,
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(creds) => creds,
+        let (identity, token_exp) = match self.authority.verify_external_workload_token(jwt).await {
+            Ok(v) => v,
             Err(Error::Unauthorized | Error::InvalidArgument(_)) => return Ok(None),
             Err(err) => return Err(err),
         };
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<bool>().ok());
+        let assumed = match self
+            .authority
+            .issue_verified_web_identity(VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified,
+                role_arn,
+                session_name: self.session_name,
+                duration_seconds: None,
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await
+        {
+            Ok(assumed) => assumed,
+            Err(Error::Unauthorized | Error::InvalidArgument(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let creds = assumed.credentials;
         let Some(session) = self.authority.signing_session(&creds.access_key_id).await? else {
             return Ok(None);
         };

@@ -117,11 +117,14 @@ fn trim_opt(val: Option<&str>) -> Option<String> {
 #[tokio::test]
 async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate() -> Result<()> {
     let mut cfg = auth::Config::new("https://console.example.test")?;
-    cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
-        "k8s-initial",
-        "https://k8s-init.example.test",
-        vec!["gamja-sts".into()],
-    )];
+    cfg.providers.seed_workload_oidc_issuers = vec![contracts::ops::WorkloadOidcIssuerConfig {
+        name: "k8s-initial".into(),
+        issuer_url: "https://k8s-init.example.test".into(),
+        audiences: vec!["gamja-sts".into()],
+        allowed_algorithms: Vec::new(),
+        jwks_uri_override: None,
+        enabled: true,
+    }];
     let auth = Authority::new(test_tables(), cfg).await?;
     let origin = "https://console.example.test".to_owned();
     let initial = build_config_from_authority(&auth.active_external_auth(), &origin);
@@ -135,26 +138,27 @@ async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate
     assert!(
         svc.get_config().await?.workload_oidc_issuers[0].name == "k8s-initial"
             && svc.upsert_config(bad).await.is_err()
-            && auth.active_external_auth().workload_oidc[0].name == "k8s-initial"
+            && auth.list_workload_oidc_issuers().await?[0].name == "k8s-initial"
     );
 
     let ok_req: ExternalAuthUpsertReq = serde_json::from_str(r#"{"workload_oidc_issuers":[{"name":" k8s-prod ","issuer_url":" https://kubernetes.default.svc.cluster.local ","audiences":[" gamja-sts "],"allowed_algorithms":["RS256","ES256"],"jwks_uri_override":" https://10.96.0.1:443/openid/v1/jwks ","enabled":true},{"name":"k8s-staging","issuer_url":"https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E","audiences":[],"allowed_algorithms":["EdDSA"],"jwks_uri_override":"   ","enabled":false}]}"#).unwrap();
     let saved = svc.upsert_config(ok_req).await?;
     let _ = svc.rotate_scim_token().await?;
+    let stored = auth.list_workload_oidc_issuers().await?;
     assert!(
         saved.workload_oidc_issuers.len() == 2
             && saved.workload_oidc_issuers[0].name == "k8s-prod"
             && saved.workload_oidc_issuers[0].jwks_uri_override.as_deref()
                 == Some("https://10.96.0.1:443/openid/v1/jwks")
             && saved.workload_oidc_issuers[1].jwks_uri_override.is_none()
-            && !auth.active_external_auth().workload_oidc[1].enabled
-            && auth.active_external_auth().workload_oidc.len() == 2
+            && !stored[1].enabled
+            && stored.len() == 2
             && svc.get_config().await?.workload_oidc_issuers.len() == 2
     );
     let cleared = svc.upsert_config(ExternalAuthUpsertReq::default()).await?;
     assert!(
         cleared.workload_oidc_issuers.is_empty()
-            && auth.active_external_auth().workload_oidc.is_empty()
+            && auth.list_workload_oidc_issuers().await?.is_empty()
             && svc.get_config().await?.workload_oidc_issuers.is_empty()
     );
     Ok(())
@@ -224,10 +228,11 @@ fn sample_saml_xml() -> String {
 #[tokio::test]
 async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -> Result<()> {
     let origin = "https://console.example.test".to_owned();
+    let tables = test_tables();
     let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
 
-    // Console #1 saves OIDC (with client_secret), SAML, SCIM, Workload OIDC, and rotates SCIM token.
-    let auth1 = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
+    // Console #1 saves OIDC (with client_secret), SAML, SCIM, Workload OIDC (into _gamja.idp.oidc), and rotates SCIM token.
+    let auth1 = Authority::new(tables.clone(), auth::Config::new(&origin)?).await?;
     let svc1 = ConsoleAuthService::with_backend(auth1, backend.clone(), origin.clone(), false);
     let req = ExternalAuthUpsertReq {
         oidc: contracts::ops::OidcExternalAuthUpsertReq {
@@ -257,8 +262,8 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
     let _ = svc1.upsert_config(req.clone()).await?;
     let rotated = svc1.rotate_scim_token().await?;
 
-    // Console #2 boots fresh with empty Authority pointing at the same Controller backend.
-    let auth2 = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
+    // Console #2 boots fresh with empty Authority pointing at the same Controller backend and shared `_gamja.idp.oidc` table.
+    let auth2 = Authority::new(tables, auth::Config::new(&origin)?).await?;
     assert!(
         auth2.active_external_auth().oidc.is_none()
             && auth2.active_external_auth().saml.is_none()
@@ -294,7 +299,9 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
             .map(String::as_str),
         Some(rotated.token.as_str())
     );
-    assert_eq!(restored.workload_oidc.len(), 1);
+    assert_eq!(auth2.list_workload_oidc_issuers().await?.len(), 1);
+    assert_eq!(svc2.get_config().await?.workload_oidc_issuers.len(), 1);
+    assert!(backend.get_config().await?.workload_oidc_issuers.is_empty());
 
     // Follow-up edit on restarted Console with client_secret: None must preserve both secrets.
     let mut follow_up = req;

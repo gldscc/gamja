@@ -10,7 +10,6 @@ mod gateway;
 pub mod kms;
 mod notification;
 pub mod outbox;
-mod shield;
 mod shield_auth;
 
 pub use config::S3GatewayConfig;

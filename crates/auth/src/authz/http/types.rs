@@ -30,14 +30,13 @@ pub(super) struct HttpNamespaceBody {
     pub(super) display_name: Option<String>,
     #[serde(default)]
     pub(super) description: Option<String>,
-    #[serde(default, alias = "boundary_policy")]
+    #[serde(default)]
     pub(super) boundary_policy_json: Option<PolicyDocInput>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HttpBoundaryBody {
-    #[serde(alias = "boundary_policy", alias = "policy")]
     pub(super) policy_json: PolicyDocInput,
 }
 
@@ -50,7 +49,6 @@ pub(super) struct HttpPolicyBody {
     pub(super) name: Option<String>,
     #[serde(default)]
     pub(super) description: Option<String>,
-    #[serde(alias = "policy")]
     pub(super) policy_json: PolicyDocInput,
 }
 
@@ -63,11 +61,10 @@ pub(super) struct HttpRoleBody {
     pub(super) name: Option<String>,
     #[serde(default)]
     pub(super) description: Option<String>,
-    #[serde(alias = "trust_policy")]
     pub(super) trust_policy_json: PolicyDocInput,
     #[serde(default)]
     pub(super) attached_policies: Vec<String>,
-    #[serde(default, alias = "inline_policy")]
+    #[serde(default)]
     pub(super) inline_policy_json: Option<PolicyDocInput>,
     #[serde(default)]
     pub(super) permission_boundary: Option<String>,
@@ -86,7 +83,6 @@ pub(super) struct HttpResourcePolicyBody {
     pub(super) bucket: Option<String>,
     #[serde(default = "default_root_ns")]
     pub(super) authoring_namespace: String,
-    #[serde(alias = "policy")]
     pub(super) policy_json: PolicyDocInput,
 }
 

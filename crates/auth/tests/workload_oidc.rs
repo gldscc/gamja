@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use auth::{
-    Authority, Config, ExternalAuthState, OidcConfig, OriginAuthFileSettings, WorkloadOidcConfig,
-    oidc::JwtAlgorithm,
+    Authority, Config, ExternalAuthState, OidcConfig, oidc::JwtAlgorithm,
+    sts::VerifiedWebIdentityInput,
 };
 use common::{
     MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, mem_tables, now_secs, seed_role, sign_ec,
     sign_eddsa,
 };
+use contracts::ops::WorkloadOidcIssuerConfig;
 use ed25519_dalek::SigningKey;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{Error, Result};
@@ -84,15 +85,23 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     let mut p = OidcConfig::new(&sso_idp.issuer, "gamja-console");
     p.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     cfg.providers.oidc = Some(p);
-    let mut sh_wl = WorkloadOidcConfig::new(
-        "same-idp",
-        &sso_idp.issuer,
-        vec!["sts.gamja.internal".into()],
-    );
-    sh_wl.allowed_algorithms = vec![JwtAlgorithm::ES384];
-    cfg.providers.workload_oidc = vec![
-        WorkloadOidcConfig::new("k8s-prod", &k8s2.issuer, vec!["sts.gamja.internal".into()]),
-        sh_wl,
+    cfg.providers.seed_workload_oidc_issuers = vec![
+        WorkloadOidcIssuerConfig {
+            name: "k8s-prod".into(),
+            issuer_url: k8s2.issuer.clone(),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: Vec::new(),
+            jwks_uri_override: None,
+            enabled: true,
+        },
+        WorkloadOidcIssuerConfig {
+            name: "same-idp".into(),
+            issuer_url: sso_idp.issuer.clone(),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: vec!["ES384".into()],
+            jwks_uri_override: None,
+            enabled: true,
+        },
     ];
     let auth = Authority::new(mem_tables(), cfg).await?;
     seed_role(
@@ -140,14 +149,22 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
             &vec!["p0".into()]
         )
     );
+    let (identity, token_exp) = auth.verify_external_workload_token(&k8s_tok).await?;
     let k8s_creds = auth
-        .assume_role_with_web_identity(
-            &k8s_tok,
-            "arn:aws:iam::123456789012:role/k8s-pay",
-            "pod-s",
-            900,
-        )
-        .await?;
+        .issue_verified_web_identity(VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: "arn:aws:iam::123456789012:role/k8s-pay",
+            session_name: "pod-s",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials;
     assert!(
         k8s_creds.access_key_id.starts_with("ASIA")
             && k8s_creds.access_key_id.len() == 20
@@ -191,19 +208,24 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     )
     .await;
     let liss = "https://kubernetes.default.svc.cluster.local";
-    let mut wl = WorkloadOidcConfig::new("k8s-ov", liss, vec!["sts.gamja.internal".into()]);
-    (wl.jwks_uri_override, wl.allowed_algorithms) = (
-        Some(format!("{}/custom-jwks", ov.issuer)),
-        vec![JwtAlgorithm::EdDSA],
-    );
-    let mut dis = WorkloadOidcConfig::new(
-        "dis",
-        "https://dis.example.com",
-        vec!["sts.gamja.internal".into()],
-    );
-    dis.enabled = false;
+    let wl = WorkloadOidcIssuerConfig {
+        name: "k8s-ov".into(),
+        issuer_url: liss.into(),
+        audiences: vec!["sts.gamja.internal".into()],
+        allowed_algorithms: vec!["EdDSA".into()],
+        jwks_uri_override: Some(format!("{}/custom-jwks", ov.issuer)),
+        enabled: true,
+    };
+    let dis = WorkloadOidcIssuerConfig {
+        name: "dis".into(),
+        issuer_url: "https://dis.example.com".into(),
+        audiences: vec!["sts.gamja.internal".into()],
+        allowed_algorithms: Vec::new(),
+        jwks_uri_override: None,
+        enabled: false,
+    };
     let mut cfg = base_cfg();
-    cfg.providers.workload_oidc = vec![wl, dis];
+    cfg.providers.seed_workload_oidc_issuers = vec![wl, dis];
     let auth = Authority::new(mem_tables(), cfg).await?;
     assert_eq!(
         auth.verify_identity(&ed_jwt(
@@ -315,13 +337,16 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     p0.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     cfg.providers.oidc = Some(p0);
     for (i, s) in srvs.iter().enumerate().skip(1) {
-        let mut w = WorkloadOidcConfig::new(
-            format!("w{i}"),
-            &s.issuer,
-            vec!["sts.gamja.internal".into()],
-        );
-        w.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        cfg.providers.workload_oidc.push(w);
+        cfg.providers
+            .seed_workload_oidc_issuers
+            .push(WorkloadOidcIssuerConfig {
+                name: format!("w{i}"),
+                issuer_url: s.issuer.clone(),
+                audiences: vec!["sts.gamja.internal".into()],
+                allowed_algorithms: vec!["EdDSA".into()],
+                jwks_uri_override: None,
+                enabled: true,
+            });
     }
     let auth = Authority::new(mem_tables(), cfg).await?;
     for i in 0..17usize {
@@ -349,13 +374,30 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         json!({"keys":[hjwk]}),
     )
     .await;
-    let settings: OriginAuthFileSettings = serde_json::from_value(json!({"public_origin":"http://127.0.0.1:39111","allow_insecure_loopback":true,"workload_oidc_issuers":[{"name":"w1","issuer_url":srvs[1].issuer,"audiences":["sts.gamja.internal"],"allowed_algorithms":["EdDSA"],"enabled":true},{"name":"hot","issuer_url":hsrv.issuer,"audiences":["sts.hot"],"allowed_algorithms":["EdDSA"],"enabled":true}]})).unwrap();
     auth.reload_external_auth(ExternalAuthState {
         oidc: None,
         saml: None,
         scim: auth::ScimConfig::new(),
-        workload_oidc: settings.to_auth_config()?.providers.workload_oidc,
     })
+    .await?;
+    auth.replace_workload_oidc_issuers(vec![
+        WorkloadOidcIssuerConfig {
+            name: "w1".into(),
+            issuer_url: srvs[1].issuer.clone(),
+            audiences: vec!["sts.gamja.internal".into()],
+            allowed_algorithms: vec!["EdDSA".into()],
+            jwks_uri_override: None,
+            enabled: true,
+        },
+        WorkloadOidcIssuerConfig {
+            name: "hot".into(),
+            issuer_url: hsrv.issuer.clone(),
+            audiences: vec!["sts.hot".into()],
+            allowed_algorithms: vec!["EdDSA".into()],
+            jwks_uri_override: None,
+            enabled: true,
+        },
+    ])
     .await?;
     assert_eq!(auth.jwks_cache_stats().await, (0, 0));
     assert!(matches!(

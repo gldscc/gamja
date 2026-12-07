@@ -409,3 +409,79 @@ pub fn autopilot_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
         autopilot_audit_spec(),
     ]
 }
+
+fn idp_gsi(name: &str, pk_name: &str, sk_name: &str) -> GlobalSecondaryIndex {
+    GlobalSecondaryIndex {
+        name: name.to_owned(),
+        key_schema: KeySchema {
+            partition_key: key_attr(pk_name, AttributeType::String),
+            sort_key: Some(key_attr(sk_name, AttributeType::String)),
+        },
+        projection: Projection::All,
+    }
+}
+
+/// Canonical unified Identity & SCIM 2.0 Directory table (`_gamja.idp.directory`).
+pub fn idp_directory_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Idp,
+        "_gamja.idp.directory",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![
+            idp_gsi("gsi_email", "gsi_email_pk", "sk"),
+            idp_gsi("gsi_client_id", "gsi_client_id_pk", "sk"),
+            idp_gsi("gsi_tenant_group", "gsi_tenant_group_pk", "sk"),
+            idp_gsi("gsi_kind", "entity_kind", "entity_sk"),
+        ],
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical federated Workload OIDC issuer registry table (`_gamja.idp.oidc`).
+pub fn idp_oidc_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Idp,
+        "_gamja.idp.oidc",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Canonical IdP OAuth/OIDC token family table (`_gamja.idp.tokens`).
+pub fn idp_tokens_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Idp,
+        "_gamja.idp.tokens",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![idp_gsi("gsi_family_id", "gsi_family_id_pk", "sk")],
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical Vault secrets table (`_gamja.vault.secrets`).
+pub fn vault_secrets_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Vault,
+        "_gamja.vault.secrets",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical Vault KMS audit table (`_gamja.vault.kms_audit`).
+pub fn vault_kms_audit_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Vault,
+        "_gamja.vault.kms_audit",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}

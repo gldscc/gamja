@@ -54,6 +54,8 @@ pub(super) const GATEWAY_S3_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -92,6 +94,8 @@ pub(super) const GATEWAY_NFS_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -127,6 +131,8 @@ pub(super) const GATEWAY_TABLE_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -174,6 +180,8 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -214,6 +222,8 @@ pub(super) const GATEWAY_WEBDAV_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -249,6 +259,8 @@ pub(super) const GATEWAY_SQS_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
@@ -285,6 +297,8 @@ pub(super) const GATEWAY_RDB_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }

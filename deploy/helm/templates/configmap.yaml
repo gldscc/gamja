@@ -150,9 +150,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.workloadOidcIssuers }}
-    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
-    {{- end }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
@@ -263,9 +260,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.workloadOidcIssuers }}
-    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
-    {{- end }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
@@ -289,9 +283,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.workloadOidcIssuers }}
-    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
-    {{- end }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
@@ -317,9 +308,6 @@ data:
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- if .Values.auth.workloadOidcIssuers }}
-    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
-    {{- end }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 

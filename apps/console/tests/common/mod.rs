@@ -1636,19 +1636,24 @@ impl Session {
         jwt: &str,
         principal: &str,
     ) -> Self {
-        let creds = h
-            .node
-            .authority()
-            .unwrap()
-            .assume_web_identity_params(auth::sts::AssumeWebIdentityParams {
-                token: jwt,
+        let auth = h.node.authority().unwrap();
+        let (identity, token_exp) = auth.verify_external_workload_token(jwt).await.unwrap();
+        let creds = auth
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified: None,
                 role_arn,
                 session_name: principal,
                 duration_seconds: Some(3600),
-                ..Default::default()
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
             })
             .await
-            .unwrap();
+            .unwrap()
+            .credentials;
         Self {
             client: Self::anon(),
             origin: h.origin.clone(),

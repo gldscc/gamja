@@ -5,8 +5,8 @@
 use crate::control::ControllerClient;
 use contracts::{
     events::{
-        HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest, OutboxEventRecord,
-        OutboxReplayRequest,
+        CloudEvent, HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest,
+        OutboxEventRecord, OutboxReplayRequest,
     },
     ops::{
         ClusterTelemetrySummary, DoctorReport, ExternalAuthConfig, ExternalAuthRuntimeConfig,
@@ -151,6 +151,13 @@ impl ControllerClient {
     pub fn replay_outbox(&self, request: &OutboxReplayRequest) -> Result<Vec<OutboxEventRecord>> {
         request.validate()?;
         self.post_json("/v1/ctrl/events/replay", request, None)
+    }
+
+    /// Persist a data-plane or security-shield `CloudEvent` into Controller `OUTBOX_EVENTS_TABLE`
+    /// so SSE subscribers and registered tenant/admin webhooks fire end-to-end.
+    pub fn ingest_outbox_event(&self, event: &CloudEvent) -> Result<OutboxEventRecord> {
+        event.validate()?;
+        self.post_json("/v1/ctrl/events/ingest", event, None)
     }
 
     pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {

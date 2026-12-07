@@ -35,7 +35,10 @@ use s3s::S3Result;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
 pub(crate) use http::ClientTransportMeta;
-pub(crate) use middleware::capture_request_scope;
+pub(crate) use middleware::{
+    capture_request_principal, capture_request_scope, set_request_principal,
+    with_request_principal_sync,
+};
 pub(crate) use request::{hold as hold_request, trace as request_trace};
 pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};
@@ -46,6 +49,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
     let request = hold_request();
     let trace = request.as_ref().and_then(|io| io.trace.clone());
     let scope = middleware::capture_request_scope();
+    let principal = middleware::capture_request_principal();
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);
@@ -55,7 +59,9 @@ pub(crate) fn storage_task<T: Send + 'static>(
         }
         let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
         let result = middleware::with_request_scope_sync(scope, || {
-            with_trace(trace.clone(), || model::io::with_class(Class::S3, work))
+            middleware::with_request_principal_sync(principal.as_deref(), || {
+                with_trace(trace.clone(), || model::io::with_class(Class::S3, work))
+            })
         });
         drop(storage);
         if let Some(trace) = &trace {

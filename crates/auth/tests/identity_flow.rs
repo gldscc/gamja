@@ -54,6 +54,31 @@ async fn sts_web(h: &Http, role: &str, tok: &str) -> transport::http_client::Htt
     .await
 }
 
+async fn issue_web_identity(
+    auth: &Authority,
+    token: &str,
+    role_arn: &str,
+    session_name: &str,
+    duration_seconds: u64,
+) -> model::Result<auth::sts::TemporaryCredentials> {
+    let (identity, token_exp) = auth.verify_external_workload_token(token).await?;
+    Ok(auth
+        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn,
+            session_name,
+            duration_seconds: Some(duration_seconds),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials)
+}
+
 #[tokio::test]
 async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     let idp = MockIdp::start().await;
@@ -79,8 +104,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
             .is_err()
     );
 
-    let cred = auth
-        .assume_role_with_web_identity(&idp.token(), role, "client", 900)
+    let cred = issue_web_identity(&auth, &idp.token(), role, "client", 900)
         .await
         .unwrap();
     let tok = Some(cred.session_token.as_str());
@@ -165,21 +189,20 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     unauth["groups"] = json!(["visitors"]);
     let ut = sign_eddsa(&idp.key, "test-key", &unauth);
     assert!(
-        auth2
-            .assume_role_with_web_identity(&ut, role, "s", 900)
+        issue_web_identity(&auth2, &ut, role, "s", 900)
             .await
             .is_err()
     );
     assert!(
-        auth2
-            .assume_role_with_web_identity(
-                &idp.token(),
-                "arn:aws:iam::123456789012:role/other",
-                "s",
-                900
-            )
-            .await
-            .is_err()
+        issue_web_identity(
+            &auth2,
+            &idp.token(),
+            "arn:aws:iam::123456789012:role/other",
+            "s",
+            900
+        )
+        .await
+        .is_err()
     );
     let before = idp.st.jh.load(Ordering::SeqCst);
     for _ in 0..8 {
@@ -364,8 +387,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     let session = a.or(b).unwrap();
 
     let role = "arn:aws:iam::123456789012:role/storage";
-    let exp = auth
-        .assume_role_with_web_identity(&idp.token(), role, "exp", 900)
+    let exp = issue_web_identity(&auth, &idp.token(), role, "exp", 900)
         .await
         .unwrap();
     let k = format!("auth/v1/credential/{}", exp.access_key_id);
@@ -433,8 +455,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         "expected {k} to be pruned"
     );
 
-    let cred = auth
-        .assume_role_with_web_identity(&idp.token(), role, "client", 900)
+    let cred = issue_web_identity(&auth, &idp.token(), role, "client", 900)
         .await
         .unwrap();
     let cur_role = auth
@@ -506,8 +527,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     let (srv, h) = serve(&auth).await;
     let role = "arn:aws:iam::123456789012:role/storage";
     assert!(matches!(
-        auth.assume_role_with_web_identity(&idp.token(), role, "http", 900)
-            .await,
+        issue_web_identity(&auth, &idp.token(), role, "http", 900).await,
         Err(Error::Backend(_))
     ));
     assert!(matches!(
@@ -515,13 +535,11 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
         Err(Error::Backend(_))
     ));
     assert!(matches!(
-        auth.assume_role_with_web_identity(&idp.token(), role, "http", 900)
-            .await,
+        issue_web_identity(&auth, &idp.token(), role, "http", 900).await,
         Err(Error::Backend(_))
     ));
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let ok_cred = auth
-        .assume_role_with_web_identity(&idp.token(), role, "http", 900)
+    let ok_cred = issue_web_identity(&auth, &idp.token(), role, "http", 900)
         .await
         .unwrap();
     assert!(ok_cred.access_key_id.starts_with("ASIA"));
@@ -531,8 +549,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     assert!(
         matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
             && matches!(
-                auth.assume_role_with_web_identity(&bad, role, "http", 900)
-                    .await,
+                issue_web_identity(&auth, &bad, role, "http", 900).await,
                 Err(Error::Unauthorized)
             )
     );

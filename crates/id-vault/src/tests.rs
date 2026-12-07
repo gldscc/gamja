@@ -363,7 +363,7 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
     let (svc, mail) = (h.svc, h.mail);
     svc.bootstrap_auto_unseal()?;
 
-    assert_eq!(platform_table_specs().tables.len(), 4);
+    assert_eq!(platform_table_specs().tables.len(), 5);
     svc.dir.upsert_tenant(
         "acme",
         EmailDomainPolicy {
@@ -1226,5 +1226,138 @@ async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scim_and_idp_directory_share_single_idp_directory_and_oidc_authority() -> Result<()> {
+    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x44u8; 32]));
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
+    svc.bootstrap_auto_unseal()?;
+
+    // 1. Enable SCIM on the shared Authority and provision a user via /scim/v2/Users.
+    let scim_bearer = "scim_unified_directory_test_token_123456";
+    svc.authority
+        .reload_external_auth(auth::ExternalAuthState {
+            oidc: None,
+            saml: None,
+            scim: auth::ScimConfig {
+                enabled: true,
+                static_bearer_token: Some(zeroize::Zeroizing::new(scim_bearer.to_owned())),
+                ..auth::ScimConfig::new()
+            },
+        })
+        .await?;
+
+    let srv = svc
+        .authority
+        .clone()
+        .serve("127.0.0.1:0".parse().expect("addr"))
+        .await?;
+    let http = transport::http_client::HttpClient::new(Default::default()).expect("http");
+    let create_req = transport::http_client::HttpRequest::post(format!(
+        "http://{}/scim/v2/Users",
+        srv.local_addr()
+    ))
+    .header("authorization", &format!("Bearer {scim_bearer}"))
+    .expect("hdr")
+    .header("content-type", "application/scim+json")
+    .expect("hdr")
+    .body(
+        serde_json::to_vec(&json!({
+            "externalId": "ext-scim-alice",
+            "userName": "scim-alice",
+            "displayName": "SCIM Alice",
+            "active": true,
+            "emails": [{"value": "scim-alice@acme.test", "primary": true}]
+        }))
+        .expect("json"),
+    );
+    let resp = http.send(create_req).await.expect("send");
+    assert_eq!(resp.status, 201);
+    let created: Value = resp.json().expect("json");
+    let scim_uid = created["id"].as_str().expect("id").to_owned();
+
+    // 2. Immediately visible in gamja-id DirectoryService (single `_gamja.idp.directory` table!).
+    let idp_user = svc
+        .dir
+        .get_user("root", &scim_uid)?
+        .expect("SCIM user must live in _gamja.idp.directory");
+    assert_eq!(idp_user.status, crate::idp::UserStatus::Active);
+    assert_eq!(idp_user.email, "scim-alice@acme.test");
+    assert_eq!(idp_user.user_name.as_deref(), Some("scim-alice"));
+    let by_email = svc
+        .dir
+        .find_user_by_email("root", "scim-alice@ACME.TEST")?
+        .expect("gsi_email lookup must find SCIM user");
+    assert_eq!(by_email.user_id, scim_uid);
+
+    // 3. Deactivating via SCIM PATCH immediately suspends the IdP UserRecord.
+    let patch_req = transport::http_client::HttpRequest::new(
+        http::Method::PATCH,
+        format!("http://{}/scim/v2/Users/{scim_uid}", srv.local_addr()),
+    )
+    .header("authorization", &format!("Bearer {scim_bearer}"))
+    .expect("hdr")
+    .header("content-type", "application/scim+json")
+    .expect("hdr")
+    .body(
+        serde_json::to_vec(&json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}]
+        }))
+        .expect("json"),
+    );
+    let patch_resp = http.send(patch_req).await.expect("send");
+    assert_eq!(patch_resp.status, 200);
+    let suspended = svc.dir.get_user("root", &scim_uid)?.expect("user");
+    assert_eq!(suspended.status, crate::idp::UserStatus::Suspended);
+
+    // 4. Reverse direction: a user created via gamja-id DirectoryService is visible to SCIM GET /scim/v2/Users.
+    svc.dir.create_user(&CreateUserReq {
+        tenant: "root".to_owned(),
+        user_id: "idp-carol".to_owned(),
+        email: "carol@acme.test".to_owned(),
+        password: Some("StrongPass!1234".to_owned()),
+        email_verified: true,
+        principal_tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+    })?;
+    let list_req = transport::http_client::HttpRequest::get(format!(
+        "http://{}/scim/v2/Users",
+        srv.local_addr()
+    ))
+    .header("authorization", &format!("Bearer {scim_bearer}"))
+    .expect("hdr");
+    let list_resp = http.send(list_req).await.expect("send");
+    assert_eq!(list_resp.status, 200);
+    let listed: Value = list_resp.json().expect("json");
+    let resources = listed["Resources"].as_array().expect("Resources array");
+    assert!(
+        resources
+            .iter()
+            .any(|u| u["id"] == "idp-carol" && u["active"] == true),
+        "IdP-created user must be visible via unified SCIM directory: {listed}"
+    );
+    srv.shutdown().await?;
+
+    // 5. Workload OIDC issuer saved via Authority::replace_workload_oidc_issuers lives in `_gamja.idp.oidc`.
+    let saved_issuers = svc
+        .authority
+        .replace_workload_oidc_issuers(vec![contracts::ops::WorkloadOidcIssuerConfig {
+            name: "k8s-prod".into(),
+            issuer_url: "https://kubernetes.default.svc.cluster.local".into(),
+            audiences: vec!["gamja-sts".into()],
+            allowed_algorithms: vec!["RS256".into()],
+            jwks_uri_override: None,
+            enabled: true,
+        }])
+        .await?;
+    assert_eq!(saved_issuers.len(), 1);
+    let raw_oidc_rows =
+        svc.store
+            .query_pk(svc.store.ids.idp_oidc, "WORKLOAD_OIDC", None, true, 32)?;
+    assert_eq!(raw_oidc_rows.len(), 1);
     Ok(())
 }

@@ -4,11 +4,13 @@ mod cache;
 mod directory;
 mod groups;
 mod http;
+mod idp_store;
 mod types;
 mod users;
 
 pub(crate) use cache::ScimDirectoryCache;
 pub(crate) use directory::matches_scim_user;
+pub(crate) use idp_store::IdpDirectoryStore;
 pub use types::{
     DirectorySnapshot, ScimConfig, ScimEnrichment, ScimGroupMember, ScimGroupRecord,
     ScimTokenIssued, ScimTokenSummary, ScimUserRecord, ScimUserSummary,
@@ -21,9 +23,6 @@ use http_body_util::Full;
 use hyper::Response;
 use model::{Error, Result};
 
-pub(super) const SCIM_USERS: &str = "auth/v1/scim/user/";
-pub(super) const SCIM_GROUPS: &str = "auth/v1/scim/group/";
-pub(super) const SCIM_TOKENS: &str = "auth/v1/scim/token/";
 pub(super) const SCIM_SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 pub(super) const SCIM_SCHEMA_GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 pub(super) const SCIM_SCHEMA_LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";

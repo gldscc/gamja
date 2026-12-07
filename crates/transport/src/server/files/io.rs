@@ -73,6 +73,10 @@ pub(in crate::server) async fn read(
     lease: Option<Box<dyn Send + Sync>>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match crate::server::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     let permit = match work::admit_class(state, Class::Nfs, 4 * wire::FRAME_BYTES).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
@@ -109,15 +113,17 @@ pub(in crate::server) async fn read(
         .saturating_add(wire::MAX_ERROR as u64 + 64)
         .min(u64::MAX - 64);
     work::stream_bounded(permit, max_stream_bytes, move |output| {
-        let _lease = lease;
-        let mut writer = FilesReadStreamWriter::new(output);
-        match port.read_stream(req.inode, req.version, req.offset, req.length, &mut writer) {
-            Ok(_) => {
-                writer.finish_ok()?;
-                Ok(())
+        contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+            let _lease = lease;
+            let mut writer = FilesReadStreamWriter::new(output);
+            match port.read_stream(req.inode, req.version, req.offset, req.length, &mut writer) {
+                Ok(_) => {
+                    writer.finish_ok()?;
+                    Ok(())
+                }
+                Err(files_err) => writer.finish_error(files_err),
             }
-            Err(files_err) => writer.finish_error(files_err),
-        }
+        })
     })
 }
 
@@ -127,6 +133,10 @@ pub(in crate::server) async fn write(
     lease: Option<Box<dyn Send + Sync>>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match crate::server::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     let max_stream = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
     work::upload_class(
@@ -135,8 +145,10 @@ pub(in crate::server) async fn write(
         Class::Nfs,
         4 + files_wire::MAX_WRITE_HEADER_BYTES,
         move |input| {
-            let _lease = lease;
-            handle_files_write(port.as_ref(), input, max_stream, memory_reserve.as_deref())
+            contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+                let _lease = lease;
+                handle_files_write(port.as_ref(), input, max_stream, memory_reserve.as_deref())
+            })
         },
     )
     .await

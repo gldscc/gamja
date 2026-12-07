@@ -2,7 +2,7 @@
 
 use crate::{
     Authority,
-    oidc::{OidcConfig, WorkloadOidcConfig, algorithm_name},
+    oidc::{OidcConfig, algorithm_name},
     saml::{SamlConfig, SamlCore, xml},
     scim::ScimConfig,
 };
@@ -20,7 +20,6 @@ pub struct ExternalAuthState {
     pub oidc: Option<OidcConfig>,
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
-    pub workload_oidc: Vec<WorkloadOidcConfig>,
 }
 
 /// Exhaustively projected, secret-redacted view of [`OidcConfig`].
@@ -35,20 +34,6 @@ pub struct RedactedOidcSnapshot {
     pub approved_endpoint_origins: Vec<String>,
     pub cache_ttl_secs: u64,
     pub refresh_cooldown_secs: u64,
-}
-
-/// Exhaustively projected, secret-redacted view of [`WorkloadOidcConfig`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct RedactedWorkloadOidcSnapshot {
-    pub name: String,
-    pub issuer: String,
-    pub audiences: Vec<String>,
-    pub allowed_algorithms: Vec<String>,
-    pub jwks_uri_override: Option<String>,
-    pub approved_endpoint_origins: Vec<String>,
-    pub cache_ttl_secs: u64,
-    pub refresh_cooldown_secs: u64,
-    pub enabled: bool,
 }
 
 /// Exhaustively projected, secret-redacted view of [`SamlConfig`].
@@ -75,7 +60,6 @@ pub struct RedactedSnapshot {
     pub oidc: Option<RedactedOidcSnapshot>,
     pub saml: Option<RedactedSamlSnapshot>,
     pub scim: RedactedScimSnapshot,
-    pub workload_oidc: Vec<RedactedWorkloadOidcSnapshot>,
 }
 
 fn redact_oidc(cfg: &OidcConfig) -> RedactedOidcSnapshot {
@@ -155,55 +139,20 @@ fn redact_scim(cfg: &ScimConfig) -> RedactedScimSnapshot {
     }
 }
 
-fn redact_workload_oidc(cfg: &WorkloadOidcConfig) -> RedactedWorkloadOidcSnapshot {
-    let WorkloadOidcConfig {
-        name,
-        issuer,
-        audiences,
-        allowed_algorithms,
-        jwks_uri_override,
-        approved_endpoint_origins,
-        cache_ttl,
-        refresh_cooldown,
-        enabled,
-    } = cfg;
-    RedactedWorkloadOidcSnapshot {
-        name: name.clone(),
-        issuer: issuer.clone(),
-        audiences: audiences.clone(),
-        allowed_algorithms: allowed_algorithms
-            .iter()
-            .filter_map(|alg| algorithm_name(*alg).map(str::to_owned))
-            .collect(),
-        jwks_uri_override: jwks_uri_override.clone(),
-        approved_endpoint_origins: approved_endpoint_origins.clone(),
-        cache_ttl_secs: cache_ttl.as_secs(),
-        refresh_cooldown_secs: refresh_cooldown.as_secs(),
-        enabled: *enabled,
-    }
-}
-
 impl ExternalAuthState {
     /// Produce an exhaustive secret-redacted projection without exposing raw secret fields.
     pub fn redacted_snapshot(&self) -> RedactedSnapshot {
-        let Self {
-            oidc,
-            saml,
-            scim,
-            workload_oidc,
-        } = self;
+        let Self { oidc, saml, scim } = self;
         RedactedSnapshot {
             oidc: oidc.as_ref().map(redact_oidc),
             saml: saml.as_ref().map(redact_saml),
             scim: redact_scim(scim),
-            workload_oidc: workload_oidc.iter().map(redact_workload_oidc).collect(),
         }
     }
     pub fn validate(&self, allow_insecure_loopback: bool) -> Result<()> {
         if let Some(oidc) = &self.oidc {
             oidc.validate(allow_insecure_loopback)?;
         }
-        WorkloadOidcConfig::validate_workload_list(&self.workload_oidc, allow_insecure_loopback)?;
         if let Some(saml) = &self.saml {
             saml.validate(allow_insecure_loopback)?;
         }
@@ -481,17 +430,10 @@ mod tests {
             clock_skew_secs: 90,
         };
 
-        let workload = WorkloadOidcConfig::new(
-            "k8s-prod",
-            "https://k8s.example.test",
-            vec!["sts.example.test".into()],
-        );
-
         let state = ExternalAuthState {
             oidc: Some(oidc),
             saml: Some(saml),
             scim,
-            workload_oidc: vec![workload],
         };
 
         let snap = state.redacted_snapshot();
@@ -512,8 +454,6 @@ mod tests {
         let saml_snap = snap.saml.as_ref().expect("saml snapshot present");
         assert!(saml_snap.idp_certificate_configured);
         assert_eq!(saml_snap.clock_skew_secs, 90);
-        assert_eq!(snap.workload_oidc.len(), 1);
-        assert_eq!(snap.workload_oidc[0].name, "k8s-prod");
         Ok(())
     }
 }

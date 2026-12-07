@@ -86,8 +86,11 @@ pub struct PasskeyCredential {
 pub struct UserRecord {
     pub tenant: String,
     pub user_id: String,
+    #[serde(default)]
     pub email: String,
+    #[serde(default)]
     pub email_verified: bool,
+    #[serde(default)]
     pub email_verified_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_email: Option<String>,
@@ -102,8 +105,20 @@ pub struct UserRecord {
     #[serde(default)]
     pub transitive_tag_keys: Vec<String>,
     pub status: UserStatus,
+    #[serde(default)]
     pub created_at_ms: u64,
+    #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scim_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scim_roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +127,14 @@ pub struct GroupRecord {
     pub group_name: String,
     #[serde(default)]
     pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

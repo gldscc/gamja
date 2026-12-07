@@ -1,12 +1,14 @@
 use crate::{
-    api::{GuardedMutation, error_response, run_guarded_op},
+    api::{GuardedMutation, error_response, ok_json, propose_error_response, run_guarded_op},
     consensus::ConsensusEngine,
     store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
+    svc::shield::ShieldService,
 };
 use contracts::{
     SecretString,
-    events::{HookUpsertRequest, OutboxEventRecord, mask_secret},
+    events::{CloudEvent, HookUpsertRequest, OutboxEventRecord, mask_secret},
     ops::{ExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule, TenantQuota},
+    security_shield::{QuarantineTarget, RANSOMWARE_EVENT, RansomwareAlertPayload},
 };
 use pki::PeerPrincipal;
 use serde::Deserialize;
@@ -90,6 +92,61 @@ fn format_sse_stream_iter<'a>(
         out.push_str(": keepalive\n\n");
     }
     out.into_bytes()
+}
+
+pub(super) fn handle_ingest_outbox_event(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    event: CloudEvent,
+) -> ControllerHttpResponse {
+    if let Err(err) = event.validate() {
+        return error_response(err);
+    }
+    let now_ms = model::time::now_ms();
+    let event_id = event.id.clone();
+    let outcome = match consensus.propose(ControllerCommand::RecordOutboxEvent {
+        event: Box::new(event.clone()),
+        created_at_ms: now_ms,
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => return propose_error_response(err),
+    };
+    if let Err(err) = outcome.into_result() {
+        return error_response(err);
+    }
+    if event.event_type == RANSOMWARE_EVENT {
+        let policy = consensus.store().shield_policy();
+        if policy.auto_quarantine_principal
+            && let Ok(payload) = RansomwareAlertPayload::from_cloud_event(&event)
+            && !payload.principal_id.is_empty()
+            && payload.principal_id != "agent:data-plane"
+            && !policy.is_exempt(&payload.principal_id, &payload.bucket)
+        {
+            let shield_svc = ShieldService::new(consensus, peer.node_id.clone(), peer.role);
+            let _ = shield_svc.quarantine_principal(&transport::QuarantineRequest {
+                target: QuarantineTarget {
+                    principal_id: payload.principal_id,
+                    reason: format!(
+                        "auto-quarantined on ransomware alert (bucket={}, burst_ops={})",
+                        payload.bucket, payload.burst_ops
+                    ),
+                    worm_lock_id: None,
+                },
+                incident_id: Some(event_id.clone()),
+                quarantined_by: Some("gamja-shield".to_owned()),
+            });
+        }
+    }
+    let record = consensus
+        .store()
+        .find_outbox_event_by_id(&event_id)
+        .map(|arc| (*arc).clone())
+        .unwrap_or(OutboxEventRecord {
+            seq: 0,
+            event,
+            created_at_ms: now_ms,
+        });
+    ok_json(&record)
 }
 
 pub(super) fn handle_upsert_hook(

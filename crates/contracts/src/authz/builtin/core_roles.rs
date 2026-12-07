@@ -199,6 +199,7 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/*",
         "arn:gamja:platform-table:::service/s3/*",
         "arn:gamja:platform-table:::service/autorag/*"
       ]

@@ -1,10 +1,8 @@
 #![allow(clippy::unwrap_used)]
 mod common;
-use auth::{
-    Authority, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
-    parse_saml_idp_metadata_xml,
-};
+use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
 use common::{loopback_cfg, mem_tables, secret};
+use contracts::ops::WorkloadOidcIssuerConfig;
 use model::Result;
 
 #[tokio::test]
@@ -18,6 +16,7 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
         authority.active_external_auth().oidc.is_none()
             && authority.active_external_auth().saml.is_none()
             && !authority.active_external_auth().scim.enabled
+            && authority.list_workload_oidc_issuers().await?.is_empty()
     );
 
     let saml_xml = r#"<?xml version="1.0"?>
@@ -36,12 +35,14 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
         ("https://idp.example.com/saml", "http://127.0.0.1:9443/sso")
     );
 
-    let mut wl = WorkloadOidcConfig::new(
-        "k8s-dev",
-        "http://127.0.0.1:9445",
-        vec!["sts.gamja.internal".into()],
-    );
-    wl.jwks_uri_override = Some("http://127.0.0.1:9445/openid/v1/jwks".into());
+    let wl = WorkloadOidcIssuerConfig {
+        name: "k8s-dev".into(),
+        issuer_url: "http://127.0.0.1:9445".into(),
+        audiences: vec!["sts.gamja.internal".into()],
+        allowed_algorithms: Vec::new(),
+        jwks_uri_override: Some("http://127.0.0.1:9445/openid/v1/jwks".into()),
+        enabled: true,
+    };
     let mut oidc = OidcConfig::new("http://127.0.0.1:9444", "gamja-console");
     oidc.client_secret = Some(secret("secret-val-12345"));
     authority
@@ -53,8 +54,10 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
                 static_bearer_token: Some(secret("scim_live_token_abc")),
                 ..ScimConfig::new()
             },
-            workload_oidc: vec![wl],
         })
+        .await?;
+    let saved_wl = authority
+        .replace_workload_oidc_issuers(vec![wl.clone()])
         .await?;
 
     let active = authority.active_external_auth();
@@ -62,23 +65,20 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
         active.oidc.is_some()
             && active.saml.is_some()
             && active.scim.enabled
-            && active.workload_oidc.len() == 1
-            && active.workload_oidc[0].name == "k8s-dev"
+            && saved_wl.len() == 1
+            && saved_wl[0].name == "k8s-dev"
     );
 
-    // Invalid reloads fail closed without clobbering active state.
-    let mut dup = active.workload_oidc[0].clone();
+    // Invalid workload issuer replacement fails closed without clobbering _gamja.idp.oidc.
+    let mut dup = wl.clone();
     dup.name = "K8S-DEV".into();
     assert!(
         authority
-            .reload_external_auth(ExternalAuthState {
-                workload_oidc: vec![active.workload_oidc[0].clone(), dup],
-                ..(*active).clone()
-            })
+            .replace_workload_oidc_issuers(vec![wl, dup])
             .await
             .is_err()
     );
-    assert_eq!(authority.active_external_auth().workload_oidc.len(), 1);
+    assert_eq!(authority.list_workload_oidc_issuers().await?.len(), 1);
 
     let disc = authority.test_oidc_discovery("not a url").await;
     assert!(!disc.ok && disc.error.is_some());

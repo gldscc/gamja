@@ -9,7 +9,10 @@ use super::super::storage_error;
 use crate::{
     Gateway,
     authentication::{authorize, evaluate_batch_permissions},
-    server::{State, capture_request_scope, with_request_scope_sync},
+    server::{
+        State, capture_request_principal, capture_request_scope, with_request_principal_sync,
+        with_request_scope_sync,
+    },
 };
 use model::{
     DatasetId, Error, ObjectCondition,
@@ -203,10 +206,13 @@ fn execute_targets(
             .collect());
     }
     let scope = capture_request_scope();
+    let principal = capture_request_principal();
     global_fanout_pool()
         .map(targets, move |(idx, target)| {
             let outcome = with_request_scope_sync(scope.clone(), || {
-                with_class(Class::S3, || delete_single_key(&state, dataset, target))
+                with_request_principal_sync(principal.as_deref(), || {
+                    with_class(Class::S3, || delete_single_key(&state, dataset, target))
+                })
             });
             (idx, outcome)
         })

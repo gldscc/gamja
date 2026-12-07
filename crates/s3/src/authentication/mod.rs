@@ -150,6 +150,7 @@ impl S3Access for Access {
             identity.bucket = dataset.map(|_| bucket.to_owned());
             identity.dataset = dataset;
         }
+        crate::server::set_request_principal(&identity.principal);
         context.extensions_mut().insert(identity);
         Ok(())
     }
