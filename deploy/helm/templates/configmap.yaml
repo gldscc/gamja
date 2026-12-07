@@ -36,7 +36,6 @@ data:
     {{- end }}
 
     [storage]
-    coordinated_io = {{ .Values.agent.storageSettings.coordinatedIo }}
     journal_wait_ms = {{ int64 .Values.agent.storageSettings.journalWaitMs }}
 
     {{- if eq .Values.connection.mode "cluster" }}

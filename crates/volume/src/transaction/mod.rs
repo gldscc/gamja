@@ -14,6 +14,7 @@ mod overlay_wal;
 #[forbid(unsafe_code)]
 mod overlay_wal_ring;
 mod pins;
+mod profile;
 mod queue;
 mod read;
 mod reclaim;
@@ -32,6 +33,7 @@ pub use pins::{
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_SNAPSHOT_PIN_TTL, HIGH_PRESSURE_DISK_USAGE_PCT,
     SnapshotPinPolicy,
 };
+pub use profile::{DeviceQueueLimits, StoreRuntimeProfile};
 pub use queue::{CommitClassStats, CommitQueueStats};
 pub use read::{Scan, Snapshot, Value};
 pub use store::{Activity, MemoryTelemetry, Store};

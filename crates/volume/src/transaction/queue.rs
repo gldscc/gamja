@@ -1,10 +1,10 @@
 //! Commit admission without changing the Store's single durable writer.
 pub(super) mod probe;
 
-use super::{Store, fenced};
+use super::Store;
 use crate::{Error, Result, budget};
 use model::io::Class;
-use std::{collections::LinkedList, mem::size_of, time::Duration};
+use std::{collections::LinkedList, time::Duration};
 
 const CLASSES: usize = Class::ALL.len();
 
@@ -42,7 +42,7 @@ pub(super) struct CommitQueue {
     next_ticket: u64,
     next_lane: usize,
     peak_waiting: usize,
-    _memory: budget::MemoryLease,
+    _memory: Option<budget::MemoryLease>,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +58,18 @@ impl CommitQueue {
             next_ticket: 0,
             next_lane: 0,
             peak_waiting: 0,
-            _memory: memory,
+            _memory: Some(memory),
+        }
+    }
+
+    /// Construct an unconditional per-`Store` fair commit queue owned inside `Admission`.
+    pub(super) fn new_unleased() -> Self {
+        Self {
+            lanes: Default::default(),
+            next_ticket: 0,
+            next_lane: 0,
+            peak_waiting: 0,
+            _memory: None,
         }
     }
 
@@ -165,40 +176,11 @@ impl CommitQueue {
 }
 
 impl Store {
-    /// Enable fair writer admission before accepting traffic. The queue uses the Store's
-    /// existing waiter count, descriptor allowance and single durable writer.
-    pub fn enable_commit_queue(&self) -> Result<()> {
-        let mut admission = self.inner.lock_admission()?;
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".into()));
-        }
-        if admission.queue.is_some() {
-            return Ok(());
-        }
-        if admission.writers != 0 || admission.waiters != 0 {
-            return Err(Error::Conflict("writer admission is in use".into()));
-        }
-        let memory = self
-            .inner
-            .budget
-            .reserve(size_of::<CommitQueue>(), budget::Class::General)?;
-        admission.queue = Some(Box::new(CommitQueue::new(memory)));
-        Ok(())
-    }
-
+    /// Snapshot cumulative fair writer commit-queue statistics (unconditionally active on every `Store`).
     pub fn commit_queue_stats(&self) -> CommitQueueStats {
         let Ok(admission) = self.inner.lock_admission() else {
             return CommitQueueStats::default();
         };
-        match &admission.queue {
-            Some(queue) => queue.snapshot(admission.waiters),
-            None => CommitQueueStats {
-                waiting: admission.waiters,
-                ..CommitQueueStats::default()
-            },
-        }
+        admission.queue.snapshot(admission.waiters)
     }
 }

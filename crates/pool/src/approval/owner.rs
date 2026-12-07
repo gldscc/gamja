@@ -35,6 +35,20 @@ impl Owner {
         Self::open_bound_store_with_fabric(store, approval_dir, fabric)
     }
 
+    /// Open a bound Pool for live serving with an explicit [`volume::StoreRuntimeProfile`]
+    /// applied uniformly before serving traffic (`DeviceQueue`, `CommitQueue`, Zero-Knob budget,
+    /// and shared `NodeJournalAdmission`).
+    pub fn open_for_serving_with_profile(
+        paths: &[PathBuf],
+        approval_dir: Option<&Path>,
+        limits: Limits,
+        fabric: Option<Arc<replication::slab::SlabFabric>>,
+        profile: &volume::StoreRuntimeProfile,
+    ) -> Result<Self> {
+        let store = Pool::open_store_with_profile(Group::open(paths)?, limits, profile)?;
+        Self::open_bound_store_with_fabric(store, approval_dir, fabric)
+    }
+
     pub fn open_bound_store_with_fabric(
         store: Arc<Store>,
         approval_dir: Option<&Path>,

@@ -5406,3 +5406,234 @@ fn wave14a_owner_repl_container_guards() {
         0
     );
 }
+
+const WAVE15A_FORBIDDEN_QOS_IDENTS: &[&str] =
+    &["coordinated_io", "COORDINATED_IO", "enable_commit_queue"];
+const WAVE15A_FORBIDDEN_CTRL_CATCHUP_IDENTS: &[&str] = &[
+    "compact_and_rewrite",
+    "rewrite_file",
+    "replay_log_file",
+    "MAX_CATCHUP_LOG_FILE_BYTES",
+];
+const WAVE15A_FORBIDDEN_CTRL_ELECTION_IDENTS: &[&str] = &["random_duration_ms"];
+
+fn scan_wave15a_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for &forbidden in WAVE15A_FORBIDDEN_QOS_IDENTS {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 15A dual-backend QoS toggle `{forbidden}` (use unconditional `volume::StoreRuntimeProfile`)"
+                ));
+            }
+        }
+        if rel.starts_with(CONTROLLER_SRC_PREFIX) {
+            if trimmed.contains("struct CatchupLog") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden duplicate monolithic `struct CatchupLog` in controller (use canonical `replication::CatchupLog`)"
+                ));
+            }
+            for &forbidden in WAVE15A_FORBIDDEN_CTRL_CATCHUP_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden monolithic controller CatchupLog helper `{forbidden}` (use `replication::CatchupLog`)"
+                    ));
+                }
+            }
+        }
+        if rel.starts_with("apps/controller/src/consensus/") {
+            for &forbidden in WAVE15A_FORBIDDEN_CTRL_ELECTION_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden duplicate controller election timer `{forbidden}` (use `replication::random_election_timeout`)"
+                    ));
+                }
+            }
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("(req.last_term,req.last_order)>=")
+                || compact.contains("(request.last_term,request.last_order)>=")
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden duplicate Raft log-up-to-date vote comparison in controller (use `replication::evaluate_vote_request`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave15a_deploy_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("coordinated_io") || lower.contains("coordinatedio") {
+            violations.push(format!(
+                "{rel}:{}: forbidden purged `coordinated_io` / `coordinatedIo` toggle in deploy manifest",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
+fn collect_deploy_text_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_deploy_text_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "yaml" | "yml" | "json" | "toml" | "tpl" | "sh"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn wave15a_volume_qos_consensus_guards() {
+    let root = workspace_root();
+
+    // Positive SSOT presence checks.
+    assert!(
+        root.join("crates/volume/src/transaction/profile.rs")
+            .exists(),
+        "expected canonical `crates/volume/src/transaction/profile.rs` (`StoreRuntimeProfile`)"
+    );
+    assert!(
+        !root.join("apps/controller/src/store/catchup.rs").exists(),
+        "monolithic `apps/controller/src/store/catchup.rs` must remain physically deleted"
+    );
+    let provision_src = model::fs::read_text(
+        &root.join("crates/pool/src/microstore/provision.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("provision.rs must be readable");
+    assert!(
+        provision_src.contains("open_for_serving_with_profile")
+            && provision_src.contains("runtime_profile"),
+        "crates/pool/src/microstore/provision.rs must open every MicroStoreShard with `StoreRuntimeProfile`"
+    );
+    let ctrl_store_src = model::fs::read_text(
+        &root.join("apps/controller/src/store/mod.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller store/mod.rs must be readable");
+    assert!(
+        ctrl_store_src.contains("::replication::CatchupLog"),
+        "apps/controller/src/store/mod.rs must use canonical `replication::CatchupLog`"
+    );
+    let ctrl_rpc_src = model::fs::read_text(
+        &root.join("apps/controller/src/consensus/rpc.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller consensus/rpc.rs must be readable");
+    assert!(
+        ctrl_rpc_src.contains("evaluate_vote_request"),
+        "apps/controller/src/consensus/rpc.rs must delegate vote evaluation to `replication::evaluate_vote_request`"
+    );
+    let ctrl_election_src = model::fs::read_text(
+        &root.join("apps/controller/src/consensus/election.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller consensus/election.rs must be readable");
+    assert!(
+        ctrl_election_src.contains("VoteTally"),
+        "apps/controller/src/consensus/election.rs must use canonical `replication::VoteTally`"
+    );
+
+    // Scan all production Rust files across crates/ and apps/.
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15a_rust_source(rel, &content));
+    }
+
+    // Scan all deploy/ manifests, schemas, and templates.
+    let mut deploy_files = Vec::new();
+    collect_deploy_text_files(&root.join("deploy"), &mut deploy_files);
+    deploy_files.sort();
+    assert!(
+        !deploy_files.is_empty(),
+        "expected deploy files under `deploy/`"
+    );
+    for path in &deploy_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15a_deploy_text(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 15A Volume QoS & Consensus SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Synthetic self-check: catches regressions in prod Rust & deploy files while ignoring comments/tests.
+    let bad_rust = r#"
+        // coordinated_io and enable_commit_queue in comments must be ignored.
+        pub struct Settings {
+            pub coordinated_io: bool,
+        }
+        fn bad(store: &Store) {
+            let _ = "coordinated_io";
+            let _ = store.enable_commit_queue();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let coordinated_io = false;
+                let _ = coordinated_io;
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15a_rust_source("apps/agent/src/config/settings/mod.rs", bad_rust).len(),
+        2
+    );
+
+    let bad_ctrl = r#"
+        // struct CatchupLog and compact_and_rewrite ignored in comments.
+        struct CatchupLog;
+        fn compact_and_rewrite() {}
+        fn rewrite_file() {}
+        fn replay_log_file() {}
+        fn random_duration_ms() {}
+        fn vote(req: VoteRequest) {
+            let _ = (req.last_term, req.last_order) >= (my_term, my_order);
+        }
+    "#;
+    assert_eq!(
+        scan_wave15a_rust_source("apps/controller/src/consensus/rpc.rs", bad_ctrl).len(),
+        6
+    );
+
+    let bad_deploy = "storageSettings:\n  coordinatedIo: false\n  coordinated_io = true\n";
+    assert_eq!(
+        scan_wave15a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        2
+    );
+}

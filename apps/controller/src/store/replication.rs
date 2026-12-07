@@ -8,21 +8,52 @@ use contracts::replication::{
     ReplicateReply, ReplicatedBatch, ReplicatedEntry,
 };
 use model::{ChunkId, Error, Result};
+use replication::CatchupLog;
+
+pub(super) fn log_last_cursor(
+    log: &CatchupLog,
+    fallback_order: u64,
+    fallback_term: u64,
+) -> (u64, AuthorityTerm) {
+    log.last_cursor()
+        .unwrap_or((fallback_order, AuthorityTerm(fallback_term)))
+}
+
+fn log_term_at(
+    log: &CatchupLog,
+    order: u64,
+    applied_order: u64,
+    applied_term: u64,
+) -> Option<AuthorityTerm> {
+    if order == 0 {
+        return Some(AuthorityTerm::ZERO);
+    }
+    if let Some(term) = log.term_at(order) {
+        return Some(term);
+    }
+    if order == applied_order {
+        return Some(AuthorityTerm(applied_term));
+    }
+    None
+}
 
 impl ControllerStore {
-    /// Build a new `ReplicatedBatch` at `last_log_order + 1` and durably append it to `catchup.log`.
+    /// Build a new `ReplicatedBatch` at `last_log_order + 1` and durably append it to the
+    /// segmented `replication::CatchupLog`.
     pub fn stage_leader_batch(
         &self,
         term: AuthorityTerm,
         command: &ControllerCommand,
     ) -> Result<ReplicatedBatch> {
-        let mut guard = self.lock_inner()?;
+        let guard = self.lock_inner()?;
         if term.0 < guard.meta.current_term {
             return Err(Error::Conflict("stale leader term during staging".into()));
         }
-        let (prev_order, prev_term) = guard
-            .log
-            .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
+        let (prev_order, prev_term) = log_last_cursor(
+            &guard.log,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        );
         let order = prev_order.checked_add(1).ok_or(Error::ResourceExhausted(
             "controller log order overflow".into(),
         ))?;
@@ -48,14 +79,18 @@ impl ControllerStore {
             }],
         };
         batch.validate()?;
+        #[cfg(test)]
+        if let Some(hook) = guard.stage_hook.clone() {
+            hook();
+        }
         let committed = guard.meta.committed_order;
-        guard.log.append(batch.clone(), committed)?;
+        guard.log.append_with_commit_floor(&batch, committed)?;
         self.publish_cursor_snapshot(&guard);
         Ok(batch)
     }
 
-    /// Fetch whole batches strictly after `after_order` from local `catchup.log`, bounded by
-    /// `max_entries` batches and `max_bytes` of payload (at least one batch when any exists).
+    /// Fetch whole batches strictly after `after_order` from local `replication::CatchupLog`,
+    /// bounded by `max_entries` batches and `max_bytes` of payload (at least one batch when any exists).
     pub fn fetch_batches_after(
         &self,
         after_order: u64,
@@ -63,24 +98,8 @@ impl ControllerStore {
         max_bytes: usize,
     ) -> Result<Vec<ReplicatedBatch>> {
         let guard = self.lock_inner()?;
-        let mut out = Vec::new();
-        let mut total_bytes = 0usize;
-        for (batch, _) in guard
-            .log
-            .batches
-            .range((after_order.saturating_add(1))..)
-            .map(|(_, v)| v)
-        {
-            let sz = batch.total_payload_bytes() + 256;
-            if !out.is_empty()
-                && (out.len() >= max_entries || total_bytes.saturating_add(sz) > max_bytes)
-            {
-                break;
-            }
-            out.push(batch.clone());
-            total_bytes = total_bytes.saturating_add(sz);
-        }
-        Ok(out)
+        let slice = guard.log.fetch(after_order, max_entries, max_bytes)?;
+        Ok(slice.batches)
     }
 
     /// Follower handler for `QuorumReplica::replicate_batch`:
@@ -110,14 +129,16 @@ impl ControllerStore {
             self.publish_cursor_snapshot(&guard);
         }
 
-        let (last_order, last_term) = guard
-            .log
-            .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
+        let (last_order, last_term) = log_last_cursor(
+            &guard.log,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        );
         let batch_order = batch.last_order();
 
         // Already durably present at or below committed_order? Idempotent replay check.
         if batch_order <= guard.meta.committed_order {
-            if let Some(existing) = guard.log.get(batch_order)
+            if let Some(existing) = guard.log.get_batch(batch_order)?
                 && existing.entries.first().map(|e| e.payload_hash)
                     != batch.entries.first().map(|e| e.payload_hash)
             {
@@ -141,7 +162,8 @@ impl ControllerStore {
         }
 
         // Check predecessor term match; if mismatch on uncommitted suffix, truncate uncommitted tail.
-        let prev_term_actual = guard.log.term_at(
+        let prev_term_actual = log_term_at(
+            &guard.log,
             batch.prev_order,
             guard.meta.applied_order,
             guard.meta.applied_term,
@@ -153,9 +175,11 @@ impl ControllerStore {
             let trunc_at = committed.saturating_add(1);
             guard.log.truncate_from(trunc_at, committed)?;
             self.publish_cursor_snapshot(&guard);
-            let (new_last, new_term) = guard
-                .log
-                .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
+            let (new_last, new_term) = log_last_cursor(
+                &guard.log,
+                guard.meta.applied_order,
+                guard.meta.applied_term,
+            );
             return Ok(ReplicateReply::LogGap {
                 term: AuthorityTerm(guard.meta.current_term),
                 last_durable_order: new_last,
@@ -170,23 +194,25 @@ impl ControllerStore {
         if last_order >= batch_order {
             let same = guard
                 .log
-                .get(batch_order)
+                .get_batch(batch_order)?
                 .is_some_and(|existing| existing.batch_digest() == batch.batch_digest());
             if !same {
                 let committed = guard.meta.committed_order;
                 guard.log.truncate_from(batch.first_order(), committed)?;
-                guard.log.append(batch.clone(), committed)?;
+                guard.log.append_with_commit_floor(batch, committed)?;
                 log_mutated = true;
             }
         } else {
             let committed = guard.meta.committed_order;
-            guard.log.append(batch.clone(), committed)?;
+            guard.log.append_with_commit_floor(batch, committed)?;
             log_mutated = true;
         }
 
-        let (new_last_order, _) = guard
-            .log
-            .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
+        let (new_last_order, _) = log_last_cursor(
+            &guard.log,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        );
         // Only entries through `batch_order` are verified against the leader's log; any longer
         // local tail is unverified and must not be committed on the leader's word.
         let target_commit = batch.leader_commit.min(batch_order);
@@ -213,14 +239,17 @@ impl ControllerStore {
     pub fn commit_cursor(&self) -> Result<(u64, AuthorityTerm)> {
         let guard = self.lock_inner()?;
         let committed = guard.meta.committed_order;
-        let term = guard
-            .log
-            .term_at(committed, guard.meta.applied_order, guard.meta.applied_term)
-            .ok_or_else(|| {
-                Error::Corruption(
-                    format!("controller commit point {committed} has no recorded term").into(),
-                )
-            })?;
+        let term = log_term_at(
+            &guard.log,
+            committed,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        )
+        .ok_or_else(|| {
+            Error::Corruption(
+                format!("controller commit point {committed} has no recorded term").into(),
+            )
+        })?;
         Ok((committed, term))
     }
 
@@ -228,10 +257,12 @@ impl ControllerStore {
     /// also proves the whole prefix through `order` agrees with the log that produced the cursor.
     pub fn log_matches(&self, order: u64, term: AuthorityTerm) -> Result<bool> {
         let guard = self.lock_inner()?;
-        Ok(guard
-            .log
-            .term_at(order, guard.meta.applied_order, guard.meta.applied_term)
-            == Some(term))
+        Ok(log_term_at(
+            &guard.log,
+            order,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        ) == Some(term))
     }
 
     /// Follower commit on a leader heartbeat: advance to `leader_commit` only when the local
@@ -246,7 +277,8 @@ impl ControllerStore {
         if leader_commit <= guard.meta.applied_order {
             return Ok(Vec::new());
         }
-        let local_term = guard.log.term_at(
+        let local_term = log_term_at(
+            &guard.log,
             leader_commit,
             guard.meta.applied_order,
             guard.meta.applied_term,
@@ -266,9 +298,11 @@ impl ControllerStore {
     /// Advance `committed_order` and deterministically apply all entries up to `target_commit`.
     pub fn apply_committed_up_to(&self, target_commit: u64) -> Result<Vec<(u64, ApplyOutcome)>> {
         let mut guard = self.lock_inner()?;
-        let (last_order, _) = guard
-            .log
-            .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
+        let (last_order, _) = log_last_cursor(
+            &guard.log,
+            guard.meta.applied_order,
+            guard.meta.applied_term,
+        );
         let capped = target_commit.min(last_order);
         apply_locked(
             &self.db,
@@ -279,7 +313,7 @@ impl ControllerStore {
         )
     }
 
-    /// Serve `QuorumReplica::fetch_log` from the bounded local 4 MiB catch-up log.
+    /// Serve `QuorumReplica::fetch_log` from the bounded segmented `replication::CatchupLog`.
     pub fn handle_fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
         req.validate()?;
         if req.group != self.group_id {
@@ -293,31 +327,13 @@ impl ControllerStore {
         }
         let max_entries = (req.max_entries as usize).min(MAX_FETCH_LOG_ENTRIES);
         let max_bytes = (req.max_bytes as usize).min(MAX_FETCH_LOG_BYTES);
-        let earliest = guard.log.earliest_order();
-        let mut batches = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut has_more = false;
-        for (_, (batch, _)) in guard
-            .log
-            .batches
-            .range((req.after_order.saturating_add(1))..)
-        {
-            let sz = batch.total_payload_bytes() + 256;
-            if !batches.is_empty()
-                && (batches.len() >= max_entries || total_bytes.saturating_add(sz) > max_bytes)
-            {
-                has_more = true;
-                break;
-            }
-            batches.push(batch.clone());
-            total_bytes = total_bytes.saturating_add(sz);
-        }
+        let slice = guard.log.fetch(req.after_order, max_entries, max_bytes)?;
         Ok(FetchLogReply {
             term: AuthorityTerm(guard.meta.current_term),
             leader_commit: guard.meta.committed_order,
-            earliest_retained_order: earliest,
-            batches,
-            has_more,
+            earliest_retained_order: slice.earliest_retained_order,
+            batches: slice.batches,
+            has_more: slice.has_more,
         })
     }
 }

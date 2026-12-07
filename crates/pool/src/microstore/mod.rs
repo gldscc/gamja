@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use volume::{Limits, Store, block_container::BlockSlabRegion};
+use volume::{Limits, Store, StoreRuntimeProfile, block_container::BlockSlabRegion};
 
 /// Parameters for binding Shard `0` directly to an already-open primary [`crate::approval::Owner`]
 /// alongside optional additional independent physical disks.
@@ -63,19 +63,23 @@ pub struct DiskSpec {
 }
 
 /// Configuration controlling Micro-Store provisioning per media class.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MicroStoreConfig {
     pub approval_root: Option<PathBuf>,
     pub limits: Limits,
+    pub runtime_profile: StoreRuntimeProfile,
     pub nvme_shards_per_disk: usize,
     pub ssd_shards_per_disk: usize,
 }
 
 impl Default for MicroStoreConfig {
     fn default() -> Self {
+        let limits = Limits::default();
+        let runtime_profile = StoreRuntimeProfile::from_limits(&limits);
         Self {
             approval_root: None,
-            limits: Limits::default(),
+            limits,
+            runtime_profile,
             nvme_shards_per_disk: 1,
             ssd_shards_per_disk: 1,
         }
@@ -85,6 +89,7 @@ impl Default for MicroStoreConfig {
 impl MicroStoreConfig {
     /// Validate configuration bounds.
     pub fn validate(&self) -> Result<()> {
+        self.runtime_profile.validate()?;
         if self.nvme_shards_per_disk == 0 || self.ssd_shards_per_disk == 0 {
             return Err(Error::InvalidArgument(
                 "micro-store shards per disk must be >= 1".into(),

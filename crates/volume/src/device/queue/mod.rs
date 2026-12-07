@@ -64,7 +64,15 @@ impl Store {
 
     /// Stores on the same device may partition views while sharing the original node I/O queue.
     pub fn enable_device_queue_with_limits(&self, limits: &crate::Limits) -> Result<()> {
-        let limits = IoLimits::new(limits.max_read_views, limits.max_transfer_bytes)?;
+        self.enable_device_queue_with_queue_limits(crate::DeviceQueueLimits::from_limits(limits))
+    }
+
+    /// Configure the shared backing-device QoS queue from explicit [`crate::DeviceQueueLimits`].
+    pub fn enable_device_queue_with_queue_limits(
+        &self,
+        limits: crate::DeviceQueueLimits,
+    ) -> Result<()> {
+        let limits = IoLimits::new(limits.max_inflight, limits.max_transfer_bytes)?;
         {
             let group = self
                 .inner

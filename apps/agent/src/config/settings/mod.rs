@@ -33,8 +33,6 @@ pub struct MicroStoreDiskSettings {
 #[serde(deny_unknown_fields)]
 pub struct StorageSettings {
     #[serde(default)]
-    pub coordinated_io: bool,
-    #[serde(default)]
     pub journal_wait_ms: u64,
     #[serde(default)]
     pub media_class: MediaClass,
@@ -69,7 +67,6 @@ pub struct StorageSettings {
 impl Default for StorageSettings {
     fn default() -> Self {
         Self {
-            coordinated_io: false,
             journal_wait_ms: 0,
             media_class: MediaClass::default(),
             nvme_shards_per_disk: 1,
@@ -138,10 +135,12 @@ impl StorageSettings {
         &self,
         approval_root: Option<PathBuf>,
         limits: volume::Limits,
+        runtime_profile: volume::StoreRuntimeProfile,
     ) -> pool::MicroStoreConfig {
         pool::MicroStoreConfig {
             approval_root,
             limits,
+            runtime_profile,
             nvme_shards_per_disk: self.nvme_shards_per_disk,
             ssd_shards_per_disk: self.ssd_shards_per_disk,
         }
