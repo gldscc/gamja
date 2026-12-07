@@ -1,0 +1,43 @@
+[package]
+name = "gamja-gw-rdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+auth = { path = "../../crates/auth" }
+contracts = { path = "../../crates/contracts", features = ["object", "rdb", "table", "control"] }
+gateway-kit = { path = "../../crates/gateway-kit" }
+model = { path = "../../crates/model" }
+pki = { path = "../../crates/pki" }
+streaming = { path = "../../crates/streaming", features = ["http"] }
+transport = { path = "../../crates/transport" }
+base64.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+parking_lot.workspace = true
+rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "net", "time", "signal", "sync", "macros"] }
+tokio-rustls.workspace = true
+toml.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
+gamja-agent = { path = "../agent" }
+pool = { path = "../../crates/pool" }
+tempfile.workspace = true
+volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
+
+[lints]
+workspace = true

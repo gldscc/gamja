@@ -21,6 +21,7 @@
         "gwWebdav": { "$ref": "#/definitions/image" },
         "gwTable": { "$ref": "#/definitions/image" },
         "gwSqs": { "$ref": "#/definitions/image" },
+        "gwRdb": { "$ref": "#/definitions/image" },
         "idVault": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
       }
@@ -438,6 +439,30 @@
         "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
+    "rdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "dataApiPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cluster": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxActiveRequests": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "maxBodyBytes": { "type": "integer", "minimum": 4096, "maximum": 67108864 },
+        "requestTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 598 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
+      }
+    },
     "idVault": {
       "type": "object",
       "additionalProperties": false,
@@ -497,6 +522,7 @@
         "httpNamespaceSelector": { "type": ["object", "null"] },
         "httpPodSelector": { "type": ["object", "null"] },
         "nfsCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
+        "rdbCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "metricsCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "metricsNamespaceSelector": { "type": ["object", "null"] },
         "metricsPodSelector": { "type": ["object", "null"] },
@@ -516,6 +542,7 @@
         "webdavHost": { "type": "string" },
         "tableHost": { "type": "string" },
         "sqsHost": { "type": "string" },
+        "rdbDataHost": { "type": "string" },
         "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" }
       }

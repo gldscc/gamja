@@ -134,6 +134,19 @@ impl BaseSpec {
         ],
     );
 
+    pub const RDB: Self = Self::standard(
+        "gamja-gw-rdb",
+        env::RDB_BIND,
+        [
+            "invalid GAMJA_RDB_BIND",
+            "gamja-gw-rdb config exceeds 128 KiB",
+            "gamja-gw-rdb config must be UTF-8",
+            "invalid gamja-gw-rdb TOML config",
+            "invalid gamja-gw-rdb resource limits",
+            "RDB bind and metrics_bind cannot share a port",
+        ],
+    );
+
     pub const ID_VAULT: Self = Self::standard(
         "gamja-id",
         env::ID_VAULT_BIND,

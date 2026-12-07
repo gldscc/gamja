@@ -56,6 +56,9 @@ spec:
           {{- if .Values.sqs.enabled }}
           - gw-sqs
           {{- end }}
+          {{- if .Values.rdb.enabled }}
+          - gw-rdb
+          {{- end }}
           {{- if .Values.idVault.enabled }}
           - id-vault
           {{- end }}
