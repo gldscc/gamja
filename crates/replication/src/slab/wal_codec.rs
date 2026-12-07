@@ -37,6 +37,8 @@ pub(super) const OP_RETIRE_SLAB: u8 = 8;
 pub(super) const OP_RELOCATED: u8 = 9;
 pub(super) const OP_RESTORE_LIVE: u8 = 10;
 pub(super) const OP_REGISTER_SLAB_TOTAL: u8 = 11;
+pub(super) const OP_RELEASE_IDEMPOTENT: u8 = 12;
+pub(super) const OP_RELEASE_TOKEN: u8 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalOp {
@@ -49,6 +51,8 @@ pub(super) enum WalOp {
     Relocated(ExtentPtr, ExtentPtr),
     RestoreLive(ExtentPtr, u64),
     RegisterSlabTotal(SlabId, u64),
+    ReleaseIdempotent([u8; 32], ExtentPtr),
+    ReleaseToken([u8; 32]),
 }
 
 #[cfg(test)]
@@ -150,6 +154,16 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             w.write_u8(OP_REGISTER_SLAB_TOTAL);
             w.write_u64_be(slab_id.0);
             w.write_u64_be(*total_bytes);
+            Ok(())
+        }
+        WalOp::ReleaseIdempotent(token, ptr) => {
+            w.write_u8(OP_RELEASE_IDEMPOTENT);
+            w.write_bytes(token);
+            encode_len_ptr(w, ptr)
+        }
+        WalOp::ReleaseToken(token) => {
+            w.write_u8(OP_RELEASE_TOKEN);
+            w.write_bytes(token);
             Ok(())
         }
     }
@@ -366,6 +380,12 @@ pub(super) fn decode_wal_ops(
             OP_REGISTER_SLAB_TOTAL => {
                 WalOp::RegisterSlabTotal(SlabId(r.read_u64_be()?), r.read_u64_be()?)
             }
+            OP_RELEASE_IDEMPOTENT => {
+                let token = r.read_bytes::<32>()?;
+                let ptr = read_ptr(&mut r, "wal_ptr")?;
+                WalOp::ReleaseIdempotent(token, ptr)
+            }
+            OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
             _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
         };
         ops.push(op);

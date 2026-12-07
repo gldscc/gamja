@@ -4,9 +4,9 @@
 
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
 use model::{CachePadded, Error, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -112,6 +112,7 @@ pub struct CasIndex {
     live_stored_bytes: CachePadded<AtomicU64>,
     entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
     slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
 }
 
 impl Default for CasIndex {
@@ -129,6 +130,7 @@ impl CasIndex {
             live_stored_bytes: CachePadded::new(AtomicU64::new(0)),
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
+            release_tokens: Mutex::new(HashSet::new()),
         }
     }
 

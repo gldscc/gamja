@@ -22,6 +22,16 @@ use model::{
 
 pub(super) const MIGRATION_STATE_VERSION: u16 = 1;
 pub(super) const MIGRATION_META_SUFFIX: &[u8] = b"platform_migration";
+pub(super) const MIGRATION_REL_SEQ_SUFFIX: &[u8] = b"platform_migration_seq";
+
+pub(super) fn mig_release_token(table_id: TableId, kind: MigrationKind, seq: u64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"gamja:table:mig_rel:v1:");
+    hasher.update(&table_id.get().to_be_bytes());
+    hasher.update(&[kind as u8]);
+    hasher.update(&seq.to_be_bytes());
+    *hasher.finalize().as_bytes()
+}
 
 /// Optional fault-injection and page-sizing controls (active in `#[cfg(test)]` only).
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,6 +40,8 @@ pub(crate) struct MigrationControl {
     pub(crate) stop_after_phase: Option<MigrationPhase>,
     #[cfg(test)]
     pub(crate) stop_before_drain: Option<MigrationPhase>,
+    #[cfg(test)]
+    pub(crate) stop_after_release_before_delete: bool,
     #[cfg(test)]
     pub(crate) page_row_limit: Option<usize>,
 }
@@ -62,6 +74,18 @@ impl MigrationControl {
     }
 
     #[inline]
+    pub(super) fn should_stop_after_release_before_delete(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.stop_after_release_before_delete
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[inline]
     pub(super) fn apply_row_cap(&self, default_cap: usize) -> usize {
         #[cfg(test)]
         {
@@ -80,6 +104,7 @@ pub(super) struct MigrationRun {
     pub(super) kind: MigrationKind,
     pub(super) ctx: WriteContext,
     pub(super) meta_key: Vec<u8>,
+    pub(super) rel_seq_key: Vec<u8>,
     pub(super) next_rel_seq: u64,
     pub(super) control: MigrationControl,
 }
@@ -90,12 +115,16 @@ impl MigrationRun {
         wtx: &mut write_tx::TableWriteTx,
         ptrs: &[ExtentPtr],
     ) -> Result<()> {
+        if ptrs.is_empty() {
+            return Ok(());
+        }
         for ptr in ptrs {
             let seq = self.next_rel_seq;
             self.next_rel_seq = self.next_rel_seq.saturating_add(1);
             let rk = keys::mig_release_key(self.table_id, seq)?;
             wtx.put_owned(rk, ptr.encode()?)?;
         }
+        wtx.put(&self.rel_seq_key, &self.next_rel_seq.to_be_bytes())?;
         Ok(())
     }
 }

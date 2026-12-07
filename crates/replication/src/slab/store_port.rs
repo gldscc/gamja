@@ -187,6 +187,38 @@ impl SlabPort for SlabFabric {
         Ok(())
     }
 
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        for (_, ptr) in items {
+            ptr.validate()?;
+        }
+        // Hold `release_tokens` across WAL sync + CAS decrement so concurrent replays of the
+        // same token serialize cleanly and never double-release a shared extent.
+        let mut applied = self.cas.release_tokens.lock();
+        let mut batch_seen = std::collections::HashSet::with_capacity(items.len());
+        let mut to_apply: Vec<([u8; 32], ExtentPtr)> = Vec::with_capacity(items.len());
+        for &(token, ptr) in items {
+            if !applied.contains(&token) && batch_seen.insert(token) {
+                to_apply.push((token, ptr));
+            }
+        }
+        if to_apply.is_empty() {
+            return Ok(());
+        }
+        // Persist WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
+        if let Some(wal) = &self.wal {
+            wal.record_idempotent_releases(&to_apply)?;
+        }
+        let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
+        self.cas.release_batch(&ptrs)?;
+        for (token, _) in to_apply {
+            applied.insert(token);
+        }
+        Ok(())
+    }
+
     fn compact(&self) -> Result<CompactReport> {
         self.compact_slabs_inner()
     }

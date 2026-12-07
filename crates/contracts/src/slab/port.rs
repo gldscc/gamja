@@ -90,6 +90,17 @@ pub trait SlabPort: Send + Sync {
         Ok(())
     }
 
+    /// Release logical references idempotently under caller-supplied deterministic
+    /// `(release_token, ptr)` pairs.
+    ///
+    /// Durable implementations (such as `SlabFabric`) record each `release_token` atomically
+    /// with the refcount decrement so replaying the same token after a crash or retry is a
+    /// guaranteed no-op that never double-releases a shared extent.
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        let ptrs: Vec<ExtentPtr> = items.iter().map(|(_, ptr)| *ptr).collect();
+        self.release_batch(&ptrs)
+    }
+
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
     fn compact(&self) -> Result<CompactReport>;
 
@@ -125,6 +136,9 @@ macro_rules! delegate_slab_port {
                 fn release(&self, ptr: &ExtentPtr) -> Result<()> { (**self).release(ptr) }
                 fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
                     (**self).release_batch(ptrs)
+                }
+                fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+                    (**self).release_idempotent_batch(items)
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }

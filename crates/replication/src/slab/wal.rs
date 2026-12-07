@@ -6,10 +6,10 @@
 use super::{
     cas::CasIndex,
     wal_codec::{
-        OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE, OP_RELOCATED, OP_RESTORE_LIVE,
-        OP_RETIRE_SLAB, OP_STRIPE, WAL_HEADER_BYTES, WalOp, checked_op_count, decode_wal_ops,
-        encode_commit_live, encode_frame_with, encode_len_ptr, encode_pin, encode_ptr_op,
-        encode_stripe_record,
+        OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE, OP_RELEASE_IDEMPOTENT,
+        OP_RELEASE_TOKEN, OP_RELOCATED, OP_RESTORE_LIVE, OP_RETIRE_SLAB, OP_STRIPE,
+        WAL_HEADER_BYTES, WalOp, checked_op_count, decode_wal_ops, encode_commit_live,
+        encode_frame_with, encode_len_ptr, encode_pin, encode_ptr_op, encode_stripe_record,
     },
     writer::{StripeDir, StripeRecord},
 };
@@ -255,6 +255,25 @@ impl MetaWal {
         write_and_sync(&mut st, w.as_bytes())
     }
 
+    pub(super) fn record_idempotent_releases(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 4 + items.len() * 100 + 32);
+        let mut dummy_seen = HashSet::new();
+        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
+            w.write_u32_be(checked_op_count(items.len())?);
+            for (token, ptr) in items {
+                w.write_u8(OP_RELEASE_IDEMPOTENT);
+                w.write_bytes(token);
+                encode_len_ptr(w, ptr)?;
+            }
+            Ok(())
+        })?;
+        let mut st = self.state.lock();
+        write_and_sync(&mut st, w.as_bytes())
+    }
+
     /// Atomically commit compacted stripes, CAS relocations, and slab retirement with 1 `sync_data()`.
     pub(super) fn record_compaction_commit(
         &self,
@@ -445,12 +464,15 @@ fn build_ring_snapshot(
 ) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
-    let total_ops = stripes.len() + slab_totals.len() + live_entries.len();
+    let release_tokens: Vec<[u8; 32]> = cas.release_tokens.lock().iter().copied().collect();
+    let total_ops = stripes.len() + slab_totals.len() + live_entries.len() + release_tokens.len();
     let mut new_logged_slabs = HashSet::new();
     if total_ops == 0 {
         return Ok((new_logged_slabs, None));
     }
-    let mut w = BinaryWriter::with_capacity(256 + stripes.len() * 320 + live_entries.len() * 88);
+    let mut w = BinaryWriter::with_capacity(
+        256 + stripes.len() * 320 + live_entries.len() * 88 + release_tokens.len() * 33,
+    );
     w.write_u32_be(checked_op_count(total_ops)?);
     for rec in &stripes {
         let include_loc = new_logged_slabs.insert(rec.header.slab_id);
@@ -465,6 +487,10 @@ fn build_ring_snapshot(
     for &(ptr, rc) in &live_entries {
         encode_ptr_op(&mut w, OP_RESTORE_LIVE, &ptr)?;
         w.write_u64_be(rc);
+    }
+    for tok in &release_tokens {
+        w.write_u8(OP_RELEASE_TOKEN);
+        w.write_bytes(tok);
     }
     Ok((new_logged_slabs, Some(w.into_bytes())))
 }
@@ -519,6 +545,14 @@ fn apply_wal_op(
             if cas.slab_usage(slab_id).is_none() {
                 cas.register_slab_bytes(slab_id, total_bytes);
             }
+        }
+        WalOp::ReleaseIdempotent(token, ptr) => {
+            if cas.release_tokens.lock().insert(token) {
+                let _ = cas.release(&ptr);
+            }
+        }
+        WalOp::ReleaseToken(token) => {
+            cas.release_tokens.lock().insert(token);
         }
     }
 }
@@ -610,9 +644,84 @@ mod tests {
                 WalOp::RegisterSlabTotal(SlabId(7), 1024),
                 WalOp::RestoreLive(ptr, 4),
                 WalOp::RetireSlab(SlabId(7)),
+                WalOp::ReleaseIdempotent([0xAB; 32], ptr),
+                WalOp::ReleaseToken([0xCD; 32]),
             ],
         };
         assert_codec_contract(&sample, WalFrame::encode, WalFrame::decode);
         assert_rejects_legacy_json(WalFrame::decode);
+    }
+
+    #[test]
+    fn idempotent_release_tokens_survive_wal_replay_and_prevent_double_release() {
+        use crate::slab::block_transport::BlockTransport;
+        use contracts::replication::ReplicaId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("wal-idempotent.img");
+        let replica = ReplicaId([1; 16]);
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"shared-wal-extent"),
+            slab_id: SlabId(42),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let token = *blake3::hash(b"mig-release-token-1").as_bytes();
+        let live_rc = |cas: &CasIndex| -> Option<u64> {
+            cas.snapshot_for_checkpoint()
+                .1
+                .into_iter()
+                .find(|(p, _)| p.content_id == ptr.content_id)
+                .map(|(_, rc)| rc)
+        };
+
+        // Commit shared extent with refcount=2, then record one idempotent release.
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas).unwrap();
+            cas.register_slab_bytes(ptr.slab_id, 4096);
+            cas.insert_live(ptr, None, 2).unwrap();
+            wal.record_stripes_and_commits(&[], &[(ptr, 2)], &[])
+                .unwrap();
+            wal.record_idempotent_releases(&[(token, ptr)]).unwrap();
+            cas.release_batch(&[ptr]).unwrap();
+            cas.release_tokens.lock().insert(token);
+            assert_eq!(live_rc(&cas), Some(1));
+        }
+
+        // Reopen WAL from disk: replay must restore rc=1 AND the applied token,
+        // and replaying the same token again must be a no-op (rc stays 1).
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas).unwrap();
+            assert_eq!(live_rc(&cas), Some(1));
+            assert!(cas.release_tokens.lock().contains(&token));
+
+            wal.record_idempotent_releases(&[(token, ptr)]).unwrap();
+            drop(wal);
+            drop(transport);
+
+            let transport2 = BlockTransport::new();
+            let ring2 = transport2
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx2 = StripeDir::new();
+            let cas2 = CasIndex::new();
+            let (_wal2, _) = MetaWal::open_and_replay_ring(ring2, None, &dir_idx2, &cas2).unwrap();
+            assert_eq!(live_rc(&cas2), Some(1));
+        }
     }
 }

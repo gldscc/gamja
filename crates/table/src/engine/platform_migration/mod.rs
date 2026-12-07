@@ -13,8 +13,8 @@ mod specs;
 mod tests;
 
 use self::specs::{
-    MIGRATION_META_SUFFIX, MigrationControl, MigrationPhase, MigrationRun, MigrationState,
-    detect_migration, transform_item,
+    MIGRATION_META_SUFFIX, MIGRATION_REL_SEQ_SUFFIX, MigrationControl, MigrationPhase,
+    MigrationRun, MigrationState, detect_migration, mig_release_token, transform_item,
 };
 use crate::{
     engine::{
@@ -82,12 +82,14 @@ impl TableEngine {
             {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(existing.id);
+                let rel_seq_key = keys::meta_key(existing.id, MIGRATION_REL_SEQ_SUFFIX)?;
                 let mut run = MigrationRun {
                     table_id: existing.id,
                     kind: state.kind,
                     ctx: ctx.clone(),
                     meta_key,
-                    next_rel_seq: self.next_mig_release_seq(existing.id)?,
+                    next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,
+                    rel_seq_key,
                     control,
                 };
                 self.cleanup_migration_staging(&mut run)?;
@@ -116,12 +118,14 @@ impl TableEngine {
         {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(existing.id);
+            let rel_seq_key = keys::meta_key(existing.id, MIGRATION_REL_SEQ_SUFFIX)?;
             let mut run = MigrationRun {
                 table_id: existing.id,
                 kind,
                 ctx: ctx.clone(),
                 meta_key,
-                next_rel_seq: self.next_mig_release_seq(existing.id)?,
+                next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,
+                rel_seq_key,
                 control,
             };
             self.run_platform_migration_locked(existing, &target_schema, &mut run)?;
@@ -194,35 +198,55 @@ impl TableEngine {
         (max_ops, max_bytes)
     }
 
-    fn next_mig_release_seq(&self, table_id: TableId) -> Result<u64> {
+    fn next_mig_release_seq(&self, table_id: TableId, rel_seq_key: &[u8]) -> Result<u64> {
         let rel_pfx = keys::mig_release_prefix(table_id)?;
         let snap = self.store.snapshot()?;
+        let persisted = match snap.get(rel_seq_key)? {
+            Some(bytes) if bytes.len() == 8 => model::binary::read_u64_be(&bytes)?,
+            Some(_) => {
+                return Err(Error::Corruption(
+                    "invalid platform_migration_seq length".into(),
+                ));
+            }
+            None => 1,
+        };
         let mut last_seq = 0u64;
         store_io::scan_snapshot_prefix(&snap, &rel_pfx, None, false, |k, _| {
             last_seq = keys::decode_mig_release_key(table_id, k)?;
             Ok(false)
         })?;
-        Ok(last_seq.saturating_add(1))
+        Ok(persisted.max(last_seq.saturating_add(1)))
     }
 
+    /// Drains durable `/mig_rel/` intents using replay-safe release-first reclamation:
+    /// 1. Calls `SlabPort::release_idempotent_batch` with deterministic per-intent tokens
+    ///    BEFORE deleting any KV intent or migration checkpoint (so errors or crashes before
+    ///    release leave all intents intact for retry).
+    /// 2. Deletes the drained `/mig_rel/` intents (and `meta/platform_migration` on the final
+    ///    batch) AFTER the slab release has committed (so a crash between steps replays the
+    ///    same tokens as a guaranteed no-op without double-releasing shared extents).
+    ///
+    /// Returns `Ok(true)` if stopped early by a test fault-injection hook between steps 1 and 2.
     fn drain_migration_slab_releases(
         &self,
         run: &MigrationRun,
         delete_meta_key: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let rel_pfx = keys::mig_release_prefix(run.table_id)?;
         let (max_ops, _) = self.migration_page_budget();
         let batch_cap = run.control.apply_row_cap(max_ops.saturating_sub(2).max(1));
         loop {
             let snap = self.store.snapshot()?;
-            let mut batch: Vec<(Vec<u8>, ExtentPtr)> = Vec::new();
+            let mut batch: Vec<(Vec<u8>, [u8; 32], ExtentPtr)> = Vec::new();
             let mut has_more = false;
             store_io::scan_snapshot_prefix(&snap, &rel_pfx, None, true, |k, v| {
                 if batch.len() >= batch_cap {
                     has_more = true;
                     return Ok(false);
                 }
-                batch.push((k.to_vec(), ExtentPtr::decode(v)?));
+                let seq = keys::decode_mig_release_key(run.table_id, k)?;
+                let token = mig_release_token(run.table_id, run.kind, seq);
+                batch.push((k.to_vec(), token, ExtentPtr::decode(v)?));
                 Ok(true)
             })?;
             drop(snap);
@@ -232,14 +256,25 @@ impl TableEngine {
                 break;
             }
 
+            if !batch.is_empty() {
+                let items: Vec<([u8; 32], ExtentPtr)> =
+                    batch.iter().map(|(_, tok, ptr)| (*tok, *ptr)).collect();
+                self.cold_runtime
+                    .slab_port()
+                    .release_idempotent_batch(&items)?;
+                if run.control.should_stop_after_release_before_delete() {
+                    return Ok(true);
+                }
+            }
+
             let snap = self.store.snapshot()?;
             let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-            for (k, ptr) in &batch {
+            for (k, _, _) in &batch {
                 wtx.delete(k)?;
-                wtx.schedule_slab_release(*ptr);
             }
             if is_final && delete_meta_key {
                 wtx.delete(&run.meta_key)?;
+                wtx.delete(&run.rel_seq_key)?;
             }
             let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
             pending.flush();
@@ -247,7 +282,7 @@ impl TableEngine {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Streams and deletes all keys under `prefixes` in bounded pages, atomically persisting
@@ -328,11 +363,11 @@ impl TableEngine {
                 let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
                 pending.flush();
 
-                if persisted_intents && run.control.should_stop_before_drain(phase) {
+                if persisted_intents
+                    && (run.control.should_stop_before_drain(phase)
+                        || self.drain_migration_slab_releases(run, false)?)
+                {
                     return Ok(true);
-                }
-                if persisted_intents {
-                    self.drain_migration_slab_releases(run, false)?;
                 }
                 if !has_more {
                     break;
@@ -428,14 +463,12 @@ impl TableEngine {
             pending.flush();
 
             if persisted_intents
-                && run
+                && (run
                     .control
                     .should_stop_before_drain(MigrationPhase::Staging)
+                    || self.drain_migration_slab_releases(run, false)?)
             {
                 return Ok(true);
-            }
-            if persisted_intents {
-                self.drain_migration_slab_releases(run, false)?;
             }
             if !has_more {
                 break;
@@ -561,14 +594,12 @@ impl TableEngine {
             }
 
             if persisted_intents
-                && run
+                && (run
                     .control
                     .should_stop_before_drain(MigrationPhase::Applying)
+                    || self.drain_migration_slab_releases(run, false)?)
             {
                 return Ok(true);
-            }
-            if persisted_intents {
-                self.drain_migration_slab_releases(run, false)?;
             }
             if !has_more {
                 break;
@@ -583,6 +614,7 @@ impl TableEngine {
         if self.delete_prefixes_streamed(run, MigrationPhase::Cleanup, &[mig_pfx], None)? {
             return Ok(());
         }
-        self.drain_migration_slab_releases(run, true)
+        let _ = self.drain_migration_slab_releases(run, true)?;
+        Ok(())
     }
 }

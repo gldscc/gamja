@@ -26,11 +26,11 @@ use model::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use volume::{Limits, Store, device::Group};
@@ -39,6 +39,8 @@ use volume::{Limits, Store, device::Group};
 struct TrackingSlab {
     next_id: AtomicU64,
     blobs: Mutex<HashMap<[u8; 32], (usize, bytes::Bytes)>>,
+    applied_tokens: Mutex<HashSet<[u8; 32]>>,
+    fail_next_release: AtomicBool,
 }
 
 impl TrackingSlab {
@@ -48,6 +50,21 @@ impl TrackingSlab {
 
     fn total_refcount(&self) -> usize {
         self.blobs.lock().values().map(|(rc, _)| *rc).sum()
+    }
+
+    fn pin_first_live_extent(&self) -> ExtentPtr {
+        let mut g = self.blobs.lock();
+        let (&cid, (rc, data)) = g.iter_mut().next().expect("at least one live slab blob");
+        *rc += 1;
+        ExtentPtr {
+            content_id: ContentId(cid),
+            slab_id: SlabId(1),
+            byte_offset: 0,
+            stored_len: data.len() as u32,
+            raw_len: data.len() as u32,
+            codec: Codec::Raw,
+            delta_base: None,
+        }
     }
 }
 
@@ -112,6 +129,19 @@ impl SlabPort for TrackingSlab {
                 g.remove(&ptr.content_id.0);
             } else {
                 *rc -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        if self.fail_next_release.swap(false, Ordering::AcqRel) {
+            return Err(Error::backend_message("injected slab release failure"));
+        }
+        let mut applied = self.applied_tokens.lock();
+        for &(token, ptr) in items {
+            if applied.insert(token) {
+                self.release(&ptr)?;
             }
         }
         Ok(())
@@ -487,6 +517,11 @@ fn assert_migrated_state(
             snap.get(&meta_k).unwrap().is_none(),
             "expected zero residual meta/platform_migration key for {tid:?}"
         );
+        let seq_k = keys::meta_key(tid, MIGRATION_REL_SEQ_SUFFIX).unwrap();
+        assert!(
+            snap.get(&seq_k).unwrap().is_none(),
+            "expected zero residual meta/platform_migration_seq key for {tid:?}"
+        );
     }
     // Only the 1 live >4KiB policy queue row should remain pinned in SlabPort.
     assert_eq!(slab.live_blob_count(), 1);
@@ -846,4 +881,126 @@ fn sqs_tables_migration_streams_multiple_pages_with_slab_spilled_rows() {
     }
     assert_eq!(slab.live_blob_count(), expected_spilled);
     assert_eq!(slab.total_refcount(), expected_spilled);
+}
+
+#[test]
+fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
+    // Case A: Crash AFTER `release_idempotent_batch` commits, BEFORE KV deletes `/mig_rel/`
+    // and `meta/platform_migration`, with a shared extent pinned by an external live holder.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(TrackingSlab::default());
+        let (queues_id, move_id, shared_holder_ptr) = {
+            let engine = open_disk_engine(&dir, Arc::clone(&slab));
+            let (q_id, m_id) = seed_legacy_sqs_tables(&engine);
+            let shared_ptr = slab.pin_first_live_extent();
+
+            let req = platform_table_specs();
+            let q_existing = engine
+                .get_table_schema_by_name(&TableName::parse(SQS_QUEUES_TABLE).unwrap())
+                .unwrap();
+            engine
+                .ensure_platform_table_migrated_with_control(
+                    &q_existing,
+                    &req.tables[0],
+                    MigrationControl {
+                        stop_after_release_before_delete: true,
+                        ..MigrationControl::default()
+                    },
+                )
+                .unwrap();
+
+            // Prove `/mig_rel/` intents are STILL persisted in KV even though slab release
+            // already ran for that batch.
+            let snap = engine.store.snapshot().unwrap();
+            let mut pending_rel = 0usize;
+            store_io::scan_snapshot_prefix(
+                &snap,
+                &keys::mig_release_prefix(q_id).unwrap(),
+                None,
+                true,
+                |_, _| {
+                    pending_rel += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(
+                pending_rel > 0,
+                "expected /mig_rel/ intents to remain in KV when crashing before intent delete"
+            );
+            assert!(
+                snap.get(&keys::meta_key(q_id, MIGRATION_META_SUFFIX).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "expected migration checkpoint to remain until intents are drained"
+            );
+            (q_id, m_id, shared_ptr)
+        };
+
+        // Reopen from disk and resume: replay of `release_idempotent_batch` MUST be a no-op
+        // for the already-applied token so the shared extent is neither leaked nor double-released.
+        let reopened = open_disk_engine(&dir, Arc::clone(&slab));
+        let reply = reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_eq!(reply.tables[0].table_id, queues_id);
+        assert_eq!(reply.tables[1].table_id, move_id);
+        // Live refcount must be exactly 2 (1 migrated queue + 1 external holder).
+        assert_eq!(slab.live_blob_count(), 1);
+        assert_eq!(slab.total_refcount(), 2);
+
+        // Release the external holder -> exact rc == 1, and migrated queue remains intact.
+        slab.release(&shared_holder_ptr).unwrap();
+        assert_migrated_state(&reopened, queues_id, move_id, &slab);
+    }
+
+    // Case B: Transient error from `release_idempotent_batch` leaves `/mig_rel/` and
+    // `meta/platform_migration` intact; subsequent retry completes cleanly with exact rc == 2.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(TrackingSlab::default());
+        let engine = open_disk_engine(&dir, Arc::clone(&slab));
+        let (queues_id, move_id) = seed_legacy_sqs_tables(&engine);
+        let shared_ptr = slab.pin_first_live_extent();
+
+        slab.fail_next_release.store(true, Ordering::Release);
+        assert!(
+            engine
+                .ensure_platform_tables(&platform_table_specs())
+                .is_err(),
+            "slab release error must fail migration before deleting intents"
+        );
+
+        let snap = engine.store.snapshot().unwrap();
+        let mut pending_rel = 0usize;
+        store_io::scan_snapshot_prefix(
+            &snap,
+            &keys::mig_release_prefix(queues_id).unwrap(),
+            None,
+            true,
+            |_, _| {
+                pending_rel += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(
+            pending_rel > 0,
+            "failed slab release must preserve /mig_rel/ intents for retry"
+        );
+        drop(snap);
+
+        // Retry succeeds without leaking or double-releasing the shared extent.
+        let reply = engine
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_eq!(reply.tables[0].table_id, queues_id);
+        assert_eq!(reply.tables[1].table_id, move_id);
+        assert_eq!(slab.live_blob_count(), 1);
+        assert_eq!(slab.total_refcount(), 2);
+
+        slab.release(&shared_ptr).unwrap();
+        assert_migrated_state(&engine, queues_id, move_id, &slab);
+    }
 }
