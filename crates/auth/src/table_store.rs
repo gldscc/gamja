@@ -114,11 +114,6 @@ impl AuthTableKind {
                 ("other".to_owned(), key.to_owned())
             }
             Self::Sessions => {
-                if let Some(rest) = key.strip_prefix("auth/v1/scim/")
-                    && let Some((sub, id)) = rest.split_once('/')
-                {
-                    return (format!("scim/{sub}"), id.to_owned());
-                }
                 if let Some(rest) = key.strip_prefix("auth/v1/") {
                     if let Some((seg, tail)) = rest.split_once('/') {
                         return (seg.to_owned(), tail.to_owned());
@@ -158,11 +153,6 @@ impl AuthTableKind {
                 (None, prefix.to_owned())
             }
             Self::Sessions => {
-                if let Some(rest) = prefix.strip_prefix("auth/v1/scim/")
-                    && let Some((sub, id_prefix)) = rest.split_once('/')
-                {
-                    return (Some(format!("scim/{sub}")), id_prefix.to_owned());
-                }
                 if let Some(rest) = prefix.strip_prefix("auth/v1/")
                     && let Some((seg, tail_prefix)) = rest.split_once('/')
                 {

@@ -243,6 +243,12 @@ impl Connection {
         if let Some(ds) = &self.files_dataset {
             headers.insert(contracts::headers::DATASET, ds.clone());
         }
+        if let Some(principal) = contracts::shield::current_caller_principal()
+            && contracts::shield::validate_caller_principal(&principal).is_ok()
+            && let Ok(val) = HeaderValue::from_str(&principal)
+        {
+            headers.insert(contracts::headers::PRINCIPAL, val);
+        }
         Ok(headers)
     }
 

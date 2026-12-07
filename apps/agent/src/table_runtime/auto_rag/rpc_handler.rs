@@ -15,26 +15,15 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::AutoRagRpcHandler;
 
-type ShieldEventHook = Arc<dyn Fn(CloudEvent) -> Result<()> + Send + Sync>;
-
 /// Typed `:7000` `AutoRagRpcHandler` routing `/v1/autorag/{read,event,admin}` deterministically
 /// across [`MicroStoreTableRouter`] shard [`TableRuntime`]s.
 pub struct AgentAutoRagRpc {
     table_router: Arc<MicroStoreTableRouter>,
-    shield_hook: Option<ShieldEventHook>,
 }
 
 impl AgentAutoRagRpc {
     pub fn new(table_router: Arc<MicroStoreTableRouter>) -> Self {
-        Self {
-            table_router,
-            shield_hook: None,
-        }
-    }
-
-    pub fn with_shield_hook(mut self, hook: ShieldEventHook) -> Self {
-        self.shield_hook = Some(hook);
-        self
+        Self { table_router }
     }
 
     fn shard_owning_policy(&self, policy_id: &str) -> Result<Option<Arc<TableRuntime>>> {
@@ -60,12 +49,6 @@ impl AgentAutoRagRpc {
     }
 
     fn handle_event(&self, event: CloudEvent) -> Result<()> {
-        if event.event_type == contracts::security_shield::RANSOMWARE_EVENT {
-            if let Some(hook) = &self.shield_hook {
-                hook(event)?;
-            }
-            return Ok(());
-        }
         let mut enqueued_any = false;
         for rt in self.table_router.all_shard_engines()? {
             if rt.auto_rag().list_policies_masked()?.is_empty() {

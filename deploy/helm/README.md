@@ -54,7 +54,7 @@ helm lint --strict ./deploy/controller ./deploy/helm ./deploy/helm/charts/csi
 
 Gamja supports AWS IRSA-compatible `AssumeRoleWithWebIdentity` for Kubernetes workloads via `gamja-id` (`:8084 /sts`) using `projected.sources[].serviceAccountToken` (up to 16 federated issuers alongside primary interactive SSO), as well as long-lived AWS-standard static access keys (`AKIA...` via `/auth/v1/static-keys`).
 
-Configure trusted cluster OIDC issuers in `auth.workloadOidcIssuers` (rendered into `console.toml`, `gw-s3.toml`, and `gw-table.toml` as `[[auth.workload_oidc_issuers]]`):
+Configure trusted cluster OIDC issuers in `auth.workloadOidcIssuers` (rendered into `console.toml` as `[[auth.workload_oidc_issuers]]` to seed canonical `_gamja.idp.oidc` for `gamja-id` STS):
 
 ```yaml
 auth:

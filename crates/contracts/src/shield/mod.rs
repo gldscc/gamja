@@ -6,3 +6,53 @@ pub mod types;
 
 pub use detector::*;
 pub use types::*;
+
+use model::{Error, Result};
+use std::cell::RefCell;
+
+/// Maximum byte length of a verified caller principal propagated via `x-gamja-principal`.
+pub const MAX_CALLER_PRINCIPAL_BYTES: usize = 256;
+
+std::thread_local! {
+    static CALLER_PRINCIPAL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Validate a verified caller principal string carried across mTLS `:7000` RPC boundaries.
+pub fn validate_caller_principal(principal: &str) -> Result<()> {
+    if principal.is_empty()
+        || principal.len() > MAX_CALLER_PRINCIPAL_BYTES
+        || !principal.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return Err(Error::InvalidArgument(
+            "invalid x-gamja-principal header".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind `principal_id` on the current thread for synchronous RPC/storage operations (RAII panic-safe).
+pub fn with_caller_principal<T>(principal_id: &str, f: impl FnOnce() -> T) -> T {
+    with_optional_caller_principal(Some(principal_id), f)
+}
+
+/// Bind an optional `principal_id` on the current thread (no-op when `None` and no prior slot).
+pub fn with_optional_caller_principal<T>(principal_id: Option<&str>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CALLER_PRINCIPAL.with(|slot| *slot.borrow_mut() = prev);
+        }
+    }
+    let Some(next) = principal_id.filter(|s| !s.is_empty()) else {
+        return f();
+    };
+    let prev = CALLER_PRINCIPAL.with(|slot| slot.borrow_mut().replace(next.to_owned()));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Read the active verified caller principal bound on the current thread, if any.
+pub fn current_caller_principal() -> Option<String> {
+    CALLER_PRINCIPAL.with(|slot| slot.borrow().clone())
+}

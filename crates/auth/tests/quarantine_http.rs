@@ -43,9 +43,22 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarant
 
     // Before quarantine: STS + SigV4 succeed.
     let jwt = idp.token_for("mallory", "gamja-console", &["devs"]);
+    let (identity, token_exp) = auth.verify_external_workload_token(&jwt).await?;
     let creds = auth
-        .assume_role_with_web_identity(&jwt, role_arn, "s1", 3600)
-        .await?;
+        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn,
+            session_name: "s1",
+            duration_seconds: Some(3600),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials;
     assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
     let sig = auth.signing_session(&creds.access_key_id).await?.unwrap();
     assert!(sig.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
@@ -79,8 +92,20 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarant
             && auth.check_sigv4_allowed("mallory", "s3:GetObject").is_ok()
     );
 
+    let (identity2, token_exp2) = auth.verify_external_workload_token(&jwt).await?;
     let sts_blk = auth
-        .assume_role_with_web_identity(&jwt, role_arn, "s2", 3600)
+        .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+            identity: identity2,
+            token_exp: token_exp2,
+            email_verified: None,
+            role_arn,
+            session_name: "s2",
+            duration_seconds: Some(3600),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
         .await;
     assert!(
         sts_blk

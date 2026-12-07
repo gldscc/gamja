@@ -26,6 +26,20 @@ const OPS_READ_ROLES: &[PeerRole] = &[
 
 const OPS_ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
 const OPS_CONSOLE_ONLY_ROLES: &[PeerRole] = &[PeerRole::Console];
+const OPS_EVENT_INGEST_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::Agent,
+    PeerRole::GatewayS3,
+    PeerRole::GatewayNfs,
+    PeerRole::GatewayTable,
+    PeerRole::GatewayRegistry,
+    PeerRole::GatewayWebdav,
+    PeerRole::GatewaySqs,
+    PeerRole::GatewayRdb,
+    PeerRole::CsiController,
+];
 
 pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
@@ -38,6 +52,7 @@ pub(crate) async fn handle_request(
     let path = route_path.as_str();
     match path {
         "/v1/ctrl/events/outbox"
+        | "/v1/ctrl/events/ingest"
         | "/v1/ctrl/events/replay"
         | "/v1/events/stream"
         | "/v1/ctrl/events/stream" => {

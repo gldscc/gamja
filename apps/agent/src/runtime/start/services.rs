@@ -443,12 +443,7 @@ pub(super) fn init_replication_and_shield(
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let shield_for_rag = Arc::clone(&shield);
-    let autorag_rpc = Arc::new(
-        AgentAutoRagRpc::new(Arc::clone(&data.table_router)).with_shield_hook(Arc::new(
-            move |evt| shield_for_rag.record_external_event(evt),
-        )),
-    );
+    let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {

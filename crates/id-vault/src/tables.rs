@@ -5,105 +5,50 @@
 //! `contracts::table::{TablePort, PlatformTableEnsurePort, PartitionDirectoryPort}`.
 
 use contracts::table::{
-    AttributeType, AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTableSpec,
-    EnsurePlatformTablesRequest, GetItemReq, GlobalSecondaryIndex, Item, KeyAttribute,
-    KeyCondition, KeyScalar, KeySchema, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
-    PlatformService, PlatformTableEnsurePort, Projection, PutItemReq, QueryReq, ReturnValues,
-    ScanReq, TableId, TableKey, TableName, TablePort, TtlSpec,
+    AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
+    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
+    PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, ScanReq, TableId, TableKey,
+    TableName, TablePort,
+    platform_specs::{
+        idp_directory_spec, idp_oidc_spec, idp_tokens_spec, vault_kms_audit_spec,
+        vault_secrets_spec,
+    },
 };
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const TABLE_IDP_DIRECTORY: &str = "_gamja.idp.directory";
+pub const TABLE_IDP_OIDC: &str = "_gamja.idp.oidc";
 pub const TABLE_IDP_TOKENS: &str = "_gamja.idp.tokens";
 pub const TABLE_VAULT_SECRETS: &str = "_gamja.vault.secrets";
 pub const TABLE_VAULT_KMS_AUDIT: &str = "_gamja.vault.kms_audit";
 pub const TTL_ATTR: &str = "expires_at_sec";
 
-/// Resolved `TableId` handles for all 4 `gamja-id` platform-managed tables.
+/// Resolved `TableId` handles for all 5 `gamja-id` platform-managed tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VaultTables {
     pub idp_directory: TableId,
+    pub idp_oidc: TableId,
     pub idp_tokens: TableId,
     pub vault_secrets: TableId,
     pub vault_kms_audit: TableId,
 }
 
-fn str_attr(name: &str) -> KeyAttribute {
-    KeyAttribute {
-        name: name.to_owned(),
-        kind: AttributeType::String,
-    }
-}
-
-fn gsi(name: &str, pk_name: &str) -> GlobalSecondaryIndex {
-    GlobalSecondaryIndex {
-        name: name.to_owned(),
-        key_schema: KeySchema {
-            partition_key: str_attr(pk_name),
-            sort_key: Some(str_attr("sk")),
-        },
-        projection: Projection::All,
-    }
-}
-
-fn ttl() -> Option<TtlSpec> {
-    Some(TtlSpec {
-        attr_name: TTL_ATTR.to_owned(),
-        enabled: true,
-    })
-}
-
-/// Canonical declarative [`EnsurePlatformTablesRequest`] for all 4 `gamja-id` tables.
+/// Canonical declarative [`EnsurePlatformTablesRequest`] for all 5 `gamja-id` tables.
 pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
-    let base_ks = KeySchema {
-        partition_key: str_attr("pk"),
-        sort_key: Some(str_attr("sk")),
-    };
     EnsurePlatformTablesRequest {
         tables: vec![
-            EnsurePlatformTableSpec {
-                name: TABLE_IDP_DIRECTORY.to_owned(),
-                service: PlatformService::Idp,
-                key_schema: base_ks.clone(),
-                lsis: Vec::new(),
-                gsis: vec![
-                    gsi("gsi_email", "gsi_email_pk"),
-                    gsi("gsi_client_id", "gsi_client_id_pk"),
-                    gsi("gsi_tenant_group", "gsi_tenant_group_pk"),
-                ],
-                ttl: ttl(),
-            },
-            EnsurePlatformTableSpec {
-                name: TABLE_IDP_TOKENS.to_owned(),
-                service: PlatformService::Idp,
-                key_schema: base_ks.clone(),
-                lsis: Vec::new(),
-                gsis: vec![gsi("gsi_family_id", "gsi_family_id_pk")],
-                ttl: ttl(),
-            },
-            EnsurePlatformTableSpec {
-                name: TABLE_VAULT_SECRETS.to_owned(),
-                service: PlatformService::Vault,
-                key_schema: base_ks.clone(),
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                ttl: ttl(),
-            },
-            EnsurePlatformTableSpec {
-                name: TABLE_VAULT_KMS_AUDIT.to_owned(),
-                service: PlatformService::Vault,
-                key_schema: base_ks,
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                ttl: None,
-            },
+            idp_directory_spec(),
+            idp_oidc_spec(),
+            idp_tokens_spec(),
+            vault_secrets_spec(),
+            vault_kms_audit_spec(),
         ],
     }
 }
 
-/// Idempotently ensure the 4 `_gamja.{idp,vault}.*` tables and verify partition readiness.
+/// Idempotently ensure the 5 `_gamja.{idp,vault}.*` tables and verify partition readiness.
 pub fn ensure_vault_tables(
     ensure: &dyn PlatformTableEnsurePort,
     dir: &dyn PartitionDirectoryPort,
@@ -111,6 +56,7 @@ pub fn ensure_vault_tables(
     let req = platform_table_specs();
     let reply = ensure.ensure_platform_tables(&req)?;
     let mut idp_directory = None;
+    let mut idp_oidc = None;
     let mut idp_tokens = None;
     let mut vault_secrets = None;
     let mut vault_kms_audit = None;
@@ -121,6 +67,7 @@ pub fn ensure_vault_tables(
         let _ = dir.get_directory(schema.id)?;
         match ensured.name.as_str() {
             TABLE_IDP_DIRECTORY => idp_directory = Some(schema.id),
+            TABLE_IDP_OIDC => idp_oidc = Some(schema.id),
             TABLE_IDP_TOKENS => idp_tokens = Some(schema.id),
             TABLE_VAULT_SECRETS => vault_secrets = Some(schema.id),
             TABLE_VAULT_KMS_AUDIT => vault_kms_audit = Some(schema.id),
@@ -130,6 +77,7 @@ pub fn ensure_vault_tables(
     Ok(VaultTables {
         idp_directory: idp_directory
             .ok_or_else(|| Error::backend_message("missing _gamja.idp.directory"))?,
+        idp_oidc: idp_oidc.ok_or_else(|| Error::backend_message("missing _gamja.idp.oidc"))?,
         idp_tokens: idp_tokens
             .ok_or_else(|| Error::backend_message("missing _gamja.idp.tokens"))?,
         vault_secrets: vault_secrets

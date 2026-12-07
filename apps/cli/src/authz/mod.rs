@@ -377,7 +377,7 @@ namespaces:
 policies:
   - namespace: analytics
     name: read-data
-    policy_json:
+    policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow
@@ -387,7 +387,7 @@ roles:
   - namespace: analytics
     name: runner
     max_session_secs: 600
-    trust_policy_json:
+    trust_policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow

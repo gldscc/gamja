@@ -5,14 +5,11 @@ use crate::outbox::S3OutboxStatsSnapshot;
 use crate::{
     config::S3GatewayConfig,
     outbox::{
-        AutoRagRpcOutboxSink, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
-        S3OutboxEmitter,
+        AutoRagRpcOutboxSink, CompositeOutboxSink, ControllerOutboxSink, DEFAULT_OUTBOX_CAPACITY,
+        OutboxObjectService, OutboxSink, S3OutboxEmitter,
     },
-    shield::{GatewayShieldDetector, RecentWriterTracker},
     shield_auth::GatewayCredentialProvider,
 };
-#[cfg(test)]
-use contracts::events::CloudEvent;
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, bounded_memory_reserve, capture_error,
@@ -45,8 +42,6 @@ pub struct S3GatewayNode {
     authority: Arc<auth::Authority>,
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
-    #[cfg(test)]
-    shield: Arc<GatewayShieldDetector>,
     outbox: Arc<S3OutboxEmitter>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -58,33 +53,38 @@ struct S3ObjectPipeline {
     tables: PlatformTableClient,
     catalog: Arc<dyn contracts::containers::Directory>,
     outbox: Arc<S3OutboxEmitter>,
-    shield: Arc<GatewayShieldDetector>,
     quarantine: Arc<contracts::QuarantineSet>,
-    writers: Arc<RecentWriterTracker>,
 }
 
-fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline> {
+fn build_object_pipeline(
+    pool: &transport::AgentPool,
+    controller: Option<transport::ControllerClient>,
+) -> Result<S3ObjectPipeline> {
     let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let s3_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
     let tables = pool.platform_tables();
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
 
-    let outbox_sink: Arc<dyn OutboxSink> =
-        Arc::new(AutoRagRpcOutboxSink::new(pool.autorag_client()?));
+    let mut sinks: Vec<Arc<dyn OutboxSink>> =
+        vec![Arc::new(AutoRagRpcOutboxSink::new(pool.autorag_client()?))];
+    if let Some(ctrl) = controller {
+        sinks.push(Arc::new(ControllerOutboxSink::new(ctrl)));
+    }
+    let outbox_sink: Arc<dyn OutboxSink> = if sinks.len() == 1 {
+        sinks.swap_remove(0)
+    } else {
+        Arc::new(CompositeOutboxSink::new(sinks))
+    };
     let outbox = S3OutboxEmitter::start(
         DEFAULT_OUTBOX_CAPACITY,
         &std::collections::BTreeMap::new(),
         Some(catalog.clone()),
         outbox_sink,
     );
-    let shield = Arc::new(GatewayShieldDetector::with_defaults());
     let quarantine = Arc::new(contracts::QuarantineSet::new());
-    let writers = Arc::new(RecentWriterTracker::default());
-    let outbox_objects: Arc<dyn ObjectService> = Arc::new(
-        OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
-            .with_shield(Arc::clone(&shield), Arc::clone(&writers)),
-    );
+    let outbox_objects: Arc<dyn ObjectService> =
+        Arc::new(OutboxObjectService::new(raw_objects, Arc::clone(&outbox)));
     let objects: Arc<dyn ObjectService> =
         Arc::new(crate::branch::BranchingObjectService::new(outbox_objects));
 
@@ -94,9 +94,7 @@ fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline
         tables,
         catalog,
         outbox,
-        shield,
         quarantine,
-        writers,
     })
 }
 
@@ -123,8 +121,6 @@ async fn build_s3_config(
     s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
         authority,
         Arc::clone(&pipeline.quarantine),
-        Arc::clone(&pipeline.writers),
-        Arc::clone(&pipeline.shield),
         sync_tracker,
     )));
     let reserve_limit = usize::try_from(config.limits.stream.max_spool_bytes)
@@ -183,7 +179,7 @@ impl S3GatewayNode {
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let pipeline = build_object_pipeline(&pool)?;
+        let pipeline = build_object_pipeline(&pool, bootstrap_handle.controller().cloned())?;
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
@@ -258,8 +254,6 @@ impl S3GatewayNode {
             authority,
             #[cfg(test)]
             quarantine: pipeline.quarantine,
-            #[cfg(test)]
-            shield: pipeline.shield,
             outbox: pipeline.outbox,
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -277,23 +271,6 @@ impl S3GatewayNode {
     #[cfg(test)]
     pub(crate) fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
         self.outbox.stats()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<CloudEvent> {
-        self.outbox.subscribe()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shield(&self) -> &Arc<GatewayShieldDetector> {
-        &self.shield
-    }
-
-    #[cfg(test)]
-    pub(crate) fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
-        self.quarantine.quarantine(record.clone())?;
-        self.authority.quarantine_principal(record)?;
-        Ok(())
     }
 
     #[cfg(test)]

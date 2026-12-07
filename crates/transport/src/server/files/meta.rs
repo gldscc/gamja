@@ -15,9 +15,15 @@ pub(in crate::server) async fn call(
     lease: Option<Box<dyn Send + Sync>>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match crate::server::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return crate::server::reply_error(e),
+    };
     work::message_class(request.into_body(), state, Class::Nfs, move |bytes| {
-        let _lease = lease;
-        dispatch(port.as_ref(), bytes)
+        contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+            let _lease = lease;
+            dispatch(port.as_ref(), bytes)
+        })
     })
     .await
 }

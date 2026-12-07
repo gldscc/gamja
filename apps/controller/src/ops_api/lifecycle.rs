@@ -1,8 +1,10 @@
 //! Event outbox, SSE stream, webhook configuration, and DLQ lifecycle routes.
 
 use super::{
-    OPS_ADMIN_ROLES,
-    mutations::{handle_delete_hook, handle_events_sse, handle_upsert_hook},
+    OPS_ADMIN_ROLES, OPS_EVENT_INGEST_ROLES,
+    mutations::{
+        handle_delete_hook, handle_events_sse, handle_ingest_outbox_event, handle_upsert_hook,
+    },
     require_readable,
 };
 use crate::{
@@ -56,6 +58,16 @@ pub(super) async fn handle_events_routes(
                 Ok(events) => ok_json_arcs(&events),
                 Err(err) => error_response(err),
             }
+        }
+        "/v1/ctrl/events/ingest" => {
+            let consensus = consensus.clone();
+            dispatch_with_roles(
+                req,
+                OPS_EVENT_INGEST_ROLES,
+                "ingest event worker failed",
+                move |peer, event: CloudEvent| handle_ingest_outbox_event(&consensus, peer, event),
+            )
+            .await
         }
         "/v1/ctrl/events/replay" => {
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {

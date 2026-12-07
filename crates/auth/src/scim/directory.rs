@@ -1,16 +1,11 @@
 use super::{
-    SCIM_GROUPS, SCIM_TOKENS, SCIM_USERS,
     http::validate_scim_id,
     types::{ScimEnrichment, ScimGroupRecord, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
 };
-use crate::{
-    Authority,
-    identity::Identity,
-    records::{self, Kind},
-    table_store::{AuthRecordMutation, RecordCondition},
-};
+use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
+use std::sync::Arc;
 
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
     user.external_id.as_deref() == Some(identity.subject.as_str())
@@ -45,52 +40,29 @@ impl Authority {
     }
 
     pub(super) async fn load_active_scim_token_hashes(&self) -> Result<Vec<String>> {
-        let page = self.list(SCIM_TOKENS, None, 64).await?;
-        let mut hashes = Vec::with_capacity(page.keys.len());
-        for key in page.keys {
-            if let Some((record, _)) = self.json::<ScimTokenRecord>(key).await?
-                && !record.revoked
-            {
-                hashes.push(record.hash);
-            }
-        }
-        Ok(hashes)
+        let store = Arc::clone(&self.idp_directory);
+        let tokens = tokio::task::spawn_blocking(move || store.list_tokens(64))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
+        Ok(tokens
+            .into_iter()
+            .filter(|t| !t.revoked)
+            .map(|t| t.hash)
+            .collect())
     }
 
     pub(crate) async fn load_all_scim_users(&self) -> Result<Vec<ScimUserRecord>> {
-        let mut users = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self.list(SCIM_USERS, cursor, 128).await?;
-            for key in page.keys {
-                if let Some((u, _)) = self.json::<ScimUserRecord>(key).await? {
-                    users.push(u);
-                }
-            }
-            if page.next_cursor.is_none() || users.len() >= 4096 {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-        Ok(users)
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || store.list_users(4096))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))?
     }
 
     pub(crate) async fn load_all_scim_groups(&self) -> Result<Vec<ScimGroupRecord>> {
-        let mut groups = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self.list(SCIM_GROUPS, cursor, 128).await?;
-            for key in page.keys {
-                if let Some((g, _)) = self.json::<ScimGroupRecord>(key).await? {
-                    groups.push(g);
-                }
-            }
-            if page.next_cursor.is_none() || groups.len() >= 512 {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-        Ok(groups)
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || store.list_groups(512))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))?
     }
 
     pub(crate) async fn scim_enrichment(
@@ -128,13 +100,10 @@ impl Authority {
             revoked: false,
         };
         let max_tokens = self.with_external_auth(|ext| ext.scim.max_tokens);
-        self.create_counted(
-            Kind::ScimToken,
-            format!("{SCIM_TOKENS}{id}"),
-            &record,
-            max_tokens,
-        )
-        .await?;
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || store.create_token(&record, max_tokens))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(ScimTokenIssued {
@@ -151,18 +120,15 @@ impl Authority {
         self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         validate_scim_id(id)?;
-        let key = format!("{SCIM_TOKENS}{id}");
-        let (mut record, raw) = self
-            .json::<ScimTokenRecord>(key.clone())
-            .await?
-            .ok_or(Error::NotFound)?;
-        record.revoked = true;
-        self.apply(vec![AuthRecordMutation::put(
-            key,
-            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-            records::encode(&record)?,
-        )])
-        .await?;
+        let id_owned = id.to_owned();
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || {
+            let (mut record, rev) = store.get_token(&id_owned)?.ok_or(Error::NotFound)?;
+            record.revoked = true;
+            store.update_token(&record, rev.as_deref())
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(())
@@ -179,19 +145,17 @@ impl Authority {
         self.authorize_privileged_action(cookie, Some(csrf), "cluster:ExternalAuthPut", "*")
             .await?;
         validate_scim_id(id)?;
-        let key = format!("{SCIM_USERS}{id}");
-        let (mut record, raw) = self
-            .json::<ScimUserRecord>(key.clone())
-            .await?
-            .ok_or(Error::NotFound)?;
-        record.active = active;
-        record.updated_at = crate::now()?;
-        self.apply(vec![AuthRecordMutation::put(
-            key,
-            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-            records::encode(&record)?,
-        )])
-        .await?;
+        let id_owned = id.to_owned();
+        let updated_at = crate::now()?;
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || {
+            let (mut record, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
+            record.active = active;
+            record.updated_at = updated_at;
+            store.update_user(&record, rev.as_deref())
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(())

@@ -49,8 +49,14 @@ pub(super) async fn call(
     service: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match super::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
-        dispatch(service.as_ref(), bytes)
+        contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+            dispatch(service.as_ref(), bytes)
+        })
     })
     .await
 }
@@ -60,95 +66,105 @@ pub(super) async fn clone_op(
     service: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match super::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
-        let (command, mut d) = Decoder::request(bytes)?;
-        if command != wire::CLONE_OBJECT {
-            return Err(Error::InvalidArgument(
-                "invalid object clone command".into(),
-            ));
-        }
-        let mut result = Encoder::response();
-        match d.u8()? {
-            0 => {
-                d.finish()?;
-                if let Some(cloning) = service.cloning() {
-                    result.u8(1);
-                    result.fixed(&cloning.domain_id());
-                    result.u64(cloning.max_bytes());
-                } else {
-                    result.u8(0);
-                }
-            }
-            1 => {
-                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-                let source = d.publication_result()?;
-                let target = d.string()?;
-                let condition = d.condition()?;
-                let metadata = d.metadata()?;
-                d.finish()?;
-                let cloned = service
-                    .cloning()
-                    .ok_or(Error::InvalidArgument(
-                        "owner has no object cloning capability".into(),
-                    ))?
-                    .clone_object(domain, &source, &target, condition, &metadata)?;
-                result.publication_result(&cloned)?;
-            }
-            2 => {
-                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-                let count = usize::from(d.u16()?);
-                if count == 0 || count > 10_000 {
-                    return Err(Error::InvalidArgument(
-                        "invalid compose source count".into(),
-                    ));
-                }
-                let mut sources = Vec::with_capacity(count);
-                for _ in 0..count {
-                    sources.push(d.publication_result()?);
-                }
-                let target = d.string()?;
-                let condition = d.condition()?;
-                let metadata = d.metadata()?;
-                d.finish()?;
-                let composed = service
-                    .cloning()
-                    .ok_or(Error::InvalidArgument(
-                        "owner has no object cloning capability".into(),
-                    ))?
-                    .compose_objects(domain, &sources, &target, condition, &metadata)?;
-                result.publication_result(&composed)?;
-            }
-            3 => {
-                let req = d.publication_request()?;
-                let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-                let count = usize::from(d.u16()?);
-                if count == 0 || count > 10_000 {
-                    return Err(Error::InvalidArgument(
-                        "invalid compose source count".into(),
-                    ));
-                }
-                let mut sources = Vec::with_capacity(count);
-                for _ in 0..count {
-                    sources.push(d.publication_result()?);
-                }
-                d.finish()?;
-                let published = service
-                    .publication()
-                    .ok_or(Error::InvalidArgument(
-                        "owner has no durable publication capability".into(),
-                    ))?
-                    .put_composed_once(&req, domain, &sources)?;
-                result.publication_result(&published)?;
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unknown object clone sub-operation".into(),
-                ));
-            }
-        }
-        result.finish()
+        contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+            dispatch_clone(service.as_ref(), bytes)
+        })
     })
     .await
+}
+
+fn dispatch_clone(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
+    let (command, mut d) = Decoder::request(bytes)?;
+    if command != wire::CLONE_OBJECT {
+        return Err(Error::InvalidArgument(
+            "invalid object clone command".into(),
+        ));
+    }
+    let mut result = Encoder::response();
+    match d.u8()? {
+        0 => {
+            d.finish()?;
+            if let Some(cloning) = service.cloning() {
+                result.u8(1);
+                result.fixed(&cloning.domain_id());
+                result.u64(cloning.max_bytes());
+            } else {
+                result.u8(0);
+            }
+        }
+        1 => {
+            let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
+            let source = d.publication_result()?;
+            let target = d.string()?;
+            let condition = d.condition()?;
+            let metadata = d.metadata()?;
+            d.finish()?;
+            let cloned = service
+                .cloning()
+                .ok_or(Error::InvalidArgument(
+                    "owner has no object cloning capability".into(),
+                ))?
+                .clone_object(domain, &source, &target, condition, &metadata)?;
+            result.publication_result(&cloned)?;
+        }
+        2 => {
+            let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
+            let count = usize::from(d.u16()?);
+            if count == 0 || count > 10_000 {
+                return Err(Error::InvalidArgument(
+                    "invalid compose source count".into(),
+                ));
+            }
+            let mut sources = Vec::with_capacity(count);
+            for _ in 0..count {
+                sources.push(d.publication_result()?);
+            }
+            let target = d.string()?;
+            let condition = d.condition()?;
+            let metadata = d.metadata()?;
+            d.finish()?;
+            let composed = service
+                .cloning()
+                .ok_or(Error::InvalidArgument(
+                    "owner has no object cloning capability".into(),
+                ))?
+                .compose_objects(domain, &sources, &target, condition, &metadata)?;
+            result.publication_result(&composed)?;
+        }
+        3 => {
+            let req = d.publication_request()?;
+            let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
+            let count = usize::from(d.u16()?);
+            if count == 0 || count > 10_000 {
+                return Err(Error::InvalidArgument(
+                    "invalid compose source count".into(),
+                ));
+            }
+            let mut sources = Vec::with_capacity(count);
+            for _ in 0..count {
+                sources.push(d.publication_result()?);
+            }
+            d.finish()?;
+            let published = service
+                .publication()
+                .ok_or(Error::InvalidArgument(
+                    "owner has no durable publication capability".into(),
+                ))?
+                .put_composed_once(&req, domain, &sources)?;
+            result.publication_result(&published)?;
+        }
+        _ => {
+            return Err(Error::InvalidArgument(
+                "unknown object clone sub-operation".into(),
+            ));
+        }
+    }
+    result.finish()
 }
 
 fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -221,6 +237,10 @@ pub(super) async fn write(
     service: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match super::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     let max_stream_bytes = state.config.max_stream_bytes;
     work::upload_class(
         request.into_body(),
@@ -228,42 +248,44 @@ pub(super) async fn write(
         Class::S3,
         4 + wire::MAX_OBJECT_WRITE_HEADER,
         move |input| {
-            let mut header = [0; 4];
-            input.read_exact(&mut header)?;
-            let length = u32::from_le_bytes(header) as usize;
-            if length > wire::MAX_OBJECT_WRITE_HEADER {
-                return Err(Error::InvalidArgument("oversized object RPC header".into()));
-            }
-            let mut header = vec![0; length];
-            input.read_exact(&mut header)?;
-            let (command, mut d) = Decoder::request(&header)?;
-            let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
-            let object = match command {
-                wire::WRITE_OBJECT => {
-                    let (dataset, key, condition, metadata) =
-                        (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
-                    d.finish()?;
-                    service.put_object(dataset, &key, &mut input, condition, &metadata)?
+            contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+                let mut header = [0; 4];
+                input.read_exact(&mut header)?;
+                let length = u32::from_le_bytes(header) as usize;
+                if length > wire::MAX_OBJECT_WRITE_HEADER {
+                    return Err(Error::InvalidArgument("oversized object RPC header".into()));
                 }
-                wire::WRITE_OBJECT_ONCE => {
-                    let request = d.publication_request()?;
-                    d.finish()?;
-                    service
-                        .publication()
-                        .ok_or(Error::InvalidArgument(
-                            "owner has no durable publication capability".into(),
-                        ))?
-                        .put_object_once(&request, &mut input)?
-                }
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "unknown object write command".into(),
-                    ));
-                }
-            };
-            let mut result = Encoder::response();
-            result.publication_result(&object)?;
-            result.finish()
+                let mut header = vec![0; length];
+                input.read_exact(&mut header)?;
+                let (command, mut d) = Decoder::request(&header)?;
+                let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
+                let object = match command {
+                    wire::WRITE_OBJECT => {
+                        let (dataset, key, condition, metadata) =
+                            (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
+                        d.finish()?;
+                        service.put_object(dataset, &key, &mut input, condition, &metadata)?
+                    }
+                    wire::WRITE_OBJECT_ONCE => {
+                        let request = d.publication_request()?;
+                        d.finish()?;
+                        service
+                            .publication()
+                            .ok_or(Error::InvalidArgument(
+                                "owner has no durable publication capability".into(),
+                            ))?
+                            .put_object_once(&request, &mut input)?
+                    }
+                    _ => {
+                        return Err(Error::InvalidArgument(
+                            "unknown object write command".into(),
+                        ));
+                    }
+                };
+                let mut result = Encoder::response();
+                result.publication_result(&object)?;
+                result.finish()
+            })
         },
     )
     .await
@@ -274,6 +296,10 @@ pub(super) async fn read(
     service: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
+    let principal = match super::extract_caller_principal(request.headers()) {
+        Ok(p) => p,
+        Err(e) => return reply_error(e),
+    };
     let permit = match work::admit_class(state, Class::S3, wire::MAX_MESSAGE).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
@@ -309,19 +335,21 @@ pub(super) async fn read(
         Err(e) => return reply_error(e),
     };
     work::stream(permit, length, move |output| {
-        let reply = contracts::shard::read(
-            &service,
-            ReadRequest {
-                dataset,
-                key: &key,
-                expected_version: Some(version),
-            },
-        )?;
-        if offset + length > reply.object.size {
-            return Err(Error::InvalidArgument(
-                "object range exceeds its version".into(),
-            ));
-        }
-        reply.body.copy(offset, length, output)
+        contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
+            let reply = contracts::shard::read(
+                &service,
+                ReadRequest {
+                    dataset,
+                    key: &key,
+                    expected_version: Some(version),
+                },
+            )?;
+            if offset + length > reply.object.size {
+                return Err(Error::InvalidArgument(
+                    "object range exceeds its version".into(),
+                ));
+            }
+            reply.body.copy(offset, length, output)
+        })
     })
 }

@@ -84,6 +84,29 @@ pub(super) fn perform_initial_controller_sync(
 }
 
 pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>) -> Result<()> {
+    let shield_sink = crate::runtime::shield::ControllerShieldEventSink::new();
+    ctx.shield.attach_event_sink(Arc::clone(&shield_sink) as _);
+    let shield_ctrl = ctx.controller.clone();
+    ctx.workers.spawn("gamja-shield-ctrl-sink", move |signal| {
+        while !signal.is_stopped() {
+            if let Some(event) = shield_sink.recv_timeout(Duration::from_millis(100))
+                && let Err(err) = shield_ctrl.ingest_outbox_event(&event)
+            {
+                model::log::warn(
+                    "gamja-agent",
+                    "failed to forward shield alert to controller outbox",
+                    &[
+                        model::log::Field::display("event_id", &event.id),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+            }
+        }
+        while let Some(event) = shield_sink.try_pop() {
+            let _ = shield_ctrl.ingest_outbox_event(&event);
+        }
+        Ok(())
+    })?;
     let epoch_ctrl = ctx.controller.clone();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();

@@ -4491,3 +4491,104 @@ fn wave12a_controller_autopilot_guards() {
         2
     );
 }
+
+const WAVE12B_PURGED_PATHS: &[&str] = &[
+    "crates/auth/src/oidc/workload.rs",
+    "apps/gw-s3/src/shield.rs",
+    "apps/gw-s3/tests/suite/sts_service_account.rs",
+];
+
+const WAVE12B_GLOBAL_FORBIDDEN_TOKENS: &[&str] = &[
+    "GatewayShieldDetector",
+    "RecentWriterTracker",
+    "assume_role_sigv4",
+    "auth/v1/scim/",
+];
+
+const WAVE12B_ID_VAULT_STS_REL: &str = "crates/id-vault/src/sts.rs";
+
+fn scan_wave12b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let allow_sts_method = rel == WAVE12B_ID_VAULT_STS_REL;
+    for (line_no, code) in cleaned {
+        for token in WAVE12B_GLOBAL_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 12B purged token `{token}`"
+                ));
+            }
+        }
+        if !allow_sts_method && code.contains("assume_role_with_web_identity") {
+            violations.push(format!(
+                "{rel}:{line_no}: `assume_role_with_web_identity` is forbidden outside `{WAVE12B_ID_VAULT_STS_REL}` (use `gamja-id` STS or `Authority::verify_external_workload_token` + `issue_verified_web_identity`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave12b_oidc_shield_event_guards() {
+    let root = workspace_root();
+    for removed in WAVE12B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 12B legacy workload-OIDC/shield/STS path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave12b_rust_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 12B OIDC/SCIM/Shield/Event SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all banned tokens, ignores comments, and allows canonical id-vault STS handler.
+    let bad_rust = r#"
+        // GatewayShieldDetector RecentWriterTracker assume_role_sigv4 assume_role_with_web_identity auth/v1/scim/
+        fn bad() {
+            let _ = (GatewayShieldDetector, RecentWriterTracker);
+            let _ = assume_role_sigv4();
+            let _ = assume_role_with_web_identity();
+            let _ = "auth/v1/scim/user/";
+        }
+    "#;
+    assert_eq!(
+        scan_wave12b_rust_source("apps/gw-s3/src/gateway.rs", bad_rust).len(),
+        5
+    );
+    assert_eq!(
+        scan_wave12b_rust_source(
+            WAVE12B_ID_VAULT_STS_REL,
+            "async fn assume_role_with_web_identity(&self) {}"
+        )
+        .len(),
+        0
+    );
+}

@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Non-blocking P2 S3 object outbox emitter (`0 ms` overhead on `PutObject` / `DeleteObject`).
 
-use crate::shield::ShieldOutboxHook;
 use contracts::{
     auto_rag::rpc::AutoRagRpcReq,
     branch::BRANCH_ENVELOPE_PREFIX,
     containers::{Directory, Kind as ContainerKind},
-    events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
+    events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES, data_plane_events},
     object_meta,
 };
 use model::{
@@ -26,17 +25,17 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinHandle,
 };
-use transport::AutoRagClient;
+use transport::{AutoRagClient, ControllerClient};
 
 #[path = "outbox_service.rs"]
 mod outbox_service;
 pub use outbox_service::OutboxObjectService;
 
 /// Canonical CloudEvent `type` emitted on `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
-pub const EVENT_OBJECT_PUT: &str = "io.gamja.storage.object.put";
+pub const EVENT_OBJECT_PUT: &str = data_plane_events::OBJECT_CREATED;
 
 /// Canonical CloudEvent `type` emitted on `DeleteObject`.
-pub const EVENT_OBJECT_DELETE: &str = "io.gamja.storage.object.delete";
+pub const EVENT_OBJECT_DELETE: &str = data_plane_events::OBJECT_DELETED;
 
 /// Default bounded capacity for the non-blocking S3 outbox channel.
 pub const DEFAULT_OUTBOX_CAPACITY: usize = 1024;
@@ -82,6 +81,58 @@ impl OutboxSink for AutoRagRpcOutboxSink {
     }
 }
 
+/// Controller `/v1/ctrl/events/ingest` sink persisting data-plane `CloudEvent`s into
+/// Controller `OUTBOX_EVENTS_TABLE` so tenant/admin webhooks and SSE subscribers receive them.
+pub struct ControllerOutboxSink {
+    client: ControllerClient,
+}
+
+impl ControllerOutboxSink {
+    pub fn new(client: ControllerClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboxSink for ControllerOutboxSink {
+    async fn emit(&self, event: &CloudEvent) -> Result<()> {
+        let client = self.client.clone();
+        let event = event.clone();
+        tokio::task::spawn_blocking(move || client.ingest_outbox_event(&event).map(|_| ()))
+            .await
+            .map_err(|_| {
+                model::Error::ResourceExhausted("controller outbox sink task failed".into())
+            })?
+    }
+}
+
+/// Fan-out sink delivering each data-plane `CloudEvent` to every registered downstream sink
+/// (e.g. `gamja-agent` Auto-RAG AND `gamja-controller` webhook outbox).
+pub struct CompositeOutboxSink {
+    sinks: Vec<Arc<dyn OutboxSink>>,
+}
+
+impl CompositeOutboxSink {
+    pub fn new(sinks: Vec<Arc<dyn OutboxSink>>) -> Self {
+        Self { sinks }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboxSink for CompositeOutboxSink {
+    async fn emit(&self, event: &CloudEvent) -> Result<()> {
+        let mut first_err = None;
+        for sink in &self.sinks {
+            if let Err(err) = sink.emit(event).await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+}
+
 /// No-op sink used when only local broadcast observers or drop tests are active.
 #[derive(Debug, Default)]
 pub struct NoopOutboxSink;
@@ -100,16 +151,13 @@ enum OutboxOp {
 }
 
 #[derive(Clone, Debug)]
-enum QueuedOutboxItem {
-    Object {
-        dataset: DatasetId,
-        bucket: Option<Arc<str>>,
-        key: String,
-        timestamp_ms: u64,
-        seq: u64,
-        op: OutboxOp,
-    },
-    Direct(CloudEvent),
+struct QueuedOutboxItem {
+    dataset: DatasetId,
+    bucket: Option<Arc<str>>,
+    key: String,
+    timestamp_ms: u64,
+    seq: u64,
+    op: OutboxOp,
 }
 
 /// Default bounded capacity for the cached `DatasetId -> bucket_name` lookup table.
@@ -213,7 +261,7 @@ impl S3OutboxEmitter {
         if !should_emit_key(key) {
             return;
         }
-        let item = QueuedOutboxItem::Object {
+        let item = QueuedOutboxItem {
             dataset,
             bucket: self.buckets.get(&dataset),
             key: key.to_owned(),
@@ -233,7 +281,7 @@ impl S3OutboxEmitter {
         if !should_emit_key(key) {
             return;
         }
-        let item = QueuedOutboxItem::Object {
+        let item = QueuedOutboxItem {
             dataset,
             bucket: self.buckets.get(&dataset),
             key: key.to_owned(),
@@ -242,22 +290,6 @@ impl S3OutboxEmitter {
             op: OutboxOp::Delete,
         };
         self.try_enqueue(item);
-    }
-
-    /// Non-blocking `try_send` for pre-built `CloudEvent`s (e.g. `io.gamja.security.ransomware_suspected`).
-    pub fn try_emit_cloud_event(&self, event: CloudEvent) {
-        self.try_enqueue(QueuedOutboxItem::Direct(event));
-    }
-
-    pub(crate) fn next_shield_event_id(&self, ts_ms: u64) -> String {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("s3-shield-{ts_ms:013}-{seq:06}")
-    }
-
-    pub(crate) fn bucket_name(&self, dataset: DatasetId) -> Arc<str> {
-        self.buckets
-            .get(&dataset)
-            .unwrap_or_else(|| Arc::<str>::from(format!("dataset-{}", dataset.0)))
     }
 
     fn try_enqueue(&self, item: QueuedOutboxItem) {
@@ -341,35 +373,29 @@ async fn run_outbox_drain(mut ctx: DrainCtx) {
 }
 
 async fn dispatch_one(ctx: &DrainCtx, item: QueuedOutboxItem) {
-    let event = match item {
-        QueuedOutboxItem::Direct(evt) => evt,
-        QueuedOutboxItem::Object {
-            dataset,
-            bucket,
-            key,
-            timestamp_ms,
-            seq,
-            op,
-        } => {
-            let bucket = match bucket {
-                Some(b) => b,
-                None => {
-                    match resolve_bucket_name(&ctx.buckets, ctx.catalog.as_ref(), dataset).await {
-                        Some(b) => b,
-                        None => {
-                            ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
-            };
-            match build_cloud_event(&bucket, &key, dataset, timestamp_ms, seq, op) {
-                Ok(evt) => evt,
-                Err(_) => {
-                    ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
+    let QueuedOutboxItem {
+        dataset,
+        bucket,
+        key,
+        timestamp_ms,
+        seq,
+        op,
+    } = item;
+    let bucket = match bucket {
+        Some(b) => b,
+        None => match resolve_bucket_name(&ctx.buckets, ctx.catalog.as_ref(), dataset).await {
+            Some(b) => b,
+            None => {
+                ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
+                return;
             }
+        },
+    };
+    let event = match build_cloud_event(&bucket, &key, dataset, timestamp_ms, seq, op) {
+        Ok(evt) => evt,
+        Err(_) => {
+            ctx.delivery_errors_total.fetch_add(1, Ordering::Relaxed);
+            return;
         }
     };
     let _ = ctx.broadcast_tx.send(event.clone());

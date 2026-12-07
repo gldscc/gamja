@@ -113,6 +113,11 @@ impl DirectoryService {
             status: UserStatus::Active,
             created_at_ms: now,
             updated_at_ms: now,
+            external_id: None,
+            user_name: None,
+            display_name: None,
+            scim_groups: Vec::new(),
+            scim_roles: Vec::new(),
         };
         self.put_user(&user)?;
         Ok(user)
@@ -121,10 +126,15 @@ impl DirectoryService {
     pub fn put_user(&self, user: &UserRecord) -> Result<()> {
         validate_principal_tags(&user.principal_tags)?;
         let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
-        let gsi_email = format!("{}#{}", user.tenant, user.email);
+        let entity_sk = format!("{}#{}", user.tenant, user.user_id);
+        let gsi_email = (!user.email.is_empty()).then(|| format!("{}#{}", user.tenant, user.email));
         self.store
             .put_json(self.store.ids.idp_directory, &pk, SK_META, user, |item| {
-                item.insert("gsi_email_pk".to_owned(), AttributeValue::S(gsi_email));
+                item.insert("entity_kind".to_owned(), AttributeValue::S("USER".into()));
+                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
+                if let Some(email_pk) = gsi_email {
+                    item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
+                }
             })
     }
 
@@ -190,15 +200,22 @@ impl DirectoryService {
         principal_tags: BTreeMap<String, String>,
     ) -> Result<GroupRecord> {
         validate_principal_tags(&principal_tags)?;
+        let now = now_ms();
         let rec = GroupRecord {
             tenant: tenant.to_owned(),
             group_name: group_name.to_owned(),
             principal_tags,
-            created_at_ms: now_ms(),
+            created_at_ms: now,
+            group_id: None,
+            external_id: None,
+            updated_at_ms: now,
         };
         let pk = format!("{PK_GROUP_PREFIX}{tenant}#{group_name}");
+        let entity_sk = format!("{tenant}#{group_name}");
         self.store
             .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |item| {
+                item.insert("entity_kind".to_owned(), AttributeValue::S("GROUP".into()));
+                item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
                 item.insert(
                     "gsi_tenant_group_pk".to_owned(),
                     AttributeValue::S(format!("{tenant}#{group_name}")),

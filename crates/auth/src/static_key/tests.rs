@@ -220,8 +220,8 @@ async fn static_key_crud_policy_narrowing_quarantine_expiry_and_sts_assume() -> 
         None,
         assume_body,
     );
-    let assumed = auth
-        .assume_role_sigv4(
+    let (caller_ak, caller_sess) = auth
+        .verify_sigv4_session(
             SigV4Request {
                 method: "POST",
                 path: "/sts",
@@ -229,6 +229,15 @@ async fn static_key_crud_policy_narrowing_quarantine_expiry_and_sts_assume() -> 
                 headers: &assume_hdrs,
                 body: assume_body,
             },
+            "us-east-1",
+            &["sts"],
+        )
+        .await
+        .map_err(|_| Error::Unauthorized)?;
+    let assumed = auth
+        .assume_role_with_session(
+            &caller_ak,
+            &caller_sess,
             AssumeRoleRequest {
                 role_arn: ROLE,
                 role_session_name: "from-akia",

@@ -34,13 +34,13 @@ pub use config::{
 pub use contracts::table::PlatformTableClient;
 pub use external::{
     ExternalAuthState, RedactedOidcSnapshot, RedactedSamlSnapshot, RedactedScimSnapshot,
-    RedactedSnapshot, RedactedWorkloadOidcSnapshot, parse_saml_idp_metadata_xml,
+    RedactedSnapshot, parse_saml_idp_metadata_xml,
 };
 pub use file_settings::{
     AuthFileSettings, OidcFileSettings, OidcVerifierSettings, OriginAuthFileSettings,
     RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings, WebdavAuthFileSettings,
 };
-pub use oidc::{OidcConfig, WorkloadOidcConfig};
+pub use oidc::OidcConfig;
 pub use revocation::AUTH_REVOCATION_EPOCH_KEY;
 pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;

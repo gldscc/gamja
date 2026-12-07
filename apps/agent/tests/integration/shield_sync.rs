@@ -289,3 +289,218 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
     node.shutdown()?;
     ctrl_srv.shutdown()
 }
+
+#[test]
+fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_controller()
+-> Result<()> {
+    use contracts::{
+        ObjectService,
+        containers::{Create, Directory, Kind as ContainerKind},
+        events::{CloudEvent, OutboxEventRecord},
+        security_shield::{RANSOMWARE_EVENT, RansomwareAlertPayload},
+    };
+    use model::{DatasetId, ObjectCondition};
+    use transport::{ClientConfig, ObjectClient};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("shield-e2e-principal.img");
+    drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
+
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("shield-principal-ca", now)?;
+    let ca_pem = ca.cert_pem().as_bytes().to_vec();
+    let (ctrl_cert, ctrl_key) = sign_leaf(&ca, now, 2, PeerRole::Controller, "ctrl-1")?;
+    let (agent_cert, agent_key) = sign_leaf(&ca, now, 3, PeerRole::Agent, "agent-shield-2")?;
+    let (gw_cert, gw_key) = sign_leaf(&ca, now, 4, PeerRole::GatewayS3, "gw-s3-1")?;
+
+    let pki_dir = dir.path().join("pki");
+    write_pki_files_atomic(&pki_dir, &ca_pem, &agent_cert, &agent_key)?;
+
+    let policy = ShieldPolicy {
+        enabled: true,
+        compression_ratio_floor: 0.96,
+        min_burst_ops: 4,
+        min_burst_bytes: 64 << 10,
+        window_secs: 30,
+        auto_worm_freeze: false,
+        auto_quarantine_principal: true,
+        worm_retain_secs: 86_400,
+        exempt_principals: vec![],
+        exempt_buckets: vec![],
+    };
+    let shield_state = Arc::new(Mutex::new(ShieldStatusReply {
+        policy,
+        active_worm_locks: vec![],
+        quarantined_principals: vec![],
+        suspected_alerts_total: 0,
+    }));
+    let ingested_events: Arc<Mutex<Vec<CloudEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let shield_h = shield_state.clone();
+    let ingested_h = ingested_events.clone();
+    let ctrl_handler = Arc::new(move |req: ControllerHttpRequest| {
+        let shield_h = shield_h.clone();
+        let ingested_h = ingested_h.clone();
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&DiscoverReply {
+                        revision: 1,
+                        leader_id: ReplicaId([1u8; 16]),
+                        leader_addr: "https://127.0.0.1:7443".into(),
+                        controller_seeds: vec![],
+                        agents: vec![],
+                        replica_groups: vec![],
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&HeartbeatReply {
+                        revision: 1,
+                        server_time_ms: 1_700_000_000_000,
+                        desired_state: None,
+                        domain_revisions: ControlDomainRevisions {
+                            shield: 1,
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&*shield_h.lock()).unwrap(),
+                ),
+                "/v1/ctrl/events/ingest" => {
+                    let evt: CloudEvent = serde_json::from_slice(&req.body).unwrap();
+                    let rec = OutboxEventRecord {
+                        seq: 1,
+                        event: evt.clone(),
+                        created_at_ms: 1_700_000_000_000,
+                    };
+                    ingested_h.lock().push(evt);
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&rec).unwrap())
+                }
+                "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
+                "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&json!({ "scrub_iops_limits": [] })).unwrap(),
+                ),
+                _ => ControllerHttpResponse::json(
+                    404,
+                    serde_json::to_vec(&json!({"error": req.path})).unwrap(),
+                ),
+            }
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = ControllerHttpResponse> + Send>>
+    });
+
+    let ctrl_srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+        MultiplexServices::default().with_controller_api(ctrl_handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &ca_pem,
+    )?;
+
+    let mut cfg: gamja_agent::AgentConfig = toml::from_str(&format!(
+        "node_id=\"agent-shield-2\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=100\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[lifecycle]\nilm_interval_secs=0\nsnapshot_interval_secs=0\n",
+        img.to_str().unwrap(),
+        ctrl_srv.address(),
+        pki_dir.to_str().unwrap(),
+    ))
+    .unwrap();
+    cfg.network.metrics_bind = None;
+    let node = AgentNode::start(cfg)?;
+
+    assert!(
+        wait_until(5, || node.shield_detector().policy().min_burst_ops == 4),
+        "agent must sync shield policy from controller"
+    );
+
+    let cat = transport::CatalogClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        &ca_pem,
+        &gw_cert,
+        &gw_key,
+    )?;
+    let bucket = cat.create(Create {
+        kind: ContainerKind::Bucket,
+        name: "finance".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+    })?;
+    let ds = DatasetId(bucket.dataset);
+
+    let obj_client = ObjectClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        1,
+        &ca_pem,
+        &gw_cert,
+        &gw_key,
+    )?
+    .with_scope("user")?;
+
+    let attacker = "static:AKIAATTACKER00000001";
+    let benign_csv = b"id,dept,amt\n1,fin,100\n".repeat(1024);
+    for i in 0..5u64 {
+        let key = format!("docs/ledger-{i:02}.csv");
+        contracts::shield::with_caller_principal("static:AKIABENIGN0000000001", || {
+            obj_client.put_object_bytes(ds, &key, &benign_csv, ObjectCondition::Any, b"")
+        })?;
+    }
+
+    // Now overwrite with high-entropy ransomware bytes carrying verified attacker principal over mTLS :7000.
+    let mut seed: u64 = 0x1234_5678_9abc_def0;
+    let mut rand_bytes = |len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            out.extend_from_slice(&z.to_le_bytes()[..(len - out.len()).min(8)]);
+        }
+        out
+    };
+    for i in 0..5u64 {
+        let key = format!("docs/ledger-{i:02}.csv");
+        let payload = rand_bytes(32 << 10);
+        let res = contracts::shield::with_caller_principal(attacker, || {
+            obj_client.put_object_bytes(ds, &key, &payload, ObjectCondition::Any, b"")
+        });
+        if i == 4 {
+            // Either the 4th write triggered local auto-quarantine (blocking the 5th) or the 5th triggers it.
+            let _ = res;
+        } else {
+            res?;
+        }
+    }
+
+    assert!(
+        wait_until(5, || {
+            ingested_events
+                .lock()
+                .iter()
+                .any(|e| e.event_type == RANSOMWARE_EVENT)
+        }),
+        "agent shield alert must be forwarded to controller /v1/ctrl/events/ingest"
+    );
+
+    let alert_evt = ingested_events
+        .lock()
+        .iter()
+        .find(|e| e.event_type == RANSOMWARE_EVENT)
+        .cloned()
+        .unwrap();
+    let payload = RansomwareAlertPayload::from_cloud_event(&alert_evt)?;
+    assert_eq!(payload.principal_id, attacker);
+    assert_eq!(payload.bucket, "finance");
+    assert!(node.is_quarantined(attacker));
+
+    node.shutdown()?;
+    ctrl_srv.shutdown()
+}

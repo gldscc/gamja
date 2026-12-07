@@ -1,6 +1,7 @@
-use super::{IssuerSpec, OidcConfig, WorkloadOidcConfig};
+use super::{IssuerSpec, OidcConfig, parse_workload_algorithms};
 use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::ops::WorkloadOidcIssuerConfig;
 use jsonwebtoken::{Algorithm, Validation};
 use model::{Error, Result};
 use pki::jwks::AudClaim;
@@ -34,49 +35,52 @@ pub(super) struct Claims {
 
 enum ProviderMatch<'a> {
     Primary(&'a OidcConfig),
-    Workload(&'a WorkloadOidcConfig),
+    Workload {
+        cfg: &'a WorkloadOidcIssuerConfig,
+        algorithms: Vec<Algorithm>,
+    },
 }
 
 impl<'a> ProviderMatch<'a> {
     fn spec(&self) -> IssuerSpec<'a> {
         match self {
             Self::Primary(cfg) => IssuerSpec::from_oidc(cfg),
-            Self::Workload(cfg) => IssuerSpec::from_workload(cfg),
+            Self::Workload { cfg, .. } => IssuerSpec::from_workload(cfg),
         }
     }
 
     fn issuer(&self) -> &'a str {
         match self {
             Self::Primary(cfg) => &cfg.issuer,
-            Self::Workload(cfg) => &cfg.issuer,
+            Self::Workload { cfg, .. } => &cfg.issuer_url,
         }
     }
 
-    fn allowed_algorithms(&self) -> &'a [Algorithm] {
+    fn allowed_algorithms(&self) -> &[Algorithm] {
         match self {
             Self::Primary(cfg) => &cfg.allowed_algorithms,
-            Self::Workload(cfg) => &cfg.allowed_algorithms,
+            Self::Workload { algorithms, .. } => algorithms,
         }
     }
 
     fn audiences(&self) -> &'a [String] {
         match self {
             Self::Primary(cfg) => std::slice::from_ref(&cfg.client_id),
-            Self::Workload(cfg) => &cfg.audiences,
+            Self::Workload { cfg, .. } => &cfg.audiences,
         }
     }
 
     fn primary_client_id(&self) -> Option<&'a str> {
         match self {
             Self::Primary(cfg) => Some(&cfg.client_id),
-            Self::Workload(_) => None,
+            Self::Workload { .. } => None,
         }
     }
 
     fn jwks_uri_override(&self) -> Option<&'a str> {
         match self {
             Self::Primary(_) => None,
-            Self::Workload(cfg) => cfg.jwks_uri_override.as_deref(),
+            Self::Workload { cfg, .. } => cfg.jwks_uri_override.as_deref(),
         }
     }
 }
@@ -216,7 +220,16 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let unverified_iss = parse_unverified_issuer(token)?;
-        let candidates = collect_provider_candidates(&ext, &unverified_iss, nonce)?;
+        let workload_issuers = if nonce.is_none() {
+            let store = std::sync::Arc::clone(&self.idp_oidc);
+            tokio::task::spawn_blocking(move || store.cached_or_load())
+                .await
+                .map_err(|_| Error::ResourceExhausted("idp oidc loader worker failed".into()))??
+        } else {
+            std::sync::Arc::new(Vec::new())
+        };
+        let candidates =
+            collect_provider_candidates(&ext, &workload_issuers, &unverified_iss, nonce)?;
         let (header, kid) = decode_and_validate_jwt_header(token)?;
         let claims = self
             .verify_candidate_claims(token, &header, &kid, &candidates, nonce)
@@ -380,6 +393,7 @@ impl Authority {
 
 fn collect_provider_candidates<'a>(
     ext: &'a crate::external::ExternalAuthState,
+    workload_issuers: &'a [WorkloadOidcIssuerConfig],
     unverified_iss: &str,
     nonce: Option<&str>,
 ) -> Result<Vec<ProviderMatch<'a>>> {
@@ -390,9 +404,13 @@ fn collect_provider_candidates<'a>(
         candidates.push(ProviderMatch::Primary(primary));
     }
     if nonce.is_none() {
-        for workload in &ext.workload_oidc {
-            if workload.enabled && workload.issuer == unverified_iss {
-                candidates.push(ProviderMatch::Workload(workload));
+        for workload in workload_issuers {
+            if workload.enabled && workload.issuer_url == unverified_iss {
+                let algorithms = parse_workload_algorithms(&workload.allowed_algorithms)?;
+                candidates.push(ProviderMatch::Workload {
+                    cfg: workload,
+                    algorithms,
+                });
             }
         }
     }
