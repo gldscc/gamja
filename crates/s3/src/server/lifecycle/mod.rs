@@ -118,11 +118,7 @@ mod tests {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = crate::Config::new(
-            dir.path().to_owned(),
-            crate::test_support::in_memory_persistent_state(),
-        );
+        let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
         cfg.security
             .buckets
             .insert("test-bucket".into(), DatasetId(1));

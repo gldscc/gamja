@@ -100,12 +100,8 @@ impl ObjectService for Backend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
-    let dir = tempfile::tempdir().unwrap();
     let be = Arc::new(Backend::default());
-    let mut cfg = crate::Config::new(
-        dir.path().join("spool"),
-        crate::test_support::in_memory_persistent_state(),
-    );
+    let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
     cfg.security.buckets.insert("bucket".into(), DatasetId(7));
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
@@ -155,7 +151,6 @@ async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charge() {
-    let dir = tempfile::tempdir().unwrap();
     let be = Arc::new(Backend::default());
     let charged = Arc::new(AtomicUsize::new(0));
     let charged_clone = Arc::clone(&charged);
@@ -165,10 +160,7 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
             self.0.fetch_sub(self.1, Ordering::SeqCst);
         }
     }
-    let mut cfg = crate::Config::new(
-        dir.path().join("spool"),
-        crate::test_support::in_memory_persistent_state(),
-    );
+    let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
     cfg.security.buckets.insert("bucket".into(), DatasetId(7));
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",

@@ -84,8 +84,6 @@ data:
     {{- if .Values.registry.enabled }}
     registry_endpoint = {{ .Values.registry.publicOrigin | quote }}
     {{- end }}
-    upload_work_directory = "/var/spool/gamja/console"
-    allow_direct_admin = {{ .Values.console.allowDirectAdmin }}
     drain_timeout_seconds = {{ int .Values.console.drainTimeoutSeconds }}
 
     [auth]
@@ -143,7 +141,6 @@ data:
   gw-s3.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.s3.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.s3.metricsPort) | quote }}
-    work_directory = "/var/spool/gamja/s3"
     max_connections = {{ int .Values.s3.maxConnections }}
     max_active_requests = {{ int .Values.s3.maxActiveRequests }}
     storage_workers = {{ int .Values.s3.storageWorkers }}
@@ -157,13 +154,6 @@ data:
     drain_timeout_seconds = {{ int64 .Values.s3.drainTimeoutSeconds }}
     max_multipart_uploads = {{ int .Values.s3.maxMultipartUploads }}
     multipart_ttl_seconds = {{ int64 .Values.s3.multipartTTLSeconds }}
-
-    {{- if .Values.s3.buckets }}
-    [buckets]
-    {{- range $name, $id := .Values.s3.buckets }}
-    {{ $name | quote }} = {{ int64 $id }}
-    {{- end }}
-    {{- end }}
 
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}

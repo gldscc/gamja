@@ -227,8 +227,7 @@ async fn build_control_services(
     config: &ConsoleConfig,
 ) -> Result<ControlServices> {
     let mut provider =
-        ClusterProvider::new(pool.clone(), controller.clone(), config.allow_direct_admin)
-            .with_usage(usage_provider as _);
+        ClusterProvider::new(pool.clone(), controller.clone()).with_usage(usage_provider as _);
     if let Some(peers) = telemetry_peers {
         provider = provider.with_telemetry_peers(peers);
     }
@@ -241,11 +240,7 @@ async fn build_control_services(
         },
     )
     .await?;
-    let admin = Arc::new(AdminGuard::new(
-        pool.clone(),
-        controller.clone(),
-        config.allow_direct_admin,
-    )?);
+    let admin = Arc::new(AdminGuard::new(pool.clone(), controller.clone())?);
     let autopilot = Arc::new(AutopilotProxy::new(
         config.autopilot_url.as_deref(),
         config.autopilot_operator_token.as_deref(),
@@ -272,13 +267,10 @@ fn build_uploads(
     config: &ConsoleConfig,
     backends: &StorageBackends,
 ) -> Result<(s3::Gateway, Arc<RemoteUploads>)> {
-    let mut upload_cfg = s3::Config::new(
-        config.upload_work_directory.clone(),
-        s3::PersistentState {
-            tables: backends.tables.clone(),
-            parts: Arc::clone(&backends.web_parts),
-        },
-    );
+    let mut upload_cfg = s3::Config::new(s3::PersistentState {
+        tables: backends.tables.clone(),
+        parts: Arc::clone(&backends.web_parts),
+    });
     upload_cfg.limits.max_object_bytes = config.max_upload_bytes;
     upload_cfg.limits.max_spool_bytes = config.max_pending_upload_bytes;
     upload_cfg.multipart.max_multipart_uploads = config.max_upload_sessions;
@@ -402,7 +394,6 @@ impl ConsoleNode {
     /// providers + 4-layer guarded admin ops, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
         config.validate()?;
-        tokio::fs::create_dir_all(&config.upload_work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let mut auth_cfg = config.build_auth_config()?;
@@ -414,6 +405,11 @@ impl ConsoleNode {
 
         let pool = bootstrap_handle.agent_pool().clone();
         let controller = bootstrap_handle.controller().cloned();
+        if bootstrap_handle.mode() == ActiveBootstrapMode::Cluster && controller.is_none() {
+            return Err(Error::backend_message(
+                "cluster bootstrap missing controller client",
+            ));
+        }
 
         let backends = build_storage_backends(&pool, &config)?;
         let services = build_control_services(

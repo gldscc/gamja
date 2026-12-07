@@ -375,11 +375,10 @@ impl Harness {
     }
 }
 
-fn base_cfg(work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConfig {
+fn base_cfg(_work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConfig {
     let mut cfg = S3GatewayConfig::default();
     cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     cfg.base.metrics_bind = None;
-    cfg.work_directory = work_dir.to_path_buf();
     cfg.base.bootstrap = Some(BootstrapSettings {
         controller_seeds: Vec::new(),
         join_token: None,

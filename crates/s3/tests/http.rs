@@ -454,10 +454,10 @@ impl Running {
     }
     async fn start_cfg(
         store: Arc<dyn ObjectService>,
-        path: &Path,
+        _path: &Path,
         adj: impl FnOnce(&mut Config),
     ) -> Self {
-        let mut cfg = Config::new(path.to_owned(), memory_persistent_state());
+        let mut cfg = Config::new(memory_persistent_state());
         cfg.security
             .buckets
             .insert("test-bucket".into(), DatasetId(1));
@@ -980,7 +980,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     );
     srv.stop().await;
     drop((recs, pool));
-    std::fs::remove_dir_all(&tr).unwrap();
+    assert!(!tr.exists());
 
     let pool = pool::Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
     let srv = Running::start_native(&pool, &tr).await;
@@ -997,7 +997,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     );
     srv.stop().await;
     drop(pool);
-    std::fs::remove_dir_all(&tr).unwrap();
+    assert!(!tr.exists());
 
     let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
     let srv = Running::start_native(&pool, &tr).await;
@@ -1180,7 +1180,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let ver = be.head_object(DatasetId(1), "replay").unwrap().version;
         srv.stop().await;
         drop((be, pool));
-        std::fs::remove_dir_all(&tmp).unwrap();
+        assert!(!tmp.exists());
 
         let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
         let be = open_be(&pool, false);

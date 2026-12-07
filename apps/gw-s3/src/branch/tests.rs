@@ -468,16 +468,12 @@ impl s3::CredentialProvider for BranchTestProvider {
 
 #[tokio::test]
 async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac() {
-    let dir = tempfile::tempdir().unwrap();
     let raw = Arc::new(TestObjects::default());
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw.clone()));
-    let mut cfg = s3::Config::new(
-        dir.path().to_path_buf(),
-        s3::PersistentState {
-            tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
-            parts: Arc::new(TestObjects::default()),
-        },
-    );
+    let mut cfg = s3::Config::new(s3::PersistentState {
+        tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
+        parts: Arc::new(TestObjects::default()),
+    });
     cfg.security.buckets.insert("demo".into(), DatasetId(1));
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     let gw = s3::Gateway::new(objects, cfg).unwrap();
@@ -638,13 +634,13 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
 }
 
 fn build_gateway_for_branch_mpu(
-    dir: &std::path::Path,
+    _dir: &std::path::Path,
     raw: Arc<TestObjects>,
     tables: PlatformTableClient,
     parts: Arc<TestObjects>,
 ) -> s3::Gateway {
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
-    let mut cfg = s3::Config::new(dir.to_path_buf(), s3::PersistentState { tables, parts });
+    let mut cfg = s3::Config::new(s3::PersistentState { tables, parts });
     cfg.security.buckets.insert("demo".into(), DatasetId(1));
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     s3::Gateway::new(objects, cfg).unwrap()

@@ -24,14 +24,6 @@ impl ConsoleConfig {
             "invalid GAMJA_NFS_PORT",
         )?;
         env.set_opt_str("GAMJA_REGISTRY_ENDPOINT", &mut self.registry_endpoint);
-        env.set_path(
-            "GAMJA_CONSOLE_UPLOAD_WORK_DIR",
-            &mut self.upload_work_directory,
-        );
-        env.set_bool(
-            "GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN",
-            &mut self.allow_direct_admin,
-        )?;
         env.set_parsed(
             "GAMJA_CONSOLE_INTERVAL_SECS",
             &mut self.interval_seconds,

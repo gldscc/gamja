@@ -459,10 +459,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stage_range_for_part_hashes_inline_across_empty_buffered_and_streaming_backings() {
-        let dir = tempfile::tempdir().unwrap();
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(dir.path().to_owned(), persistent);
+        let mut cfg = Config::new(persistent);
         cfg.security
             .buckets
             .insert("bucket".into(), model::DatasetId(1));
@@ -556,10 +555,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let stream_dir = tempfile::tempdir().unwrap();
         let stream_persistent = crate::test_support::in_memory_persistent_state();
         let stream_parts = stream_persistent.parts.clone();
-        let mut stream_cfg = Config::new(stream_dir.path().to_owned(), stream_persistent);
+        let mut stream_cfg = Config::new(stream_persistent);
         stream_cfg
             .security
             .buckets
@@ -607,10 +605,9 @@ mod tests {
 
     #[tokio::test]
     async fn upload_part_copy_rejects_control_separator_in_copy_source() {
-        let dir = tempfile::tempdir().unwrap();
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(dir.path().to_owned(), persistent);
+        let mut cfg = Config::new(persistent);
         cfg.security
             .buckets
             .insert("bucket".into(), model::DatasetId(1));
@@ -746,7 +743,7 @@ mod tests {
             inner: pool.user_objects(),
             get_range_calls: AtomicUsize::new(0),
         });
-        let mut cfg = Config::new(dir.path().to_owned(), persistent);
+        let mut cfg = Config::new(persistent);
         cfg.security
             .buckets
             .insert("bucket".into(), model::DatasetId(1));

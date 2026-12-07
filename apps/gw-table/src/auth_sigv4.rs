@@ -45,7 +45,6 @@ pub struct TableAuthContext<'a> {
 pub struct SigV4Verifier {
     sigv4: auth::sigv4::SigV4Verifier,
     region: String,
-    require_sigv4: bool,
     authority: Option<Arc<auth::Authority>>,
     sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
@@ -53,7 +52,6 @@ pub struct SigV4Verifier {
 impl SigV4Verifier {
     pub fn new(
         region: impl Into<String>,
-        require_sigv4: bool,
         max_clock_skew_secs: u64,
         authority: Option<Arc<auth::Authority>>,
     ) -> model::Result<Self> {
@@ -63,7 +61,6 @@ impl SigV4Verifier {
         Ok(Self {
             sigv4,
             region,
-            require_sigv4,
             authority,
             sync_tracker: None,
         })
@@ -96,12 +93,6 @@ impl SigV4Verifier {
         ctx: &TableAuthContext<'_>,
         now_secs: u64,
     ) -> Result<AuthIdentity, DynamoError> {
-        if !self.require_sigv4 && !request.headers.contains_key(http::header::AUTHORIZATION) {
-            return Ok(AuthIdentity {
-                access_key: "anonymous".to_owned(),
-                principal: "anonymous".to_owned(),
-            });
-        }
         if let Some(tracker) = &self.sync_tracker
             && tracker.is_stale_configured(now_ms())
         {

@@ -1,7 +1,7 @@
 //! Durable multipart sessions, part storage, completion, and bounded listings.
 //!
-//! All multipart state is owned by [`crate::PersistentState`]. Local files in
-//! `multipart_dir/temporary` are transient unacknowledged request input only.
+//! All multipart state and part data are owned by [`crate::PersistentState`]
+//! (fully stateless gateway with zero local-disk spool directories).
 
 mod combiner;
 mod common;

@@ -194,15 +194,11 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     };
 
     // Start a live S3 gateway using Authority as its credential provider.
-    let tmp = tempfile::tempdir().unwrap();
     let objects = Arc::new(MemObjects::default());
-    let mut s3_cfg = s3::Config::new(
-        tmp.path().to_owned(),
-        s3::PersistentState {
-            tables: test_tables(),
-            parts: objects.clone(),
-        },
-    );
+    let mut s3_cfg = s3::Config::new(s3::PersistentState {
+        tables: test_tables(),
+        parts: objects.clone(),
+    });
     s3_cfg
         .security
         .buckets
@@ -237,7 +233,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         authority: Arc::clone(&authority),
         ops: Arc::new(
             OpsProxyService::new(
-                Arc::new(ClusterProvider::new(pool.clone(), None, false)),
+                Arc::new(ClusterProvider::new(pool.clone(), None)),
                 None,
                 true,
             )

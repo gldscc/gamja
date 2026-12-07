@@ -34,10 +34,7 @@ async fn reject_no_continue(
 }
 
 fn no_spools(path: &Path) {
-    assert_eq!(
-        std::fs::read_dir(path.join("temporary")).unwrap().count(),
-        0
-    );
+    assert!(!path.join("temporary").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -67,7 +64,6 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
         assert!(st == 412 && resp.contains("<Code>PreconditionFailed</Code>"));
         no_spools(dir.path());
     }
-    std::fs::remove_dir(dir.path().join("temporary")).unwrap();
     let big = "x".repeat(2049);
     let h = [
         ("x-amz-copy-source", "/test-bucket/existing"),
@@ -227,7 +223,9 @@ async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
     let etag = srv.part("mp-gz", &id, 1, &gz, &[]).await.etag();
     srv.stop().await;
     drop(pool);
-    std::fs::remove_dir_all(&tr).unwrap();
+    if tr.exists() {
+        std::fs::remove_dir_all(&tr).unwrap();
+    }
     let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
     let srv = Running::start_native(&pool, &tr).await;
     let xml = complete_xml(&[(1, &etag, None)]);

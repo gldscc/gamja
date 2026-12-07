@@ -3,7 +3,8 @@
 //!   60s `confirmation_token` bound to `(session_id, actor, canonical_command)` + impact summary;
 //!   `POST /console/api/admin/ops` verifies token signature, expiry, and typed target confirmation).
 //! - Layer 4: Immutable BLAKE3 hash-chained audit log via `gamja-controller:7443/v1/ctrl/admin/execute`
-//!   (or explicit `allow_direct_admin` direct-agent execution with local hash-chained audit ring).
+//!   in Cluster mode (or direct mTLS agent execution with local hash-chained audit ring strictly
+//!   when booted in controller-less `ActiveBootstrapMode::DirectAgent`).
 
 pub mod ops;
 pub mod pipeline;
@@ -22,21 +23,15 @@ pub struct AdminGuard {
     signer: ConfirmationSigner,
     pool: AgentPool,
     controller: Option<ControllerClient>,
-    allow_direct_admin: bool,
     direct_audit: Mutex<DirectAuditRing>,
 }
 
 impl AdminGuard {
-    pub fn new(
-        pool: AgentPool,
-        controller: Option<ControllerClient>,
-        allow_direct_admin: bool,
-    ) -> Result<Self> {
+    pub fn new(pool: AgentPool, controller: Option<ControllerClient>) -> Result<Self> {
         Ok(Self {
             signer: ConfirmationSigner::generate()?,
             pool,
             controller,
-            allow_direct_admin,
             direct_audit: Mutex::new(DirectAuditRing::default()),
         })
     }
@@ -46,7 +41,6 @@ impl AdminGuard {
             signer: &self.signer,
             pool: &self.pool,
             controller: self.controller.as_ref(),
-            allow_direct_admin: self.allow_direct_admin,
             direct_audit: &self.direct_audit,
         }
     }

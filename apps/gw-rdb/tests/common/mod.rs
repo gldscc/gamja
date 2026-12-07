@@ -50,6 +50,10 @@ pub struct LiveRdbStack {
 
 impl LiveRdbStack {
     pub async fn start() -> Self {
+        Self::start_with_id_vault(None).await
+    }
+
+    pub async fn start_with_id_vault(id_vault_url: Option<String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("agent-rdb-e2e.img");
         drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
@@ -98,7 +102,7 @@ impl LiveRdbStack {
             metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
-            require_sigv4: true,
+            id_vault_url,
             pg_tls: PgTlsSettings {
                 cert_file: Some(pg_cert_path),
                 key_file: Some(pg_key_path),

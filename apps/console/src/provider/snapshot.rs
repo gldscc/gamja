@@ -41,16 +41,15 @@ impl ClusterProvider {
             }
         };
 
-        let mut management = vec!["analyze".to_owned(), "plan_placement".to_owned()];
-        if self.controller.is_some() || self.allow_direct_admin {
-            management.extend([
-                "grow".to_owned(),
-                "join".to_owned(),
-                "drain".to_owned(),
-                "replace".to_owned(),
-                "remove".to_owned(),
-            ]);
-        }
+        let mut management = vec![
+            "analyze".to_owned(),
+            "plan_placement".to_owned(),
+            "grow".to_owned(),
+            "join".to_owned(),
+            "drain".to_owned(),
+            "replace".to_owned(),
+            "remove".to_owned(),
+        ];
         management.truncate(8);
 
         let (storage_usage, storage_usage_summary) = self.bounded_usage_summary();

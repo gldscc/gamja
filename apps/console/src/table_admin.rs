@@ -129,7 +129,6 @@ pub(crate) struct CompactOpOutcome {
 pub(crate) fn execute_compact(
     controller: Option<&ControllerClient>,
     pool: &AgentPool,
-    allow_direct_admin: bool,
     table: &str,
     index_name: &str,
     partition_id: Option<u64>,
@@ -155,9 +154,6 @@ pub(crate) fn execute_compact(
         });
     }
 
-    if !allow_direct_admin {
-        return Err(Error::Unauthorized);
-    }
     let client = pool.table_client()?;
     let table_id = resolve_agent_table_id(&client, table)?;
     let req = CompactVectorsReq {

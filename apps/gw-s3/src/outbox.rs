@@ -207,13 +207,6 @@ impl S3OutboxEmitter {
         })
     }
 
-    /// Seed additional `bucket -> DatasetId` mappings into the fast in-memory cache.
-    pub fn seed_buckets(&self, buckets: &BTreeMap<String, DatasetId>) {
-        for (name, &ds) in buckets {
-            self.buckets.insert(ds, Arc::<str>::from(name.as_str()));
-        }
-    }
-
     /// Non-blocking `try_send` for `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
     /// Never blocks or stalls the caller even when the queue is full or sink is slow/offline.
     pub fn try_emit_put(&self, dataset: DatasetId, key: &str, info: &ObjectInfo) {

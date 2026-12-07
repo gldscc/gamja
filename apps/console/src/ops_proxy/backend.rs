@@ -441,7 +441,7 @@ mod tests {
         let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
         let pool =
             AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
-        Arc::new(ClusterProvider::new(pool, None, false))
+        Arc::new(ClusterProvider::new(pool, None))
     }
 
     #[tokio::test]

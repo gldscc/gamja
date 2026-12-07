@@ -138,7 +138,6 @@ services:
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
       GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}
       GAMJA_REGISTRY_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
-      GAMJA_CONSOLE_UPLOAD_WORK_DIR: /var/spool/gamja/console
       GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_admin
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_CONSOLE_JOIN_TOKEN:-}
@@ -148,7 +147,6 @@ services:
       - source: bootstrap_admin
         target: bootstrap_admin
     volumes:
-      - console-spool:/var/spool/gamja/console
       - console-pki:/run/gamja/pki
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
@@ -177,11 +175,9 @@ services:
       GAMJA_NODE_ID: ${GAMJA_GW_S3_NODE_ID:-gamja-gw-s3-1}
       GAMJA_S3_BIND: 0.0.0.0:9000
       GAMJA_METRICS_BIND: 0.0.0.0:9090
-      GAMJA_S3_WORK_DIR: /var/spool/gamja/s3
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
       GAMJA_S3_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
-      GAMJA_S3_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_S3_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
@@ -189,7 +185,6 @@ services:
       GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
       GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
     volumes:
-      - s3-spool:/var/spool/gamja/s3
       - gw-s3-pki:/run/gamja/pki
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
@@ -540,9 +535,7 @@ volumes:
   controller-state:
   agent-data:
   agent-pki:
-  console-spool:
   console-pki:
-  s3-spool:
   gw-s3-pki:
   gw-nfs-pki:
   gw-registry-pki:

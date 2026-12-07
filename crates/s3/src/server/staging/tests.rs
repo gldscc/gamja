@@ -31,7 +31,11 @@ fn blob_from_chunks(chunks: Vec<&'static [u8]>) -> StreamingBlob {
 }
 
 fn temp_file_count(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join("temporary"))
+    let tmp = dir.join("temporary");
+    if !tmp.exists() {
+        return 0;
+    }
+    std::fs::read_dir(tmp)
         .unwrap()
         .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_file())
         .count()
@@ -69,11 +73,8 @@ fn memory_reserve_tracker(
     (used, calls, reserve)
 }
 
-fn test_config(dir: &Path) -> Config {
-    let mut cfg = Config::new(
-        dir.to_owned(),
-        crate::test_support::in_memory_persistent_state(),
-    );
+fn test_config(_dir: &Path) -> Config {
+    let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
     cfg.security.buckets.insert("bucket".into(), DatasetId(1));
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
@@ -469,13 +470,10 @@ async fn receive_part_and_stage_range_avoid_disk_spill_and_support_prepared_inge
         enable_prepare: true,
         range_data: Vec::new(),
     });
-    let mut part_cfg = Config::new(
-        dir2.path().to_owned(),
-        crate::PersistentState {
-            tables: crate::test_support::mem_tables(),
-            parts: parts_stub.clone(),
-        },
-    );
+    let mut part_cfg = Config::new(crate::PersistentState {
+        tables: crate::test_support::mem_tables(),
+        parts: parts_stub.clone(),
+    });
     part_cfg
         .security
         .buckets

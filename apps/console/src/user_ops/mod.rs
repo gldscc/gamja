@@ -194,7 +194,7 @@ pub(crate) mod tests {
             authority,
             ops: Arc::new(
                 OpsProxyService::new(
-                    Arc::new(ClusterProvider::new(pool.clone(), None, false)),
+                    Arc::new(ClusterProvider::new(pool.clone(), None)),
                     None,
                     true,
                 )

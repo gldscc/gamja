@@ -442,24 +442,116 @@ async fn send_raw_http(
     (status, head.to_owned(), resp_body.to_owned())
 }
 
+fn format_amz_date(secs: u64) -> String {
+    let (sec, rem) = (secs % 60, secs / 60);
+    let (min, rem) = (rem % 60, rem / 60);
+    let (hr, z) = (rem % 24, (rem / 24) as i64 + 719_468);
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097) as u64);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    format!(
+        "{:04}{m:02}{d:02}T{hr:02}{min:02}{sec:02}Z",
+        yoe as i64 + era * 400 + i64::from(m <= 2)
+    )
+}
+
+async fn make_sqs_test_authority() -> (Arc<auth::Authority>, String, String) {
+    let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        contracts::test_support::MemTable::new(),
+    ));
+    let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password = Some("GwSqs-Test-Admin-1234!".to_owned().into());
+    let authority = auth::Authority::new(tables, cfg).await.unwrap();
+    let sess = authority
+        .local_login(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwSqs-Test-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let created = authority
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "gw-sqs-test-key".into(),
+                description: "gw-sqs unit test".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#
+                        .to_owned(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ak = created.access_key;
+    let sk = created.secret_access_key.expose_secret().to_owned();
+    (authority, ak, sk)
+}
+
+async fn send_signed_http(
+    addr: std::net::SocketAddr,
+    ak: &str,
+    sk: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, String) {
+    let host = addr.to_string();
+    let amz_date = format_amz_date(model::time::now_secs());
+    let target = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("X-Amz-Target"))
+        .map(|(_, v)| *v);
+    let payload_hash = auth::sigv4::sha256_hex(body);
+    let auth_header = sign_v4(
+        SigV4Credentials {
+            access_key: ak,
+            secret_key: sk,
+            region: "us-east-1",
+            service: "sqs",
+        },
+        "POST",
+        path,
+        &host,
+        &amz_date,
+        target,
+        body,
+    );
+    let mut all_headers: Vec<(&str, &str)> = headers.to_vec();
+    all_headers.push(("X-Amz-Date", &amz_date));
+    all_headers.push(("X-Amz-Content-Sha256", &payload_hash));
+    all_headers.push(("Authorization", &auth_header));
+    send_raw_http(addr, path, &all_headers, body).await
+}
+
 #[test]
 fn config_env_overrides_and_validation() {
     let cfg = SqsGatewayConfig::from_env_with(|k| match k {
         "GAMJA_SQS_BIND" => Some("127.0.0.1:8085".into()),
         "GAMJA_SQS_REGION" => Some("ap-northeast-2".into()),
-        "GAMJA_SQS_REQUIRE_SIGV4" => Some("false".into()),
         _ => None,
     })
     .unwrap();
     assert_eq!(cfg.bind.port(), 8085);
     assert_eq!(cfg.region, "ap-northeast-2");
-    assert!(!cfg.require_sigv4);
 }
 
 #[tokio::test]
 async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
-    let verifier = Arc::new(SigV4Verifier::new("us-east-1", false, 300, None).unwrap());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
     let app = SqsGatewayApp::new(
         backend,
         verifier,
@@ -480,8 +572,10 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     ));
 
     // 1. awsJson1_0: CreateQueue -> SendMessage -> ReceiveMessage -> Missing Queue error
-    let (st, _, body) = send_raw_http(
+    let (st, _, body) = send_signed_http(
         addr,
+        &ak,
+        &sk,
         "/",
         &[
             ("X-Amz-Target", "AmazonSQS.CreateQueue"),
@@ -494,8 +588,10 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let created: serde_json::Value = serde_json::from_str(&body).unwrap();
     let q_url = created["QueueUrl"].as_str().unwrap().to_owned();
 
-    let (st, _, _) = send_raw_http(
+    let (st, _, _) = send_signed_http(
         addr,
+        &ak,
+        &sk,
         "/",
         &[
             ("X-Amz-Target", "AmazonSQS.SendMessage"),
@@ -515,8 +611,10 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     assert_eq!(st, 200);
 
     // 2. Legacy 2012-11-05 Query XML: ReceiveMessage via QueueUrl inferred from URL path
-    let (st, _, xml_body) = send_raw_http(
+    let (st, _, xml_body) = send_signed_http(
         addr,
+        &ak,
+        &sk,
         "/000000000000/dual-wire-q",
         &[("Content-Type", "application/x-www-form-urlencoded")],
         b"Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=1&MessageAttributeName.1=All",
@@ -533,8 +631,10 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     );
 
     // 3. Exact AWS error code on both protocols
-    let (st, head, err_json) = send_raw_http(
+    let (st, head, err_json) = send_signed_http(
         addr,
+        &ak,
+        &sk,
         "/",
         &[
             ("X-Amz-Target", "AmazonSQS.GetQueueUrl"),
@@ -547,8 +647,10 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     assert!(head.contains("AWS.SimpleQueueService.NonExistentQueue;Sender"));
     assert!(err_json.contains("QueueDoesNotExist"));
 
-    let (st, _, err_xml) = send_raw_http(
+    let (st, _, err_xml) = send_signed_http(
         addr,
+        &ak,
+        &sk,
         "/",
         &[("Content-Type", "application/x-www-form-urlencoded")],
         b"Action=GetQueueUrl&Version=2012-11-05&QueueName=no-such-q",
@@ -573,7 +675,7 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
 
 #[tokio::test]
 async fn sigv4_sqs_service_rejects_missing_or_wrong_scope() {
-    let verifier = SigV4Verifier::new("us-east-1", true, 300, None).unwrap();
+    let verifier = SigV4Verifier::new("us-east-1", 300, None).unwrap();
     let headers = HeaderMap::new();
     let err = verifier
         .verify_and_authorize(
@@ -633,4 +735,117 @@ async fn sigv4_sqs_service_rejects_missing_or_wrong_scope() {
         .await
         .unwrap_err();
     assert_eq!(err2.code, contracts::sqs::SqsErrorCode::AccessDenied);
+}
+
+#[tokio::test]
+async fn unsigned_sqs_request_enforces_anonymous_authorizer_and_staleness() {
+    let (authority, _ak, _sk) = make_sqs_test_authority().await;
+    let queue_arn = "arn:aws:sqs:us-east-1:root:public-q".to_owned();
+    let tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(
+        model::time::now_ms(),
+        60_000,
+    ));
+    let verifier = SigV4Verifier::new("us-east-1", 300, Some(authority))
+        .unwrap()
+        .with_sync_tracker(Arc::clone(&tracker));
+    let headers = HeaderMap::new();
+
+    // 1. No resource policy -> default-deny for anonymous caller.
+    let denied = verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            },
+            "sqs:SendMessage",
+            true,
+            SqsAuthContext {
+                resource_arn: queue_arn.clone(),
+                resource_policy_namespace: Some("root".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, contracts::sqs::SqsErrorCode::AccessDenied);
+
+    // 2. Wildcard Principal "*" must still deny anonymous callers; explicit {"Gamja":"anonymous"} permits.
+    let star_policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"sqs:SendMessage","Resource":"{queue_arn}"}}]}}"#
+    );
+    let star_denied = verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            },
+            "sqs:SendMessage",
+            true,
+            SqsAuthContext {
+                resource_arn: queue_arn.clone(),
+                resource_policy_json: Some(star_policy),
+                resource_policy_namespace: Some("root".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(star_denied.code, contracts::sqs::SqsErrorCode::AccessDenied);
+
+    let public_policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Gamja":"anonymous"}},"Action":"sqs:SendMessage","Resource":"{queue_arn}"}}]}}"#
+    );
+    let allowed = verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            },
+            "sqs:SendMessage",
+            true,
+            SqsAuthContext {
+                resource_arn: queue_arn.clone(),
+                resource_policy_json: Some(public_policy.clone()),
+                resource_policy_namespace: Some("root".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("explicit queue resource policy must allow Principal::anonymous()");
+    assert_eq!(allowed.principal, "anonymous");
+    assert_eq!(allowed.namespace, "root");
+
+    // 3. Stale SecuritySyncTracker rejects unsigned requests even with allow-all queue policy.
+    let stale_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(1, 1_000));
+    let stale_verifier = verifier.with_sync_tracker(stale_tracker);
+    let stale_err = stale_verifier
+        .verify_and_authorize(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            },
+            "sqs:SendMessage",
+            true,
+            SqsAuthContext {
+                resource_arn: queue_arn,
+                resource_policy_json: Some(public_policy),
+                resource_policy_namespace: Some("root".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, contracts::sqs::SqsErrorCode::AccessDenied);
 }

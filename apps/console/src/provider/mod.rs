@@ -50,15 +50,10 @@ pub struct ClusterProvider {
     usage_cache: Mutex<Option<(Instant, StorageUsageReport)>>,
     pub(super) started: Instant,
     pub(super) started_at_ms: u64,
-    pub(super) allow_direct_admin: bool,
 }
 
 impl ClusterProvider {
-    pub fn new(
-        pool: AgentPool,
-        controller: Option<ControllerClient>,
-        allow_direct_admin: bool,
-    ) -> Self {
+    pub fn new(pool: AgentPool, controller: Option<ControllerClient>) -> Self {
         let telemetry_resolver = TelemetryClientResolver::new(pool.clone(), None);
         Self {
             pool,
@@ -71,7 +66,6 @@ impl ClusterProvider {
             usage_cache: Mutex::new(None),
             started: Instant::now(),
             started_at_ms: now_ms(),
-            allow_direct_admin,
         }
     }
 

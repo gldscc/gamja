@@ -18,9 +18,8 @@ use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, bounded_memory_reserve, capture_error,
     drain_async_gateway, open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
-use model::{DatasetId, Result};
+use model::Result;
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -64,27 +63,18 @@ struct S3ObjectPipeline {
     writers: Arc<RecentWriterTracker>,
 }
 
-fn build_object_pipeline(
-    pool: &transport::AgentPool,
-    config: &S3GatewayConfig,
-) -> Result<S3ObjectPipeline> {
+fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline> {
     let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let s3_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
     let tables = pool.platform_tables();
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
 
-    let initial_buckets: BTreeMap<String, DatasetId> = config
-        .access
-        .buckets
-        .iter()
-        .map(|(k, &v)| (k.clone(), DatasetId(v)))
-        .collect();
     let outbox_sink: Arc<dyn OutboxSink> =
         Arc::new(AutoRagRpcOutboxSink::new(pool.autorag_client()?));
     let outbox = S3OutboxEmitter::start(
         DEFAULT_OUTBOX_CAPACITY,
-        &initial_buckets,
+        &std::collections::BTreeMap::new(),
         Some(catalog.clone()),
         outbox_sink,
     );
@@ -119,22 +109,10 @@ async fn build_s3_config(
     authority: Arc<auth::Authority>,
     sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
 ) -> Result<s3::Config> {
-    let mut s3_cfg = s3::Config::new(
-        config.work_directory.clone(),
-        s3::PersistentState {
-            tables: pipeline.tables.clone(),
-            parts: Arc::clone(&pipeline.s3_parts),
-        },
-    );
-    s3_cfg.security.buckets = config
-        .access
-        .buckets
-        .iter()
-        .map(|(k, &v)| (k.clone(), DatasetId(v)))
-        .collect();
-    if !s3_cfg.security.buckets.is_empty() {
-        pipeline.outbox.seed_buckets(&s3_cfg.security.buckets);
-    }
+    let mut s3_cfg = s3::Config::new(s3::PersistentState {
+        tables: pipeline.tables.clone(),
+        parts: Arc::clone(&pipeline.s3_parts),
+    });
     s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
     s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
     if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms)? {
@@ -199,14 +177,13 @@ impl S3GatewayNode {
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
     pub async fn start(config: S3GatewayConfig) -> Result<Self> {
         config.validate()?;
-        tokio::fs::create_dir_all(&config.work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let pipeline = build_object_pipeline(&pool, &config)?;
+        let pipeline = build_object_pipeline(&pool)?;
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;

@@ -37,7 +37,6 @@ pub struct SqsAuthContext {
 pub struct SigV4Verifier {
     sigv4: auth::sigv4::SigV4Verifier,
     region: String,
-    require_sigv4: bool,
     authority: Option<Arc<auth::Authority>>,
     sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
@@ -45,7 +44,6 @@ pub struct SigV4Verifier {
 impl SigV4Verifier {
     pub fn new(
         region: impl Into<String>,
-        require_sigv4: bool,
         max_clock_skew_secs: u64,
         authority: Option<Arc<auth::Authority>>,
     ) -> model::Result<Self> {
@@ -55,7 +53,6 @@ impl SigV4Verifier {
         Ok(Self {
             sigv4,
             region,
-            require_sigv4,
             authority,
             sync_tracker: None,
         })
@@ -77,19 +74,35 @@ impl SigV4Verifier {
         is_write: bool,
         ctx: SqsAuthContext,
     ) -> Result<AuthIdentity, SqsError> {
-        if !self.require_sigv4 && !request.headers.contains_key(http::header::AUTHORIZATION) {
-            return Ok(AuthIdentity {
-                access_key: "anonymous".to_owned(),
-                principal: "anonymous".to_owned(),
-                namespace: "root".to_owned(),
-            });
-        }
         if let Some(tracker) = &self.sync_tracker
             && tracker.is_stale_configured(now_ms())
         {
             return Err(SqsError::access_denied(
                 "security state synchronization is stale",
             ));
+        }
+
+        if !request.headers.contains_key(http::header::AUTHORIZATION) {
+            let Some(authority) = &self.authority else {
+                return Err(SqsError::access_denied("missing authorization header"));
+            };
+            let anon_ns = ctx
+                .resource_policy_namespace
+                .clone()
+                .unwrap_or_else(|| "root".to_owned());
+            authorize_via_authorizer(
+                Arc::clone(authority.authorizer()),
+                Principal::anonymous(),
+                action,
+                (None, None),
+                ctx,
+            )
+            .await?;
+            return Ok(AuthIdentity {
+                access_key: String::new(),
+                principal: "anonymous".to_owned(),
+                namespace: anon_ns,
+            });
         }
 
         let now_secs = model::time::now_secs();

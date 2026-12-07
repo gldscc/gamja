@@ -350,13 +350,10 @@ mod tests {
 
     fn build_gateway_with_authz_counter(
         store: Arc<BatchTestStore>,
-        dir: &std::path::Path,
+        _dir: &std::path::Path,
         policy_json: Option<&str>,
     ) -> (Gateway, Arc<AtomicUsize>) {
-        let mut cfg = Config::new(
-            dir.join("spool"),
-            crate::test_support::in_memory_persistent_state(),
-        );
+        let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
         cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
         cfg.security.credential_provider =
             Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));

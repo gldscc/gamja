@@ -152,11 +152,8 @@ impl ObjectService for CountingListStore {
     }
 }
 
-fn build_gateway(store: Arc<CountingListStore>, dir: &std::path::Path) -> Gateway {
-    let mut cfg = Config::new(
-        dir.join("spool"),
-        crate::test_support::in_memory_persistent_state(),
-    );
+fn build_gateway(store: Arc<CountingListStore>, _dir: &std::path::Path) -> Gateway {
+    let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
     cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
     cfg.security.credential_provider =
         Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));

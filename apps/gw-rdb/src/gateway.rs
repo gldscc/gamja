@@ -3,7 +3,11 @@
 use crate::{
     auth::{RdsDataVerifier, RdsIamVerifier},
     config::RdbGatewayConfig,
-    data_api::{RdsDataApiApp, serve_data_api},
+    data_api::{
+        RdsDataApiApp,
+        secret::{HttpSecretsManagerResolver, SecretResolver},
+        serve_data_api,
+    },
     pgwire::{PgWireServer, serve_pgwire},
     tls::load_pg_tls,
 };
@@ -80,7 +84,6 @@ impl RdbGatewayNode {
         let data_verifier = Arc::new(
             RdsDataVerifier::new(
                 config.region.clone(),
-                config.require_sigv4,
                 config.max_clock_skew_seconds,
                 Some(Arc::clone(&authority)),
             )
@@ -93,9 +96,24 @@ impl RdbGatewayNode {
             config.cluster.clone(),
             pg_tls,
         );
-        let data_app = RdsDataApiApp::new(
+        let secret_resolver: Option<Arc<dyn SecretResolver>> = config
+            .id_vault_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| {
+                HttpSecretsManagerResolver::new(
+                    url,
+                    &config.region,
+                    config.auth.allow_insecure_loopback,
+                )
+                .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
+            })
+            .transpose()?;
+        let data_app = RdsDataApiApp::with_secret_resolver(
             backend,
             data_verifier,
+            secret_resolver,
             config.cluster.clone(),
             config.max_active_requests,
             config.max_body_bytes,

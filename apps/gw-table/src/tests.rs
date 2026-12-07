@@ -12,7 +12,7 @@ use crate::{
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
     test_support::{
         MapCluster, TestTablePort, format_amz_date, http_post_json, impl_table_port, item_key,
-        make_auth_verifier, make_schema, make_verifier, split_dir, start_gateway, test_adm,
+        make_auth_verifier, make_schema, register_test_creds, split_dir, start_gateway, test_adm,
     },
 };
 use contracts::table::{
@@ -628,17 +628,19 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         inner,
         delay: Duration::from_millis(120),
     });
+    let (verifier, ak, sk) = make_auth_verifier(None).await;
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
         backend,
         Arc::new(test_adm()),
-        make_verifier(false, None),
+        verifier,
         4 << 20,
         Duration::from_millis(25),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    register_test_creds(addr, ak, sk);
     let (tx, rx) = tokio::sync::watch::channel(false);
     let srv = tokio::spawn(async move {
         serve_http(listener, app, 16, Duration::from_secs(5), rx)
@@ -683,7 +685,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
     ];
 
     for (target, body) in write_cases {
-        let (status, err) = http_post_json(addr, "/", Some(target), None, &body).await;
+        let (status, err) = http_post_json(addr, "/", Some(target), Some("dynamodb"), &body).await;
         assert_eq!(status, 500, "write timeout for {target} must return 500");
         assert!(
             err["__type"]
@@ -706,7 +708,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         addr,
         "/",
         Some("DynamoDB_20120810.GetItem"),
-        None,
+        Some("dynamodb"),
         &json!({"TableName":"orders","Key":{"pk":{"S":"k1"}}}),
     )
     .await;

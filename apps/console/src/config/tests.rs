@@ -64,7 +64,6 @@ fn console_domain_sub_configs_validate_and_round_trip() {
     let telemetry = ConsoleTelemetryConfig {
         interval_seconds: 10,
         history_samples: 60,
-        allow_direct_admin: true,
     };
     telemetry.validate().unwrap();
     let bad_telemetry = ConsoleTelemetryConfig {
@@ -78,7 +77,6 @@ fn console_domain_sub_configs_validate_and_round_trip() {
         max_pending_upload_bytes: 2048,
         max_upload_sessions: 16,
         upload_ttl_seconds: 120,
-        ..ConsoleUploadLimits::default()
     };
     uploads.validate().unwrap();
 
@@ -90,7 +88,7 @@ fn console_domain_sub_configs_validate_and_round_trip() {
     let cfg = ConsoleConfig::default()
         .with_origin_security(origin.clone())
         .with_telemetry(telemetry)
-        .with_upload_limits(uploads.clone());
+        .with_upload_limits(uploads);
     assert_eq!(cfg.origin_security(), origin);
     assert_eq!(cfg.telemetry(), telemetry);
     assert_eq!(cfg.upload_limits(), uploads);
