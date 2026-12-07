@@ -24,11 +24,16 @@ pub(super) fn verified_source(
     value: &Upload,
     digest: &str,
 ) -> Result<Option<model::ObjectInfo>> {
-    let Some(capability) = state.objects.cloning() else {
+    let capability = state.objects.cloning().ok_or_else(Error::busy)?;
+    if value.parts != 1 {
         return Ok(None);
-    };
-    if value.parts != 1 || value.bytes > capability.max_bytes() {
-        return Ok(None);
+    }
+    if value.bytes > capability.max_bytes() {
+        return Err(Error::new(
+            413,
+            "SIZE_INVALID",
+            "upload exceeds cloning limit",
+        ));
     }
     let (part, _) = storage::load::<Part>(state, &part_key(&value.id, 0))?
         .ok_or_else(|| Error::new(500, "UNKNOWN", "clone part metadata missing"))?;

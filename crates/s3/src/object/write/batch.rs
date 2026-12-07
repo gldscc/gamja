@@ -8,7 +8,7 @@
 use super::super::storage_error;
 use crate::{
     Gateway,
-    authentication::{allowed, authorize},
+    authentication::{authorize, evaluate_batch_permissions},
     server::{State, capture_request_scope, with_request_scope_sync},
 };
 use model::{
@@ -54,37 +54,45 @@ pub(crate) async fn delete_objects(
     let quiet = req.input.delete.quiet == Some(true);
     let mut outcomes: Vec<Option<EntryOutcome>> = Vec::with_capacity(objects.len());
     outcomes.resize_with(objects.len(), || None);
-    let mut targets: Vec<(usize, DeleteTarget)> = Vec::with_capacity(objects.len());
+    let mut candidates: Vec<(usize, DeleteTarget)> = Vec::with_capacity(objects.len());
 
     for (idx, obj) in objects.iter().enumerate() {
         if let Err(err) = validate_entry(obj) {
             outcomes[idx] = Some(EntryOutcome::Error(err));
             continue;
         }
-        let permitted = allowed(
-            &gateway.state,
-            &req,
-            "s3:DeleteObject",
-            Some(&req.input.bucket),
-            Some(&obj.key),
-        )
-        .await?;
-        if !permitted {
-            outcomes[idx] = Some(EntryOutcome::Error(entry_error(
-                obj.key.clone(),
-                obj.version_id.clone(),
-                S3ErrorCode::AccessDenied,
-                "Access Denied",
-            )));
-            continue;
-        }
-        targets.push((
+        candidates.push((
             idx,
             DeleteTarget {
                 key: obj.key.clone(),
                 version_id: obj.version_id.clone(),
             },
         ));
+    }
+
+    let mut targets: Vec<(usize, DeleteTarget)> = Vec::with_capacity(candidates.len());
+    if !candidates.is_empty() {
+        let keys: Vec<&str> = candidates.iter().map(|(_, t)| t.key.as_str()).collect();
+        let permitted = evaluate_batch_permissions(
+            &gateway.state,
+            &req,
+            "s3:DeleteObject",
+            &req.input.bucket,
+            &keys,
+        )
+        .await?;
+        for ((idx, target), ok) in candidates.into_iter().zip(permitted) {
+            if !ok {
+                outcomes[idx] = Some(EntryOutcome::Error(entry_error(
+                    target.key,
+                    target.version_id,
+                    S3ErrorCode::AccessDenied,
+                    "Access Denied",
+                )));
+            } else {
+                targets.push((idx, target));
+            }
+        }
     }
 
     if !targets.is_empty() {
@@ -337,6 +345,14 @@ mod tests {
         dir: &std::path::Path,
         policy_json: Option<&str>,
     ) -> Gateway {
+        build_gateway_with_authz_counter(store, dir, policy_json).0
+    }
+
+    fn build_gateway_with_authz_counter(
+        store: Arc<BatchTestStore>,
+        dir: &std::path::Path,
+        policy_json: Option<&str>,
+    ) -> (Gateway, Arc<AtomicUsize>) {
         let mut cfg = Config::new(
             dir.join("spool"),
             crate::test_support::in_memory_persistent_state(),
@@ -344,6 +360,7 @@ mod tests {
         cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
         cfg.security.credential_provider =
             Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
+        let authorize_context_calls = Arc::new(AtomicUsize::new(0));
         if let Some(json) = policy_json {
             let authz_ns: Arc<dyn contracts::StateStore> =
                 crate::test_support::in_memory_persistent_state().records;
@@ -400,6 +417,7 @@ mod tests {
             struct BatchAuthzProvider {
                 authorizer: Arc<auth::authz::Authorizer>,
                 principal: contracts::authz::Principal,
+                authorize_context_calls: Arc<AtomicUsize>,
             }
             #[async_trait::async_trait]
             impl crate::CredentialProvider for BatchAuthzProvider {
@@ -431,6 +449,7 @@ mod tests {
                     _session_token: Option<&str>,
                     ctx: &crate::S3AuthContext<'_>,
                 ) -> ModelResult<bool> {
+                    self.authorize_context_calls.fetch_add(1, Ordering::Relaxed);
                     if access_key != "ak" {
                         return Ok(false);
                     }
@@ -439,14 +458,22 @@ mod tests {
                     })
                     .map(|d| d.is_allow())
                 }
+                async fn resolve_principal(
+                    &self,
+                    access_key: &str,
+                    _session_token: Option<&str>,
+                ) -> ModelResult<Option<contracts::authz::Principal>> {
+                    Ok((access_key == "ak").then(|| self.principal.clone()))
+                }
             }
             cfg.security.authorizer = Some(Arc::clone(&authorizer));
             cfg.security.credential_provider = Some(Arc::new(BatchAuthzProvider {
                 authorizer,
                 principal,
+                authorize_context_calls: Arc::clone(&authorize_context_calls),
             }));
         }
-        Gateway::new(store, cfg).unwrap()
+        (Gateway::new(store, cfg).unwrap(), authorize_context_calls)
     }
 
     fn obj_id(key: impl Into<String>) -> ObjectIdentifier {
@@ -587,7 +614,7 @@ mod tests {
         store.seed(DatasetId(1), "public/a");
         store.seed(DatasetId(1), "private/secret");
         store.seed(DatasetId(1), "public/b");
-        let gw = build_gateway(
+        let (gw, authz_ctx_calls) = build_gateway_with_authz_counter(
             store.clone(),
             dir.path(),
             Some(
@@ -612,6 +639,7 @@ mod tests {
             ))
             .await
             .unwrap();
+        assert_eq!(authz_ctx_calls.load(Ordering::Relaxed), 0);
         let deleted = resp.output.deleted.expect("authorized keys deleted");
         let errors = resp.output.errors.expect("denied key error expected");
         assert_eq!(
@@ -750,5 +778,37 @@ mod tests {
         assert!(!store.contains(DatasetId(1), "c"));
         assert!(store.contains(DatasetId(1), "worm-locked"));
         assert!(store.contains(DatasetId(1), "io-fail"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_delete_1000_keys_evaluates_single_snapshot_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(BatchTestStore::default());
+        let mut keys = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let key = format!("bulk/k-{i:04}");
+            store.seed(DatasetId(1), &key);
+            keys.push(obj_id(key));
+        }
+        let (gw, authz_ctx_calls) = build_gateway_with_authz_counter(
+            store.clone(),
+            dir.path(),
+            Some(
+                r#"{
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {"Effect": "Allow", "Principal": "*", "Action": ["s3:DeleteObjects", "s3:DeleteObject"], "Resource": ["arn:aws:s3:::bucket-a", "arn:aws:s3:::bucket-a/bulk/*"]}
+                    ]
+                }"#,
+            ),
+        );
+
+        let resp = gw.delete_objects(delete_req(keys, None)).await.unwrap();
+        assert_eq!(authz_ctx_calls.load(Ordering::Relaxed), 0);
+        assert!(resp.output.errors.is_none());
+        let deleted = resp.output.deleted.expect("all 1000 keys deleted");
+        assert_eq!(deleted.len(), 1000);
+        assert!(!store.contains(DatasetId(1), "bulk/k-0000"));
+        assert!(!store.contains(DatasetId(1), "bulk/k-0999"));
     }
 }

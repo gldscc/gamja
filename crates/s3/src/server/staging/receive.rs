@@ -1,8 +1,14 @@
-//! Streaming HTTP body reception into `PreparingPut`, reserved `PutBuffer`, or bounded temp-file spill.
+//! Zero-local-disk streaming HTTP body reception into `PreparingPut`, reserved `PutBuffer`,
+//! streaming part object ingress, or bounded in-memory buffering.
 
+use std::io::{self, Read};
+
+use bytes::Bytes;
+use contracts::{ObjectService, puts::PutPreparation};
 use futures_util::StreamExt;
+use model::{DatasetId, ObjectCondition};
 use s3s::{S3Result, dto::StreamingBlob, stream::ByteStream};
-use tokio::io::AsyncWriteExt;
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
     PutBuffer, PutMemory, StagedBacking, StagedBody, hashes::BodyHashes, preparation,
@@ -10,39 +16,189 @@ use super::{
 };
 use crate::{
     Gateway,
+    object::storage_error,
     server::{internal, md5_batch},
 };
 
 enum PlannedBacking {
-    SpillOrEmpty,
+    InMemory,
     Buffered(PutBuffer),
     Prepared {
         expected: u64,
         put: Box<dyn contracts::puts::PreparingPut>,
+    },
+    PartStream {
+        dataset: DatasetId,
+        key: String,
     },
 }
 
 enum ReceiveSink {
     Empty,
     Buffered(PutBuffer),
-    Spill(tokio::fs::File),
+    InMemory(Vec<u8>),
     Prepared {
         expected: u64,
         input: preparation::Preparation,
     },
+    PartStream(PartStreamTask),
+}
+
+enum PartStreamMsg {
+    Data(Bytes),
+    Eof,
+    Abort(io::Error),
+}
+
+struct PartStreamReader {
+    rx: mpsc::Receiver<PartStreamMsg>,
+    current: Bytes,
+    done: bool,
+}
+
+impl Read for PartStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.done {
+            return Ok(0);
+        }
+        while self.current.is_empty() {
+            self.current = Bytes::new();
+            match self.rx.blocking_recv() {
+                Some(PartStreamMsg::Data(chunk)) if !chunk.is_empty() => {
+                    self.current = chunk;
+                }
+                Some(PartStreamMsg::Data(_)) => continue,
+                Some(PartStreamMsg::Eof) => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Some(PartStreamMsg::Abort(err)) => {
+                    self.done = true;
+                    return Err(err);
+                }
+                None => {
+                    self.done = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "multipart stream aborted",
+                    ));
+                }
+            }
+        }
+        let take = out.len().min(self.current.len());
+        out[..take].copy_from_slice(&self.current[..take]);
+        let _ = self.current.split_to(take);
+        Ok(take)
+    }
+}
+
+struct PartStreamTask {
+    tx: Option<mpsc::Sender<PartStreamMsg>>,
+    handle: JoinHandle<S3Result<model::ObjectInfo>>,
+    dataset: DatasetId,
+    key: String,
+    chunk_size: usize,
+}
+
+impl PartStreamTask {
+    async fn start(gateway: &Gateway, dataset: DatasetId, key: String) -> S3Result<Self> {
+        let permit = gateway.acquire_worker(false).await?;
+        let slot = crate::server::request::storage_slot().await?;
+        let parts = gateway
+            .state
+            .config
+            .multipart
+            .persistent_state
+            .parts
+            .clone();
+        let buffer_count = gateway.state.config.limits.stream_buffer_count.max(1);
+        let chunk_size = gateway.state.config.limits.stream_buffer_bytes.max(1);
+        let (tx, rx) = mpsc::channel(buffer_count);
+        let key_put = key.clone();
+        let handle = crate::server::storage_task(move || {
+            let _permit = permit;
+            let _slot = slot;
+            let mut reader = PartStreamReader {
+                rx,
+                current: Bytes::new(),
+                done: false,
+            };
+            parts
+                .put_object(
+                    dataset,
+                    &key_put,
+                    &mut reader,
+                    ObjectCondition::Missing,
+                    &[],
+                )
+                .map_err(storage_error)
+        });
+        Ok(Self {
+            tx: Some(tx),
+            handle,
+            dataset,
+            key,
+            chunk_size,
+        })
+    }
+
+    async fn send_chunk(&self, mut data: Bytes) -> S3Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(s3s::s3_error!(InternalError, "Part stream closed"));
+        };
+        while !data.is_empty() {
+            let take = data.len().min(self.chunk_size);
+            let piece = data.split_to(take);
+            if tx.send(PartStreamMsg::Data(piece)).await.is_err() {
+                return Err(s3s::s3_error!(
+                    InternalError,
+                    "Part storage writer exited early"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn abort(mut self, err: io::Error) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(PartStreamMsg::Abort(err));
+            drop(tx);
+        }
+        let _ = self.handle.await;
+    }
+
+    async fn finish(mut self, expected_bytes: u64) -> S3Result<(DatasetId, String)> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PartStreamMsg::Eof).await;
+            drop(tx);
+        }
+        let info = self
+            .handle
+            .await
+            .map_err(|_| internal("part stream worker failed"))??;
+        if info.size != expected_bytes {
+            return Err(s3s::s3_error!(
+                InternalError,
+                "Uploaded part length mismatch"
+            ));
+        }
+        Ok((self.dataset, self.key))
+    }
 }
 
 impl Gateway {
-    /// Stage a multipart upload part into bounded memory when a reservation is available,
-    /// falling back to bounded temp-file spill for large or unreserved parts.
+    /// Stage a multipart upload part via `prepare_put` (`PreparingPut` / `PutBuffer`),
+    /// reserved `PutBuffer`, or zero-local-disk streaming into `parts.put_object`.
     pub(crate) async fn receive_part(
         &self,
         body: Option<StreamingBlob>,
         headers: &http::HeaderMap,
         declared: Option<i64>,
+        part: (DatasetId, &str),
     ) -> S3Result<StagedBody> {
+        let (dataset, key) = part;
         let expected_len = resolve_expected_len(declared, body.as_ref());
-        let planned = self.plan_part_backing(expected_len);
+        let planned = self.plan_part_backing(expected_len, dataset, key)?;
         self.receive_body(body, headers, planned, expected_len, None)
             .await
     }
@@ -54,7 +210,7 @@ impl Gateway {
         body: Option<StreamingBlob>,
         headers: &http::HeaderMap,
         declared: Option<i64>,
-        object: (model::DatasetId, &str),
+        object: (DatasetId, &str),
         wire_digest: Option<[u8; 32]>,
     ) -> S3Result<StagedBody> {
         let (dataset, key) = object;
@@ -64,55 +220,83 @@ impl Gateway {
             .await
     }
 
-    fn plan_part_backing(&self, expected_len: Option<i64>) -> PlannedBacking {
-        expected_len
+    fn plan_from_service(
+        &self,
+        service: &std::sync::Arc<dyn ObjectService>,
+        expected_len: Option<i64>,
+        dataset: DatasetId,
+        key: &str,
+        allow_native: bool,
+    ) -> S3Result<Option<PlannedBacking>> {
+        let bounded = expected_len
             .and_then(|length| usize::try_from(length).ok())
-            .and_then(|length| reserve_buffered(&self.state.config, length, false))
-            .map_or(PlannedBacking::SpillOrEmpty, PlannedBacking::Buffered)
+            .filter(|&length| {
+                length != 0 && length as u64 <= self.state.config.limits.max_object_bytes
+            });
+        let Some(length) = bounded else {
+            return Ok(None);
+        };
+        if let Some(prep) = service
+            .clone()
+            .prepare_put(dataset, key, length)
+            .map_err(storage_error)?
+        {
+            match prep {
+                PutPreparation::Ingest(put) => {
+                    return Ok(Some(PlannedBacking::Prepared {
+                        expected: length as u64,
+                        put,
+                    }));
+                }
+                PutPreparation::Buffered(plan) if length <= contracts::MAX_BUFFERED_PUT_BYTES => {
+                    if !plan.matches(dataset, key, length) {
+                        return Err(storage_error(model::Error::Corruption(
+                            "prepared PUT belongs to another request".into(),
+                        )));
+                    }
+                    if let Some(buf) = PutBuffer::with_capacity(length, PutMemory::Owner(plan)) {
+                        return Ok(Some(PlannedBacking::Buffered(buf)));
+                    }
+                }
+                PutPreparation::Buffered(_) => {}
+            }
+        }
+        if length <= contracts::MAX_BUFFERED_PUT_BYTES
+            && let Some(buf) = reserve_buffered(&self.state.config, length, allow_native)
+        {
+            return Ok(Some(PlannedBacking::Buffered(buf)));
+        }
+        Ok(None)
+    }
+
+    fn plan_part_backing(
+        &self,
+        expected_len: Option<i64>,
+        dataset: DatasetId,
+        key: &str,
+    ) -> S3Result<PlannedBacking> {
+        let parts = &self.state.config.multipart.persistent_state.parts;
+        if let Some(planned) = self.plan_from_service(parts, expected_len, dataset, key, false)? {
+            return Ok(planned);
+        }
+        Ok(PlannedBacking::PartStream {
+            dataset,
+            key: key.to_owned(),
+        })
     }
 
     fn plan_put_backing(
         &self,
         expected_len: Option<i64>,
-        dataset: model::DatasetId,
+        dataset: DatasetId,
         key: &str,
     ) -> S3Result<PlannedBacking> {
-        let bounded = expected_len
-            .and_then(|length| usize::try_from(length).ok())
-            .filter(|&length| {
-                length != 0
-                    && length <= contracts::MAX_BUFFERED_PUT_BYTES
-                    && length as u64 <= self.state.config.limits.max_object_bytes
-            });
-        let prepared = if let Some(length) = bounded {
-            self.state
-                .storage
-                .clone()
-                .prepare_put(dataset, key, length)
-                .map_err(crate::object::storage_error)?
-                .map(|put| (length, put))
-        } else {
-            None
-        };
-        use contracts::puts::PutPreparation;
-        Ok(match prepared {
-            Some((length, PutPreparation::Ingest(put))) => PlannedBacking::Prepared {
-                expected: length as u64,
-                put,
-            },
-            Some((length, PutPreparation::Buffered(plan))) => {
-                if !plan.matches(dataset, key, length) {
-                    return Err(crate::object::storage_error(model::Error::Corruption(
-                        "prepared PUT belongs to another request".into(),
-                    )));
-                }
-                PutBuffer::with_capacity(length, PutMemory::Owner(plan))
-                    .map_or(PlannedBacking::SpillOrEmpty, PlannedBacking::Buffered)
-            }
-            None => bounded
-                .and_then(|length| reserve_buffered(&self.state.config, length, true))
-                .map_or(PlannedBacking::SpillOrEmpty, PlannedBacking::Buffered),
-        })
+        if let Some(planned) =
+            self.plan_from_service(&self.state.storage, expected_len, dataset, key, true)?
+        {
+            return Ok(planned);
+        }
+        Ok(PlannedBacking::InMemory)
     }
 
     async fn open_receive_sink(
@@ -145,29 +329,21 @@ impl Gateway {
                     },
                 )
             }
-            PlannedBacking::SpillOrEmpty if known_empty => (
+            PlannedBacking::PartStream { .. } | PlannedBacking::InMemory if known_empty => (
                 StagedBody::empty(self.state.quota.clone()),
                 ReceiveSink::Empty,
             ),
-            PlannedBacking::SpillOrEmpty => {
-                let state = self.state.clone();
-                let staged = self
-                    .blocking(move || {
-                        StagedBody::new_spill(
-                            &state.config.multipart.multipart_dir.join("temporary"),
-                            state.quota.clone(),
-                        )
-                    })
-                    .await?;
-                let file = match &staged.backing {
-                    StagedBacking::Spill(file) => file
-                        .reopen()
-                        .map(tokio::fs::File::from_std)
-                        .map_err(internal)?,
-                    _ => return Err(s3s::s3_error!(InternalError, "Missing spill file")),
-                };
-                (staged, ReceiveSink::Spill(file))
+            PlannedBacking::PartStream { dataset, key } => {
+                let stream = PartStreamTask::start(self, dataset, key).await?;
+                (
+                    StagedBody::empty(self.state.quota.clone()),
+                    ReceiveSink::PartStream(stream),
+                )
             }
+            PlannedBacking::InMemory => (
+                StagedBody::empty(self.state.quota.clone()),
+                ReceiveSink::InMemory(Vec::new()),
+            ),
         })
     }
 
@@ -187,15 +363,22 @@ impl Gateway {
                 .as_ref()
                 .is_none_or(|body| body.remaining_length().exact() == Some(0));
         let (mut staged, mut sink) = self.open_receive_sink(planned, known_empty).await?;
-        self.stream_body_chunks(
-            body,
-            &mut sink,
-            &mut staged,
-            &mut hashes,
-            known_empty,
-            request_trace.as_ref(),
-        )
-        .await?;
+        if let Err(err) = self
+            .stream_body_chunks(
+                body,
+                &mut sink,
+                &mut staged,
+                &mut hashes,
+                known_empty,
+                request_trace.as_ref(),
+            )
+            .await
+        {
+            if let ReceiveSink::PartStream(stream) = sink {
+                stream.abort(io::Error::other("upload aborted")).await;
+            }
+            return Err(err);
+        }
         hashes.finish(&mut staged)?;
         finalize_receive_sink(sink, &mut staged).await?;
         Ok(staged)
@@ -234,22 +417,11 @@ impl Gateway {
         request_trace: Option<&std::sync::Arc<model::io::trace::Trace>>,
     ) -> S3Result<()> {
         let mut ingress = super::super::request::body_ingress();
-        let spilling = matches!(sink, ReceiveSink::Spill(_));
-        // A spill-file write can outlive a single tokio::fs poll. Keep its original
-        // admission order and both leases through the final flush.
-        if spilling && let Some(ingress) = &mut ingress {
-            std::future::poll_fn(|cx| ingress.poll_permit(cx)).await?;
-        }
-        let _spill_slot = if spilling {
-            super::super::request::storage_slot().await?
-        } else {
-            None
-        };
         if let Some(mut body) = body {
             loop {
                 let receiving =
                     request_trace.map(|trace| trace.span(model::io::trace::Stage::Receive));
-                let next = if !spilling && let Some(ingress) = &mut ingress {
+                let next = if let Some(ingress) = &mut ingress {
                     std::future::poll_fn(|cx| ingress.poll(cx, |cx| body.poll_next_unpin(cx)))
                         .await?
                 } else {
@@ -265,10 +437,6 @@ impl Gateway {
                 self.process_body_chunk(&chunk, sink, staged, hashes, known_empty)
                     .await?;
             }
-        }
-        if let ReceiveSink::Spill(file) = sink {
-            // Complete pending writes for the next reader; ObjectService owns durable publication.
-            file.flush().await.map_err(internal)?;
         }
         Ok(())
     }
@@ -293,7 +461,7 @@ impl Gateway {
         let expected_limit = match sink {
             ReceiveSink::Buffered(buf) => Some(buf.expected),
             ReceiveSink::Prepared { expected, .. } => Some(*expected),
-            ReceiveSink::Empty | ReceiveSink::Spill(_) => None,
+            ReceiveSink::Empty | ReceiveSink::InMemory(_) | ReceiveSink::PartStream(_) => None,
         };
         if expected_limit.is_some_and(|expected| next > expected) {
             return Err(s3s::s3_error!(IncompleteBody));
@@ -313,7 +481,8 @@ impl Gateway {
             .await?;
         match sink {
             ReceiveSink::Buffered(buf) => buf.data.extend_from_slice(chunk),
-            ReceiveSink::Spill(file) => file.write_all(chunk).await.map_err(internal)?,
+            ReceiveSink::InMemory(buf) => buf.extend_from_slice(chunk),
+            ReceiveSink::PartStream(stream) => stream.send_chunk(chunk.clone()).await?,
             ReceiveSink::Prepared { .. } | ReceiveSink::Empty => {}
         }
         Ok(())
@@ -322,7 +491,12 @@ impl Gateway {
 
 async fn finalize_receive_sink(sink: ReceiveSink, staged: &mut StagedBody) -> S3Result<()> {
     match sink {
-        ReceiveSink::Empty | ReceiveSink::Spill(_) => {}
+        ReceiveSink::Empty => {}
+        ReceiveSink::InMemory(buf) => {
+            if staged.bytes > 0 {
+                staged.backing = StagedBacking::InMemory(buf);
+            }
+        }
         ReceiveSink::Buffered(buf) => {
             if staged.bytes != buf.expected {
                 return Err(s3s::s3_error!(IncompleteBody));
@@ -335,6 +509,10 @@ async fn finalize_receive_sink(sink: ReceiveSink, staged: &mut StagedBody) -> S3
             }
             let put = input.finish().await?;
             staged.backing = StagedBacking::Prepared(put);
+        }
+        ReceiveSink::PartStream(stream) => {
+            let (dataset, key) = stream.finish(staged.bytes).await?;
+            staged.backing = StagedBacking::UploadedPart { dataset, key };
         }
     }
     Ok(())

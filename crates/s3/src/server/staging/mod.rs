@@ -1,9 +1,10 @@
-//! Bounded request-body staging: streaming `PreparingPut`, reserved `PutBuffer`, and bounded spill fallback.
+//! Bounded request-body staging: streaming `PreparingPut`, reserved `PutBuffer`, and streaming part ingress.
 
-use std::{fs, io::Read, path::Path, sync::Arc};
+use std::{io::Read, sync::Arc};
 
-use crate::server::{Config, internal};
+use crate::server::Config;
 
+mod copy;
 mod hashes;
 mod preparation;
 mod quota;
@@ -17,7 +18,11 @@ pub(crate) enum StagedBacking {
     Empty,
     Buffered(PutBuffer),
     Prepared(Box<dyn contracts::puts::PreparingPut>),
-    Spill(tempfile::NamedTempFile),
+    InMemory(Vec<u8>),
+    UploadedPart {
+        dataset: model::DatasetId,
+        key: String,
+    },
 }
 
 pub(crate) struct StagedBody {
@@ -57,6 +62,7 @@ impl PutBuffer {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.data
     }
@@ -110,14 +116,14 @@ pub(crate) fn reserve_buffered(
 
 pub(crate) enum StagedReader {
     Empty,
-    Spill(fs::File),
+    InMemory(std::io::Cursor<Vec<u8>>),
 }
 
 impl Read for StagedReader {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Empty => Ok(0),
-            Self::Spill(file) => file.read(output),
+            Self::InMemory(cursor) => cursor.read(output),
         }
     }
 }
@@ -140,14 +146,11 @@ impl StagedBody {
         Self::with_backing(quota, StagedBacking::Empty)
     }
 
-    pub(crate) fn new_spill(path: &Path, quota: Arc<Quota>) -> s3s::S3Result<Self> {
-        let file = tempfile::NamedTempFile::new_in(path).map_err(internal)?;
-        Ok(Self::with_backing(quota, StagedBacking::Spill(file)))
-    }
-
     pub(crate) fn reader(&self) -> s3s::S3Result<StagedReader> {
         match &self.backing {
-            StagedBacking::Spill(file) => file.reopen().map(StagedReader::Spill).map_err(internal),
+            StagedBacking::InMemory(bytes) => {
+                Ok(StagedReader::InMemory(std::io::Cursor::new(bytes.clone())))
+            }
             StagedBacking::Empty if self.bytes == 0 => Ok(StagedReader::Empty),
             _ => Err(s3s::s3_error!(
                 InternalError,
@@ -156,15 +159,40 @@ impl StagedBody {
         }
     }
 
-    pub(crate) fn spill_file_mut(&mut self) -> Option<&mut fs::File> {
-        match &mut self.backing {
-            StagedBacking::Spill(file) => Some(file.as_file_mut()),
-            _ => None,
+    pub(crate) fn set_buffered(&mut self, buffer: PutBuffer) {
+        self.backing = StagedBacking::Buffered(buffer);
+    }
+
+    pub(crate) fn take_in_memory(&mut self) -> Option<Vec<u8>> {
+        match std::mem::replace(&mut self.backing, StagedBacking::Empty) {
+            StagedBacking::InMemory(bytes) => Some(bytes),
+            other => {
+                self.backing = other;
+                None
+            }
         }
     }
 
-    pub(crate) fn set_buffered(&mut self, buffer: PutBuffer) {
-        self.backing = StagedBacking::Buffered(buffer);
+    pub(crate) fn is_uploaded_part(&self) -> bool {
+        matches!(self.backing, StagedBacking::UploadedPart { .. })
+    }
+
+    pub(crate) async fn cleanup_uncommitted(&mut self, gateway: &crate::Gateway) {
+        if let StagedBacking::UploadedPart { dataset, key } =
+            std::mem::replace(&mut self.backing, StagedBacking::Empty)
+        {
+            let state = gateway.state.clone();
+            let _ = gateway
+                .blocking(move || {
+                    let _ = state.config.multipart.persistent_state.parts.delete_object(
+                        dataset,
+                        &key,
+                        model::ObjectCondition::Any,
+                    );
+                    Ok(())
+                })
+                .await;
+        }
     }
 
     pub(crate) fn take_buffered(&mut self) -> Option<PutBuffer> {

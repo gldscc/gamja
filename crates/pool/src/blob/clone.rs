@@ -35,7 +35,7 @@ impl NativeBlob {
         source: &PreparedReceipt,
     ) -> Result<PreparedReceipt> {
         let stage = self.validate_clone_source(tx, source)?;
-        let share = stage.shared.is_some() || stage.chunks >= 5;
+        let share = stage.shared.is_some() || stage.merkle_digest || stage.chunks >= 5;
         let _active = if share { Some(self.enter()?) } else { None };
         let memory = self.reserve_clone_memory(&stage, share)?;
         let plan = collect_clone_plan(tx, source, &stage, share)?;

@@ -33,11 +33,17 @@ pub(crate) struct State {
     /// Local in-flight bytes currently being received on this replica before durable commit.
     /// Authoritative cluster-wide staged quota lives in `StateStore` (`"control"`).
     inflight_bytes: AtomicU64,
+    /// Bounded local spool-quota lease pre-reserved from `"control"` to avoid per-PATCH CAS contention.
+    leased_spool_bytes: AtomicU64,
+    spool_lease_lock: Mutex<()>,
     closed: AtomicBool,
     uploads: [CachePadded<Mutex<()>>; 64],
     repositories: [CachePadded<Mutex<()>>; 64],
     counter: Mutex<()>,
 }
+
+const DEFAULT_SPOOL_LEASE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_SPOOL_LEASE_HIGH_WATER: u64 = 16 * 1024 * 1024;
 
 impl State {
     fn shard(value: &str) -> usize {
@@ -47,6 +53,141 @@ impl State {
 
     pub(crate) fn inflight_bytes(&self) -> u64 {
         self.inflight_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn leased_spool_bytes(&self) -> u64 {
+        self.leased_spool_bytes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn durable_spool_bytes(&self, control_bytes: u64) -> u64 {
+        control_bytes.saturating_sub(self.leased_spool_bytes())
+    }
+
+    fn spool_lease_batch_bytes(&self) -> u64 {
+        DEFAULT_SPOOL_LEASE_BATCH_BYTES.min((self.config.max_spool_bytes / 8).max(1))
+    }
+
+    fn spool_lease_high_water(&self) -> u64 {
+        DEFAULT_SPOOL_LEASE_HIGH_WATER.min((self.config.max_spool_bytes / 2).max(1))
+    }
+
+    fn try_take_leased_spool(&self, bytes: u64) -> bool {
+        self.leased_spool_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(bytes)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn reserve_spool_quota(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 || self.try_take_leased_spool(bytes) {
+            return Ok(());
+        }
+        let _refill = self.spool_lease_lock.lock();
+        if self.try_take_leased_spool(bytes) {
+            return Ok(());
+        }
+        let desired_batch = self.spool_lease_batch_bytes().max(bytes);
+        let _counter = self.lock_counter();
+        for _ in 0..8 {
+            let (mut counters, raw) = storage::counters(self)?;
+            let avail = self.config.max_spool_bytes.saturating_sub(counters.bytes);
+            if avail < bytes {
+                return Err(Error::busy());
+            }
+            let grant = desired_batch.min(avail).max(bytes);
+            counters.bytes = counters.bytes.checked_add(grant).ok_or_else(Error::busy)?;
+            let changes = [storage::change(
+                "control".into(),
+                Some(&raw),
+                Some(storage::encoded(&counters)?),
+            )];
+            match self.records.apply(&changes) {
+                Ok(()) => {
+                    let remainder = grant - bytes;
+                    if remainder > 0 {
+                        self.leased_spool_bytes
+                            .fetch_add(remainder, Ordering::AcqRel);
+                    }
+                    return Ok(());
+                }
+                Err(model::Error::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(Error::busy())
+    }
+
+    pub(crate) fn release_spool_quota(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let prev = self.leased_spool_bytes.fetch_add(bytes, Ordering::AcqRel);
+        let total = prev.saturating_add(bytes);
+        let high_water = self.spool_lease_high_water();
+        if total > high_water {
+            let target = self.spool_lease_batch_bytes().min(high_water);
+            self.flush_spool_lease_to(target)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_spool_lease(&self) -> Result<()> {
+        self.flush_spool_lease_to(0)
+    }
+
+    fn flush_spool_lease_to(&self, target_keep: u64) -> Result<()> {
+        let _refill = self.spool_lease_lock.lock();
+        let mut returned = 0u64;
+        let _ = self
+            .leased_spool_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let excess = cur.saturating_sub(target_keep);
+                returned = excess;
+                (excess > 0).then_some(cur - excess)
+            });
+        if returned == 0 {
+            return Ok(());
+        }
+        let _counter = self.lock_counter();
+        for _ in 0..8 {
+            let (mut counters, raw) = match storage::counters(self) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    self.leased_spool_bytes
+                        .fetch_add(returned, Ordering::AcqRel);
+                    return Err(err);
+                }
+            };
+            let Some(next_bytes) = counters.bytes.checked_sub(returned) else {
+                self.leased_spool_bytes
+                    .fetch_add(returned, Ordering::AcqRel);
+                return Err(Error::new(500, "UNKNOWN", "spool lease quota underflow"));
+            };
+            counters.bytes = next_bytes;
+            let encoded = match storage::encoded(&counters) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.leased_spool_bytes
+                        .fetch_add(returned, Ordering::AcqRel);
+                    return Err(err);
+                }
+            };
+            let changes = [storage::change("control".into(), Some(&raw), Some(encoded))];
+            match self.records.apply(&changes) {
+                Ok(()) => return Ok(()),
+                Err(model::Error::Conflict(_)) => continue,
+                Err(error @ model::Error::OutcomeUnknown(_)) => return Err(error.into()),
+                Err(error) => {
+                    self.leased_spool_bytes
+                        .fetch_add(returned, Ordering::AcqRel);
+                    return Err(error.into());
+                }
+            }
+        }
+        self.leased_spool_bytes
+            .fetch_add(returned, Ordering::AcqRel);
+        Err(Error::busy())
     }
 
     pub(crate) fn try_reserve_inflight(&self, size: u64, limit: u64) -> Result<()> {
@@ -146,6 +287,8 @@ pub(crate) fn init_state(
         config,
         auth,
         inflight_bytes: AtomicU64::new(0),
+        leased_spool_bytes: AtomicU64::new(0),
+        spool_lease_lock: Mutex::new(()),
         closed: AtomicBool::new(false),
         uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -234,6 +377,11 @@ impl Gateway {
             |origin| format!("{}{path}", origin.trim_end_matches('/')),
         )
     }
+
+    #[doc(hidden)]
+    pub fn leased_spool_bytes(&self) -> u64 {
+        self.state.leased_spool_bytes()
+    }
 }
 
 pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u8>> {
@@ -317,6 +465,8 @@ mod tests {
             config,
             auth: None,
             inflight_bytes: AtomicU64::new(0),
+            leased_spool_bytes: AtomicU64::new(0),
+            spool_lease_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),

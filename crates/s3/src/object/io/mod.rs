@@ -1,16 +1,11 @@
 use super::{
     ObjectCondition as S3Condition, encode_meta, now, publish_object, read_meta, storage_error,
 };
-use crate::{
-    Gateway,
-    server::{StagedBody, internal, staging::reserve_buffered},
-};
+use crate::{Gateway, server::StagedBody};
 use contracts::object_meta::ObjectMeta;
-use md5::{Digest as _, Md5};
 use model::io::trace::read_failure;
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::StreamingBlob};
-use sha2::Sha256;
 use std::io::Write;
 struct InlineBytesStream {
     bytes: Option<bytes::Bytes>,
@@ -297,74 +292,6 @@ impl Gateway {
         .await
     }
 
-    pub(crate) async fn download_staged(
-        &self,
-        object: ObjectInfo,
-        offset: u64,
-        length: u64,
-    ) -> S3Result<StagedBody> {
-        let state = self.state.clone();
-        self.blocking(move || {
-            if length == 0 {
-                state
-                    .storage
-                    .get_range(&object, offset, 0, &mut std::io::sink())
-                    .map_err(storage_error)?;
-                let mut empty = StagedBody::empty(state.quota.clone());
-                empty.md5 = Md5::digest([]).into();
-                empty.sha256 = Sha256::digest([]).into();
-                return Ok(empty);
-            }
-            if let Some(mut buffer) = usize::try_from(length)
-                .ok()
-                .and_then(|size| reserve_buffered(&state.config, size, true))
-            {
-                let mut staged = StagedBody::empty(state.quota.clone());
-                staged.reserve_output(length)?;
-                let mut writer = HashingLimitedWriter::new(&mut buffer.data, length);
-                state
-                    .storage
-                    .get_range(&object, offset, length, &mut writer)
-                    .map_err(storage_error)?;
-                if writer.remaining != 0 {
-                    return Err(s3s::s3_error!(
-                        InternalError,
-                        "Storage returned truncated data"
-                    ));
-                }
-                (staged.md5, staged.sha256, staged.crc32) = writer.finish_hashes();
-                staged.set_buffered(buffer);
-                return Ok(staged);
-            }
-            let mut staged = StagedBody::new_spill(
-                &state.config.multipart.multipart_dir.join("temporary"),
-                state.quota.clone(),
-            )?;
-            staged.reserve_output(length)?;
-            let (md5, sha256, crc32) = {
-                let spill_file = staged
-                    .spill_file_mut()
-                    .ok_or_else(|| s3s::s3_error!(InternalError, "Missing download spill file"))?;
-                let mut writer = HashingLimitedWriter::new(spill_file, length);
-                state
-                    .storage
-                    .get_range(&object, offset, length, &mut writer)
-                    .map_err(storage_error)?;
-                if writer.remaining != 0 {
-                    return Err(s3s::s3_error!(
-                        InternalError,
-                        "Storage returned truncated data"
-                    ));
-                }
-                writer.inner.flush().map_err(internal)?;
-                writer.finish_hashes()
-            };
-            (staged.md5, staged.sha256, staged.crc32) = (md5, sha256, crc32);
-            Ok(staged)
-        })
-        .await
-    }
-
     pub(crate) async fn check_write_condition(
         &self,
         dataset: DatasetId,
@@ -395,52 +322,6 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
             return Err(std::io::Error::other("storage exceeded requested range"));
         }
         let count = self.inner.write(bytes)?;
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct HashingLimitedWriter<'a, W: Write> {
-    inner: &'a mut W,
-    remaining: u64,
-    md5: Md5,
-    sha256: Sha256,
-    crc32: crc32fast::Hasher,
-}
-
-impl<'a, W: Write> HashingLimitedWriter<'a, W> {
-    fn new(inner: &'a mut W, remaining: u64) -> Self {
-        Self {
-            inner,
-            remaining,
-            md5: Md5::new(),
-            sha256: Sha256::new(),
-            crc32: crc32fast::Hasher::new(),
-        }
-    }
-
-    fn finish_hashes(self) -> ([u8; 16], [u8; 32], u32) {
-        (
-            self.md5.finalize().into(),
-            self.sha256.finalize().into(),
-            self.crc32.finalize(),
-        )
-    }
-}
-
-impl<W: Write> Write for HashingLimitedWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() as u64 > self.remaining {
-            return Err(std::io::Error::other("storage exceeded requested range"));
-        }
-        let count = self.inner.write(bytes)?;
-        let written = &bytes[..count];
-        self.md5.update(written);
-        self.sha256.update(written);
-        self.crc32.update(written);
         self.remaining -= count as u64;
         Ok(count)
     }

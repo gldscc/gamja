@@ -100,7 +100,10 @@ impl Gateway {
                 .await;
         })
         .await
-        .map_err(|_| model::Error::ResourceExhausted("registry workers did not drain".into()))
+        .map_err(|_| model::Error::ResourceExhausted("registry workers did not drain".into()))?;
+        let state = self.state.clone();
+        let _ = tokio::task::spawn_blocking(move || state.flush_spool_lease()).await;
+        Ok(())
     }
     async fn handle(
         &self,

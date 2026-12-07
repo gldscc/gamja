@@ -143,7 +143,13 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         gate.release();
         assert_eq!(pending.await.unwrap().status, 201);
         assert_eq!(srv.put(&first_target, &[]).await.status, 201);
-        assert_eq!(ctl(recs.as_ref()), (0, body.len() as u64));
+        assert_eq!(
+            (
+                ctl(recs.as_ref()).0,
+                ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes()
+            ),
+            (0, body.len() as u64)
+        );
         assert!(recs.load(&format!("gc/{id}")).unwrap().is_some());
         srv.stop().await;
 
@@ -160,11 +166,18 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         let gen0 = p.raw_store().generation().unwrap();
         assert_eq!(fsrv.put(&tgt, &[]).await.status, 201);
         assert_eq!(p.raw_store().generation().unwrap(), gen0);
-        assert_eq!(ctl(frec.as_ref()), (0, 0));
+        assert_eq!(
+            (
+                ctl(frec.as_ref()).0,
+                ctl(frec.as_ref()).1 - fsrv.gateway.leased_spool_bytes()
+            ),
+            (0, 0)
+        );
         for pfx in ["gc/", "part/", "intent/"] {
             assert!(frec.list(pfx, None, 128).unwrap().keys.is_empty());
         }
         fsrv.stop().await;
+        assert_eq!(ctl(frec.as_ref()), (0, 0));
     }
 
     // 3. Reopen verifies lost-reply durability, recovers failed GC cleanup, and zero-commit retry.
@@ -187,12 +200,13 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     let srv = Running::start(&p).await;
     let recs = p.protocol_records("registry-state").unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !recs.list("gc/", None, 128).unwrap().keys.is_empty() {
+        while !recs.list("gc/", None, 128).unwrap().keys.is_empty() || ctl(recs.as_ref()) != (0, 0)
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("restart cleanup must recover gc marker");
+    .expect("restart cleanup must recover gc marker and flush spool lease");
     assert_eq!(ctl(recs.as_ref()), (0, 0));
     let gen0 = p.raw_store().generation().unwrap();
     assert_eq!(srv.put(&first_target, &[]).await.status, 201);

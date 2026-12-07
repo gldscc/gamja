@@ -1,6 +1,7 @@
 use super::*;
+use sha2::Digest;
 mod clone;
-mod copy;
+mod compose;
 fn digest_failure(state: &State, value: &mut Upload, raw: &[u8]) -> Result<Error> {
     value.phase = "active".into();
     let _ = state
@@ -41,14 +42,34 @@ pub(crate) fn finish(
             .apply(&[change(key(id), Some(&raw), Some(encoded(&value)?))])?;
         raw = encoded(&value)?.into();
     }
-    let source = match clone::verified_source(state, &value, digest) {
-        Err(error) if error.code == "DIGEST_INVALID" => {
+    let _repo = state.lock_repository(repo);
+    let object = if value.parts == 0 {
+        if value.bytes != 0 {
+            return Err(Error::new(
+                500,
+                "UNKNOWN",
+                "empty upload has non-zero byte count",
+            ));
+        }
+        let empty_digest = format!("sha256:{}", model::hex::encode(&sha2::Sha256::digest(b"")));
+        if digest != empty_digest {
             return Err(digest_failure(state, &mut value, &raw)?);
         }
-        result => result?,
-    };
-    let _repo = state.lock_repository(repo);
-    let object = if let Some(source) = source {
+        state.objects.put_object_bytes(
+            state.config.dataset,
+            &wire::blob_key(repo, digest),
+            &[],
+            ObjectCondition::Any,
+            digest.as_bytes(),
+        )?
+    } else if value.parts == 1 {
+        let source = match clone::verified_source(state, &value, digest) {
+            Err(error) if error.code == "DIGEST_INVALID" => {
+                return Err(digest_failure(state, &mut value, &raw)?);
+            }
+            result => result?,
+        }
+        .ok_or_else(Error::busy)?;
         let capability = state.objects.cloning().ok_or_else(Error::busy)?;
         capability.clone_object(
             capability.domain_id(),
@@ -58,20 +79,13 @@ pub(crate) fn finish(
             digest.as_bytes(),
         )?
     } else {
-        let composed = match copy::try_compose(state, &value, repo, digest) {
+        let composed = match compose::try_compose(state, &value, repo, digest) {
             Err(error) if error.code == "DIGEST_INVALID" => {
                 return Err(digest_failure(state, &mut value, &raw)?);
             }
             result => result?,
         };
-        if let Some(object) = composed {
-            object
-        } else {
-            match copy::publish(state, &value, repo, digest)? {
-                Some(object) => object,
-                None => return Err(digest_failure(state, &mut value, &raw)?),
-            }
-        }
+        composed.ok_or_else(Error::busy)?
     };
     if object.size != value.bytes {
         return Err(Error::new(500, "UNKNOWN", "published blob size mismatch"));

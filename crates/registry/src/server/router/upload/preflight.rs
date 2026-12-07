@@ -83,7 +83,8 @@ impl Plan {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
         let limit = self.check_value(state, &value, self.length)?;
         let (counters, _) = storage::counters(state)?;
-        let occupied = counters.bytes.saturating_add(state.inflight_bytes());
+        let durable_bytes = state.durable_spool_bytes(counters.bytes);
+        let occupied = durable_bytes.saturating_add(state.inflight_bytes());
         if self.length.is_some_and(|length| {
             length > 0
                 && occupied
@@ -92,7 +93,7 @@ impl Plan {
         }) {
             return Err(Error::busy());
         }
-        Ok((limit, value.expires, counters.bytes, value.sha256_state))
+        Ok((limit, value.expires, durable_bytes, value.sha256_state))
     }
     pub fn check_value(
         &self,

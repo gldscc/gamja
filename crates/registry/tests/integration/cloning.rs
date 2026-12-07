@@ -77,7 +77,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
             (0, 0, 0)
         );
         assert_eq!(srv.del(&path(&loc)).await.status, 204);
-        assert_eq!(ctl(recs.as_ref()).1, 0);
+        assert_eq!(ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes(), 0);
 
         // 2. Lost clone reply is not auto-retried and preserves source + quota across reopen.
         let loc = srv.begin("lost").await;
@@ -87,9 +87,10 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
             (
                 ctr.clones.load(Ordering::Relaxed),
                 ctr.read_calls.load(Ordering::Relaxed),
-                ctl(recs.as_ref()),
+                ctl(recs.as_ref()).0,
+                ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes(),
             ),
-            (1, 0, (1, body.len() as u64))
+            (1, 0, 1, body.len() as u64)
         );
         assert_eq!(
             objs.list_objects(DATASET, "upload-data/", None, 128)
@@ -114,7 +115,13 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
         ),
         (201, 1, 0, 0)
     );
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(
+        (
+            ctl(recs.as_ref()).0,
+            ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes()
+        ),
+        (0, 0)
+    );
     assert!(recs.list("gc/", None, 128).unwrap().keys.is_empty());
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
@@ -312,5 +319,140 @@ async fn multi_chunk_patch_compose_reads_zero_payload_bytes_and_rejects_bad_dige
         (1, 0, 0)
     );
     assert_eq!(srv.get(&path(&res.location())).await.body, full);
+
+    // 3. Mixed Inline + Object (> 128 KiB) multi-part upload advances sha256_state on every chunk
+    //    and composes with 0 get_range reads.
+    let inline_chunk = pattern(64 * 1024, 53);
+    let obj_chunk1 = pattern(192 * 1024, 61);
+    let obj_chunk2 = pattern(192 * 1024, 79);
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&inline_chunk);
+    mixed.extend_from_slice(&obj_chunk1);
+    mixed.extend_from_slice(&obj_chunk2);
+    let mixed_digest = digest(&mixed);
+
+    let mixed_loc = srv.begin("compose-mixed").await;
+    let r_a = format!("0-{}", inline_chunk.len() - 1);
+    let off_b = inline_chunk.len();
+    let r_b = format!("{off_b}-{}", off_b + obj_chunk1.len() - 1);
+    let off_c = off_b + obj_chunk1.len();
+    let r_c = format!("{off_c}-{}", mixed.len() - 1);
+    assert_eq!(
+        srv.patch(&mixed_loc, &inline_chunk, Some(&r_a))
+            .await
+            .status,
+        202
+    );
+    assert_eq!(
+        srv.patch(&mixed_loc, &obj_chunk1, Some(&r_b)).await.status,
+        202
+    );
+    assert_eq!(
+        srv.patch(&mixed_loc, &obj_chunk2, Some(&r_c)).await.status,
+        202
+    );
+    let clones_before = ctr.clones.load(Ordering::Relaxed);
+    let reads_before = ctr.read_calls.load(Ordering::Relaxed);
+    let mixed_res = srv
+        .put(&param(&mixed_loc, "digest", &mixed_digest), &[])
+        .await;
+    assert_eq!(mixed_res.status, 201);
+    assert_eq!(ctr.clones.load(Ordering::Relaxed), clones_before + 1);
+    assert_eq!(ctr.read_calls.load(Ordering::Relaxed), reads_before);
+    assert_eq!(srv.get(&path(&mixed_res.location())).await.body, mixed);
     srv.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_patch_appends_across_repos_batch_control_cas() {
+    struct CountingRecords {
+        inner: Arc<dyn StateStore>,
+        control_applies: AtomicUsize,
+    }
+    impl StateStore for CountingRecords {
+        fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
+            self.inner.load(key)
+        }
+        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
+            self.inner.save(key, value)
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            self.inner.remove(key)
+        }
+        fn list(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<contracts::StatePage> {
+            self.inner.list(prefix, after, limit)
+        }
+        fn apply(&self, changes: &[contracts::StateMutation]) -> Result<()> {
+            if changes.iter().any(|change| change.key == "control") {
+                self.control_applies.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.apply(changes)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool(&dir.path().join("spool-cas.img"));
+    let objs: Arc<dyn ObjectService> = Arc::new(HookObjects::new(
+        p.tenant_protocol_objects("spool-cas-blobs").unwrap(),
+    ));
+    let recs = Arc::new(CountingRecords {
+        inner: p.protocol_records("spool-cas-state").unwrap(),
+        control_applies: AtomicUsize::new(0),
+    });
+    let srv = Running::with_stores(objs, recs.clone(), |_| {}).await;
+
+    let mut uploads = Vec::new();
+    for i in 0..8u64 {
+        let loc = srv.begin(&format!("repo-{i}")).await;
+        let body = pattern(256 * 1024, 100 + i);
+        uploads.push((i, loc, body));
+    }
+    let baseline_control_applies = recs.control_applies.load(Ordering::Relaxed);
+
+    let mut patch_futs = Vec::new();
+    let addr = srv.address;
+    for (i, loc, body) in &uploads {
+        let loc = loc.clone();
+        let body = body.clone();
+        patch_futs.push(async move {
+            for c in 0..4usize {
+                let start = c * 64 * 1024;
+                let end = start + 64 * 1024;
+                let range = format!("{start}-{}", end - 1);
+                let res = call(
+                    addr,
+                    "PATCH",
+                    &loc,
+                    &body[start..end],
+                    &[("content-range", &range)],
+                    Some("writer"),
+                )
+                .await;
+                assert_eq!(res.status, 202, "repo-{i} chunk {c} failed");
+            }
+        });
+    }
+    futures_util::future::join_all(patch_futs).await;
+
+    let patch_control_applies =
+        recs.control_applies.load(Ordering::Relaxed) - baseline_control_applies;
+    assert!(
+        patch_control_applies <= 2,
+        "expected batched spool lease to issue <= 2 control CAS ops across 32 PATCH chunks, got {patch_control_applies}"
+    );
+
+    for (_i, loc, body) in &uploads {
+        let d = digest(body);
+        let res = srv.put(&param(loc, "digest", &d), &[]).await;
+        assert_eq!(res.status, 201);
+        assert_eq!(srv.get(&path(&res.location())).await.body, *body);
+    }
+
+    srv.stop().await;
+    assert_eq!(ctl(recs.as_ref()), (0, 0));
 }

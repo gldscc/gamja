@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use std::{
     io::{Read, Write},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -259,7 +260,7 @@ async fn body_hashes_and_put_buffer_preserve_contracts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_put_uses_buffered_memory_reserve_and_falls_back_to_spill() {
+async fn receive_put_uses_buffered_memory_reserve_and_falls_back_without_disk_spill() {
     let dir = tempfile::tempdir().unwrap();
     let (used, calls, reserve) = memory_reserve_tracker(Some(8));
     let mut cfg = test_config(dir.path());
@@ -291,7 +292,7 @@ async fn receive_put_uses_buffered_memory_reserve_and_falls_back_to_spill() {
     assert_eq!(used.load(Ordering::Acquire), 0);
     assert_eq!(gw.state.quota.used(), 0);
 
-    // 2. Exhausted memory reservation falls back to bounded spill and cleans up on drop.
+    // 2. Exhausted memory reservation falls back to bounded in-memory staging with 0 disk spill.
     let fallback = b"fallback";
     let staged = gw
         .receive_put(
@@ -303,7 +304,7 @@ async fn receive_put_uses_buffered_memory_reserve_and_falls_back_to_spill() {
         )
         .await
         .unwrap();
-    assert_eq!(temp_file_count(dir.path()), 1);
+    assert_eq!(temp_file_count(dir.path()), 0);
     assert_eq!(used.load(Ordering::Acquire), 0);
     let mut read_back = Vec::new();
     staged
@@ -396,7 +397,7 @@ async fn receive_put_streams_through_prepared_ingest_without_disk_spill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
+async fn receive_part_and_stage_range_avoid_disk_spill_and_support_prepared_ingest() {
     let dir = tempfile::tempdir().unwrap();
     let (used, _, reserve) = memory_reserve_tracker(None);
     let source = b"copy-and-part-bounded-payload".to_vec();
@@ -416,6 +417,7 @@ async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
             Some(blob_from_chunks(vec![part_payload])),
             &http::HeaderMap::new(),
             Some(part_payload.len() as i64),
+            (DatasetId(1), "data/u1/p1"),
         )
         .await
         .unwrap();
@@ -429,14 +431,23 @@ async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
     assert_eq!(gw.state.quota.used(), 0);
 
     // 0-byte copy uses Empty backing with zero temp files.
-    let empty_copy = gw.download_staged(stub_object(0), 0, 0).await.unwrap();
+    let empty_copy = gw
+        .stage_range_for_part(stub_object(0), 0, 0, DatasetId(1), "data/u1/p0".into())
+        .await
+        .unwrap();
     assert_eq!(temp_file_count(dir.path()), 0);
     assert_eq!(empty_copy.bytes, 0);
     drop(empty_copy);
 
     // Bounded non-empty copy stages in memory under memory_reserve with inline hashes and zero temp files.
     let mut copy = gw
-        .download_staged(stub_object(source.len() as u64), 0, source.len() as u64)
+        .stage_range_for_part(
+            stub_object(source.len() as u64),
+            0,
+            source.len() as u64,
+            DatasetId(1),
+            "data/u1/p2".into(),
+        )
         .await
         .unwrap();
     assert_eq!(temp_file_count(dir.path()), 0);
@@ -450,4 +461,45 @@ async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
     drop(copy);
     assert_eq!(used.load(Ordering::Acquire), 0);
     assert_eq!(gw.state.quota.used(), 0);
+
+    // Multipart receive_part routes through prepare_put(Ingest) when parts store supports it.
+    let dir2 = tempfile::tempdir().unwrap();
+    let parts_stub = Arc::new(StubStorage {
+        prepared_data: Arc::default(),
+        enable_prepare: true,
+        range_data: Vec::new(),
+    });
+    let mut part_cfg = Config::new(
+        dir2.path().to_owned(),
+        crate::PersistentState {
+            records: Arc::new(crate::test_support::MemStateStore::default()),
+            parts: parts_stub.clone(),
+        },
+    );
+    part_cfg
+        .security
+        .buckets
+        .insert("bucket".into(), DatasetId(1));
+    part_cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
+        "key", "secret",
+    ));
+    let part_gw = Gateway::new(parts_stub.clone(), part_cfg).unwrap();
+    let streamed_part = b"multipart-part-via-prepare-put";
+    let mut prepared_part = part_gw
+        .receive_part(
+            Some(blob_from_chunks(vec![
+                &streamed_part[..10],
+                &streamed_part[10..],
+            ])),
+            &http::HeaderMap::new(),
+            Some(streamed_part.len() as i64),
+            (DatasetId(1), "data/u1/p3"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(temp_file_count(dir2.path()), 0);
+    assert!(prepared_part.take_prepared().is_some());
+    assert_eq!(*parts_stub.prepared_data.lock(), streamed_part);
+    drop(prepared_part);
+    assert_eq!(part_gw.state.quota.used(), 0);
 }

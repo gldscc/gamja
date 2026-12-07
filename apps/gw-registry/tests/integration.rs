@@ -3,7 +3,7 @@
 use auth::sigv4::sha256_hex;
 use bytes::Bytes;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    ObjectCloning, ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
     state::RecordVisit,
 };
 use gamja_gw_registry::{RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings};
@@ -26,7 +26,70 @@ type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
 #[derive(Default)]
 struct MemObjects(Mutex<ObjectMap>);
 
+impl ObjectCloning for MemObjects {
+    fn domain_id(&self) -> [u8; 16] {
+        [2; 16]
+    }
+    fn max_bytes(&self) -> u64 {
+        u64::MAX
+    }
+    fn clone_object(
+        &self,
+        domain: [u8; 16],
+        source: &ObjectInfo,
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if domain != [2; 16] {
+            return Err(Error::InvalidArgument("unknown cloning domain".into()));
+        }
+        let data = self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(source.dataset_id.0, source.key.clone()))
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or(Error::NotFound)?;
+        self.put_object_bytes(source.dataset_id, target, &data, condition, metadata)
+    }
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if domain != [2; 16] {
+            return Err(Error::InvalidArgument("unknown cloning domain".into()));
+        }
+        let first = sources
+            .first()
+            .ok_or_else(|| Error::InvalidArgument("compose requires at least one source".into()))?;
+        let mut combined = Vec::new();
+        {
+            let map = self.0.lock().unwrap();
+            for source in sources {
+                if source.dataset_id != first.dataset_id {
+                    return Err(Error::InvalidArgument(
+                        "compose sources must share one dataset".into(),
+                    ));
+                }
+                let (_, bytes) = map
+                    .get(&(source.dataset_id.0, source.key.clone()))
+                    .ok_or(Error::NotFound)?;
+                combined.extend_from_slice(bytes);
+            }
+        }
+        self.put_object_bytes(first.dataset_id, target, &combined, condition, metadata)
+    }
+}
+
 impl ObjectService for MemObjects {
+    fn cloning(&self) -> Option<&dyn ObjectCloning> {
+        Some(self)
+    }
     fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
         let g = self.0.lock().unwrap();
         g.get(&(ds.0, key.into()))
