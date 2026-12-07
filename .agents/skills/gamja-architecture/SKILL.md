@@ -1,6 +1,6 @@
 ---
 name: gamja-architecture
-description: Gamja Clean Architecture Layer Constitution, Single Source of Truth (SSOT) reuse catalog, binary codec contract requirements, and pre-PR verification workflow. Read before designing or modifying crates, contracts, codecs, gateways, or Console UI code.
+description: Gamja Clean Architecture Layer Constitution, Single Source of Truth (SSOT) reuse catalog, binary codec contract requirements, structural hard-cut & anti-regression constitution, and pre-PR verification workflow. Read before designing or modifying crates, contracts, codecs, gateways, or Console UI code.
 ---
 
 # Gamja Architecture Constitution
@@ -92,3 +92,21 @@ GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --lo
 ```
 
 If deployment manifests or Helm charts changed, also run `mise run check deploy`. If Console frontend code changed, run `npm --prefix crates/dashboard/web test && npm --prefix crates/dashboard/web run build`.
+
+## 5. Structural Hard-Cut & Anti-Regression Constitution (Zero Additive Layering)
+
+Every PR must satisfy these four non-negotiable structural laws to prevent legacy residue, capability bypasses, schema pollution, and single-shard test blindness:
+
+1. **Law 1 — Zero Additive Layering & Zero Dual-Backend Coexistence**:
+   - Any migration of a storage format, WAL, index, RPC protocol, auth flow, cache, or router **must physically delete the superseded implementation, config toggles (`bool` / `Option` / `enum *Backend`), fallback branches, and `#[serde(alias)]` shims in the same PR**.
+   - Never leave transitional dual-backend switches (such as `Option<Arc<dyn Directory>>`, `WalBackend::{File, Ring}`, `LocalSlabBackend::mixed`, `coordinated_io: bool`, or `OfflinePool` exceptions).
+2. **Law 2 — Type-Level Capability Sealing (Compile-Time Prevention Over Post-Hoc Grep)**:
+   - Application binaries (`apps/*`, except raw microbenchmarks in `apps/bench`) and stateless adapters must never hold or mutate raw `volume::Store` handles (`.raw_store()`, `.commit_kv_ops()`, `.transaction*()`). All durable KV mutations flow exclusively through shard-scoped replicated `KvDurabilityPort` / owner ports so Raft quorum replication and Follower write-fencing cannot be bypassed.
+   - `contracts::table::TablePort` exposes **only** `O(1)` / `O(log N + K)` key and index operations (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Batch*`, `Transact*`, `Query`). Full-table `Scan` is isolated in `contracts::table::TableScanPort`, injected **exclusively** into `apps/gw-table` (user DynamoDB `Scan` API) and `apps/console` (bounded operator browser).
+3. **Law 3 — Schema & Keyspace Purity (Zero `"__*"` Smuggling, Zero Global Single-Row Hot Counters, Zero Local Primitive Copies)**:
+   - Never smuggle foreign record types, operational queues, or system flags under magic sentinel keys (`"__quota__"`, `"__gc__"`, `"__repo__"`, `"__meta"`, `"__cu_*"`, `"__gamja_*"`) inside another table or user metadata map; define a dedicated typed `platform_specs` schema or typed wire field. Engine validators reject `"__*"` sentinel smuggling fail-closed.
+   - Write-path quota, sequence, and rate counters must be striped (`N`-way shard keys or leased reservations), never serialized onto one cluster-wide hot row.
+   - Never duplicate cross-cutting primitives locally (SigV4, `%XX`/form codecs, JWKS, SCRAM, `ct_eq`, `CatchupLog`, Raft election, 2PC coordinator, `ScopedSlabWrite`); hoist to the canonical owning crate in `AGENTS.md` first.
+4. **Law 4 — Multi-Shard (`K >= 4`), Restart/Failover & Exact Zero-Residual Test Invariants**:
+   - Stateful integration fixtures (`gamja-agent`, `pool`, `table`, `rdb`, `branch`, `replication`) must run with **`shard_count >= 4`** (never relying on `K = 1` single-shard coincidence) and verify survival across **process restart and Primary->Follower failover**.
+   - Every delete, drop, expire, abort, split, and compaction test must assert **Exact Zero Residual** (`0` orphaned KV keys in `volume::Store` and `0` leaked refcounts/extents in `CasIndex`).

@@ -30,6 +30,11 @@
 ### Scale-Out Bottleneck Review (Within Modified Scope)
 - [ ] **Multi-Core & Multi-Node Bottlenecks**: Verified that modified hot paths do not introduce per-request global `Mutex` serialization, synchronous blocking I/O or `Drop` RPCs on async reactor threads, uncached remote RPC amplification (including N+1 lookups), single-connection-per-peer bottlenecks, or unnecessary large-buffer clones. (If no hot paths were touched, state why.)
 
+### Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)
+- [ ] **Zero Additive Layering / Dual-Backend Residue**: Physically deleted superseded code paths, legacy config flags/fallbacks, and transitional `Option`/`enum` shims in this PR (zero dead or dual branches left behind).
+- [ ] **Capability Sealing & SSOT Reuse**: Reused canonical authorities from `AGENTS.md` (zero local duplicate codecs/verifiers/coordinators), routed durable state mutations through replicated ports (zero raw `volume::Store` bypasses), and added zero operational full-table scans (`ScanReq` / whole-table RAM materialization) or `"__*"` magic-key smuggling.
+- [ ] **Multi-Shard (`K >= 4`), Failover & Zero-Residual Proof**: Verified modified stateful paths under multi-shard routing (`K >= 4`), restart/Primary-to-Follower failover, and exact zero residual KV keys / Slab refcounts after delete/drop/TTL/abort (or stated why N/A for pure stateless changes).
+
 ### Verification & PR Documentation
 - [ ] Recorded actual verification results and any unverified reasons above.
 - [ ] PR title and description match the final changes and are written in English.
