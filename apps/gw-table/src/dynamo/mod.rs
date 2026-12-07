@@ -1,12 +1,54 @@
-//! DynamoDB JSON 1.0 codecs for items, keys, attribute values, and table schemas.
+//! Thin `DynamoError`-mapping adapter over [`contracts::table::json_codec`].
 
-pub(crate) mod ext;
-pub(crate) mod json;
-pub(crate) mod schema;
-
-pub use json::{
-    decode_attr_names, decode_attr_value, decode_attr_values, decode_f32_vector, decode_item,
-    decode_key, decode_multi_vector, decode_return_values, decode_sparse_vector, encode_item,
-    encode_key, estimate_item_bytes,
+use crate::error::{DynamoError, DynamoErrorMapper};
+use contracts::table::{
+    AttributeValue, Item, KeySchema, ReturnValues, TableKey, TableSchema, json_codec,
 };
-pub use schema::{decode_create_table, encode_table_description};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub use contracts::table::json_codec::{
+    encode_item, encode_key, encode_table_description, estimate_item_bytes,
+};
+
+pub fn decode_attr_value(val: &Value) -> Result<AttributeValue, DynamoError> {
+    json_codec::decode_attr_value(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_f32_vector(val: &Value) -> Result<Vec<f32>, DynamoError> {
+    json_codec::decode_f32_vector(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>, DynamoError> {
+    json_codec::decode_sparse_vector(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_multi_vector(val: &Value) -> Result<Vec<Vec<f32>>, DynamoError> {
+    json_codec::decode_multi_vector(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_item(val: &Value) -> Result<Item, DynamoError> {
+    json_codec::decode_item(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_key(val: &Value, schema: &KeySchema) -> Result<TableKey, DynamoError> {
+    json_codec::decode_key(val, schema).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_attr_names(val: Option<&Value>) -> Result<BTreeMap<String, String>, DynamoError> {
+    json_codec::decode_attr_names(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_attr_values(
+    val: Option<&Value>,
+) -> Result<BTreeMap<String, AttributeValue>, DynamoError> {
+    json_codec::decode_attr_values(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_return_values(val: Option<&Value>) -> Result<ReturnValues, DynamoError> {
+    json_codec::decode_return_values(val).map_err(DynamoErrorMapper::from_model_error)
+}
+
+pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usize), DynamoError> {
+    json_codec::decode_create_table(val, now_ms).map_err(DynamoErrorMapper::from_model_error)
+}

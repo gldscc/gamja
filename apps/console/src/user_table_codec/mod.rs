@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
-//! Schema builder, JSON <-> AttributeValue conversion, and partition routing for User Tables.
+//! Partition routing and cursor helpers for User Tables, delegating JSON codecs to
+//! [`contracts::table::json_codec`].
 
-mod attrs;
-mod schema;
-
-pub(crate) use attrs::{item_to_json, json_to_item, json_to_table_key, parse_key_scalar_str};
-pub use schema::CreateUserTableRequest;
-pub(crate) use schema::build_schema_from_req;
+pub use contracts::table::json_codec::CreateUserTableRequest;
+pub(crate) use contracts::table::json_codec::{
+    document_json_to_item as json_to_item, document_json_to_table_key as json_to_table_key,
+    item_to_document_json as item_to_json, parse_key_scalar_str,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::{PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableKey};
+use contracts::table::{
+    PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableKey, TableSchema,
+};
 use model::{Error, Result};
 use transport::{AgentPool, TableClient};
+
+pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<TableSchema> {
+    contracts::table::json_codec::build_user_table_schema(req, crate::shared::now_ms())
+}
 
 pub(crate) fn primary_table_client(
     pool: &AgentPool,

@@ -155,12 +155,12 @@ impl AgentTelemetryEngine {
 }
 
 /// Resolve `<state_dir>` for `telemetry.ring`:
-/// 1. Explicit `approval_directory` if configured (`<approval_directory>/telemetry.ring`),
+/// 1. Explicit `metadata_directory` if configured (`<metadata_directory>/telemetry.ring`),
 /// 2. Parent of `replication.catchup_directory` if writable,
 /// 3. Per-device-stem `.telemetry` sibling directory when using image files,
 /// 4. Per-node tempdir fallback for raw block devices (`/dev/*`).
 pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
-    if let Some(dir) = &config.datasets.approval_directory {
+    if let Some(dir) = &config.datasets.metadata_directory {
         return dir.clone();
     }
     if let Some(repl) = &config.replication

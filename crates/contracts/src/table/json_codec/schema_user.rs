@@ -1,16 +1,14 @@
-//! Table creation request DTOs and `TableSchema` builder/validators.
-//!
-//! Note: `UserTable*Spec` input DTOs intentionally stay separate from `contracts::table::*Spec`
-//! because Dashboard Web (`CreateTableSheet.tsx`) sends lowercase/alias tokens (e.g. `"cosine"`,
-//! `"rabitq4"`, `"f32"`, `"maxsim_cosine"`, `"S"`) and omits optional defaulted fields
-//! (`nlist`, `compression`, `tokenizer`) that are required PascalCase fields on canonical contract specs.
+//! User Table creation request DTOs and `TableSchema` builder (Dashboard Web wire format).
 
-use crate::shared::now_ms;
-use contracts::table::{
-    AttributeType, DistanceMetric, KeyAttribute, KeySchema, MAX_MULTI_VECTOR_DIMENSION,
-    MAX_VECTOR_DIMENSION, MAX_VECTOR_NLIST, MultiVectorIndexSpec, PayloadFieldType,
-    PayloadIndexSpec, ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric,
-    SparseTokenizerMode, TableId, TableName, TableSchema, VectorIndexSpec,
+use super::schema::{
+    parse_attr_type, parse_multi_vector_metric, parse_payload_field_type, parse_sparse_metric_tag,
+    parse_sparse_tokenizer,
+};
+use crate::table::{
+    DistanceMetric, KeyAttribute, KeySchema, MAX_MULTI_VECTOR_DIMENSION, MAX_VECTOR_DIMENSION,
+    MAX_VECTOR_NLIST, MultiVectorIndexSpec, PayloadIndexSpec, ProvisionedThroughput,
+    QuantizationKind, SparseIndexSpec, SparseTokenizerMode, TableId, TableName, TableOwnership,
+    TableSchema, VectorIndexSpec,
 };
 use model::{Error, Result};
 use serde::Deserialize;
@@ -84,7 +82,8 @@ pub struct CreateUserTableRequest {
     pub multi_vector_indexes: Vec<UserTableMultiVecSpec>,
 }
 
-pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<TableSchema> {
+/// Build and validate a canonical [`TableSchema`] from a [`CreateUserTableRequest`].
+pub fn build_user_table_schema(req: CreateUserTableRequest, now_ms: u64) -> Result<TableSchema> {
     TableName::validate_str(&req.name)?;
     let key_schema = build_key_schema(req.partition_key, req.sort_key)?;
     let vector_indexes = build_vector_indexes(req.vector_indexes)?;
@@ -101,7 +100,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     let schema = TableSchema {
         id: TableId(1),
         name: req.name,
-        ownership: contracts::table::TableOwnership::default(),
+        ownership: TableOwnership::default(),
         key_schema,
         lsis: Vec::new(),
         gsis: Vec::new(),
@@ -114,7 +113,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             read_capacity_units: rcu,
             write_capacity_units: wcu,
         },
-        created_at_ms: now_ms(),
+        created_at_ms: now_ms,
     };
     schema.validate()?;
     Ok(schema)
@@ -171,26 +170,10 @@ fn build_vector_indexes(specs: Vec<UserTableVectorSpec>) -> Result<Vec<VectorInd
 fn build_sparse_indexes(specs: Vec<UserTableSparseSpec>) -> Result<Vec<SparseIndexSpec>> {
     let mut out = Vec::with_capacity(specs.len());
     for s in specs {
-        let metric = match s.metric.to_ascii_lowercase().as_str() {
-            "bm25" => SparseMetric::Bm25 {
-                k1_millis: 1200,
-                b_millis: 750,
-            },
-            "splade" | "dot" | "dot_product" => SparseMetric::DotProduct,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unsupported sparse index metric".into(),
-                ));
-            }
-        };
+        let metric = parse_sparse_metric_tag(&s.metric)?;
         let tokenizer = match s.tokenizer.as_deref() {
-            None | Some("standard") => SparseTokenizerMode::UnicodeWordCjk2Gram,
-            Some("whitespace") => SparseTokenizerMode::PreTokenizedSparse,
-            Some(_) => {
-                return Err(Error::InvalidArgument(
-                    "unsupported sparse tokenizer".into(),
-                ));
-            }
+            None => SparseTokenizerMode::UnicodeWordCjk2Gram,
+            Some(tok) => parse_sparse_tokenizer(tok)?,
         };
         out.push(SparseIndexSpec {
             name: s.name,
@@ -205,21 +188,10 @@ fn build_sparse_indexes(specs: Vec<UserTableSparseSpec>) -> Result<Vec<SparseInd
 fn build_payload_indexes(specs: Vec<UserTablePayloadSpec>) -> Result<Vec<PayloadIndexSpec>> {
     let mut out = Vec::with_capacity(specs.len());
     for p in specs {
-        let field_type = match p.field_type.to_ascii_lowercase().as_str() {
-            "keyword" => PayloadFieldType::Keyword,
-            "integer" | "float" | "numeric" => PayloadFieldType::Numeric,
-            "bool" => PayloadFieldType::Bool,
-            "tags" | "tagset" => PayloadFieldType::TagSet,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unsupported payload field_type".into(),
-                ));
-            }
-        };
         out.push(PayloadIndexSpec {
             name: p.name,
             attribute: p.attribute,
-            field_type,
+            field_type: parse_payload_field_type(&p.field_type)?,
         });
     }
     Ok(out)
@@ -235,15 +207,7 @@ fn build_multi_vector_indexes(
                 "multi-vector dimensions must be within 1..=4096".into(),
             ));
         }
-        let metric = match mv.metric.to_ascii_lowercase().as_str() {
-            "maxsim_cosine" | "cosine" => DistanceMetric::Cosine,
-            "maxsim_dot" | "dot" => DistanceMetric::Dot,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unsupported multi-vector metric".into(),
-                ));
-            }
-        };
+        let metric = parse_multi_vector_metric(&mv.metric)?;
         let compression = match mv.compression.as_deref() {
             None => QuantizationKind::RaBitQ4,
             Some(c) => c.parse::<QuantizationKind>()?,
@@ -259,24 +223,12 @@ fn build_multi_vector_indexes(
     Ok(out)
 }
 
-fn parse_attr_type(kind: &str) -> Result<AttributeType> {
-    match kind.trim().to_ascii_uppercase().as_str() {
-        "S" | "STRING" => Ok(AttributeType::String),
-        "N" | "NUMBER" => Ok(AttributeType::Number),
-        "B" | "BINARY" => Ok(AttributeType::Binary),
-        _ => Err(Error::InvalidArgument(
-            "key attribute kind must be 'S', 'N', or 'B'".into(),
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn dashboard_web_create_table_payload_builds_canonical_schema_with_defaults() {
-        // Mirrors Dashboard Web `CreateTableSheet.tsx` exact wire JSON (lowercase aliases + omitted nlist).
         let req: CreateUserTableRequest = serde_json::from_str(
             r#"{
                 "name": "docs_rag",
@@ -310,7 +262,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let schema = build_schema_from_req(req).unwrap();
+        let schema = build_user_table_schema(req, 1_700_000_000_000).unwrap();
         assert_eq!(schema.vector_indexes.len(), 1);
         assert_eq!(
             schema.vector_indexes[0],
@@ -333,7 +285,6 @@ mod tests {
                 compression: QuantizationKind::RaBitQ4,
             }
         );
-        // Reject unknown fields on vector/multi-vector specs.
         assert!(
             serde_json::from_str::<CreateUserTableRequest>(
                 r#"{

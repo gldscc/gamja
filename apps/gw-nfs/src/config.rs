@@ -2,8 +2,8 @@
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_true, load_env, loopback_addr, read_config,
+    default_connections, default_drain_secs, default_metrics_bind, default_true, load_env,
+    loopback_addr, read_config,
 };
 use ipnet::IpNet;
 use model::{Error, Result, env as gamja_env};
@@ -43,23 +43,7 @@ const fn default_lease_secs() -> u64 {
 }
 
 /// Unified authorization settings (`[authz]` TOML / `GAMJA_AUTHZ_*` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap_file: Option<String>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Optional TOML bootstrap settings (`GAMJA_CONTROLLER` / `GAMJA_AGENT` env takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -174,7 +158,9 @@ impl NfsGatewayConfig {
                 toml::from_str(text)
                     .map_err(|_| Error::InvalidArgument(BaseSpec::NFS.invalid_toml_err.into()))
             },
-            |_, _| {},
+            |base, cfg| {
+                cfg.authz.resolve_paths(base);
+            },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )
@@ -211,10 +197,7 @@ impl NfsGatewayConfig {
             &mut self.lease_seconds,
             "invalid GAMJA_NFS_LEASE_SECS",
         )?;
-        if let Some(path) = env.get(gamja_env::AUTHZ_BOOTSTRAP_FILE) {
-            self.authz.bootstrap_file = Some(path);
-        }
-        env.apply_security_staleness(&mut self.authz.security_max_staleness_secs)
+        self.authz.apply_env(&env)
     }
 
     pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {

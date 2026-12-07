@@ -1,22 +1,12 @@
 #![forbid(unsafe_code)]
 //! Webhook HMAC-SHA256 signing and verification (`X-Gamja-Signature-256`).
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
-
 /// Canonical HTTP header carrying the Gamja HMAC-SHA256 signature.
 pub const GAMJA_SIGNATURE_HEADER: &str = "X-Gamja-Signature-256";
 
-type HmacSha256 = Hmac<Sha256>;
-
 /// Compute `sha256=<64-char hex>` HMAC-SHA256 signature for `payload` using `secret`.
 pub fn sign_hmac_sha256(secret: &[u8], payload: &[u8]) -> String {
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        // HMAC-SHA256 accepts keys of any length; unreachable for Hmac<Sha256>.
-        return String::new();
-    };
-    mac.update(payload);
-    let digest = mac.finalize().into_bytes();
+    let digest = model::crypto::hmac_sha256(secret, payload);
     format!("sha256={}", model::hex::encode(&digest))
 }
 
@@ -32,9 +22,6 @@ pub fn verify_hmac_sha256(secret: &[u8], payload: &[u8], signature_header: &str)
     else {
         return false;
     };
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return false;
-    };
-    mac.update(payload);
-    mac.verify_slice(&expected).is_ok()
+    let actual = model::crypto::hmac_sha256(secret, payload);
+    model::crypto::ct_eq_32(&actual, &expected)
 }

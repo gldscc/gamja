@@ -9,10 +9,10 @@ use crate::{
     },
     tables::{VaultStore, set_ttl},
 };
-use constant_time_eq::constant_time_eq_32;
 use model::{
     Error, Result,
     cache::ShardedTtlClockCache,
+    crypto::ct_eq_32,
     time::{now_ms, now_secs},
 };
 use serde::{Deserialize, Serialize};
@@ -246,9 +246,9 @@ impl EmailVerifier {
         }
 
         let matched = if let Some(otp) = &req.otp {
-            constant_time_eq_32(&rec.otp_salted_hash, &salted_hash(&rec.salt, otp.trim()))
+            ct_eq_32(&rec.otp_salted_hash, &salted_hash(&rec.salt, otp.trim()))
         } else if let Some(tok) = &req.magic_token {
-            constant_time_eq_32(&rec.magic_salted_hash, &salted_hash(&rec.salt, tok.trim()))
+            ct_eq_32(&rec.magic_salted_hash, &salted_hash(&rec.salt, tok.trim()))
         } else {
             return Err(Error::InvalidArgument("otp or magic_token required".into()));
         };

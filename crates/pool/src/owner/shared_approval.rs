@@ -232,7 +232,7 @@ impl Pool {
         }
         self.control_image_sidecar_path(
             SIDECAR_SUFFIX,
-            "raw block device requires an explicit absolute approval_directory",
+            "raw block device requires a self-contained container or explicit absolute metadata directory",
         )
     }
 

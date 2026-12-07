@@ -19,24 +19,7 @@ use super::{
 
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
-        Self::create_image_with_approval(path, capacity, None, limits)
-    }
-
-    pub fn create_image_with_approval(
-        path: impl AsRef<Path>,
-        capacity: u64,
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Self> {
-        let explicit_approval_dir = approval_dir
-            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
-            .transpose()?;
-        Self::initialize_with_fabric(
-            Group::create_image(path, capacity)?,
-            explicit_approval_dir,
-            limits,
-            None,
-        )
+        Self::initialize_with_fabric(Group::create_image(path, capacity)?, None, limits, None)
     }
 
     pub fn create_self_contained_image(
@@ -52,35 +35,18 @@ impl Pool {
         )
     }
 
-    /// Destructive raw-device formatting is explicit; callers must obtain operator authorization.
-    pub fn format_device(
-        path: impl AsRef<Path>,
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Self> {
-        let explicit_approval_dir = approval_dir
-            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
-            .transpose()?;
-        let group = match explicit_approval_dir {
-            Some(_) => Group::format_raw(path)?,
-            None => Group::format_self_contained_raw(path)?,
-        };
-        Self::initialize_with_fabric(group, explicit_approval_dir, limits, None)
+    /// Destructive self-contained raw-device formatting is explicit; callers must obtain operator authorization.
+    pub fn format_device(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+        Self::initialize_with_fabric(Group::format_self_contained_raw(path)?, None, limits, None)
     }
 
-    pub fn format_device_if_blank(
-        path: impl AsRef<Path>,
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Self> {
-        let explicit_approval_dir = approval_dir
-            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
-            .transpose()?;
-        let group = match explicit_approval_dir {
-            Some(_) => Group::format_raw_if_blank(path)?,
-            None => Group::format_self_contained_raw_if_blank(path)?,
-        };
-        Self::initialize_with_fabric(group, explicit_approval_dir, limits, None)
+    pub fn format_device_if_blank(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+        Self::initialize_with_fabric(
+            Group::format_self_contained_raw_if_blank(path)?,
+            None,
+            limits,
+            None,
+        )
     }
 
     pub(crate) fn initialize_with_fabric(
@@ -357,7 +323,7 @@ impl Pool {
     pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
         if device == 0 && self.explicit_approval_dir.is_none() {
             return Err(Error::Conflict(
-                "control member replacement requires an explicit approval_directory".into(),
+                "control member replacement requires an explicit metadata directory".into(),
             ));
         }
         Ok(())

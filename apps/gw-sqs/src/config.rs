@@ -2,16 +2,12 @@
 
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_timeout_secs, load_env, loopback_addr,
-    read_config, resolve_relative_path,
+    default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs, load_env,
+    loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::Path};
 use transport::BootstrapConfig;
 
 /// Optional TOML bootstrap block (`GAMJA_CONTROLLER` / `GAMJA_AGENT` overrides).
@@ -39,23 +35,7 @@ const fn default_clock_skew_secs() -> u64 {
 }
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-sqs`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Top-level configuration for `gamja-gw-sqs`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -151,9 +131,7 @@ impl SqsGatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::SQS.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -172,10 +150,7 @@ impl SqsGatewayConfig {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BaseSpec::SQS)?;
         env.set_str("GAMJA_SQS_REGION", &mut self.region);
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
+        self.authz.apply_env(&env)?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
@@ -205,11 +180,7 @@ impl SqsGatewayConfig {
         if self.region.is_empty() || self.region.len() > 64 {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
-        if self.authz.security_max_staleness_secs == 0 {
-            return Err(Error::InvalidArgument(
-                "authz.security_max_staleness_secs must be positive".into(),
-            ));
-        }
+        self.authz.validate()?;
         self.auth.to_auth_config()?;
         if self.max_connections == 0
             || self.max_connections > 512

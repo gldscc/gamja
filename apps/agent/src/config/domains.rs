@@ -127,12 +127,12 @@ impl AgentSecurityConfig {
     }
 }
 
-/// Block devices, approval directory, join candidates, and dynamic bucket/share exposure settings.
+/// Block devices, optional sidecar metadata directory, join candidates, and dynamic bucket/share exposure settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentDatasetConfig {
     pub devices: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_directory: Option<PathBuf>,
+    pub metadata_directory: Option<PathBuf>,
     #[serde(default)]
     pub join_candidates: Vec<PathBuf>,
     #[serde(default = "default_true")]
@@ -145,7 +145,7 @@ impl Default for AgentDatasetConfig {
     fn default() -> Self {
         Self {
             devices: Vec::new(),
-            approval_directory: None,
+            metadata_directory: None,
             join_candidates: Vec::new(),
             buckets_enabled: true,
             shares_enabled: true,

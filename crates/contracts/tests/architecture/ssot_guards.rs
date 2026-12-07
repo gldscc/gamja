@@ -4118,3 +4118,176 @@ fn wave11a_csi_autopilot_rdb_guards() {
         2
     );
 }
+
+// ============================================================================
+// Wave 12C Permanent Regression Guards:
+//   - External `constant_time_eq` crate ban (use `model::crypto::{ct_eq, ct_eq_32}`)
+//   - Hand-rolled `%XX` percent-decode loop ban outside `crates/model/src/encoding.rs`
+//   - Duplicate `struct AuthzSettings` / `struct RoleClaimAuthzSettings` ban outside `gateway-kit`
+//   - Purged duplicate `gw-table` / `console` table JSON codec files
+//   - Pre-MSA `approval_directory` / `GAMJA_APPROVAL_DIR` / `--approval-directory` /
+//     `create_image_with_approval` dual-branching ban
+// ============================================================================
+
+const WAVE12C_PURGED_PATHS: &[&str] = &[
+    "apps/gw-table/src/dynamo/json.rs",
+    "apps/gw-table/src/dynamo/ext.rs",
+    "apps/gw-table/src/dynamo/schema.rs",
+    "apps/console/src/user_table_codec/attrs.rs",
+    "apps/console/src/user_table_codec/schema.rs",
+];
+
+const WAVE12C_BANNED_TOKENS: &[(&str, &str)] = &[
+    (
+        "constant_time_eq",
+        "use canonical `model::crypto::{ct_eq, ct_eq_32, ct_str_eq}` instead of external `constant_time_eq`",
+    ),
+    (
+        "approval_directory",
+        "legacy pre-MSA `approval_directory` dual-branching is permanently purged",
+    ),
+    (
+        "GAMJA_APPROVAL_DIR",
+        "legacy pre-MSA `GAMJA_APPROVAL_DIR` env var is permanently purged",
+    ),
+    (
+        "--approval-directory",
+        "legacy pre-MSA `--approval-directory` CLI flag is permanently purged",
+    ),
+    (
+        "create_image_with_approval",
+        "legacy `Pool::create_image_with_approval` is permanently purged",
+    ),
+];
+
+fn scan_wave12c_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    for (line_no, code) in strip_rust_comments(&all_lines) {
+        if code.trim().is_empty() {
+            continue;
+        }
+        for (token, hint) in WAVE12C_BANNED_TOKENS {
+            if code.contains(token) {
+                violations.push(format!("{rel}:{line_no}: forbidden `{token}` ({hint})"));
+            }
+        }
+        if rel != "crates/model/src/encoding.rs" && code.contains("== b'%'") {
+            violations.push(format!(
+                "{rel}:{line_no}: hand-rolled `%XX` percent-decode loop outside `crates/model/src/encoding.rs` (reuse `model::encoding`)"
+            ));
+        }
+        let masked = mask_rust_string_literals(&code);
+        if rel != "crates/gateway-kit/src/config/security.rs" {
+            for ty in ["AuthzSettings", "RoleClaimAuthzSettings"] {
+                if line_declares_type(&masked, "struct", ty) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: duplicate `struct {ty}` outside `gateway-kit` (reuse `gateway_kit::{ty}`)"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave12c_crypto_codec_config_guards() {
+    let root = workspace_root();
+    for removed in WAVE12C_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: duplicated table JSON codec file must not be reintroduced (use `contracts::table::json_codec`)"
+        );
+    }
+
+    let mut cargo_tomls = vec![root.join("Cargo.toml")];
+    for dir in ["crates", "apps"] {
+        let base = root.join(dir);
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let toml_path = entry.path().join("Cargo.toml");
+                if toml_path.is_file() {
+                    cargo_tomls.push(toml_path);
+                }
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for path in &cargo_tomls {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.split('#').next().unwrap_or("");
+            if trimmed.contains("constant_time_eq") {
+                violations.push(format!(
+                    "{rel}:{}: forbidden `constant_time_eq` Cargo dependency (use `model::crypto::ct_eq*`)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave12c_rust_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 12C crypto/codec/config/approval SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Synthetic detector self-check: catches all banned patterns and allows SSOT owners.
+    let bad_rust = r#"
+        // constant_time_eq approval_directory GAMJA_APPROVAL_DIR == b'%' in comments are ignored.
+        use constant_time_eq::constant_time_eq_32;
+        pub struct AuthzSettings { pub bootstrap_file: Option<String> }
+        pub struct RoleClaimAuthzSettings { pub role_claim: String }
+        fn bad(b: &[u8]) {
+            if b[0] == b'%' {}
+            let _ = ("approval_directory", "GAMJA_APPROVAL_DIR", "--approval-directory");
+            let _ = create_image_with_approval;
+        }
+    "#;
+    assert_eq!(
+        scan_wave12c_rust_source("apps/gw-s3/src/config.rs", bad_rust).len(),
+        8
+    );
+    assert_eq!(
+        scan_wave12c_rust_source("crates/model/src/encoding.rs", "if bytes[i] == b'%' {}").len(),
+        0
+    );
+    assert_eq!(
+        scan_wave12c_rust_source(
+            "crates/gateway-kit/src/config/security.rs",
+            "pub struct AuthzSettings {}\npub struct RoleClaimAuthzSettings {}"
+        )
+        .len(),
+        0
+    );
+}

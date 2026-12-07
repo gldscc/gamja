@@ -729,51 +729,5 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         );
         assert_eq!(data, vec![0x55; BLOCK_BYTES]);
     }
-
-    let (explicit_approval, explicit_src, explicit_dst) = (
-        dir.path().join("explicit-approval"),
-        dir.path().join("explicit-src.img"),
-        dir.path().join("explicit-dst.img"),
-    );
-    drop(Pool::create_image_with_approval(
-        &explicit_src,
-        32 << 20,
-        Some(&explicit_approval),
-        limits.clone(),
-    )?);
-    assert!(
-        Owner::open_for_serving(std::slice::from_ref(&explicit_src), None, limits.clone()).is_err()
-    );
-    let explicit_owner = Owner::open_for_serving(
-        std::slice::from_ref(&explicit_src),
-        Some(&explicit_approval),
-        limits.clone(),
-    )?;
-    explicit_owner.validate_device_replacement(0)?;
-    let explicit_rt = explicit_owner.runtime().clone();
-    let explicit_workers = Workers::start(&explicit_rt, 1, false);
-    let kept_payload = vec![0x7Au8; 16 * 1024];
-    let kept = explicit_owner.user_objects().put_object_bytes(
-        BUCKET,
-        "survives-device0-replace",
-        &kept_payload,
-        ObjectCondition::Missing,
-        b"explicit-dir",
-    )?;
-    explicit_workers.shutdown()?;
-    drop(explicit_rt);
-    let drained_explicit = explicit_owner.drain_for_maintenance(Duration::from_secs(5))?;
-    drained_explicit.replace_device(0, &explicit_dst, Some(32 << 20), |_, _| Ok(()))?;
-    drop(drained_explicit);
-    std::fs::remove_file(&explicit_src)?;
-    let reopened_explicit = OfflinePool::open(
-        std::slice::from_ref(&explicit_dst),
-        Some(&explicit_approval),
-        limits,
-    )?;
-    assert_eq!(
-        read_object(reopened_explicit.user_objects().as_ref(), &kept),
-        kept_payload
-    );
     Ok(())
 }

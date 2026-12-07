@@ -1115,8 +1115,8 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
 
     // AgentTelemetryEngine aggregates total/used/available disk bytes across ALL shards!
     let mut tcfg = cfg;
-    tcfg.datasets.approval_directory = Some(fx._dir.path().join("telem"));
-    std::fs::create_dir_all(tcfg.datasets.approval_directory.as_ref().unwrap())?;
+    tcfg.datasets.metadata_directory = Some(fx._dir.path().join("telem"));
+    std::fs::create_dir_all(tcfg.datasets.metadata_directory.as_ref().unwrap())?;
     let telemetry =
         AgentTelemetryEngine::open(&tcfg, fx.owner.raw_store(), Arc::clone(&fx.router))?;
     let agg = telemetry.aggregate_disk_bytes()?;

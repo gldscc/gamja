@@ -3,16 +3,11 @@
 use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
-    TransferLimits, TransferLimitsWire, default_security_max_staleness_secs, load_env,
-    loopback_addr, read_config,
+    TransferLimits, TransferLimitsWire, load_env, loopback_addr, read_config,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use transport::BootstrapConfig;
 
 const fn default_bind() -> SocketAddr {
@@ -42,31 +37,8 @@ const fn default_uploads() -> usize {
 const fn default_ttl_secs() -> u64 {
     86_400
 }
-fn default_role_claim() -> String {
-    "role".to_owned()
-}
-
 /// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-registry`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthzSettings {
-    #[serde(default)]
-    pub bootstrap_file: Option<PathBuf>,
-    #[serde(default = "default_security_max_staleness_secs")]
-    pub security_max_staleness_secs: u64,
-    #[serde(default = "default_role_claim")]
-    pub role_claim: String,
-}
-
-impl Default for AuthzSettings {
-    fn default() -> Self {
-        Self {
-            bootstrap_file: None,
-            security_max_staleness_secs: default_security_max_staleness_secs(),
-            role_claim: default_role_claim(),
-        }
-    }
-}
+pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
 
 pub type BootstrapSettings = transport::BootstrapSettings;
 
@@ -234,9 +206,7 @@ impl RegistryGatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::REGISTRY.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
-                    gateway_kit::resolve_relative_path(base, bootstrap);
-                }
+                cfg.authz.resolve_paths(base);
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -258,13 +228,7 @@ impl RegistryGatewayConfig {
             &env,
             &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
-        env.apply_authz_env(
-            &mut self.authz.bootstrap_file,
-            &mut self.authz.security_max_staleness_secs,
-        )?;
-        if let Some(v) = env.get("GAMJA_REGISTRY_ROLE_CLAIM") {
-            self.authz.role_claim = v;
-        }
+        self.authz.apply_env(&env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
         Ok(())
     }
 
@@ -294,11 +258,8 @@ impl RegistryGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.authz.security_max_staleness_secs == 0 || self.authz.role_claim.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-gw-registry authz configuration".into(),
-            ));
-        }
+        self.authz
+            .validate("invalid gamja-gw-registry authz configuration")?;
         self.origin_url()?;
         self.build_auth_config()?;
         self.limits.stream.validate(
