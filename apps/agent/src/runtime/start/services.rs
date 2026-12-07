@@ -251,7 +251,8 @@ fn open_table_services(
         TableServices::from_ports(Arc::clone(&table_port), routed.clone(), routed.clone())
             .with_directory(Arc::clone(&directory_port))
             .with_split(routed.clone())
-            .with_platform_ensure(Arc::clone(&ensure_port));
+            .with_platform_ensure(Arc::clone(&ensure_port))
+            .with_ddl(routed.clone());
     Ok(OpenedTableServices {
         table_router: routed,
         table_port,

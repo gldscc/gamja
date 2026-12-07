@@ -1,27 +1,33 @@
-//! Durable state persistence, outbox cursor tracking, and fenced multi-replica lease for Autopilot.
+//! Durable `_gamja.autopilot.*` platform-table state persistence, outbox cursor tracking,
+//! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
 use crate::{audit::AuditEntry, decision::DecisionPrescription, policy::HumanApprovalCard};
-use model::{
-    Error, Result,
-    fs::{atomic_write, ensure_dir, read_bounded},
-    time::now_ms,
+use contracts::table::{
+    AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, PlatformTableClient, PutItemReq,
+    ReturnValues, TableId, TableKey,
+    platform_specs::{
+        autopilot_audit_spec, autopilot_leases_spec, autopilot_platform_table_specs,
+        autopilot_state_spec,
+    },
 };
+use model::{Error, Result, time::now_ms};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
-    path::{Path, PathBuf},
+    collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Default TTL for the multi-replica active Autopilot lease (`15s`).
 pub const DEFAULT_REPLICA_LEASE_TTL_MS: u64 = 15_000;
 
-const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SMALL_FILE_BYTES: usize = 64 * 1024;
-const LEASE_FILE_NAME: &str = "replica_lease.json";
-const LEASE_LOCK_NAME: &str = "replica_lease.lock";
-const CURSOR_FILE_NAME: &str = "outbox_cursor.json";
-const ENGINE_STATE_FILE_NAME: &str = "engine_state.json";
+const LEASE_PK_ATTR: &str = "lease_key";
+const ACTIVE_LEASE_KEY: &str = "active-leader";
+const STATE_PK_ATTR: &str = "state_key";
+const CURSOR_STATE_KEY: &str = "outbox-cursor";
+const ENGINE_STATE_KEY: &str = "engine-state";
+const AUDIT_PK_ATTR: &str = "stream_key";
+const AUDIT_SK_ATTR: &str = "seq";
+const DEFAULT_AUDIT_STREAM: &str = "default";
 
 /// Durable snapshot of [`crate::AutopilotEngine`] approval cards, prescriptions, and audit chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,19 +47,12 @@ pub enum LeaseAcquireOutcome {
     Standby { holder_id: String, fence_epoch: u64 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReplicaLeaseRecord {
     holder_id: String,
     fence_epoch: u64,
     acquired_at_ms: u64,
     expires_at_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct OutboxCursorRecord {
-    last_seq: u64,
-    fence_epoch: u64,
-    updated_at_ms: u64,
 }
 
 /// Hexagonal durability and fencing port consumed by [`crate::AutopilotEngine`].
@@ -63,22 +62,27 @@ pub trait AutopilotDurabilityPort: Send + Sync {
     fn verify_replica_fence(&self) -> std::result::Result<(), String>;
 }
 
-/// Crash-safe file-backed durability store and fenced multi-replica lease coordinator.
-pub struct FileAutopilotStore {
-    state_dir: PathBuf,
+/// Distributed `_gamja.autopilot.{leases,state,audit}` store with conditional `ConditionExpression`
+/// CAS fencing for active-passive multi-node Autopilot replicas.
+pub struct PlatformTableAutopilotStore {
+    client: PlatformTableClient,
+    leases_table: TableId,
+    state_table: TableId,
+    audit_table: TableId,
     holder_id: String,
     lease_ttl_ms: u64,
     held_epoch: AtomicU64,
+    last_synced_audit_seq: AtomicU64,
 }
 
-impl FileAutopilotStore {
-    /// Open or initialize durable storage under `state_dir` for replica `holder_id`.
+impl PlatformTableAutopilotStore {
+    /// Ensure `_gamja.autopilot.{leases,state,audit}` platform tables exist and open a CAS store
+    /// for replica `holder_id`.
     pub fn open(
-        state_dir: impl AsRef<Path>,
+        client: PlatformTableClient,
         holder_id: impl Into<String>,
         lease_ttl_ms: u64,
     ) -> Result<Self> {
-        let dir = state_dir.as_ref().to_path_buf();
         let holder = holder_id.into();
         if holder.trim().is_empty() {
             return Err(Error::InvalidArgument(
@@ -90,12 +94,33 @@ impl FileAutopilotStore {
                 "autopilot replica lease_ttl_ms must be >= 50".into(),
             ));
         }
-        ensure_dir(&dir, "autopilot state_dir must be a directory")?;
+        let ids = client.ensure_tables(&autopilot_platform_table_specs())?;
+        let leases_table = ids
+            .first()
+            .copied()
+            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.leases table id"))?;
+        let state_table = ids
+            .get(1)
+            .copied()
+            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.state table id"))?;
+        let audit_table = ids
+            .get(2)
+            .copied()
+            .ok_or_else(|| Error::backend_message("missing _gamja.autopilot.audit table id"))?;
+        let _ = (
+            autopilot_leases_spec(),
+            autopilot_state_spec(),
+            autopilot_audit_spec(),
+        );
         Ok(Self {
-            state_dir: dir,
+            client,
+            leases_table,
+            state_table,
+            audit_table,
             holder_id: holder,
             lease_ttl_ms,
             held_epoch: AtomicU64::new(0),
+            last_synced_audit_seq: AtomicU64::new(0),
         })
     }
 
@@ -108,45 +133,50 @@ impl FileAutopilotStore {
         (epoch > 0).then_some(epoch)
     }
 
-    fn lock_file(&self) -> std::result::Result<File, String> {
-        let path = self.state_dir.join(LEASE_LOCK_NAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("failed to open autopilot lease lock: {e}"))?;
-        file.lock()
-            .map_err(|e| format!("failed to lock autopilot lease lock: {e}"))?;
-        Ok(file)
+    fn read_lease(&self) -> std::result::Result<Option<ReplicaLeaseRecord>, String> {
+        let resp = self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.leases_table,
+                key: TableKey {
+                    pk: KeyScalar::String(ACTIVE_LEASE_KEY.to_owned()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(|e| format!("failed to read _gamja.autopilot.leases: {e}"))?;
+        resp.item.as_ref().map(decode_lease_item).transpose()
     }
 
-    fn read_lease_locked(&self) -> std::result::Result<Option<ReplicaLeaseRecord>, String> {
-        let path = self.state_dir.join(LEASE_FILE_NAME);
-        match read_bounded(&path, MAX_SMALL_FILE_BYTES) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("corrupt autopilot lease record: {e}")),
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("failed to read autopilot lease record: {err}")),
+    fn put_lease_cas(
+        &self,
+        record: &ReplicaLeaseRecord,
+        condition: ConditionExpr,
+    ) -> std::result::Result<bool, String> {
+        let req = PutItemReq {
+            table_id: self.leases_table,
+            item: encode_lease_item(record),
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        };
+        match self.client.tables().put_item(&req) {
+            Ok(_) => Ok(true),
+            Err(Error::Conflict(_)) => Ok(false),
+            Err(err) => Err(format!(
+                "failed to CAS-write _gamja.autopilot.leases: {err}"
+            )),
         }
     }
 
-    fn write_lease_locked(&self, record: &ReplicaLeaseRecord) -> std::result::Result<(), String> {
-        let bytes = serde_json::to_vec(record)
-            .map_err(|e| format!("failed to encode autopilot lease record: {e}"))?;
-        atomic_write(&self.state_dir.join(LEASE_FILE_NAME), &bytes, Some(0o600))
-            .map_err(|e| format!("failed to persist autopilot lease record: {e}"))
-    }
-
-    /// Acquire or renew the active replica lease at `at_ms`.
+    /// Acquire or renew the active replica lease at `at_ms` using conditional CAS.
     pub fn try_become_leader(
         &self,
         at_ms: u64,
     ) -> std::result::Result<LeaseAcquireOutcome, String> {
-        let _file_lock = self.lock_file()?;
-        let existing = self.read_lease_locked()?;
+        let existing = self.read_lease()?;
 
         if let Some(rec) = &existing
             && rec.holder_id != self.holder_id
@@ -160,41 +190,87 @@ impl FileAutopilotStore {
         }
 
         let my_epoch = self.held_epoch();
-        let next_epoch = match existing {
-            Some(rec)
-                if rec.holder_id == self.holder_id
+        let (next_epoch, acquired_at_ms, condition) = match &existing {
+            None => (
+                1,
+                at_ms,
+                ConditionExpr {
+                    expression: format!("attribute_not_exists({LEASE_PK_ATTR})"),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                },
+            ),
+            Some(rec) => {
+                let same_active = rec.holder_id == self.holder_id
                     && my_epoch == Some(rec.fence_epoch)
-                    && rec.expires_at_ms > at_ms =>
-            {
-                rec.fence_epoch
+                    && rec.expires_at_ms > at_ms;
+                let epoch = if same_active {
+                    rec.fence_epoch
+                } else {
+                    rec.fence_epoch.saturating_add(1).max(1)
+                };
+                let acq = if same_active {
+                    rec.acquired_at_ms
+                } else {
+                    at_ms
+                };
+                let cond = ConditionExpr {
+                    expression:
+                        "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+                            .to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (
+                            ":prev_holder".to_owned(),
+                            AttributeValue::S(rec.holder_id.clone()),
+                        ),
+                        (
+                            ":prev_epoch".to_owned(),
+                            AttributeValue::N(rec.fence_epoch.to_string()),
+                        ),
+                        (
+                            ":prev_exp".to_owned(),
+                            AttributeValue::N(rec.expires_at_ms.to_string()),
+                        ),
+                    ]),
+                };
+                (epoch, acq, cond)
             }
-            Some(rec) => rec.fence_epoch.saturating_add(1).max(1),
-            None => 1,
         };
 
         let next = ReplicaLeaseRecord {
             holder_id: self.holder_id.clone(),
             fence_epoch: next_epoch,
-            acquired_at_ms: at_ms,
+            acquired_at_ms,
             expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
         };
-        self.write_lease_locked(&next)?;
-        self.held_epoch.store(next_epoch, Ordering::Release);
-        Ok(LeaseAcquireOutcome::Leader {
-            fence_epoch: next_epoch,
-        })
+        if self.put_lease_cas(&next, condition)? {
+            self.held_epoch.store(next_epoch, Ordering::Release);
+            return Ok(LeaseAcquireOutcome::Leader {
+                fence_epoch: next_epoch,
+            });
+        }
+
+        // CAS lost to a concurrent replica; report the active winner as Standby.
+        self.held_epoch.store(0, Ordering::Release);
+        match self.read_lease()? {
+            Some(winner) => Ok(LeaseAcquireOutcome::Standby {
+                holder_id: winner.holder_id,
+                fence_epoch: winner.fence_epoch,
+            }),
+            None => Err("autopilot lease CAS raced with delete".to_owned()),
+        }
     }
 
-    /// Verify this replica holds the unfenced leader lease, renewing if still sole owner.
+    /// Atomically verify and renew this replica's leader lease at `at_ms` via CAS.
     pub fn verify_lease_at(&self, at_ms: u64) -> std::result::Result<u64, String> {
-        let _file_lock = self.lock_file()?;
         let Some(my_epoch) = self.held_epoch() else {
             return Err(format!(
                 "autopilot replica '{}' does not hold the active leader lease",
                 self.holder_id
             ));
         };
-        let Some(rec) = self.read_lease_locked()? else {
+        let Some(rec) = self.read_lease()? else {
             self.held_epoch.store(0, Ordering::Release);
             return Err(format!(
                 "autopilot replica '{}' lease missing; fenced",
@@ -214,85 +290,266 @@ impl FileAutopilotStore {
             acquired_at_ms: rec.acquired_at_ms,
             expires_at_ms: at_ms.saturating_add(self.lease_ttl_ms),
         };
-        self.write_lease_locked(&renewed)?;
+        let cond = ConditionExpr {
+            expression: "holder_id = :me AND fence_epoch = :epoch".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([
+                (":me".to_owned(), AttributeValue::S(self.holder_id.clone())),
+                (":epoch".to_owned(), AttributeValue::N(my_epoch.to_string())),
+            ]),
+        };
+        if !self.put_lease_cas(&renewed, cond)? {
+            self.held_epoch.store(0, Ordering::Release);
+            return Err(format!(
+                "autopilot replica '{}' fenced during lease renewal (held epoch {})",
+                self.holder_id, my_epoch
+            ));
+        }
         Ok(my_epoch)
     }
 
     /// Release the lease cleanly during graceful shutdown when still owned by this replica.
     pub fn release_lease(&self) -> std::result::Result<(), String> {
-        let _file_lock = self.lock_file()?;
         let Some(my_epoch) = self.held_epoch() else {
             return Ok(());
         };
-        if let Some(mut rec) = self.read_lease_locked()?
+        if let Some(mut rec) = self.read_lease()?
             && rec.holder_id == self.holder_id
             && rec.fence_epoch == my_epoch
         {
             rec.expires_at_ms = 0;
-            self.write_lease_locked(&rec)?;
+            let cond = ConditionExpr {
+                expression: "holder_id = :me AND fence_epoch = :epoch".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([
+                    (":me".to_owned(), AttributeValue::S(self.holder_id.clone())),
+                    (":epoch".to_owned(), AttributeValue::N(my_epoch.to_string())),
+                ]),
+            };
+            let _ = self.put_lease_cas(&rec, cond)?;
         }
         self.held_epoch.store(0, Ordering::Release);
         Ok(())
     }
 
-    /// Load the last durably persisted outbox sequence cursor, if any.
+    /// Load the last durably persisted outbox sequence cursor from `_gamja.autopilot.state`.
     pub fn load_outbox_cursor(&self) -> std::result::Result<Option<u64>, String> {
-        let _file_lock = self.lock_file()?;
-        let path = self.state_dir.join(CURSOR_FILE_NAME);
-        match read_bounded(&path, MAX_SMALL_FILE_BYTES) {
-            Ok(bytes) => {
-                let rec: OutboxCursorRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("corrupt autopilot outbox cursor: {e}"))?;
-                Ok(Some(rec.last_seq))
-            }
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("failed to read autopilot outbox cursor: {err}")),
-        }
+        let resp = self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.state_table,
+                key: TableKey {
+                    pk: KeyScalar::String(CURSOR_STATE_KEY.to_owned()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(|e| format!("failed to read autopilot outbox cursor: {e}"))?;
+        let Some(item) = resp.item else {
+            return Ok(None);
+        };
+        parse_u64_attr(&item, "last_seq").map(Some)
     }
 
-    /// Durably persist `last_seq` only if this replica still holds the active fenced lease.
+    /// Durably persist `last_seq` in `_gamja.autopilot.state` only while holding the active CAS fence.
     pub fn save_outbox_cursor(&self, last_seq: u64, at_ms: u64) -> std::result::Result<(), String> {
         let fence_epoch = self.verify_lease_at(at_ms)?;
-        let _file_lock = self.lock_file()?;
-        let rec = OutboxCursorRecord {
-            last_seq,
-            fence_epoch,
-            updated_at_ms: at_ms,
+        let item = BTreeMap::from([
+            (
+                STATE_PK_ATTR.to_owned(),
+                AttributeValue::S(CURSOR_STATE_KEY.to_owned()),
+            ),
+            (
+                "last_seq".to_owned(),
+                AttributeValue::N(last_seq.to_string()),
+            ),
+            (
+                "fence_epoch".to_owned(),
+                AttributeValue::N(fence_epoch.to_string()),
+            ),
+            (
+                "updated_at_ms".to_owned(),
+                AttributeValue::N(at_ms.to_string()),
+            ),
+        ]);
+        let cond = ConditionExpr {
+            expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":epoch".to_owned(),
+                AttributeValue::N(fence_epoch.to_string()),
+            )]),
         };
-        let bytes = serde_json::to_vec(&rec)
-            .map_err(|e| format!("failed to encode autopilot outbox cursor: {e}"))?;
-        atomic_write(&self.state_dir.join(CURSOR_FILE_NAME), &bytes, Some(0o600))
+        self.client
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: self.state_table,
+                item,
+                condition: Some(cond),
+                return_values: ReturnValues::None,
+            })
+            .map(|_| ())
             .map_err(|e| format!("failed to persist autopilot outbox cursor: {e}"))
+    }
+
+    fn sync_audit_entries(&self, entries: &[AuditEntry]) {
+        let prev = self.last_synced_audit_seq.load(Ordering::Acquire);
+        let mut max_seq = prev;
+        for entry in entries {
+            if entry.seq <= prev {
+                continue;
+            }
+            let Ok(payload) = serde_json::to_vec(entry) else {
+                continue;
+            };
+            let item = BTreeMap::from([
+                (
+                    AUDIT_PK_ATTR.to_owned(),
+                    AttributeValue::S(DEFAULT_AUDIT_STREAM.to_owned()),
+                ),
+                (
+                    AUDIT_SK_ATTR.to_owned(),
+                    AttributeValue::N(entry.seq.to_string()),
+                ),
+                ("payload".to_owned(), AttributeValue::B(payload)),
+                (
+                    "timestamp_ms".to_owned(),
+                    AttributeValue::N(entry.timestamp_ms.to_string()),
+                ),
+            ]);
+            let _ = self.client.tables().put_item(&PutItemReq {
+                table_id: self.audit_table,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            });
+            max_seq = max_seq.max(entry.seq);
+        }
+        if max_seq > prev {
+            self.last_synced_audit_seq.store(max_seq, Ordering::Release);
+        }
     }
 }
 
-impl AutopilotDurabilityPort for FileAutopilotStore {
+impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
     fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
-        let _file_lock = self.lock_file()?;
-        let path = self.state_dir.join(ENGINE_STATE_FILE_NAME);
-        match read_bounded(&path, MAX_STATE_FILE_BYTES) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("corrupt autopilot engine state: {e}")),
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(format!("failed to read autopilot engine state: {err}")),
-        }
+        let resp = self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.state_table,
+                key: TableKey {
+                    pk: KeyScalar::String(ENGINE_STATE_KEY.to_owned()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(|e| format!("failed to read autopilot engine state: {e}"))?;
+        let Some(item) = resp.item else {
+            return Ok(None);
+        };
+        let Some(AttributeValue::B(bytes)) = item.get("payload") else {
+            return Err("corrupt autopilot engine state: missing binary payload".to_owned());
+        };
+        serde_json::from_slice(bytes)
+            .map(Some)
+            .map_err(|e| format!("corrupt autopilot engine state: {e}"))
     }
 
     fn save_engine_state(&self, state: &PersistedEngineState) -> std::result::Result<(), String> {
-        let _file_lock = self.lock_file()?;
         let bytes = serde_json::to_vec(state)
             .map_err(|e| format!("failed to encode autopilot engine state: {e}"))?;
-        atomic_write(
-            &self.state_dir.join(ENGINE_STATE_FILE_NAME),
-            &bytes,
-            Some(0o600),
-        )
-        .map_err(|e| format!("failed to persist autopilot engine state: {e}"))
+        let epoch = self.held_epoch().unwrap_or(0);
+        let item = BTreeMap::from([
+            (
+                STATE_PK_ATTR.to_owned(),
+                AttributeValue::S(ENGINE_STATE_KEY.to_owned()),
+            ),
+            ("payload".to_owned(), AttributeValue::B(bytes)),
+            (
+                "fence_epoch".to_owned(),
+                AttributeValue::N(epoch.to_string()),
+            ),
+            (
+                "updated_at_ms".to_owned(),
+                AttributeValue::N(now_ms().to_string()),
+            ),
+        ]);
+        let condition = (epoch > 0).then(|| ConditionExpr {
+            expression: format!("attribute_not_exists({STATE_PK_ATTR}) OR fence_epoch <= :epoch"),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":epoch".to_owned(),
+                AttributeValue::N(epoch.to_string()),
+            )]),
+        });
+        self.client
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: self.state_table,
+                item,
+                condition,
+                return_values: ReturnValues::None,
+            })
+            .map_err(|e| format!("failed to persist autopilot engine state: {e}"))?;
+        self.sync_audit_entries(&state.audit_entries);
+        Ok(())
     }
 
     fn verify_replica_fence(&self) -> std::result::Result<(), String> {
         self.verify_lease_at(now_ms()).map(|_| ())
+    }
+}
+
+fn encode_lease_item(rec: &ReplicaLeaseRecord) -> Item {
+    BTreeMap::from([
+        (
+            LEASE_PK_ATTR.to_owned(),
+            AttributeValue::S(ACTIVE_LEASE_KEY.to_owned()),
+        ),
+        (
+            "holder_id".to_owned(),
+            AttributeValue::S(rec.holder_id.clone()),
+        ),
+        (
+            "fence_epoch".to_owned(),
+            AttributeValue::N(rec.fence_epoch.to_string()),
+        ),
+        (
+            "acquired_at_ms".to_owned(),
+            AttributeValue::N(rec.acquired_at_ms.to_string()),
+        ),
+        (
+            "expires_at_ms".to_owned(),
+            AttributeValue::N(rec.expires_at_ms.to_string()),
+        ),
+    ])
+}
+
+fn decode_lease_item(item: &Item) -> std::result::Result<ReplicaLeaseRecord, String> {
+    let holder_id = match item.get("holder_id") {
+        Some(AttributeValue::S(s)) => s.clone(),
+        _ => return Err("corrupt autopilot lease record: missing holder_id".to_owned()),
+    };
+    Ok(ReplicaLeaseRecord {
+        holder_id,
+        fence_epoch: parse_u64_attr(item, "fence_epoch")?,
+        acquired_at_ms: parse_u64_attr(item, "acquired_at_ms")?,
+        expires_at_ms: parse_u64_attr(item, "expires_at_ms")?,
+    })
+}
+
+fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
+    match item.get(attr) {
+        Some(AttributeValue::N(raw)) => raw
+            .parse::<u64>()
+            .map_err(|e| format!("corrupt autopilot numeric attr '{attr}': {e}")),
+        _ => Err(format!("corrupt autopilot record: missing '{attr}'")),
     }
 }
 
@@ -304,39 +561,174 @@ mod tests {
         ApprovalCardStatus, AutopilotConfig, AutopilotEngine, BoxFuture, ClusterBackend,
         PrescriptionStatus, Tier0Tool, Tier1Action, Tier2Action, coalescer::AlertEvent,
     };
-    use contracts::events::EventSeverity;
+    use contracts::{
+        events::EventSeverity,
+        table::{
+            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+            EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemResp,
+            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemResp,
+            QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot, TablePort,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+    };
     use std::sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "gamja-autopilot-test-{label}-{}-{}",
-                std::process::id(),
-                now_ms()
-            ));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
+    #[derive(Default)]
+    struct MockCasPlatformTable {
+        tables: StdMutex<BTreeMap<String, TableId>>,
+        next_id: AtomicU64,
+        items: StdMutex<BTreeMap<(TableId, String), Item>>,
+    }
+
+    impl MockCasPlatformTable {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                tables: StdMutex::new(BTreeMap::new()),
+                next_id: AtomicU64::new(1),
+                items: StdMutex::new(BTreeMap::new()),
+            })
         }
-        fn path(&self) -> &Path {
-            &self.0
+
+        fn client(self: &Arc<Self>) -> PlatformTableClient {
+            PlatformTableClient::new(
+                Arc::clone(self) as Arc<dyn TablePort>,
+                Arc::clone(self) as Arc<dyn PlatformTableEnsurePort>,
+            )
+        }
+
+        fn item_key_str(item: &Item) -> String {
+            for k in [LEASE_PK_ATTR, STATE_PK_ATTR, AUDIT_PK_ATTR] {
+                if let Some(AttributeValue::S(v)) = item.get(k) {
+                    if let Some(AttributeValue::N(seq)) = item.get(AUDIT_SK_ATTR) {
+                        return format!("{v}#{seq}");
+                    }
+                    return v.clone();
+                }
+            }
+            String::new()
+        }
+
+        fn eval_condition(cond: &ConditionExpr, existing: Option<&Item>) -> bool {
+            let expr = cond.expression.as_str();
+            if expr == "attribute_not_exists(lease_key)" {
+                return existing.is_none();
+            }
+            if expr
+                == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+            {
+                let Some(ex) = existing else { return false };
+                return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
+                    && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
+                    && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp");
+            }
+            if expr == "holder_id = :me AND fence_epoch = :epoch" {
+                let Some(ex) = existing else { return false };
+                return ex.get("holder_id") == cond.expr_attr_values.get(":me")
+                    && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
+            }
+            if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
+                let Some(ex) = existing else { return true };
+                let ex_ep = parse_u64_attr(ex, "fence_epoch").unwrap_or(0);
+                let req_ep = match cond.expr_attr_values.get(":epoch") {
+                    Some(AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
+                    _ => 0,
+                };
+                return ex_ep <= req_ep;
+            }
+            false
         }
     }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+
+    impl PlatformTableEnsurePort for MockCasPlatformTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            let mut guard = self.tables.lock().unwrap();
+            let mut out = Vec::with_capacity(req.tables.len());
+            for spec in &req.tables {
+                let (id, created) = if let Some(&id) = guard.get(&spec.name) {
+                    (id, false)
+                } else {
+                    let id = TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
+                    guard.insert(spec.name.clone(), id);
+                    (id, true)
+                };
+                out.push(EnsuredPlatformTable {
+                    table_id: id,
+                    name: spec.name.clone(),
+                    service: spec.service,
+                    created,
+                });
+            }
+            Ok(EnsurePlatformTablesReply { tables: out })
+        }
+    }
+
+    impl TablePort for MockCasPlatformTable {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            let mut guard = self.items.lock().unwrap();
+            let k = (req.table_id, Self::item_key_str(&req.item));
+            if let Some(cond) = &req.condition
+                && !Self::eval_condition(cond, guard.get(&k))
+            {
+                return Err(Error::Conflict("ConditionalCheckFailedException".into()));
+            }
+            guard.insert(k, req.item.clone());
+            Ok(PutItemResp { attributes: None })
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            let pk = match &req.key.pk {
+                KeyScalar::String(s) => s.clone(),
+                _ => String::new(),
+            };
+            let item = self.items.lock().unwrap().get(&(req.table_id, pk)).cloned();
+            Ok(GetItemResp { item })
+        }
+        fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+            Err(Error::NotFound)
+        }
+        fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+            Err(Error::NotFound)
+        }
+        fn query(&self, _: &QueryReq) -> Result<QueryResp> {
+            Err(Error::NotFound)
+        }
+        fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
+            Err(Error::NotFound)
+        }
+        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+            Err(Error::NotFound)
+        }
+        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+            Err(Error::NotFound)
+        }
+        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+            Err(Error::NotFound)
+        }
+        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            Err(Error::NotFound)
+        }
+        fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+            Ok(())
+        }
+        fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+            Ok(())
+        }
+        fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
+            Err(Error::NotFound)
         }
     }
 
     #[test]
-    fn a6_file_store_lease_fences_standby_and_stale_leader_and_persists_cursor() {
-        let dir = TempDir::new("a6");
-        let r1 = FileAutopilotStore::open(dir.path(), "replica-1", 1_000).unwrap();
-        let r2 = FileAutopilotStore::open(dir.path(), "replica-2", 1_000).unwrap();
+    fn a6_platform_store_cas_lease_fences_standby_and_stale_leader_and_persists_cursor() {
+        let mock = MockCasPlatformTable::new();
+        let r1 = PlatformTableAutopilotStore::open(mock.client(), "replica-1", 1_000).unwrap();
+        let r2 = PlatformTableAutopilotStore::open(mock.client(), "replica-2", 1_000).unwrap();
 
         assert_eq!(
             r1.try_become_leader(10_000).unwrap(),
@@ -355,19 +747,19 @@ mod tests {
         r1.save_outbox_cursor(42, 10_200).unwrap();
         assert_eq!(r2.load_outbox_cursor().unwrap(), Some(42));
 
-        // After TTL expiry (11_500 >= 10_200 + 1_000), replica-2 takes over with fence_epoch=2.
+        // After TTL expiry (11_500 >= 10_200 + 1_000), replica-2 takes over via CAS with epoch=2.
         assert_eq!(
             r2.try_become_leader(11_500).unwrap(),
             LeaseAcquireOutcome::Leader { fence_epoch: 2 }
         );
-        // Stale replica-1 is now permanently fenced on both verify_lease_at and cursor writes.
+        // Stale replica-1 is permanently fenced on both verify_lease_at and cursor writes.
         assert!(r1.verify_lease_at(11_550).is_err());
         assert!(r1.save_outbox_cursor(43, 11_550).is_err());
         assert_eq!(r2.load_outbox_cursor().unwrap(), Some(42));
     }
 
     struct MidRpcInspectBackend {
-        state_dir: PathBuf,
+        store: Arc<PlatformTableAutopilotStore>,
         calls: AtomicUsize,
         captured_status_mid_rpc: StdMutex<Option<ApprovalCardStatus>>,
         captured_rx_mid_rpc: StdMutex<Option<PrescriptionStatus>>,
@@ -396,12 +788,7 @@ mod tests {
         ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, AtomicOrdering::AcqRel);
-                let raw = read_bounded(
-                    &self.state_dir.join(ENGINE_STATE_FILE_NAME),
-                    MAX_STATE_FILE_BYTES,
-                )
-                .unwrap();
-                let persisted: PersistedEngineState = serde_json::from_slice(&raw).unwrap();
+                let persisted = self.store.load_engine_state().unwrap().unwrap();
                 *self.captured_status_mid_rpc.lock().unwrap() =
                     persisted.cards.first().map(|c| c.status);
                 *self.captured_rx_mid_rpc.lock().unwrap() =
@@ -413,14 +800,15 @@ mod tests {
 
     #[tokio::test]
     async fn a24_in_flight_ticket_persisted_before_tier2_rpc_prevents_reexecution_after_crash() {
-        let dir = TempDir::new("a24");
-        let store1 = Arc::new(FileAutopilotStore::open(dir.path(), "ap-1", 10_000).unwrap());
+        let mock = MockCasPlatformTable::new();
+        let store1 =
+            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
         assert_eq!(
             store1.try_become_leader(now_ms()).unwrap(),
             LeaseAcquireOutcome::Leader { fence_epoch: 1 }
         );
         let backend = Arc::new(MidRpcInspectBackend {
-            state_dir: dir.path().to_path_buf(),
+            store: Arc::clone(&store1),
             calls: AtomicUsize::new(0),
             captured_status_mid_rpc: StdMutex::new(None),
             captured_rx_mid_rpc: StdMutex::new(None),
@@ -465,8 +853,9 @@ mod tests {
         drop(eng);
         store1.release_lease().unwrap();
 
-        // Simulate process restart recovering from state_dir: card stays InFlight and cannot re-execute.
-        let store2 = Arc::new(FileAutopilotStore::open(dir.path(), "ap-2", 10_000).unwrap());
+        // Simulate process restart recovering from `_gamja.autopilot.state`: card stays InFlight.
+        let store2 =
+            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-2", 10_000).unwrap());
         store2.try_become_leader(now_ms()).unwrap();
         let mut restarted =
             AutopilotEngine::with_durability(AutopilotConfig::default(), backend.clone(), store2)

@@ -215,11 +215,10 @@ def check_csi_chart(bin_dir: Path) -> int:
     sc = one(docs, "StorageClass")
     assert driver["metadata"]["name"] == sc["provisioner"] == "block.gamja.io"
     assert driver["spec"]["attachRequired"] and sc["volumeBindingMode"] == "WaitForFirstConsumer"
-    claim = one(docs, "PersistentVolumeClaim")
-    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert claim["spec"]["volumeMode"] == "Filesystem"
+    assert not all_of(docs, "PersistentVolumeClaim"), "CSI controller must be stateless (no local PVC)"
     controller = one(docs, "Deployment")["spec"]
     assert controller["replicas"] == 1 and controller["strategy"]["type"] == "Recreate"
+    assert_projected_k8s_sa_token(controller["template"]["spec"], "test-block-controller")
     csi_container = controller["template"]["spec"]["containers"][0]
     assert csi_container["image"] == "ghcr.io/gldscc/gamja-csi:0.2.0"
     assert not any(c.get("securityContext", {}).get("privileged") for c in controller["template"]["spec"]["containers"])
@@ -235,11 +234,12 @@ def check_csi_chart(bin_dir: Path) -> int:
     assert set(node_cfg) == {"socket", "state_directory", "kubelet_root", "credentials"}
     assert "token" not in node_cfg["credentials"]  # pure SPIFFE mTLS default!
     ctrl_cfg = tomllib.loads(cm["controller.toml"])
-    assert "token" not in ctrl_cfg["credentials"]
+    assert "state" not in ctrl_cfg
+    assert "credentials" not in ctrl_cfg
+    assert "owners" not in ctrl_cfg
     assert "control_plane" not in ctrl_cfg
-    assert ctrl_cfg["state"] == "/state/controller.img"
-    assert [owner["route"]["shard"] for owner in ctrl_cfg["owners"]] == [1, 2]
-    assert [owner["route"]["address"] for owner in ctrl_cfg["owners"]] == ["192.0.2.11:7000", "192.0.2.12:7000"]
+    assert ctrl_cfg["pki_dir"] == "/run/gamja/pki"
+    assert ctrl_cfg["controller_seeds"] == ["https://gamja-controller.gamja-control.svc.cluster.local:7443"]
 
     # Real `gamja-csi check-config controller` validation!
     with tempfile.TemporaryDirectory(prefix="gamja-csi-cfg-") as d:
@@ -247,11 +247,16 @@ def check_csi_chart(bin_dir: Path) -> int:
         p.write_text(cm["controller.toml"])
         run([str(bin_dir / "gamja-csi"), "check-config", "controller", str(p)])
 
-    rejected = run(
-        ["helm", "template", "csi", str(CSI_CHART), "-f", str(values), "--set", "controller.stateStorageClass=gamja-block"],
+    rejected_no_seeds = run(
+        ["helm", "template", "csi", str(CSI_CHART), "--set", "controller.clusterId=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"],
         ok=False,
     )
-    assert rejected.returncode and "independent Filesystem StorageClass" in rejected.stderr
+    assert rejected_no_seeds.returncode and "controllerSeeds" in rejected_no_seeds.stderr
+    rejected_bad_pin = run(
+        ["helm", "template", "csi", str(CSI_CHART), "-f", str(values), "--set", "controller.controllerCaPin=nothex"],
+        ok=False,
+    )
+    assert rejected_bad_pin.returncode and "controllerCaPin" in rejected_bad_pin.stderr
 
     # Embedded subchart parity inside `deploy/helm` (`csi.enabled: true`)
     csi_values, = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=values.read_text()).stdout)
@@ -260,7 +265,7 @@ def check_csi_chart(bin_dir: Path) -> int:
     by_identity = {(doc["kind"], doc["metadata"]["name"]): doc for doc in combined}
     for doc in docs:
         assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
-    assert "controller needs clusterId" in render({"csi": {"enabled": True}}, ok=False)
+    assert "controller needs a non-zero 32-hex clusterId" in render({"csi": {"enabled": True}}, ok=False)
     return 2
 
 

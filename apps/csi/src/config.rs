@@ -1,10 +1,14 @@
-use contracts::block::SECTOR_BYTES;
+use contracts::SecretString;
 use model::{Error, Result, env};
+use pki::{DEFAULT_RENEW_BEFORE_SECS, JoinToken, validate_node_id};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    time::Duration,
 };
+use transport::{BootstrapConfig, BootstrapMode, DEFAULT_PKI_DIR};
+use zeroize::Zeroizing;
 
 pub const STRIPE_BYTES: u64 = 64 * 1024;
 pub const MAX_OWNERS: usize = 64;
@@ -20,34 +24,38 @@ pub struct Route {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Target {
-    pub route: Route,
-    pub capacity_bytes: u64,
-    #[serde(default = "unit_weight")]
-    pub weight: u8,
-    pub node: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Credentials {
     pub ca: PathBuf,
     pub certificate: PathBuf,
     pub key: PathBuf,
 }
 
+fn default_pki_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_PKI_DIR)
+}
+
+fn default_node_id() -> String {
+    "gamja-csi-controller".to_owned()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerConfig {
     pub socket: PathBuf,
-    pub state: PathBuf,
     pub cluster: String,
-    pub credentials: Credentials,
-    pub owners: Vec<Target>,
-    pub failover_config: Option<PathBuf>,
-    /// Optional `gamja-controller:7443` mTLS seed endpoints (also read from `GAMJA_CONTROLLER`).
+    /// `gamja-controller:7443` mTLS seed endpoints (also read from `GAMJA_CONTROLLER`).
     #[serde(default)]
     pub controller_seeds: Vec<String>,
+    /// Directory storing auto-enrolled mTLS leaf certificate, key, and cluster CA.
+    #[serde(default = "default_pki_dir")]
+    pub pki_dir: PathBuf,
+    /// Stable node/pod identity used for SPIFFE SAN enrollment (also read from `GAMJA_NODE_ID`/`HOSTNAME`).
+    #[serde(default = "default_node_id")]
+    pub node_id: String,
+    /// Optional one-time join token (outside Kubernetes Zero-Touch Projected SA enrollment).
+    #[serde(default)]
+    pub join_token: Option<SecretString>,
+    pub failover_config: Option<PathBuf>,
     /// Optional `:9090` Prometheus/probe bind address (also read from `GAMJA_METRICS_BIND`).
     #[serde(default)]
     pub metrics_bind: Option<SocketAddr>,
@@ -85,15 +93,73 @@ impl ControllerConfig {
             _ => Ok(None),
         }
     }
-    pub fn read(path: &Path) -> Result<Self> {
-        let config: Self = read_config(path)?;
-        identity(&config.cluster)?;
-        if !config.socket.is_absolute() || !config.state.is_absolute() {
+
+    pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
+        let seeds = self.effective_controller_seeds();
+        if seeds.is_empty() {
             return Err(Error::InvalidArgument(
-                "CSI socket and state paths must be absolute".into(),
+                "CSI controller requires at least one gamja-controller seed (controller_seeds or GAMJA_CONTROLLER)".into(),
             ));
         }
-        if config
+        let normalized_seeds = seeds
+            .into_iter()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .collect();
+        Ok(BootstrapConfig {
+            mode: BootstrapMode::Cluster {
+                controller_seeds: normalized_seeds,
+                join_token: self
+                    .join_token
+                    .as_ref()
+                    .map(|t| Zeroizing::new(t.expose_secret().to_owned())),
+                pki_dir: self.pki_dir.clone(),
+                node_id: self.node_id.clone(),
+                dns_names: Vec::new(),
+                ip_addrs: Vec::new(),
+                renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
+                discover_wait_ms: 10_000,
+                background_poll_interval: Duration::from_secs(5),
+            },
+        })
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let mut config: Self = read_config(path)?;
+        if let Ok(dir) = std::env::var(env::PKI_DIR)
+            && !dir.trim().is_empty()
+        {
+            config.pki_dir = PathBuf::from(dir.trim());
+        }
+        if let Some(node_id) = std::env::var(env::NODE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|v| !v.trim().is_empty())
+        {
+            config.node_id = node_id.trim().to_owned();
+        }
+        if let Ok(tok) = std::env::var(env::JOIN_TOKEN)
+            && !tok.trim().is_empty()
+        {
+            config.join_token = Some(SecretString::new(tok.trim()));
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        identity(&self.cluster)?;
+        if !self.socket.is_absolute() {
+            return Err(Error::InvalidArgument(
+                "CSI socket path must be absolute".into(),
+            ));
+        }
+        if self.pki_dir.as_os_str().is_empty() {
+            return Err(Error::InvalidArgument(
+                "CSI pki_dir must not be empty".into(),
+            ));
+        }
+        validate_node_id(&self.node_id)?;
+        if self
             .failover_config
             .as_ref()
             .is_some_and(|path| !path.is_absolute())
@@ -102,33 +168,24 @@ impl ControllerConfig {
                 "CSI failover config path must be absolute".into(),
             ));
         }
-        if !(2..=MAX_OWNERS).contains(&config.owners.len()) {
+        let seeds = self.effective_controller_seeds();
+        if seeds.is_empty() {
             return Err(Error::InvalidArgument(
-                "CSI requires 2..=64 configured Block owners".into(),
+                "CSI controller requires controller_seeds or GAMJA_CONTROLLER".into(),
             ));
         }
-        for target in &config.owners {
-            target.route.validate()?;
-            if target.capacity_bytes < STRIPE_BYTES
-                || !target.capacity_bytes.is_multiple_of(SECTOR_BYTES as u64)
-                || !(1..=placement::MAX_WEIGHT).contains(&target.weight)
-                || (config.rendezvous && target.node.is_none())
-                || target
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node.is_empty() || node.len() > 128)
-            {
+        for seed in &seeds {
+            if !seed.trim().starts_with("https://") {
                 return Err(Error::InvalidArgument(
-                    "invalid CSI owner capacity, weight or node".into(),
+                    "CSI controller_seeds entries must use https://".into(),
                 ));
             }
         }
-        Ok(config)
+        if let Some(tok) = &self.join_token {
+            JoinToken::parse(tok.expose_secret())?;
+        }
+        Ok(())
     }
-}
-
-fn unit_weight() -> u8 {
-    1
 }
 
 impl Route {

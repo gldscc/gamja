@@ -18,9 +18,9 @@ to those owners using the route and writer generation issued by the controller.
    cluster `ca.crt` in `/etc/gamja-csi`. Use a different leaf certificate per worker.
    Give the node DaemonSet permission for a privileged container and bidirectional
    kubelet mount propagation.
-3. In the release namespace, create a Secret with the controller's own
-   `tls.crt` (`spiffe://gamja.local/role/csi-controller/id/<ctrl>`), `tls.key`,
-   and cluster `ca.crt`.
+3. Enable Kubernetes Projected ServiceAccount enrollment (`audience: gamja-enroll`)
+   on `gamja-controller` so the CSI controller auto-enrolls a `PeerRole::CsiController`
+   SPIFFE mTLS certificate and persists CSI metadata durably in `_gamja.csi.*` platform tables.
 
 Example storage agent configuration for one existing Pool:
 
@@ -58,10 +58,11 @@ Build and publish the CSI image:
 docker build -f deploy/docker/csi/Dockerfile -t registry.example.com/gamja-csi:release .
 ```
 
-Set the actual addresses, Pool UUIDs and budgets in release values. Set
-`controller.stateStorageClass` to an **existing independent Filesystem
-StorageClass**, or supply `controller.stateClaim`. Preserve this ledger PVC
-and the same cluster ID on reinstall.
+Set `controller.clusterId` and `controller.controllerSeeds` in release values. The
+CSI controller is stateless on Kubernetes — it enrolls via Projected ServiceAccount
+tokens (`audience: gamja-enroll`), discovers active Block owners dynamically from
+`gamja-controller`, and stores volume/snapshot state in `_gamja.csi.*` platform
+tables with zero local PVC.
 
 ```yaml
 image:
@@ -69,19 +70,8 @@ image:
   tag: release
 controller:
   clusterId: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
-  credentialsSecret: gamja-csi-admin
-  stateStorageClass: standard
-  owners:
-    - shard: 1
-      pool: "111111111111111111111111111111aa"
-      address: "10.0.10.11:7000"
-      epoch: 1
-      capacityBytes: 10737418240
-    - shard: 2
-      pool: "222222222222222222222222222222bb"
-      address: "10.0.10.12:7000"
-      epoch: 1
-      capacityBytes: 10737418240
+  controllerSeeds:
+    - "https://gamja-controller.gamja-control.svc.cluster.local:7443"
 node:
   selector:
     storage.gamja.io/gamja-block: "true"
@@ -94,9 +84,9 @@ helm upgrade --install gamja-csi ./deploy/helm/charts/csi \
   -n storage --create-namespace -f block-values.yaml
 ```
 
-The chart installs one controller with a retained ledger and one node plugin on
+The chart installs one stateless controller Deployment and one node plugin DaemonSet on
 each selected worker. The StorageClass binds after a Pod is scheduled. This chart
-uses the existing storage owners; it can run in a separate namespace from them.
+discovers storage owners via `gamja-controller`; it can run in a separate namespace from them.
 
 ## Move one lane of an attached volume
 
@@ -139,7 +129,7 @@ resources. Keep the controller and its ledger available when a worker goes down.
 failover:
   enabled: true
   pollSeconds: 2
-  credentialsSecret: gamja-redfish
+  redfishSecret: gamja-redfish
   nodes:
     - name: worker-a
       nodeUid: "1d78cc2e-83c7-469d-98be-5aadea2614be"

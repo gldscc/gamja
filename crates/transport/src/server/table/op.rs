@@ -1,6 +1,6 @@
 use super::{
-    TableServices, admin::run_compact_vectors, elapsed_ns_since, require_directory, require_stream,
-    require_vector,
+    TableServices, admin::run_compact_vectors, elapsed_ns_since, require_ddl, require_directory,
+    require_stream, require_vector,
 };
 use crate::{
     metrics::{RpcMetrics, TableRpcMetrics},
@@ -10,8 +10,8 @@ use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
     DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq,
     PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId, TableName,
-    TableRpcRequest, TableRpcResponse, TransactWriteAction, TransactWriteReq, UpdateItemReq,
-    VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
+    TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteAction, TransactWriteReq,
+    UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -64,6 +64,9 @@ enum CrudOp {
         table_id: TableId,
         pk_bytes: Vec<u8>,
     },
+    CreateTable(Box<TableSchema>),
+    ListTables,
+    DeleteTable(TableId),
 }
 
 enum BatchTxOp {
@@ -178,6 +181,49 @@ impl OpContext<'_> {
                 require_directory(services)
                     .and_then(|d| d.route_key(table_id, &pk_bytes))
                     .map(TableRpcResponse::PartitionRange),
+            ),
+            CrudOp::CreateTable(schema) => (
+                OpKind::Write,
+                if !self.allow_platform
+                    && (schema.is_platform_managed() || is_platform_table_name(&schema.name))
+                {
+                    Err(Error::Unauthorized)
+                } else {
+                    require_ddl(services)
+                        .and_then(|ddl| {
+                            model::io::with_class(Class::Control, || ddl.create_table(&schema))
+                        })
+                        .map(|()| TableRpcResponse::Ack)
+                },
+            ),
+            CrudOp::ListTables => (
+                OpKind::Read,
+                require_ddl(services)
+                    .and_then(|ddl| ddl.list_tables())
+                    .map(|mut tables| {
+                        if !self.allow_platform {
+                            tables.retain(|s| !s.is_platform_managed());
+                        }
+                        TableRpcResponse::TableList(tables)
+                    }),
+            ),
+            CrudOp::DeleteTable(table_id) => (
+                OpKind::Write,
+                if !self.allow_platform
+                    && services
+                        .directory
+                        .as_deref()
+                        .and_then(|d| d.is_platform_managed_table(table_id))
+                        == Some(true)
+                {
+                    Err(Error::Unauthorized)
+                } else {
+                    require_ddl(services)
+                        .and_then(|ddl| {
+                            model::io::with_class(Class::Control, || ddl.delete_table(table_id))
+                        })
+                        .map(|()| TableRpcResponse::Ack)
+                },
             ),
         };
         self.record_standard(kind, resp)
@@ -332,6 +378,9 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::CompactVectors(r) => vec![(r.table_id, true)],
         TableRpcRequest::PollCdc(r) => vec![(r.table_id, false)],
         TableRpcRequest::AckCdc(r) => vec![(r.table_id, true)],
+        TableRpcRequest::CreateTable(s) => vec![(s.id, true)],
+        TableRpcRequest::ListTables => Vec::new(),
+        TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
     }
 }
 
@@ -341,6 +390,11 @@ fn reject_platform_managed_on_user_path(
 ) -> Result<()> {
     if let TableRpcRequest::GetTableSchemaByName(name) = req
         && is_platform_table_name(name.as_str())
+    {
+        return Err(Error::Unauthorized);
+    }
+    if let TableRpcRequest::CreateTable(schema) = req
+        && (schema.is_platform_managed() || is_platform_table_name(&schema.name))
     {
         return Err(Error::Unauthorized);
     }
@@ -409,5 +463,8 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::CompactVectors(r) => ctx.vector_cdc(VectorCdcOp::CompactVectors(r)),
         TableRpcRequest::PollCdc(r) => ctx.vector_cdc(VectorCdcOp::PollCdc(r)),
         TableRpcRequest::AckCdc(r) => ctx.vector_cdc(VectorCdcOp::AckCdc(r)),
+        TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
+        TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
+        TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),
     }
 }

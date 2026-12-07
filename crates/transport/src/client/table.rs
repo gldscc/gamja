@@ -11,9 +11,9 @@ use contracts::table::{
     MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-    StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableRpcRequest,
-    TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName, TablePort,
+    TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp,
+    UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
     encode_ensure_platform_tables_request, encode_platform_rpc_request, encode_rpc_request,
 };
@@ -406,5 +406,30 @@ impl PlatformTableEnsurePort for TableClient {
             MAX_PLATFORM_WIRE_FRAME_BYTES,
         )?;
         decode_ensure_platform_tables_reply(&raw)
+    }
+}
+
+impl TableDdlPort for TableClient {
+    fn create_table(&self, schema: &TableSchema) -> Result<()> {
+        schema.validate()?;
+        match self.call_op(&TableRpcRequest::CreateTable(Box::new(schema.clone())))? {
+            TableRpcResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        match self.call_op(&TableRpcRequest::ListTables)? {
+            TableRpcResponse::TableList(tables) => Ok(tables),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn delete_table(&self, table_id: TableId) -> Result<()> {
+        table_id.validate()?;
+        match self.call_op(&TableRpcRequest::DeleteTable(table_id))? {
+            TableRpcResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
     }
 }

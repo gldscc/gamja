@@ -1051,7 +1051,6 @@ dependencies = [
  "contracts",
  "http",
  "hyper-util",
- "kv",
  "model",
  "parking_lot 0.13.0",
  "pki",

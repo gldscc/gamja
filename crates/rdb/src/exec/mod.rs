@@ -72,6 +72,10 @@ impl RdbEngine {
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
     ) -> Arc<Self> {
+        // Keep `open` strictly lazy w.r.t. `_gamja.rdb.*` platform-table creation so idle
+        // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
+        // assigns cluster-authoritative IDs. Persisted `pgvector` indexes hydrate automatically
+        // from shard KV + `SlabFabric` on first query/DML/DDL or via `hydrate_vector_indexes`.
         Arc::new(Self {
             store_router,
             slab,
@@ -85,6 +89,36 @@ impl RdbEngine {
 
     pub fn catalog(&self) -> &Arc<RdbCatalog> {
         &self.catalog
+    }
+
+    pub fn vector_indexes(&self) -> &Arc<VectorIndexRegistry> {
+        &self.vector_indexes
+    }
+
+    /// Hydrate all persisted `USING hnsw|spfresh` vector indexes belonging to `cluster`
+    /// from shard `volume::Store` KV + `SlabFabric` extents into memory.
+    pub fn hydrate_vector_indexes(&self, cluster: &str) -> RdbResult<usize> {
+        let mut hydrated = 0usize;
+        for db in self.catalog.list_databases(cluster)? {
+            let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+            for ix in self.catalog.list_indexes(db.db_id)? {
+                if !matches!(
+                    ix.method,
+                    crate::catalog::IndexMethod::Hnsw | crate::catalog::IndexMethod::Spfresh
+                ) {
+                    continue;
+                }
+                let store = self.store_for_table(root_db_id, ix.table_oid)?;
+                if self.vector_indexes.hydrate_index(
+                    (db.db_id, ix.index_oid),
+                    &store,
+                    self.slab.as_ref(),
+                )? {
+                    hydrated += 1;
+                }
+            }
+        }
+        Ok(hydrated)
     }
 
     /// Current monotonic MVCC commit sequence (for `AS OF SYSTEM TIME <seq>` queries).

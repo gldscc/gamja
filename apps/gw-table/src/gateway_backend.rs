@@ -9,7 +9,8 @@ use crate::{
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
+    PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableSchema,
+    VectorSearchPort,
 };
 use model::{Error, cache::ShardedTtlClockCache};
 use std::{sync::Arc, time::Duration};
@@ -126,12 +127,35 @@ impl TableControlPlane for LiveTableBackend {
         &self,
         req: &CreateTableRequest,
     ) -> std::result::Result<CreateTableReply, DynamoError> {
-        let ctrl = self.controller.as_ref().ok_or_else(|| {
-            DynamoError::validation("CreateTable requires gamja-controller connection")
-        })?;
-        let reply = ctrl
-            .create_table(req)
+        req.validate()
             .map_err(DynamoErrorMapper::from_model_error)?;
+        if req.schema.is_platform_managed()
+            || contracts::table::is_platform_table_name(&req.schema.name)
+        {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{}' is forbidden",
+                req.schema.name
+            )));
+        }
+        let reply = if let Some(ctrl) = &self.controller {
+            ctrl.create_table(req)
+                .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            let client = self
+                .pool
+                .table_client()
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            client
+                .create_table(&req.schema)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let directory = client
+                .get_directory(req.schema.id)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            CreateTableReply {
+                schema: req.schema.clone(),
+                directory,
+            }
+        };
         self.pooled.invalidate_schema_by_name(&req.schema.name);
         self.pooled.invalidate_table(req.schema.id);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
@@ -148,12 +172,25 @@ impl TableControlPlane for LiveTableBackend {
                 "access to platform-managed table '{table_name}' is forbidden"
             )));
         }
-        let ctrl = self.controller.as_ref().ok_or_else(|| {
-            DynamoError::validation("DescribeTable requires gamja-controller connection")
-        })?;
-        let reply = ctrl
-            .describe_table(&DescribeTableRequest::by_name(table_name))
-            .map_err(DynamoErrorMapper::from_model_error)?;
+        let reply = if let Some(ctrl) = &self.controller {
+            ctrl.describe_table(&DescribeTableRequest::by_name(table_name))
+                .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            let parsed =
+                TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
+            let schema = self
+                .pooled
+                .refresh_schema_by_name(&parsed)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let directory = self
+                .pooled
+                .refresh_directory(schema.id)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            DescribeTableReply {
+                schema: (*schema).clone(),
+                directory: (*directory).clone(),
+            }
+        };
         if reply.schema.is_platform_managed() {
             return Err(DynamoError::access_denied(format!(
                 "access to platform-managed table '{table_name}' is forbidden"
@@ -168,16 +205,45 @@ impl TableControlPlane for LiveTableBackend {
         &self,
         req: &ListTablesRequest,
     ) -> std::result::Result<ListTablesReply, DynamoError> {
-        let ctrl = self.controller.as_ref().ok_or_else(|| {
-            DynamoError::validation("ListTables requires gamja-controller connection")
-        })?;
-        let mut scoped = req.clone();
-        scoped.scope = transport::ListTablesScope::UserOnly;
-        let mut reply = ctrl
-            .list_tables(&scoped)
+        req.validate()
             .map_err(DynamoErrorMapper::from_model_error)?;
-        reply.tables.retain(|s| !s.is_platform_managed());
-        Ok(reply)
+        if let Some(ctrl) = &self.controller {
+            let mut scoped = req.clone();
+            scoped.scope = transport::ListTablesScope::UserOnly;
+            let mut reply = ctrl
+                .list_tables(&scoped)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            reply.tables.retain(|s| !s.is_platform_managed());
+            return Ok(reply);
+        }
+        let client = self
+            .pool
+            .table_client()
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        let mut all = client
+            .list_tables()
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        all.retain(|s| !s.is_platform_managed());
+        all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let filtered: Vec<TableSchema> = match req.exclusive_start_table_name.as_deref() {
+            Some(start) => all
+                .into_iter()
+                .filter(|s| s.name.as_str() > start)
+                .collect(),
+            None => all,
+        };
+        let limit = req.limit.max(1);
+        let has_more = filtered.len() > limit;
+        let tables: Vec<TableSchema> = filtered.into_iter().take(limit).collect();
+        let last_evaluated_table_name = if has_more {
+            tables.last().map(|s| s.name.clone())
+        } else {
+            None
+        };
+        Ok(ListTablesReply {
+            tables,
+            last_evaluated_table_name,
+        })
     }
 
     fn delete_table(&self, table_name: &str) -> std::result::Result<DeleteTableReply, DynamoError> {
@@ -186,12 +252,34 @@ impl TableControlPlane for LiveTableBackend {
                 "access to platform-managed table '{table_name}' is forbidden"
             )));
         }
-        let ctrl = self.controller.as_ref().ok_or_else(|| {
-            DynamoError::validation("DeleteTable requires gamja-controller connection")
-        })?;
-        let reply = ctrl
-            .delete_table(&DeleteTableRequest::by_name(table_name))
-            .map_err(DynamoErrorMapper::from_model_error)?;
+        let reply = if let Some(ctrl) = &self.controller {
+            ctrl.delete_table(&DeleteTableRequest::by_name(table_name))
+                .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            let parsed =
+                TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
+            let schema = self
+                .pooled
+                .refresh_schema_by_name(&parsed)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            if schema.is_platform_managed() {
+                return Err(DynamoError::access_denied(format!(
+                    "access to platform-managed table '{table_name}' is forbidden"
+                )));
+            }
+            let client = self
+                .pool
+                .table_client()
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            client
+                .delete_table(schema.id)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            DeleteTableReply {
+                table_id: schema.id,
+                table_name: schema.name.clone(),
+                deleted: true,
+            }
+        };
         self.pooled.invalidate_schema_by_name(table_name);
         self.pooled.invalidate_table(reply.table_id);
         Ok(reply)
@@ -889,5 +977,196 @@ mod tests {
             },
         );
         cluster.srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn direct_agent_ddl_create_describe_list_delete_works_end_to_end() {
+        use std::collections::BTreeMap;
+
+        struct DirectDdlPort {
+            schemas: Arc<parking_lot::RwLock<BTreeMap<String, TableSchema>>>,
+        }
+
+        impl TestTablePort for DirectDdlPort {}
+        impl_table_port!(DirectDdlPort);
+
+        impl VectorSearchPort for DirectDdlPort {
+            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+                Err(Error::NotFound)
+            }
+            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+                Err(Error::NotFound)
+            }
+        }
+
+        impl StreamConsumerPort for DirectDdlPort {
+            fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
+                Err(Error::NotFound)
+            }
+            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl PartitionDirectoryPort for DirectDdlPort {
+            fn get_table_schema(&self, id: TableId) -> model::Result<TableSchema> {
+                self.schemas
+                    .read()
+                    .values()
+                    .find(|s| s.id == id)
+                    .cloned()
+                    .ok_or(Error::NotFound)
+            }
+            fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+                self.schemas
+                    .read()
+                    .get(name.as_str())
+                    .cloned()
+                    .ok_or(Error::NotFound)
+            }
+            fn get_directory(&self, id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+                if !self.schemas.read().values().any(|s| s.id == id) {
+                    return Err(Error::NotFound);
+                }
+                Ok(split_dir(id, 1, &[]))
+            }
+            fn route_key(&self, id: TableId, pk: &[u8]) -> model::Result<PartitionRange> {
+                self.get_directory(id)?.locate(pk).cloned()
+            }
+            fn is_platform_managed_table(&self, id: TableId) -> Option<bool> {
+                self.schemas
+                    .read()
+                    .values()
+                    .find(|s| s.id == id)
+                    .map(TableSchema::is_platform_managed)
+            }
+        }
+
+        impl TableDdlPort for DirectDdlPort {
+            fn create_table(&self, schema: &TableSchema) -> model::Result<()> {
+                let mut guard = self.schemas.write();
+                if guard.contains_key(&schema.name)
+                    || guard.values().any(|existing| existing.id == schema.id)
+                {
+                    return Err(Error::Conflict("table already exists".into()));
+                }
+                guard.insert(schema.name.clone(), schema.clone());
+                Ok(())
+            }
+            fn list_tables(&self) -> model::Result<Vec<TableSchema>> {
+                Ok(self.schemas.read().values().cloned().collect())
+            }
+            fn delete_table(&self, table_id: TableId) -> model::Result<()> {
+                let mut guard = self.schemas.write();
+                let name = guard
+                    .values()
+                    .find(|s| s.id == table_id)
+                    .map(|s| s.name.clone())
+                    .ok_or(Error::NotFound)?;
+                guard.remove(&name);
+                Ok(())
+            }
+        }
+
+        let schemas = Arc::new(parking_lot::RwLock::new(BTreeMap::new()));
+        // Seed a platform-managed table to confirm DirectAgent DDL filters/rejects it cleanly.
+        let platform_schema = contracts::table::platform_specs::csi_volumes_spec()
+            .to_table_schema(TableId(999), 1)
+            .unwrap();
+        schemas
+            .write()
+            .insert(platform_schema.name.clone(), platform_schema);
+
+        let port = Arc::new(DirectDdlPort {
+            schemas: Arc::clone(&schemas),
+        });
+        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let srv = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_table(
+                TableServices::from_ports(port.clone(), port.clone(), port.clone())
+                    .with_directory(port.clone())
+                    .with_ddl(port.clone()),
+            ),
+            &sc,
+            &sk,
+            &ca,
+        )
+        .unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(srv.address()),
+            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
+        )
+        .unwrap();
+        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+
+        // 1. CreateTable (alpha, beta) in DirectAgent mode (controller == None).
+        let alpha = make_schema(101, "alpha", false, 5, 5);
+        let beta = make_schema(102, "beta", false, 5, 5);
+        let created_a = backend
+            .create_table(&CreateTableRequest {
+                schema: alpha.clone(),
+                initial_partitions: 1,
+            })
+            .unwrap();
+        assert_eq!(created_a.schema.name, "alpha");
+        backend
+            .create_table(&CreateTableRequest {
+                schema: beta.clone(),
+                initial_partitions: 1,
+            })
+            .unwrap();
+
+        // Duplicate create fails with conflict.
+        assert!(
+            backend
+                .create_table(&CreateTableRequest {
+                    schema: alpha,
+                    initial_partitions: 1,
+                })
+                .is_err()
+        );
+
+        // 2. DescribeTable returns schema + directory and populates cache.
+        let described = backend.describe_table("alpha").unwrap();
+        assert_eq!(described.schema.id, TableId(101));
+        assert_eq!(described.directory.table_id, TableId(101));
+
+        // 3. ListTables paginates sorted user tables and excludes `_gamja.*`.
+        let page1 = backend
+            .list_tables(&ListTablesRequest {
+                exclusive_start_table_name: None,
+                limit: 1,
+                scope: transport::ListTablesScope::UserOnly,
+            })
+            .unwrap();
+        assert_eq!(page1.tables.len(), 1);
+        assert_eq!(page1.tables[0].name, "alpha");
+        assert_eq!(page1.last_evaluated_table_name.as_deref(), Some("alpha"));
+        let page2 = backend
+            .list_tables(&ListTablesRequest {
+                exclusive_start_table_name: page1.last_evaluated_table_name,
+                limit: 10,
+                scope: transport::ListTablesScope::UserOnly,
+            })
+            .unwrap();
+        assert_eq!(page2.tables.len(), 1);
+        assert_eq!(page2.tables[0].name, "beta");
+        assert!(page2.last_evaluated_table_name.is_none());
+
+        // 4. Platform-managed table access/deletion is rejected cleanly.
+        assert!(backend.describe_table("_gamja.csi.volumes").is_err());
+        assert!(backend.delete_table("_gamja.csi.volumes").is_err());
+
+        // 5. DeleteTable removes table and invalidates cache.
+        let deleted = backend.delete_table("alpha").unwrap();
+        assert_eq!(deleted.table_id, TableId(101));
+        assert!(deleted.deleted);
+        assert!(backend.describe_table("alpha").is_err());
+
+        srv.shutdown().unwrap();
     }
 }

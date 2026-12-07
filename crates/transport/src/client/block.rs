@@ -157,6 +157,18 @@ pub struct BlockAdminClient {
 }
 
 impl BlockAdminClient {
+    pub(crate) fn from_connection(
+        connection: Connection,
+        shard: contracts::routing::ShardId,
+        pool: [u8; 16],
+    ) -> Self {
+        Self {
+            connection,
+            shard,
+            pool,
+        }
+    }
+
     pub fn with_tls(
         config: ClientConfig,
         shard: contracts::routing::ShardId,

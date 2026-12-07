@@ -402,6 +402,9 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcRequest::MultiVectorQuery(j(
             r#"{"table_id":42,"index_name":"colbert-mv","query_vectors":[[0.1,0.2,0.3,0.4],[0.4,0.3,0.2,0.1]],"payload_filter":{"BoolEq":{"attribute":"active","value":true}},"top_k":5,"consistent_read":true,"include_item":true,"explain":true}"#,
         )),
+        TableRpcRequest::CreateTable(Box::new(schema.clone())),
+        TableRpcRequest::ListTables,
+        TableRpcRequest::DeleteTable(tid),
     ];
     for req in requests {
         let enc = encode_rpc_request(&req).unwrap();
@@ -462,7 +465,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             compacted_vectors: 1024,
             segment_bytes: 65_536,
         }),
-        TableRpcResponse::TableSchema(Box::new(schema)),
+        TableRpcResponse::TableSchema(Box::new(schema.clone())),
         TableRpcResponse::DirectorySnapshot(dir.clone()),
         TableRpcResponse::PartitionRange(dir.partitions[0].clone()),
         TableRpcResponse::PollCdc(PollCdcResp {
@@ -506,6 +509,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             }],
             plan: plan(ExecutionPath::MultiVectorMaxSim, 64, 10_000),
         }),
+        TableRpcResponse::TableList(vec![schema]),
     ];
     for resp in responses {
         let enc = encode_rpc_response(&resp).unwrap();

@@ -43,8 +43,8 @@ use std::{
 };
 use transport::{
     ControllerClient, ControllerHttpRequest, ControllerHttpResponse as Chr, MultiplexServices,
-    ServerConfig, ServerHandle, control::RebalanceThrottleRecord, control::ScrubIopsLimitRecord,
-    probe_loopback, start_controller_tls,
+    ServerConfig, ServerHandle, TableServices, control::RebalanceThrottleRecord,
+    control::ScrubIopsLimitRecord, probe_loopback, start_controller_tls, start_multiplex_tls,
 };
 
 fn j(s: &str) -> Value {
@@ -226,14 +226,259 @@ async fn start_mock_llm(
     (format!("http://{addr}/v1"), cap, h)
 }
 
-fn mk_agent(id: u8, node: &str, rack: &str, role: ReplicaRole) -> AgentRecord {
-    let (rid, gid, rpc, rstr, now) = (
-        rep(id).to_hex(),
-        grp(9).to_hex(),
-        format!("127.0.0.1:{}", 7100 + usize::from(id)),
-        to_j(&role),
-        now_ms(),
-    );
+#[derive(Default)]
+struct MockPlatformTableAgent {
+    schemas:
+        Mutex<std::collections::BTreeMap<contracts::table::TableId, contracts::table::TableSchema>>,
+    next_id: AtomicU64,
+    items: Mutex<
+        std::collections::BTreeMap<(contracts::table::TableId, String), contracts::table::Item>,
+    >,
+}
+
+impl MockPlatformTableAgent {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            schemas: Mutex::new(std::collections::BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+            items: Mutex::new(std::collections::BTreeMap::new()),
+        })
+    }
+
+    fn key_str(item: &contracts::table::Item) -> String {
+        for k in ["lease_key", "state_key", "stream_key"] {
+            if let Some(contracts::table::AttributeValue::S(v)) = item.get(k) {
+                if let Some(contracts::table::AttributeValue::N(seq)) = item.get("seq") {
+                    return format!("{v}#{seq}");
+                }
+                return v.clone();
+            }
+        }
+        String::new()
+    }
+
+    fn eval_cond(
+        cond: &contracts::table::ConditionExpr,
+        existing: Option<&contracts::table::Item>,
+    ) -> bool {
+        let expr = cond.expression.as_str();
+        if expr == "attribute_not_exists(lease_key)" {
+            return existing.is_none();
+        }
+        if expr
+            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp"
+        {
+            let Some(ex) = existing else { return false };
+            return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
+                && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
+                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp");
+        }
+        if expr == "holder_id = :me AND fence_epoch = :epoch" {
+            let Some(ex) = existing else { return false };
+            return ex.get("holder_id") == cond.expr_attr_values.get(":me")
+                && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
+        }
+        if expr == "attribute_not_exists(state_key) OR fence_epoch <= :epoch" {
+            let Some(ex) = existing else { return true };
+            let ex_ep = match ex.get("fence_epoch") {
+                Some(contracts::table::AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            let req_ep = match cond.expr_attr_values.get(":epoch") {
+                Some(contracts::table::AttributeValue::N(s)) => s.parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            return ex_ep <= req_ep;
+        }
+        false
+    }
+}
+
+impl contracts::table::PlatformTableEnsurePort for MockPlatformTableAgent {
+    fn ensure_platform_tables(
+        &self,
+        req: &contracts::table::EnsurePlatformTablesRequest,
+    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+        let mut schemas = self.schemas.lock().unwrap();
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for spec in &req.tables {
+            if let Some(existing) = schemas.values().find(|s| s.name == spec.name) {
+                tables.push(contracts::table::EnsuredPlatformTable {
+                    table_id: existing.id,
+                    name: existing.name.clone(),
+                    service: spec.service,
+                    created: false,
+                });
+            } else {
+                let id = contracts::table::TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
+                let schema = spec.to_table_schema(id, 1)?;
+                schemas.insert(id, schema.clone());
+                tables.push(contracts::table::EnsuredPlatformTable {
+                    table_id: id,
+                    name: schema.name,
+                    service: spec.service,
+                    created: true,
+                });
+            }
+        }
+        Ok(contracts::table::EnsurePlatformTablesReply { tables })
+    }
+}
+
+impl contracts::table::PartitionDirectoryPort for MockPlatformTableAgent {
+    fn get_table_schema(
+        &self,
+        table_id: contracts::table::TableId,
+    ) -> Result<contracts::table::TableSchema> {
+        self.schemas
+            .lock()
+            .unwrap()
+            .get(&table_id)
+            .cloned()
+            .ok_or(model::Error::NotFound)
+    }
+
+    fn get_table_schema_by_name(
+        &self,
+        name: &contracts::table::TableName,
+    ) -> Result<contracts::table::TableSchema> {
+        self.schemas
+            .lock()
+            .unwrap()
+            .values()
+            .find(|s| s.name == name.as_str())
+            .cloned()
+            .ok_or(model::Error::NotFound)
+    }
+
+    fn get_directory(
+        &self,
+        table_id: contracts::table::TableId,
+    ) -> Result<contracts::table::PartitionDirectorySnapshot> {
+        if !self.schemas.lock().unwrap().contains_key(&table_id) {
+            return Err(model::Error::NotFound);
+        }
+        Ok(contracts::table::PartitionDirectorySnapshot {
+            table_id,
+            epoch: 1,
+            partitions: vec![contracts::table::PartitionRange {
+                id: contracts::table::PartitionId(1),
+                table_id,
+                start_key: Vec::new(),
+                end_key: None,
+                group_id: grp(9),
+                epoch: 1,
+            }],
+        })
+    }
+
+    fn route_key(
+        &self,
+        table_id: contracts::table::TableId,
+        pk_bytes: &[u8],
+    ) -> Result<contracts::table::PartitionRange> {
+        self.get_directory(table_id)?.locate(pk_bytes).cloned()
+    }
+}
+
+impl contracts::table::TablePort for MockPlatformTableAgent {
+    fn put_item(
+        &self,
+        req: &contracts::table::PutItemReq,
+    ) -> Result<contracts::table::PutItemResp> {
+        let mut items = self.items.lock().unwrap();
+        let k = (req.table_id, Self::key_str(&req.item));
+        if let Some(cond) = &req.condition
+            && !Self::eval_cond(cond, items.get(&k))
+        {
+            return Err(model::Error::Conflict(
+                "ConditionalCheckFailedException".into(),
+            ));
+        }
+        items.insert(k, req.item.clone());
+        Ok(contracts::table::PutItemResp { attributes: None })
+    }
+
+    fn get_item(
+        &self,
+        req: &contracts::table::GetItemReq,
+    ) -> Result<contracts::table::GetItemResp> {
+        let pk = match &req.key.pk {
+            contracts::table::KeyScalar::String(s) => s.clone(),
+            _ => String::new(),
+        };
+        let item = self.items.lock().unwrap().get(&(req.table_id, pk)).cloned();
+        Ok(contracts::table::GetItemResp { item })
+    }
+
+    fn update_item(
+        &self,
+        _: &contracts::table::UpdateItemReq,
+    ) -> Result<contracts::table::UpdateItemResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn delete_item(
+        &self,
+        _: &contracts::table::DeleteItemReq,
+    ) -> Result<contracts::table::DeleteItemResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn query(&self, _: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn scan(&self, _: &contracts::table::ScanReq) -> Result<contracts::table::ScanResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn batch_get(
+        &self,
+        _: &contracts::table::BatchGetReq,
+    ) -> Result<contracts::table::BatchGetResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn batch_write(
+        &self,
+        _: &contracts::table::BatchWriteReq,
+    ) -> Result<contracts::table::BatchWriteResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn transact_write(
+        &self,
+        _: &contracts::table::TransactWriteReq,
+    ) -> Result<contracts::table::TransactWriteResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn prepare_transact_item(
+        &self,
+        _: &contracts::table::PrepareTransactReq,
+    ) -> Result<contracts::table::PrepareTransactResp> {
+        Err(model::Error::NotFound)
+    }
+
+    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> Result<()> {
+        Ok(())
+    }
+
+    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> Result<()> {
+        Ok(())
+    }
+
+    fn table_metrics(
+        &self,
+        _: contracts::table::TableId,
+    ) -> Result<contracts::table::TableMetricsSnapshot> {
+        Err(model::Error::NotFound)
+    }
+}
+
+fn mk_agent_at(id: u8, node: &str, rack: &str, role: ReplicaRole, rpc: String) -> AgentRecord {
+    let (rid, gid, rstr, now) = (rep(id).to_hex(), grp(9).to_hex(), to_j(&role), now_ms());
     de(&format!(
         r#"{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","rpc_addr":"{rpc}","role":{rstr},"node_state":"active","last_heartbeat_ms":{now},"zone":"az-a","last_status":{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","node_state":"active","role":{rstr},"group_id":"{gid}","last_term":2,"last_order":200,"committed_order":200,"applied_order":200,"generation":7,"uptime_secs":900,"version":"0.1.0","rpc_addr":"{rpc}","disk":{{"capacity_bytes":1000000000,"committed_bytes":400000000,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":512000000,"used_bytes":128000000,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
     ))
@@ -256,6 +501,7 @@ struct CtrlState {
 struct MockCtrl {
     ca_pem: String,
     pki_dir: Option<tempfile::TempDir>,
+    _agent_srv: Option<ServerHandle>,
     maint_active: AtomicBool,
     s: Mutex<CtrlState>,
 }
@@ -311,11 +557,26 @@ fn start_mock_controller(
         };
         (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
     };
-    let ((cc, ck), (ac, ak), (apc, apk)) = (
+    let ((cc, ck), (ac, ak), (apc, apk), (ag_c, ag_k)) = (
         sign(2, PeerRole::Controller, "ctrl-1"),
         sign(3, PeerRole::Console, "console-admin"),
-        sign(4, PeerRole::Console, "autopilot-1"),
+        sign(4, PeerRole::Autopilot, "autopilot-1"),
+        sign(5, PeerRole::Agent, "node-01"),
     );
+    let table_agent = MockPlatformTableAgent::new();
+    let agent_srv = start_multiplex_tls(
+        ServerConfig::mtls(lo0()),
+        MultiplexServices::default().with_table(
+            TableServices::new(table_agent.clone())
+                .with_directory(table_agent.clone())
+                .with_platform_ensure(table_agent.clone()),
+        ),
+        ag_c.as_bytes(),
+        ag_k.as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )
+    .unwrap();
+    let agent_addr = agent_srv.address().to_string();
     let join_token = JoinToken {
         token_id: [0x11; 16],
         secret: [0x22; 16],
@@ -344,13 +605,32 @@ fn start_mock_controller(
     let st = Arc::new(MockCtrl {
         ca_pem: ca_arc.cert_pem().into(),
         pki_dir: Some(pki_dir),
+        _agent_srv: Some(agent_srv),
         maint_active: AtomicBool::new(false),
         s: Mutex::new(CtrlState {
             agents: vec![
-                mk_agent(2, "node-01", "rack-a", ReplicaRole::Primary),
-                mk_agent(3, "node-02", "rack-a", ReplicaRole::Follower),
-                mk_agent(4, "node-03", "rack-b", ReplicaRole::Follower),
-                mk_agent(5, "node-maint", "rack-b", ReplicaRole::Follower),
+                mk_agent_at(
+                    2,
+                    "node-01",
+                    "rack-a",
+                    ReplicaRole::Primary,
+                    agent_addr.clone(),
+                ),
+                mk_agent_at(
+                    3,
+                    "node-02",
+                    "rack-a",
+                    ReplicaRole::Follower,
+                    agent_addr.clone(),
+                ),
+                mk_agent_at(
+                    4,
+                    "node-03",
+                    "rack-b",
+                    ReplicaRole::Follower,
+                    agent_addr.clone(),
+                ),
+                mk_agent_at(5, "node-maint", "rack-b", ReplicaRole::Follower, agent_addr),
             ],
             groups: vec![grp_rec],
             ..Default::default()
@@ -382,8 +662,8 @@ fn start_mock_controller(
             match req.path.as_str() {
                 "/v1/ctrl/enroll" => {
                     let (p, s): (EnrollRequest, u64) = (serde_json::from_slice(&req.body).unwrap(), now_secs());
-                    let leaf = ca.sign_leaf(&LeafCertSpec { serial: 10, role: PeerRole::Console, node_id: &p.node_id, dns_names: &p.dns_names, ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)], pubkey_sec1: &p.pubkey_sec1, ttl_secs: LEAF_CERT_TTL_SECS, now_unix_secs: s }).unwrap();
-                    raw_ok(format!(r#"{{"cluster_id":{},"role":"console","node_id":{},"serial":10,"ca_cert_pem":{},"cert_pem":{},"issued_at_ms":{},"expires_at_ms":{}}}"#, to_j(&ca.cluster_id()), to_j(&p.node_id), to_j(&st.ca_pem), to_j(&leaf.cert_pem), s * 1000, (s + LEAF_CERT_TTL_SECS) * 1000))
+                    let leaf = ca.sign_leaf(&LeafCertSpec { serial: 10, role: PeerRole::Autopilot, node_id: &p.node_id, dns_names: &p.dns_names, ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)], pubkey_sec1: &p.pubkey_sec1, ttl_secs: LEAF_CERT_TTL_SECS, now_unix_secs: s }).unwrap();
+                    raw_ok(format!(r#"{{"cluster_id":{},"role":"autopilot","node_id":{},"serial":10,"ca_cert_pem":{},"cert_pem":{},"issued_at_ms":{},"expires_at_ms":{}}}"#, to_j(&ca.cluster_id()), to_j(&p.node_id), to_j(&st.ca_pem), to_j(&leaf.cert_pem), s * 1000, (s + LEAF_CERT_TTL_SECS) * 1000))
                 }
                 "/v1/ctrl/discover" => raw_ok(format!(r#"{{"revision":5,"leader_id":"{}","leader_addr":"https://127.0.0.1:7443","controller_seeds":[],"agents":{},"replica_groups":{}}}"#, rep(1).to_hex(), to_j(&g.agents), to_j(&g.groups))),
                 "/v1/ctrl/cluster/snapshot" => {
@@ -473,7 +753,6 @@ async fn start_enrolled(
         metrics_addr: metrics.then(lo0),
         controller_endpoints: vec![origin],
         tls_dir: Some(pki_dir),
-        state_dir: None,
         join_token: Some(SecretString::new(tok)),
         node_id: "autopilot-1".into(),
         ingest_token: None,
@@ -1583,15 +1862,12 @@ async fn autopilot_enforces_dual_token_boundaries_and_rejects_actor_spoofing() -
 #[tokio::test]
 async fn a6_persistent_outbox_cursor_and_multi_replica_lease_prevent_skip_and_split_brain()
 -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let state_dir = dir.path().join("autopilot-state");
     let (ctrl_origin, _, _, ctrl_srv, st) = start_mock_controller(true);
     let mk_cfg = || AutopilotAppConfig {
         listen_addr: lo0(),
         metrics_addr: None,
         controller_endpoints: vec![ctrl_origin.clone()],
         tls_dir: st.pki_dir.as_ref().map(|d| d.path().to_path_buf()),
-        state_dir: Some(state_dir.clone()),
         node_id: "ap-ha".to_owned(),
         event_poll_interval_ms: 25,
         replica_lease_ttl_ms: 500,

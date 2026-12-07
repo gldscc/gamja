@@ -50,8 +50,8 @@ pub use engine::{
     PreparedTicket, TicketOutcome, now_ms,
 };
 pub use persistence::{
-    AutopilotDurabilityPort, DEFAULT_REPLICA_LEASE_TTL_MS, FileAutopilotStore, LeaseAcquireOutcome,
-    PersistedEngineState,
+    AutopilotDurabilityPort, DEFAULT_REPLICA_LEASE_TTL_MS, LeaseAcquireOutcome,
+    PersistedEngineState, PlatformTableAutopilotStore,
 };
 pub use playbooks::{
     BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook, ExecutionContext,

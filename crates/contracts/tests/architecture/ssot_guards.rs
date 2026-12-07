@@ -3987,3 +3987,134 @@ fn wave11b_auth_gateway_crypto_guards() {
         1
     );
 }
+
+const WAVE11A_PURGED_PATHS: &[&str] = &[
+    "apps/csi/src/controller/ledger.rs",
+    "apps/csi/src/credentials.rs",
+];
+
+const WAVE11A_RUST_FORBIDDEN_TOKENS: &[&str] = &["FileAutopilotStore", "replica_lease.lock"];
+
+const WAVE11A_CSI_HELM_FORBIDDEN_TOKENS: &[&str] = &["stateClaim", "credentialsSecret"];
+
+fn scan_wave11a_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let outside_transport = !rel.starts_with("crates/transport/");
+    for (line_no, code) in cleaned {
+        for token in WAVE11A_RUST_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 11A purged token `{token}`"
+                ));
+            }
+        }
+        if outside_transport && code.contains("BlockAdminClient::with_tls") {
+            violations.push(format!(
+                "{rel}:{line_no}: `BlockAdminClient::with_tls` is forbidden outside `crates/transport/` (use `AgentPool::block_admin_client_at` / `DirectPeerPool::block_admin_client`)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_wave11a_csi_helm_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE11A_CSI_HELM_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 11A legacy CSI Helm token `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave11a_csi_autopilot_rdb_guards() {
+    let root = workspace_root();
+    for removed in WAVE11A_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 11A local CSI ledger/credentials path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave11a_rust_source(&rel, &content));
+    }
+
+    let mut csi_helm_files = Vec::new();
+    collect_deploy_files(
+        &root.join("deploy/helm/charts/csi"),
+        &root,
+        &mut csi_helm_files,
+    );
+    assert!(
+        csi_helm_files.len() >= 8,
+        "expected >=8 files under deploy/helm/charts/csi/, found {}",
+        csi_helm_files.len()
+    );
+    for (rel, path) in &csi_helm_files {
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave11a_csi_helm_text(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 11A CSI/Autopilot/RDB SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all banned tokens and allows BlockAdminClient::with_tls inside crates/transport/.
+    let bad_rust = r#"
+        // FileAutopilotStore replica_lease.lock BlockAdminClient::with_tls
+        fn bad() {
+            let _ = ("FileAutopilotStore", "replica_lease.lock");
+            let _ = BlockAdminClient::with_tls;
+        }
+    "#;
+    assert_eq!(
+        scan_wave11a_rust_source("apps/csi/src/controller/mod.rs", bad_rust).len(),
+        3
+    );
+    assert_eq!(
+        scan_wave11a_rust_source(
+            "crates/transport/src/client/block.rs",
+            "let _ = BlockAdminClient::with_tls;"
+        )
+        .len(),
+        0
+    );
+    let bad_helm = "stateClaim: old\ncredentialsSecret: static-secret\n";
+    assert_eq!(
+        scan_wave11a_csi_helm_text("deploy/helm/charts/csi/values.yaml", bad_helm).len(),
+        2
+    );
+}

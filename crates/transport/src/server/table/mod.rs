@@ -7,8 +7,8 @@ mod platform;
 mod split;
 
 use contracts::table::{
-    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableId, TablePort,
-    TableSchema, VectorSearchPort,
+    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId,
+    TablePort, TableSchema, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
@@ -74,6 +74,7 @@ pub struct TableServices {
     pub directory: Option<Arc<dyn PartitionDirectoryPort>>,
     pub split: Option<Arc<dyn TableSplitPort>>,
     pub platform_ensure: Option<Arc<dyn PlatformTableEnsurePort>>,
+    pub ddl: Option<Arc<dyn TableDdlPort>>,
 }
 
 impl TableServices {
@@ -85,6 +86,7 @@ impl TableServices {
             directory: None,
             split: None,
             platform_ensure: None,
+            ddl: None,
         }
     }
 
@@ -100,6 +102,7 @@ impl TableServices {
             directory: None,
             split: None,
             platform_ensure: None,
+            ddl: None,
         }
     }
 
@@ -125,6 +128,11 @@ impl TableServices {
 
     pub fn with_platform_ensure(mut self, ensure: Arc<dyn PlatformTableEnsurePort>) -> Self {
         self.platform_ensure = Some(ensure);
+        self
+    }
+
+    pub fn with_ddl(mut self, ddl: Arc<dyn TableDdlPort>) -> Self {
+        self.ddl = Some(ddl);
         self
     }
 }
@@ -160,4 +168,10 @@ pub(super) fn require_platform_ensure(
         .ok_or(Error::InvalidArgument(
             "platform table ensure service is not mounted".into(),
         ))
+}
+
+pub(super) fn require_ddl(services: &TableServices) -> Result<&dyn TableDdlPort> {
+    services.ddl.as_deref().ok_or(Error::InvalidArgument(
+        "table DDL service is not mounted".into(),
+    ))
 }

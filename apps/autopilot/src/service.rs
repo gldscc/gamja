@@ -12,7 +12,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use autopilot::{
     AlertEvent, ApprovalCardStatus, AutopilotConfig, AutopilotDurabilityPort, AutopilotEngine,
-    FileAutopilotStore, HumanApprovalCard, OperatorAnswer, PreparedAsk, PreparedDecide,
+    HumanApprovalCard, OperatorAnswer, PlatformTableAutopilotStore, PreparedAsk, PreparedDecide,
     PreparedTicket, TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
 };
 use contracts::events::EventSeverity;
@@ -48,7 +48,7 @@ impl AutopilotService {
     pub fn new_with_store(
         config: AutopilotConfig,
         backend: Arc<ControllerBackend>,
-        store: Option<Arc<FileAutopilotStore>>,
+        store: Option<Arc<PlatformTableAutopilotStore>>,
     ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
         let engine = match store {

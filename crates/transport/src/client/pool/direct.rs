@@ -264,6 +264,21 @@ impl DirectPeerPool {
         ))
     }
 
+    /// Return a pooled keep-alive [`crate::BlockAdminClient`] sharing the cached peer connection.
+    pub fn block_admin_client(
+        &self,
+        addr: SocketAddr,
+        shard: contracts::routing::ShardId,
+        pool: [u8; 16],
+        timeout: Duration,
+    ) -> Result<crate::BlockAdminClient> {
+        Ok(crate::BlockAdminClient::from_connection(
+            self.agent_client(addr, timeout)?.connection().clone(),
+            shard,
+            pool,
+        ))
+    }
+
     fn cached_peer_client<C: Clone>(
         &self,
         kind: PeerClientKind,

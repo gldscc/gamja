@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 mod blocking;
-mod credentials;
 mod protocol;
 
 pub mod config;

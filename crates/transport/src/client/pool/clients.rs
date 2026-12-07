@@ -133,6 +133,20 @@ impl AgentPool {
         ))
     }
 
+    /// Build a pooled keep-alive [`crate::BlockAdminClient`] targeting `address` for `(shard, pool)`.
+    pub fn block_admin_client_at(
+        &self,
+        address: SocketAddr,
+        shard: contracts::routing::ShardId,
+        pool: [u8; 16],
+    ) -> Result<crate::BlockAdminClient> {
+        Ok(crate::BlockAdminClient::from_connection(
+            self.peer_connection(address)?,
+            shard,
+            pool,
+        ))
+    }
+
     /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.
     pub fn pooled_objects(
         &self,

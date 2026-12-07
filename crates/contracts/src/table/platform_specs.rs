@@ -340,3 +340,72 @@ pub fn rdb_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
         rdb_snapshots_spec(),
     ]
 }
+
+pub fn csi_volumes_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Csi,
+        "_gamja.csi.volumes",
+        ("cluster_id", AttributeType::String),
+        Some(("record_key", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+pub fn csi_snapshots_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Csi,
+        "_gamja.csi.snapshots",
+        ("cluster_id", AttributeType::String),
+        Some(("snapshot_id", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Complete ordered set of `_gamja.csi.*` platform table specifications.
+pub fn csi_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
+    vec![csi_volumes_spec(), csi_snapshots_spec()]
+}
+
+pub fn autopilot_leases_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Autopilot,
+        "_gamja.autopilot.leases",
+        ("lease_key", AttributeType::String),
+        None,
+        Vec::new(),
+        None,
+    )
+}
+
+pub fn autopilot_state_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Autopilot,
+        "_gamja.autopilot.state",
+        ("state_key", AttributeType::String),
+        None,
+        Vec::new(),
+        None,
+    )
+}
+
+pub fn autopilot_audit_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Autopilot,
+        "_gamja.autopilot.audit",
+        ("stream_key", AttributeType::String),
+        Some(("seq", AttributeType::Number)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Complete ordered set of `_gamja.autopilot.*` platform table specifications.
+pub fn autopilot_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
+    vec![
+        autopilot_leases_spec(),
+        autopilot_state_spec(),
+        autopilot_audit_spec(),
+    ]
+}

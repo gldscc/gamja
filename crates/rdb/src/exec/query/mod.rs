@@ -424,10 +424,19 @@ impl RdbEngine {
         let Expr::Binary { left, op, right } = &first_order.expr else {
             return Ok(None);
         };
-        let metric = match op {
-            BinaryOp::VecL2 => vector::DistanceMetric::L2,
-            BinaryOp::VecCosine => vector::DistanceMetric::Cosine,
-            BinaryOp::VecInner => vector::DistanceMetric::Dot,
+        let (metric, want_op) = match op {
+            BinaryOp::VecL2 => (
+                vector::DistanceMetric::L2,
+                crate::catalog::VectorOpClass::L2,
+            ),
+            BinaryOp::VecCosine => (
+                vector::DistanceMetric::Cosine,
+                crate::catalog::VectorOpClass::Cosine,
+            ),
+            BinaryOp::VecInner => (
+                vector::DistanceMetric::Dot,
+                crate::catalog::VectorOpClass::InnerProduct,
+            ),
             _ => return Ok(None),
         };
         let (col_name, q_expr) = match (left.as_ref(), right.as_ref()) {
@@ -438,13 +447,18 @@ impl RdbEngine {
         let indexes = self
             .catalog
             .list_indexes_for_table(db.db_id, tbl.table_oid)?;
-        let Some(ix) = indexes.iter().find(|ix| {
+        let matches_col = |ix: &&crate::catalog::IndexMeta| {
             matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh)
                 && ix
                     .columns
                     .first()
                     .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
-        }) else {
+        };
+        let Some(ix) = indexes
+            .iter()
+            .find(|ix| matches_col(ix) && ix.vector_op_class == Some(want_op))
+            .or_else(|| indexes.iter().find(matches_col))
+        else {
             return Ok(None);
         };
         let mut dummy = Vec::new();
@@ -466,8 +480,18 @@ impl RdbEngine {
         } else {
             64
         };
-        self.vector_indexes
-            .search_top_k((db.db_id, ix.index_oid), &qv, metric, top_k)
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let store = self.store_for_table(root_db_id, tbl.table_oid)?;
+        self.vector_indexes.search_top_k(
+            (db.db_id, ix.index_oid),
+            &store,
+            self.slab.as_ref(),
+            crate::vector_idx::VectorQueryParams {
+                query: &qv,
+                metric,
+                top_k,
+            },
+        )
     }
 }
 

@@ -178,6 +178,16 @@ impl Writer<'_> {
                 self.u8(22);
                 self.write_multi_vector_query_req(r)
             }
+            TableRpcRequest::CreateTable(schema) => {
+                schema.validate()?;
+                self.u8(23);
+                self.write_schema(schema)
+            }
+            TableRpcRequest::ListTables => {
+                self.u8(24);
+                Ok(())
+            }
+            TableRpcRequest::DeleteTable(id) => self.write_table_id_req(25, *id),
         }
     }
 

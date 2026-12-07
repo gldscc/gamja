@@ -123,6 +123,14 @@ fn authorize_platform_request(
     }
     if matches!(
         req,
+        TableRpcRequest::CreateTable(_)
+            | TableRpcRequest::ListTables
+            | TableRpcRequest::DeleteTable(_)
+    ) {
+        return Err(Error::Unauthorized);
+    }
+    if matches!(
+        req,
         TableRpcRequest::CommitTransact(_) | TableRpcRequest::AbortTransact(_)
     ) {
         if let Some(peer_role) = role
