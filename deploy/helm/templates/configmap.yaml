@@ -320,4 +320,19 @@ data:
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-sqs" $fullname)) | nindent 4 }}
   {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.idVault.enabled }}
+  id-vault.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.idVault.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.idVault.metricsPort) | quote }}
+    issuer = {{ default (printf "http://%s-id-vault:%d" $fullname (int .Values.idVault.port)) .Values.idVault.issuer | quote }}
+    region = {{ .Values.idVault.region | quote }}
+    shamir_threshold = {{ int .Values.idVault.shamirThreshold }}
+    shamir_shares = {{ int .Values.idVault.shamirShares }}
+    max_connections = {{ int .Values.idVault.maxConnections }}
+    max_blocking_workers = {{ int .Values.idVault.maxBlockingWorkers }}
+    drain_timeout_seconds = {{ int64 .Values.idVault.drainTimeoutSeconds }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-id-vault" $fullname)) | nindent 4 }}
+  {{- end }}
 {{- end }}

@@ -31,6 +31,7 @@ use crate::{
         handle_revoke_token,
     },
     consensus::ConsensusEngine,
+    enroll_k8s::{K8sEnrollConfig, handle_enroll_k8s},
     failover,
     planes::EphemeralControlPlane,
     svc::autopilot,
@@ -39,9 +40,9 @@ use crate::{
 use contracts::{
     controller::{
         AdminOpRequest, AggregatedLivenessReport, AuditListRequest, ConsensusHeartbeat,
-        DiscoverRequest, DrainNodeRequest, EnrollRequest, ForceRecoverRequest, HeartbeatRequest,
-        JoinTokenSpec, PeerRole, PlacementPolicyRecord, RenewRequest, RevokeJoinTokenRequest,
-        VoteRequest, WatchTopologyDeltaRequest,
+        DiscoverRequest, DrainNodeRequest, EnrollK8sRequest, EnrollRequest, ForceRecoverRequest,
+        HeartbeatRequest, JoinTokenSpec, PeerRole, PlacementPolicyRecord, RenewRequest,
+        RevokeJoinTokenRequest, VoteRequest, WatchTopologyDeltaRequest,
     },
     replication::{QuorumReplica, ReplicatedBatch},
 };
@@ -75,6 +76,7 @@ const SNAPSHOT_ROLES: &[PeerRole] = &[
 pub(crate) struct ApiState {
     pub(crate) consensus: Arc<ConsensusEngine>,
     pub(crate) ephemeral: Arc<dyn EphemeralControlPlane>,
+    pub(crate) k8s_enroll: Option<K8sEnrollConfig>,
     /// Serializes CA serial allocation + leaf signing + quorum commit so concurrent enrollments
     /// never collide on `next_serial`.
     pub(crate) ca_sign_lock: Mutex<()>,
@@ -83,9 +85,11 @@ pub(crate) struct ApiState {
 /// Build the async [`ControllerHandler`] mounted on `:7443`.
 pub fn build_handler(consensus: Arc<ConsensusEngine>) -> Arc<ControllerHandler> {
     let ephemeral = Arc::clone(consensus.ephemeral());
+    let k8s_enroll = K8sEnrollConfig::load_for_state_dir(&consensus.config().state_dir);
     let state = Arc::new(ApiState {
         consensus,
         ephemeral,
+        k8s_enroll,
         ca_sign_lock: Mutex::new(()),
     });
     Arc::new(move |req: ControllerHttpRequest| {
@@ -104,6 +108,7 @@ async fn handle_request(
         | "/v1/ctrl/consensus/replicate" => handle_consensus_route(state, req).await,
 
         "/v1/ctrl/enroll"
+        | "/v1/ctrl/enroll-k8s"
         | "/v1/ctrl/renew"
         | "/v1/ctrl/tokens/issue"
         | "/v1/ctrl/tokens/list"
@@ -228,6 +233,16 @@ async fn handle_pki_and_audit_route(
                 Err(err) => return error_response(err),
             };
             run_blocking("enroll worker failed", move || handle_enroll(&state, body)).await
+        }
+        "/v1/ctrl/enroll-k8s" => {
+            let body: EnrollK8sRequest = match transport::http_json::parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(err) => return error_response(err),
+            };
+            run_blocking("enroll-k8s worker failed", move || {
+                handle_enroll_k8s(&state, body)
+            })
+            .await
         }
         "/v1/ctrl/renew" => {
             let Some(peer) = req.peer else {

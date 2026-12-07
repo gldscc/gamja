@@ -16,6 +16,7 @@ volume = { path = "../../crates/volume" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true
+zeroize.workspace = true
 zstd = { workspace = true, features = ["rust-backend"] }
 
 [dev-dependencies]

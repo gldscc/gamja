@@ -11,6 +11,7 @@ pub mod audit;
 mod ca;
 pub mod config;
 pub mod consensus;
+pub mod enroll_k8s;
 pub mod failover;
 pub mod liveness;
 mod ops_api;

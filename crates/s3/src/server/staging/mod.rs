@@ -221,6 +221,22 @@ impl StagedBody {
         Ok(())
     }
 
+    pub(crate) fn quota(&self) -> Arc<Quota> {
+        Arc::clone(&self.quota)
+    }
+
+    pub(crate) fn from_in_memory(quota: Arc<Quota>, bytes: Vec<u8>) -> s3s::S3Result<Self> {
+        let len = bytes.len() as u64;
+        let backing = if bytes.is_empty() {
+            StagedBacking::Empty
+        } else {
+            StagedBacking::InMemory(bytes)
+        };
+        let mut staged = Self::with_backing(quota, backing);
+        staged.reserve_output(len)?;
+        Ok(staged)
+    }
+
     /// Transfer the existing local charge to a durable multipart reservation; any transient backing still drops.
     pub(crate) fn handoff(&mut self) {
         self.bytes = 0;

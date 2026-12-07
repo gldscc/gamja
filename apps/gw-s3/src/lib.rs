@@ -7,6 +7,7 @@
 mod branch;
 pub mod config;
 mod gateway;
+pub mod kms;
 mod notification;
 pub mod outbox;
 mod shield;

@@ -27,7 +27,8 @@ pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<
         if name == amz::CHECKSUM_TYPE && value != "FULL_OBJECT" {
             return Err(s3s::s3_error!(NotImplemented));
         }
-        if name.starts_with("x-amz-server-side-encryption")
+        if (name.starts_with("x-amz-server-side-encryption")
+            && !crate::kms::is_allowed_sse_header(name, value))
             || name.starts_with("x-amz-object-lock")
             || name.starts_with("x-amz-grant-")
             || name == "x-amz-tagging"

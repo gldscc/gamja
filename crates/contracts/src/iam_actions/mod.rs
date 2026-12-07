@@ -3,6 +3,11 @@
 //! All S3, STS, DynamoDB, Vector, IAM, Registry, WebDAV, control-plane, and internal peer
 //! authorization checks reference this catalog rather than duplicating raw action literals.
 
+mod defs;
+pub use defs::{
+    dynamodb, gamja, gamjavector, kms, peer, pki, s3, secretsmanager, sqs, ssh, sts, vector,
+};
+
 /// Typed metadata describing one canonical IAM action in [`ACTION_CATALOG`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionSpec {
@@ -41,154 +46,6 @@ impl IamService {
             Self::GamjaVector => gamjavector::ALL,
         }
     }
-}
-
-/// Canonical Amazon S3 IAM action identifiers.
-pub mod s3 {
-    pub const ALL: &str = "s3:*";
-    pub const GET_OBJECT: &str = "s3:GetObject";
-    pub const GET_OBJECT_VERSION: &str = "s3:GetObjectVersion";
-    pub const GET_OBJECT_ATTRIBUTES: &str = "s3:GetObjectAttributes";
-    pub const GET_OBJECT_TAGGING: &str = "s3:GetObjectTagging";
-    pub const HEAD_OBJECT: &str = "s3:HeadObject";
-    pub const PUT_OBJECT: &str = "s3:PutObject";
-    pub const PUT_OBJECT_TAGGING: &str = "s3:PutObjectTagging";
-    pub const DELETE_OBJECT: &str = "s3:DeleteObject";
-    pub const DELETE_OBJECTS: &str = "s3:DeleteObjects";
-    pub const DELETE_OBJECT_TAGGING: &str = "s3:DeleteObjectTagging";
-    pub const ABORT_MULTIPART_UPLOAD: &str = "s3:AbortMultipartUpload";
-    pub const LIST_ALL_MY_BUCKETS: &str = "s3:ListAllMyBuckets";
-    pub const LIST_BUCKET: &str = "s3:ListBucket";
-    pub const LIST_BUCKET_VERSIONS: &str = "s3:ListBucketVersions";
-    pub const LIST_BUCKET_MULTIPART_UPLOADS: &str = "s3:ListBucketMultipartUploads";
-    pub const LIST_MULTIPART_UPLOAD_PARTS: &str = "s3:ListMultipartUploadParts";
-    pub const GET_BUCKET_LOCATION: &str = "s3:GetBucketLocation";
-    pub const HEAD_BUCKET: &str = "s3:HeadBucket";
-    pub const CREATE_BUCKET: &str = "s3:CreateBucket";
-    pub const DELETE_BUCKET: &str = "s3:DeleteBucket";
-    pub const GET_BUCKET_POLICY: &str = "s3:GetBucketPolicy";
-    pub const PUT_BUCKET_POLICY: &str = "s3:PutBucketPolicy";
-    pub const DELETE_BUCKET_POLICY: &str = "s3:DeleteBucketPolicy";
-    pub const GET_BUCKET_NOTIFICATION: &str = "s3:GetBucketNotification";
-    pub const PUT_BUCKET_NOTIFICATION: &str = "s3:PutBucketNotification";
-}
-
-/// Canonical Amazon SQS IAM action identifiers.
-pub mod sqs {
-    pub const ALL: &str = "sqs:*";
-    pub const CREATE_QUEUE: &str = "sqs:CreateQueue";
-    pub const DELETE_QUEUE: &str = "sqs:DeleteQueue";
-    pub const GET_QUEUE_URL: &str = "sqs:GetQueueUrl";
-    pub const GET_QUEUE_ATTRIBUTES: &str = "sqs:GetQueueAttributes";
-    pub const SET_QUEUE_ATTRIBUTES: &str = "sqs:SetQueueAttributes";
-    pub const LIST_QUEUES: &str = "sqs:ListQueues";
-    pub const PURGE_QUEUE: &str = "sqs:PurgeQueue";
-    pub const SEND_MESSAGE: &str = "sqs:SendMessage";
-    pub const SEND_MESSAGE_BATCH: &str = "sqs:SendMessageBatch";
-    pub const RECEIVE_MESSAGE: &str = "sqs:ReceiveMessage";
-    pub const DELETE_MESSAGE: &str = "sqs:DeleteMessage";
-    pub const DELETE_MESSAGE_BATCH: &str = "sqs:DeleteMessageBatch";
-    pub const CHANGE_MESSAGE_VISIBILITY: &str = "sqs:ChangeMessageVisibility";
-    pub const CHANGE_MESSAGE_VISIBILITY_BATCH: &str = "sqs:ChangeMessageVisibilityBatch";
-    pub const ADD_PERMISSION: &str = "sqs:AddPermission";
-    pub const REMOVE_PERMISSION: &str = "sqs:RemovePermission";
-    pub const TAG_QUEUE: &str = "sqs:TagQueue";
-    pub const UNTAG_QUEUE: &str = "sqs:UntagQueue";
-    pub const LIST_QUEUE_TAGS: &str = "sqs:ListQueueTags";
-    pub const LIST_DEAD_LETTER_SOURCE_QUEUES: &str = "sqs:ListDeadLetterSourceQueues";
-    pub const START_MESSAGE_MOVE_TASK: &str = "sqs:StartMessageMoveTask";
-    pub const CANCEL_MESSAGE_MOVE_TASK: &str = "sqs:CancelMessageMoveTask";
-    pub const LIST_MESSAGE_MOVE_TASKS: &str = "sqs:ListMessageMoveTasks";
-}
-
-/// Canonical AWS STS IAM action identifiers.
-pub mod sts {
-    pub const ALL: &str = "sts:*";
-    pub const ASSUME_ROLE: &str = "sts:AssumeRole";
-    pub const ASSUME_ROLE_WITH_WEB_IDENTITY: &str = "sts:AssumeRoleWithWebIdentity";
-    pub const TAG_SESSION: &str = "sts:TagSession";
-    pub const GET_CALLER_IDENTITY: &str = "sts:GetCallerIdentity";
-}
-
-/// Canonical DynamoDB / Table IAM action identifiers.
-pub mod dynamodb {
-    pub const ALL: &str = "dynamodb:*";
-    pub const CREATE_TABLE: &str = "dynamodb:CreateTable";
-    pub const DESCRIBE_TABLE: &str = "dynamodb:DescribeTable";
-    pub const LIST_TABLES: &str = "dynamodb:ListTables";
-    pub const UPDATE_TABLE: &str = "dynamodb:UpdateTable";
-    pub const DELETE_TABLE: &str = "dynamodb:DeleteTable";
-    pub const GET_ITEM: &str = "dynamodb:GetItem";
-    pub const PUT_ITEM: &str = "dynamodb:PutItem";
-    pub const UPDATE_ITEM: &str = "dynamodb:UpdateItem";
-    pub const DELETE_ITEM: &str = "dynamodb:DeleteItem";
-    pub const QUERY: &str = "dynamodb:Query";
-    pub const SCAN: &str = "dynamodb:Scan";
-    pub const BATCH_GET_ITEM: &str = "dynamodb:BatchGetItem";
-    pub const BATCH_WRITE_ITEM: &str = "dynamodb:BatchWriteItem";
-    pub const TRANSACT_GET_ITEMS: &str = "dynamodb:TransactGetItems";
-    pub const TRANSACT_WRITE_ITEMS: &str = "dynamodb:TransactWriteItems";
-}
-
-/// Canonical GamjaVector IAM action identifiers.
-pub mod gamjavector {
-    pub const ALL: &str = "gamjavector:*";
-    pub const QUERY: &str = "gamjavector:Query";
-    pub const QUERY_VECTORS: &str = "gamjavector:QueryVectors";
-    pub const HYBRID_SEARCH: &str = "gamjavector:HybridSearch";
-    pub const MULTI_VECTOR_SEARCH: &str = "gamjavector:MultiVectorSearch";
-    pub const SEARCH: &str = "gamjavector:Search";
-    pub const GET_VECTORS: &str = "gamjavector:GetVectors";
-    pub const DESCRIBE_INDEX: &str = "gamjavector:DescribeIndex";
-    pub const LIST_INDEXES: &str = "gamjavector:ListIndexes";
-    pub const COMPACT_VECTORS: &str = "gamjavector:CompactVectors";
-    pub const UPSERT_VECTORS: &str = "gamjavector:UpsertVectors";
-    pub const PUT_VECTORS: &str = "gamjavector:PutVectors";
-    pub const UPDATE_VECTORS: &str = "gamjavector:UpdateVectors";
-    pub const CREATE_INDEX: &str = "gamjavector:CreateIndex";
-    pub const DELETE_VECTORS: &str = "gamjavector:DeleteVectors";
-    pub const DELETE_INDEX: &str = "gamjavector:DeleteIndex";
-}
-
-/// Canonical `vector:*` IAM action identifiers (aliased alongside `gamjavector:*`).
-pub mod vector {
-    pub const ALL: &str = "vector:*";
-    pub const QUERY: &str = "vector:Query";
-    pub const QUERY_VECTORS: &str = "vector:QueryVectors";
-    pub const HYBRID_SEARCH: &str = "vector:HybridSearch";
-    pub const MULTI_VECTOR_SEARCH: &str = "vector:MultiVectorSearch";
-    pub const SEARCH: &str = "vector:Search";
-    pub const GET_VECTORS: &str = "vector:GetVectors";
-    pub const DESCRIBE_INDEX: &str = "vector:DescribeIndex";
-    pub const LIST_INDEXES: &str = "vector:ListIndexes";
-    pub const COMPACT_VECTORS: &str = "vector:CompactVectors";
-    pub const UPSERT_VECTORS: &str = "vector:UpsertVectors";
-    pub const PUT_VECTORS: &str = "vector:PutVectors";
-    pub const UPDATE_VECTORS: &str = "vector:UpdateVectors";
-    pub const CREATE_INDEX: &str = "vector:CreateIndex";
-    pub const DELETE_VECTORS: &str = "vector:DeleteVectors";
-    pub const DELETE_INDEX: &str = "vector:DeleteIndex";
-}
-
-/// Canonical internal SPIFFE mTLS peer-to-peer RPC actions.
-pub mod peer {
-    pub const RPC_INVOKE: &str = "peer:RpcInvoke";
-    pub const AGENT_ADMIN: &str = "peer:AgentAdmin";
-    pub const BLOCK_ADMIN: &str = "peer:BlockAdmin";
-    pub const OBJECT_SCOPE: &str = "peer:ObjectScope";
-    pub const STATE_READ: &str = "peer:StateRead";
-    pub const STATE_WRITE: &str = "peer:StateWrite";
-    pub const CATALOG_CREATE: &str = "peer:CatalogCreate";
-    pub const CATALOG_DELETE: &str = "peer:CatalogDelete";
-    pub const COMPACT_VECTORS: &str = "peer:CompactVectors";
-    pub const CONSENSUS: &str = "peer:Consensus";
-    pub const PLATFORM_TABLE_READ: &str = "peer:PlatformTableRead";
-    pub const PLATFORM_TABLE_WRITE: &str = "peer:PlatformTableWrite";
-}
-
-/// Canonical Gamja platform-level IAM actions.
-pub mod gamja {
-    pub const INSPECT_PLATFORM_TABLE: &str = "gamja:InspectPlatformTable";
 }
 
 const S3_OBJ_TAG_KEYS: &[&str] = &["s3:ExistingObjectTag/*", "aws:ResourceTag/*"];
@@ -260,6 +117,10 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "shield",
     "peer",
     "gamja",
+    "secretsmanager",
+    "kms",
+    "pki",
+    "ssh",
 ];
 
 /// Complete typed catalog of every non-wildcard action recognized by Gamja Authz.
@@ -380,6 +241,7 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
         STS_OIDC_KEYS,
     ),
     spec(sts::TAG_SESSION, "role", false, TAG_REQ_KEYS),
+    spec(sts::SET_SOURCE_IDENTITY, "role", false, STS_ASSUME_KEYS),
     spec(sts::GET_CALLER_IDENTITY, "account", true, &[]),
     // iam
     spec("iam:CreateNamespace", "namespace", false, &[]),
@@ -553,6 +415,54 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(peer::PLATFORM_TABLE_READ, "platform-table", true, &[]),
     spec(peer::PLATFORM_TABLE_WRITE, "platform-table", false, &[]),
     spec(gamja::INSPECT_PLATFORM_TABLE, "platform-table", true, &[]),
+    // secretsmanager
+    spec(secretsmanager::CREATE_SECRET, "secret", false, TAG_REQ_KEYS),
+    spec(secretsmanager::PUT_SECRET_VALUE, "secret", false, &[]),
+    spec(secretsmanager::GET_SECRET_VALUE, "secret", true, &[]),
+    spec(secretsmanager::UPDATE_SECRET, "secret", false, &[]),
+    spec(secretsmanager::DELETE_SECRET, "secret", false, &[]),
+    spec(secretsmanager::RESTORE_SECRET, "secret", false, &[]),
+    spec(secretsmanager::DESCRIBE_SECRET, "secret", true, &[]),
+    spec(secretsmanager::LIST_SECRETS, "account", true, &[]),
+    spec(secretsmanager::LIST_SECRET_VERSION_IDS, "secret", true, &[]),
+    spec(
+        secretsmanager::UPDATE_SECRET_VERSION_STAGE,
+        "secret",
+        false,
+        &[],
+    ),
+    spec(secretsmanager::TAG_RESOURCE, "secret", false, TAG_REQ_KEYS),
+    spec(
+        secretsmanager::UNTAG_RESOURCE,
+        "secret",
+        false,
+        TAG_REQ_KEYS,
+    ),
+    spec(secretsmanager::GET_RANDOM_PASSWORD, "account", true, &[]),
+    // kms
+    spec(kms::CREATE_KEY, "key", false, TAG_REQ_KEYS),
+    spec(kms::CREATE_ALIAS, "alias", false, &[]),
+    spec(kms::UPDATE_ALIAS, "alias", false, &[]),
+    spec(kms::DELETE_ALIAS, "alias", false, &[]),
+    spec(kms::LIST_ALIASES, "account", true, &[]),
+    spec(kms::DESCRIBE_KEY, "key", true, &[]),
+    spec(kms::LIST_KEYS, "account", true, &[]),
+    spec(kms::ENCRYPT, "key", false, &[]),
+    spec(kms::DECRYPT, "key", true, &[]),
+    spec(kms::GENERATE_DATA_KEY, "key", false, &[]),
+    spec(kms::GENERATE_DATA_KEY_WITHOUT_PLAINTEXT, "key", false, &[]),
+    spec(kms::RE_ENCRYPT_FROM, "key", false, &[]),
+    spec(kms::RE_ENCRYPT_TO, "key", false, &[]),
+    spec(kms::SIGN, "key", false, &[]),
+    spec(kms::VERIFY, "key", true, &[]),
+    spec(kms::GET_PUBLIC_KEY, "key", true, &[]),
+    spec(kms::ENABLE_KEY_ROTATION, "key", false, &[]),
+    spec(kms::GET_KEY_ROTATION_STATUS, "key", true, &[]),
+    spec(kms::TAG_RESOURCE, "key", false, TAG_REQ_KEYS),
+    spec(kms::UNTAG_RESOURCE, "key", false, TAG_REQ_KEYS),
+    // pki & ssh
+    spec(pki::ISSUE_CERTIFICATE, "role", false, &[]),
+    spec(ssh::SIGN_KEY, "role", false, &[]),
 ];
 
 /// Look up a canonical [`ActionSpec`] case-insensitively by full `"service:Action"` name.

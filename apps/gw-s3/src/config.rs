@@ -34,6 +34,66 @@ const fn default_multipart_ttl_secs() -> u64 {
     3600
 }
 
+/// Optional `gamja-id` KMS endpoint & credentials for S3 `SSE-KMS` (`aws:kms`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsSettings {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub default_key_id: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<contracts::SecretString>,
+    #[serde(default)]
+    pub session_token: Option<contracts::SecretString>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl KmsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.endpoint.is_none()
+            && self.region.is_none()
+            && self.default_key_id.is_none()
+            && self.access_key_id.is_none()
+            && self.secret_access_key.is_none()
+            && self.session_token.is_none()
+            && !self.allow_insecure_http
+    }
+
+    pub fn apply_env<F: Fn(&str) -> Option<String>>(&mut self, env: &EnvReader<F>) -> Result<()> {
+        env.set_opt_str(gamja_env::KMS_ENDPOINT, &mut self.endpoint);
+        if self.endpoint.is_none() {
+            env.set_opt_str(gamja_env::ID_VAULT_URL, &mut self.endpoint);
+        }
+        env.set_opt_str("GAMJA_KMS_REGION", &mut self.region);
+        env.set_opt_str("GAMJA_KMS_DEFAULT_KEY_ID", &mut self.default_key_id);
+        env.set_opt_str("GAMJA_KMS_ACCESS_KEY_ID", &mut self.access_key_id);
+        let mut sk: Option<String> = None;
+        env.set_opt_str("GAMJA_KMS_SECRET_ACCESS_KEY", &mut sk);
+        if let Some(v) = sk {
+            self.secret_access_key = Some(contracts::SecretString::new(v));
+        }
+        let mut st: Option<String> = None;
+        env.set_opt_str("GAMJA_KMS_SESSION_TOKEN", &mut st);
+        if let Some(v) = st {
+            self.session_token = Some(contracts::SecretString::new(v));
+        }
+        let mut raw_bool: Option<String> = None;
+        env.set_opt_str(gamja_env::ALLOW_INSECURE_LOOPBACK, &mut raw_bool);
+        if let Some(v) = raw_bool
+            && let Some(b) = gamja_env::parse_bool(&v)
+        {
+            self.allow_insecure_http = b;
+        }
+        Ok(())
+    }
+}
+
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-s3`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +214,8 @@ pub struct S3GatewayConfig {
     pub access: S3AuthAccessConfig,
     #[serde(default)]
     pub authz: AuthzSettings,
+    #[serde(default, skip_serializing_if = "KmsSettings::is_empty")]
+    pub kms: KmsSettings,
     #[serde(flatten)]
     pub limits: S3TransferLimits,
     #[serde(default = "default_work_dir")]
@@ -170,6 +232,8 @@ struct S3GatewayConfigWire {
     access: S3AuthAccessConfig,
     #[serde(default)]
     authz: AuthzSettings,
+    #[serde(default)]
+    kms: KmsSettings,
     #[serde(flatten)]
     stream: TransferLimitsWire,
     #[serde(flatten)]
@@ -187,6 +251,7 @@ impl From<S3GatewayConfigWire> for S3GatewayConfig {
             runtime: w.runtime,
             access: w.access,
             authz: w.authz,
+            kms: w.kms,
             limits: w.limits.into_limits(w.stream),
             work_directory: w.work_directory,
         }
@@ -200,6 +265,7 @@ impl Default for S3GatewayConfig {
             runtime: RuntimeLimits::default(),
             access: S3AuthAccessConfig::default(),
             authz: AuthzSettings::default(),
+            kms: KmsSettings::default(),
             limits: S3TransferLimits::default(),
             work_directory: default_work_dir(),
         }
@@ -260,6 +326,7 @@ impl S3GatewayConfig {
             "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
             "invalid bucket dataset id",
         )?;
+        self.kms.apply_env(&env)?;
         Ok(())
     }
 

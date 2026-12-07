@@ -21,6 +21,7 @@
         "gwWebdav": { "$ref": "#/definitions/image" },
         "gwTable": { "$ref": "#/definitions/image" },
         "gwSqs": { "$ref": "#/definitions/image" },
+        "idVault": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
       }
     },
@@ -71,7 +72,8 @@
             "gwRegistry": { "type": "string" },
             "gwWebdav": { "type": "string" },
             "gwTable": { "type": "string" },
-            "gwSqs": { "type": "string" }
+            "gwSqs": { "type": "string" },
+            "idVault": { "type": "string" }
           }
         },
         "directTlsSecret": { "type": "string" }
@@ -445,6 +447,28 @@
         "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
         "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
         "autoscaling": { "$ref": "#/definitions/autoscaling" }
+      }
+    },
+    "idVault": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "issuer": { "type": "string", "maxLength": 2048 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "shamirThreshold": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "shamirShares": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "unsealKeySecret": { "$ref": "#/definitions/secretKeyRef" },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" }
       }
     },
     "secrets": {

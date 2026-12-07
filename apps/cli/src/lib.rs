@@ -31,6 +31,7 @@ mod remote;
 mod shield_cmd;
 mod storage;
 mod table_cmd;
+mod vault_cmd;
 
 use command_spec::{CommandDispatch, LocalCommand};
 use model::{Error, Result};
@@ -169,6 +170,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
             [url] => probe::run(text(url)?),
             _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
         },
+        CommandDispatch::Local(LocalCommand::Vault) => vault_cmd::run(rest, format),
         CommandDispatch::Remote(remote_cmd) => {
             remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
         }

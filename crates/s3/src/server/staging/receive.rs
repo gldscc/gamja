@@ -220,6 +220,25 @@ impl Gateway {
             .await
     }
 
+    /// Stage an encrypted-at-gateway PUT payload purely in memory before SSE-KMS sealing.
+    pub(crate) async fn receive_put_in_memory(
+        &self,
+        body: Option<StreamingBlob>,
+        headers: &http::HeaderMap,
+        declared: Option<i64>,
+        wire_digest: Option<[u8; 32]>,
+    ) -> S3Result<StagedBody> {
+        let expected_len = resolve_expected_len(declared, body.as_ref());
+        self.receive_body(
+            body,
+            headers,
+            PlannedBacking::InMemory,
+            expected_len,
+            wire_digest,
+        )
+        .await
+    }
+
     fn plan_from_service(
         &self,
         service: &std::sync::Arc<dyn ObjectService>,

@@ -1,0 +1,648 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::{
+    controller::PeerRole,
+    replication::{ReplicaGroupId, ReplicaId},
+};
+use gamja_agent::AgentNode;
+use gamja_controller::{
+    ControllerNode,
+    config::{
+        ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+        DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
+    },
+};
+use gamja_id::{
+    IdVaultNode, NodePhase,
+    config::{BootstrapSettings, IdVaultAppConfig, VaultStorageMode},
+};
+use model::{
+    Result,
+    fs::read_text,
+    time::{format_rfc3339_utc, now_secs},
+};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    path::Path,
+    time::{Duration, Instant},
+};
+use transport::{
+    bootstrap::write_pki_files_atomic,
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method},
+};
+
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port()
+}
+
+fn sign_and_write_leaf(
+    ca: &CaAuthority,
+    pki_dir: &Path,
+    serial: u64,
+    role: PeerRole,
+    node_id: &str,
+) -> Result<()> {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let dns = vec!["localhost".to_owned()];
+    let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let leaf = ca.sign_leaf(&LeafCertSpec {
+        serial,
+        role,
+        node_id,
+        dns_names: &dns,
+        ip_addrs: &ips,
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    })?;
+    write_pki_files_atomic(
+        pki_dir,
+        ca.cert_pem().as_bytes(),
+        leaf.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+    )
+}
+
+async fn http_call(
+    client: &HttpClient,
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>)> {
+    let mut req = HttpRequest::new(method, url.to_owned()).body(body);
+    for (k, v) in headers {
+        req = req
+            .header(k, v)
+            .map_err(|e| model::Error::backend_message(e.to_string()))?;
+    }
+    let resp = client
+        .send(req)
+        .await
+        .map_err(|e| model::Error::backend_message(e.to_string()))?;
+    Ok((resp.status.as_u16(), resp.body.to_vec()))
+}
+
+fn amz_date_now() -> String {
+    format_rfc3339_utc(now_secs())
+        .chars()
+        .filter(|c| *c != '-' && *c != ':')
+        .collect()
+}
+
+#[tokio::test]
+async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctrl_port = free_port();
+    let ctrl_addr: SocketAddr = format!("127.0.0.1:{ctrl_port}").parse().expect("addr");
+    let ctrl_seed = format!("https://127.0.0.1:{ctrl_port}");
+    let ctrl_state_dir = dir.path().join("ctrl-state");
+
+    let ctrl_cfg = ControllerConfig {
+        cluster_id: "blackout-cluster".to_owned(),
+        group_id: ReplicaGroupId([1u8; 16]),
+        replica_id: ReplicaId([1u8; 16]),
+        node_id: "ctrl-1".to_owned(),
+        bind: ctrl_addr,
+        advertise_addr: ctrl_seed.clone(),
+        metrics_bind: None,
+        state_dir: ctrl_state_dir.clone(),
+        peers: Vec::new(),
+        cert_dns_names: vec!["localhost".to_owned()],
+        cert_ip_addrs: vec!["127.0.0.1".to_owned()],
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+        failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+        failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+        allow_loopback_hooks: false,
+    };
+
+    // Pre-generate Root CA files WITHOUT starting controller or agent yet.
+    let _init = init_cluster(std::slice::from_ref(&ctrl_cfg))?;
+    let seed_json = read_text(&ctrl_cfg.ca_seed_path(), 1024 * 1024)?;
+    let root: Value = serde_json::from_str(&seed_json).expect("seed");
+    let root_key: Vec<u8> = serde_json::from_value(root["root_key_pkcs8_der"].clone()).expect("rk");
+    let ca = CaAuthority::from_parts(
+        root["cluster_id"].as_str().expect("cid").to_owned(),
+        root["root_cert_pem"].as_str().expect("cpem"),
+        &root_key,
+    )?;
+
+    let agent_pki = dir.path().join("agent-pki");
+    let id_pki = dir.path().join("id-pki");
+    sign_and_write_leaf(&ca, &agent_pki, 100, PeerRole::Agent, "agent-1")?;
+    sign_and_write_leaf(&ca, &id_pki, 101, PeerRole::IdVault, "id-vault-1")?;
+
+    let client = HttpClient::new(HttpClientConfig {
+        https_only: false,
+        ..HttpClientConfig::default()
+    })?;
+
+    // -----------------------------------------------------------------------
+    // Step 1: Start `gamja-id` FIRST (total control/agent blackout!)
+    // -----------------------------------------------------------------------
+    let id_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
+    let id_metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
+    let id_cfg = IdVaultAppConfig {
+        bind: id_bind,
+        metrics_bind: Some(id_metrics_bind),
+        issuer: format!("http://{id_bind}"),
+        region: "us-east-1".to_owned(),
+        data_dir: None,
+        auto_unseal_key: Some("11".repeat(32)),
+        auto_unseal_key_file: None,
+        shamir_threshold: 1,
+        shamir_shares: 1,
+        admin_token: Some("adm-blackout-tok".to_owned()),
+        allow_loopback_webhooks: true,
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![ctrl_seed.clone()],
+            pki_dir: Some(id_pki),
+            node_id: Some("id-vault-1".to_owned()),
+            ..BootstrapSettings::default()
+        }),
+        ..IdVaultAppConfig::default()
+    };
+    assert_eq!(id_cfg.storage_mode(), VaultStorageMode::Cluster);
+
+    let id_node = IdVaultNode::start(id_cfg).await?;
+    let id_base = format!("http://{}", id_node.http_addr());
+    let metrics_base = format!("http://{}", id_node.metrics_addr().expect("maddr"));
+
+    // Verify Bootstrapping probes: /livez == 200, /readyz == 503 on BOTH :8084 and :9090
+    assert_eq!(id_node.phase(), NodePhase::Bootstrapping);
+    let (live_st, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{id_base}/livez"),
+        &[],
+        vec![],
+    )
+    .await?;
+    let (ready_st, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{id_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    let (m_live_st, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/livez"),
+        &[],
+        vec![],
+    )
+    .await?;
+    let (m_ready_st, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(live_st, 200);
+    assert_eq!(ready_st, 503);
+    assert_eq!(m_live_st, 200);
+    assert_eq!(m_ready_st, 503);
+
+    // -----------------------------------------------------------------------
+    // Step 2: Start `gamja-controller` SECOND (no `gamja-agent` yet -> id-vault still 503!)
+    // -----------------------------------------------------------------------
+    let ctrl_node = ControllerNode::start(ctrl_cfg)?;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Agent is STILL down -> gamja-id MUST still wait with /readyz == 503
+    let (ready_mid, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{id_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(ready_mid, 503);
+
+    // -----------------------------------------------------------------------
+    // Step 3: Start `gamja-agent` THIRD (cluster converges -> id-vault Ready!)
+    // -----------------------------------------------------------------------
+    let agent_img = dir.path().join("agent-1.img");
+    drop(pool::Pool::create_image(
+        &agent_img,
+        64 << 20,
+        volume::Limits::default(),
+    )?);
+    let agent_toml = format!(
+        "node_id=\"agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\n\
+         heartbeat_interval_ms=100\nmax_blocking_workers=2\n\
+         drain_timeout_seconds=5\nbuckets_enabled=true\nshares_enabled=false\n\
+         [cluster]\ncontroller_seeds=[{:?}]\npki_dir={:?}\n\
+         [gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        agent_img.to_str().expect("p"),
+        ctrl_seed,
+        agent_pki.to_str().expect("p"),
+    );
+    let mut agent_cfg: gamja_agent::config::AgentConfig =
+        toml::from_str(&agent_toml).expect("acfg");
+    agent_cfg.network.metrics_bind = None;
+    let agent_node = AgentNode::start(agent_cfg)?;
+
+    // Wait for `gamja-id` to converge to Ready (/readyz == 200) via exponential backoff!
+    let dl = Instant::now() + Duration::from_secs(20);
+    let mut converged = false;
+    while Instant::now() < dl {
+        let (st, _) = http_call(
+            &client,
+            Method::GET,
+            &format!("{id_base}/readyz"),
+            &[],
+            vec![],
+        )
+        .await?;
+        if st == 200 {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        converged,
+        "gamja-id failed to converge to Ready; phase={:?}",
+        id_node.phase()
+    );
+    assert_eq!(id_node.phase(), NodePhase::Ready);
+    let (m_ready_final, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(m_ready_final, 200);
+
+    // -----------------------------------------------------------------------
+    // Step 4: Live TCP full-stack OIDC -> STS -> Secrets Manager -> KMS roundtrip!
+    // -----------------------------------------------------------------------
+    let (disc_st, disc_body) = http_call(
+        &client,
+        Method::GET,
+        &format!("{id_base}/.well-known/openid-configuration"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(disc_st, 200);
+    let disc: Value = serde_json::from_slice(&disc_body).expect("disc");
+    assert_eq!(disc["issuer"], id_base);
+
+    let adm_hdr = [
+        ("authorization", "Bearer adm-blackout-tok"),
+        ("content-type", "application/json"),
+    ];
+    let manifest = json!({
+        "namespaces": [],
+        "policies": [{
+            "namespace": "acme",
+            "name": "vault-rw",
+            "policy": {
+                "Version": "2012-10-17",
+                "Statement": [{ "Effect": "Allow", "Action": ["secretsmanager:*", "kms:*"], "Resource": "*" }]
+            }
+        }],
+        "roles": [{
+            "namespace": "acme",
+            "name": "AppRole",
+            "trust_policy": {
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": { "Federated": id_base },
+                    "Action": "sts:AssumeRoleWithWebIdentity"
+                }]
+            },
+            "attached_policies": ["vault-rw"],
+            "max_session_secs": 3600,
+            "enabled": true
+        }]
+    });
+    let (m_st, _) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/v1/sys/authz/manifest"),
+        &adm_hdr,
+        serde_json::to_vec(&manifest).expect("m"),
+    )
+    .await?;
+    assert_eq!(m_st, 200);
+
+    let (u_st, _) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/v1/idp/users"),
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "user_id": "svc-1",
+            "email": "svc1@acme.test",
+            "password": "Password!1234",
+            "email_verified": true
+        }))
+        .expect("u"),
+    )
+    .await?;
+    assert_eq!(u_st, 200);
+
+    let (c_st, _) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/v1/idp/clients"),
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "client_id": "app-cli",
+            "confidential": false,
+            "redirect_uris": ["http://localhost/cb"],
+            "allowed_scopes": ["openid"],
+            "enabled": true,
+            "created_at_ms": 1
+        }))
+        .expect("c"),
+    )
+    .await?;
+    assert_eq!(c_st, 200);
+
+    let verifier = "v-blackout-123456789012345678901234567890123456";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let (authz_st, authz_b) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/oauth2/authorize"),
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&json!({
+            "tenant": "acme",
+            "client_id": "app-cli",
+            "user_id": "svc-1",
+            "password": "Password!1234",
+            "redirect_uri": "http://localhost/cb",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256"
+        }))
+        .expect("az"),
+    )
+    .await?;
+    assert_eq!(authz_st, 200);
+    let code = serde_json::from_slice::<Value>(&authz_b).expect("j")["code"]
+        .as_str()
+        .expect("code")
+        .to_owned();
+
+    let (tok_st, tok_b) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/oauth2/token"),
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&json!({
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": "app-cli",
+            "redirect_uri": "http://localhost/cb",
+            "code_verifier": verifier
+        }))
+        .expect("tok"),
+    )
+    .await?;
+    assert_eq!(tok_st, 200);
+    let access_tok = serde_json::from_slice::<Value>(&tok_b).expect("j")["access_token"]
+        .as_str()
+        .expect("at")
+        .to_owned();
+
+    // STS AssumeRoleWithWebIdentity
+    let sts_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("Action", "AssumeRoleWithWebIdentity")
+        .append_pair("RoleArn", "arn:gamja:iam::acme:role/AppRole")
+        .append_pair("RoleSessionName", "blackout-sess")
+        .append_pair("WebIdentityToken", &access_tok)
+        .finish();
+    let (sts_st, sts_b) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/sts"),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        sts_form.into_bytes(),
+    )
+    .await?;
+    assert_eq!(sts_st, 200);
+    let el = xmltree::Element::parse(sts_b.as_slice()).expect("xml");
+    let creds = el
+        .get_child("AssumeRoleWithWebIdentityResult")
+        .and_then(|r| r.get_child("Credentials"))
+        .expect("creds");
+    let ak = creds
+        .get_child("AccessKeyId")
+        .and_then(|e| e.get_text())
+        .expect("ak")
+        .into_owned();
+    let sk = creds
+        .get_child("SecretAccessKey")
+        .and_then(|e| e.get_text())
+        .expect("sk")
+        .into_owned();
+    let st = creds
+        .get_child("SessionToken")
+        .and_then(|e| e.get_text())
+        .expect("st")
+        .into_owned();
+
+    // KMS CreateKey + Encrypt + Decrypt over TCP SigV4
+    let date = amz_date_now();
+    let host_val = id_bind.to_string();
+    let kms_body = serde_json::to_vec(&json!({ "KeySpec": "SYMMETRIC_DEFAULT" })).expect("kb");
+    let kms_auth = sign_v4(
+        SigV4Credentials {
+            access_key: &ak,
+            secret_key: &sk,
+            region: "us-east-1",
+            service: "kms",
+        },
+        "POST",
+        "/",
+        "",
+        &[
+            ("host", &host_val),
+            ("x-amz-date", &date),
+            ("x-amz-target", "TrentService.CreateKey"),
+            ("x-amz-security-token", &st),
+        ],
+        &date,
+        &sha256_hex(&kms_body),
+    );
+    let (kst, kb) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/"),
+        &[
+            ("host", &host_val),
+            ("x-amz-date", &date),
+            ("x-amz-target", "TrentService.CreateKey"),
+            ("x-amz-security-token", &st),
+            ("authorization", &kms_auth),
+            ("content-type", "application/x-amz-json-1.1"),
+        ],
+        kms_body,
+    )
+    .await?;
+    assert_eq!(kst, 200);
+    let kms_kid = serde_json::from_slice::<Value>(&kb).expect("kj")["KeyMetadata"]["KeyId"]
+        .as_str()
+        .expect("kid")
+        .to_owned();
+
+    // Secrets Manager CreateSecret
+    let sm_body = serde_json::to_vec(&json!({
+        "Name": "prod/db",
+        "SecretString": "blackout-verified-secret",
+        "KmsKeyId": kms_kid
+    }))
+    .expect("sb");
+    let sm_auth = sign_v4(
+        SigV4Credentials {
+            access_key: &ak,
+            secret_key: &sk,
+            region: "us-east-1",
+            service: "secretsmanager",
+        },
+        "POST",
+        "/",
+        "",
+        &[
+            ("host", &host_val),
+            ("x-amz-date", &date),
+            ("x-amz-target", "secretsmanager.CreateSecret"),
+            ("x-amz-security-token", &st),
+        ],
+        &date,
+        &sha256_hex(&sm_body),
+    );
+    let (sm_st, _) = http_call(
+        &client,
+        Method::POST,
+        &format!("{id_base}/"),
+        &[
+            ("host", &host_val),
+            ("x-amz-date", &date),
+            ("x-amz-target", "secretsmanager.CreateSecret"),
+            ("x-amz-security-token", &st),
+            ("authorization", &sm_auth),
+            ("content-type", "application/x-amz-json-1.1"),
+        ],
+        sm_body,
+    )
+    .await?;
+    assert_eq!(sm_st, 200);
+
+    // Verify audit chain endpoint
+    let (aud_st, aud_b) = http_call(
+        &client,
+        Method::GET,
+        &format!("{id_base}/v1/sys/audit/verify"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(aud_st, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&aud_b).expect("aj")["valid"],
+        true
+    );
+
+    id_node.shutdown().await?;
+    agent_node.shutdown()?;
+    ctrl_node.shutdown()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_shamir_init_and_unseal_flow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
+    let cfg = IdVaultAppConfig {
+        bind,
+        metrics_bind: None,
+        issuer: format!("http://{bind}"),
+        region: "us-east-1".to_owned(),
+        data_dir: Some(dir.path().join("vault-data")),
+        auto_unseal_key: None,
+        auto_unseal_key_file: None,
+        shamir_threshold: 2,
+        shamir_shares: 3,
+        admin_token: None,
+        allow_loopback_webhooks: true,
+        bootstrap: None,
+        ..IdVaultAppConfig::default()
+    };
+    let node = IdVaultNode::start(cfg).await?;
+    assert_eq!(node.phase(), NodePhase::Sealed);
+
+    let client = HttpClient::new(HttpClientConfig {
+        https_only: false,
+        ..HttpClientConfig::default()
+    })?;
+    let base = format!("http://{}", node.http_addr());
+    let (rst, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
+    assert_eq!(rst, 503);
+
+    let (ist, ib) = http_call(
+        &client,
+        Method::POST,
+        &format!("{base}/v1/sys/init"),
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&json!({ "secret_threshold": 2, "secret_shares": 3 })).expect("i"),
+    )
+    .await?;
+    assert_eq!(ist, 200);
+    let init_json: Value = serde_json::from_slice(&ib).expect("ij");
+    let keys = init_json["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 3);
+
+    // Seal, then unseal with 2 of 3 shares
+    let _ = http_call(
+        &client,
+        Method::POST,
+        &format!("{base}/v1/sys/seal"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(node.phase(), NodePhase::Sealed);
+    for key in [keys[0].as_str().expect("k0"), keys[2].as_str().expect("k2")] {
+        let _ = http_call(
+            &client,
+            Method::POST,
+            &format!("{base}/v1/sys/unseal"),
+            &[("content-type", "application/json")],
+            serde_json::to_vec(&json!({ "key": key })).expect("u"),
+        )
+        .await?;
+    }
+    assert_eq!(node.phase(), NodePhase::Ready);
+    let (rst2, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
+    assert_eq!(rst2, 200);
+    node.shutdown().await?;
+    Ok(())
+}

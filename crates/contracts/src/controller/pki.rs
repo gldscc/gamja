@@ -108,6 +108,47 @@ pub struct EnrollReply {
     pub expires_at_ms: u64,
 }
 
+/// Zero-touch Kubernetes ServiceAccount enrollment request (`POST /v1/ctrl/enroll-k8s`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollK8sRequest {
+    pub jwt: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub dns_names: Vec<String>,
+    #[serde(default)]
+    pub ip_addrs: Vec<String>,
+    pub pubkey_sec1: Vec<u8>,
+    pub pop_signature: Vec<u8>,
+}
+
+impl fmt::Debug for EnrollK8sRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollK8sRequest")
+            .field("jwt", &REDACTED)
+            .field("node_id", &self.node_id)
+            .field("dns_names", &self.dns_names)
+            .field("ip_addrs", &self.ip_addrs)
+            .field("pubkey_sec1", &self.pubkey_sec1)
+            .field("pop_signature", &self.pop_signature)
+            .finish()
+    }
+}
+
+impl EnrollK8sRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.jwt.trim().is_empty() || self.jwt.len() > 16 * 1024 {
+            return Err(Error::InvalidArgument(
+                "Kubernetes ServiceAccount JWT length out of bounds".into(),
+            ));
+        }
+        validate_node_id(&self.node_id)?;
+        validate_sans(&self.dns_names, &self.ip_addrs)?;
+        validate_pubkey_and_pop(&self.pubkey_sec1, &self.pop_signature)?;
+        Ok(())
+    }
+}
+
 /// Live mTLS certificate renewal request (`POST /v1/ctrl/renew`).
 ///
 /// The controller binds renewal strictly to the caller's already-authenticated mTLS

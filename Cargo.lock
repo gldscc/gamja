@@ -912,6 +912,7 @@ dependencies = [
  "toml",
  "transport",
  "volume",
+ "zeroize",
  "zstd",
 ]
 
@@ -1020,6 +1021,7 @@ dependencies = [
  "gateway-kit",
  "getrandom 0.4.3",
  "hooks",
+ "jsonwebtoken",
  "kv",
  "model",
  "parking_lot 0.13.0",
@@ -1122,6 +1124,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "auth",
+ "base64 0.22.1",
  "bytes",
  "contracts",
  "gateway-kit",
@@ -1216,6 +1219,41 @@ dependencies = [
  "transport",
  "url",
  "webdav",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-id"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "gamja-agent",
+ "gamja-controller",
+ "gateway-kit",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "id-vault",
+ "model",
+ "parking_lot 0.13.0",
+ "pki",
+ "pool",
+ "serde",
+ "serde_json",
+ "sha2",
+ "streaming",
+ "table",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
+ "volume",
+ "xmltree",
  "zeroize",
 ]
 
@@ -1602,6 +1640,47 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
+]
+
+[[package]]
+name = "id-vault"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "auth",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "constant_time_eq 0.6.2",
+ "contracts",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jsonwebtoken",
+ "model",
+ "parking_lot 0.13.0",
+ "pem-rfc7468",
+ "pki",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "table",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "transport",
+ "url",
+ "volume",
+ "webpki-roots",
+ "xmltree",
+ "zeroize",
 ]
 
 [[package]]
@@ -2833,6 +2912,7 @@ dependencies = [
  "objects",
  "parking_lot 0.13.0",
  "pool",
+ "ring",
  "s3s",
  "serde",
  "serde_json",
@@ -2842,6 +2922,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "volume",
+ "zeroize",
 ]
 
 [[package]]

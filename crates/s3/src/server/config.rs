@@ -25,6 +25,7 @@ pub struct S3SecurityConfig {
     pub authorizer: Option<Arc<auth::authz::Authorizer>>,
     pub notification_store: Option<Arc<dyn crate::notification::NotificationConfigStore>>,
     pub notification_sink: Option<Arc<dyn crate::notification::SqsEventDispatcher>>,
+    pub sse_kms: Option<Arc<dyn crate::SseKmsPort>>,
     pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     pub trusted_proxy_cidrs: Vec<String>,
 }

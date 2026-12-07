@@ -23,8 +23,8 @@ pub use consensus::{
     ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, VoteReply, VoteRequest,
 };
 pub use pki::{
-    EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, RenewReply,
-    RenewRequest, RevokeJoinTokenRequest,
+    EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
+    RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
 pub use topology::{
     AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot,
