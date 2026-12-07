@@ -133,6 +133,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             modified: 1_700_000_000,
+            sse_kms: None,
             version: S3_METADATA_VERSION,
         }
     }

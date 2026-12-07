@@ -425,7 +425,12 @@ def main():
         "table": {"enabled": True},
         "sqs": {"enabled": True},
         "rdb": {"enabled": True},
-        "idVault": {"enabled": True, "externalEgressCIDRs": ["198.51.100.0/24"]},
+        "idVault": {
+            "enabled": True,
+            "replicaCount": 2,
+            "unsealKeySecret": {"name": "gamja-id-unseal", "key": "unseal-key"},
+            "externalEgressCIDRs": ["198.51.100.0/24"],
+        },
         "ingress": {
             "enabled": True,
             "className": "nginx",
@@ -581,6 +586,7 @@ def main():
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "manifestMemoryBytes": 8388608, "maxManifestBytes": 4194304}},
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxPatchBytes": 10737418240}},
         {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxSpoolBytes": 1024}},
+        {"idVault": {"enabled": True, "replicaCount": 2}},
     ]
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:

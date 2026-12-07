@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{Error, Result, hex};
+use std::collections::BTreeMap;
 
 const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -200,6 +201,82 @@ pub fn percent_decode_form_utf8(raw: &str) -> Result<String> {
     percent_decode_utf8_with(raw, true, None, &[])
 }
 
+fn decode_urlencoded_component(raw: &[u8]) -> String {
+    let Ok(decoded) = percent_decode_inner::<std::convert::Infallible>(
+        raw,
+        true,
+        None,
+        |_| Ok(()),
+        |out| {
+            out.push(b'%');
+            Ok(())
+        },
+        || unreachable!("unbounded decode never exceeds limit"),
+    );
+    match String::from_utf8(decoded) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+/// Iterates decoded `(key, value)` pairs from an `application/x-www-form-urlencoded` query or body
+/// (`&`-delimited, `+` decoded as space, `%XX` decoded lossily into UTF-8).
+pub fn parse_urlencoded_pairs(bytes: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
+    bytes
+        .split(|&b| b == b'&')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let (raw_k, raw_v) = match segment.iter().position(|&b| b == b'=') {
+                Some(idx) => (&segment[..idx], &segment[idx + 1..]),
+                None => (segment, &[][..]),
+            };
+            (
+                decode_urlencoded_component(raw_k),
+                decode_urlencoded_component(raw_v),
+            )
+        })
+}
+
+/// Parses at most `max_pairs` `application/x-www-form-urlencoded` pairs into a [`BTreeMap`]
+/// (last-wins on duplicate keys; bounded in both memory and scanned pairs).
+pub fn parse_urlencoded_map(bytes: &[u8], max_pairs: usize) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in parse_urlencoded_pairs(bytes).take(max_pairs) {
+        map.insert(k, v);
+    }
+    map
+}
+
+/// Strictly parses `application/x-www-form-urlencoded` pairs into a [`BTreeMap`], failing closed
+/// on duplicate keys, pair counts exceeding `max_pairs`, or keys exceeding `max_key_bytes`.
+pub fn parse_urlencoded_map_strict(
+    bytes: &[u8],
+    max_pairs: usize,
+    max_key_bytes: Option<usize>,
+) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for (k, v) in parse_urlencoded_pairs(bytes) {
+        if map.len() >= max_pairs {
+            return Err(Error::InvalidArgument(
+                "urlencoded parameter count exceeds limit".into(),
+            ));
+        }
+        if let Some(limit) = max_key_bytes
+            && k.len() > limit
+        {
+            return Err(Error::InvalidArgument(
+                "urlencoded parameter key exceeds length limit".into(),
+            ));
+        }
+        if map.insert(k, v).is_some() {
+            return Err(Error::InvalidArgument(
+                "duplicate urlencoded parameter".into(),
+            ));
+        }
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +363,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_urlencoded_map_and_strict_bounds() {
+        let map = parse_urlencoded_map(b"&a=hello+world&b=x%3Dy=z&&flag&a=override&", 8);
+        assert_eq!(map.get("a").map(String::as_str), Some("override"));
+        assert_eq!(map.get("b").map(String::as_str), Some("x=y=z"));
+        assert_eq!(map.get("flag").map(String::as_str), Some(""));
+
+        let capped = parse_urlencoded_map(b"k1=1&k2=2&k3=3", 2);
+        assert_eq!(capped.len(), 2);
+        assert!(!capped.contains_key("k3"));
+
+        let strict = parse_urlencoded_map_strict(b"a=1&b=two+2", 4, Some(8)).unwrap();
+        assert_eq!(strict.get("b").map(String::as_str), Some("two 2"));
+        assert!(parse_urlencoded_map_strict(b"a=1&a=2", 4, None).is_err());
+        assert!(parse_urlencoded_map_strict(b"a=1&b=2&c=3", 2, None).is_err());
+        assert!(parse_urlencoded_map_strict(b"longkey=1", 4, Some(4)).is_err());
     }
 }

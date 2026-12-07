@@ -31,7 +31,10 @@ pub(crate) async fn get(
             condition,
         })
         .await?;
-    let sse = crate::kms::strip_and_extract_sse_meta(&mut prepared.meta.metadata)?;
+    let sse = prepared.meta.sse_kms.take();
+    if let Some(ref s) = sse {
+        crate::kms::validate_stored_sse_kms(s)?;
+    }
     let meta = prepared.meta;
     let etag = ETag::Strong(meta.etag);
     let (full, range, body, sse_alg_out, sse_kid_out) = if let Some(sse) = sse {
@@ -72,7 +75,7 @@ pub(crate) async fn get(
             Some(ServerSideEncryption::from_static(
                 crate::kms::SSE_ALGORITHM_KMS,
             )),
-            Some(sse.kms_key_id),
+            Some(sse.key_id),
         )
     } else {
         let full = prepared.full_size;
@@ -158,14 +161,17 @@ pub(crate) async fn head(
     )?;
     let (object, mut meta) = gateway.head_with_meta(dataset, req.input.key).await?;
     condition.evaluate_read(&meta.etag)?;
-    let sse = crate::kms::strip_and_extract_sse_meta(&mut meta.metadata)?;
+    let sse = meta.sse_kms.take();
+    if let Some(ref s) = sse {
+        crate::kms::validate_stored_sse_kms(s)?;
+    }
     let content_length = sse
         .as_ref()
-        .map_or(object.size as i64, |s| s.plain_len as i64);
+        .map_or(object.size as i64, |s| s.plaintext_len as i64);
     let sse_alg_out = sse
         .as_ref()
         .map(|_| ServerSideEncryption::from_static(crate::kms::SSE_ALGORITHM_KMS));
-    let sse_kid_out = sse.map(|s| s.kms_key_id);
+    let sse_kid_out = sse.map(|s| s.key_id);
     let etag = ETag::Strong(meta.etag);
     let response = S3Response::new(HeadObjectOutput {
         content_length: Some(content_length),

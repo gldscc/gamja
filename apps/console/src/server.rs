@@ -14,7 +14,7 @@ use crate::{
     router::{ConsoleHttpServer, RouterConfig, start_router},
     uploads::RemoteUploads,
     user_ops::{UserEndpointsResponse, UserOpsService},
-    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_storage::{RemoteBucketStorage, RemoteFileShareStorage, new_file_share_storage},
 };
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
@@ -180,7 +180,7 @@ fn build_storage_backends(
     let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
         Arc::new(pool_for_files.pooled_files(Some(dataset)))
     });
-    let file_share_storage = Arc::new(RemoteFileShareStorage::new(
+    let file_share_storage = Arc::new(new_file_share_storage(
         Arc::clone(&catalog) as _,
         files_factory,
         config.nfs_public_host.clone(),

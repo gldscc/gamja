@@ -22,10 +22,9 @@ pub(crate) async fn put(
         return Err(s3s::s3_error!(NotImplemented));
     }
     let wire_digest = signed_body_digest(gateway, &req);
-    let mut metadata: BTreeMap<String, String> =
+    let metadata: BTreeMap<String, String> =
         req.input.metadata.unwrap_or_default().into_iter().collect();
     validate_metadata(&metadata)?;
-    crate::kms::reject_reserved_sse_metadata(&metadata)?;
     let sse_spec = crate::kms::parse_sse_kms_headers(&req.headers)?;
     if sse_spec.is_some() && gateway.state.config.security.sse_kms.is_none() {
         return Err(s3s::s3_error!(NotImplemented, "SSE-KMS is not configured"));
@@ -86,6 +85,7 @@ pub(crate) async fn put(
     }
     let mut sse_alg_out = None;
     let mut sse_kid_out = None;
+    let mut sse_kms_meta = None;
     if let Some(spec) = &sse_spec {
         let kms = gateway
             .state
@@ -97,20 +97,20 @@ pub(crate) async fn put(
         let quota = staged.quota();
         let plaintext = staged.take_in_memory().unwrap_or_default();
         drop(staged);
-        let (ciphertext, resolved_kid) = crate::kms::encrypt_sse_kms_payload(
+        let (ciphertext, sse_meta) = crate::kms::encrypt_sse_kms_payload(
             kms.as_ref(),
             &req.input.bucket,
             &req.input.key,
             spec,
             plaintext,
-            &mut metadata,
         )
         .await?;
         staged = crate::server::StagedBody::from_in_memory(quota, ciphertext)?;
         sse_alg_out = Some(ServerSideEncryption::from_static(
             crate::kms::SSE_ALGORITHM_KMS,
         ));
-        sse_kid_out = Some(resolved_kid);
+        sse_kid_out = Some(sse_meta.key_id.clone());
+        sse_kms_meta = Some(sse_meta);
     }
     gateway
         .put_staged(
@@ -127,6 +127,7 @@ pub(crate) async fn put(
                 content_encoding,
                 metadata,
                 modified: now(),
+                sse_kms: sse_kms_meta,
                 checksums,
             },
             expected,

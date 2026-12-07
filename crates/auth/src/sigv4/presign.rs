@@ -391,9 +391,9 @@ pub(super) fn parse_and_validate_presigned_at(
     let mut signature_hex: Option<String> = None;
     let mut unsigned_query_pairs: Vec<(String, String)> = Vec::new();
 
-    for (k, v) in url::form_urlencoded::parse(request.query.as_bytes()) {
-        let key = k.as_ref();
-        let val = v.as_ref();
+    for (k, v) in model::encoding::parse_urlencoded_pairs(request.query.as_bytes()) {
+        let key = k.as_str();
+        let val = v.as_str();
         match key {
             "X-Amz-Algorithm" => algorithm = Some(val.to_owned()),
             "X-Amz-Credential" => credential = Some(val.to_owned()),

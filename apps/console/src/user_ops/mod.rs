@@ -217,7 +217,7 @@ pub(crate) mod tests {
                 cat.clone() as _,
                 Arc::new(pool.pooled_objects(None, Some("user")).unwrap()),
             )),
-            file_share_storage: Arc::new(RemoteFileShareStorage::new(
+            file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
                 cat as _,
                 Arc::new(move |ds| Arc::new(p2.pooled_files(Some(ds)))),
                 "127.0.0.1".into(),

@@ -32,6 +32,7 @@ pub enum PlatformService {
     Sqs,
     Rdb,
     Csi,
+    Console,
     System,
 }
 
@@ -51,6 +52,7 @@ impl PlatformService {
         Self::Sqs,
         Self::Rdb,
         Self::Csi,
+        Self::Console,
         Self::System,
     ];
 
@@ -71,6 +73,7 @@ impl PlatformService {
             Self::Sqs => "sqs",
             Self::Rdb => "rdb",
             Self::Csi => "csi",
+            Self::Console => "console",
             Self::System => "system",
         }
     }
@@ -91,6 +94,7 @@ impl PlatformService {
             "sqs" => Ok(Self::Sqs),
             "rdb" => Ok(Self::Rdb),
             "csi" => Ok(Self::Csi),
+            "console" => Ok(Self::Console),
             "system" => Ok(Self::System),
             _ => Err(Error::InvalidArgument(
                 format!("unknown platform service '{raw}'").into(),
@@ -116,6 +120,7 @@ impl PlatformService {
             Self::Rdb => 11,
             Self::System => 12,
             Self::Csi => 13,
+            Self::Console => 14,
         }
     }
 
@@ -136,6 +141,7 @@ impl PlatformService {
             11 => Ok(Self::Rdb),
             12 => Ok(Self::System),
             13 => Ok(Self::Csi),
+            14 => Ok(Self::Console),
             _ => Err(Error::corruption("unknown platform service wire tag")),
         }
     }

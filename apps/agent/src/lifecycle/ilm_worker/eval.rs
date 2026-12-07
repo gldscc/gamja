@@ -32,7 +32,7 @@ impl AgentIlmRuntime {
 
         let policies = self.policies.load();
         if policies.is_empty() {
-            self.cursors.lock().clear();
+            self.cursors.clear();
             self.counters.record_tick(now_ms, &report);
             return Ok(report);
         }
@@ -87,7 +87,7 @@ impl AgentIlmRuntime {
         }
 
         if !stopped {
-            self.cursors.lock().retain(|k, _| active_keys.contains(k));
+            self.cursors.retain(|k, _| active_keys.contains(k));
         }
 
         self.counters.record_tick(now_ms, &report);
@@ -104,7 +104,7 @@ impl AgentIlmRuntime {
         report: &mut IlmTickReport,
     ) -> Result<bool> {
         let cursor_key = (policy.policy_id.clone(), target.dataset_id.0);
-        let mut after = self.cursors.lock().get(&cursor_key).cloned().flatten();
+        let mut after = self.cursors.get(&cursor_key).flatten();
 
         let mut listed = Vec::with_capacity(self.batch_size.min(contracts::MAX_OBJECT_BATCH));
         while listed.len() < self.batch_size {
@@ -124,7 +124,7 @@ impl AgentIlmRuntime {
                 break;
             }
         }
-        self.cursors.lock().insert(cursor_key, after);
+        self.cursors.insert(cursor_key, after);
 
         let mut versions: BTreeMap<String, ObjectVersion> = BTreeMap::new();
         let mut candidates: Vec<IlmObject> = Vec::with_capacity(listed.len());
@@ -306,20 +306,33 @@ mod tests {
         let now_ms = 1_700_000_000_000;
         runtime.tick_at(now_ms, None)?;
 
-        {
-            let cursors = runtime.cursors.lock();
-            assert_eq!(cursors.len(), 3);
-            assert!(cursors.contains_key(&("p-all".into(), keep.dataset)));
-            assert!(cursors.contains_key(&("p-all".into(), ephemeral.dataset)));
-            assert!(cursors.contains_key(&("p-temp".into(), ephemeral.dataset)));
-            assert!(
-                cursors
-                    .get(&("p-all".into(), keep.dataset))
-                    .and_then(|c| c.as_ref())
-                    .is_some(),
-                "active bucket should retain a pagination cursor after first partial batch"
-            );
-        }
+        assert_eq!(runtime.cursors.len(), 3);
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-all".into(), keep.dataset))
+                .is_some()
+        );
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-all".into(), ephemeral.dataset))
+                .is_some()
+        );
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-temp".into(), ephemeral.dataset))
+                .is_some()
+        );
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-all".into(), keep.dataset))
+                .flatten()
+                .is_some(),
+            "active bucket should retain a pagination cursor after first partial batch"
+        );
 
         // Remove all objects from `ephemeral` and delete the bucket; also inject a stale entry
         // directly to confirm `tick_at` prunes keys not covered by active policies/datasets.
@@ -333,7 +346,6 @@ mod tests {
         catalog.delete(Kind::Bucket, "ephemeral", ephemeral.revision)?;
         runtime
             .cursors
-            .lock()
             .insert(("ghost-policy".into(), 9999), Some("stale".into()));
 
         // Keep wildcard `p-all` active (only `keep` remains in catalog) and drop `p-temp`.
@@ -341,29 +353,30 @@ mod tests {
         // Re-inject a stale cursor for a deleted policy to verify `tick_at` itself prunes it too.
         runtime
             .cursors
-            .lock()
             .insert(("deleted-policy".into(), 8888), Some("stale".into()));
 
         runtime.tick_at(now_ms, None)?;
 
-        {
-            let cursors = runtime.cursors.lock();
-            assert_eq!(
-                cursors.len(),
-                1,
-                "stale policy and deleted bucket cursors must be pruned: {cursors:?}"
-            );
-            assert!(cursors.contains_key(&("p-all".into(), keep.dataset)));
-        }
+        assert_eq!(
+            runtime.cursors.len(),
+            1,
+            "stale policy and deleted bucket cursors must be pruned"
+        );
+        assert!(
+            runtime
+                .cursors
+                .get(&("p-all".into(), keep.dataset))
+                .is_some()
+        );
 
         // When no policies remain active, the next tick clears all cursors.
         runtime.sync_policies(&[])?;
         runtime
             .cursors
-            .lock()
             .insert(("orphan".into(), keep.dataset), Some("stale".into()));
         runtime.tick_at(now_ms, None)?;
-        assert!(runtime.cursors.lock().is_empty());
+        assert!(runtime.cursors.is_empty());
+        assert!(runtime.cursors.capacity() >= super::super::MAX_ILM_CURSORS);
 
         Ok(())
     }

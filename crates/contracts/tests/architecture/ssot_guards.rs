@@ -4701,3 +4701,149 @@ fn wave13a_rdb_mvcc_auth_guards() {
         1
     );
 }
+
+const WAVE13B_PURGED_PATHS: &[&str] = &["crates/auth/src/user/remote_files/delegate.rs"];
+const WAVE13B_GLOBAL_FORBIDDEN_TOKENS: &[&str] = &["\"__cu_", "\"__gamja_sse_", "delegate_remote_"];
+const WAVE13B_SYSTEM_TENANT_SSOT_REL: &str = "crates/id-vault/src/tables.rs";
+const WAVE13B_FORM_PARSE_GUARDED_PREFIXES: &[&str] = &[
+    "apps/console/src/",
+    "crates/id-vault/src/",
+    "apps/gw-sqs/src/",
+    "crates/auth/src/",
+    "crates/registry/src/",
+];
+
+fn scan_wave13b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let prod_lines = extract_production_lines(content);
+    let prod_cleaned = strip_rust_comments(&prod_lines);
+
+    for (line_no, code) in &cleaned {
+        for token in WAVE13B_GLOBAL_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 13B purged token `{token}`"
+                ));
+            }
+        }
+        if rel.starts_with("crates/s3/") && code.contains("\"__gamja_") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `\"__gamja_` metadata smuggling inside `crates/s3` (use typed `contracts::object_meta::ObjectMeta` fields)"
+            ));
+        }
+        if rel.starts_with("crates/id-vault/src/") && rel != WAVE13B_SYSTEM_TENANT_SSOT_REL {
+            if code.contains("const SYSTEM_TENANT") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `const SYSTEM_TENANT` in `crates/id-vault` (import `crate::tables::SYSTEM_TENANT`)"
+                ));
+            }
+            if code.contains("\"__system__\"") {
+                violations.push(format!(
+                    "{rel}:{line_no}: hardcoded `\"__system__\"` literal in `crates/id-vault` (use `crate::tables::SYSTEM_TENANT`)"
+                ));
+            }
+        }
+        if rel.starts_with("apps/autopilot/src/") && code.contains("card_windows") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden volatile `card_windows` map in `apps/autopilot` (evaluate cooldown strictly from persisted `card.created_at_ms`)"
+            ));
+        }
+    }
+
+    if WAVE13B_FORM_PARSE_GUARDED_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix))
+    {
+        for (line_no, code) in &prod_cleaned {
+            if code.contains("url::form_urlencoded::parse") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `url::form_urlencoded::parse` (use `model::encoding::parse_urlencoded_map` / `parse_urlencoded_map_strict`)"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn wave13b_smuggling_vault_http_guards() {
+    let root = workspace_root();
+    for removed in WAVE13B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 13B wrapper macro path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13b_rust_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13B key-smuggling / vault / HTTP SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all Wave 13B violations, ignores comments, and allows SSOT owners.
+    let bad_s3 = r#"
+        // "__cu_table_owner" "__gamja_sse_alg" "__gamja_internal" delegate_remote_files_storage!
+        fn bad() {
+            let _ = "__cu_table_owner";
+            let _ = "__gamja_sse_alg";
+            let _ = "__gamja_extra";
+            delegate_remote_files_storage!(Foo => bar);
+        }
+    "#;
+    assert_eq!(
+        scan_wave13b_rust_source("crates/s3/src/bad.rs", bad_s3).len(),
+        5
+    );
+    let bad_vault = r#"
+        const SYSTEM_TENANT: &str = "__system__";
+        fn bad(b: &[u8]) { let _ = url::form_urlencoded::parse(b); }
+    "#;
+    assert_eq!(
+        scan_wave13b_rust_source("crates/id-vault/src/bad.rs", bad_vault).len(),
+        3
+    );
+    assert_eq!(
+        scan_wave13b_rust_source(
+            WAVE13B_SYSTEM_TENANT_SSOT_REL,
+            "pub(crate) const SYSTEM_TENANT: &str = \"__system__\";"
+        )
+        .len(),
+        0
+    );
+    assert_eq!(
+        scan_wave13b_rust_source(
+            "apps/autopilot/src/service.rs",
+            "struct S { card_windows: usize }"
+        )
+        .len(),
+        1
+    );
+}

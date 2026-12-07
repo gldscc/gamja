@@ -14,11 +14,10 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::IlmPolicy};
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, ObjectVersion, Result, time::now_ms};
-use parking_lot::Mutex;
+use model::{DatasetId, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
 use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,6 +25,9 @@ use std::{
     time::Duration,
 };
 use transport::ControllerClient;
+
+/// Upper bound on tracked `(policy_id, dataset_id)` pagination cursors in [`AgentIlmRuntime`].
+pub(super) const MAX_ILM_CURSORS: usize = 4096;
 
 /// Internal KV prefix (under `OPS_KEY_PREFIX = b"\x82ops/"`) recording objects transitioned to
 /// cold storage class: `\x82ops/ilm/cold/<dataset_u64_be>/<key>` -> `[version:32][ts_ms:8]`.
@@ -130,7 +132,7 @@ pub struct AgentIlmRuntime {
     pub(super) objects: Arc<dyn ObjectService>,
     pub(super) batch_size: usize,
     pub(super) policies: ArcSwap<Vec<IlmPolicy>>,
-    pub(super) cursors: Mutex<BTreeMap<(String, u64), Option<String>>>,
+    pub(super) cursors: ShardedCache<(String, u64), Option<String>>,
     pub(super) counters: IlmCounters,
 }
 
@@ -149,7 +151,7 @@ impl AgentIlmRuntime {
             objects,
             batch_size: batch_size.clamp(1, 4096),
             policies: ArcSwap::from_pointee(Vec::new()),
-            cursors: Mutex::new(BTreeMap::new()),
+            cursors: ShardedCache::new(MAX_ILM_CURSORS),
             counters: IlmCounters::default(),
         }
     }
@@ -177,7 +179,6 @@ impl AgentIlmRuntime {
         }
         let active_ids: BTreeSet<&str> = policies.iter().map(|p| p.policy_id.as_str()).collect();
         self.cursors
-            .lock()
             .retain(|(pid, _), _| active_ids.contains(pid.as_str()));
         self.policies.store(Arc::new(policies.to_vec()));
         self.counters

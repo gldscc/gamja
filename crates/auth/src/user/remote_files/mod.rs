@@ -7,7 +7,6 @@
 
 pub mod cache;
 mod collection;
-mod delegate;
 pub mod io;
 pub mod policy;
 mod properties;
@@ -15,8 +14,6 @@ mod properties;
 mod tests;
 
 pub use cache::{ContainerListCache, SHARE_CACHE_TTL};
-#[doc(hidden)]
-pub use model::Result as StorageResult;
 pub use policy::{DefaultFilesPolicy, RemoteFilesPolicy};
 
 use crate::user::storage::{

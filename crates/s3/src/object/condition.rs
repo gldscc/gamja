@@ -105,6 +105,7 @@ mod tests {
             content_encoding: None,
             metadata: Default::default(),
             modified: 100,
+            sse_kms: None,
             checksums: Default::default(),
         };
         let info = ObjectInfo::from_blob(

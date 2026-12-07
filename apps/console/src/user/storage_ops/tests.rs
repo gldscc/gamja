@@ -5,7 +5,7 @@ use crate::{
     router::user::UserHttpAuth,
     shared::tests::test_tables,
     user_ops::{UserApiError, UserEndpointsResponse, UserOpsParams, UserOpsService},
-    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_storage::RemoteBucketStorage,
 };
 use auth::Authority;
 use contracts::{
@@ -243,7 +243,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
             .unwrap(),
         ),
         bucket_storage: Arc::new(RemoteBucketStorage::new(Arc::clone(&dir), objects.clone())),
-        file_share_storage: Arc::new(RemoteFileShareStorage::new(
+        file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
             dir,
             Arc::new(move |ds| Arc::new(p2.pooled_files(Some(ds)))),
             "127.0.0.1".into(),

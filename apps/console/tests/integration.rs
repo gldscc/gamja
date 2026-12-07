@@ -17,7 +17,7 @@ use contracts::{
     security_shield::{ShieldPolicy, ShieldStatusReply},
     table::{
         AttributeValue, Item, PutItemReq, ReturnValues, TableTelemetrySummary,
-        platform_specs::s3_buckets_spec,
+        platform_specs::console_owners_spec,
     },
 };
 use model::{DatasetId, Result};
@@ -269,7 +269,7 @@ POST /auth/v1/authz/roles | 200 | {}
             let tbl_id = contracts::table::PlatformTableEnsurePort::ensure_platform_tables(
                 h.platform_tables.as_ref(),
                 &contracts::table::EnsurePlatformTablesRequest {
-                    tables: vec![s3_buckets_spec()],
+                    tables: vec![console_owners_spec()],
                 },
             )?
             .tables[0]
@@ -279,11 +279,8 @@ POST /auth/v1/authz/roles | 200 | {}
             )
             .into_bytes();
             let mut item = Item::new();
-            item.insert(
-                "bucket".into(),
-                AttributeValue::S("__cu_volume_owner".into()),
-            );
-            item.insert("record_key".into(), AttributeValue::S(id.to_owned()));
+            item.insert("resource_kind".into(), AttributeValue::S("volume".into()));
+            item.insert("resource_id".into(), AttributeValue::S(id.to_owned()));
             item.insert("val".into(), AttributeValue::B(meta_bytes));
             contracts::table::TablePort::put_item(
                 h.platform_tables.as_ref(),

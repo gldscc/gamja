@@ -35,6 +35,7 @@ impl CountingListStore {
             content_encoding: None,
             metadata: Default::default(),
             modified: 1_700_000_000,
+            sse_kms: None,
             checksums: Default::default(),
         })
         .unwrap();

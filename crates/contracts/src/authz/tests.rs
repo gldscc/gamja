@@ -1138,4 +1138,22 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "registry",
         "_gamja.registry.tags"
     ));
+    assert!(check_peer(
+        "console",
+        "peer:PlatformTableWrite",
+        "console",
+        "_gamja.console.owners"
+    ));
+    assert!(!check_peer(
+        "gateway-table",
+        "peer:PlatformTableRead",
+        "console",
+        "_gamja.console.owners"
+    ));
+    assert!(!check_peer(
+        "id-vault",
+        "peer:PlatformTableRead",
+        "console",
+        "_gamja.console.owners"
+    ));
 }

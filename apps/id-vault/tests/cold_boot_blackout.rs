@@ -642,9 +642,10 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let agent_node = AgentNode::start(agent_cfg)?;
 
     let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
+    let metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
     let cfg = IdVaultAppConfig {
         bind,
-        metrics_bind: None,
+        metrics_bind: Some(metrics_bind),
         issuer: format!("http://{bind}"),
         region: "us-east-1".to_owned(),
         auto_unseal_key: None,
@@ -673,8 +674,22 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         ..HttpClientConfig::default()
     })?;
     let base = format!("http://{}", node.http_addr());
+    let metrics_base = format!(
+        "http://{}",
+        node.metrics_addr()
+            .expect("metrics listener must be active")
+    );
     let (rst, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
     assert_eq!(rst, 503);
+    let (mrst, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!(mrst, 503);
 
     let (ist, ib) = http_call(
         &client,
@@ -689,7 +704,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let keys = init_json["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 3);
 
-    // Seal, then unseal with 2 of 3 shares over cluster `:7000` storage.
+    // Seal, verify BOTH :8084/readyz and :9090/readyz fail closed with 503, then unseal with 2 of 3 shares.
     let _ = http_call(
         &client,
         Method::POST,
@@ -699,6 +714,17 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     )
     .await?;
     assert_eq!(node.phase(), NodePhase::Sealed);
+    let (sealed_http, _) =
+        http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
+    let (sealed_metrics, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!((sealed_http, sealed_metrics), (503, 503));
     for key in [keys[0].as_str().expect("k0"), keys[2].as_str().expect("k2")] {
         let _ = http_call(
             &client,
@@ -711,7 +737,15 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     }
     assert_eq!(node.phase(), NodePhase::Ready);
     let (rst2, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
-    assert_eq!(rst2, 200);
+    let (mrst2, _) = http_call(
+        &client,
+        Method::GET,
+        &format!("{metrics_base}/readyz"),
+        &[],
+        vec![],
+    )
+    .await?;
+    assert_eq!((rst2, mrst2), (200, 200));
     node.shutdown().await?;
     agent_node.shutdown()?;
     ctrl_node.shutdown()?;

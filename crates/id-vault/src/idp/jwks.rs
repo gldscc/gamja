@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub(crate) const PK_JWKS_PREFIX: &str = "OIDC#JWKS";
-const SYSTEM_TENANT: &str = "__system__";
+use crate::tables::SYSTEM_TENANT;
 pub(crate) const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

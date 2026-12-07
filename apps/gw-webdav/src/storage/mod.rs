@@ -1,57 +1,18 @@
-//! Thin WebDAV policy wrapper around [`auth::user::remote_files::RemoteFilesStorage`]
+//! Direct WebDAV re-export of [`auth::user::remote_files::RemoteFilesStorage`]
 //! bridging `CatalogClient` + `FilesClient` into `webdav::Gateway` with zero local
 //! `pool`, `filesystem`, or `s3` dependencies.
 
-pub use auth::user::remote_files::FilesPortFactory;
-
-use auth::user::remote_files::{
-    DefaultFilesPolicy, RemoteFilesStorage as SharedRemoteFilesStorage,
-};
-use contracts::containers::Directory as CatalogDirectory;
-use std::sync::Arc;
-
-/// Remote file-share adapter bridging `CatalogClient` + `FilesClient` into `webdav::Gateway`.
-pub struct RemoteFilesStorage {
-    inner: SharedRemoteFilesStorage<DefaultFilesPolicy>,
-}
-
-impl RemoteFilesStorage {
-    pub fn new(
-        catalog: Arc<dyn CatalogDirectory>,
-        open_files: Arc<FilesPortFactory>,
-        public_host: String,
-        public_port: u16,
-        read_only: bool,
-    ) -> Self {
-        Self {
-            inner: SharedRemoteFilesStorage::with_policy(
-                catalog,
-                open_files,
-                public_host,
-                public_port,
-                DefaultFilesPolicy {
-                    read_only,
-                    ..Default::default()
-                },
-            ),
-        }
-    }
-
-    /// Invalidates the cached share list so the next lookup refreshes from the catalog.
-    pub fn invalidate_cache(&self) {
-        self.inner.invalidate_cache();
-    }
-}
-
-auth::delegate_remote_files_storage!(RemoteFilesStorage => inner);
+pub use auth::user::remote_files::RemoteFilesStorage;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use auth::user::storage::Storage;
-    use contracts::containers::{Container, Create, Kind as ContainerKind};
+    use contracts::containers::{
+        Container, Create, Directory as CatalogDirectory, Kind as ContainerKind,
+    };
     use model::{DatasetId, Error, Result};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     struct SingleShareCatalog;
 

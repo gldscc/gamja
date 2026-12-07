@@ -45,6 +45,7 @@ fn encode_meta(modified_secs: u64, extra: &[(&str, &str)]) -> Vec<u8> {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
         modified: modified_secs,
+        sse_kms: None,
         version: S3_METADATA_VERSION,
     })
     .unwrap()

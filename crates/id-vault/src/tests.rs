@@ -1361,3 +1361,50 @@ async fn scim_and_idp_directory_share_single_idp_directory_and_oidc_authority() 
     assert_eq!(raw_oidc_rows.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn readyz_fences_sealed_vault_until_unsealed() -> Result<()> {
+    let unseal = Arc::new(ShamirUnsealProvider::new(2, 3)?);
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
+    let headers = HeaderMap::new();
+
+    // Before init/unseal: /readyz MUST fail closed with 503 while /livez returns 200.
+    let live = svc
+        .handle_raw(&Method::GET, "/livez", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(live.status(), http::StatusCode::OK);
+    let r1 = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(r1.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+    // Init Shamir (auto-unseals after init): /readyz returns 200.
+    let shares = svc.keys.init_shamir(2, 3)?;
+    let r2 = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(r2.status(), http::StatusCode::OK);
+
+    // Re-seal: /readyz immediately flips back to 503.
+    svc.keys.seal()?;
+    let r3 = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(r3.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+    // Partial share (1/2): still 503.
+    let _ = svc.keys.submit_unseal_share(shares[0].clone())?;
+    let r4 = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(r4.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+    // Threshold reached (2/2): /readyz returns 200.
+    let _ = svc.keys.submit_unseal_share(shares[1].clone())?;
+    let r5 = svc
+        .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
+        .await;
+    assert_eq!(r5.status(), http::StatusCode::OK);
+    Ok(())
+}
