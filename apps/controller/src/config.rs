@@ -21,7 +21,7 @@ pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_400;
 pub const DEFAULT_FAILOVER_GRACE_MS: u64 = 15_000;
 pub const DEFAULT_FAILOVER_CHECK_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
-pub const MIN_STATE_CAPACITY_BYTES: u64 = 4 * 1024 * 1024;
+pub const MIN_STATE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Peer controller endpoint descriptor in a 3-node (or 5/7-node) quorum ensemble.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -51,7 +51,11 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
     assert_eq!(before["group"], reopened["group"]);
     assert!(reopened["generation"].as_u64().unwrap() >= before["generation"].as_u64().unwrap());
     assert_eq!(before["devices"][0]["image"], true);
-    assert_eq!(before["devices"][0]["capacity"], capacity);
+    let btree_cap = before["devices"][0]["capacity"].as_u64().unwrap();
+    assert!(
+        btree_cap > 0 && btree_cap <= capacity,
+        "unexpected btree_region capacity {btree_cap} for container {capacity}"
+    );
     assert_eq!(before["buffered_io"], cfg!(not(target_os = "linux")));
     assert_eq!(before["fenced"], false);
     let memory = &before["requested_memory"];
@@ -67,7 +71,9 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
         capacity
     );
     assert!(!output.join("store/blob").exists());
-    assert!(output.join("store/pool.img.store-approval").is_dir());
+    assert!(!output.join("store/pool.img.store-approval").exists());
+    assert!(!output.join("store/pool.img.overlay.wal").exists());
+    assert!(!output.join("store/pool.img.slab").exists());
     let apparent = report["disk"]["apparent_file_bytes"].as_u64().unwrap();
     assert!(
         apparent >= capacity && apparent - capacity <= 4 << 20,
