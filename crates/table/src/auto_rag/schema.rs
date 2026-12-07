@@ -70,6 +70,7 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
     Ok(TableSchema {
         id: table_id,
         name: policy.target_table.clone(),
+        ownership: contracts::table::TableOwnership::User,
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".to_owned(),

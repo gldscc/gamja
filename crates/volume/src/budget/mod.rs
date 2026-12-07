@@ -203,9 +203,20 @@ pub struct BudgetTelemetry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Class {
+pub enum Class {
     General,
     Cache,
+    Control,
+}
+
+/// Maps the active thread's `model::io::Class` to the storage memory budget class.
+#[inline]
+pub(crate) fn io_budget_class() -> Class {
+    if model::io::current() == model::io::Class::Control {
+        Class::Control
+    } else {
+        Class::General
+    }
 }
 
 #[derive(Clone)]
@@ -217,8 +228,10 @@ pub(super) struct State {
     pub(super) limits: Limits,
     pub(super) escrow_enabled: bool,
     pub(super) escrow_chunk_bytes: usize,
+    pub(super) control_headroom_bytes: usize,
     pub(super) used_bytes: CachePadded<AtomicUsize>,
     pub(super) cache_bytes: CachePadded<AtomicUsize>,
+    pub(super) control_bytes: CachePadded<AtomicUsize>,
     pub(super) peak_bytes: CachePadded<AtomicUsize>,
     pub(super) escrow_slots: [CachePadded<AtomicUsize>; escrow::ESCROW_SHARDS],
     pub(super) reclaim_lock: Mutex<()>,
@@ -246,6 +259,11 @@ impl State {
 
     #[inline]
     pub(super) fn release_global_bytes(&self, bytes: usize, class: Class) {
+        if class == Class::Control {
+            let prev_ctrl = self.control_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(prev_ctrl >= bytes, "control_bytes underflow");
+            return;
+        }
         let prev_used = self.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(prev_used >= bytes, "used_bytes underflow");
         if class == Class::Cache {
@@ -280,6 +298,26 @@ impl State {
         bytes: usize,
         class: Class,
     ) -> std::result::Result<(), ReserveReject> {
+        if class == Class::Control {
+            let mut cur = self.control_bytes.load(Ordering::Relaxed);
+            loop {
+                match cur.checked_add(bytes) {
+                    Some(total) if total <= self.control_headroom_bytes => {
+                        match self.control_bytes.compare_exchange_weak(
+                            cur,
+                            total,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => return Ok(()),
+                            Err(observed) => cur = observed,
+                        }
+                    }
+                    Some(_) => return Err(ReserveReject::MemoryFull),
+                    None => return Err(ReserveReject::Overflow),
+                }
+            }
+        }
         if class == Class::Cache && !self.try_reserve_cache_counter(bytes) {
             return Err(ReserveReject::CacheFull);
         }
@@ -326,13 +364,16 @@ impl Budget {
         limits.validate()?;
         let escrow_enabled = limits.memory_bytes >= escrow::MIN_ESCROW_MEMORY_BYTES;
         let escrow_chunk_bytes = escrow::escrow_chunk_bytes(limits.memory_bytes);
+        let control_headroom_bytes = limits.memory_bytes.max(32 * 1024 * 1024);
         Ok(Self {
             state: Arc::new(State {
                 limits,
                 escrow_enabled,
                 escrow_chunk_bytes,
+                control_headroom_bytes,
                 used_bytes: CachePadded::new(AtomicUsize::new(0)),
                 cache_bytes: CachePadded::new(AtomicUsize::new(0)),
+                control_bytes: CachePadded::new(AtomicUsize::new(0)),
                 peak_bytes: CachePadded::new(AtomicUsize::new(0)),
                 escrow_slots: escrow::new_escrow_slots(),
                 reclaim_lock: Mutex::new(()),
@@ -425,6 +466,7 @@ impl Budget {
                         Self::reserve_slow_general_in_state(state, bytes)
                     }
                 },
+                Class::Control => Err(exhausted()),
             },
         }
     }

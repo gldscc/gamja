@@ -4,9 +4,9 @@ use super::super::Reader;
 use crate::shared_ids::ReplicaGroupId;
 use crate::table::{
     item::{
-        AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN, MAX_ITEM_BYTES,
-        MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, TableKey, validate_item,
-        validate_multi_vector, validate_sparse_vector,
+        AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN,
+        MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, TableKey,
+        validate_item_with_limit, validate_multi_vector, validate_sparse_vector,
     },
     partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange},
     schema::{
@@ -14,9 +14,9 @@ use crate::table::{
         LocalSecondaryIndex, MAX_BOUNDARY_BYTES, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
         MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX, MAX_PROJECTION_ATTRS,
         MAX_SPARSE_IDX, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MultiVectorIndexSpec,
-        PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput, QuantizationKind,
-        SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableSchema, TtlSpec,
-        VectorIndexSpec,
+        PayloadFieldType, PayloadIndexSpec, PlatformService, Projection, ProvisionedThroughput,
+        QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId,
+        TableOwnership, TableSchema, TtlSpec, VectorIndexSpec,
     },
 };
 use model::{Error, Result};
@@ -27,10 +27,11 @@ impl<'a> Reader<'a> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::corruption("attribute value depth exceeds 32"));
         }
+        let max_bytes = self.max_item_bytes;
         match self.u8()? {
-            0 => Ok(AttributeValue::S(self.str(MAX_ITEM_BYTES)?)),
+            0 => Ok(AttributeValue::S(self.str(max_bytes)?)),
             1 => Ok(AttributeValue::N(self.str(128)?)),
-            2 => Ok(AttributeValue::B(self.bytes(MAX_ITEM_BYTES)?)),
+            2 => Ok(AttributeValue::B(self.bytes(max_bytes)?)),
             3 => Ok(AttributeValue::Bool(self.bool()?)),
             4 => Ok(AttributeValue::Null),
             5 => Ok(AttributeValue::L(
@@ -52,13 +53,13 @@ impl<'a> Reader<'a> {
                 Ok(AttributeValue::M(map))
             }
             7 => Ok(AttributeValue::Ss(
-                self.vec(MAX_COLLECTION_LEN, |r| r.str(MAX_ITEM_BYTES))?,
+                self.vec(MAX_COLLECTION_LEN, |r| r.str(max_bytes))?,
             )),
             8 => Ok(AttributeValue::Ns(
                 self.vec(MAX_COLLECTION_LEN, |r| r.str(128))?,
             )),
             9 => Ok(AttributeValue::Bs(
-                self.vec(MAX_COLLECTION_LEN, |r| r.bytes(MAX_ITEM_BYTES))?,
+                self.vec(MAX_COLLECTION_LEN, |r| r.bytes(max_bytes))?,
             )),
             10 => Ok(AttributeValue::V(
                 self.vec(MAX_VECTOR_DIMENSION as usize, Self::f32)?,
@@ -92,7 +93,7 @@ impl<'a> Reader<'a> {
                 return Err(Error::corruption("duplicate attribute in item"));
             }
         }
-        validate_item(&item)?;
+        validate_item_with_limit(&item, self.max_item_bytes)?;
         Ok(item)
     }
 
@@ -126,7 +127,7 @@ impl<'a> Reader<'a> {
         Ok(KeyAttribute { name, kind })
     }
 
-    fn read_key_schema(&mut self) -> Result<KeySchema> {
+    pub(crate) fn read_key_schema(&mut self) -> Result<KeySchema> {
         Ok(KeySchema {
             partition_key: self.read_key_attr()?,
             sort_key: self.opt(Self::read_key_attr)?,
@@ -163,25 +164,52 @@ impl<'a> Reader<'a> {
         }
     }
 
+    pub(crate) fn read_lsis(&mut self) -> Result<Vec<LocalSecondaryIndex>> {
+        self.vec(MAX_LSIS_PER_TABLE, |r| {
+            Ok(LocalSecondaryIndex {
+                name: r.str(255)?,
+                sort_key: r.read_key_attr()?,
+                projection: r.read_projection()?,
+            })
+        })
+    }
+
+    pub(crate) fn read_gsis(&mut self) -> Result<Vec<GlobalSecondaryIndex>> {
+        self.vec(MAX_GSIS_PER_TABLE, |r| {
+            Ok(GlobalSecondaryIndex {
+                name: r.str(255)?,
+                key_schema: r.read_key_schema()?,
+                projection: r.read_projection()?,
+            })
+        })
+    }
+
+    pub(crate) fn read_opt_ttl(&mut self) -> Result<Option<TtlSpec>> {
+        self.opt(|r| {
+            Ok(TtlSpec {
+                attr_name: r.str(255)?,
+                enabled: r.bool()?,
+            })
+        })
+    }
+
     pub(crate) fn read_schema(&mut self) -> Result<TableSchema> {
+        let id = TableId(self.u64()?);
+        let name = self.str(255)?;
+        let ownership = match self.u8()? {
+            0 => TableOwnership::User,
+            1 => TableOwnership::PlatformManaged {
+                service: PlatformService::from_tag(self.u8()?)?,
+            },
+            _ => return Err(Error::corruption("unknown table ownership tag")),
+        };
         Ok(TableSchema {
-            id: TableId(self.u64()?),
-            name: self.str(255)?,
+            id,
+            name,
+            ownership,
             key_schema: self.read_key_schema()?,
-            lsis: self.vec(MAX_LSIS_PER_TABLE, |r| {
-                Ok(LocalSecondaryIndex {
-                    name: r.str(255)?,
-                    sort_key: r.read_key_attr()?,
-                    projection: r.read_projection()?,
-                })
-            })?,
-            gsis: self.vec(MAX_GSIS_PER_TABLE, |r| {
-                Ok(GlobalSecondaryIndex {
-                    name: r.str(255)?,
-                    key_schema: r.read_key_schema()?,
-                    projection: r.read_projection()?,
-                })
-            })?,
+            lsis: self.read_lsis()?,
+            gsis: self.read_gsis()?,
             vector_indexes: self.vec(MAX_VECTOR_IDX, |r| {
                 let (name, vector_attr, dimension) = (r.str(255)?, r.str(255)?, r.u16()?);
                 let metric = r.read_distance_metric()?;

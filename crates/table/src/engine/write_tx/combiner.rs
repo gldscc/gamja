@@ -232,8 +232,25 @@ fn execute_combined_batch(
     if batch.is_empty() {
         return None;
     }
-    let mut slot_guard = BatchSlotGuard::new(&batch);
     let target_tid = batch[0].table_id;
+    let is_platform = engine
+        .get_table_schema(target_tid)
+        .is_ok_and(|s| s.is_platform_managed());
+    if is_platform {
+        model::io::with_class(model::io::Class::Control, || {
+            execute_combined_batch_inner(engine, target_tid, batch)
+        })
+    } else {
+        execute_combined_batch_inner(engine, target_tid, batch)
+    }
+}
+
+fn execute_combined_batch_inner(
+    engine: &TableEngine,
+    target_tid: TableId,
+    batch: Vec<PendingCombinableOp>,
+) -> Option<PendingSlabRelease> {
+    let mut slot_guard = BatchSlotGuard::new(&batch);
 
     let snap = match engine.store.snapshot() {
         Ok(snap) => snap,

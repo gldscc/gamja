@@ -711,3 +711,86 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
     let _ = tx.send(true);
     srv.await.unwrap();
 }
+
+#[tokio::test]
+async fn layer1_gateway_blocks_platform_tables_even_under_wildcard_iam_and_filters_list_tables() {
+    let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
+    let user_schema = make_schema(10, "orders", true, 0, 0);
+    let mut plat_schema = make_schema(11, "_gamja.idp.users", true, 0, 0);
+    plat_schema.ownership = contracts::table::TableOwnership::PlatformManaged {
+        service: contracts::table::PlatformService::Idp,
+    };
+
+    let cluster = MapCluster::with_ports(
+        Some(user_schema.clone()),
+        Some(split_dir(user_schema.id, 1, &[])),
+        BTreeMap::from([(PartitionId(1), Arc::new(MockPart::default()))]),
+    );
+    cluster
+        .dirs
+        .lock()
+        .unwrap()
+        .insert(plat_schema.id, Arc::new(split_dir(plat_schema.id, 1, &[])));
+    cluster
+        .schemas
+        .lock()
+        .unwrap()
+        .insert(plat_schema.name.clone(), plat_schema);
+    let (addr, tx, srv) = start_gateway(cluster, true, Some(pol)).await;
+
+    // Wildcard `dynamodb:*` on `*` grants 0 access to `_gamja.*`.
+    for (target, body) in [
+        (
+            "DynamoDB_20120810.CreateTable",
+            json!({
+                "TableName":"_gamja.idp.extra",
+                "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+                "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}]
+            }),
+        ),
+        (
+            "DynamoDB_20120810.PutItem",
+            json!({"TableName":"_gamja.idp.users","Item":{"pk":{"S":"u1"},"sk":{"N":"1"}}}),
+        ),
+        (
+            "DynamoDB_20120810.GetItem",
+            json!({"TableName":"_gamja.idp.users","Key":{"pk":{"S":"u1"},"sk":{"N":"1"}}}),
+        ),
+        (
+            "DynamoDB_20120810.DescribeTable",
+            json!({"TableName":"_gamja.idp.users"}),
+        ),
+        (
+            "DynamoDB_20120810.DeleteTable",
+            json!({"TableName":"_gamja.idp.users"}),
+        ),
+    ] {
+        let (status, err) = http_post_json(addr, "/", Some(target), Some("dynamodb"), &body).await;
+        assert_eq!(
+            status, 400,
+            "expected 400 rejection for {target}, got {err}"
+        );
+        assert!(
+            err["__type"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("AccessDeniedException"),
+            "expected AccessDeniedException for {target}, got {err}"
+        );
+    }
+
+    // ListTables filters strictly to TableOwnership::User.
+    let (list_status, list_body) = http_post_json(
+        addr,
+        "/",
+        Some("DynamoDB_20120810.ListTables"),
+        Some("dynamodb"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(list_status, 200);
+    assert_eq!(list_body["TableNames"], json!(["orders"]));
+
+    let _ = tx.send(true);
+    srv.await.unwrap();
+}

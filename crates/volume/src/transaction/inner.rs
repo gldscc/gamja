@@ -84,7 +84,12 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub fn reserve(&self, bytes: usize, class: Class) -> Result<crate::budget::Lease> {
-        self.budget.reserve(bytes, class)
+        let effective = if class == Class::General {
+            crate::budget::io_budget_class()
+        } else {
+            class
+        };
+        self.budget.reserve(bytes, effective)
     }
 
     pub(crate) fn lock_group(&self) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_GROUP, Group>> {

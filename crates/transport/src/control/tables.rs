@@ -2,8 +2,9 @@
 
 use crate::control::ControllerClient;
 use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, validate_table_selector,
+    CompactVectorsReq, CompactVectorsResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+    MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId,
+    TableName, TableSchema, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -82,6 +83,15 @@ pub struct DescribeTableReply {
     pub directory: PartitionDirectorySnapshot,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListTablesScope {
+    #[default]
+    UserOnly,
+    PlatformOnly,
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListTablesRequest {
@@ -89,6 +99,8 @@ pub struct ListTablesRequest {
     pub exclusive_start_table_name: Option<String>,
     #[serde(default = "default_list_tables_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub scope: ListTablesScope,
 }
 
 impl Default for ListTablesRequest {
@@ -96,6 +108,7 @@ impl Default for ListTablesRequest {
         Self {
             exclusive_start_table_name: None,
             limit: default_list_tables_limit(),
+            scope: ListTablesScope::UserOnly,
         }
     }
 }
@@ -273,6 +286,18 @@ impl ControllerClient {
         request.validate()?;
         self.post_json(
             "/v1/ctrl/tables/compact",
+            request,
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    pub fn ensure_platform_tables(
+        &self,
+        request: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        request.validate()?;
+        self.post_json(
+            "/v1/ctrl/table/ensure-platform",
             request,
             Some(Duration::from_secs(30)),
         )

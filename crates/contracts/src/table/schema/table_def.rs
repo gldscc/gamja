@@ -1,5 +1,6 @@
 //! Complete `TableSchema`, TTL, throughput, and aggregate cross-index validation.
 
+use super::super::item::{MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES};
 use super::{
     identifiers::{
         MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTIVEC_IDX, MAX_PAYLOAD_IDX, MAX_SPARSE_IDX,
@@ -7,6 +8,9 @@ use super::{
     },
     indexes::{MultiVectorIndexSpec, PayloadIndexSpec, SparseIndexSpec, VectorIndexSpec},
     keys::{GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex},
+    platform::{
+        PlatformService, TableOwnership, platform_table_arn, validate_ownership_and_throughput,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -40,6 +44,8 @@ pub struct ProvisionedThroughput {
 pub struct TableSchema {
     pub id: TableId,
     pub name: String,
+    #[serde(default)]
+    pub ownership: TableOwnership,
     pub key_schema: KeySchema,
     pub lsis: Vec<LocalSecondaryIndex>,
     pub gsis: Vec<GlobalSecondaryIndex>,
@@ -58,6 +64,37 @@ pub struct TableSchema {
 impl TableSchema {
     pub fn table_name(&self) -> Result<TableName> {
         TableName::parse(&self.name)
+    }
+
+    /// Returns `true` when this table is owned by a Gamja platform service (`_gamja.*`).
+    #[inline]
+    pub const fn is_platform_managed(&self) -> bool {
+        matches!(self.ownership, TableOwnership::PlatformManaged { .. })
+    }
+
+    /// Returns the owning [`PlatformService`] when `PlatformManaged`, or `None` for user tables.
+    #[inline]
+    pub const fn platform_service(&self) -> Option<PlatformService> {
+        match self.ownership {
+            TableOwnership::User => None,
+            TableOwnership::PlatformManaged { service } => Some(service),
+        }
+    }
+
+    /// Returns the item size ceiling enforced for writes/reads on this table:
+    /// `16 MiB` for `PlatformManaged` tables and `400 KiB` for `User` tables.
+    #[inline]
+    pub const fn max_item_bytes(&self) -> usize {
+        match self.ownership {
+            TableOwnership::User => MAX_ITEM_BYTES,
+            TableOwnership::PlatformManaged { .. } => MAX_PLATFORM_ITEM_BYTES,
+        }
+    }
+
+    /// Returns the `arn:gamja:platform-table:::service/<service>/<table>` ARN when platform-managed.
+    pub fn platform_table_arn(&self) -> Option<String> {
+        self.platform_service()
+            .map(|service| platform_table_arn(service, &self.name))
     }
 
     fn collides_with_primary_key(&self, attr: &str) -> bool {
@@ -111,6 +148,7 @@ impl TableSchema {
     pub fn validate(&self) -> Result<()> {
         self.id.validate()?;
         TableName::validate_str(&self.name)?;
+        validate_ownership_and_throughput(self.ownership, &self.name, self.throughput)?;
         self.key_schema.validate()?;
         self.validate_index_limits()?;
 

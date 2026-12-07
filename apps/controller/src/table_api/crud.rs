@@ -13,14 +13,15 @@ use crate::{
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableSchema,
-    VectorSearchPort,
+    VectorSearchPort, is_platform_table_name,
 };
 use model::Error;
-use pki::{PeerPrincipal, now_ms};
+use pki::{PeerPrincipal, PeerRole, now_ms};
 use serde::Serialize;
 use transport::{
     ControllerHttpResponse, CreateTableReply, DeleteTableReply, DescribeTableReply,
-    DescribeTableRequest, ListTablesRequest, TableDirectoryRequest,
+    DescribeTableRequest, ListTablesRequest, ListTablesScope, TableDirectoryRequest,
+    authorize_platform_table_peer,
 };
 
 #[derive(Serialize)]
@@ -30,34 +31,26 @@ struct ListTablesReplyRef<'a> {
     last_evaluated_table_name: Option<&'a str>,
 }
 
-pub(super) fn handle_create_table(
+pub(super) fn create_and_sync_table(
     consensus: &ConsensusEngine,
-    peer: PeerPrincipal,
-    req: transport::CreateTableRequest,
-) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-
+    peer: &PeerPrincipal,
+    schema: TableSchema,
+    initial_partitions: usize,
+) -> std::result::Result<(TableSchema, PartitionDirectorySnapshot), ControllerHttpResponse> {
     let store = consensus.store();
     let now_ms = now_ms();
-    let bounds = initial_partition_bounds(req.initial_partitions);
+    let bounds = initial_partition_bounds(initial_partitions);
     let base_pid = store.allocate_partition_id().get();
 
     let mut partitions = Vec::with_capacity(bounds.len());
     let mut replica_groups = Vec::with_capacity(bounds.len());
     for (idx, (start_key, end_key)) in bounds.into_iter().enumerate() {
         let pid = contracts::table::PartitionId(base_pid + idx as u64);
-        let (group, newly_created) = match assign_initial_partition_group(store, now_ms) {
-            Ok(g) => g,
-            Err(err) => return error_response(err),
-        };
+        let (group, newly_created) =
+            assign_initial_partition_group(store, now_ms).map_err(error_response)?;
         partitions.push(PartitionRange {
             id: pid,
-            table_id: req.schema.id,
+            table_id: schema.id,
             start_key,
             end_key,
             group_id: group.group_id,
@@ -69,52 +62,65 @@ pub(super) fn handle_create_table(
     }
 
     let directory = PartitionDirectorySnapshot {
-        table_id: req.schema.id,
+        table_id: schema.id,
         epoch: 1,
         partitions,
     };
-    if let Err(err) = directory.validate() {
-        return error_response(err);
-    }
+    directory.validate().map_err(error_response)?;
 
     let audit = AuditInput {
         timestamp_ms: now_ms,
-        actor: peer.node_id,
+        actor: peer.node_id.clone(),
         actor_role: peer.role,
         action: "table_create".into(),
-        target: req.schema.name.clone(),
+        target: schema.name.clone(),
         confirmation_digest: None,
         outcome: "ok".into(),
         detail: format!(
             "table_id={} partitions={}",
-            req.schema.id,
+            schema.id,
             directory.partitions.len()
         ),
     };
 
-    let schema = req.schema;
-    let committed = match consensus.propose(ControllerCommand::CreateTable {
-        schema: Box::new(schema.clone()),
-        directory: Box::new(directory.clone()),
-        replica_groups,
-        audit: Some(Box::new(audit)),
-    }) {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
+    let committed = consensus
+        .propose(ControllerCommand::CreateTable {
+            schema: Box::new(schema.clone()),
+            directory: Box::new(directory.clone()),
+            replica_groups,
+            audit: Some(Box::new(audit)),
+        })
+        .map_err(propose_error_response)?;
+    committed.into_result().map_err(error_response)?;
+
+    sync_schema_to_partition_primaries(consensus, &directory, &schema).map_err(error_response)?;
+    Ok((schema, directory))
+}
+
+pub(super) fn handle_create_table(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    req: transport::CreateTableRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    if req.schema.is_platform_managed() || is_platform_table_name(&req.schema.name) {
+        return error_response(Error::Unauthorized);
+    }
+    if let Err(err) = req.validate() {
         return error_response(err);
     }
 
-    if let Err(err) = sync_schema_to_partition_primaries(consensus, &directory, &schema) {
-        return error_response(err);
+    match create_and_sync_table(consensus, &peer, req.schema, req.initial_partitions) {
+        Ok((schema, directory)) => ok_json(&CreateTableReply { schema, directory }),
+        Err(resp) => resp,
     }
-
-    ok_json(&CreateTableReply { schema, directory })
 }
 
 pub(super) fn handle_describe_table(
     consensus: &ConsensusEngine,
+    peer_role: Option<PeerRole>,
     req: DescribeTableRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -127,6 +133,12 @@ pub(super) fn handle_describe_table(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
+    if let Some(service) = schema.platform_service()
+        && let Some(role) = peer_role
+        && let Err(err) = authorize_platform_table_peer(role, service, &schema.name, false)
+    {
+        return error_response(err);
+    }
     let directory = match consensus.store().get_partition_directory(schema.id) {
         Ok(Some(d)) => d,
         Ok(None) => return error_response(Error::NotFound),
@@ -137,6 +149,7 @@ pub(super) fn handle_describe_table(
 
 pub(super) fn handle_list_tables(
     consensus: &ConsensusEngine,
+    peer_role: Option<PeerRole>,
     req: ListTablesRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -145,10 +158,15 @@ pub(super) fn handle_list_tables(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    let (page, has_more) = match consensus
-        .store()
-        .list_tables_page(req.exclusive_start_table_name.as_deref(), req.limit)
-    {
+    let scope = match peer_role {
+        Some(PeerRole::GatewayTable) => ListTablesScope::UserOnly,
+        _ => req.scope,
+    };
+    let (page, has_more) = match consensus.store().list_tables_page(
+        req.exclusive_start_table_name.as_deref(),
+        req.limit,
+        scope,
+    ) {
         Ok(p) => p,
         Err(err) => return error_response(err),
     };
@@ -178,6 +196,9 @@ pub(super) fn handle_delete_table(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
+    if schema.is_platform_managed() || is_platform_table_name(&schema.name) {
+        return error_response(Error::Unauthorized);
+    }
     let directory = match consensus.store().get_partition_directory(schema.id) {
         Ok(d) => d,
         Err(err) => return error_response(err),
@@ -214,6 +235,7 @@ pub(super) fn handle_delete_table(
 
 pub(super) fn handle_table_directory(
     consensus: &ConsensusEngine,
+    peer_role: Option<PeerRole>,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -226,6 +248,12 @@ pub(super) fn handle_table_directory(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
+    if let Some(service) = schema.platform_service()
+        && let Some(role) = peer_role
+        && let Err(err) = authorize_platform_table_peer(role, service, &schema.name, false)
+    {
+        return error_response(err);
+    }
     match consensus.store().get_partition_directory(schema.id) {
         Ok(Some(dir)) => ok_json(&dir),
         Ok(None) => error_response(Error::NotFound),

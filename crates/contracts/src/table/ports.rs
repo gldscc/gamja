@@ -58,10 +58,23 @@ pub trait PartitionDirectoryPort: Send + Sync {
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot>;
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange>;
+
+    /// Zero-copy fast check used by `/v1/table/op` (`P1`) to fail closed on `PlatformManaged` tables.
+    fn is_platform_managed_table(&self, _table_id: TableId) -> Option<bool> {
+        None
+    }
 }
 
 /// Change-data-capture stream polling and checkpoint acknowledgement port.
 pub trait StreamConsumerPort: Send + Sync {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp>;
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()>;
+}
+
+/// Idempotent `_gamja.<service>.<table>` provisioning port (direct agent & cluster controller).
+pub trait PlatformTableEnsurePort: Send + Sync {
+    fn ensure_platform_tables(
+        &self,
+        req: &super::schema::EnsurePlatformTablesRequest,
+    ) -> Result<super::schema::EnsurePlatformTablesReply>;
 }

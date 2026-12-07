@@ -18,7 +18,7 @@ pub use shield::{
 };
 pub use tables::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
-    DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,
+    DescribeTableRequest, ListTablesReply, ListTablesRequest, ListTablesScope, SplitPartitionReply,
     SplitPartitionRequest, TableDirectoryRequest,
 };
 pub use types::{

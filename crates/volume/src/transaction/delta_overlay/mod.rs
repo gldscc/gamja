@@ -157,6 +157,7 @@ impl DeltaOverlayManager {
             };
             match lease_attempt {
                 Ok(lease) => {
+                    let control_lease = budget.reserve(0, Class::Control)?;
                     let base_map: OverlayMap = recovered
                         .into_iter()
                         .map(|(key, value)| (Arc::from(key), value.map(Arc::from)))
@@ -178,6 +179,7 @@ impl DeltaOverlayManager {
                                 active_unique_entries: pending_count,
                                 flushing: None,
                                 lease,
+                                control_lease,
                                 wal,
                                 #[cfg(test)]
                                 fail_lease_resize_after: 0,
@@ -205,6 +207,7 @@ impl DeltaOverlayManager {
             }
         }
         let lease = budget.reserve(0, Class::General)?;
+        let control_lease = budget.reserve(0, Class::Control)?;
         let snapshot = Arc::new(OverlaySnapshot::empty());
         Ok(Self {
             state: OrderedMutex::new_in(
@@ -216,6 +219,7 @@ impl DeltaOverlayManager {
                     active_unique_entries: 0,
                     flushing: None,
                     lease,
+                    control_lease,
                     wal,
                     #[cfg(test)]
                     fail_lease_resize_after: 0,

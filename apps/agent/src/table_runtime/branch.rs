@@ -363,6 +363,7 @@ mod tests {
         tr.create_table(&TableSchema {
             id: tid,
             name: "docs".into(),
+            ownership: contracts::table::TableOwnership::default(),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

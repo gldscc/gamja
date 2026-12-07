@@ -30,9 +30,9 @@ pub use client::{
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DeleteWormRequest, DescribeTableReply, DescribeTableRequest,
-    ListTablesReply, ListTablesRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest,
-    SealWormRequest, SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest,
-    UnquarantineReply, UnquarantineRequest,
+    ListTablesReply, ListTablesRequest, ListTablesScope, QuarantineRequest, RestoreWormReply,
+    RestoreWormRequest, SealWormRequest, SplitPartitionReply, SplitPartitionRequest,
+    TableDirectoryRequest, UnquarantineReply, UnquarantineRequest,
 };
 pub use http_server::{
     COMPACT_HTTP1_MAX_BUF_SIZE, COMPACT_HTTP1_MAX_HEADERS, DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
@@ -57,9 +57,9 @@ pub use server::{
     FilesAdmissionHook, FilesDatasetResolver, FilesServices, MAX_EXTENSION_PATH_LEN, MemoryReserve,
     MultiplexRouter, MultiplexServices, MultiplexServicesBuilder, ObjectScopeResolver,
     ObjectServices, QosTier, ReplicationPlaneServices, RpcServiceExtension, ServerConfig,
-    ServerHandle, StateNamespaceResolver, StateServices, TableServices, TableSplitPort, start_blob,
-    start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
-    start_multiplex_tls, start_objects, start_objects_tls,
+    ServerHandle, StateNamespaceResolver, StateServices, TableServices, TableSplitPort,
+    authorize_platform_table_peer, start_blob, start_block, start_block_tls, start_controller_tls,
+    start_metadata, start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
 };
 pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 

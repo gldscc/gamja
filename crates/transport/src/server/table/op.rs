@@ -10,8 +10,8 @@ use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
     DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq,
     PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId, TableName,
-    TableRpcRequest, TableRpcResponse, TransactWriteReq, UpdateItemReq, VectorQueryReq,
-    decode_rpc_request, encode_rpc_response,
+    TableRpcRequest, TableRpcResponse, TransactWriteAction, TransactWriteReq, UpdateItemReq,
+    VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -89,6 +89,8 @@ struct OpContext<'a> {
     role: Option<PeerRole>,
     start: Instant,
     table_metrics: &'a TableRpcMetrics,
+    allow_platform: bool,
+    encode_resp: fn(&TableRpcResponse) -> Result<Vec<u8>>,
 }
 
 impl OpContext<'_> {
@@ -98,7 +100,7 @@ impl OpContext<'_> {
             OpKind::Read => self.table_metrics.record_read(resp.is_ok(), elapsed_ns),
             OpKind::Write => self.table_metrics.record_write(resp.is_ok(), elapsed_ns),
         }
-        encode_rpc_response(&resp?)
+        (self.encode_resp)(&resp?)
     }
 
     fn crud(&self, op: CrudOp) -> Result<Vec<u8>> {
@@ -145,13 +147,25 @@ impl OpContext<'_> {
                 OpKind::Read,
                 require_directory(services)
                     .and_then(|d| d.get_table_schema(id))
-                    .map(TableRpcResponse::TableSchema),
+                    .and_then(|s| {
+                        if !self.allow_platform && s.is_platform_managed() {
+                            Err(Error::Unauthorized)
+                        } else {
+                            Ok(TableRpcResponse::TableSchema(Box::new(s)))
+                        }
+                    }),
             ),
             CrudOp::GetTableSchemaByName(name) => (
                 OpKind::Read,
                 require_directory(services)
                     .and_then(|d| d.get_table_schema_by_name(&name))
-                    .map(TableRpcResponse::TableSchema),
+                    .and_then(|s| {
+                        if !self.allow_platform && s.is_platform_managed() {
+                            Err(Error::Unauthorized)
+                        } else {
+                            Ok(TableRpcResponse::TableSchema(Box::new(s)))
+                        }
+                    }),
             ),
             CrudOp::GetDirectory(id) => (
                 OpKind::Read,
@@ -228,7 +242,7 @@ impl OpContext<'_> {
                     r.nprobe,
                     r.oversample,
                 );
-                encode_rpc_response(&res?)
+                (self.encode_resp)(&res?)
             }
             VectorCdcOp::HybridQuery(r) => {
                 let res = require_vector(services)
@@ -240,7 +254,7 @@ impl OpContext<'_> {
                     r.nprobe,
                     None,
                 );
-                encode_rpc_response(&res?)
+                (self.encode_resp)(&res?)
             }
             VectorCdcOp::MultiVectorQuery(r) => {
                 let res = require_vector(services)
@@ -252,7 +266,7 @@ impl OpContext<'_> {
                     None,
                     None,
                 );
-                encode_rpc_response(&res?)
+                (self.encode_resp)(&res?)
             }
             VectorCdcOp::CompactVectors(r) => {
                 if let Some(peer_role) = self.role
@@ -286,6 +300,61 @@ impl OpContext<'_> {
     }
 }
 
+/// Collect `(table_id, is_write)` targets for every table-scoped request variant.
+pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bool)> {
+    match req {
+        TableRpcRequest::GetItem(r) => vec![(r.table_id, false)],
+        TableRpcRequest::Query(r) => vec![(r.table_id, false)],
+        TableRpcRequest::Scan(r) => vec![(r.table_id, false)],
+        TableRpcRequest::GetMetrics(id) => vec![(*id, false)],
+        TableRpcRequest::GetTableSchema(id) => vec![(*id, false)],
+        TableRpcRequest::GetTableSchemaByName(_) => Vec::new(),
+        TableRpcRequest::GetDirectory(id) => vec![(*id, false)],
+        TableRpcRequest::RouteKey { table_id, .. } => vec![(*table_id, false)],
+        TableRpcRequest::PutItem(r) => vec![(r.table_id, true)],
+        TableRpcRequest::UpdateItem(r) => vec![(r.table_id, true)],
+        TableRpcRequest::DeleteItem(r) => vec![(r.table_id, true)],
+        TableRpcRequest::BatchGet(r) => r.tables.iter().map(|t| (t.table_id, false)).collect(),
+        TableRpcRequest::BatchWrite(r) => r.tables.iter().map(|t| (t.table_id, true)).collect(),
+        TableRpcRequest::TransactWrite(r) => r
+            .items
+            .iter()
+            .map(|a| {
+                let is_write = !matches!(a, TransactWriteAction::ConditionCheck { .. });
+                (a.table_id(), is_write)
+            })
+            .collect(),
+        TableRpcRequest::PrepareTransact(r) => vec![(r.action.table_id(), true)],
+        TableRpcRequest::CommitTransact(_) | TableRpcRequest::AbortTransact(_) => Vec::new(),
+        TableRpcRequest::VectorQuery(r) => vec![(r.table_id, false)],
+        TableRpcRequest::HybridQuery(r) => vec![(r.table_id, false)],
+        TableRpcRequest::MultiVectorQuery(r) => vec![(r.table_id, false)],
+        TableRpcRequest::CompactVectors(r) => vec![(r.table_id, true)],
+        TableRpcRequest::PollCdc(r) => vec![(r.table_id, false)],
+        TableRpcRequest::AckCdc(r) => vec![(r.table_id, true)],
+    }
+}
+
+fn reject_platform_managed_on_user_path(
+    services: &TableServices,
+    req: &TableRpcRequest,
+) -> Result<()> {
+    if let TableRpcRequest::GetTableSchemaByName(name) = req
+        && is_platform_table_name(name.as_str())
+    {
+        return Err(Error::Unauthorized);
+    }
+    let Some(dir) = services.directory.as_deref() else {
+        return Ok(());
+    };
+    for (table_id, _) in collect_request_targets(req) {
+        if dir.is_platform_managed_table(table_id) == Some(true) {
+            return Err(Error::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
 fn dispatch_op(
     services: &TableServices,
     role: Option<PeerRole>,
@@ -293,11 +362,25 @@ fn dispatch_op(
     metrics: &RpcMetrics,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
+    reject_platform_managed_on_user_path(services, &req)?;
+    exec_rpc_request(services, role, req, metrics, false, encode_rpc_response)
+}
+
+pub(super) fn exec_rpc_request(
+    services: &TableServices,
+    role: Option<PeerRole>,
+    req: TableRpcRequest,
+    metrics: &RpcMetrics,
+    allow_platform: bool,
+    encode_resp: fn(&TableRpcResponse) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let ctx = OpContext {
         services,
         role,
         start: Instant::now(),
         table_metrics: metrics.table(),
+        allow_platform,
+        encode_resp,
     };
 
     match req {

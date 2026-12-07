@@ -308,6 +308,7 @@ mod tests {
         TableSchema {
             id: tid,
             name: format!("gsi-worker-{}", tid.0),
+            ownership: contracts::table::TableOwnership::default(),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

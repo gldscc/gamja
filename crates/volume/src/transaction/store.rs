@@ -106,6 +106,16 @@ impl Store {
         self.inner.reserve(bytes, Class::General)
     }
 
+    /// Reserve caller-managed codec/batch memory under an explicit budget [`Class`].
+    pub fn reserve_memory_class(
+        &self,
+        bytes: usize,
+        class: Class,
+    ) -> Result<crate::budget::MemoryLease> {
+        self.memory_admission()?;
+        self.inner.budget.reserve(bytes, class)
+    }
+
     pub fn owns_memory_lease(&self, lease: &crate::budget::MemoryLease) -> bool {
         self.inner.budget.owns(lease)
     }

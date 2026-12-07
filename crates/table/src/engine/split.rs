@@ -5,7 +5,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{
-            ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_row_from_snapshot,
+            ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_row_from_snapshot_with_limit,
             decode_slab_row_ptrs, release_slab_blob_tx, stored_row_logical_bytes,
         },
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
@@ -110,6 +110,10 @@ impl TableEngine {
         let mut row_count = 0u32;
         let mut last_key: Option<Vec<u8>> = None;
         let mut next_cursor: Option<Vec<u8>> = None;
+        let max_item_bytes = self
+            .get_table_schema(table_id)
+            .map(|s| s.max_item_bytes())
+            .unwrap_or(contracts::table::MAX_ITEM_BYTES);
         let slab = self.slab_port().as_ref();
         scan_snapshot_range(
             &snap,
@@ -123,7 +127,7 @@ impl TableEngine {
                 if can_forward_slab_row_zero_copy(slab, v)? {
                     append_split_snapshot_raw_row(&mut out, &key, v)?;
                 } else {
-                    let item = decode_row_from_snapshot(&snap, slab, v)?;
+                    let item = decode_row_from_snapshot_with_limit(&snap, slab, v, max_item_bytes)?;
                     append_split_snapshot_row(&mut out, &key, &item)?;
                 }
                 if out.len() > MAX_SPLIT_SNAPSHOT_BYTES || (row_count > 0 && out.len() > budget) {
@@ -302,13 +306,19 @@ impl TableEngine {
             crate::engine::projection::save_counters_tx(tx, schema.id, &counters)?;
             return Ok(());
         }
-        let item = decode_row_from_snapshot(
+        let item = decode_row_from_snapshot_with_limit(
             tx.snapshot_ref()
                 .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
             tx.slab_port(),
             raw,
+            schema.max_item_bytes(),
         )?;
-        let existing = crate::engine::projection::load_row_tx(tx, schema.id, key)?;
+        let existing = crate::engine::projection::load_row_tx_with_limit(
+            tx,
+            schema.id,
+            key,
+            schema.max_item_bytes(),
+        )?;
         let (old_item, old_bytes) = match existing {
             Some((doc, len)) => (Some(doc), len),
             None => (None, 0),

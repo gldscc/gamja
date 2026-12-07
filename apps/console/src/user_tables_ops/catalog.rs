@@ -56,13 +56,21 @@ pub fn resolve_table(
     controller: Option<&ControllerClient>,
     table_name: &str,
 ) -> Result<(TableSchema, Option<PartitionDirectorySnapshot>)> {
-    let parsed = TableName::parse(table_name)?;
-    if let Some(ctrl) = controller {
-        let reply = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
-        return Ok((reply.schema, Some(reply.directory)));
+    if contracts::table::is_platform_table_name(table_name) {
+        return Err(Error::Unauthorized);
     }
-    let client = pool.table_client()?;
-    let schema = client.get_table_schema_by_name(&parsed)?;
-    let dir = client.get_directory(schema.id).ok();
+    let parsed = TableName::parse(table_name)?;
+    let (schema, dir) = if let Some(ctrl) = controller {
+        let reply = ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))?;
+        (reply.schema, Some(reply.directory))
+    } else {
+        let client = pool.table_client()?;
+        let schema = client.get_table_schema_by_name(&parsed)?;
+        let dir = client.get_directory(schema.id).ok();
+        (schema, dir)
+    };
+    if schema.is_platform_managed() {
+        return Err(Error::Unauthorized);
+    }
     Ok((schema, dir))
 }

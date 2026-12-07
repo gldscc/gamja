@@ -80,6 +80,9 @@ impl UserOpsService {
         table_name: &str,
         action: &str,
     ) -> ApiResult<()> {
+        if contracts::table::is_platform_table_name(table_name) {
+            return Err(Error::Unauthorized.into());
+        }
         let iam_action = table_iam_action(action);
         self.require_authz(
             auth,

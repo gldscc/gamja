@@ -6,12 +6,13 @@ use super::{
     eval::{apply_projection_refs, resolve_path},
 };
 use contracts::table::{
-    AttributeValue, Item, KeySchema, ReturnValues, TableKey, cmp_number_str, validate_item,
+    AttributeValue, Item, KeySchema, MAX_ITEM_BYTES, ReturnValues, TableKey, cmp_number_str,
+    validate_item_with_limit,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
-/// Applies a compiled `UpdatePlan` atomically against `current`, returning `(new_item, returned)`.
+/// Applies a compiled `UpdatePlan` atomically against `current`, enforcing the default 400 KiB limit.
 pub fn apply_update(
     plan: &UpdatePlan,
     current: Option<&Item>,
@@ -19,6 +20,27 @@ pub fn apply_update(
     key_schema: &KeySchema,
     values: &BTreeMap<String, AttributeValue>,
     return_values: ReturnValues,
+) -> Result<(Item, Option<Item>)> {
+    apply_update_with_limit(
+        plan,
+        current,
+        key,
+        key_schema,
+        values,
+        return_values,
+        MAX_ITEM_BYTES,
+    )
+}
+
+/// Applies a compiled `UpdatePlan` atomically against `current` enforcing `max_item_bytes`.
+pub fn apply_update_with_limit(
+    plan: &UpdatePlan,
+    current: Option<&Item>,
+    key: &TableKey,
+    key_schema: &KeySchema,
+    values: &BTreeMap<String, AttributeValue>,
+    return_values: ReturnValues,
+    max_item_bytes: usize,
 ) -> Result<(Item, Option<Item>)> {
     key.validate()?;
     key_schema.validate()?;
@@ -87,7 +109,7 @@ pub fn apply_update(
         remove_at_path(&mut working, path)?;
     }
 
-    validate_item(&working)?;
+    validate_item_with_limit(&working, max_item_bytes)?;
 
     let returned = compute_update_return(return_values, current, &working, plan)?;
     Ok((working, returned))

@@ -7,7 +7,10 @@ use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
-    table::{AttributeValue, Item, decode_attribute_value, encode_item_into},
+    table::{
+        AttributeValue, Item, MAX_ITEM_BYTES, decode_attribute_value_with_limit,
+        encode_item_into_with_limit,
+    },
 };
 pub use meta::{
     SpfreshMapEntry, SplitFenceState, TableCounters, VecIndexManifest, decode_spfresh_table_key,
@@ -18,8 +21,9 @@ use model::Error;
 use model::Result;
 use std::ops::Deref;
 pub use tx_cdc::{
-    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_record, decode_lock_holder,
-    encode_cdc_for_write_tx, encode_cdc_record, encode_lock_holder, hash_opt_item,
+    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_from_snapshot_with_limit,
+    decode_cdc_record, decode_lock_holder, encode_cdc_for_write_tx,
+    encode_cdc_for_write_tx_with_limit, encode_cdc_record, encode_lock_holder, hash_opt_item,
     key_scalar_from_attr, parse_pk_ord_from_row_key, to_vector_metric, to_vector_quantizer,
 };
 use volume::Snapshot;
@@ -65,14 +69,24 @@ impl Deref for RawOrSlab<'_> {
 
 /// Encodes an `Item` using `contracts::table` `GJTB01` binary codec without cloning the map.
 pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
+    encode_item_bytes_with_limit(item, MAX_ITEM_BYTES)
+}
+
+/// Encodes an `Item` using `contracts::table` `GJTB01` binary codec enforcing `max_item_bytes`.
+pub fn encode_item_bytes_with_limit(item: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
-    encode_item_into(item, &mut out)?;
+    encode_item_into_with_limit(item, max_item_bytes, &mut out)?;
     Ok(out)
 }
 
-/// Decodes a `GJTB01`-encoded `Item`.
+/// Decodes a `GJTB01`-encoded `Item` under the default 400 KiB limit.
 pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
-    match decode_attribute_value(bytes)? {
+    decode_item_bytes_with_limit(bytes, MAX_ITEM_BYTES)
+}
+
+/// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
+pub fn decode_item_bytes_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<Item> {
+    match decode_attribute_value_with_limit(bytes, max_item_bytes)? {
         AttributeValue::M(map) => Ok(map),
         _ => Err(Error::corruption(
             "expected map attribute for encoded table item",
@@ -226,35 +240,67 @@ pub(super) fn encode_inline_or_slab_tx(
     Ok(out)
 }
 
-/// Serializes an `Item` for B+Tree storage, spilling payloads `>= 4 KiB` to `SlabPort`
-/// (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_CHUNK_BYTES`).
+/// Serializes an `Item` for B+Tree storage under the default 400 KiB limit, spilling payloads
+/// `>= 4 KiB` to `SlabPort`.
 pub fn encode_row_for_write_tx(
     tx: &mut TableWriteTx,
     item: &Item,
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    encode_inline_or_slab_tx(tx, old_raw, |out| encode_item_into(item, out))
+    encode_row_for_write_tx_with_limit(tx, item, old_raw, MAX_ITEM_BYTES)
+}
+
+/// Serializes an `Item` for B+Tree storage enforcing `max_item_bytes`, spilling payloads
+/// `>= 4 KiB` to `SlabPort` (`ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` when exceeding `MAX_CHUNK_BYTES`).
+pub fn encode_row_for_write_tx_with_limit(
+    tx: &mut TableWriteTx,
+    item: &Item,
+    old_raw: Option<&[u8]>,
+    max_item_bytes: usize,
+) -> Result<Vec<u8>> {
+    encode_inline_or_slab_tx(tx, old_raw, |out| {
+        encode_item_into_with_limit(item, max_item_bytes, out)
+    })
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot` + `SlabPort`.
 pub fn decode_row_from_snapshot(_snap: &Snapshot, slab: &dyn SlabPort, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, slab)
+    decode_row_with(raw, slab, MAX_ITEM_BYTES)
+}
+
+/// Reads and decodes a stored row value from a `volume::Snapshot` + `SlabPort` enforcing `max_item_bytes`.
+pub fn decode_row_from_snapshot_with_limit(
+    _snap: &Snapshot,
+    slab: &dyn SlabPort,
+    raw: &[u8],
+    max_item_bytes: usize,
+) -> Result<Item> {
+    decode_row_with(raw, slab, max_item_bytes)
 }
 
 /// Reads and decodes a stored row value from an active `TableWriteTx`.
 pub fn decode_row_from_write_tx(tx: &TableWriteTx, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, tx.slab_port())
+    decode_row_with(raw, tx.slab_port(), MAX_ITEM_BYTES)
 }
 
-fn decode_row_with(raw: &[u8], slab: &dyn SlabPort) -> Result<Item> {
+/// Reads and decodes a stored row value from an active `TableWriteTx` enforcing `max_item_bytes`.
+pub fn decode_row_from_write_tx_with_limit(
+    tx: &TableWriteTx,
+    raw: &[u8],
+    max_item_bytes: usize,
+) -> Result<Item> {
+    decode_row_with(raw, tx.slab_port(), max_item_bytes)
+}
+
+fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Result<Item> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match tag {
-        ROW_TAG_INLINE => decode_item_bytes(rest),
+        ROW_TAG_INLINE => decode_item_bytes_with_limit(rest, max_item_bytes),
         ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
             let bytes = decode_slab_payload(slab, tag, rest)?;
-            decode_item_bytes(&bytes)
+            decode_item_bytes_with_limit(&bytes, max_item_bytes)
         }
         _ => Err(Error::corruption("unknown stored row tag")),
     }
@@ -286,9 +332,14 @@ pub(crate) fn stored_raw_or_slab_bytes(raw: &[u8]) -> Result<usize> {
 
 /// Encodes a projected LSI entry (`0x00 || item` if <= 4 KiB, else `0x02` pointer marker).
 pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
+    encode_lsi_value_with_limit(projected, MAX_ITEM_BYTES)
+}
+
+/// Encodes a projected LSI entry enforcing `max_item_bytes` before deciding pointer-only fallback.
+pub fn encode_lsi_value_with_limit(projected: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
     out.push(LSI_TAG_INLINE);
-    encode_item_into(projected, &mut out)?;
+    encode_item_into_with_limit(projected, max_item_bytes, &mut out)?;
     if out.len() - 1 <= SLAB_SPILL_THRESHOLD_BYTES {
         Ok(out)
     } else {
@@ -298,11 +349,16 @@ pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
 
 /// Decodes a stored LSI entry; `Ok(None)` indicates a base-row pointer fallback is required.
 pub fn decode_lsi_value(raw: &[u8]) -> Result<Option<Item>> {
+    decode_lsi_value_with_limit(raw, MAX_ITEM_BYTES)
+}
+
+/// Decodes a stored LSI entry enforcing `max_item_bytes`.
+pub fn decode_lsi_value_with_limit(raw: &[u8], max_item_bytes: usize) -> Result<Option<Item>> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty LSI entry value"))?;
     match tag {
-        LSI_TAG_INLINE => Ok(Some(decode_item_bytes(rest)?)),
+        LSI_TAG_INLINE => Ok(Some(decode_item_bytes_with_limit(rest, max_item_bytes)?)),
         LSI_TAG_BASE_PTR if rest.is_empty() => Ok(None),
         _ => Err(Error::corruption("unknown LSI entry value tag")),
     }

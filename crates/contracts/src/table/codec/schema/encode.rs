@@ -2,11 +2,13 @@
 
 use super::super::Writer;
 use crate::table::{
-    item::{AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, TableKey, validate_item},
+    item::{
+        AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, TableKey, validate_item_with_limit,
+    },
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{
         AttributeType, DistanceMetric, KeyAttribute, KeySchema, PayloadFieldType, Projection,
-        QuantizationKind, SparseMetric, SparseTokenizerMode, TableSchema,
+        QuantizationKind, SparseMetric, SparseTokenizerMode, TableOwnership, TableSchema,
     },
 };
 use model::{Error, Result};
@@ -90,7 +92,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn write_item(&mut self, item: &Item) -> Result<()> {
-        validate_item(item)?;
+        validate_item_with_limit(item, self.max_item_bytes)?;
         self.len_u32(item.len(), "table item attributes")?;
         for (k, v) in item {
             self.str(k)?;
@@ -122,7 +124,7 @@ impl Writer<'_> {
         self.opt(k.sk.as_ref(), Self::write_scalar)
     }
 
-    fn write_key_attr(&mut self, k: &KeyAttribute) -> Result<()> {
+    pub(crate) fn write_key_attr(&mut self, k: &KeyAttribute) -> Result<()> {
         self.str(&k.name)?;
         self.u8(match k.kind {
             AttributeType::String => 0,
@@ -132,12 +134,12 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_key_schema(&mut self, ks: &KeySchema) -> Result<()> {
+    pub(crate) fn write_key_schema(&mut self, ks: &KeySchema) -> Result<()> {
         self.write_key_attr(&ks.partition_key)?;
         self.opt(ks.sort_key.as_ref(), Self::write_key_attr)
     }
 
-    fn write_projection(&mut self, p: &Projection) -> Result<()> {
+    pub(crate) fn write_projection(&mut self, p: &Projection) -> Result<()> {
         match p {
             Projection::All => self.u8(0),
             Projection::KeysOnly => self.u8(1),
@@ -169,6 +171,13 @@ impl Writer<'_> {
     pub(crate) fn write_schema(&mut self, s: &TableSchema) -> Result<()> {
         self.u64(s.id.0);
         self.str(&s.name)?;
+        match s.ownership {
+            TableOwnership::User => self.u8(0),
+            TableOwnership::PlatformManaged { service } => {
+                self.u8(1);
+                self.u8(service.to_tag());
+            }
+        }
         self.write_key_schema(&s.key_schema)?;
         self.vec(&s.lsis, |w, lsi| {
             w.str(&lsi.name)?;

@@ -186,6 +186,7 @@ pub fn make_schema(id: u64, name: &str, with_sk: bool, rcu: u64, wcu: u64) -> Ta
     TableSchema {
         id: TableId(id),
         name: name.into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

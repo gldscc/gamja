@@ -269,6 +269,7 @@ mod tests {
         Arc::new(TableSchema {
             id: TableId(id),
             name: name.to_owned(),
+            ownership: contracts::table::TableOwnership::default(),
             key_schema: KeySchema {
                 partition_key: KeyAttribute {
                     name: "pk".into(),

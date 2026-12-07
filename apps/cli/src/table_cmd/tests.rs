@@ -30,6 +30,7 @@ fn schema(kind: AttributeType) -> TableSchema {
     TableSchema {
         id: TableId(1),
         name: "users".into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema,
         lsis: vec![],
         gsis: vec![],

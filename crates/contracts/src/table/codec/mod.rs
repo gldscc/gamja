@@ -1,10 +1,18 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
 mod hybrid;
+mod platform;
 mod req_dec;
 mod req_enc;
 mod resp;
 mod schema;
+
+pub use platform::{
+    decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
+    decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
+    encode_ensure_platform_tables_request, encode_platform_rpc_request,
+    encode_platform_rpc_response,
+};
 
 use super::{
     dto::{
@@ -18,7 +26,7 @@ use super::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
     },
-    item::{AttributeValue, Item},
+    item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{TableId, TableName, TableSchema},
 };
@@ -28,8 +36,11 @@ use serde::{Deserialize, Serialize};
 /// 6-byte magic header prefixing every internal Table binary wire frame.
 pub const TABLE_WIRE_MAGIC: &[u8; 6] = &model::binary::Magic::TableWire.as_6();
 
-/// Maximum encoded wire frame size accepted on decode (8 MiB).
+/// Maximum encoded wire frame size accepted on standard user decode (8 MiB).
 pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum encoded wire frame size accepted on `PlatformManaged` RPC decode (24 MiB).
+pub const MAX_PLATFORM_WIRE_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +52,8 @@ enum FrameKind {
     RpcRequest = 5,
     RpcResponse = 6,
     TransactAction = 7,
+    EnsurePlatformReq = 8,
+    EnsurePlatformReply = 9,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,7 +101,7 @@ pub enum TableRpcResponse {
     Ack,
     VectorQuery(VectorQueryResp),
     CompactVectors(CompactVectorsResp),
-    TableSchema(TableSchema),
+    TableSchema(Box<TableSchema>),
     DirectorySnapshot(PartitionDirectorySnapshot),
     PartitionRange(PartitionRange),
     PollCdc(PollCdcResp),
@@ -104,20 +117,42 @@ pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
 
 /// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format without cloning.
 pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
+    encode_item_into_with_limit(item, MAX_ITEM_BYTES, out)
+}
+
+/// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format enforcing `max_bytes`.
+pub fn encode_item_into_with_limit(item: &Item, max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
     let mut total_bytes = 0usize;
-    AttributeValue::validate_map_inner(item, 0, &mut total_bytes)?;
-    encode_framed_into(FrameKind::AttributeValue, out, |w| {
-        w.u8(6);
-        w.write_map_entries(item, 0)
-    })
+    AttributeValue::validate_map_inner(item, 0, &mut total_bytes, max_bytes)?;
+    encode_framed_into_with_limits(
+        FrameKind::AttributeValue,
+        out,
+        frame_cap_for_item_limit(max_bytes),
+        max_bytes,
+        |w| {
+            w.u8(6);
+            w.write_map_entries(item, 0)
+        },
+    )
 }
 
 pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
-    decode_framed(bytes, FrameKind::AttributeValue, |r| {
-        let val = r.read_attr(0)?;
-        val.validate()?;
-        Ok(val)
-    })
+    decode_attribute_value_with_limit(bytes, MAX_ITEM_BYTES)
+}
+
+/// Decodes a `GJTB01`-framed `AttributeValue` enforcing an explicit byte cap (`400 KiB` or `16 MiB`).
+pub fn decode_attribute_value_with_limit(bytes: &[u8], max_bytes: usize) -> Result<AttributeValue> {
+    decode_framed_with_limits(
+        bytes,
+        FrameKind::AttributeValue,
+        frame_cap_for_item_limit(max_bytes),
+        max_bytes,
+        |r| {
+            let val = r.read_attr(0)?;
+            val.validate_with_limit(max_bytes)?;
+            Ok(val)
+        },
+    )
 }
 
 /// Encodes a `TransactWriteAction` directly into `out` in `GJTB01` format without `serde_json`.
@@ -223,6 +258,14 @@ pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
     decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
 }
 
+const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
+    if max_item_bytes <= MAX_ITEM_BYTES {
+        MAX_WIRE_FRAME_BYTES
+    } else {
+        MAX_PLATFORM_WIRE_FRAME_BYTES
+    }
+}
+
 fn encode_framed(
     kind: FrameKind,
     f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
@@ -237,17 +280,30 @@ fn encode_framed_into(
     out: &mut Vec<u8>,
     f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
 ) -> Result<()> {
+    encode_framed_into_with_limits(kind, out, MAX_WIRE_FRAME_BYTES, MAX_ITEM_BYTES, f)
+}
+
+fn encode_framed_into_with_limits(
+    kind: FrameKind,
+    out: &mut Vec<u8>,
+    max_frame_bytes: usize,
+    max_item_bytes: usize,
+    f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<()> {
     let start = out.len();
-    let mut w = Writer::new_into(out, kind);
+    let mut w = Writer::new_into(out, kind, max_item_bytes);
     if let Err(err) = f(&mut w) {
         out.truncate(start);
         return Err(err);
     }
-    if out.len() - start > MAX_WIRE_FRAME_BYTES {
+    if out.len() - start > max_frame_bytes {
         out.truncate(start);
-        return Err(Error::InvalidArgument(
-            "wire frame exceeds 8 MiB limit".into(),
-        ));
+        let msg: std::borrow::Cow<'static, str> = if max_frame_bytes == MAX_WIRE_FRAME_BYTES {
+            "wire frame exceeds 8 MiB limit".into()
+        } else {
+            format!("wire frame exceeds {max_frame_bytes} byte limit").into()
+        };
+        return Err(Error::InvalidArgument(msg));
     }
     Ok(())
 }
@@ -257,7 +313,23 @@ fn decode_framed<T>(
     expected_kind: FrameKind,
     f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
 ) -> Result<T> {
-    if bytes.len() > MAX_WIRE_FRAME_BYTES || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
+    decode_framed_with_limits(
+        bytes,
+        expected_kind,
+        MAX_WIRE_FRAME_BYTES,
+        MAX_ITEM_BYTES,
+        f,
+    )
+}
+
+fn decode_framed_with_limits<T>(
+    bytes: &[u8],
+    expected_kind: FrameKind,
+    max_frame_bytes: usize,
+    max_item_bytes: usize,
+    f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
+) -> Result<T> {
+    if bytes.len() > max_frame_bytes || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
         return Err(Error::corruption("invalid table wire frame size"));
     }
     if &bytes[..6] != TABLE_WIRE_MAGIC {
@@ -266,7 +338,10 @@ fn decode_framed<T>(
     if bytes[6] != expected_kind as u8 {
         return Err(Error::corruption("unexpected table wire frame kind"));
     }
-    let mut r = Reader { buf: &bytes[7..] };
+    let mut r = Reader {
+        buf: &bytes[7..],
+        max_item_bytes,
+    };
     let val = f(&mut r)?;
     if !r.buf.is_empty() {
         return Err(Error::corruption("trailing bytes in table wire frame"));
@@ -276,14 +351,18 @@ fn decode_framed<T>(
 
 pub(crate) struct Writer<'a> {
     pub(crate) buf: &'a mut Vec<u8>,
+    pub(crate) max_item_bytes: usize,
 }
 
 impl<'a> Writer<'a> {
-    fn new_into(buf: &'a mut Vec<u8>, kind: FrameKind) -> Self {
+    fn new_into(buf: &'a mut Vec<u8>, kind: FrameKind, max_item_bytes: usize) -> Self {
         buf.reserve(8);
         buf.extend_from_slice(TABLE_WIRE_MAGIC);
         buf.push(kind as u8);
-        Self { buf }
+        Self {
+            buf,
+            max_item_bytes,
+        }
     }
 
     pub(crate) fn u8(&mut self, v: u8) {
@@ -378,6 +457,7 @@ impl<'a> Writer<'a> {
 
 pub(crate) struct Reader<'a> {
     pub(crate) buf: &'a [u8],
+    pub(crate) max_item_bytes: usize,
 }
 
 impl<'a> Reader<'a> {

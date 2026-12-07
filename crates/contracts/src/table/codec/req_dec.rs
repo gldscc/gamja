@@ -74,7 +74,7 @@ impl<'a> Reader<'a> {
             expr_attr_names: p.names,
             expr_attr_values: p.values,
         };
-        c.validate()?;
+        c.validate_with_limit(self.max_item_bytes)?;
         Ok(c)
     }
 
@@ -96,7 +96,7 @@ impl<'a> Reader<'a> {
             expr_attr_names: p.names,
             expr_attr_values: p.values,
         };
-        u.validate()?;
+        u.validate_with_limit(self.max_item_bytes)?;
         Ok(u)
     }
 
@@ -136,7 +136,7 @@ impl<'a> Reader<'a> {
             },
             _ => return Err(Error::corruption("unknown transact write action tag")),
         };
-        act.validate()?;
+        act.validate_with_limit(self.max_item_bytes)?;
         Ok(act)
     }
 
@@ -174,7 +174,7 @@ impl<'a> Reader<'a> {
                     condition: self.opt(Self::read_cond)?,
                     return_values: self.read_rv()?,
                 };
-                r.validate()?;
+                r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::PutItem(r))
             }
             1 => {
@@ -196,7 +196,7 @@ impl<'a> Reader<'a> {
                     condition: self.opt(Self::read_cond)?,
                     return_values: self.read_rv()?,
                 };
-                r.validate()?;
+                r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::UpdateItem(r))
             }
             3 => {
@@ -273,7 +273,7 @@ impl<'a> Reader<'a> {
                 let r = BatchWriteReq {
                     tables: self.read_batch_write_tables()?,
                 };
-                r.validate()?;
+                r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::BatchWrite(r))
             }
             _ => Err(Error::corruption("unknown table RPC request tag")),
@@ -287,7 +287,7 @@ impl<'a> Reader<'a> {
                     client_request_token: self.opt(|r| r.str(64))?,
                     items: self.vec(MAX_TRANSACT_WRITE_ITEMS, Self::read_tx_action)?,
                 };
-                r.validate()?;
+                r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::TransactWrite(r))
             }
             9 => {
@@ -296,7 +296,7 @@ impl<'a> Reader<'a> {
                     partition_id: PartitionId(self.u64()?),
                     action: self.read_tx_action()?,
                 };
-                r.validate()?;
+                r.validate_with_limit(self.max_item_bytes)?;
                 Ok(TableRpcRequest::PrepareTransact(r))
             }
             10 => {

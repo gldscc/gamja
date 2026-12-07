@@ -263,14 +263,17 @@ impl ControllerStore {
         &self,
         exclusive_start: Option<&str>,
         limit: usize,
+        scope: transport::ListTablesScope,
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
-        let mut iter = snap
-            .catalog
-            .table_catalog
-            .tables
-            .values()
-            .filter(|t| exclusive_start.is_none_or(|start| t.name.as_str() > start));
+        let mut iter = snap.catalog.table_catalog.tables.values().filter(|t| {
+            let in_scope = match scope {
+                transport::ListTablesScope::UserOnly => !t.is_platform_managed(),
+                transport::ListTablesScope::PlatformOnly => t.is_platform_managed(),
+                transport::ListTablesScope::All => true,
+            };
+            in_scope && exclusive_start.is_none_or(|start| t.name.as_str() > start)
+        });
         let page: Vec<TableSchema> = iter.by_ref().take(limit).cloned().collect();
         let has_more = iter.next().is_some();
         Ok((page, has_more))
@@ -290,7 +293,6 @@ impl ControllerStore {
             .cloned())
     }
 
-    #[cfg(test)]
     pub fn allocate_table_id(&self) -> TableId {
         let snap = self.snapshot.load();
         let max_existing = snap

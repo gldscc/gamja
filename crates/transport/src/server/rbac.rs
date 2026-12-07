@@ -114,6 +114,24 @@ fn peer_role_principal(role: PeerRole, node_id: &str) -> Result<Principal> {
     .map_err(|_| Error::Unauthorized)
 }
 
+/// Enforce `PEER_POLICIES` `peer:PlatformTable{Read,Write}` authorization for `role`
+/// targeting `arn:gamja:platform-table:::service/<service>/<table>`.
+pub fn authorize_platform_table_peer(
+    role: PeerRole,
+    service: contracts::table::PlatformService,
+    table_name: &str,
+    is_write: bool,
+) -> Result<()> {
+    let action = if is_write {
+        peer_actions::PLATFORM_TABLE_WRITE
+    } else {
+        peer_actions::PLATFORM_TABLE_READ
+    };
+    let resource = contracts::table::platform_table_arn(service, table_name);
+    let principal = peer_role_principal(role, "platform-table")?;
+    require_peer_action(&principal, role, action, &resource, None)
+}
+
 fn eval_peer_policy(
     principal: &Principal,
     role: PeerRole,
@@ -240,7 +258,7 @@ pub(crate) fn authorize_resolved_route(
             };
             Ok(AuthorizedScope::Catalog { role })
         }
-        RouteRbacPolicy::Table => {
+        RouteRbacPolicy::Table | RouteRbacPolicy::PlatformTable => {
             let role = if let Some((role, ref ap)) = authz {
                 require_peer_action(
                     ap,
@@ -444,15 +462,19 @@ mod tests {
         sync::Arc,
     };
 
-    const ALL_ROLES: [PeerRole; 11] = [
+    const ALL_ROLES: [PeerRole; 15] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
+        PeerRole::IdVault,
+        PeerRole::Autopilot,
         PeerRole::GatewayS3,
         PeerRole::GatewayNfs,
         PeerRole::GatewayTable,
         PeerRole::GatewayRegistry,
         PeerRole::GatewayWebdav,
+        PeerRole::GatewaySqs,
+        PeerRole::GatewayRdb,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,

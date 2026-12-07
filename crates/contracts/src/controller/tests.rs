@@ -391,3 +391,30 @@ fn heartbeat_reply_domain_revisions_roundtrip_default_and_deny_unknown() {
         serde_json::from_str::<ControlDomainRevisions>(r#"{"topology":1,"unknown":9}"#).is_err()
     );
 }
+
+#[test]
+fn peer_role_covers_stage2_roles() {
+    for (role, expected) in [
+        (PeerRole::IdVault, "id-vault"),
+        (PeerRole::Autopilot, "autopilot"),
+        (PeerRole::GatewaySqs, "gateway-sqs"),
+        (PeerRole::GatewayRdb, "gateway-rdb"),
+        (PeerRole::Agent, "agent"),
+        (PeerRole::Controller, "controller"),
+        (PeerRole::Console, "console"),
+        (PeerRole::GatewayS3, "gateway-s3"),
+        (PeerRole::GatewayNfs, "gateway-nfs"),
+        (PeerRole::GatewayTable, "gateway-table"),
+        (PeerRole::GatewayRegistry, "gateway-registry"),
+        (PeerRole::GatewayWebdav, "gateway-webdav"),
+        (PeerRole::CsiNode, "csi-node"),
+        (PeerRole::CsiController, "csi-controller"),
+        (PeerRole::CliAdmin, "cli-admin"),
+    ] {
+        assert_eq!(role.as_str(), expected);
+        assert_eq!(PeerRole::parse(expected), Some(role));
+        assert_eq!(expected.parse::<PeerRole>().unwrap(), role);
+        json_roundtrip(&role);
+    }
+    assert_eq!(PeerRole::parse("unknown"), None);
+}

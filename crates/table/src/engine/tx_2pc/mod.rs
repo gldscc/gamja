@@ -9,7 +9,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
-        projection::{enforce_split_range_tx, load_row_tx},
+        projection::{enforce_split_range_tx, load_row_tx_with_limit},
         store_io::scan_snapshot_prefix,
         write_tx::TableWriteTx,
     },
@@ -328,7 +328,8 @@ impl TableEngine {
             enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)), now_ms)?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
 
-            let old_item = load_row_tx(tx, table_id, &key)?.map(|(doc, _)| doc);
+            let old_item = load_row_tx_with_limit(tx, table_id, &key, schema.max_item_bytes())?
+                .map(|(doc, _)| doc);
             validate_action_preconditions(&req.action, &schema, &key, old_item.as_ref())?;
 
             let record = PreparedTxRecord {
@@ -405,7 +406,8 @@ impl TableEngine {
 
             let schema = self.get_table_schema_for_write(tx, rec.table_id)?;
             let key = extract_action_key(&rec.action, &schema)?;
-            let cur_old = load_row_tx(tx, rec.table_id, &key)?.map(|(doc, _)| doc);
+            let cur_old = load_row_tx_with_limit(tx, rec.table_id, &key, schema.max_item_bytes())?
+                .map(|(doc, _)| doc);
             if hash_opt_item(cur_old.as_ref())? != rec.expected_old_hash {
                 return Err(TableConflict::PreparedItemChanged.into());
             }

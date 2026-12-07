@@ -2,7 +2,7 @@ use super::decode_u64_meta;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{decode_cdc_from_snapshot, encode_lsi_value, release_slab_blob_tx},
+        codec::{decode_cdc_from_snapshot_with_limit, encode_lsi_value, release_slab_blob_tx},
         projection::{extract_gsi_keys, load_counters_tx, project_gsi_item, save_counters_tx},
         store_io::scan_snapshot_range,
         write_tx::TableWriteTx,
@@ -29,14 +29,14 @@ impl<'a> GsiApplier<'a> {
     /// Polls ordered `/cdc/` records strictly after `req.after_sequence` up to `req.limit`.
     pub fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         req.validate()?;
-        let _schema = self.engine.get_table_schema(req.table_id)?;
+        let schema = self.engine.get_table_schema(req.table_id)?;
         let snap = self.engine.store.snapshot()?;
         let raw_seq = snap.get(&keys::meta_key(req.table_id, b"cdc_seq")?)?;
         let high_watermark = decode_u64_meta(raw_seq.as_deref(), "invalid cdc_seq metadata")?;
         let records = scan_cdc_after_snap(
             &snap,
             self.engine.slab_port().as_ref(),
-            req.table_id,
+            &schema,
             req.after_sequence,
             req.limit,
             None,
@@ -185,7 +185,7 @@ impl<'a> GsiApplier<'a> {
         let records = scan_cdc_after_snap(
             &snap,
             self.engine.slab_port().as_ref(),
-            table_id,
+            &schema,
             cur_ack,
             effective_limit,
             Some(&mut cdc_keys),
@@ -239,16 +239,17 @@ impl<'a> GsiApplier<'a> {
 fn scan_cdc_after_snap(
     snap: &Snapshot,
     slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
+    schema: &TableSchema,
     after_sequence: u64,
     limit: usize,
     mut cdc_keys: Option<&mut Vec<Vec<u8>>>,
 ) -> Result<Vec<TableStreamRecord>> {
-    let start = keys::cdc_key(table_id, after_sequence.saturating_add(1))?;
-    let end = keys::prefix_end(&keys::cdc_prefix(table_id)?);
+    let start = keys::cdc_key(schema.id, after_sequence.saturating_add(1))?;
+    let end = keys::prefix_end(&keys::cdc_prefix(schema.id)?);
+    let max_item_bytes = schema.max_item_bytes();
     let mut records = Vec::new();
     scan_snapshot_range(snap, &start, end.as_deref(), None, true, |k, v| {
-        let rec = decode_cdc_from_snapshot(snap, slab, v)?;
+        let rec = decode_cdc_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
         if let Some(keys_out) = cdc_keys.as_deref_mut() {
             keys_out.push(k.to_vec());
         }

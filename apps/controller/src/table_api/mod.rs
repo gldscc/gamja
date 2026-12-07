@@ -1,6 +1,7 @@
 //! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`.
 
 mod crud;
+mod platform;
 mod rpc;
 
 use crate::{
@@ -24,11 +25,15 @@ const TABLE_READ_ROLES: &[PeerRole] = &[
     PeerRole::Console,
     PeerRole::CliAdmin,
     PeerRole::Agent,
+    PeerRole::IdVault,
+    PeerRole::Autopilot,
     PeerRole::GatewayS3,
     PeerRole::GatewayNfs,
     PeerRole::GatewayTable,
     PeerRole::GatewayRegistry,
     PeerRole::GatewayWebdav,
+    PeerRole::GatewaySqs,
+    PeerRole::GatewayRdb,
     PeerRole::CsiController,
     PeerRole::CsiNode,
 ];
@@ -49,6 +54,21 @@ const TABLE_ADMIN_ROLES: &[PeerRole] = &[
     PeerRole::GatewayTable,
 ];
 
+const PLATFORM_ENSURE_ROLES: &[PeerRole] = &[
+    PeerRole::Agent,
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::IdVault,
+    PeerRole::Autopilot,
+    PeerRole::GatewayS3,
+    PeerRole::GatewayNfs,
+    PeerRole::GatewayTable,
+    PeerRole::GatewayRegistry,
+    PeerRole::GatewayWebdav,
+    PeerRole::GatewaySqs,
+    PeerRole::GatewayRdb,
+];
+
 pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
@@ -65,7 +85,7 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/tables/describe" => {
-            dispatch_read(
+            dispatch_read_with_peer(
                 consensus,
                 req,
                 TABLE_READ_ROLES,
@@ -78,13 +98,14 @@ pub(crate) async fn handle_request(
             if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
                 return resp;
             }
+            let peer_role = req.peer.as_ref().map(|p| p.role);
             let body: ListTablesRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("table list worker failed", move || {
-                crud::handle_list_tables(&consensus, body)
+                crud::handle_list_tables(&consensus, peer_role, body)
             })
             .await
         }
@@ -99,7 +120,7 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/tables/directory" => {
-            dispatch_read(
+            dispatch_read_with_peer(
                 consensus,
                 req,
                 TABLE_READ_ROLES,
@@ -132,8 +153,41 @@ pub(crate) async fn handle_request(
             )
             .await
         }
+        "/v1/ctrl/table/ensure-platform" => {
+            dispatch_write(
+                consensus,
+                req,
+                PLATFORM_ENSURE_ROLES,
+                "platform table ensure worker failed",
+                platform::handle_ensure_platform_tables,
+            )
+            .await
+        }
         _ => error_json(404, "unknown controller table API path"),
     }
+}
+
+async fn dispatch_read_with_peer<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ConsensusEngine, Option<PeerRole>, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
+        return resp;
+    }
+    let peer_role = req.peer.as_ref().map(|p| p.role);
+    let body: Req = match parse_json_body(&req.body) {
+        Ok(v) => v,
+        Err(err) => return error_response(err),
+    };
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || handler(&consensus, peer_role, body)).await
 }
 
 async fn dispatch_read<Req, F>(

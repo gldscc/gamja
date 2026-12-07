@@ -463,6 +463,10 @@ impl RouterState {
                 &session.principal,
             )
             .await?
+        } else if path == "/console/api/admin/platform-tables"
+            || path.starts_with("/console/api/admin/platform-tables/")
+        {
+            self.handle_admin_platform_tables(is_get, &path).await?
         } else if path.starts_with("/console/api/admin/auth/") {
             self.handle_admin_auth(admin_ctx).await?
         } else if path.starts_with("/console/api/admin/shield/") {
@@ -500,6 +504,8 @@ fn is_wave2_route(path: &str) -> bool {
         || path.starts_with("/console/api/admin/projections/")
         || path == "/console/api/admin/autorag"
         || path.starts_with("/console/api/admin/autorag/")
+        || path == "/console/api/admin/platform-tables"
+        || path.starts_with("/console/api/admin/platform-tables/")
         || path.starts_with("/console/api/admin/auth/")
         || path.starts_with("/console/api/admin/shield/")
         || path == "/console/api/events/stream"

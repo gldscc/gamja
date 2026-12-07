@@ -6,6 +6,7 @@ mod branch;
 mod bridge;
 mod embedder;
 mod metrics;
+mod platform;
 mod workers;
 
 pub use auto_rag::{
@@ -91,6 +92,7 @@ pub struct TableRuntime {
     pub(crate) gsi_sink: Arc<dyn GsiRecordSink>,
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
+    pub(crate) ensure_lock: parking_lot::Mutex<()>,
 }
 
 impl TableRuntime {
@@ -190,6 +192,7 @@ impl TableRuntime {
             gsi_sink,
             maintenance,
             auto_rag,
+            ensure_lock: parking_lot::Mutex::new(()),
         }))
     }
 
@@ -484,6 +487,13 @@ impl PartitionDirectoryPort for TableRuntime {
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
         let dir = self.get_directory(table_id)?;
         dir.locate(pk_bytes).cloned()
+    }
+
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.engine
+            .get_table_schema(table_id)
+            .ok()
+            .map(|s| s.is_platform_managed())
     }
 }
 

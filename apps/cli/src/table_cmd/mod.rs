@@ -25,11 +25,12 @@ use model::{Error, Result};
 use std::{collections::BTreeSet, ffi::OsString, net::SocketAddr, path::Path};
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, ControllerClient, DEFAULT_PKI_DIR,
-    DescribeTableReply, DescribeTableRequest, ListTablesRequest, SplitPartitionRequest,
+    DescribeTableReply, DescribeTableRequest, ListTablesRequest, ListTablesScope,
+    SplitPartitionRequest,
 };
 
 const TABLE_USAGE: &str = "usage:
-  gamja table list [--limit <n>] [--start-after <table-name>]
+  gamja table list [--platform] [--limit <n>] [--start-after <table-name>]
   gamja table describe <table>
   gamja table split-partition <table> <partition-id> [--split-key <value> | --split-key-hex <hex>] [--expected-epoch <n>]
   gamja table compact-vectors <table> <index> [--partition-id <id>]
@@ -58,9 +59,11 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     let ctrl = conn.connect_controller()?;
     let mut limit: usize = 100;
     let mut exclusive_start_table_name: Option<String> = None;
+    let mut scope = ListTablesScope::UserOnly;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
+            "--platform" => scope = ListTablesScope::PlatformOnly,
             "--limit" => limit = cursor.next_num("--limit requires a count (1..=256)")?,
             "--start-after" => {
                 let name = cursor.next_string("--start-after requires a table name")?;
@@ -69,7 +72,8 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown table list flag (expected --limit or --start-after)".into(),
+                    "unknown table list flag (expected --platform, --limit, or --start-after)"
+                        .into(),
                 ));
             }
         }
@@ -77,6 +81,7 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     let req = ListTablesRequest {
         exclusive_start_table_name,
         limit,
+        scope,
     };
     format.present(&ctrl.list_tables(&req)?)
 }

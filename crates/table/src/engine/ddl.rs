@@ -27,6 +27,10 @@ impl TableEngine {
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
+        self.with_table_io_class(schema, || self.create_table_inner(schema))
+    }
+
+    fn create_table_inner(&self, schema: &TableSchema) -> Result<()> {
         let ctx = WriteContext {
             table_id: schema.id,
             kind: WriteOpKind::CreateTable,
@@ -88,15 +92,26 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let releases = {
-            let _ddl_guard = self.schema_catalog.lock_ddl();
-            let _write_guard = self.lock_write_shard(table_id);
-            let plan = self.plan_table_delete(table_id)?;
-            let releases = self.execute_table_delete_batches(table_id, &ctx, &plan)?;
-            self.cold_runtime
-                .perf()
-                .adjust_hot_extent_bytes(0, plan.deleted_extent_bytes);
-            releases
+        let is_platform = self
+            .get_table_schema(table_id)
+            .is_ok_and(|s| s.is_platform_managed());
+        let run = || {
+            let releases = {
+                let _ddl_guard = self.schema_catalog.lock_ddl();
+                let _write_guard = self.lock_write_shard(table_id);
+                let plan = self.plan_table_delete(table_id)?;
+                let releases = self.execute_table_delete_batches(table_id, &ctx, &plan)?;
+                self.cold_runtime
+                    .perf()
+                    .adjust_hot_extent_bytes(0, plan.deleted_extent_bytes);
+                releases
+            };
+            Ok::<_, Error>(releases)
+        };
+        let releases = if is_platform {
+            model::io::with_class(model::io::Class::Control, run)?
+        } else {
+            run()?
         };
         for pending in releases {
             pending.flush();

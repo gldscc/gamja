@@ -31,9 +31,14 @@ pub struct CompiledCondition<'a> {
 }
 
 impl<'a> CompiledCondition<'a> {
-    /// Compiles and validates a `ConditionExpr`.
+    /// Compiles and validates a `ConditionExpr` enforcing the standard 400 KiB attribute limit.
     pub fn compile(expr: &'a ConditionExpr) -> Result<Self> {
-        expr.validate()?;
+        Self::compile_with_limit(expr, contracts::table::MAX_ITEM_BYTES)
+    }
+
+    /// Compiles and validates a `ConditionExpr` enforcing `max_attr_bytes`.
+    pub fn compile_with_limit(expr: &'a ConditionExpr, max_attr_bytes: usize) -> Result<Self> {
+        expr.validate_with_limit(max_attr_bytes)?;
         let node = parser::parse_condition(
             &expr.expression,
             &expr.expr_attr_names,
@@ -120,9 +125,14 @@ pub struct CompiledUpdate<'a> {
 }
 
 impl<'a> CompiledUpdate<'a> {
-    /// Compiles and validates an `UpdateExpr`.
+    /// Compiles and validates an `UpdateExpr` enforcing the standard 400 KiB attribute limit.
     pub fn compile(expr: &'a UpdateExpr) -> Result<Self> {
-        expr.validate()?;
+        Self::compile_with_limit(expr, contracts::table::MAX_ITEM_BYTES)
+    }
+
+    /// Compiles and validates an `UpdateExpr` enforcing `max_attr_bytes`.
+    pub fn compile_with_limit(expr: &'a UpdateExpr, max_attr_bytes: usize) -> Result<Self> {
+        expr.validate_with_limit(max_attr_bytes)?;
         let plan = parser::parse_update(
             &expr.expression,
             &expr.expr_attr_names,
@@ -142,13 +152,32 @@ impl<'a> CompiledUpdate<'a> {
         key_schema: &KeySchema,
         return_values: ReturnValues,
     ) -> Result<(Item, Option<Item>)> {
-        update::apply_update(
+        self.apply_with_limit(
+            current,
+            key,
+            key_schema,
+            return_values,
+            contracts::table::MAX_ITEM_BYTES,
+        )
+    }
+
+    /// Atomically applies the update to `current` enforcing `max_item_bytes`.
+    pub fn apply_with_limit(
+        &self,
+        current: Option<&Item>,
+        key: &TableKey,
+        key_schema: &KeySchema,
+        return_values: ReturnValues,
+        max_item_bytes: usize,
+    ) -> Result<(Item, Option<Item>)> {
+        update::apply_update_with_limit(
             &self.plan,
             current,
             key,
             key_schema,
             self.values,
             return_values,
+            max_item_bytes,
         )
     }
 

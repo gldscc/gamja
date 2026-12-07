@@ -165,6 +165,12 @@ async fn dispatch_authorized_route(
         RouteId::TableOp => dispatch_table(TableRoute::Op, request, authorized, state).await,
         RouteId::TableSplit => dispatch_table(TableRoute::Split, request, authorized, state).await,
         RouteId::TableAdmin => dispatch_table(TableRoute::Admin, request, authorized, state).await,
+        RouteId::PlatformTableOp => {
+            dispatch_table(TableRoute::PlatformOp, request, authorized, state).await
+        }
+        RouteId::PlatformTableEnsure => {
+            dispatch_table(TableRoute::PlatformEnsure, request, authorized, state).await
+        }
     }
 }
 
@@ -353,6 +359,20 @@ async fn dispatch_table(
                     .await;
             };
             table::op(request, role, state).await
+        }
+        TableRoute::PlatformOp => {
+            let rbac::AuthorizedScope::Table { role } = authorized else {
+                return reject_pre_body(request.into_body(), reply_error(Error::Unauthorized))
+                    .await;
+            };
+            table::platform_op(request, role, state).await
+        }
+        TableRoute::PlatformEnsure => {
+            let rbac::AuthorizedScope::Table { role } = authorized else {
+                return reject_pre_body(request.into_body(), reply_error(Error::Unauthorized))
+                    .await;
+            };
+            table::platform_ensure(request, role, state).await
         }
         TableRoute::Admin => table::admin(request, state).await,
         TableRoute::Split => table::split(request, state).await,

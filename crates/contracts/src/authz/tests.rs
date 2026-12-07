@@ -75,6 +75,7 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:registry:::repository/team/app",
         "arn:gamja:webdav:::share/docs/sub",
         "arn:gamja:volumes::root:volume/vol-1",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
     ] {
         assert!(parse_arn(valid).is_ok(), "failed to parse {valid}");
     }
@@ -85,6 +86,8 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:iam::acme:static/key",
         "arn:aws:s3:::bucket/../secret",
         "arn:gamja:registry:::repository/../evil",
+        "arn:gamja:platform-table:::service/idp",
+        "arn:gamja:platform-table:::table/orders",
     ] {
         assert!(parse_arn(invalid).is_err(), "must reject {invalid}");
     }
@@ -817,4 +820,250 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
             "role={role} admin on"
         );
     }
+}
+
+#[test]
+fn email_verified_condition_and_platform_table_peer_policies() {
+    let trust_pol = compile_policy(
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity",
+             "Condition":{"Bool":{"gamja:email_verified":"true"}}}
+        ]}"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+    let p_unverified = role_principal("acme", "reader", "s1");
+    assert_eq!(
+        evaluate_trust_policy(
+            &trust_pol,
+            "acme",
+            &RequestContext::new(
+                &p_unverified,
+                "sts:AssumeRoleWithWebIdentity",
+                "arn:gamja:iam::acme:role/reader",
+                100,
+            ),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(
+            &trust_pol,
+            "acme",
+            &RequestContext::new(
+                &p_unverified,
+                "sts:AssumeRoleWithWebIdentity",
+                "arn:gamja:iam::acme:role/reader",
+                100,
+            )
+            .with_email_verified(Some(true)),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+
+    let mut verified_claims_spec = AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::acme:assumed-role/reader/s2".into(),
+        namespace: "acme".into(),
+        userid: "reader:s2".into(),
+        role_name: Some("reader".into()),
+        role_session_name: Some("s2".into()),
+        source_identity: None,
+        issuer: Some("https://idp.example.com".into()),
+        sub: Some("u-1".into()),
+        aud: vec![],
+        tags: BTreeMap::new(),
+        transitive_tag_keys: vec![],
+        claims: BTreeMap::from([("email_verified".into(), vec!["true".into()])]),
+        auth_method: AuthMethod::OidcBearer,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    };
+    let p_claim = Principal::authenticated(verified_claims_spec.clone()).unwrap();
+    assert_eq!(
+        evaluate_trust_policy(
+            &trust_pol,
+            "acme",
+            &RequestContext::new(
+                &p_claim,
+                "sts:AssumeRoleWithWebIdentity",
+                "arn:gamja:iam::acme:role/reader",
+                100,
+            ),
+            &mut NoTrace
+        ),
+        Decision::Allow
+    );
+    verified_claims_spec
+        .claims
+        .insert("email_verified".into(), vec!["false".into()]);
+    let p_claim_false = Principal::authenticated(verified_claims_spec).unwrap();
+    assert_eq!(
+        evaluate_trust_policy(
+            &trust_pol,
+            "acme",
+            &RequestContext::new(
+                &p_claim_false,
+                "sts:AssumeRoleWithWebIdentity",
+                "arn:gamja:iam::acme:role/reader",
+                100,
+            ),
+            &mut NoTrace
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // Verify PEER_POLICIES platform-table ACL matrix across Stage 2 roles.
+    let check_peer = |role: &str, action: &str, service: &str, table: &str| -> bool {
+        let pol = builtin::peer_policy_for_role_name(role).expect("missing peer policy");
+        let set = EffectiveSet::build(EffectiveSetInput {
+            identity_docs: vec![AuthzDoc {
+                doc_id: format!("peer-{role}"),
+                authoring_namespace: "root".into(),
+                kind: PolicyKind::Managed,
+                policy: pol,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let peer = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::Peer,
+            arn: format!("arn:gamja:peer:::{role}/n1"),
+            namespace: "root".into(),
+            userid: format!("{role}/n1"),
+            role_name: Some(role.into()),
+            role_session_name: None,
+            source_identity: None,
+            issuer: None,
+            sub: None,
+            aud: vec![],
+            tags: BTreeMap::new(),
+            transitive_tag_keys: vec![],
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::PeerMtls,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: Some("n1".into()),
+        })
+        .unwrap();
+        let res = format!("arn:gamja:platform-table:::service/{service}/{table}");
+        evaluate(
+            &set,
+            &RequestContext::new(&peer, action, &res, 100),
+            &mut NoTrace,
+        )
+        .is_allow()
+    };
+
+    assert!(check_peer(
+        "id-vault",
+        "peer:PlatformTableWrite",
+        "idp",
+        "_gamja.idp.directory"
+    ));
+    assert!(check_peer(
+        "id-vault",
+        "peer:PlatformTableWrite",
+        "vault",
+        "_gamja.vault.secrets"
+    ));
+    assert!(check_peer(
+        "id-vault",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.sessions"
+    ));
+    assert!(!check_peer(
+        "id-vault",
+        "peer:PlatformTableRead",
+        "s3",
+        "_gamja.s3.buckets"
+    ));
+
+    assert!(check_peer(
+        "gateway-table",
+        "peer:PlatformTableRead",
+        "auth",
+        "_gamja.auth.policies"
+    ));
+    assert!(check_peer(
+        "gateway-table",
+        "peer:PlatformTableRead",
+        "shield",
+        "_gamja.shield.events"
+    ));
+    assert!(!check_peer(
+        "gateway-table",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.policies"
+    ));
+    for forbidden in ["idp", "vault", "s3", "registry", "sqs", "rdb"] {
+        assert!(
+            !check_peer(
+                "gateway-table",
+                "peer:PlatformTableRead",
+                forbidden,
+                &format!("_gamja.{forbidden}.t")
+            ),
+            "gateway-table must have 0 access to {forbidden}"
+        );
+    }
+    assert!(check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
+        "autorag",
+        "_gamja.autorag.outbox"
+    ));
+    assert!(!check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
+        "autorag",
+        "_gamja.autorag.policies"
+    ));
+    assert!(check_peer(
+        "gateway-sqs",
+        "peer:PlatformTableWrite",
+        "sqs",
+        "_gamja.sqs.queues"
+    ));
+    assert!(check_peer(
+        "gateway-rdb",
+        "peer:PlatformTableWrite",
+        "rdb",
+        "_gamja.rdb.meta"
+    ));
+    assert!(check_peer(
+        "autopilot",
+        "peer:PlatformTableWrite",
+        "autopilot",
+        "_gamja.autopilot.state"
+    ));
+    assert!(check_peer(
+        "console",
+        "gamja:InspectPlatformTable",
+        "idp",
+        "_gamja.idp.directory"
+    ));
+    assert!(check_peer(
+        "console",
+        "peer:PlatformTableRead",
+        "registry",
+        "_gamja.registry.tags"
+    ));
+    assert!(!check_peer(
+        "console",
+        "peer:PlatformTableWrite",
+        "registry",
+        "_gamja.registry.tags"
+    ));
 }

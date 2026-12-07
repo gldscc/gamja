@@ -130,7 +130,9 @@ async fn handle_request(
             handle_admin_and_placement_route(state, req).await
         }
 
-        path if path.starts_with("/v1/ctrl/tables/") => {
+        path if path.starts_with("/v1/ctrl/tables/")
+            || path == "/v1/ctrl/table/ensure-platform" =>
+        {
             crate::table_api::handle_request(&state.consensus, req).await
         }
         path if is_ops_route(path) => crate::ops_api::handle_request(&state.consensus, req).await,

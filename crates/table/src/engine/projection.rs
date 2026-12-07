@@ -3,10 +3,11 @@
 use crate::{
     engine::{
         codec::{
-            SplitFenceState, TableCounters, decode_lsi_value, decode_row_from_write_tx,
-            encode_cdc_for_write_tx, encode_lsi_value, encode_row_for_write_tx,
-            encode_vec_delta_live, encode_vec_delta_tombstone, release_slab_blob_tx,
-            stored_row_logical_bytes,
+            SplitFenceState, TableCounters, decode_lsi_value_with_limit,
+            decode_row_from_snapshot_with_limit, decode_row_from_write_tx_with_limit,
+            encode_cdc_for_write_tx_with_limit, encode_lsi_value_with_limit,
+            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
+            release_slab_blob_tx, stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -14,7 +15,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, CdcEventKind, GlobalSecondaryIndex, Item, KeyScalar,
-    LocalSecondaryIndex, PartitionId, Projection, TableId, TableKey, TableSchema,
+    LocalSecondaryIndex, MAX_ITEM_BYTES, PartitionId, Projection, TableId, TableKey, TableSchema,
     TableStreamRecord,
 };
 use model::{Error, Result};
@@ -80,10 +81,20 @@ pub fn load_row_tx(
     table_id: TableId,
     key: &TableKey,
 ) -> Result<Option<(Item, usize)>> {
+    load_row_tx_with_limit(tx, table_id, key, MAX_ITEM_BYTES)
+}
+
+/// Reads an existing `Item` at `(table_id, key)` inside `tx` enforcing `max_item_bytes`.
+pub fn load_row_tx_with_limit(
+    tx: &TableWriteTx,
+    table_id: TableId,
+    key: &TableKey,
+    max_item_bytes: usize,
+) -> Result<Option<(Item, usize)>> {
     let r_key = keys::row_key(table_id, key)?;
     tx.with_value(&r_key, |raw| {
         let bytes = stored_row_logical_bytes(raw)?;
-        let item = decode_row_from_write_tx(tx, raw)?;
+        let item = decode_row_from_write_tx_with_limit(tx, raw, max_item_bytes)?;
         Ok((item, bytes))
     })
 }
@@ -120,6 +131,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     } else {
         None
     };
+    let max_item_bytes = schema.max_item_bytes();
     let new_logical_bytes = if let Some(item) = new_item {
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
@@ -127,7 +139,8 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
                 "item primary key attributes do not match target key".into(),
             ));
         }
-        let encoded = encode_row_for_write_tx(tx, item, old_raw.as_deref())?;
+        let encoded =
+            encode_row_for_write_tx_with_limit(tx, item, old_raw.as_deref(), max_item_bytes)?;
         let logical = stored_row_logical_bytes(&encoded)?;
         tx.put_owned(r_key, encoded)?;
         logical
@@ -191,7 +204,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
             new_image: new_item.cloned(),
         };
         let c_key = keys::cdc_key(table_id, next_seq)?;
-        let cdc_val = encode_cdc_for_write_tx(tx, &rec)?;
+        let cdc_val = encode_cdc_for_write_tx_with_limit(tx, &rec, max_item_bytes)?;
         tx.put_owned(c_key, cdc_val)?;
         tx.put(&seq_key, &next_seq.to_be_bytes())?;
         counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
@@ -237,7 +250,10 @@ fn project_lsis(
         }
         if let (Some(nk), Some(item)) = (new_k, new_item) {
             let projected = project_lsi_item(item, schema, lsi);
-            tx.put_owned(nk, encode_lsi_value(&projected)?)?;
+            tx.put_owned(
+                nk,
+                encode_lsi_value_with_limit(&projected, schema.max_item_bytes())?,
+            )?;
         }
     }
     Ok(())
@@ -519,12 +535,24 @@ pub fn resolve_lsi_item_from_snap(
     key: &TableKey,
     raw_lsi: &[u8],
 ) -> Result<Option<Item>> {
-    match decode_lsi_value(raw_lsi)? {
+    resolve_lsi_item_from_snap_with_limit(snap, slab, table_id, key, raw_lsi, MAX_ITEM_BYTES)
+}
+
+/// Decodes an LSI entry enforcing `max_item_bytes`, falling back to the primary row when pointer-only.
+pub fn resolve_lsi_item_from_snap_with_limit(
+    snap: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
+    table_id: TableId,
+    key: &TableKey,
+    raw_lsi: &[u8],
+    max_item_bytes: usize,
+) -> Result<Option<Item>> {
+    match decode_lsi_value_with_limit(raw_lsi, max_item_bytes)? {
         Some(item) => Ok(Some(item)),
         None => {
             let r_key = keys::row_key(table_id, key)?;
             snap.get_with(&r_key, |raw_row| {
-                crate::engine::codec::decode_row_from_snapshot(snap, slab, raw_row)
+                decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)
             })
         }
     }
@@ -539,12 +567,26 @@ pub fn resolve_gsi_item_from_snap(
     base_key: &TableKey,
     raw_gsi: &[u8],
 ) -> Result<Option<Item>> {
-    match decode_lsi_value(raw_gsi)? {
+    resolve_gsi_item_from_snap_with_limit(snap, slab, schema, gsi, base_key, raw_gsi)
+}
+
+/// Decodes a materialized GSI entry enforcing `schema.max_item_bytes()`.
+pub fn resolve_gsi_item_from_snap_with_limit(
+    snap: &volume::Snapshot,
+    slab: &dyn contracts::slab::SlabPort,
+    schema: &TableSchema,
+    gsi: &GlobalSecondaryIndex,
+    base_key: &TableKey,
+    raw_gsi: &[u8],
+) -> Result<Option<Item>> {
+    let max_item_bytes = schema.max_item_bytes();
+    match decode_lsi_value_with_limit(raw_gsi, max_item_bytes)? {
         Some(item) => Ok(Some(item)),
         None => {
             let r_key = keys::row_key(schema.id, base_key)?;
             snap.get_with(&r_key, |raw_row| {
-                let full = crate::engine::codec::decode_row_from_snapshot(snap, slab, raw_row)?;
+                let full =
+                    decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)?;
                 Ok(project_gsi_item(&full, schema, gsi).into_owned())
             })
         }

@@ -485,6 +485,7 @@ mod tests {
             schema: Arc::new(TableSchema {
                 id: tid,
                 name: "skewed".into(),
+                ownership: contracts::table::TableOwnership::default(),
                 key_schema: KeySchema {
                     partition_key: KeyAttribute {
                         name: "pk".into(),

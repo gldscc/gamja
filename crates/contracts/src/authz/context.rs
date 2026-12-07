@@ -66,6 +66,7 @@ pub struct RequestContext<'a> {
     pub external_id: Option<&'a str>,
     pub target_role_name: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
+    pub email_verified: Option<bool>,
 }
 
 static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
@@ -94,6 +95,7 @@ impl<'a> RequestContext<'a> {
             external_id: None,
             target_role_name: None,
             allow_console_admin: None,
+            email_verified: None,
         }
     }
 
@@ -151,6 +153,11 @@ impl<'a> RequestContext<'a> {
 
     pub fn with_allow_console_admin(mut self, allow: Option<bool>) -> Self {
         self.allow_console_admin = allow;
+        self
+    }
+
+    pub fn with_email_verified(mut self, verified: Option<bool>) -> Self {
+        self.email_verified = verified;
         self
     }
 
@@ -230,6 +237,25 @@ impl<'a> RequestContext<'a> {
                 .allow_console_admin
                 .map(|b| vec![Cow::Borrowed(if b { "true" } else { "false" })])
                 .unwrap_or_default(),
+            ConditionKey::GamjaEmailVerified => self
+                .email_verified
+                .map(|b| vec![Cow::Borrowed(if b { "true" } else { "false" })])
+                .unwrap_or_else(|| {
+                    self.principal
+                        .claims()
+                        .get("email_verified")
+                        .and_then(|vals| vals.first())
+                        .and_then(|v| {
+                            if v.eq_ignore_ascii_case("true") {
+                                Some(vec![Cow::Borrowed("true")])
+                            } else if v.eq_ignore_ascii_case("false") {
+                                Some(vec![Cow::Borrowed("false")])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
+                }),
             ConditionKey::S3Prefix => self
                 .s3_prefix
                 .map(|v| vec![Cow::Borrowed(v)])

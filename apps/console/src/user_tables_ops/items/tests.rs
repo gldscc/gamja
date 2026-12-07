@@ -244,6 +244,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
     let schema = TableSchema {
         id: tid,
         name: "split_console_tbl".into(),
+        ownership: contracts::table::TableOwnership::default(),
         key_schema: KeySchema {
             partition_key: KeyAttribute {
                 name: "pk".into(),

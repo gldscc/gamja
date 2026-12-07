@@ -260,3 +260,20 @@ fn drop_skips_watch_notify_when_no_async_waiter_exists() {
     drop(held);
     assert!(!rx.has_changed().unwrap());
 }
+
+#[test]
+fn control_class_bypasses_other_saturation_and_accounts_accepted() {
+    let pool = Credits::new(2, 256, 64, [false; 3]).unwrap();
+    let other1 = pool.acquire(Class::Other, 1, 128).unwrap();
+    let other2 = pool.acquire(Class::Other, 1, 128).unwrap();
+    assert!(pool.acquire(Class::Other, 1, 1).is_err());
+
+    let ctrl = pool.acquire(Class::Control, 1, 1024).unwrap();
+    let stats_held = pool.stats();
+    assert_eq!(stats_held.classes[Class::Control as usize].accepted, 1);
+    assert_eq!(stats_held.classes[Class::Control as usize].requests, 1);
+    assert_eq!(stats_held.classes[Class::Control as usize].bytes, 1024);
+    drop(ctrl);
+    drop((other1, other2));
+    assert_drained(&pool, 0, 0);
+}

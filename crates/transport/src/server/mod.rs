@@ -31,7 +31,7 @@ pub use listener::{
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use listener::{start_control, start_replication_server};
-pub use rbac::AuthMode;
+pub use rbac::{AuthMode, authorize_platform_table_peer};
 pub use registry::{
     CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
     MAX_EXTENSION_PATH_LEN, MultiplexRouter, RpcServiceExtension,

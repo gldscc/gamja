@@ -3,6 +3,7 @@
 mod identifiers;
 mod indexes;
 mod keys;
+mod platform;
 mod table_def;
 
 pub use super::partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange};
@@ -20,5 +21,10 @@ pub use indexes::{
 };
 pub use keys::{
     AttributeType, GlobalSecondaryIndex, KeyAttribute, KeySchema, LocalSecondaryIndex, Projection,
+};
+pub use platform::{
+    EnsurePlatformTableSpec, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+    EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, PLATFORM_TABLE_PREFIX, PlatformService,
+    TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
 };
 pub use table_def::{ProvisionedThroughput, TableSchema, TtlSpec};
