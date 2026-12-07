@@ -1,4 +1,4 @@
-use super::*;
+use super::{specs::MigrationKind, *};
 use contracts::{
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
@@ -466,6 +466,22 @@ fn assert_migrated_state(
         )
         .unwrap();
         assert_eq!(mig_keys, 0, "expected zero residual /mig/ keys for {tid:?}");
+        let mut rel_keys = 0usize;
+        store_io::scan_snapshot_prefix(
+            &snap,
+            &keys::mig_release_prefix(tid).unwrap(),
+            None,
+            true,
+            |_, _| {
+                rel_keys += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rel_keys, 0,
+            "expected zero residual /mig_rel/ keys for {tid:?}"
+        );
         let meta_k = keys::meta_key(tid, MIGRATION_META_SUFFIX).unwrap();
         assert!(
             snap.get(&meta_k).unwrap().is_none(),
@@ -565,7 +581,14 @@ fn sqs_tables_migration_recovers_from_crash_at_every_phase() {
                 let name = TableName::parse(&spec.name).unwrap();
                 let existing = engine.get_table_schema_by_name(&name).unwrap();
                 engine
-                    .ensure_platform_table_migrated_until(&existing, spec, Some(stop_after))
+                    .ensure_platform_table_migrated_with_control(
+                        &existing,
+                        spec,
+                        MigrationControl {
+                            stop_after_phase: Some(stop_after),
+                            ..MigrationControl::default()
+                        },
+                    )
                     .unwrap();
             }
             (q_id, m_id)
@@ -586,4 +609,241 @@ fn sqs_tables_migration_recovers_from_crash_at_every_phase() {
             .unwrap();
         assert_eq!(reply2, reply);
     }
+}
+
+#[test]
+fn sqs_tables_migration_recovers_committed_delete_before_slab_release() {
+    for crash_phase in [MigrationPhase::Switching, MigrationPhase::Cleanup] {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(TrackingSlab::default());
+        let (queues_id, move_id) = {
+            let engine = open_disk_engine(&dir, Arc::clone(&slab));
+            let (q_id, m_id) = seed_legacy_sqs_tables(&engine);
+            let req = platform_table_specs();
+            for spec in &req.tables {
+                let name = TableName::parse(&spec.name).unwrap();
+                let existing = engine.get_table_schema_by_name(&name).unwrap();
+                engine
+                    .ensure_platform_table_migrated_with_control(
+                        &existing,
+                        spec,
+                        MigrationControl {
+                            stop_before_drain: Some(crash_phase),
+                            ..MigrationControl::default()
+                        },
+                    )
+                    .unwrap();
+            }
+
+            // Prove the crash occurred AFTER committing deletion of slab-backed rows
+            // and BEFORE releasing their extents: durable `/mig_rel/` intents exist
+            // and slab refcount is still > 1.
+            let snap = engine.store.snapshot().unwrap();
+            let mut pending_rel = 0usize;
+            store_io::scan_snapshot_prefix(
+                &snap,
+                &keys::mig_release_prefix(q_id).unwrap(),
+                None,
+                true,
+                |_, _| {
+                    pending_rel += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(
+                pending_rel > 0,
+                "expected durable /mig_rel/ intents before drain in {crash_phase:?}"
+            );
+            assert!(
+                slab.total_refcount() > 1,
+                "expected unreleased slab refcount before drain in {crash_phase:?}"
+            );
+            (q_id, m_id)
+        };
+
+        // Reopen from disk without having drained `/mig_rel/` and resume migration.
+        let reopened = open_disk_engine(&dir, Arc::clone(&slab));
+        let reply = reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_eq!(reply.tables[0].table_id, queues_id);
+        assert_eq!(reply.tables[1].table_id, move_id);
+        // Verifies 0 `/mig/`, 0 `/mig_rel/`, 0 `meta/platform_migration`, and exact rc == 1.
+        assert_migrated_state(&reopened, queues_id, move_id, &slab);
+    }
+}
+
+#[test]
+fn sqs_tables_migration_streams_multiple_pages_with_slab_spilled_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(TrackingSlab::default());
+    let engine = open_disk_engine(&dir, Arc::clone(&slab));
+
+    let queues_id = TableId(20);
+    let move_id = TableId(21);
+    engine
+        .create_table(&legacy_sqs_queues_schema(queues_id))
+        .unwrap();
+    engine
+        .create_table(&legacy_sqs_move_tasks_schema(move_id))
+        .unwrap();
+
+    // Exceed DEFAULT_MAX_PAGE_ROWS (64) with 72 queues (every other one >5 KiB slab-spilled)
+    // plus 70 move tasks so both staging and apply naturally span multiple pages.
+    let total_queues = 72usize;
+    let mut expected_spilled = 0usize;
+    let dlq_arn = "arn:aws:sqs:us-east-1:ns-0:shared-dlq";
+    for i in 0..total_queues {
+        let ns = format!("ns-{}", i % 3);
+        let qname = format!("queue-{i:03}");
+        let pk = format!("{ns}/{qname}");
+        let mut item: Item = BTreeMap::from([
+            ("pk".into(), AttributeValue::S(pk)),
+            ("namespace".into(), AttributeValue::S(ns.clone())),
+            ("queue_name".into(), AttributeValue::S(qname.clone())),
+            (
+                "queue_arn".into(),
+                AttributeValue::S(format!("arn:aws:sqs:us-east-1:{ns}:{qname}")),
+            ),
+            (
+                "queue_url".into(),
+                AttributeValue::S(format!("http://sqs.local/{ns}/{qname}")),
+            ),
+        ]);
+        if i % 2 == 0 {
+            let policy = format!("{{\"id\":{i},\"pad\":\"{}\"}}", "p".repeat(5200));
+            item.insert("policy".into(), AttributeValue::S(policy));
+            expected_spilled += 1;
+        }
+        engine
+            .put_item(&PutItemReq {
+                table_id: queues_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    let total_moves = 70usize;
+    for i in 0..total_moves {
+        let mut item: Item = BTreeMap::from([
+            ("source_arn".into(), AttributeValue::S(dlq_arn.into())),
+            ("task_id".into(), AttributeValue::S(format!("task-{i:03}"))),
+            ("status".into(), AttributeValue::S("COMPLETED".into())),
+        ]);
+        if i % 2 == 0 {
+            item.insert(
+                "task_handle".into(),
+                AttributeValue::S(format!("handle-{i:03}")),
+            );
+        }
+        engine
+            .put_item(&PutItemReq {
+                table_id: move_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    // Run migration using a tight page limit (5 rows/page) on `_gamja.sqs.queues` and
+    // default multi-page streaming (64 rows/page) on `_gamja.sqs.move_tasks`.
+    let req = platform_table_specs();
+    let q_existing = engine
+        .get_table_schema_by_name(&TableName::parse(SQS_QUEUES_TABLE).unwrap())
+        .unwrap();
+    engine
+        .ensure_platform_table_migrated_with_control(
+            &q_existing,
+            &req.tables[0],
+            MigrationControl {
+                page_row_limit: Some(5),
+                ..MigrationControl::default()
+            },
+        )
+        .unwrap();
+    let reply = engine.ensure_platform_tables(&req).unwrap();
+    assert_eq!(reply.tables[0].table_id, queues_id);
+    assert_eq!(reply.tables[1].table_id, move_id);
+
+    // Verify all 72 queues are intact under `(namespace, queue_name)`.
+    for i in 0..total_queues {
+        let ns = format!("ns-{}", i % 3);
+        let qname = format!("queue-{i:03}");
+        let got = engine
+            .get_item(&GetItemReq {
+                table_id: queues_id,
+                key: TableKey {
+                    pk: KeyScalar::String(ns.clone()),
+                    sk: Some(KeyScalar::String(qname.clone())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .expect("migrated multi-page queue");
+        if i % 2 == 0 {
+            let policy = match got.get("policy") {
+                Some(AttributeValue::S(s)) => s.as_str(),
+                other => panic!("expected spilled policy string, got {other:?}"),
+            };
+            assert!(policy.starts_with(&format!("{{\"id\":{i},")));
+        }
+    }
+
+    // Verify all 70 move tasks are intact under `(source_arn, task_handle)`.
+    for i in 0..total_moves {
+        let expected_handle = if i % 2 == 0 {
+            format!("handle-{i:03}")
+        } else {
+            format!("task-{i:03}")
+        };
+        let got = engine
+            .get_item(&GetItemReq {
+                table_id: move_id,
+                key: TableKey {
+                    pk: KeyScalar::String(dlq_arn.into()),
+                    sk: Some(KeyScalar::String(expected_handle)),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .expect("migrated multi-page move task");
+        assert_eq!(
+            got.get("task_id"),
+            Some(&AttributeValue::S(format!("task-{i:03}")))
+        );
+    }
+
+    // Exact zero residuals & exact slab refcount balance across all 36 spilled rows.
+    let snap = engine.store.snapshot().unwrap();
+    for tid in [queues_id, move_id] {
+        let mut leftover = 0usize;
+        for pfx in [
+            keys::mig_prefix(tid).unwrap(),
+            keys::mig_release_prefix(tid).unwrap(),
+        ] {
+            store_io::scan_snapshot_prefix(&snap, &pfx, None, true, |_, _| {
+                leftover += 1;
+                Ok(true)
+            })
+            .unwrap();
+        }
+        assert_eq!(leftover, 0, "expected zero migration residuals for {tid:?}");
+        assert!(
+            snap.get(&keys::meta_key(tid, MIGRATION_META_SUFFIX).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(slab.live_blob_count(), expected_spilled);
+    assert_eq!(slab.total_refcount(), expected_spilled);
 }

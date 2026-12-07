@@ -1,9 +1,16 @@
 //! Versioned migration registry, sealed checkpoint codec, and row transforms for
 //! persisted `PlatformManaged` table schema upgrades.
 
-use contracts::table::{
-    AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
-    PlatformService, ProvisionedThroughput, TableKey, TableOwnership, TableSchema,
+use crate::{
+    engine::{WriteContext, write_tx},
+    keys,
+};
+use contracts::{
+    slab::ExtentPtr,
+    table::{
+        AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
+        PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
+    },
 };
 use model::{
     Error, Result,
@@ -15,6 +22,83 @@ use model::{
 
 pub(super) const MIGRATION_STATE_VERSION: u16 = 1;
 pub(super) const MIGRATION_META_SUFFIX: &[u8] = b"platform_migration";
+
+/// Optional fault-injection and page-sizing controls (active in `#[cfg(test)]` only).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MigrationControl {
+    #[cfg(test)]
+    pub(crate) stop_after_phase: Option<MigrationPhase>,
+    #[cfg(test)]
+    pub(crate) stop_before_drain: Option<MigrationPhase>,
+    #[cfg(test)]
+    pub(crate) page_row_limit: Option<usize>,
+}
+
+impl MigrationControl {
+    #[inline]
+    pub(super) fn should_stop_after(&self, phase: MigrationPhase) -> bool {
+        #[cfg(test)]
+        {
+            self.stop_after_phase == Some(phase)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = phase;
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn should_stop_before_drain(&self, phase: MigrationPhase) -> bool {
+        #[cfg(test)]
+        {
+            self.stop_before_drain == Some(phase)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = phase;
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn apply_row_cap(&self, default_cap: usize) -> usize {
+        #[cfg(test)]
+        {
+            self.page_row_limit
+                .map_or(default_cap, |lim| default_cap.min(lim.max(1)))
+        }
+        #[cfg(not(test))]
+        {
+            default_cap
+        }
+    }
+}
+
+pub(super) struct MigrationRun {
+    pub(super) table_id: TableId,
+    pub(super) kind: MigrationKind,
+    pub(super) ctx: WriteContext,
+    pub(super) meta_key: Vec<u8>,
+    pub(super) next_rel_seq: u64,
+    pub(super) control: MigrationControl,
+}
+
+impl MigrationRun {
+    pub(super) fn persist_slab_releases(
+        &mut self,
+        wtx: &mut write_tx::TableWriteTx,
+        ptrs: &[ExtentPtr],
+    ) -> Result<()> {
+        for ptr in ptrs {
+            let seq = self.next_rel_seq;
+            self.next_rel_seq = self.next_rel_seq.saturating_add(1);
+            let rk = keys::mig_release_key(self.table_id, seq)?;
+            wtx.put_owned(rk, ptr.encode()?)?;
+        }
+        Ok(())
+    }
+}
 
 const SQS_QUEUES_TABLE_NAME: &str = "_gamja.sqs.queues";
 const SQS_MOVE_TASKS_TABLE_NAME: &str = "_gamja.sqs.move_tasks";
