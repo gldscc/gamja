@@ -229,6 +229,20 @@ pub(super) fn spawn_background_workers(
         .as_ref()
         .and_then(|h| h.controller().cloned())
     {
+        let local_group_id = config
+            .replication
+            .as_ref()
+            .map_or(contracts::replication::ReplicaGroupId([1; 16]), |r| {
+                r.group_id
+            });
+        let gsi_router: Arc<dyn crate::table_runtime::GsiPartitionRouter> =
+            Arc::new(crate::table_runtime::ClusterGsiPartitionRouter::new(
+                contracts::table::PartitionId(1),
+                local_group_id,
+                ctrl.clone(),
+                storage.slab_plane.peer_pool(),
+            ));
+        data.table_router.attach_gsi_router(gsi_router);
         spawn_controller_loops(ControllerLoopContext {
             controller: ctrl,
             admin: &repl_shield.admin,

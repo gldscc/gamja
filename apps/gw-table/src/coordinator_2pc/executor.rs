@@ -1,11 +1,15 @@
-//! Partition execution port and transaction action routing/key resolution.
+//! Partition execution port and canonical [`transport::table_2pc::Tx2pcResolver`] adapter.
 
 use crate::error::DynamoError;
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TableKey, TablePort,
-    TableSchema, TransactWriteAction, TransactWriteReq,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableSchema,
+    TransactWriteReq,
 };
+use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Arc};
+use transport::table_2pc::{
+    ResolvedTxAction, Tx2pcError, Tx2pcResolver, extract_transact_action_key,
+};
 
 /// Abstraction over live `PooledTableClient` / `AgentPool` and mock unit-test `TablePort`s.
 pub trait PartitionExecutor: Send + Sync {
@@ -48,73 +52,77 @@ pub trait PartitionExecutor: Send + Sync {
     }
 }
 
-pub(super) struct ResolvedAction {
-    pub(super) index: usize,
-    pub(super) table_id: TableId,
-    pub(super) partition_id: PartitionId,
-    pub(super) port: Arc<dyn TablePort>,
+pub(super) struct GatewayTx2pcResolver<'a> {
+    executor: &'a dyn PartitionExecutor,
+    last_error: Mutex<Option<DynamoError>>,
 }
 
-pub(super) fn resolve_actions(
-    executor: &dyn PartitionExecutor,
-    req: &TransactWriteReq,
-) -> std::result::Result<Vec<ResolvedAction>, DynamoError> {
-    let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
-    let mut out = Vec::with_capacity(req.items.len());
-
-    for (index, action) in req.items.iter().enumerate() {
-        let table_id = action.table_id();
-        let schema = executor.resolve_schema_by_id(table_id)?;
-        let key = extract_action_key(action, &schema)?;
-        let composite = key
-            .encode_composite_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
-        if !seen_keys.insert((table_id, composite)) {
-            return Err(DynamoError::validation(
-                "Transaction request cannot include multiple operations on one item",
-            ));
+impl<'a> GatewayTx2pcResolver<'a> {
+    pub(super) fn new(executor: &'a dyn PartitionExecutor) -> Self {
+        Self {
+            executor,
+            last_error: Mutex::new(None),
         }
-        let pk_bytes = key
-            .encode_partition_key()
-            .map_err(|e| DynamoError::validation(e.to_string()))?;
-        let range = executor.route_key(table_id, &pk_bytes)?;
-        let port = executor.port_for_partition(table_id, range.id)?;
-        out.push(ResolvedAction {
-            index,
-            table_id,
-            partition_id: range.id,
-            port,
-        });
     }
-    Ok(out)
+
+    pub(super) fn take_error(&self) -> Option<DynamoError> {
+        self.last_error.lock().take()
+    }
+
+    fn record_error(&self, err: DynamoError) -> Tx2pcError {
+        let msg = err.message.clone();
+        *self.last_error.lock() = Some(err);
+        Tx2pcError::Request(model::Error::backend_message(msg))
+    }
 }
 
-fn extract_action_key(
-    action: &TransactWriteAction,
-    schema: &TableSchema,
-) -> std::result::Result<TableKey, DynamoError> {
-    match action {
-        TransactWriteAction::ConditionCheck { key, .. }
-        | TransactWriteAction::Update { key, .. }
-        | TransactWriteAction::Delete { key, .. } => {
-            validate_key_schema(key, schema)?;
-            Ok(key.clone())
+impl Tx2pcResolver for GatewayTx2pcResolver<'_> {
+    fn resolve_actions(
+        &self,
+        req: &TransactWriteReq,
+    ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+        let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
+        let mut out = Vec::with_capacity(req.items.len());
+
+        for (index, action) in req.items.iter().enumerate() {
+            let table_id = action.table_id();
+            let schema = self
+                .executor
+                .resolve_schema_by_id(table_id)
+                .map_err(|e| self.record_error(e))?;
+            let key = extract_transact_action_key(action, &schema)
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            let composite = key
+                .encode_composite_key()
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            if !seen_keys.insert((table_id, composite)) {
+                return Err(Tx2pcError::Validation(
+                    "Transaction request cannot include multiple operations on one item".into(),
+                ));
+            }
+            let pk_bytes = key
+                .encode_partition_key()
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            let range = self
+                .executor
+                .route_key(table_id, &pk_bytes)
+                .map_err(|e| self.record_error(e))?;
+            let port = self
+                .executor
+                .port_for_partition(table_id, range.id)
+                .map_err(|e| self.record_error(e))?;
+            out.push(ResolvedTxAction {
+                index,
+                table_id,
+                partition_id: range.id,
+                participant_key: (table_id.get(), range.id.get()),
+                port,
+            });
         }
-        TransactWriteAction::Put { item, .. } => TableKey::from_item(item, &schema.key_schema)
-            .map_err(|e| DynamoError::validation(e.to_string())),
+        Ok(out)
     }
-}
 
-fn validate_key_schema(
-    key: &TableKey,
-    schema: &TableSchema,
-) -> std::result::Result<(), DynamoError> {
-    if key.pk.kind() != schema.key_schema.partition_key.kind {
-        return Err(DynamoError::validation("partition key type mismatch"));
-    }
-    match (&key.sk, &schema.key_schema.sort_key) {
-        (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
-        (None, None) => Ok(()),
-        _ => Err(DynamoError::validation("sort key missing or type mismatch")),
+    fn refresh_directory(&self, table_id: TableId) {
+        let _ = self.executor.refresh_directory(table_id);
     }
 }

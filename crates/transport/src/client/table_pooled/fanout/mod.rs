@@ -7,7 +7,8 @@ mod search;
 use super::{PooledTableClient, TableClient};
 use contracts::table::{
     Item, PartitionDirectorySnapshot, PartitionId, PartitionRange, QueryReq, QueryResp, ScanReq,
-    ScanResp, TableId, TableKey, TablePort, TableSchema, is_partition_moved_error,
+    ScanResp, TableId, TableKey, TablePort, TableSchema, gsi_partition_index,
+    is_partition_moved_error,
 };
 use model::Result;
 use std::sync::Arc;
@@ -53,19 +54,16 @@ fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
     }
 }
 
-fn is_gsi_query(req: &QueryReq, schema: &TableSchema) -> bool {
-    req.index_name
-        .as_deref()
-        .is_some_and(|idx| schema.gsis.iter().any(|g| g.name == idx))
-}
-
 fn ordered_query_partitions(
     req: &QueryReq,
     partitions: &[PartitionRange],
-    is_gsi: bool,
+    schema: Option<&TableSchema>,
 ) -> Result<Vec<usize>> {
-    if is_gsi {
-        return Ok((0..partitions.len()).collect());
+    if let Some((index_name, gsi_pk_bytes)) =
+        schema.and_then(|s| req.extract_gsi_partition_key_bytes(s))
+    {
+        let idx = gsi_partition_index(index_name, &gsi_pk_bytes, partitions.len())?;
+        return Ok(vec![idx]);
     }
     Ok(match (&req.exclusive_start_key, req.scan_index_forward) {
         (Some(k), true) => {
@@ -186,10 +184,9 @@ impl PooledTableClient {
         {
             return self.execute_for_key(req.table_id, &pk_bytes, |c| c.query(req));
         }
-        let is_gsi = schema.as_deref().is_some_and(|s| is_gsi_query(req, s));
         self.execute_with_dir_retry(
             req.table_id,
-            |dir| self.query_fanout_with_dir(req, dir, is_gsi),
+            |dir| self.query_fanout_with_dir(req, dir, schema.as_deref()),
             || self.execute_primary_with_retry(req.table_id, |c| c.query(req)),
         )
     }
@@ -198,12 +195,17 @@ impl PooledTableClient {
         &self,
         req: &QueryReq,
         dir: &PartitionDirectorySnapshot,
-        is_gsi: bool,
+        schema: Option<&TableSchema>,
     ) -> Result<QueryResp> {
         if dir.partitions.len() <= 1 {
             return self.single_partition_client(dir)?.query(req);
         }
-        let ordered = ordered_query_partitions(req, &dir.partitions, is_gsi)?;
+        let ordered = ordered_query_partitions(req, &dir.partitions, schema)?;
+        if ordered.len() == 1 {
+            return self
+                .client_for_range(&dir.partitions[ordered[0]])?
+                .query(req);
+        }
         let (mut items, mut scanned_count, mut last_key) = (Vec::new(), 0usize, None);
         let mut sub_req = req.clone();
         for (step, &part_idx) in ordered.iter().enumerate() {
@@ -212,7 +214,7 @@ impl PooledTableClient {
                 break;
             }
             sub_req.limit = remaining;
-            if step > 0 && !is_gsi {
+            if step > 0 {
                 sub_req.exclusive_start_key = None;
             }
             let sub = self
@@ -224,7 +226,7 @@ impl PooledTableClient {
                 last_key = sub.last_evaluated_key;
                 break;
             }
-            if items.len() >= req.limit && step + 1 < ordered.len() && !is_gsi {
+            if items.len() >= req.limit && step + 1 < ordered.len() {
                 last_key = items
                     .last()
                     .and_then(|item| self.key_from_last_item(req.table_id, item));

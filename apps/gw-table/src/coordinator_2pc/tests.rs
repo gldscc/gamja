@@ -9,17 +9,18 @@ use crate::{
 };
 use contracts::table::{
     AbortTransactReq, AttributeValue, CommitTransactReq, ConditionCheck, ConditionExpr, Item,
-    KeyScalar, PrepareTransactReq, PrepareTransactResp, TableConflict, TableKey,
-    TransactWriteAction,
+    KeyScalar, PartitionId, PrepareTransactReq, PrepareTransactResp, TableConflict, TableId,
+    TableKey, TransactId, TransactWriteAction, hash_transact_write_req,
 };
 use model::{Error as ModelError, Result};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Barrier, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
+use transport::table_2pc::base_tx_for_request;
 
 #[derive(Clone)]
 enum PrepareFault {
@@ -1140,19 +1141,27 @@ fn single_partition_tx_errors_follow_the_transact_write_items_spec() {
 
 #[test]
 fn prepare_failures_use_the_same_conflict_authority_as_single_partition() {
-    use super::phases::{PrepareFailure, map_single_tx_error};
+    use super::phases::{map_cancel_kind, map_single_tx_error};
+    use crate::error::DynamoErrorMapper;
+    use transport::table_2pc::PrepareFailure;
     for conflict in TableConflict::ALL {
         let single = map_single_tx_error(conflict.into(), &[put_action("a")]);
         match PrepareFailure::from_error(conflict.into()) {
-            PrepareFailure::Cancel(code, message) => {
+            PrepareFailure::Cancel(kind, message) => {
                 assert_eq!(message, conflict.message());
                 assert_eq!(
                     single.cancellation_reasons[0].code,
-                    code.as_str(),
+                    map_cancel_kind(kind).as_str(),
                     "{conflict:?}"
                 );
             }
-            PrepareFailure::Request(err) => assert_eq!(err, single, "{conflict:?}"),
+            PrepareFailure::Request(err) => {
+                assert_eq!(
+                    DynamoErrorMapper::from_model_error(err),
+                    single,
+                    "{conflict:?}"
+                )
+            }
             PrepareFailure::Indeterminate(_) => panic!("a conflict is definite: {conflict:?}"),
         }
     }
@@ -1179,8 +1188,8 @@ fn prepare_failures_use_the_same_conflict_authority_as_single_partition() {
     ] {
         let label = err.to_string();
         match (PrepareFailure::from_error(err), expected) {
-            (PrepareFailure::Cancel(code, message), Some(expected)) => {
-                assert_eq!(code.as_str(), expected, "{label}");
+            (PrepareFailure::Cancel(kind, message), Some(expected)) => {
+                assert_eq!(map_cancel_kind(kind).as_str(), expected, "{label}");
                 assert!(!message.starts_with("resource exhausted:"), "{label}");
             }
             (PrepareFailure::Indeterminate(message), Some("TransactionConflict")) => {

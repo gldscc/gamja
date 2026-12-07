@@ -579,6 +579,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         Err(Error::Conflict(_))
     ));
     src.abort_transact(&AbortTransactReq {
+        table_id: tid2,
         tx_id: tx1,
         partition_id: pid,
     })?;
@@ -588,10 +589,12 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         action: del_act,
     })?;
     src.commit_transact(&CommitTransactReq {
+        table_id: tid2,
         tx_id: tx2,
         partition_id: pid,
     })?;
     src.commit_transact(&CommitTransactReq {
+        table_id: tid2,
         tx_id: tx2,
         partition_id: pid,
     })?;
