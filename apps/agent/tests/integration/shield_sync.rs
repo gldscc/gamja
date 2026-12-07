@@ -32,8 +32,6 @@ use transport::{
 };
 use volume::Limits;
 
-const TOK: &str = "gamja-agent-shield-sync-tok-32bytes";
-
 fn quarantined(principal_id: &str, incident_id: &str) -> QuarantinedPrincipal {
     QuarantinedPrincipal {
         target: QuarantineTarget {
@@ -65,7 +63,7 @@ fn agent_shield_apply_status_reply_updates_and_preserves_last_known_on_invalid_i
     let img = dir.path().join("shield-apply.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
-    let cfg = base_cfg(&img, TOK, false);
+    let cfg = base_cfg(&img, false);
     let node = AgentNode::start(cfg)?;
 
     let policy = ShieldPolicy {

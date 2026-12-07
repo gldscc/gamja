@@ -287,10 +287,35 @@ mod tests {
     };
     use transport::{
         AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
+        start_multiplex_tls,
     };
 
-    const TEST_TOKEN: &str = "gamja-gw-webdav-sync-unit-tok-32";
+    type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    fn test_mtls_pems() -> Result<TestMtlsPems> {
+        let now = pki::now_secs();
+        let (mat, ca) = pki::CaAuthority::generate("gw-webdav-sec-test", now)?;
+        let dns = ["localhost".to_owned()];
+        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        let issue =
+            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+                let signed = ca.sign_leaf(&pki::LeafCertSpec {
+                    serial,
+                    role,
+                    node_id,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: now,
+                    ttl_secs: 3600,
+                })?;
+                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+            };
+        let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+        let (cc, ck) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
+        Ok((mat.cert_pem.into_bytes(), sc, sk, cc, ck))
+    }
 
     #[derive(Default)]
     struct ToggleTables {
@@ -460,14 +485,21 @@ mod tests {
         let mut table_svc = TableServices::new(Arc::clone(&tables) as Arc<dyn TablePort>);
         table_svc.directory = Some(Arc::clone(&tables) as Arc<dyn PartitionDirectoryPort>);
         table_svc.platform_ensure = Some(Arc::clone(&tables) as Arc<dyn PlatformTableEnsurePort>);
-        let agent = start_multiplex(
-            ServerConfig::loopback(0, TEST_TOKEN),
+        let (ca, sc, sk, cc, ck) = test_mtls_pems()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(table_svc),
+            &sc,
+            &sk,
+            &ca,
         )?;
 
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::loopback(TEST_TOKEN),
+            AgentPoolConfig::mtls(&ca, &cc, &ck)?,
         )?;
         let mut auth_cfg = auth::Config::new("http://127.0.0.1:8081")?;
         auth_cfg.network.allow_insecure_loopback = true;

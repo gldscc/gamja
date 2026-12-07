@@ -2,7 +2,7 @@
 
 pub(crate) mod http;
 
-use self::http::{BackendFlags, CliTarget};
+use self::http::BackendFlags;
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::branch::{
     AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
@@ -10,7 +10,6 @@ use contracts::branch::{
 };
 use model::encoding::uri_encode;
 use model::{Error, Result};
-use serde_json::json;
 use std::ffi::OsString;
 
 pub const BRANCH_USAGE: &str = "Usage:
@@ -20,13 +19,11 @@ pub const BRANCH_USAGE: &str = "Usage:
   gamja branch merge --source <branch> [--target <branch>] [--strategy fast-forward|source-wins|fail-on-conflict] [--json]
   gamja branch delete <branch-id> [--json]
 
-Target Flags (either Console HTTP or Local Offline Store):
+Target Flags (Console HTTP):
   --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
   --user-space                   Use /console/api/user/branches instead of /console/api/admin/branches
   --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token
-  --config <storage.toml>        Operate directly on local pool::BranchStore devices
-  --image <pool.img>             Operate directly on a single local volume image";
+  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut sub_os: Option<&OsString> = None;
@@ -116,10 +113,8 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     } else {
         format
     };
-    match bf.open_backend()? {
-        CliTarget::Local(store) => out_fmt.present(&store.create_branch(&req)?),
-        CliTarget::Console(ep) => out_fmt.present(&ep.post("", &req)?),
-    }
+    let ep = bf.open_backend()?;
+    out_fmt.present(&ep.post("", &req)?)
 }
 
 fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -141,23 +136,16 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     } else {
         format
     };
-    match bf.open_backend()? {
-        CliTarget::Local(store) => {
-            let list = store.list_branches(scope.as_ref())?;
-            out_fmt.present(&json!({ "branches": list }))
-        }
-        CliTarget::Console(ep) => {
-            let suffix = match &scope {
-                Some(s) => format!(
-                    "?kind={}&target={}",
-                    s.kind_str(),
-                    uri_encode(s.target().as_bytes())
-                ),
-                None => String::new(),
-            };
-            out_fmt.present(&ep.get(&suffix)?)
-        }
-    }
+    let ep = bf.open_backend()?;
+    let suffix = match &scope {
+        Some(s) => format!(
+            "?kind={}&target={}",
+            s.kind_str(),
+            uri_encode(s.target().as_bytes())
+        ),
+        None => String::new(),
+    };
+    out_fmt.present(&ep.get(&suffix)?)
 }
 
 fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -205,17 +193,8 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     } else {
         format
     };
-    match bf.open_backend()? {
-        CliTarget::Local(store) => {
-            let entries = store.diff_branches(&req)?;
-            out_fmt.present(&json!({
-                "source_branch": req.source_branch,
-                "target_branch": req.target_branch,
-                "entries": entries,
-            }))
-        }
-        CliTarget::Console(ep) => out_fmt.present(&ep.post("/diff", &req)?),
-    }
+    let ep = bf.open_backend()?;
+    out_fmt.present(&ep.post("/diff", &req)?)
 }
 
 fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -265,10 +244,8 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
     } else {
         format
     };
-    match bf.open_backend()? {
-        CliTarget::Local(store) => out_fmt.present(&store.merge_branch(&req)?),
-        CliTarget::Console(ep) => out_fmt.present(&ep.post("/merge", &req)?),
-    }
+    let ep = bf.open_backend()?;
+    out_fmt.present(&ep.post("/merge", &req)?)
 }
 
 fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -296,16 +273,8 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     } else {
         format
     };
-    match bf.open_backend()? {
-        CliTarget::Local(store) => {
-            store.delete_branch(&req)?;
-            out_fmt.present(&json!({
-                "deleted": true,
-                "branch_id": req.branch_id,
-            }))
-        }
-        CliTarget::Console(ep) => out_fmt.present(&ep.post("/delete", &req)?),
-    }
+    let ep = bf.open_backend()?;
+    out_fmt.present(&ep.post("/delete", &req)?)
 }
 
 pub fn parse_scope(raw: &str) -> Result<BranchScope> {

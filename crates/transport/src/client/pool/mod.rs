@@ -60,25 +60,15 @@ impl AgentEndpoint {
     }
 }
 
-/// Shared transport parameters applied to every client constructed by [`AgentPool`].
+/// Shared mTLS transport parameters applied to every client constructed by [`AgentPool`].
 #[derive(Clone)]
 pub struct AgentPoolConfig {
-    pub token: String,
     pub timeout: Duration,
     pub max_stream_bytes: u64,
-    pub(crate) tls: Option<pki::tls::ClientTlsConfig>,
+    pub(crate) tls: pki::tls::ClientTlsConfig,
 }
 
 impl AgentPoolConfig {
-    pub fn loopback(token: impl Into<String>) -> Self {
-        Self {
-            token: token.into(),
-            timeout: Duration::from_secs(30),
-            max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            tls: None,
-        }
-    }
-
     pub fn mtls(
         server_ca_pem: &[u8],
         client_certificate_pem: &[u8],
@@ -86,22 +76,16 @@ impl AgentPoolConfig {
     ) -> Result<Self> {
         let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Ok(Self {
-            token: String::new(),
             timeout: Duration::from_secs(30),
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            tls: Some(tls),
+            tls,
         })
-    }
-
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = token.into();
-        self
     }
 
     pub(super) fn client_config(&self, address: SocketAddr) -> ClientConfig {
         ClientConfig {
             address,
-            token: self.token.clone(),
+            token: String::new(),
             timeout: self.timeout,
             max_stream_bytes: self.max_stream_bytes,
         }
@@ -145,7 +129,7 @@ impl AgentPool {
 
     /// Initialize the pool from a seed list of agent endpoints.
     pub fn new(endpoints: Vec<AgentEndpoint>, config: AgentPoolConfig) -> Result<Self> {
-        validate_endpoints(&endpoints, config.tls.is_some())?;
+        validate_endpoints(&endpoints)?;
         Ok(Self {
             inner: Arc::new(PoolInner {
                 state: ArcSwap::from_pointee(PoolState {
@@ -207,7 +191,7 @@ impl AgentPool {
             let _write = self.inner.write_lock.lock();
             let current = self.inner.state.load();
             if let Some(ref eps) = endpoints {
-                validate_endpoints(eps, current.config.tls.is_some())?;
+                validate_endpoints(eps)?;
             }
             if revision < current.revision {
                 return Ok(());
@@ -280,7 +264,7 @@ impl AgentPool {
         let next_gen = {
             let _write = self.inner.write_lock.lock();
             let mut next = (**self.inner.state.load()).clone();
-            next.config.tls = Some(next_tls);
+            next.config.tls = next_tls;
             next.generation = next.generation.saturating_add(1);
             let generation = next.generation;
             self.inner.state.store(Arc::new(next));
@@ -397,12 +381,85 @@ impl AgentPool {
         select_primary(&state.endpoints).cloned()
     }
 
+    /// Returns `true` when 2 or more healthy `ReplicaGroup` leaders are active.
+    pub fn is_multi_group(&self) -> bool {
+        self.inner.state.load().group_leaders.len() > 1
+    }
+
+    /// Deterministically select the healthy `ReplicaGroup` leader endpoint for `key`
+    /// via BLAKE3 rendezvous hashing (zero-overhead primary fast-path when `<= 1` group).
+    pub fn group_endpoint_for_key(&self, key: &[u8]) -> Result<AgentEndpoint> {
+        let state = self.inner.state.load();
+        select_group_leader_for_key(&state, key).cloned()
+    }
+
+    /// Return all unique ready `ReplicaGroup` leader endpoints (falling back to primary).
+    pub fn all_group_leader_endpoints(&self) -> Result<Vec<AgentEndpoint>> {
+        let state = self.inner.state.load();
+        let leaders = collect_group_leader_endpoints(&state);
+        if leaders.is_empty() {
+            return Ok(vec![select_primary(&state.endpoints)?.clone()]);
+        }
+        Ok(leaders)
+    }
+
     pub(crate) fn primary_connection(&self) -> Result<super::Connection> {
         let base = resolve_cached(self, &self.inner.primary_connection, || {
             let (addr, cfg) = self.primary_target()?;
-            super::Connection::peer(cfg.client_config(addr), cfg.tls)
+            super::Connection::peer(cfg.client_config(addr), Some(cfg.tls))
         })?;
         Ok((*base).clone())
+    }
+
+    /// Deterministically route `key` to its owning `ReplicaGroup` leader connection via BLAKE3
+    /// rendezvous hashing. Resolves zero-overhead to [`Self::primary_connection`] in 1-group clusters.
+    pub(crate) fn connection_for_key(&self, key: &[u8]) -> Result<super::Connection> {
+        let state = self.inner.state.load();
+        if state.group_leaders.len() <= 1 {
+            drop(state);
+            return self.primary_connection();
+        }
+        let addr = select_group_leader_for_key(&state, key)?.address;
+        drop(state);
+        self.peer_connection(addr)
+    }
+
+    /// Deterministically route `key` and return both the target leader address and its connection.
+    pub(crate) fn connection_and_addr_for_key(
+        &self,
+        key: &[u8],
+    ) -> Result<(SocketAddr, super::Connection)> {
+        let state = self.inner.state.load();
+        if state.group_leaders.len() <= 1 {
+            let addr = select_primary(&state.endpoints)?.address;
+            drop(state);
+            return Ok((addr, self.primary_connection()?));
+        }
+        let addr = select_group_leader_for_key(&state, key)?.address;
+        drop(state);
+        Ok((addr, self.peer_connection(addr)?))
+    }
+
+    /// Return keep-alive connections for every unique healthy `ReplicaGroup` leader (deduped by
+    /// socket address). Resolves zero-overhead to `[primary_connection()]` in 1-group clusters.
+    pub(crate) fn all_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
+        let state = self.inner.state.load();
+        if state.group_leaders.len() <= 1 {
+            drop(state);
+            return Ok(vec![self.primary_connection()?]);
+        }
+        let addrs: Vec<SocketAddr> = collect_group_leader_endpoints(&state)
+            .into_iter()
+            .map(|ep| ep.address)
+            .collect();
+        drop(state);
+        if addrs.is_empty() {
+            return Ok(vec![self.primary_connection()?]);
+        }
+        addrs
+            .into_iter()
+            .map(|addr| self.peer_connection(addr))
+            .collect()
     }
 
     pub(super) fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {
@@ -421,7 +478,7 @@ impl AgentPool {
         Ok(ep.address)
     }
 
-    pub(super) fn peer_connection(&self, address: SocketAddr) -> Result<super::Connection> {
+    pub(crate) fn peer_connection(&self, address: SocketAddr) -> Result<super::Connection> {
         let state = self.inner.state.load();
         let generation = state.generation;
         if let Some((cached_gen, conn)) = self.inner.peer_connections.get(&address)
@@ -439,7 +496,7 @@ impl AgentPool {
         }
         let conn = Arc::new(super::Connection::peer(
             state.config.client_config(address),
-            state.config.tls.clone(),
+            Some(state.config.tls.clone()),
         )?);
         if self.inner.state.load().generation == generation {
             self.inner
@@ -464,15 +521,59 @@ fn select_primary(endpoints: &[AgentEndpoint]) -> Result<&AgentEndpoint> {
         .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))
 }
 
-fn validate_endpoints(endpoints: &[AgentEndpoint], has_tls: bool) -> Result<()> {
+fn rendezvous_score(group_id: ReplicaGroupId, key: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"gamja:replica-group:rendezvous:v1\0");
+    hasher.update(&group_id.0);
+    hasher.update(key);
+    *hasher.finalize().as_bytes()
+}
+
+fn select_group_leader_for_key<'a>(state: &'a PoolState, key: &[u8]) -> Result<&'a AgentEndpoint> {
+    if state.group_leaders.len() <= 1 {
+        return select_primary(&state.endpoints);
+    }
+    let mut best: Option<([u8; 32], [u8; 16], &'a AgentEndpoint)> = None;
+    for (&group_id, &leader_replica) in &state.group_leaders {
+        let Some(ep) = state
+            .endpoints
+            .iter()
+            .find(|ep| ep.replica_id == Some(leader_replica) && ep.ready)
+        else {
+            continue;
+        };
+        let score = rendezvous_score(group_id, key);
+        if best.is_none_or(|(bs, bg, _)| (score, group_id.0) > (bs, bg)) {
+            best = Some((score, group_id.0, ep));
+        }
+    }
+    match best {
+        Some((_, _, ep)) => Ok(ep),
+        None => select_primary(&state.endpoints),
+    }
+}
+
+fn collect_group_leader_endpoints(state: &PoolState) -> Vec<AgentEndpoint> {
+    let mut seen = Vec::with_capacity(state.group_leaders.len());
+    let mut out = Vec::with_capacity(state.group_leaders.len());
+    for &leader_replica in state.group_leaders.values() {
+        if let Some(ep) = state
+            .endpoints
+            .iter()
+            .find(|ep| ep.replica_id == Some(leader_replica) && ep.ready)
+            && !seen.contains(&ep.address)
+        {
+            seen.push(ep.address);
+            out.push(ep.clone());
+        }
+    }
+    out
+}
+
+fn validate_endpoints(endpoints: &[AgentEndpoint]) -> Result<()> {
     for ep in endpoints {
         if ep.node_id.is_empty() || ep.address.port() == 0 {
             return Err(Error::InvalidArgument("invalid agent pool endpoint".into()));
-        }
-        if !has_tls && !ep.address.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback agent pool endpoint requires mTLS".into(),
-            ));
         }
     }
     Ok(())

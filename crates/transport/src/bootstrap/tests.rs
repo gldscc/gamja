@@ -27,6 +27,7 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
             (env::AGENT, "127.0.0.1:7000"),
         ],
         &[(env::AGENT, "10.0.0.5:7000")],
+        &[(env::AGENT, "127.0.0.1:7000")],
         &[(env::CONTROLLER, "http://127.0.0.1:7443")],
         &[(env::AGENT, "gamja-agent:7000")],
     ] {
@@ -47,7 +48,7 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
     assert!(matches!(
         env_from(&[
             (env::AGENT, "127.0.0.1:7000"),
-            (env::AGENT_TOKEN, "direct-loopback-bearer-token-32bytes")
+            (env::TLS_DIR, "/etc/gamja/tls")
         ])?
         .mode,
         BootstrapMode::DirectAgent { .. }

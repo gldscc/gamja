@@ -2,7 +2,7 @@
 //! zero-knob tuning, telemetry ring, MicroStore, scrubber, parallel RPO=0 promotion,
 //! Object/Table/Block CoW branches, Ransomware Shield, and P2 Auto-RAG.
 
-use super::{base_cfg, free_addrs, j};
+use super::{base_cfg, free_addrs, j, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, MaintenanceKind},
@@ -53,13 +53,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use transport::{
-    AgentClient, BlockClient, ClientConfig, DirectPeerPool, ObjectClient, ShieldRpcReq,
-    ShieldRpcResp, TableClient,
-};
+use transport::{ClientConfig, DirectPeerPool, ObjectClient, ShieldRpcReq, ShieldRpcResp};
 use volume::Limits;
-
-const TOK: &str = "gamja-agent-runtime-features-tok-32b";
 
 fn open_agent(
     dir: &Path,
@@ -69,7 +64,7 @@ fn open_agent(
 ) -> Result<(AgentNode, Option<DatasetId>)> {
     let img = dir.join(format!("{name}.img"));
     drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     if bucket.is_some() {
         cfg.datasets.buckets_enabled = true;
     }
@@ -77,7 +72,7 @@ fn open_agent(
         cfg.datasets.shares_enabled = true;
         cfg.block = Some(BlockConfig {
             shard: 1,
-            local_writer: Some("11".repeat(16)),
+            local_writer: None,
             admin_identity: None,
             cold: None,
             standalone_attachment_recovery: false,
@@ -86,8 +81,7 @@ fn open_agent(
     let node = AgentNode::start(cfg)?;
     let ds = match bucket {
         Some(b) => {
-            let cat =
-                transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+            let cat = test_pki().catalog(node.rpc_addr())?;
             let c = contracts::containers::Directory::create(
                 &cat,
                 contracts::containers::Create {
@@ -170,7 +164,7 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
     let lim = Limits::for_memory_budget(32 << 20)?;
     drop(Pool::create_image(&img, 32 << 20, lim.clone())?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.limits = MemoryLimits {
         memory_bytes: Some(32 << 20),
         ..MemoryLimits::default()
@@ -235,7 +229,7 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         node.telemetry_ring().unwrap().capacity_bytes() == TELEMETRY_RING_CAPACITY_BYTES
             && node.sample_telemetry_once()?.flushed_1m > 0
     );
-    let admin = AgentClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let admin = test_pki().admin(node.rpc_addr())?;
     {
         let _g = node.maintenance_tracker().enter(MaintenanceKind::Scrub);
         assert!(
@@ -260,10 +254,9 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
 #[test]
 fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (lim, wid, whex) = (
+    let (lim, wid) = (
         Limits::for_memory_budget(32 << 20)?,
-        [0x11u8; 16],
-        "11".repeat(16),
+        test_pki().csi_writer_id(),
     );
     let mk_rep = |i| {
         let mut b = [0u8; 16];
@@ -298,18 +291,15 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         let peers: String = (1u8..=3).filter(|&p| p != i).map(|p| format!("\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"g1-node-{p}\"\nrack=\"rack-{p}\"\naddress=\"{}\"\nquorum=true\n", mk_rep(p).to_hex(), a[(p - 1) as usize])).collect();
         let role = if i == 1 { "primary" } else { "follower" };
         let mut cfg: AgentConfig = toml::from_str(&format!(
-            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntoken=\"{TOK}\"\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\nlocal_writer=\"{whex}\"\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
-            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
+            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
+            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], test_pki().tls_dir_str(), 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
         )).unwrap();
         cfg.network.metrics_bind = None;
         let n = AgentNode::start(cfg).unwrap();
         (mk_rep(i), n.rpc_addr(), n)
     }).collect();
 
-    let (cli, p) = (
-        BlockClient::with_config(ClientConfig::new(ns[0].1, TOK))?,
-        vec![0xA5; SECTOR_BYTES],
-    );
+    let (cli, p) = (test_pki().block(ns[0].1)?, vec![0xA5; SECTOR_BYTES]);
     cli.write(acc1, 0, &p)?;
     cli.write(acc1, SECTOR_BYTES as u64, &p)?;
     cli.flush(acc1)?;
@@ -340,11 +330,9 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
             .is_none()
     );
     assert!(matches!(
-        BlockClient::with_config(ClientConfig::new(a1, TOK))?.write(
-            acc1,
-            (2 * SECTOR_BYTES) as u64,
-            &vec![0x5A; SECTOR_BYTES]
-        ),
+        test_pki()
+            .block(a1)?
+            .write(acc1, (2 * SECTOR_BYTES) as u64, &vec![0x5A; SECTOR_BYTES]),
         Err(Error::Conflict(_))
     ));
     old1.shutdown()?;
@@ -381,7 +369,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         .find(|(_, _, n)| n.agent_admin().status().unwrap().role == ReplicaRole::Primary)
         .unwrap()
         .1;
-    let ncli = BlockClient::with_config(ClientConfig::new(np, TOK))?;
+    let ncli = test_pki().block(np)?;
     let mut got = vec![0u8; SECTOR_BYTES];
     ncli.read(acc1, 0, &mut got)?;
     assert_eq!(got, vec![0xA5; SECTOR_BYTES]);
@@ -400,8 +388,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
     let (ds, tid) = (ds.unwrap(), TableId(55));
 
     // 1. Object branch isolation.
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
     objs.put_object_bytes(ds, "a.txt", b"main-a", ObjectCondition::Any, b"")?;
     objs.put_object_bytes(ds, "b.txt", b"main-b", ObjectCondition::Any, b"")?;
     node.branch_store()?.create_branch(&CreateBranchReq {
@@ -466,7 +453,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         as_of: None,
     })?;
 
-    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let peer_pool = test_pki().console_peer_pool();
     let rpc = peer_pool.branch_table_client(node.rpc_addr(), Duration::from_secs(5))?;
     let bctx = TableBranchContext {
         branch_name: Some("feat-tbl".into()),
@@ -587,9 +574,8 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     let mut rx = node.subscribe_shield_events();
     node.shield_detector().update_policy(j(r#"{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":6,"min_burst_bytes":131072,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:restic-agent"],"exempt_buckets":[]}"#))?;
 
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
-    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    let peer_pool = test_pki().console_peer_pool();
     let sh_rpc = peer_pool.shield_client(node.rpc_addr(), Duration::from_secs(5))?;
     let put = |k: &str, d: &[u8], ct: &[u8]| {
         objs.put_object(ds, k, &mut Cursor::new(d), ObjectCondition::Missing, ct)
@@ -703,12 +689,12 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     let rt = node.table_runtime().unwrap();
     rt.auto_rag()
         .set_fastcdc_params(FastCdcParams::new(2048, 4096, 8192));
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let pki = test_pki();
+    let peer_pool = pki.console_peer_pool();
     let (objs, rag_rpc, tbl) = (
-        ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?,
+        pki.objects(node.rpc_addr(), 1, "user")?,
         peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?,
-        TableClient::with_config(cc)?,
+        pki.table(node.rpc_addr())?,
     );
     let push_evt = |id: &str, kind: &str, key: &str, etag: Option<&str>| -> Result<()> {
         let mut d = json!({"bucket": "kbase", "key": key, "dataset_id": ds.0});
@@ -980,9 +966,9 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let (node, ds) = open_agent(dir.path(), "ssot-e2e", Some("kbase"), false)?;
     let ds = ds.unwrap();
     let rt = node.table_runtime().unwrap();
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
-    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let pki = test_pki();
+    let objs = pki.objects(node.rpc_addr(), 1, "user")?;
+    let peer_pool = pki.console_peer_pool();
     let rag_rpc = peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?;
     let proj_rpc = peer_pool.projection_client(node.rpc_addr(), Duration::from_secs(5))?;
 
@@ -1479,7 +1465,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     let lim = Limits::for_memory_budget(32 << 20)?;
     drop(Pool::create_self_contained_image(&img, 32 << 20, lim)?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.approval_directory = None;
     cfg.datasets.buckets_enabled = true;
     cfg.storage.microstore_disks = vec![
@@ -1522,7 +1508,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     }
 
     // :7000 ObjectClient routes writes & reads across mounted shards.
-    let cat = transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let cat = test_pki().catalog(node.rpc_addr())?;
     let mut bucket_ids = Vec::with_capacity(8);
     for i in 1u64..=8 {
         let c = contracts::containers::Directory::create(
@@ -1538,8 +1524,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
         )?;
         bucket_ids.push(DatasetId(c.dataset));
     }
-    let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
+    let obj_client = test_pki().objects(node.rpc_addr(), 1, "user")?;
     for &ds in &bucket_ids {
         let payload = format!("self-contained-payload-{}", ds.0);
         obj_client.put_object_bytes(ds, "k1", payload.as_bytes(), ObjectCondition::Missing, &[])?;
@@ -1591,7 +1576,7 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("single.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.approval_directory = None;
     cfg.datasets.buckets_enabled = true;
     assert!(cfg.storage.microstore_disks.is_empty());
@@ -1614,7 +1599,7 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
         "must not fabricate legacy .shards/hdd-000.img suffix files"
     );
 
-    let cat = transport::CatalogClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let cat = test_pki().catalog(node.rpc_addr())?;
     let created = contracts::containers::Directory::create(
         &cat,
         contracts::containers::Create {
@@ -1627,8 +1612,7 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
         },
     )?;
     let ds = DatasetId(created.dataset);
-    let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
+    let obj_client = test_pki().objects(node.rpc_addr(), 1, "user")?;
     obj_client.put_object_bytes(ds, "k", b"v", ObjectCondition::Missing, &[])?;
     let info = obj_client.head_object(ds, "k")?;
     let mut out = Vec::new();

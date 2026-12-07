@@ -369,10 +369,36 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use transport::{
         AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
+        start_multiplex_tls,
     };
 
-    const BACKEND_TEST_TOKEN: &str = "gw-table-backend-ssot-test-token!";
+    type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    fn test_mtls_pems() -> TestMtlsPems {
+        let now = pki::now_secs();
+        let (mat, ca) = pki::CaAuthority::generate("gw-table-backend-test", now).unwrap();
+        let dns = ["localhost".to_owned()];
+        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        let issue = |serial: u64, role: pki::PeerRole, node_id: &str| {
+            let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec()).unwrap();
+            let signed = ca
+                .sign_leaf(&pki::LeafCertSpec {
+                    serial,
+                    role,
+                    node_id,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: now,
+                    ttl_secs: 3600,
+                })
+                .unwrap();
+            (signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
+        };
+        let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1");
+        let (cc, ck) = issue(11, pki::PeerRole::GatewayTable, "gw-table-1");
+        (mat.cert_pem.into_bytes(), sc, sk, cc, ck)
+    }
 
     struct SchemaProbePort {
         next_id: AtomicU64,
@@ -426,17 +452,24 @@ mod tests {
             by_id_calls: AtomicUsize::new(0),
             by_name_calls: AtomicUsize::new(0),
         });
-        let srv = start_multiplex(
-            ServerConfig::loopback(0, BACKEND_TEST_TOKEN),
+        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let srv = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
+            &sc,
+            &sk,
+            &ca,
         )
         .unwrap();
         let pool = AgentPool::direct(
             AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::loopback(BACKEND_TEST_TOKEN),
+            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
         let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
@@ -666,17 +699,24 @@ mod tests {
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
         });
-        let srv = start_multiplex(
-            ServerConfig::loopback(0, BACKEND_TEST_TOKEN),
+        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let srv = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
+            &sc,
+            &sk,
+            &ca,
         )
         .unwrap();
         let pool = AgentPool::direct(
             AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::loopback(BACKEND_TEST_TOKEN),
+            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
         let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, None, 8));

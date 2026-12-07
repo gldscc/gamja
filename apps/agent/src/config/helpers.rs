@@ -6,7 +6,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAX_TOKEN_BYTES: usize = 1026;
 pub(super) const MIN_CATCHUP_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_CATCHUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const MIN_RPC_TIMEOUT_MS: u64 = 100;
@@ -53,24 +52,6 @@ pub(super) fn synthetic_peer_pool_id(replica: ReplicaId) -> String {
         bytes[15] = 1;
     }
     encode_hex(&bytes)
-}
-
-pub(super) fn read_token_file(path: &Path) -> Result<Zeroizing<String>> {
-    let raw = Zeroizing::new(model::fs::read_bounded(path, MAX_TOKEN_BYTES).map_err(
-        |err| match err {
-            Error::ResourceExhausted(_) => {
-                Error::InvalidArgument("RPC token file exceeds bound".into())
-            }
-            other => other,
-        },
-    )?);
-    let text = std::str::from_utf8(&raw)
-        .map_err(|_| Error::InvalidArgument("RPC token file must be UTF-8".into()))?;
-    let trimmed = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    Ok(Zeroizing::new(trimmed.to_owned()))
 }
 
 pub(super) fn read_pem_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {

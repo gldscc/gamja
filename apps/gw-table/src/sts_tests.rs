@@ -864,7 +864,6 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
 
 #[tokio::test]
 async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Result<()> {
-    let token = "gamja-gw-table-quarantine-sync-32b";
     let mem_tables = Arc::new(MemTable::new());
     let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
@@ -933,13 +932,46 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     seed_srv.shutdown().await?;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
-    // Start a mock Agent exposing `/v1/platform-table/{rpc,ensure}`.
+    // Start a mock Agent exposing `/v1/platform-table/{rpc,ensure}` over mTLS.
+    let now = pki::now_secs();
+    let (mat, ca_auth) = pki::CaAuthority::generate("gw-table-sts-test", now)?;
+    let ca = mat.cert_pem.into_bytes();
+    let dns = ["localhost".to_owned()];
+    let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayTable, "gw-table-1")?;
+    let tls_dir_guard = tempfile::tempdir().map_err(model::Error::backend)?;
+    let client_tls_dir = tls_dir_guard.path().join("client-tls");
+    transport::bootstrap::write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     let mut table_svc =
         transport::TableServices::new(Arc::clone(&mem_tables) as Arc<dyn TablePort>);
     table_svc.directory = Some(Arc::clone(&mem_tables) as Arc<dyn PartitionDirectoryPort>);
     table_svc.platform_ensure = Some(Arc::clone(&mem_tables) as Arc<dyn PlatformTableEnsurePort>);
     let svcs = transport::MultiplexServices::default().with_table(table_svc);
-    let agent = transport::start_multiplex(transport::ServerConfig::loopback(0, token), svcs)?;
+    let agent = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))),
+        svcs,
+        &srv_cert,
+        &srv_key,
+        &ca,
+    )?;
 
     let mut cfg = TableGatewayConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -950,9 +982,7 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(token.into()),
-            agent_token_file: None,
+            tls_dir: Some(client_tls_dir),
         }),
         ..TableGatewayConfig::default()
     };

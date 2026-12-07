@@ -24,7 +24,9 @@ bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 nfs-v4.workspace = true
 onc-xdr.workspace = true
+pki = { path = "../../crates/pki" }
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

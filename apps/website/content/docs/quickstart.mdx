@@ -43,7 +43,8 @@ gamja upgrade verify --target-version 0.2.0
 | Service / Component | Zone | Default Port | Role & Routing |
 | --- | --- | --- | --- |
 | TLS Edge Proxy (`Caddy` / Ingress) | Zone 1 | `:443` | Public HTTPS routing to S3, Console, Registry, WebDAV, Table |
-| Web Console (`gamja-console`) | Zone 1 | `:8080` | Admin & User UI (`/console/*`, `/auth/*`, `/sts`), zero LLM keys |
+| Web Console (`gamja-console`) | Zone 1 | `:8080` | Admin & User UI (`/console/*`, `/auth/*`), zero LLM keys |
+| Identity & Secrets (`gamja-id`) | Zone 1 | `:8084` | AWS STS (`/sts`, `ASIA...`), KMS, Secrets Manager, Vault/PKI/SSH |
 | S3 Gateway (`gamja-gw-s3`) | Zone 1 | `:9000` | AWS SigV4 objects, multipart, conditional PUT, `x-gamja-branch` |
 | Table & Vector (`gamja-gw-table`) | Zone 1 | `:8000` | `X-Amz-Target` DynamoDB JSON 1.0, `/v1/vector/*`, `/v1/tables/*` |
 | NFSv4.0 Gateway (`gamja-gw-nfs`) | Zone 1 | `:2049` | TCP NFSv4.0 exports & Unified Views (`GAMJA_NFS_ALLOWED_PEERS`) |

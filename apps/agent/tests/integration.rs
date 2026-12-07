@@ -76,11 +76,145 @@ pub(crate) fn gid(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
 }
 
-pub(crate) fn base_cfg(image: &Path, token: &str, metrics: bool) -> AgentConfig {
+pub(crate) struct TestAgentPki {
+    _dir: tempfile::TempDir,
+    tls_dir: std::path::PathBuf,
+    ca_pem: Vec<u8>,
+    ctrl_cert: Vec<u8>,
+    ctrl_key: Vec<u8>,
+    console_cert: Vec<u8>,
+    console_key: Vec<u8>,
+    nfs_cert: Vec<u8>,
+    nfs_key: Vec<u8>,
+    csi_cert: Vec<u8>,
+    csi_key: Vec<u8>,
+}
+
+impl TestAgentPki {
+    pub(crate) fn tls_dir(&self) -> &Path {
+        &self.tls_dir
+    }
+
+    pub(crate) fn tls_dir_str(&self) -> &str {
+        self.tls_dir.to_str().unwrap()
+    }
+
+    pub(crate) fn admin(&self, addr: SocketAddr) -> Result<AgentClient> {
+        AgentClient::with_tls(
+            ClientConfig::mtls(addr),
+            &self.ca_pem,
+            &self.ctrl_cert,
+            &self.ctrl_key,
+        )
+    }
+
+    pub(crate) fn catalog(&self, addr: SocketAddr) -> Result<CatalogClient> {
+        CatalogClient::with_tls(
+            ClientConfig::mtls(addr),
+            &self.ca_pem,
+            &self.console_cert,
+            &self.console_key,
+        )
+    }
+
+    pub(crate) fn objects(
+        &self,
+        addr: SocketAddr,
+        epoch: u64,
+        scope: &str,
+    ) -> Result<ObjectClient> {
+        ObjectClient::with_tls(
+            ClientConfig::mtls(addr),
+            epoch,
+            &self.ca_pem,
+            &self.console_cert,
+            &self.console_key,
+        )?
+        .with_scope(scope)
+    }
+
+    pub(crate) fn files(&self, addr: SocketAddr, ds: Option<DatasetId>) -> Result<FilesClient> {
+        FilesClient::with_tls(
+            ClientConfig::mtls(addr),
+            ds,
+            &self.ca_pem,
+            &self.nfs_cert,
+            &self.nfs_key,
+        )
+    }
+
+    pub(crate) fn table(&self, addr: SocketAddr) -> Result<TableClient> {
+        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)?
+            .table_client(addr, Duration::from_secs(30))
+    }
+
+    pub(crate) fn platform_table(&self, addr: SocketAddr) -> Result<TableClient> {
+        Ok(
+            transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)?
+                .table_client(addr, Duration::from_secs(30))?
+                .with_platform(),
+        )
+    }
+
+    pub(crate) fn block(&self, addr: SocketAddr) -> Result<transport::BlockClient> {
+        transport::BlockClient::with_tls(
+            ClientConfig::mtls(addr),
+            &self.ca_pem,
+            &self.csi_cert,
+            &self.csi_key,
+        )
+    }
+
+    pub(crate) fn console_peer_pool(&self) -> transport::DirectPeerPool {
+        transport::DirectPeerPool::new_mtls(&self.ca_pem, &self.console_cert, &self.console_key)
+            .unwrap()
+    }
+
+    pub(crate) fn csi_writer_id(&self) -> [u8; 16] {
+        pki::peer_writer_identity(&self.csi_cert).unwrap()
+    }
+
+    pub(crate) fn ctrl_tls(&self) -> (&[u8], &[u8], &[u8]) {
+        (&self.ca_pem, &self.ctrl_cert, &self.ctrl_key)
+    }
+}
+
+pub(crate) fn test_pki() -> &'static TestAgentPki {
+    static PKI: std::sync::OnceLock<TestAgentPki> = std::sync::OnceLock::new();
+    PKI.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let (_, ca) = CaAuthority::generate("agent-integration-shared-ca", now).unwrap();
+        let ca_pem = ca.cert_pem().as_bytes().to_vec();
+        let (ag_c, ag_k) = sign_leaf(&ca, now, 2, PeerRole::Agent, "test-agent-1").unwrap();
+        let (ctrl_cert, ctrl_key) = sign_leaf(&ca, now, 3, PeerRole::Controller, "ctrl-1").unwrap();
+        let (console_cert, console_key) =
+            sign_leaf(&ca, now, 4, PeerRole::Console, "console-1").unwrap();
+        let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
+        let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
+        let tls_dir = dir.path().join("pki");
+        write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
+        TestAgentPki {
+            _dir: dir,
+            tls_dir,
+            ca_pem,
+            ctrl_cert,
+            ctrl_key,
+            console_cert,
+            console_key,
+            nfs_cert,
+            nfs_key,
+            csi_cert,
+            csi_key,
+        }
+    })
+}
+
+pub(crate) fn base_cfg(image: &Path, metrics: bool) -> AgentConfig {
     let mut c: AgentConfig = toml::from_str(&format!(
-        "node_id=\"test-agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=1000\nmax_blocking_workers=2\ndrain_timeout_seconds=15\ntoken={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        "node_id=\"test-agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=1000\nmax_blocking_workers=2\ndrain_timeout_seconds=15\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
         image.to_str().unwrap(),
-        token
+        test_pki().tls_dir_str(),
     ))
     .unwrap();
     c.network.metrics_bind = metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
@@ -246,21 +380,14 @@ impl ProcessGuard {
         }
         s
     }
-    pub(crate) fn wait_ready(
-        &mut self,
-        addr: SocketAddr,
-        tok: &str,
-        tls: Option<(&[u8], &[u8], &[u8])>,
-    ) {
+    pub(crate) fn wait_ready(&mut self, addr: SocketAddr, tls: (&[u8], &[u8], &[u8])) {
         let dl = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(st) = self.0.try_wait().unwrap() {
                 panic!("agent exited ({st}):\n{}", self.drain_stderr());
             }
-            let cli = match tls {
-                Some((ca, c, k)) => AgentClient::with_tls(ClientConfig::new(addr, tok), ca, c, k),
-                None => AgentClient::with_config(ClientConfig::new(addr, tok)),
-            };
+            let (ca, c, k) = tls;
+            let cli = AgentClient::with_tls(ClientConfig::mtls(addr), ca, c, k);
             if cli.is_ok_and(|c| c.status().is_ok()) {
                 return;
             }
@@ -290,16 +417,15 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         32 << 20,
         volume::Limits::default(),
     )?);
-    let tok = "gamja-agent-standalone-test-token-32b";
+    let pki = test_pki();
     let cfg: AgentConfig = toml::from_str(&format!(
-        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntoken=\"{tok}\"\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[nfs_root]\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
-        img.to_str().unwrap(), "11".repeat(16)
+        "node_id=\"agent-standalone-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nmetrics_bind=\"127.0.0.1:0\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=true\n[nfs_root]\ndataset=20\ncreate=true\nroot_mode=493\nroot_uid=0\nroot_gid=0\n[block]\nshard=1\nlocal_writer=\"{}\"\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        img.to_str().unwrap(), pki.tls_dir_str(), "11".repeat(16)
     )).unwrap();
     let node = AgentNode::start(cfg)?;
     let (rpc, metrics) = (node.rpc_addr(), node.metrics_addr().unwrap());
-    let cc = ClientConfig::new(rpc, tok);
 
-    let cat = CatalogClient::with_config(cc.clone())?;
+    let cat = pki.catalog(rpc)?;
     let photos = cat.create(Create {
         kind: ContainerKind::Bucket,
         name: "photos".into(),
@@ -320,7 +446,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         gid: None,
         mode: None,
     })?;
-    let objs = ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?;
+    let objs = pki.objects(rpc, 1, "user")?;
     let put = objs.put_object_bytes(
         DatasetId(b.dataset),
         "hello.txt",
@@ -332,9 +458,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     objs.get_range(&put, 0, put.size, &mut got)?;
     assert_eq!(got, b"gamja-agent-payload");
 
-    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(
-        TableClient::platform_with_config(cc.clone())?,
-    ));
+    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
     let tid = pt.ensure_table(&s3_buckets_spec())?;
     pt.tables().put_item(&PutItemReq {
         table_id: tid,
@@ -365,7 +489,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         Some(&AttributeValue::B(b"v1".to_vec()))
     );
 
-    let files = FilesClient::with_config(cc.clone(), Some(DatasetId(20)))?;
+    let files = pki.files(rpc, Some(DatasetId(20)))?;
     let attr = FileSetAttributes {
         mode: Some(0o644),
         ..Default::default()
@@ -386,7 +510,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
             && &buf == b"hello-nfs"
     );
 
-    let adm = AgentClient::with_config(cc)?;
+    let adm = pki.admin(rpc)?;
     assert!(
         adm.status()?.node_id == "agent-standalone-1"
             && adm.status()?.node_state == NodeState::Active
@@ -437,7 +561,13 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
         env_cfg(&[
             ("GAMJA_DEVICES", "/tmp/x.img"),
             ("GAMJA_AGENT_BIND", "0.0.0.0:7000"),
-            ("GAMJA_AGENT_TOKEN", &"a".repeat(32))
+        ])
+        .is_err()
+    );
+    assert!(
+        env_cfg(&[
+            ("GAMJA_DEVICES", "/tmp/x.img"),
+            ("GAMJA_AGENT_BIND", "127.0.0.1:7000"),
         ])
         .is_err()
     );
@@ -513,16 +643,13 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         384 << 20,
         volume::Limits::default(),
     )?);
-    let (tok, is) = (
-        "gamja-agent-online-gc-token-32bytes!",
-        img.to_str().unwrap(),
-    );
+    let (pki, is) = (test_pki(), img.to_str().unwrap());
     let cfg = env_cfg(&[
         ("GAMJA_NODE_ID", "agent-gc-1"),
         ("GAMJA_DEVICES", is),
         ("GAMJA_AGENT_BIND", "127.0.0.1:0"),
         ("GAMJA_METRICS_BIND", "127.0.0.1:0"),
-        ("GAMJA_AGENT_TOKEN", tok),
+        ("GAMJA_TLS_DIR", pki.tls_dir_str()),
         ("GAMJA_AGENT_ALLOW_CONSOLE_ADMIN", "true"),
         ("GAMJA_GC_INTERVAL_SECS", "300"),
         ("GAMJA_GC_BANDWIDTH_MIB_S", "32"),
@@ -538,11 +665,11 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         ),
         (300, 32, 900, 120)
     );
-    assert!(env_cfg(&[("GAMJA_DEVICE", is), ("GAMJA_AGENT_TOKEN", tok),]).is_err());
+    assert!(env_cfg(&[("GAMJA_DEVICE", is), ("GAMJA_TLS_DIR", pki.tls_dir_str())]).is_err());
     assert!(
         env_cfg(&[
             ("GAMJA_DEVICES", is),
-            ("GAMJA_AGENT_TOKEN", tok),
+            ("GAMJA_TLS_DIR", pki.tls_dir_str()),
             ("GAMJA_GC_SNAPSHOT_PIN_TTL_SECS", "60"),
             ("GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS", "120")
         ])
@@ -555,20 +682,20 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         node.metrics_addr().unwrap(),
         node.raw_store().unwrap(),
     );
-    let cat = CatalogClient::with_config(ClientConfig::new(rpc, tok))?;
     let data_ds = DatasetId(
-        cat.create(Create {
-            kind: ContainerKind::Bucket,
-            name: "data".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-        })?
-        .dataset,
+        pki.catalog(rpc)?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: "data".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            })?
+            .dataset,
     );
-    let objs = ObjectClient::with_config(ClientConfig::new(rpc, tok), 1)?.with_scope("user")?;
-    let adm = AgentClient::with_config(ClientConfig::new(rpc, tok))?;
+    let objs = pki.objects(rpc, 1, "user")?;
+    let adm = pki.admin(rpc)?;
 
     let (mut dead, mut s) = (vec![0u8; 1_500_000], 0x1234_5678_9abc_def0u64);
     for b in &mut dead {

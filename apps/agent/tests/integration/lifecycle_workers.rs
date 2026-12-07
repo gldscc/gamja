@@ -2,7 +2,7 @@
 //! background ILM policy execution (`AgentIlmRuntime`) and scheduled snapshots
 //! (`AgentSnapshotRuntime`).
 
-use super::{base_cfg, env_cfg, sign_leaf};
+use super::{base_cfg, env_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
@@ -33,8 +33,6 @@ use transport::{
     ObjectClient, ServerConfig, bootstrap::write_pki_files_atomic, start_controller_tls,
 };
 use volume::Limits;
-
-const TOK: &str = "gamja-agent-lifecycle-workers-tok-32";
 
 fn encode_meta(modified_secs: u64, extra: &[(&str, &str)]) -> Vec<u8> {
     object_meta::encode(&ObjectMeta {
@@ -70,7 +68,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
     let img = dir.path().join("ilm-worker.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
     cfg.lifecycle.ilm_interval_secs = 0;
     cfg.lifecycle.snapshot_interval_secs = 0;
@@ -88,8 +86,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         },
     }])?;
 
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let cat = CatalogClient::with_config(cc.clone())?;
+    let cat = test_pki().catalog(node.rpc_addr())?;
     let ds_logs = DatasetId(
         cat.create(Create {
             kind: ContainerKind::Bucket,
@@ -112,7 +109,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         })?
         .dataset,
     );
-    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
 
     let base_secs = 1_700_000_000u64;
     let now_ms = base_secs * 1000;
@@ -368,16 +365,16 @@ fn ilm_worker_paginates_bounded_batches_across_ticks() -> Result<()> {
     let img = dir.path().join("ilm-batch.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
     cfg.lifecycle.ilm_interval_secs = 0;
     cfg.lifecycle.ilm_batch_size = 2;
     cfg.lifecycle.snapshot_interval_secs = 0;
     let node = AgentNode::start(cfg)?;
 
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
     let ds = DatasetId(
-        CatalogClient::with_config(cc.clone())?
+        test_pki()
+            .catalog(node.rpc_addr())?
             .create(Create {
                 kind: ContainerKind::Bucket,
                 name: "batch".into(),
@@ -388,7 +385,7 @@ fn ilm_worker_paginates_bounded_batches_across_ticks() -> Result<()> {
             })?
             .dataset,
     );
-    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
     let base_secs = 1_700_000_000u64;
     for i in 0..5 {
         objs.put_object_bytes(
@@ -431,7 +428,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
     let make_cfg = || {
-        let mut cfg = base_cfg(&img, TOK, false);
+        let mut cfg = base_cfg(&img, false);
         cfg.datasets.buckets_enabled = true;
         cfg.lifecycle.ilm_interval_secs = 0;
         cfg.lifecycle.snapshot_interval_secs = 0;
@@ -458,9 +455,9 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     };
 
     let node = AgentNode::start(make_cfg())?;
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
     let ds = DatasetId(
-        CatalogClient::with_config(cc.clone())?
+        test_pki()
+            .catalog(node.rpc_addr())?
             .create(Create {
                 kind: ContainerKind::Bucket,
                 name: "analytics".into(),
@@ -471,7 +468,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
             })?
             .dataset,
     );
-    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
     objs.put_object_bytes(
         ds,
         "report.csv",
@@ -558,8 +555,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     );
 
     // Window 2 (t=120_000): update object and create snapshot 2 -> 2 retained, 0 pruned.
-    let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
-        .with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
     objs.put_object_bytes(
         ds,
         "report.csv",
@@ -623,7 +619,7 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
     // Verify lifecycle env overrides parse cleanly.
     let parsed_env = env_cfg(&[
         ("GAMJA_DEVICES", img.to_str().unwrap()),
-        ("GAMJA_AGENT_TOKEN", TOK),
+        ("GAMJA_TLS_DIR", test_pki().tls_dir_str()),
         ("GAMJA_ILM_INTERVAL_SECS", "15"),
         ("GAMJA_ILM_BATCH_SIZE", "64"),
         ("GAMJA_SNAPSHOT_INTERVAL_SECS", "30"),

@@ -228,10 +228,14 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
 
     srv.shutdown()?;
 
-    // 2. mTLS + Bearer enforcement & non-loopback plaintext rejection.
+    // 2. Pure SPIFFE mTLS principal enforcement & non-loopback plaintext rejection.
     let pair = crate::tests::mtls_pair("repl-test", pki::PeerRole::Agent, pki::PeerRole::Agent)?;
-    let mut scfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
-    (scfg.auth_mode, scfg.token) = (crate::AuthMode::MtlsAndBearer, TOKEN.into());
+    let bad_role = crate::tests::mtls_pair(
+        "repl-test-bad",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayS3,
+    )?;
+    let scfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
     let msrv = start_replication_tls(
         scfg,
         Some(Arc::new(MockQuorum::new(rep(3), 1))),
@@ -241,7 +245,7 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
     )?;
     let mcli = ReplicationClient::with_tls(
         rep(3),
-        ClientConfig::new(msrv.address(), TOKEN),
+        ClientConfig::mtls(msrv.address()),
         &pair.ca_pem,
         &pair.cli_cert,
         &pair.cli_key,
@@ -254,14 +258,14 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
             durable_term: AuthorityTerm::ZERO,
         }
     );
-    let bad_tok = ReplicationClient::with_tls(
+    let rogue_cli = ReplicationClient::with_tls(
         rep(3),
-        ClientConfig::new(msrv.address(), "wrong-token-of-sufficient-length-32b"),
+        ClientConfig::mtls(msrv.address()),
         &pair.ca_pem,
-        &pair.cli_cert,
-        &pair.cli_key,
+        &bad_role.cli_cert,
+        &bad_role.cli_key,
     )?;
-    assert!(matches!(bad_tok.read_fence(fq), Err(Error::Unauthorized)));
+    assert!(rogue_cli.read_fence(fq).is_err());
     msrv.shutdown()?;
 
     let non_lb = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 9443);

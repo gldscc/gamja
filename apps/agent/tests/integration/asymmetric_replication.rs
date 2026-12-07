@@ -48,7 +48,6 @@ use transport::{
 use volume::Limits;
 
 const TOK: &str = "gamja-asymmetric-replication-test-token-32b";
-const WRITER_HEX: &str = "11223344556677889900aabbccddeeff";
 const WRITER_ID: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
@@ -439,16 +438,14 @@ fn prep_node(
         "\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"node-{pi}\"\nrack=\"rack-{pi}\"\naddress=\"{pa}\"\nquorum=true\n",
         rid(pi as u8).to_hex()
     )).collect();
-    let tls_l = tls
-        .map(|p| format!("tls_dir={:?}\n", p.to_str().unwrap()))
-        .unwrap_or_default();
-    let lw_l = if tls.is_none() {
-        format!("local_writer=\"{WRITER_HEX}\"\n")
-    } else {
-        String::new()
-    };
+    let tls_l = format!(
+        "tls_dir={:?}\n",
+        tls.unwrap_or_else(|| super::test_pki().tls_dir())
+            .to_str()
+            .unwrap()
+    );
     let txt = format!(
-        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\ntoken=\"{TOK}\"\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n{lw_l}[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
+        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
         rid(idx as u8).to_hex(),
         image.to_str().unwrap(),
         rid(idx as u8).to_hex(),
@@ -554,18 +551,17 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
             )
         })
         .collect();
-    let tls_adm = Some((ca_pem.as_slice(), adm_c.as_slice(), adm_k.as_slice()));
+    let tls_adm = (ca_pem.as_slice(), adm_c.as_slice(), adm_k.as_slice());
     let (mut p2, mut p3) = (
         ProcessGuard::spawn(&ns[1].cfg_path),
         ProcessGuard::spawn(&ns[2].cfg_path),
     );
-    p2.wait_ready(a[1], TOK, tls_adm);
-    p3.wait_ready(a[2], TOK, tls_adm);
+    p2.wait_ready(a[1], tls_adm);
+    p3.wait_ready(a[2], tls_adm);
     let primary = AgentNode::start(ns[0].config.clone()).unwrap();
 
-    let mk_adm = |addr| {
-        AgentClient::with_tls(ClientConfig::new(addr, TOK), &ca_pem, &adm_c, &adm_k).unwrap()
-    };
+    let mk_adm =
+        |addr| AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &adm_c, &adm_k).unwrap();
     let adm1 = mk_adm(a[0]);
     let st1 = adm1.replication_status().unwrap().unwrap();
     assert!(
@@ -576,7 +572,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     );
 
     let access = acc(csi_w);
-    let cli = BlockClient::with_tls(ClientConfig::new(a[0], TOK), &ca_pem, &csi_c, &csi_k).unwrap();
+    let cli = BlockClient::with_tls(ClientConfig::mtls(a[0]), &ca_pem, &csi_c, &csi_k).unwrap();
     let (pa, pb) = (pat(8 * SECTOR_BYTES, 0x11), pat(8 * SECTOR_BYTES, 0x42));
     cli.write(access, 0, &pa).unwrap();
     cli.flush(access).unwrap();
@@ -625,32 +621,14 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         slab_payload.as_slice()
     );
 
-    assert!(matches!(
-        ReplicationClient::with_tls(
-            rid(1),
-            ClientConfig::new(a[0], "wrong-bearer-token-of-at-least-32-bytes"),
-            &ca_pem,
-            &ag_c,
-            &ag_k
-        )
-        .unwrap()
-        .read_fence(rf(gid(1), 1, 1, 1)),
-        Err(Error::Unauthorized)
-    ));
     assert!(
-        ReplicationClient::with_tls(
-            rid(1),
-            ClientConfig::new(a[0], TOK),
-            &ca_pem,
-            &rog_c,
-            &rog_k
-        )
-        .unwrap()
-        .read_fence(rf(gid(1), 1, 1, 1))
-        .is_err()
+        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), &ca_pem, &rog_c, &rog_k)
+            .unwrap()
+            .read_fence(rf(gid(1), 1, 1, 1))
+            .is_err()
     );
     assert!(matches!(
-        ReplicationClient::with_tls(rid(1), ClientConfig::new(a[0], TOK), &ca_pem, &ag_c, &ag_k)
+        ReplicationClient::with_tls(rid(1), ClientConfig::mtls(a[0]), &ca_pem, &ag_c, &ag_k)
             .unwrap()
             .read_fence(rf(gid(1), 1, 1, 1))
             .unwrap(),
@@ -667,7 +645,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let ob = adm1.replication_status().unwrap().unwrap().committed_order;
     assert!(ob > oa);
     let mut p3 = ProcessGuard::spawn(&ns[2].cfg_path);
-    p3.wait_ready(a[2], TOK, tls_adm);
+    p3.wait_ready(a[2], tls_adm);
     assert_eq!(
         mk_adm(a[2])
             .replication_status()
@@ -852,7 +830,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let e = env_cfg(&[
         ("GAMJA_NODE_ID", "agent-ec"),
         ("GAMJA_DEVICES", &ps),
-        ("GAMJA_AGENT_TOKEN", TOK),
+        ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
         ("GAMJA_EC_AUTO_SEAL_ENABLED", "true"),
         ("GAMJA_EC_AUTO_SEAL_INTERVAL_SECS", "45"),
         ("GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S", "32"),
@@ -874,7 +852,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     assert!(
         env_cfg(&[
             ("GAMJA_DEVICES", &ps),
-            ("GAMJA_AGENT_TOKEN", TOK),
+            ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
             ("GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S", "0")
         ])
         .is_err()
@@ -924,7 +902,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let exp = pat(60 * 1024, 0x6d);
     let ptr = primary.slab_fabric().put(&exp).unwrap();
 
-    let adm = AgentClient::with_config(ClientConfig::new(a[0], TOK)).unwrap();
+    let adm = super::test_pki().admin(a[0]).unwrap();
     let sreq = |dry_run| SealSegmentRequest {
         segment: None,
         scheme: None,

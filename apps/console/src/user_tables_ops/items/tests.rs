@@ -56,12 +56,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         net::{Ipv4Addr, SocketAddr},
         sync::Arc,
     };
-    use transport::{
-        AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
-    };
-
-    const TOKEN: &str = "console-multipart-scan-test-token-32b";
+    use transport::{AgentEndpoint, MultiplexServices, TableServices};
 
     struct SplitScanPort {
         rows: BTreeMap<String, Item>,
@@ -179,16 +174,15 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
 
     let p0 = Arc::new(SplitScanPort::new(&["alpha", "beta"]));
     let p1 = Arc::new(SplitScanPort::new(&["mango", "zeta"]));
-    let srv0 = start_multiplex(
-        ServerConfig::loopback(0, TOKEN),
+    let mtls = crate::test_mtls::get();
+    let srv0 = mtls.serve(
         MultiplexServices::default().with_table(TableServices::from_ports(
             p0.clone(),
             p0.clone(),
             p0,
         )),
     )?;
-    let srv1 = start_multiplex(
-        ServerConfig::loopback(0, TOKEN),
+    let srv1 = mtls.serve(
         MultiplexServices::default().with_table(TableServices::from_ports(
             p1.clone(),
             p1.clone(),
@@ -234,10 +228,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             sub_quorum_fail_closed: false,
         },
     ];
-    let pool = AgentPool::new(
-        vec![ep0.clone(), ep1.clone()],
-        AgentPoolConfig::loopback(TOKEN),
-    )?;
+    let pool = AgentPool::new(vec![ep0.clone(), ep1.clone()], mtls.pool_cfg())?;
     pool.replace_topology(1, vec![ep0, ep1], &groups)?;
 
     let tid = TableId(55);

@@ -21,9 +21,52 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use transport::{MultiplexServices, ObjectServices, ServerConfig, TableServices, start_multiplex};
+use transport::{
+    MultiplexServices, ObjectServices, ServerConfig, TableServices,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
+};
 
-const TOKEN: &str = "gamja-gw-registry-test-token-32bytes";
+struct TestMtls {
+    _dir: tempfile::TempDir,
+    ca: Vec<u8>,
+    srv_cert: Vec<u8>,
+    srv_key: Vec<u8>,
+    client_tls_dir: std::path::PathBuf,
+}
+
+fn test_mtls() -> Result<TestMtls> {
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let now = pki::now_secs();
+    let (mat, ca_auth) = pki::CaAuthority::generate("gw-registry-int-test", now)?;
+    let ca = mat.cert_pem.into_bytes();
+    let dns = ["localhost".to_owned()];
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayRegistry, "gw-registry-1")?;
+    let client_tls_dir = dir.path().join("client-tls");
+    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
+    Ok(TestMtls {
+        _dir: dir,
+        ca,
+        srv_cert,
+        srv_key,
+        client_tls_dir,
+    })
+}
 
 type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
 
@@ -214,7 +257,14 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs.clone()))
         .with_table(mount_tables(&mem_tables));
-    let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        services,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
     let make_cfg = || {
         let mut cfg = RegistryGatewayConfig::default();
         cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -227,9 +277,7 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(TOKEN.into()),
-            agent_token_file: None,
+            tls_dir: Some(mtls.client_tls_dir.clone()),
         });
         cfg
     };
@@ -601,7 +649,14 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs))
         .with_table(mount_tables(&mem_tables));
-    let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        services,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
 
     let mut cfg = RegistryGatewayConfig::default();
     cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -620,15 +675,17 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         pki_dir: None,
         node_id: None,
         agent_addr: Some(agent.address().to_string()),
-        tls_dir: None,
-        agent_token: Some(TOKEN.into()),
-        agent_token_file: None,
+        tls_dir: Some(mtls.client_tls_dir.clone()),
     });
 
     let gw = RegistryGatewayNode::start(cfg).await?;
     let auth = gw.authority().unwrap();
+    let seed_store = auth::authz::AuthzStore::new(
+        PlatformTableClient::from_unified(Arc::clone(&mem_tables)),
+        Default::default(),
+    )?;
     let root = auth::authz::ActorAuthority::root();
-    auth.authz_store().upsert_namespace(
+    seed_store.upsert_namespace(
         &root,
         auth::authz::UpsertNamespaceInput {
             namespace: "root".into(),
@@ -637,7 +694,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             boundary_policy_json: None,
         },
     )?;
-    auth.authz_store().upsert_policy(
+    seed_store.upsert_policy(
         &root,
         auth::authz::UpsertPolicyInput {
             namespace: "root".into(),
@@ -646,7 +703,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:*"],"Resource":"*"}]}"#.into(),
         },
     )?;
-    auth.authz_store().upsert_role(
+    seed_store.upsert_role(
         &root,
         auth::authz::UpsertRoleInput {
             namespace: "root".into(),
@@ -792,7 +849,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     assert_eq!(restored_push.status, 201);
 
     // 4. Role-First JWT assume (Basic role:jwt & Bearer jwt via role_claim) with PrincipalTag/tenant_id isolation.
-    auth.authz_store().upsert_policy(
+    seed_store.upsert_policy(
         &root,
         auth::authz::UpsertPolicyInput {
             namespace: "root".into(),
@@ -801,7 +858,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:Discover","registry:Pull","registry:Push"],"Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::repository/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
         },
     )?;
-    auth.authz_store().upsert_role(
+    seed_store.upsert_role(
         &root,
         auth::authz::UpsertRoleInput {
             namespace: "root".into(),

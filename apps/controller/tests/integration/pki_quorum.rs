@@ -28,7 +28,7 @@ use std::{
 use transport::{
     ActiveBootstrapMode, AgentClient, BootstrapConfig, BootstrapMode, ClientConfig,
     ControllerClient, DescribeTableRequest, MultiplexServices, ServerConfig, TableDirectoryRequest,
-    bootstrap, control::Placement, start_multiplex, start_multiplex_tls,
+    bootstrap, bootstrap::write_pki_files_atomic, control::Placement, start_multiplex_tls,
 };
 use zeroize::Zeroizing;
 
@@ -236,17 +236,44 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
     srv.shutdown()?;
     node.shutdown()?;
 
-    let (dp, dt) = (free_port(), "direct-single-node-bearer-token-32b");
+    let now = pki::now_secs();
+    let (mat, ca) = pki::CaAuthority::generate("direct-mtls-test", now)?;
+    let ca_pem = mat.cert_pem.into_bytes();
+    let d_dns = ["localhost".to_owned()];
+    let d_ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let issue_direct =
+        |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+            let kp = pki::generate_keypair_and_pop(|_| b"direct-pop".to_vec())?;
+            let signed = ca.sign_leaf(&pki::LeafCertSpec {
+                serial,
+                role,
+                node_id,
+                dns_names: &d_dns,
+                ip_addrs: &d_ips,
+                pubkey_sec1: &kp.pubkey_sec1,
+                now_unix_secs: now,
+                ttl_secs: 3600,
+            })?;
+            Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+        };
+    let (ds_cert, ds_key) = issue_direct(100, pki::PeerRole::Agent, "direct-agent-1")?;
+    let (dc_cert, dc_key) = issue_direct(101, pki::PeerRole::CliAdmin, "direct-cli-1")?;
+    let direct_tls_dir = dir.path().join("direct-client-tls");
+    write_pki_files_atomic(&direct_tls_dir, &ca_pem, &dc_cert, &dc_key)?;
+    let dp = free_port();
     let md = MockAgentAdmin::new(replica_id(44), "direct-agent-1", &format!("127.0.0.1:{dp}"));
-    let ds = start_multiplex(
-        ServerConfig::loopback(dp, dt),
+    let ds = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, dp))),
         MultiplexServices::default().with_agent_admin(md.clone()),
+        &ds_cert,
+        &ds_key,
+        &ca_pem,
     )?;
     md.set_rpc_addr(ds.address());
     let dh = bootstrap(
         BootstrapConfig::from_env_with(|k| match k {
             "GAMJA_AGENT" => Some(ds.address().to_string()),
-            "GAMJA_AGENT_TOKEN" => Some(dt.into()),
+            "GAMJA_TLS_DIR" => Some(direct_tls_dir.to_string_lossy().into_owned()),
             _ => None,
         })?,
         None,

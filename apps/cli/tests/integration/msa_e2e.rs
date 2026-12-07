@@ -24,7 +24,7 @@ use nfs_v4::{
     OpenFlag4, OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
-use pki::JoinToken;
+use pki::{CaAuthority, JoinToken};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,11 +42,11 @@ use std::{
 };
 use transport::{
     AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient,
+    bootstrap::write_pki_files_atomic,
     http_client::{HttpClient, HttpClientConfig, HttpRequest, Method},
 };
 
 const ADMIN_PW: &str = "Gamja-MSA-E2E-Admin-Pass-2026!";
-const DIRECT_TOK: &str = "gamja-msa-direct-agent-bearer-token-32b";
 
 pub(crate) fn sibling_bin(name: &str) -> PathBuf {
     let p = std::env::current_exe()
@@ -1059,17 +1059,53 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let img = dir.path().join("direct.img");
         run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
 
+        let now = pki::now_secs();
+        let (mat, ca) = CaAuthority::generate("msa-direct-cluster", now).unwrap();
+        let ca_pem = mat.cert_pem.into_bytes();
+        let dns = ["localhost".to_owned()];
+        let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let issue_dir = |serial: u64, subdir: &str, role: pki::PeerRole, node_id: &str| {
+            let d = dir.path().join(subdir);
+            let kp = pki::generate_keypair_and_pop(|_| b"msa-direct-pop".to_vec()).unwrap();
+            let signed = ca
+                .sign_leaf(&pki::LeafCertSpec {
+                    serial,
+                    role,
+                    node_id,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: now,
+                    ttl_secs: 3600,
+                })
+                .unwrap();
+            let cert_pem = signed.cert_pem.into_bytes();
+            let key_pem = kp.key_pem.as_bytes().to_vec();
+            write_pki_files_atomic(&d, &ca_pem, &cert_pem, &key_pem).unwrap();
+            (d, cert_pem, key_pem)
+        };
+        let (agent_tls, _, _) = issue_dir(10, "tls-agent", pki::PeerRole::Agent, "direct-agent-1");
+        let (s3_tls, _, _) = issue_dir(11, "tls-s3", pki::PeerRole::GatewayS3, "direct-gw-s3");
+        let (nfs_tls, _, _) = issue_dir(12, "tls-nfs", pki::PeerRole::GatewayNfs, "direct-gw-nfs");
+        let (con_tls, _, _) = issue_dir(13, "tls-console", pki::PeerRole::Console, "direct-console");
+        let (cli_tls_dir, cli_cert, cli_key) = issue_dir(14, "tls-cli", pki::PeerRole::CliAdmin, "direct-cli");
+
         let mut agent = spawn_svc("gamja-agent", "agent", &["serve"], &format!(
-            "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_AGENT_TOKEN={DIRECT_TOK}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
-            img.display(), a[0], a[1]
+            "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
+            img.display(), a[0], a[1], agent_tls.display()
         ), a[1], &logs);
-        let (pid0, ag_cli) = (agent.child.id(), AgentClient::with_config(ClientConfig::new(a[0], DIRECT_TOK)).unwrap());
+        let (pid0, ag_cli) = (
+            agent.child.id(),
+            AgentClient::with_tls(ClientConfig::mtls(a[0]), &ca_pem, &cli_cert, &cli_key).unwrap(),
+        );
         let pool0 = ag_cli.status().unwrap().pool_id;
 
-        let da = format!("GAMJA_AGENT={}\nGAMJA_AGENT_TOKEN={DIRECT_TOK}", a[0]);
-        let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da, &logs);
-        let nfsp = spawn_nfs(a[4], a[5], &da, &logs);
-        let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &da, &logs);
+        let da_s3 = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], s3_tls.display());
+        let da_nfs = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], nfs_tls.display());
+        let da_con = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], con_tls.display());
+        let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
+        let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
+        let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &da_con, &logs);
         let http = HttpClient::new(HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() }).unwrap();
         let con_o = format!("http://{}", a[6]);
 
@@ -1086,7 +1122,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
             assert!(code == 200 && body.contains(mk));
         }
         run_bin_ok("gamja", &["probe", &format!("http://{}/readyz", a[1])], &[]);
-        assert_eq!(serde_json::from_slice::<Value>(&run_bin_ok("gamja", &["status", "--agent", &a[0].to_string(), "--token", DIRECT_TOK], &[]).stdout).unwrap()["node_id"], "direct-agent-1");
+        assert_eq!(serde_json::from_slice::<Value>(&run_bin_ok("gamja", &["status", "--agent", &a[0].to_string(), "--tls-dir", cli_tls_dir.to_str().unwrap()], &[]).stdout).unwrap()["node_id"], "direct-agent-1");
 
         let mut ns = Nfs::connect(a[4], b"rolling-lease");
         let (fh, oid, seq) = ns.open(b"ro", "leased.dat");
@@ -1095,11 +1131,11 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         s3p.terminate_and_wait();
         assert_eq!(ns.renew(), 0);
         ns.write(&fh, lid, 7, b"during-");
-        let s3_v2 = spawn_s3(dir.path(), "v2", a[2], a[3], &da, &logs);
+        let s3_v2 = spawn_s3(dir.path(), "v2", a[2], a[3], &da_s3, &logs);
         conp.terminate_and_wait();
         assert_eq!(ns.renew(), 0);
         ns.write(&fh, lid, 14, b"after");
-        let con_v2 = spawn_console(dir.path(), "v2", a[6], a[7], &da, &logs);
+        let con_v2 = spawn_console(dir.path(), "v2", a[6], a[7], &da_con, &logs);
 
         assert!(ns.renew() == 0 && ns.read(&fh, lid, 0, 19) == b"before-during-after");
         assert!(agent.child.try_wait().unwrap().is_none() && agent.child.id() == pid0 && ag_cli.status().unwrap().pool_id == pool0);

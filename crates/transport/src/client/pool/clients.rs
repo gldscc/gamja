@@ -23,11 +23,23 @@ impl AgentPool {
         ObjectClient::from_connection(self.primary_connection()?, epoch, scope)
     }
 
+    /// Build an [`ObjectClient`] deterministically routed to the `ReplicaGroup` leader owning `dataset`.
+    pub fn object_client_for_dataset(
+        &self,
+        dataset: DatasetId,
+        epoch: Option<NonZeroU64>,
+        scope: Option<&str>,
+    ) -> Result<ObjectClient> {
+        let conn = self.connection_for_key(&dataset.0.to_be_bytes())?;
+        ObjectClient::from_connection(conn, epoch, scope)
+    }
+
     pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
-        Ok(FilesClient::from_connection(
-            self.primary_connection()?,
-            dataset,
-        ))
+        let conn = match dataset {
+            Some(ds) => self.connection_for_key(&ds.0.to_be_bytes())?,
+            None => self.primary_connection()?,
+        };
+        Ok(FilesClient::from_connection(conn, dataset))
     }
 
     pub fn catalog_client(&self) -> Result<CatalogClient> {

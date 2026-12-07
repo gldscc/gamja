@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 use tokio::net::TcpListener;
-use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+use transport::{AgentEndpoint, AgentPool};
 
 #[derive(Default)]
 struct MemObjects(Mutex<BTreeMap<(DatasetId, String), Vec<u8>>>);
@@ -225,8 +225,11 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     });
 
     let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
-    let pool =
-        AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(lo),
+        crate::test_mtls::get().pool_cfg(),
+    )
+    .unwrap();
     let p2 = pool.clone();
     let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
     let svc = UserOpsService::new(UserOpsParams {

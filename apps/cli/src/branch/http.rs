@@ -1,25 +1,11 @@
-//! Console HTTP & local `BranchStore` backend helpers for `gamja branch`.
+//! Remote Console HTTP backend helpers for `gamja branch`, `mount`, `rag`, and `shield`.
 
 use crate::{ArgCursor, http_client::CliSessionClient, output::env_non_empty};
-use contracts::{secret::REDACTED, validation::MAX_CONFIG_BYTES};
+use contracts::secret::REDACTED;
 use model::{Error, Result};
-use pool::{OfflinePool, branch::BranchStore, projection::ProjectionStore};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
-use volume::Limits;
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalDevicesConfig {
-    #[serde(default)]
-    devices: Vec<PathBuf>,
-}
+use std::{fmt, time::Duration};
 
 pub(crate) struct ConsoleEndpoint {
     pub client: CliSessionClient,
@@ -50,14 +36,7 @@ impl ConsoleEndpoint {
     }
 }
 
-pub(crate) enum CliTarget<L> {
-    Local(L),
-    Console(ConsoleEndpoint),
-}
-
 pub(crate) struct BackendFlags {
-    pub config_path: Option<PathBuf>,
-    pub image_path: Option<PathBuf>,
     pub console_url: Option<String>,
     pub user_space: bool,
     pub username: Option<String>,
@@ -70,8 +49,6 @@ pub(crate) struct BackendFlags {
 impl fmt::Debug for BackendFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackendFlags")
-            .field("config_path", &self.config_path)
-            .field("image_path", &self.image_path)
             .field("console_url", &self.console_url)
             .field("user_space", &self.user_space)
             .field("username", &self.username)
@@ -86,8 +63,6 @@ impl fmt::Debug for BackendFlags {
 impl BackendFlags {
     pub(crate) fn from_console(console_url: Option<String>) -> Self {
         Self {
-            config_path: None,
-            image_path: None,
             console_url,
             user_space: false,
             username: env_non_empty(model::env::CONSOLE_USER),
@@ -104,14 +79,6 @@ impl BackendFlags {
         cursor: &mut ArgCursor<'_>,
     ) -> Result<bool> {
         match flag {
-            "--config" => {
-                self.config_path = Some(cursor.next_path("--config requires a storage.toml path")?);
-                Ok(true)
-            }
-            "--image" => {
-                self.image_path = Some(cursor.next_path("--image requires a volume image path")?);
-                Ok(true)
-            }
             "--console" | "--console-url" => {
                 self.console_url = Some(cursor.next_string("--console requires an http:// URL")?);
                 Ok(true)
@@ -146,21 +113,6 @@ impl BackendFlags {
         }
     }
 
-    fn open_local_pool(&self) -> Result<Option<Arc<OfflinePool>>> {
-        let paths = if let Some(img) = &self.image_path {
-            vec![img.clone()]
-        } else if let Some(cfg_path) = &self.config_path {
-            read_devices_from_toml(cfg_path)?
-        } else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(OfflinePool::open(
-            &paths,
-            None,
-            Limits::default(),
-        )?)))
-    }
-
     fn open_console(
         &self,
         prefix: &'static str,
@@ -179,62 +131,46 @@ impl BackendFlags {
         Ok(ConsoleEndpoint { client, prefix })
     }
 
-    fn open_target<L>(
-        &self,
-        prefix: &'static str,
-        missing_err: &'static str,
-        build_local: impl FnOnce(Arc<OfflinePool>) -> Result<L>,
-    ) -> Result<CliTarget<L>> {
-        if let Some(pool) = self.open_local_pool()? {
-            return Ok(CliTarget::Local(build_local(pool)?));
-        }
-        Ok(CliTarget::Console(self.open_console(prefix, missing_err)?))
-    }
-
-    pub(crate) fn open_backend(&self) -> Result<CliTarget<BranchStore>> {
+    pub(crate) fn open_backend(&self) -> Result<ConsoleEndpoint> {
         let prefix = if self.user_space {
             "/console/api/user/branches"
         } else {
             "/console/api/admin/branches"
         };
-        self.open_target(
+        self.open_console(
             prefix,
-            "branch command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
-            |pool| Ok(BranchStore::new(pool.raw_store())),
+            "branch command requires --console <url> (GAMJA_CONSOLE)",
         )
     }
 
-    pub(crate) fn open_projection_backend(&self) -> Result<CliTarget<ProjectionStore>> {
+    pub(crate) fn open_projection_backend(&self) -> Result<ConsoleEndpoint> {
         let prefix = if self.user_space {
             "/console/api/user/projections"
         } else {
             "/console/api/admin/projections"
         };
-        self.open_target(
+        self.open_console(
             prefix,
-            "mount command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
-            |pool| Ok(pool.projection_store()),
+            "mount command requires --console <url> (GAMJA_CONSOLE)",
         )
     }
 
-    pub(crate) fn open_rag_backend(&self) -> Result<CliTarget<Arc<OfflinePool>>> {
+    pub(crate) fn open_rag_backend(&self) -> Result<ConsoleEndpoint> {
         let prefix = if self.user_space {
             "/console/api/user/autorag"
         } else {
             "/console/api/admin/autorag"
         };
-        self.open_target(
+        self.open_console(
             prefix,
-            "rag command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
-            Ok,
+            "rag command requires --console <url> (GAMJA_CONSOLE)",
         )
     }
 
-    pub(crate) fn open_shield_backend(&self) -> Result<CliTarget<Arc<OfflinePool>>> {
-        self.open_target(
+    pub(crate) fn open_shield_backend(&self) -> Result<ConsoleEndpoint> {
+        self.open_console(
             "/console/api/admin/shield",
-            "shield command requires --controller <url> --pki-dir <dir>, --console <url>, --config <storage.toml>, or --image <pool.img>",
-            Ok,
+            "shield command requires --controller <url> --pki-dir <dir> or --console <url>",
         )
     }
 }
@@ -258,37 +194,13 @@ fn parse_console_http_reply(status: u16, body: &[u8]) -> Result<Value> {
     }
 }
 
-fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
-    let txt = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
-    let cfg: LocalDevicesConfig = toml::from_str(&txt)
-        .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
-    if cfg.devices.is_empty() {
-        return Err(Error::InvalidArgument(
-            "storage configuration has no devices".into(),
-        ));
-    }
-    let canonical = path.canonicalize()?;
-    let base = canonical.parent().unwrap_or(Path::new("/"));
-    Ok(cfg
-        .devices
-        .into_iter()
-        .map(|d| if d.is_absolute() { d } else { base.join(d) })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn local_devices_config_denies_unknown_fields_and_backend_flags_redacts_secrets() {
-        let ok: LocalDevicesConfig = toml::from_str("devices = [\"pool.img\"]\n").unwrap();
-        assert_eq!(ok.devices, vec![PathBuf::from("pool.img")]);
-        assert!(toml::from_str::<LocalDevicesConfig>("devices = []\nunknown = 1\n").is_err());
-
+    fn backend_flags_redacts_secrets_and_opens_remote_console_endpoints() {
         let flags = BackendFlags {
-            config_path: None,
-            image_path: None,
             console_url: Some("https://console.example.test".into()),
             user_space: false,
             username: Some("admin".into()),
@@ -303,9 +215,7 @@ mod tests {
         assert!(!dbg.contains("secret-cookie-val"));
         assert!(!dbg.contains("csrf-secret-token-xyz"));
 
-        let CliTarget::Console(ep) = flags.open_backend().unwrap() else {
-            panic!("expected Console target");
-        };
+        let ep = flags.open_backend().unwrap();
         assert_eq!(ep.client.origin(), "https://console.example.test");
         assert_eq!(ep.prefix, "/console/api/admin/branches");
         let ep_dbg = format!("{ep:?}");
@@ -315,18 +225,18 @@ mod tests {
 
         let mut user_flags = flags;
         user_flags.user_space = true;
-        let CliTarget::Console(proj_ep) = user_flags.open_projection_backend().unwrap() else {
-            panic!("expected Console projection target");
-        };
-        assert_eq!(proj_ep.prefix, "/console/api/user/projections");
-        let CliTarget::Console(rag_ep) = user_flags.open_rag_backend().unwrap() else {
-            panic!("expected Console rag target");
-        };
-        assert_eq!(rag_ep.prefix, "/console/api/user/autorag");
-        let CliTarget::Console(shield_ep) = user_flags.open_shield_backend().unwrap() else {
-            panic!("expected Console shield target");
-        };
-        assert_eq!(shield_ep.prefix, "/console/api/admin/shield");
+        assert_eq!(
+            user_flags.open_projection_backend().unwrap().prefix,
+            "/console/api/user/projections"
+        );
+        assert_eq!(
+            user_flags.open_rag_backend().unwrap().prefix,
+            "/console/api/user/autorag"
+        );
+        assert_eq!(
+            user_flags.open_shield_backend().unwrap().prefix,
+            "/console/api/admin/shield"
+        );
 
         let empty = BackendFlags::from_console(None);
         assert!(matches!(

@@ -45,11 +45,9 @@ use transport::{
     ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest, DeleteTableRequest,
     DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices, ObjectServices,
     ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, ServerHandle,
-    TableDirectoryRequest, TableServices, start_controller_tls, start_multiplex,
+    TableDirectoryRequest, TableServices, bootstrap::write_pki_files_atomic, start_controller_tls,
     start_multiplex_tls,
 };
-
-pub const AGENT_TOKEN: &str = "gamja-console-integration-token-32b";
 
 macro_rules! ret_stub {
     {$(fn $f:ident($($a:ty),*) -> $r:ty = $v:expr;)*} => { $(fn $f(&self, $(_: $a),*) -> $r { Ok($v) })* };
@@ -1832,7 +1830,31 @@ impl DirectHarness {
             tempfile::tempdir()?,
             Arc::new(MockAgent::with_table_telemetry(None, table_telemetry)),
         );
-        let mut sc = ServerConfig::loopback(0, AGENT_TOKEN);
+        let now = pki::now_secs();
+        let (mat, ca) = pki::CaAuthority::generate("console-direct-test", now)?;
+        let ca_pem = mat.cert_pem.into_bytes();
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let issue =
+            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+                let signed = ca.sign_leaf(&pki::LeafCertSpec {
+                    serial,
+                    role,
+                    node_id,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: now,
+                    ttl_secs: 3600,
+                })?;
+                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+            };
+        let (ac, ak) = issue(10, pki::PeerRole::Agent, "direct-agent-1")?;
+        let (cc, ck) = issue(11, pki::PeerRole::Console, "console-test")?;
+        let tls_dir = dir.path().join("direct-tls");
+        write_pki_files_atomic(&tls_dir, &ca_pem, &cc, &ck)?;
+        let mut sc = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         (sc.allow_console_admin, sc.max_connections) = (true, 64);
         let objs = ObjectServices::scoped()
             .with_scope("user", Arc::new(MemObjects::default()))
@@ -1852,12 +1874,12 @@ impl DirectHarness {
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
             .with_agent_admin(agent.clone())
             .with_table(tbls);
-        let rpc_server = start_multiplex(sc, svcs)?;
+        let rpc_server = start_multiplex_tls(sc, svcs, &ac, &ak, &ca_pem)?;
         *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
             node_id: Some("console-test".into()),
             agent_addr: Some(rpc_server.address().to_string()),
-            agent_token: Some(AGENT_TOKEN.into()),
+            tls_dir: Some(tls_dir),
             ..Default::default()
         };
         let (node, origin) = start_console(dir.path(), pw, metrics_bind, false, ap, boot).await;

@@ -24,10 +24,54 @@ use std::{
 };
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, CatalogServices, FilesServices, MultiplexServices,
-    ServerConfig, TableServices, start_multiplex,
+    ServerConfig, TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
-const AGENT_TOKEN: &str = "gamja-gw-webdav-test-token-32bytes";
+struct TestMtls {
+    _dir: tempfile::TempDir,
+    ca: Vec<u8>,
+    srv_cert: Vec<u8>,
+    srv_key: Vec<u8>,
+    cli_cert: Vec<u8>,
+    cli_key: Vec<u8>,
+    client_tls_dir: std::path::PathBuf,
+}
+
+fn test_mtls() -> Result<TestMtls> {
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let now = pki::now_secs();
+    let (mat, ca_auth) = pki::CaAuthority::generate("gw-webdav-int-test", now)?;
+    let ca = mat.cert_pem.into_bytes();
+    let dns = ["localhost".to_owned()];
+    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
+    let client_tls_dir = dir.path().join("client-tls");
+    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
+    Ok(TestMtls {
+        _dir: dir,
+        ca,
+        srv_cert,
+        srv_key,
+        cli_cert,
+        cli_key,
+        client_tls_dir,
+    })
+}
 
 macro_rules! stubs {
     ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
@@ -75,11 +119,18 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
         .with_files(FilesServices::new().with_dataset(DatasetId(30), files))
         .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
 
     let pool = AgentPool::direct(
         AgentEndpoint::direct(agent.address()),
-        AgentPoolConfig::loopback(AGENT_TOKEN),
+        AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
     )?;
     let pf = pool.clone();
     let remote = RemoteFilesStorage::new(
@@ -122,9 +173,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
+            tls_dir: Some(mtls.client_tls_dir.clone()),
         }),
         ..WebdavGatewayConfig::default()
     })
@@ -249,7 +298,14 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![
             acme_share, beta_share,
         ]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
 
     let mut cfg = WebdavGatewayConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -262,9 +318,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
+            tls_dir: Some(mtls.client_tls_dir.clone()),
         }),
         ..Default::default()
     };
@@ -277,8 +331,12 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     let gw = WebdavGatewayNode::start(cfg).await?;
 
     let auth = gw.authority().unwrap();
+    let seed_store = auth::authz::AuthzStore::new(
+        PlatformTableClient::from_unified(Arc::clone(&mem_tables)),
+        Default::default(),
+    )?;
     let root = auth::authz::ActorAuthority::root();
-    auth.authz_store().upsert_namespace(
+    seed_store.upsert_namespace(
         &root,
         auth::authz::UpsertNamespaceInput {
             namespace: "root".into(),
@@ -287,7 +345,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
             boundary_policy_json: None,
         },
     )?;
-    auth.authz_store().upsert_policy(
+    seed_store.upsert_policy(
         &root,
         auth::authz::UpsertPolicyInput {
             namespace: "root".into(),
@@ -296,7 +354,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
             policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["webdav:Read","webdav:List","webdav:Write","webdav:Delete","webdav:Lock"],"Resource":["arn:gamja:webdav:::share/${aws:PrincipalTag/tenant_id}","arn:gamja:webdav:::share/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
         },
     )?;
-    auth.authz_store().upsert_role(
+    seed_store.upsert_role(
         &root,
         auth::authz::UpsertRoleInput {
             namespace: "root".into(),
@@ -407,7 +465,14 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         .with_files(FilesServices::new().with_dataset(DatasetId(31), files))
         .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
 
     let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
@@ -421,9 +486,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
+            tls_dir: Some(mtls.client_tls_dir.clone()),
         }),
         ..WebdavGatewayConfig::default()
     })

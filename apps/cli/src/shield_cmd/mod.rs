@@ -1,7 +1,6 @@
 //! Ransomware Shield & WORM Retention Lock CLI:
 //! `gamja shield {status, policy, quarantine, unquarantine, worm-list, worm-seal, worm-restore}`.
 
-mod local;
 mod parse;
 mod remote;
 
@@ -14,7 +13,7 @@ use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
 use model::{Error, Result};
 use std::ffi::OsString;
 
-use remote::{ShieldTarget, resolve_target};
+use remote::resolve_target;
 
 pub const SHIELD_USAGE: &str = "Usage:
   gamja shield status [--json]
@@ -25,13 +24,11 @@ pub const SHIELD_USAGE: &str = "Usage:
   gamja shield worm-seal --scope <scope> --snapshot-id <id> [--generation <n>] [--retain-secs <secs>] [--principal <id>] [--reason <text>] [--lock-id <id>] [--json]
   gamja shield worm-restore <lock_id> [--scope <scope>] [--generation <n>] [--reason <text>] [--json]
 
-Target Flags (Controller mTLS, Console HTTP, or Local Offline Store):
+Target Flags (Controller mTLS or Console HTTP):
   --controller <https://host:7443> --pki-dir <dir>   Connect directly to controller
   --console <http://host:8080>                       Use gamja-console HTTP API (or GAMJA_CONSOLE)
   --username <u> --password <p>                      Console admin credentials
-  --cookie <val> --csrf <tok>                        Existing Console session cookie & CSRF token
-  --config <storage.toml>                            Operate directly on local pool::WormLockStore devices
-  --image <pool.img>                                 Operate directly on a single local volume image";
+  --cookie <val> --csrf <tok>                        Existing Console session cookie & CSRF token";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut sub_os: Option<&OsString> = None;
@@ -88,76 +85,43 @@ fn effective_output_format(json_flag: bool, format: OutputFormat) -> OutputForma
 fn cmd_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let bf = parse::parse_common_flags(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::status(target, out_fmt),
-        ShieldTarget::Local(pool) => present_status(out_fmt, &local::local_status(pool.pool())?),
-    }
+    remote::status(resolve_target(conn, &bf)?, out_fmt)
 }
 
 fn cmd_policy(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let (bf, updates) = parse::parse_policy_args(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::policy(target, &updates, out_fmt),
-        ShieldTarget::Local(pool) => {
-            let mut policy = local::local_policy(pool.pool())?;
-            if updates.has_any() {
-                updates.apply_to(&mut policy);
-                policy.validate()?;
-                local::local_save_policy(pool.pool(), &policy)?;
-            }
-            present_policy(out_fmt, &policy)
-        }
-    }
+    remote::policy(resolve_target(conn, &bf)?, &updates, out_fmt)
 }
 
 fn cmd_worm_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let bf = parse::parse_common_flags(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::worm_list(target, out_fmt),
-        ShieldTarget::Local(pool) => local::local_worm_list(pool.pool(), out_fmt),
-    }
+    remote::worm_list(resolve_target(conn, &bf)?, out_fmt)
 }
 
 fn cmd_quarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let (bf, req) = parse::parse_quarantine_args(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::quarantine(target, &req, out_fmt),
-        ShieldTarget::Local(pool) => out_fmt.present(&local::local_quarantine(pool.pool(), &req)?),
-    }
+    remote::quarantine(resolve_target(conn, &bf)?, &req, out_fmt)
 }
 
 fn cmd_unquarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let (bf, principal_id, req) = parse::parse_unquarantine_args(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::unquarantine(target, &principal_id, &req, out_fmt),
-        ShieldTarget::Local(pool) => {
-            local::local_unquarantine_present(pool.pool(), &principal_id, out_fmt)
-        }
-    }
+    remote::unquarantine(resolve_target(conn, &bf)?, &principal_id, &req, out_fmt)
 }
 
 fn cmd_worm_seal(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (bf, ts, req) = parse::parse_worm_seal_args(conn, args)?;
+    let (bf, _ts, req) = parse::parse_worm_seal_args(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::worm_seal(target, &req, out_fmt),
-        ShieldTarget::Local(pool) => {
-            local::local_worm_seal(pool.pool(), req, ts, conn.operator_actor(), out_fmt)
-        }
-    }
+    remote::worm_seal(resolve_target(conn, &bf)?, &req, out_fmt)
 }
 
 fn cmd_worm_restore(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let (bf, req) = parse::parse_worm_restore_args(conn, args)?;
     let out_fmt = effective_output_format(bf.json_flag, format);
-    match resolve_target(conn, &bf)? {
-        ShieldTarget::Remote(target) => remote::worm_restore(target, &req, out_fmt),
-        ShieldTarget::Local(pool) => local::local_worm_restore(pool.pool(), &req.lock_id, out_fmt),
-    }
+    remote::worm_restore(resolve_target(conn, &bf)?, &req, out_fmt)
 }
 
 fn format_exempt_list(items: &[String]) -> String {

@@ -397,12 +397,7 @@ mod fanout_tests {
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    use transport::{
-        AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
-    };
-
-    const TOKEN: &str = "console-table-fanout-test-token-32";
+    use transport::{AgentEndpoint, MultiplexServices, TableServices};
 
     struct MockBarrier {
         count: Mutex<usize>,
@@ -628,38 +623,19 @@ mod fanout_tests {
 
         let node_err = Arc::new(StubTableNode::new());
 
-        let srv0 = start_multiplex(
-            ServerConfig::loopback(0, TOKEN),
-            MultiplexServices::default().with_table(TableServices::from_ports(
-                node0.clone(),
-                node0.clone(),
-                node0.clone(),
-            )),
-        )?;
-        let srv1 = start_multiplex(
-            ServerConfig::loopback(0, TOKEN),
-            MultiplexServices::default().with_table(TableServices::from_ports(
-                node1.clone(),
-                node1.clone(),
-                node1.clone(),
-            )),
-        )?;
-        let srv2 = start_multiplex(
-            ServerConfig::loopback(0, TOKEN),
-            MultiplexServices::default().with_table(TableServices::from_ports(
-                node2.clone(),
-                node2.clone(),
-                node2.clone(),
-            )),
-        )?;
-        let srv_err = start_multiplex(
-            ServerConfig::loopback(0, TOKEN),
-            MultiplexServices::default().with_table(TableServices::from_ports(
-                node_err.clone(),
-                node_err.clone(),
-                node_err.clone(),
-            )),
-        )?;
+        let mtls = crate::test_mtls::get();
+        let srv0 = mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(node0.clone(), node0.clone(), node0.clone()),
+        ))?;
+        let srv1 = mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(node1.clone(), node1.clone(), node1.clone()),
+        ))?;
+        let srv2 = mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(node2.clone(), node2.clone(), node2.clone()),
+        ))?;
+        let srv_err = mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(node_err.clone(), node_err.clone(), node_err.clone()),
+        ))?;
 
         let g0 = ReplicaGroupId([1; 16]);
         let g1 = ReplicaGroupId([2; 16]);
@@ -700,7 +676,7 @@ mod fanout_tests {
             })
             .collect();
 
-        let pool = AgentPool::new(endpoints.clone(), AgentPoolConfig::loopback(TOKEN))?;
+        let pool = AgentPool::new(endpoints.clone(), mtls.pool_cfg())?;
         pool.replace_topology(1, endpoints, &groups)?;
 
         let empty_dir = PartitionDirectorySnapshot {
@@ -811,17 +787,14 @@ mod fanout_tests {
         node.barrier_tables.insert(TableId(2));
         let node = Arc::new(node);
 
-        let srv = start_multiplex(
-            ServerConfig::loopback(0, TOKEN),
+        let mtls = crate::test_mtls::get();
+        let srv = mtls.serve(
             MultiplexServices::default().with_table(
                 TableServices::from_ports(node.clone(), node.clone(), node.clone())
                     .with_directory(node),
             ),
         )?;
-        let pool = AgentPool::direct(
-            AgentEndpoint::direct(srv.address()),
-            AgentPoolConfig::loopback(TOKEN),
-        )?;
+        let pool = AgentPool::direct(AgentEndpoint::direct(srv.address()), mtls.pool_cfg())?;
 
         assert!(collect_from_direct_agent(&pool, &[]).is_empty());
 

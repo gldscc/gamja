@@ -33,10 +33,10 @@ use std::{
     },
 };
 use transport::{
-    AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, AuthMode, BlockAdminPeer,
-    BlockServices, CatalogServices, ClientConfig, FilesClient, FilesServices, MetricsSnapshot,
-    MultiplexServices, ObjectClient, ObjectServices, ServerConfig, TableClient, TableServices,
-    start_metrics_server, start_multiplex,
+    AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlockAdminPeer, BlockServices,
+    CatalogServices, ClientConfig, FilesClient, FilesServices, MetricsSnapshot, MultiplexServices,
+    ObjectClient, ObjectServices, ServerConfig, TableClient, TableServices, start_metrics_server,
+    start_multiplex,
 };
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";
@@ -746,27 +746,12 @@ fn mtls_live_tls_reload_dual_auth_endpoint_replacement_and_invalid_server_config
     ap.reload_tls(&ctrl2.ca_pem, &ctrl2.cert_pem, &ctrl2.key_pem)?;
     assert_eq!(ap.agent_client()?.status()?.node_id, "agent-1");
 
-    let mut both = ServerConfig::mtls(mtls_addr());
-    (both.auth_mode, both.token) = (AuthMode::MtlsAndBearer, BEARER.into());
+    let mtls_cfg = ServerConfig::mtls(mtls_addr());
     let bsrv = srv2.serve(
-        both,
+        mtls_cfg,
         MultiplexServices::default().with_agent_admin(fx.admin.clone()),
     )?;
-    assert!(matches!(
-        ctrl2.agent(bsrv.address())?.status(),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(
-        AgentClient::with_tls(
-            ClientConfig::new(bsrv.address(), BEARER),
-            &ctrl2.ca_pem,
-            &ctrl2.cert_pem,
-            &ctrl2.key_pem
-        )?
-        .status()?
-        .node_id,
-        "agent-1"
-    );
+    assert_eq!(ctrl2.agent(bsrv.address())?.status()?.node_id, "agent-1");
     ap.replace_endpoints(
         2,
         vec![AgentEndpoint {

@@ -421,14 +421,14 @@ mod tests {
     use contracts::branch::{BranchDiffKind, BranchStatus, MergeStrategy};
     use http::StatusCode;
     use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+    use transport::{AgentEndpoint, AgentPool};
 
     #[test]
     fn branch_catalog_fails_closed_and_roundtrips_correctly() -> Result<()> {
         let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let pool = AgentPool::direct(
             AgentEndpoint::direct(dead),
-            AgentPoolConfig::loopback("tok"),
+            crate::test_mtls::get().pool_cfg(),
         )?;
         let failing = BranchCatalogService::new(pool.branch_client().ok());
         assert!(failing.list_branches(None).is_err());

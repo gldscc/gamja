@@ -221,7 +221,8 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
     let outbox = Arc::new(MemAutoRag::default());
     let dir = tempfile::tempdir()?;
-    let agent = start_agent_with_tables(&["prod", "restricted"], tables, outbox)?;
+    let mtls = test_mtls_bundle(dir.path())?;
+    let agent = start_agent_with_tables(&["prod", "restricted"], tables, outbox, &mtls)?;
 
     let (r_entry, r_hop1, r_hop2) = (
         "arn:aws:iam::123456789012:role/k8s-entry",
@@ -313,7 +314,11 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         .await?;
     let auth_addr = auth_srv.local_addr();
 
-    let gw_cfg = base_cfg(&dir.path().join("spool"), agent.address());
+    let gw_cfg = base_cfg(
+        &dir.path().join("spool"),
+        agent.address(),
+        &mtls.client_tls_dir,
+    );
     let gw = S3GatewayNode::start(gw_cfg).await?;
     let (s3_addr, client) = (
         gw.s3_addr(),

@@ -414,8 +414,7 @@ impl AuthzStore {
             updated_at: now_secs(),
         };
         let encoded = encode_json(&record)?;
-        let epoch = self.bump_epoch_alone()?;
-        cas_mutate(
+        let epoch = cas_mutate(
             &self.resources,
             DEFAULT_CAS_RETRIES,
             "authz resource policy CAS contention",
@@ -423,12 +422,14 @@ impl AuthzStore {
                 let existing =
                     self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?;
                 let condition = condition_for(existing.as_ref().map(|(_, r)| r));
+                let (next_epoch, epoch_mut) = self.bump_resource_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
                         AuthRecordMutation::put(rkey.clone(), condition, encoded.clone())
-                            .with_epoch(epoch),
+                            .with_epoch(next_epoch),
+                        epoch_mut,
                     ],
-                    output: (),
+                    output: next_epoch,
                 })
             },
         )?;
@@ -459,16 +460,19 @@ impl AuthzStore {
                 if !actor.can_mutate_namespace(&existing.authoring_namespace) {
                     return Err(Error::Unauthorized);
                 }
+                let (next_epoch, epoch_mut) = self.bump_resource_epoch_mutation()?;
                 Ok(CasStep::Apply {
-                    changes: vec![AuthRecordMutation::delete(
-                        rkey.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                    )],
-                    output: (),
+                    changes: vec![
+                        AuthRecordMutation::delete(
+                            rkey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        ),
+                        epoch_mut,
+                    ],
+                    output: next_epoch,
                 })
             },
-        )?;
-        self.bump_epoch_alone()
+        )
     }
 
     /// Resolve a role and all attached policies, permission boundary, and authoring namespace boundaries.

@@ -1,26 +1,18 @@
 //! Typed BLAKE3-sealed binary `:7000` extension RPC clients and Shield wire DTOs
 //! for branch, table-branch, projection, AutoRAG, and Shield services.
 
+mod clients;
 pub mod handlers;
 pub mod rdb;
+
+pub use clients::{AutoRagClient, BranchClient, ProjectionClient};
 
 use crate::{
     client::Connection,
     control::{RestoreWormRequest, SealWormRequest},
 };
 use contracts::{
-    auto_rag::rpc::{
-        AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_resp, encode_autorag_rpc_req,
-    },
-    branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_resp,
-        encode_branch_rpc_req,
-    },
     events::CloudEvent,
-    projection_rpc::{
-        PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-        decode_projection_rpc_resp, encode_projection_rpc_req,
-    },
     rpc_wire::{MAX_EXT_RPC_WIRE_BYTES, decode_rpc_wire, encode_rpc_wire},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
     table::{
@@ -83,20 +75,34 @@ pub fn decode_shield_rpc_resp(bytes: &[u8]) -> Result<ShieldRpcResp> {
 }
 
 #[derive(Clone)]
-enum RpcTarget {
+pub(super) enum RpcTarget {
     Direct(Connection),
     Pooled(crate::AgentPool),
 }
 
 impl RpcTarget {
-    fn connection(&self) -> Result<Connection> {
+    pub(super) fn connection(&self) -> Result<Connection> {
         match self {
             Self::Direct(conn) => Ok(conn.clone()),
             Self::Pooled(pool) => pool.primary_connection(),
         }
     }
 
-    fn shares_connection(&self, other: &Self) -> bool {
+    pub(super) fn connection_for_key(&self, key: &[u8]) -> Result<Connection> {
+        match self {
+            Self::Direct(conn) => Ok(conn.clone()),
+            Self::Pooled(pool) => pool.connection_for_key(key),
+        }
+    }
+
+    pub(super) fn all_connections(&self) -> Result<Vec<Connection>> {
+        match self {
+            Self::Direct(conn) => Ok(vec![conn.clone()]),
+            Self::Pooled(pool) => pool.all_group_leader_connections(),
+        }
+    }
+
+    pub(super) fn shares_connection(&self, other: &Self) -> bool {
         match (self.connection(), other.connection()) {
             (Ok(a), Ok(b)) => a.shares_transport(&b),
             _ => false,
@@ -104,7 +110,17 @@ impl RpcTarget {
     }
 }
 
-fn binary_call<Req, Resp>(
+fn binary_call_on<Resp>(
+    connection: &Connection,
+    path: &str,
+    body: Vec<u8>,
+    decode: fn(&[u8]) -> Result<Resp>,
+) -> Result<Resp> {
+    let reply = connection.raw_binary(path, body, MAX_EXT_RPC_WIRE_BYTES)?;
+    decode(&reply)
+}
+
+pub(super) fn binary_call<Req, Resp>(
     target: &RpcTarget,
     path: &str,
     req: &Req,
@@ -113,42 +129,49 @@ fn binary_call<Req, Resp>(
 ) -> Result<Resp> {
     let body = encode(req)?;
     let connection = target.connection()?;
-    let reply = connection.raw_binary(path, body, MAX_EXT_RPC_WIRE_BYTES)?;
-    decode(&reply)
+    binary_call_on(&connection, path, body, decode)
 }
 
-/// Keep-alive binary RPC client for `/v1/branch/call`.
-#[derive(Clone)]
-pub struct BranchClient {
-    target: RpcTarget,
+pub(super) fn binary_call_keyed<Req, Resp>(
+    target: &RpcTarget,
+    key: &[u8],
+    path: &str,
+    req: &Req,
+    encode: fn(&Req) -> Result<Vec<u8>>,
+    decode: fn(&[u8]) -> Result<Resp>,
+) -> Result<Resp> {
+    let body = encode(req)?;
+    let connection = target.connection_for_key(key)?;
+    binary_call_on(&connection, path, body, decode)
 }
 
-impl BranchClient {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: RpcTarget::Direct(connection),
-        }
+pub(super) fn fanout_binary_call<Req, Resp: Send + 'static>(
+    target: &RpcTarget,
+    path: &'static str,
+    req: &Req,
+    encode: fn(&Req) -> Result<Vec<u8>>,
+    decode: fn(&[u8]) -> Result<Resp>,
+) -> Result<Vec<Resp>> {
+    let conns = target.all_connections()?;
+    let body = encode(req)?;
+    if conns.len() <= 1 {
+        let conn = conns
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::ResourceExhausted("no gamja-agent endpoints available".into()))?;
+        return Ok(vec![binary_call_on(&conn, path, body, decode)?]);
     }
+    let results: Vec<Result<Resp>> = model::exec::global_fanout_pool().map(conns, move |conn| {
+        binary_call_on(&conn, path, body.clone(), decode)
+    })?;
+    results.into_iter().collect()
+}
 
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: RpcTarget::Pooled(pool),
-        }
-    }
-
-    pub fn shares_connection(&self, other: &Self) -> bool {
-        self.target.shares_connection(&other.target)
-    }
-
-    pub fn call(&self, req: &BranchRpcReq) -> Result<BranchRpcResp> {
-        binary_call(
-            &self.target,
-            PATH_BRANCH_CALL,
-            req,
-            encode_branch_rpc_req,
-            decode_branch_rpc_resp,
-        )
-    }
+pub(super) fn keyed_bytes(prefix: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(prefix.len() + tail.len());
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(tail);
+    key
 }
 
 /// Keep-alive binary RPC client for `/v1/branch/table`.
@@ -177,82 +200,6 @@ impl BranchTableClient {
             req,
             encode_branch_table_rpc_req,
             decode_branch_table_rpc_resp,
-        )
-    }
-}
-
-/// Keep-alive binary RPC client for `/v1/projection/{read,write}`.
-#[derive(Clone)]
-pub struct ProjectionClient {
-    target: RpcTarget,
-}
-
-impl ProjectionClient {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: RpcTarget::Direct(connection),
-        }
-    }
-
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: RpcTarget::Pooled(pool),
-        }
-    }
-
-    pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
-        let path = match req {
-            ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => PATH_PROJECTION_READ,
-            ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => PATH_PROJECTION_WRITE,
-        };
-        binary_call(
-            &self.target,
-            path,
-            req,
-            encode_projection_rpc_req,
-            decode_projection_rpc_resp,
-        )
-    }
-}
-
-/// Keep-alive binary RPC client for `/v1/autorag/{read,event,admin}`.
-#[derive(Clone)]
-pub struct AutoRagClient {
-    target: RpcTarget,
-}
-
-impl AutoRagClient {
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: RpcTarget::Direct(connection),
-        }
-    }
-
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: RpcTarget::Pooled(pool),
-        }
-    }
-
-    pub fn call(&self, req: &AutoRagRpcReq) -> Result<AutoRagRpcResp> {
-        let path = match req {
-            AutoRagRpcReq::ListPolicies
-            | AutoRagRpcReq::GetStatus { .. }
-            | AutoRagRpcReq::ListDlq { .. }
-            | AutoRagRpcReq::QueueStats => PATH_AUTORAG_READ,
-            AutoRagRpcReq::EnqueueEvent { .. } => PATH_AUTORAG_EVENT,
-            AutoRagRpcReq::UpsertPolicy(_)
-            | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
-            | AutoRagRpcReq::DeletePolicy { .. }
-            | AutoRagRpcReq::ReplayDlq { .. }
-            | AutoRagRpcReq::DrainNow => PATH_AUTORAG_ADMIN,
-        };
-        binary_call(
-            &self.target,
-            path,
-            req,
-            encode_autorag_rpc_req,
-            decode_autorag_rpc_resp,
         )
     }
 }

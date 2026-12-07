@@ -17,6 +17,7 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+pki = { path = "../pki" }
 tempfile.workspace = true
 
 [lints]
