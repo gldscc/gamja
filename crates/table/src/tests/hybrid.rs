@@ -80,7 +80,7 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
     let (_dir, store) = temp_store("hybrid-crud.img", 32 << 20)?;
     let tid = TableId(701);
     {
-        let e = TableEngine::new(store.clone());
+        let e = TableEngine::new_for_test(store.clone());
         e.create_table(&hybrid_schema(tid, "hybrid-crud"))?;
         put(
             &e,
@@ -199,7 +199,7 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
         del(&e, tid, tkey("doc", Some(2)))?;
     }
 
-    let e = TableEngine::new(store.clone());
+    let e = TableEngine::new_for_test(store.clone());
     let mut cjk = hybrid_req(tid, 3);
     (
         cjk.dense_index,
@@ -330,7 +330,7 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
 #[test]
 fn payload_optimizer_zero_hydration_and_scratch_reuse() -> Result<()> {
     let (_dir, store) = temp_store("zero-hyd.img", 64 << 20)?;
-    let e = TableEngine::new(store.clone());
+    let e = TableEngine::new_for_test(store.clone());
     let tid = TableId(703);
     e.create_table(&hybrid_schema(tid, "opt-hyd"))?;
     seed_haystack(&e, tid, 350, "z", 0.02)?;
@@ -464,7 +464,7 @@ fn payload_optimizer_zero_hydration_and_scratch_reuse() -> Result<()> {
 #[test]
 fn spfresh_cascade_telemetry_and_concurrent_microbatch_gemm() -> Result<()> {
     let (_dir, store) = temp_store("cascade.img", 64 << 20)?;
-    let e = Arc::new(TableEngine::new(store));
+    let e = Arc::new(TableEngine::new_for_test(store));
     let tid = TableId(777);
     let mut s = hybrid_schema(tid, "cascade");
     (s.vector_indexes[0].dimension, s.vector_indexes[0].metric) = (64, DistanceMetric::L2);
@@ -592,7 +592,7 @@ fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
     ];
 
     {
-        let writer = TableEngine::new(store.clone());
+        let writer = TableEngine::new_for_test(store.clone());
         writer.create_table(&schema)?;
         for (sk, toks) in &docs {
             put(
@@ -611,7 +611,7 @@ fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
     }
 
     // Reopen a fresh engine to force cold MV extent decode via FlatMultiVec.
-    let reader = TableEngine::new(store);
+    let reader = TableEngine::new_for_test(store);
     let query = vec![
         vec![0.9, 0.1, 0.0, 0.0],
         vec![0.0, 0.8, 0.2, 0.0],
@@ -662,7 +662,7 @@ fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
 fn incremental_payload_and_multivec_updates_avoid_full_rebuilds() -> Result<()> {
     let (_dir, store) = temp_store("hybrid-incremental.img", 32 << 20)?;
     let tid = TableId(781);
-    let e = TableEngine::new(store.clone());
+    let e = TableEngine::new_for_test(store.clone());
     let mut schema = hybrid_schema(tid, "inc-hybrid");
     schema.multi_vector_indexes.retain(|m| m.name == "mv_f32");
     e.create_table(&schema)?;
@@ -816,7 +816,7 @@ fn incremental_payload_and_multivec_updates_avoid_full_rebuilds() -> Result<()> 
 fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Result<()> {
     let (_dir, store) = temp_store("hybrid-sp-mismatch.img", 32 << 20)?;
     let tid = TableId(782);
-    let e = TableEngine::new(store.clone());
+    let e = TableEngine::new_for_test(store.clone());
     let mut schema = hybrid_schema(tid, "sp-hybrid");
     schema.multi_vector_indexes.retain(|m| m.name == "mv_f32");
     e.create_table(&schema)?;
@@ -902,7 +902,7 @@ fn incremental_savepoint_rollback_and_external_version_mismatch_safety() -> Resu
     assert_eq!(e.hybrid_rebuild_counts(), (1, 1));
 
     // External engine commit bumps disk_ver without touching `e`'s cache -> safe rebuild on next query.
-    let other = TableEngine::new(store);
+    let other = TableEngine::new_for_test(store);
     put(
         &other,
         tid,

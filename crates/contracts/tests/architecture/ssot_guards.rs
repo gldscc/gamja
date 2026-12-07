@@ -3071,3 +3071,114 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         "{caddy_rel} must evaluate @id_vault_target before @table_target"
     );
 }
+
+const WAVE7F_TRACK3_FORBIDDEN_IDENTS: &[&str] =
+    &["PoolBlobStageV1", "UnwiredSlabPort", "default_slab_port"];
+const MICROSTORE_ROUTING_PREFIXES: &[&str] = &[
+    "apps/agent/src/runtime/microstore_routing.rs",
+    "apps/agent/src/runtime/microstore_routing/",
+];
+
+fn scan_wave7f_track3_storage_symbols(rel: &str, content: &str) -> Vec<String> {
+    scan_forbidden_identifiers(
+        rel,
+        content,
+        WAVE7F_TRACK3_FORBIDDEN_IDENTS,
+        "Wave 7f Track 3 purged legacy magic and dummy SlabPort fallbacks",
+    )
+}
+
+fn scan_microstore_primary_fallback(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.contains("self.primary") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `self.primary` fallback in multi-disk microstore router: {}",
+                masked.trim()
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave7f_track3_multidisk_and_storage_guards() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    assert!(rs_files.len() > 100);
+
+    let mut violations = Vec::new();
+    let mut saw_microstore_routing = false;
+    for path in &rs_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave7f_track3_storage_symbols(&rel, &content));
+        if MICROSTORE_ROUTING_PREFIXES
+            .iter()
+            .any(|p| rel == *p || rel.starts_with(p))
+        {
+            saw_microstore_routing = true;
+            violations.extend(scan_microstore_primary_fallback(&rel, &content));
+        }
+    }
+
+    assert!(
+        saw_microstore_routing,
+        "expected production files under apps/agent/src/runtime/microstore_routing*"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 7f Track 3 multi-disk & storage hard-cut violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check detectors catch synthetic regressions and ignore comments/tests.
+    let storage_sample = r#"
+        // PoolBlobStageV1 UnwiredSlabPort default_slab_port in comment ignored.
+        fn bad() {
+            let _ = Magic::PoolBlobStageV1;
+            let _ = UnwiredSlabPort;
+            let _ = default_slab_port(&store);
+            let _ = "UnwiredSlabPort in string";
+        }
+    "#;
+    assert_eq!(
+        scan_wave7f_track3_storage_symbols("crates/demo/src/lib.rs", storage_sample).len(),
+        3
+    );
+
+    let router_sample = r#"
+        // self.primary in comment ignored.
+        fn bad(&self) {
+            let _ = self.primary.batch_get(req);
+            let _ = "self.primary in string";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok(&self) { let _ = self.primary; }
+        }
+    "#;
+    assert_eq!(
+        scan_microstore_primary_fallback(
+            "apps/agent/src/runtime/microstore_routing.rs",
+            router_sample
+        )
+        .len(),
+        1
+    );
+}

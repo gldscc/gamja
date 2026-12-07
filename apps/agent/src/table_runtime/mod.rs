@@ -131,7 +131,16 @@ impl TableRuntime {
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
     {
-        Self::open_inner(store, runtime, config, None, make_gsi_sink, maintenance)
+        let slab_port: Arc<dyn contracts::slab::SlabPort> =
+            Arc::clone(runtime.pool().blob().slab());
+        Self::open_inner(
+            store,
+            runtime,
+            config,
+            slab_port,
+            make_gsi_sink,
+            maintenance,
+        )
     }
 
     pub fn open_with_slab_and_maintenance<F>(
@@ -149,7 +158,7 @@ impl TableRuntime {
             store,
             runtime,
             config,
-            Some(slab_port),
+            slab_port,
             make_gsi_sink,
             maintenance,
         )
@@ -159,7 +168,7 @@ impl TableRuntime {
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
-        slab_port: Option<Arc<dyn contracts::slab::SlabPort>>,
+        slab_port: Arc<dyn contracts::slab::SlabPort>,
         make_gsi_sink: F,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     ) -> Result<Arc<Self>>
@@ -168,12 +177,9 @@ impl TableRuntime {
     {
         config.partition_id.validate()?;
         config.group_id.validate()?;
-        let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
-        let mut engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone())
+        let bridge = Arc::new(PoolDurabilityBridge::for_store(runtime.clone(), &store));
+        let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
             .with_partition_id(config.partition_id)?;
-        if let Some(slab) = slab_port {
-            engine = engine.with_slab_port(slab);
-        }
         let gsi_sink = make_gsi_sink(engine.clone());
         let metrics = Arc::new(TableRuntimeMetrics::default());
         metrics.refresh_inventory(&engine);

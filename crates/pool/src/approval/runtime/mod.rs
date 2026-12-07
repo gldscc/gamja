@@ -194,10 +194,11 @@ impl Runtime {
     pub fn block_owner(self: &Arc<Self>, shard: ShardId) -> Block {
         Block::new(
             self.clone(),
-            Arc::new(
-                pool_block::NativeBlockShard::new(self.bound.pool.store.clone(), shard)
-                    .with_slab_port(self.bound.pool.blob.slab().clone()),
-            ),
+            Arc::new(pool_block::NativeBlockShard::new(
+                self.bound.pool.store.clone(),
+                shard,
+                self.bound.pool.blob.slab().clone(),
+            )),
         )
     }
 

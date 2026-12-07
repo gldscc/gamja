@@ -413,7 +413,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     let (pool, shared) = (&bound.pool, &bound.shared);
     let executor = &shared.executor;
     let files = pool.filesystem(dataset, false)?;
-    let block_owner = crate::block::NativeBlockShard::new(pool.raw_store(), access.shard);
+    let block_owner = crate::block::NativeBlockShard::new_for_test(pool.raw_store(), access.shard);
 
     let b_req = block::Request::new(access, 0, contracts::block::SECTOR_BYTES)?;
     let r = executor.register(b_req.footprint())?;
@@ -592,7 +592,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     drop(bound);
 
     let bound = Pool::open_shared::<Command, 4>(&paths, None, limits)?;
-    let owner = crate::block::NativeBlockShard::new(bound.pool.raw_store(), access.shard);
+    let owner = crate::block::NativeBlockShard::new_for_test(bound.pool.raw_store(), access.shard);
     let (mut sec, mut fdata, mut odata) = (
         [0; contracts::block::SECTOR_BYTES],
         [0; BLOCK_BYTES],

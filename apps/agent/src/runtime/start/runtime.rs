@@ -179,32 +179,32 @@ pub(super) fn spawn_background_workers(
     // Bounded background non-blocking epoch-guarded online GC thread (`gamja-online-gc`).
     if config.gc.interval_secs > 0 {
         let gc_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
-        let gc_engine = data.online_gc.clone();
-        let gc_for_stop = data.online_gc.clone();
+        let gc_housekeeping = data.housekeeping.clone();
+        let gc_for_stop = data.housekeeping.clone();
         let gc_maint = storage.maintenance.clone();
         let interval = Duration::from_secs(config.gc.interval_secs);
         let gc_worker = SupervisedWorker::spawn_periodic("gamja-online-gc", interval, move || {
             let _lease = &gc_lease;
             let _guard = gc_maint.enter(MaintenanceKind::OnlineGc);
-            gc_engine
-                .try_run_once(OnlineGcRequest::default())
+            gc_housekeeping
+                .try_run_gc_once(OnlineGcRequest::default())
                 .map(|_| ())
         })?
-        .with_on_shutdown(move || gc_for_stop.request_stop());
+        .with_on_shutdown(move || gc_for_stop.request_gc_stop());
         workers.register(gc_worker);
     }
 
     // Bounded `P2` idle bit-rot scrubber worker (`gamja-scrubber`).
     if config.gc.scrub_interval_secs > 0 {
         let scrub_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
-        let scrub_worker_ref = data.scrubber.clone();
+        let scrub_housekeeping = data.housekeeping.clone();
         let scrub_fabric = storage.slab_plane.fabric.clone();
         let scrub_maint = storage.maintenance.clone();
         let scrub_interval = Duration::from_secs(config.gc.scrub_interval_secs);
         workers.spawn_periodic("gamja-scrubber", scrub_interval, move || {
             let _lease = &scrub_lease;
             let _guard = scrub_maint.enter(MaintenanceKind::Scrub);
-            scrub_worker_ref
+            scrub_housekeeping
                 .scrub_once(Some(scrub_fabric.as_ref()))
                 .map(|_| ())
         })?;

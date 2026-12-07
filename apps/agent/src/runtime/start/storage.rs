@@ -3,7 +3,7 @@ use crate::{
     config::{AgentConfig, StaticTlsPem, ZeroKnobRuntimeTuning, resolve_zero_knob_limits},
     lifecycle::{ApprovalWorkers, ReplicationCluster},
 };
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::admission::Credits;
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
@@ -30,6 +30,7 @@ pub(super) struct StoragePlane {
     pub(super) tree_state: Arc<TreeSyncState>,
     pub(super) microstore_config: pool::MicroStoreConfig,
     pub(super) microstore_router: Option<Arc<pool::MicroStoreRouter>>,
+    pub(super) microstore_slot: Arc<ArcSwapOption<pool::MicroStoreRouter>>,
     pub(super) approval_workers: ApprovalWorkers,
     pub(super) root_files: Option<Arc<pool::Files>>,
 }
@@ -195,6 +196,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         None
     };
 
+    let microstore_slot = Arc::new(ArcSwapOption::new(microstore_router.clone()));
     let approval_workers =
         ApprovalWorkers::start(&[(owner.as_ref(), config.network.max_blocking_workers)])?;
     let root_files = open_root_files(config, &owner)?;
@@ -217,6 +219,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         tree_state,
         microstore_config,
         microstore_router,
+        microstore_slot,
         approval_workers,
         root_files,
     })

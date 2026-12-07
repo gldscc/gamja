@@ -7,7 +7,7 @@ use contracts::{
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
-use pool::{Pool, block::NativeBlockShard};
+use pool::Pool;
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -153,7 +153,7 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
     let geom = layout();
     let (mut owners, mut listeners) = (vec![], vec![]);
     for (i, &id) in ids.iter().enumerate() {
-        let owner = Arc::new(NativeBlockShard::new(mk_pool(&paths[i]).raw_store(), id));
+        let owner = Arc::new(mk_pool(&paths[i]).block_owner(id));
         owner
             .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
             .unwrap();
@@ -196,23 +196,20 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
     }
     for (i, &id) in ids.iter().enumerate() {
         let mut local = vec![0; SECTOR_BYTES * 2];
-        NativeBlockShard::new(
-            Pool::open(&[paths[i].clone()], volume::Limits::default())
-                .unwrap()
-                .raw_store(),
-            id,
-        )
-        .read(
-            Access {
-                volume: vol,
-                shard: id,
-                owner_epoch: epoch,
-                attachment: att,
-            },
-            0,
-            &mut local,
-        )
-        .unwrap();
+        Pool::open(&[paths[i].clone()], volume::Limits::default())
+            .unwrap()
+            .block_owner(id)
+            .read(
+                Access {
+                    volume: vol,
+                    shard: id,
+                    owner_epoch: epoch,
+                    attachment: att,
+                },
+                0,
+                &mut local,
+            )
+            .unwrap();
         assert_eq!(local, data[i * SECTOR_BYTES * 2..][..SECTOR_BYTES * 2]);
     }
 

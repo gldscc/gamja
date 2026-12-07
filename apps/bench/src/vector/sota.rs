@@ -344,7 +344,7 @@ pub fn bench_multi_partition_pushdown(
             shard_dir.join(format!("slab_{p}")),
             Some(Arc::clone(&store)),
         )?);
-        let eng = Arc::new(TableEngine::new(store).with_slab_port(slab));
+        let eng = Arc::new(TableEngine::new(store, slab));
         eng.create_table(&schema)?;
         shards.push(eng);
     }

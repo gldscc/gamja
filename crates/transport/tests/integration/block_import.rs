@@ -9,7 +9,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use pki::{PeerRole, peer_writer_identity};
-use pool::{Pool, block::NativeBlockShard};
+use pool::Pool;
 use std::{
     fs,
     net::SocketAddr,
@@ -65,7 +65,7 @@ fn cow_relocation_uses_a_separate_authenticated_owner_and_resumes_after_disconne
     let source_pool = Pool::create_image(path.join("source"), 64 << 20, volume::Limits::default())?;
     let target_id =
         Pool::create_image(path.join("target"), 64 << 20, volume::Limits::default())?.id();
-    let source = NativeBlockShard::new(source_pool.raw_store(), SHARD);
+    let source = source_pool.block_owner(SHARD);
     source.create_volume(VOLUME, access.owner_epoch, 32 * SECTOR_BYTES as u64)?;
     source.attach(VOLUME, access.owner_epoch, access.attachment)?;
     source.write_and_flush(access, 0, &[7; 2 * SECTOR_BYTES])?;
@@ -234,7 +234,7 @@ fn block_import_target() -> Result<()> {
     };
     let path = Path::new(&path);
     let pool = Pool::open(&[path.join("target")], volume::Limits::default())?;
-    let owner = Arc::new(NativeBlockShard::new(pool.raw_store(), SHARD));
+    let owner = Arc::new(pool.block_owner(SHARD));
     let mut cfg = ServerConfig::mtls(mtls_addr());
     cfg.auth_mode = AuthMode::MtlsAndBearer;
     cfg.token = TOKEN.into();

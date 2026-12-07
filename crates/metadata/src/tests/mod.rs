@@ -260,6 +260,12 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
         drop((q, ops));
         tx.commit()?;
     }
+    {
+        let tx = s.database.begin_write()?;
+        tx.open_table(OP_COUNTERS)?
+            .insert(7, 10_000u128.to_be_bytes().as_slice())?;
+        tx.commit()?;
+    }
     let fresh = req(7, 20_000, "fresh", 0);
     assert!(matches!(
         s.begin_upload(&target),
@@ -460,6 +466,37 @@ fn describe_and_list_objects_at_snapshot_isolation() -> Result<()> {
     assert!(matches!(
         s.list_objects_at(&other.snapshot()?, DatasetId(7), "", None, 1),
         Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn op_counters_fails_closed_without_upgrade_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("op-counters.img");
+    let s = create_store(&path)?;
+
+    // Brand-new dataset initializes OP_COUNTERS on first allocation and advances monotonically.
+    let op1 = s.allocate_operation(DatasetId(10))?;
+    let op2 = s.allocate_operation(DatasetId(10))?;
+    assert_eq!(op1, OperationId(1));
+    assert_eq!(op2, OperationId(2));
+
+    // Legacy dataset with existing OPERATIONS rows but missing OP_COUNTERS entry fails closed.
+    let legacy = req(99, 7, "legacy-key", 0);
+    s.begin_upload(&legacy)?;
+    assert!(matches!(
+        s.allocate_operation(DatasetId(99)),
+        Err(Error::Corruption(_))
+    ));
+    drop(s);
+
+    // Reopening after persisted OP_COUNTERS advances past the committed batch boundary.
+    let reopened = open_store(&path)?;
+    assert!(reopened.allocate_operation(DatasetId(10))?.0 > op2.0);
+    assert!(matches!(
+        reopened.allocate_operation(DatasetId(99)),
+        Err(Error::Corruption(_))
     ));
     Ok(())
 }

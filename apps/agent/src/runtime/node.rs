@@ -1,7 +1,14 @@
 use super::{
-    admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker,
-    quota::AgentQuotaRuntime, shield::AgentShieldRuntime, slab::SlabPlane,
-    telemetry::AgentTelemetryEngine, tree::TreeSyncState,
+    admin::AgentAdminService,
+    capture,
+    housekeeping::NodeHousekeeping,
+    maintenance::ActiveMaintenanceTracker,
+    microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
+    quota::AgentQuotaRuntime,
+    shield::AgentShieldRuntime,
+    slab::SlabPlane,
+    telemetry::AgentTelemetryEngine,
+    tree::TreeSyncState,
 };
 use crate::{
     block::BlockHandle,
@@ -23,9 +30,7 @@ use contracts::{
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
 use parking_lot::Mutex;
-use pool::{
-    BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
-};
+use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport};
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -46,12 +51,14 @@ pub(super) struct AgentIdentity {
 pub(super) struct DataPlaneHandles {
     pub(super) pool: Option<Arc<pool::approval::Owner>>,
     pub(super) microstore_config: MicroStoreConfig,
-    pub(super) microstore: ArcSwapOption<MicroStoreRouter>,
+    pub(super) microstore: Arc<ArcSwapOption<MicroStoreRouter>>,
     pub(super) microstore_init: Mutex<()>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
+    pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_runtime: Option<Arc<TableRuntime>>,
+    pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) ilm: Arc<AgentIlmRuntime>,
     pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
@@ -63,7 +70,7 @@ pub(super) struct DataPlaneHandles {
 /// Lifecycle, supervision, telemetry, and server handles for an [`AgentNode`].
 pub(super) struct RuntimeSupervision {
     pub(super) drain_timeout: Duration,
-    pub(super) scrubber: Arc<BitRotScrubber>,
+    pub(super) housekeeping: Arc<NodeHousekeeping>,
     pub(super) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(super) tree_state: Arc<TreeSyncState>,
     pub(super) telemetry_engine: Option<Arc<AgentTelemetryEngine>>,
@@ -237,6 +244,9 @@ impl AgentNode {
     }
 
     pub fn block_owner(&self) -> Option<Arc<dyn contracts::block::BlockOwner>> {
+        if let Some(router) = &self.data.block_router {
+            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockOwner>);
+        }
         self.data
             .block_handle
             .as_ref()
@@ -244,10 +254,21 @@ impl AgentNode {
     }
 
     pub fn block_admin(&self) -> Option<Arc<dyn contracts::block::BlockAdmin>> {
+        if let Some(router) = &self.data.block_router {
+            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockAdmin>);
+        }
         self.data
             .block_handle
             .as_ref()
             .map(BlockHandle::block_admin)
+    }
+
+    pub fn table_router(&self) -> Option<Arc<MicroStoreTableRouter>> {
+        self.data.table_router.clone()
+    }
+
+    pub fn block_router(&self) -> Option<Arc<MicroStoreBlockRouter>> {
+        self.data.block_router.clone()
     }
 
     pub fn clone_volume_cow_branch(
@@ -256,7 +277,11 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (store, block) = self.block_and_store()?;
+        let (default_store, block) = self.block_and_store()?;
+        let store = match &self.data.block_router {
+            Some(router) => router.store_for_volume(volume)?,
+            None => default_store,
+        };
         block.clone_volume_cow_branch(store, volume, branch_id, as_of)
     }
 
@@ -266,7 +291,11 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (store, block) = self.block_and_store()?;
+        let (default_store, block) = self.block_and_store()?;
+        let store = match &self.data.block_router {
+            Some(router) => router.store_for_volume(volume)?,
+            None => default_store,
+        };
         block.open_volume_cow_branch(store, volume, branch_id, as_of)
     }
 
@@ -366,11 +395,12 @@ impl AgentNode {
         Ok(fenced)
     }
 
-    /// Execute one bounded `P2` idle bit-rot scrub pass across local extents and Tier 2 stripes.
+    /// Execute one bounded `P2` idle bit-rot scrub pass across local extents (primary + all
+    /// mounted micro-store shards) and Tier 2 stripes.
     pub fn trigger_scrub(&self) -> Result<ScrubReport> {
         let _guard = self.runtime.maintenance.enter(MaintenanceKind::Scrub);
         self.runtime
-            .scrubber
+            .housekeeping
             .scrub_once(Some(self.data.slab_plane.fabric.as_ref()))
     }
 
@@ -446,7 +476,9 @@ impl AgentNode {
         }
 
         drop(self.runtime.telemetry_engine.take());
+        drop(self.data.table_router.take());
         drop(self.data.table_runtime.take());
+        drop(self.data.block_router.take());
         drop(self.data.block_handle.take());
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());

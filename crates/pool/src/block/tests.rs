@@ -35,7 +35,7 @@ fn access(shard: ShardId, attachment: Attachment) -> Access {
 
 fn create(path: &Path, shard: ShardId, layout: &VolumeLayout) -> Result<NativeBlockShard> {
     let pool = Pool::create_image(path, 128 << 20, Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     owner.create_volume(VOLUME, EPOCH, layout.shard_bytes(shard).unwrap())?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     Ok(owner)
@@ -58,7 +58,7 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
 
     let shard = ShardId(3);
     let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard).with_coalesced_writes();
     let mut read = [[0; SECTOR_BYTES]; 2];
     owner.read(access(shard, OLD), 0, read.as_flattened_mut())?;
     assert_eq!(read, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
@@ -79,7 +79,7 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
     drop((owner, pool));
 
     let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard).with_coalesced_writes();
     let stale = access(shard, OLD);
     let before = owner.store.generation()?;
     assert!(matches!(
@@ -96,7 +96,8 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
     owner.read(access(shard, NEW), 0, read.as_flattened_mut())?;
     assert_eq!(read, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
 
-    let paired = NativeBlockShard::new(pool.raw_store(), shard).with_cross_volume_coalescing();
+    let paired =
+        NativeBlockShard::new_for_test(pool.raw_store(), shard).with_cross_volume_coalescing();
     let first_vol = access(shard, NEW);
     let second_vol = Access {
         volume: VolumeId([6; 16]),
@@ -179,7 +180,8 @@ fn cow_peer_claim_crash_child() -> Result<()> {
         return Ok(());
     };
     let pool = Pool::create_image(path, 64 << 20, Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), ShardId(3)).with_coalesced_writes();
+    let owner =
+        NativeBlockShard::new_for_test(pool.raw_store(), ShardId(3)).with_coalesced_writes();
     let cap = 2 * SECTOR_BYTES as u64;
     owner.create_volume(VOLUME, EPOCH, cap)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
@@ -251,7 +253,7 @@ fn scope_cache_reuses_fence_only_at_the_same_root_and_fences_a_reattached_writer
     )?;
     let store = pool.raw_store();
     let shard = ShardId(3);
-    let owner = NativeBlockShard::new(store.clone(), shard);
+    let owner = NativeBlockShard::new_for_test(store.clone(), shard);
     let other = VolumeId([6; 16]);
     owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
@@ -369,8 +371,8 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
         Pool::open(std::slice::from_ref(&paths[1]), Limits::default())?,
     );
     let owners = [
-        NativeBlockShard::new(p0.raw_store(), first),
-        NativeBlockShard::new(p1.raw_store(), second),
+        NativeBlockShard::new_for_test(p0.raw_store(), first),
+        NativeBlockShard::new_for_test(p1.raw_store(), second),
     ];
     let mut output = vec![0xFF; layout.size() as usize];
     for span in layout.segments(0, output.len())? {
@@ -426,7 +428,7 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
     owners[1].retire_volume(VOLUME, EPOCH)?;
     drop((owners, p1));
     let p1 = Pool::open(std::slice::from_ref(&paths[1]), Limits::default())?;
-    let o = NativeBlockShard::new(p1.raw_store(), second);
+    let o = NativeBlockShard::new_for_test(p1.raw_store(), second);
     assert!(
         o.attach(
             VOLUME,
@@ -449,7 +451,7 @@ fn fill_block_metadata(path: &Path) -> Result<()> {
     use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
     let shard = ShardId(3);
     let pool = Pool::create_image(path, (512 << 10) + 4 * SEGMENT_BYTES, Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
     owner.create_volume(VolumeId([6; 16]), EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
@@ -491,10 +493,10 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
             )?],
             Limits::default(),
         )?;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard);
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
         owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
         owner.attach(VOLUME, EPOCH, OLD)?;
-        let alias = NativeBlockShard::new(owner.store.clone(), shard);
+        let alias = NativeBlockShard::new_for_test(owner.store.clone(), shard);
         owner.write(current, 0, &[7; SECTOR_BYTES])?;
         std::thread::scope(|scope| {
             let ((began, admitted), (release, waiting)) =
@@ -528,7 +530,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
     {
         let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
         let store = pool.raw_store();
-        let owner = NativeBlockShard::new(store.clone(), shard);
+        let owner = NativeBlockShard::new_for_test(store.clone(), shard);
         let generation = store.generation()?;
         let failure =
             owner.change_state(VOLUME, EPOCH, WriterTransition::Revoke, |state, _, tx| {
@@ -547,7 +549,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
 
         let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
         let store = pool.raw_store();
-        let owner = NativeBlockShard::new(store.clone(), shard);
+        let owner = NativeBlockShard::new_for_test(store.clone(), shard);
         assert_eq!(store.generation()?, generation);
         assert!(matches!(
             owner.detach(VOLUME, EPOCH, NEW),
@@ -578,7 +580,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
 
     {
         let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard);
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
         let generation = pool.raw_store().generation()?;
         assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
         assert!(matches!(
@@ -611,7 +613,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
         drop(group);
 
         let pool = Pool::open(&[path], Limits::default())?;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard);
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
         owner.attach(VOLUME, EPOCH, NEW)?;
         let mut page = [0; SECTOR_BYTES];
         owner.read(access(shard, NEW), 0, &mut page)?;
@@ -635,7 +637,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
         })?;
     }
     let pool = Pool::open(&[full_path], Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     let before = pool.raw_store().generation()?;
     assert!(
         owner
@@ -659,7 +661,7 @@ fn unpinned_block_writes_bypass_cow_and_recover_via_overlay_wal() -> Result<()> 
     let gen_before;
     {
         let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard);
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
         owner.create_volume(VOLUME, EPOCH, capacity)?;
         owner.attach(VOLUME, EPOCH, OLD)?;
 
@@ -706,7 +708,7 @@ fn unpinned_block_writes_bypass_cow_and_recover_via_overlay_wal() -> Result<()> 
 
     let reopened = Pool::open(std::slice::from_ref(&path), Limits::default())?;
     assert_eq!(reopened.raw_store().generation()?, gen_before);
-    let owner = NativeBlockShard::new(reopened.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(reopened.raw_store(), shard);
     let acc = access(shard, OLD);
     let mut all = vec![0xffu8; 4 * SECTOR_BYTES];
     owner.read(acc, 0, &mut all)?;
@@ -735,7 +737,8 @@ fn concurrent_4k_block_writes_across_same_and_different_volumes_preserve_integri
         Limits::default(),
     )?;
     let shard = ShardId(4);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_cross_volume_coalescing();
+    let owner =
+        NativeBlockShard::new_for_test(pool.raw_store(), shard).with_cross_volume_coalescing();
     let vol_a = VolumeId([0xA1; 16]);
     let vol_b = VolumeId([0xB2; 16]);
     let sectors_per_vol = 64usize;
@@ -832,7 +835,7 @@ fn pinned_cow_branch_snapshot_records_preimages_via_cow_mutate() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("pinned.img"), 64 << 20, Limits::default())?;
     let shard = ShardId(5);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     owner.create_volume(VOLUME, EPOCH, (4 * SECTOR_BYTES) as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     let acc = access(shard, OLD);
@@ -892,7 +895,7 @@ fn concurrent_detach_and_write_serialize_via_per_volume_rwlock() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("rwlock.img"), 64 << 20, Limits::default())?;
     let shard = ShardId(6);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     let vol_a = VolumeId([0x10; 16]);
     let vol_b = VolumeId([0x11; 16]);
     assert_ne!(
@@ -1047,7 +1050,7 @@ fn unpinned_paired_writes_use_wal_with_zero_cow_bumps_and_preserve_parity() -> R
     let gen_before;
     {
         let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard).with_coalesced_writes();
         assert_eq!(owner.ready_sector_pairing(), ReadySectorPairing::AtWriter);
         for vol in [vol_a, vol_b] {
             owner.create_volume(vol, EPOCH, cap)?;
@@ -1136,7 +1139,7 @@ fn unpinned_paired_writes_use_wal_with_zero_cow_bumps_and_preserve_parity() -> R
     // Reopen without flushing delta overlay -> RPO=0 WAL replay recovers all committed pairs.
     let reopened = Pool::open(std::slice::from_ref(&path), Limits::default())?;
     assert_eq!(reopened.raw_store().generation()?, gen_before);
-    let owner = NativeBlockShard::new(reopened.raw_store(), shard).with_coalesced_writes();
+    let owner = NativeBlockShard::new_for_test(reopened.raw_store(), shard).with_coalesced_writes();
     let mut buf_a = vec![0xffu8; cap as usize];
     let mut buf_b = vec![0xffu8; cap as usize];
     owner.read(acc_a, 0, &mut buf_a)?;
@@ -1182,7 +1185,7 @@ fn pinned_paired_writes_capture_preimages_and_return_to_wal_after_unpin() -> Res
         Limits::default(),
     )?;
     let shard = ShardId(8);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard).with_coalesced_writes();
     let cap = 4 * SECTOR_BYTES as u64;
     owner.create_volume(VOLUME, EPOCH, cap)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
@@ -1244,7 +1247,7 @@ fn cross_volume_paired_writes_and_concurrent_detach_do_not_deadlock() -> Result<
         Limits::default(),
     )?;
     let shard = ShardId(9);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard).with_coalesced_writes();
     let vol_a = VolumeId([0x31; 16]);
     let vol_b = VolumeId([0x32; 16]);
     assert_ne!(

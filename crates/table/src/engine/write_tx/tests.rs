@@ -57,7 +57,7 @@ impl DurabilityBridge for CapturingBridge {
 fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
     let (_d1, store) = temp_store("tkv-overlay.img", 32 << 20)?;
     let bridge = Arc::new(CapturingBridge(store.clone(), Mutex::default()));
-    let engine = TableEngine::with_bridge(store, bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(store, bridge.clone());
     let tid = TableId(42);
     engine.create_table(&simple_schema(tid, "overlay-test", "pk", false))?;
     let item = BTreeMap::from([
@@ -354,7 +354,7 @@ impl DurabilityBridge for CommitCountingBridge {
 fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> {
     let (_dir, store) = temp_store("combiner-32t.img", 64 << 20)?;
     let bridge = Arc::new(CommitCountingBridge::new());
-    let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(701);
     engine.create_table(&simple_schema(tid, "hot-table", "pk", false))?;
 
@@ -506,7 +506,7 @@ impl DurabilityBridge for GateBridge {
 fn combiner_mixed_batch_condition_failures_and_commit_failure_isolation() -> Result<()> {
     let (_dir, store) = temp_store("combiner-mixed.img", 32 << 20)?;
     let bridge = Arc::new(GateBridge::new());
-    let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(702);
     engine.create_table(&simple_schema(tid, "mixed-batch", "pk", false))?;
 
@@ -858,7 +858,7 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
     let (expected_total_bytes, expected_item1_v2);
     {
         let store = crate::test_support::open_store(&img);
-        let engine = TableEngine::new(Arc::clone(&store));
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
         engine.create_table(&simple_schema(tid, "rpo0-tbl", "pk", false))?;
 
         put(&engine, tid, item1_v1)?;
@@ -898,7 +898,7 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
     }
 
     let reopened_store = crate::test_support::open_store(&img);
-    let reopened = TableEngine::new(Arc::clone(&reopened_store));
+    let reopened = TableEngine::new_for_test(Arc::clone(&reopened_store));
 
     assert_eq!(
         get(&reopened, tid, tkey("k1", None), true)?,
@@ -980,7 +980,7 @@ fn table_engine_mixed_commit_kv_ops_extent_put_large_item_and_ddl_linearizabilit
 
     {
         let store = crate::test_support::open_store(&img);
-        let engine = TableEngine::new(Arc::clone(&store));
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
         engine.create_table(&simple_schema(tid_pure, "pure-tbl", "pk", false))?;
         engine.create_table(&crate::test_support::hybrid_schema(tid_hybrid, "hyb-tbl"))?;
         engine.create_table(&simple_schema(tid_ddl, "ddl-ephemeral", "pk", false))?;
@@ -1028,7 +1028,7 @@ fn table_engine_mixed_commit_kv_ops_extent_put_large_item_and_ddl_linearizabilit
         assert!(store.overlay_pending_ops() > 0);
     }
 
-    let reopened = TableEngine::new(crate::test_support::open_store(&img));
+    let reopened = TableEngine::new_for_test(crate::test_support::open_store(&img));
     assert!(matches!(
         reopened.get_table_schema(tid_ddl),
         Err(Error::NotFound)

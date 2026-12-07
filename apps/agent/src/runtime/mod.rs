@@ -2,6 +2,7 @@
 //! controller 5s heartbeat loop, live `ServerHandle::reload_tls`, and clean shutdown drain.
 
 mod admin;
+pub mod housekeeping;
 mod maintenance;
 pub mod microstore_routing;
 mod node;

@@ -15,49 +15,9 @@ use bytes::Bytes;
 use contracts::slab::{ExtentPtr, SlabPort};
 use model::{CachePadded, Error, Result};
 use std::sync::Arc;
-use volume::{Snapshot, Store};
-
-#[cfg(not(test))]
-struct UnwiredSlabPort;
-
-#[cfg(not(test))]
-impl SlabPort for UnwiredSlabPort {
-    fn put(&self, _raw: &[u8]) -> Result<ExtentPtr> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_batch(&self, _chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_stream(&self, _input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_aligned(&self, _raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn pin(&self, _ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn get(&self, _ptr: &ExtentPtr) -> Result<Bytes> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn get_batch(&self, _ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn release(&self, _ptr: &ExtentPtr) -> Result<()> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-
-    fn compact(&self) -> Result<contracts::slab::CompactReport> {
-        Err(Error::backend_message("SlabPort not wired"))
-    }
-}
+use volume::Snapshot;
+#[cfg(test)]
+use volume::Store;
 
 #[cfg(test)]
 pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
@@ -78,18 +38,6 @@ pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
         replication::slab::SlabFabric::open_local_dir(&root, None)
             .expect("test SlabFabric must open"),
     )
-}
-
-pub(super) fn default_slab_port(store: &Store) -> Arc<dyn SlabPort> {
-    #[cfg(test)]
-    {
-        test_slab_port_for_store(store)
-    }
-    #[cfg(not(test))]
-    {
-        let _ = store;
-        Arc::new(UnwiredSlabPort)
-    }
 }
 
 pub(super) struct Runtime {

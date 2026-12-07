@@ -5,63 +5,8 @@ use crate::engine::vector_tiering::{
 };
 use contracts::{slab::SlabPort, table::TableId};
 use std::sync::Arc;
+#[cfg(test)]
 use volume::Store;
-
-#[cfg(not(test))]
-struct UnwiredSlabPort;
-
-#[cfg(not(test))]
-impl SlabPort for UnwiredSlabPort {
-    fn put(&self, _raw: &[u8]) -> model::Result<contracts::slab::ExtentPtr> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_batch(
-        &self,
-        _chunks: &[(&[u8], model::cdc::Sketch)],
-    ) -> model::Result<Vec<contracts::slab::ExtentPtr>> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_stream(
-        &self,
-        _input: &mut dyn std::io::Read,
-    ) -> model::Result<Vec<contracts::slab::ExtentPtr>> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn put_aligned(
-        &self,
-        _raw: &[u8],
-        _frame_bytes: usize,
-    ) -> model::Result<Vec<contracts::slab::ExtentPtr>> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn pin(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<contracts::slab::ExtentPtr> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn get(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<bytes::Bytes> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn get_batch(&self, _ptrs: &[contracts::slab::ExtentPtr]) -> model::Result<Vec<bytes::Bytes>> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn release(&self, _ptr: &contracts::slab::ExtentPtr) -> model::Result<()> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn compact(&self) -> model::Result<contracts::slab::CompactReport> {
-        Err(model::Error::backend_message("SlabPort not wired"))
-    }
-
-    fn locate(&self, _slab_id: contracts::slab::SlabId) -> Option<contracts::slab::SlabLoc> {
-        None
-    }
-}
 
 #[cfg(test)]
 pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
@@ -94,14 +39,7 @@ pub(super) struct ColdTierRuntime {
 }
 
 impl ColdTierRuntime {
-    pub(super) fn with_store(store: &Store) -> Self {
-        #[cfg(test)]
-        let slab_port = test_slab_port_for_store(store);
-        #[cfg(not(test))]
-        let slab_port: Arc<dyn SlabPort> = {
-            let _ = store;
-            Arc::new(UnwiredSlabPort)
-        };
+    pub(super) fn new(slab_port: Arc<dyn SlabPort>) -> Self {
         Self {
             slab_port,
             cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),

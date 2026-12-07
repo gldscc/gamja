@@ -35,7 +35,7 @@ pub fn temp_store(name: &str, size_bytes: u64) -> Result<(tempfile::TempDir, Arc
 
 pub fn temp_engine(name: &str) -> Result<(tempfile::TempDir, Arc<Store>, TableEngine)> {
     let (dir, store) = temp_store(name, 32 << 20)?;
-    let engine = TableEngine::new(Arc::clone(&store));
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
     Ok((dir, store, engine))
 }
 

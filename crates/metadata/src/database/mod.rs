@@ -62,6 +62,7 @@ impl MetadataStore {
         }
         let outbox_rows = {
             let transaction = store.database.begin_read()?;
+            transaction.open_table(OP_COUNTERS)?;
             transaction.open_table(OPERATIONS)?;
             transaction.open_table(OBJECTS)?;
             let outbox_rows = crate::outbox::verify_schema(&transaction)?;

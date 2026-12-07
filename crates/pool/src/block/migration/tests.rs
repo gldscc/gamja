@@ -29,7 +29,7 @@ fn open_shard(path: &Path, create: bool) -> Result<NativeBlockShard> {
     } else {
         Group::open(&[path.to_path_buf()])?
     };
-    Ok(NativeBlockShard::new(
+    Ok(NativeBlockShard::new_for_test(
         Arc::new(Store::new(group, Limits::default())?),
         LIVE_ACCESS.shard,
     ))
@@ -417,7 +417,7 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
                 ..Limits::default()
             },
         )?);
-        let limited = NativeBlockShard::new(store, LIVE_ACCESS.shard);
+        let limited = NativeBlockShard::new_for_test(store, LIVE_ACCESS.shard);
         let import = RelocationImport {
             volume: LIVE_ACCESS.volume,
             epoch: NEXT_ACCESS.owner_epoch,
@@ -440,7 +440,7 @@ fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
 
     let refit_dir = tempfile::tempdir()?;
     let (source, _) = live_owners(refit_dir.path(), true)?;
-    let tight = NativeBlockShard::new(
+    let tight = NativeBlockShard::new_for_test(
         Arc::new(Store::new(
             Group::create_image(refit_dir.path().join("small-append"), LIVE_CAPACITY)?,
             Limits {

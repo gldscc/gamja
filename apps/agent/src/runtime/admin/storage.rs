@@ -26,7 +26,7 @@ impl AgentAdminService {
         let mem = self.store.memory_telemetry();
         let activity = self.store.activity();
         let io_raw = self.store.telemetry();
-        let gc_snap = self.online_gc.snapshot();
+        let gc_snap = self.housekeeping.online_gc_snapshot();
         let reusable_free = self.store.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
@@ -102,7 +102,7 @@ impl AgentAdminService {
             return Err(Error::Conflict("storage store is fenced".into()));
         }
         let _maint = (!request.dry_run).then(|| self.maintenance.enter(MaintenanceKind::OnlineGc));
-        self.online_gc.run_once(request)
+        self.housekeeping.run_gc_once(request)
     }
 
     pub(super) fn analyze_capacity_inner(&self) -> Result<CapacityAnalysisDto> {

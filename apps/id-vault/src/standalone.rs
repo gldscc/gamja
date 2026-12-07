@@ -28,7 +28,8 @@ pub(crate) fn open_standalone_table_port(
         Group::create_image(&img, 64 * 1024 * 1024)?
     };
     let vol = Arc::new(Store::new(group, Limits::default())?);
-    let engine = Arc::new(TableEngine::new(vol));
+    let slab: Arc<dyn contracts::slab::SlabPort> = Arc::new(StoreSlabPort::new(Arc::clone(&vol)));
+    let engine = Arc::new(TableEngine::new(vol, slab));
     let adapter = Arc::new(StandaloneEngineAdapter {
         engine: Arc::clone(&engine),
     });
@@ -115,5 +116,94 @@ impl PartitionDirectoryPort for StandaloneEngineAdapter {
             group_id: ReplicaGroupId([1u8; 16]),
             epoch: 1,
         })
+    }
+}
+
+struct StoreSlabPort {
+    store: Arc<Store>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl StoreSlabPort {
+    fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn key(cid: contracts::slab::ContentId) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[..8].copy_from_slice(b"\x81idslab/");
+        out[8..].copy_from_slice(&cid.0);
+        out
+    }
+}
+
+impl contracts::slab::SlabPort for StoreSlabPort {
+    fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
+        let cid = contracts::slab::ContentId::from_bytes(raw);
+        let key = Self::key(cid);
+        self.store.commit_kv_ops(
+            &[volume::KvOp::Put(&key, raw)],
+            std::time::Duration::from_secs(5),
+        )?;
+        Ok(contracts::slab::ExtentPtr {
+            content_id: cid,
+            slab_id: contracts::slab::SlabId(
+                self.next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
+            byte_offset: 0,
+            stored_len: raw.len() as u32,
+            raw_len: raw.len() as u32,
+            codec: contracts::slab::Codec::Raw,
+            delta_base: None,
+        })
+    }
+
+    fn put_batch(
+        &self,
+        chunks: &[(&[u8], model::cdc::Sketch)],
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+    }
+
+    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        let mut buf = Vec::new();
+        input.read_to_end(&mut buf)?;
+        Ok(vec![self.put(&buf)?])
+    }
+
+    fn put_aligned(
+        &self,
+        raw: &[u8],
+        _frame_bytes: usize,
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        Ok(vec![self.put(raw)?])
+    }
+
+    fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
+        let _ = self.get(ptr)?;
+        Ok(*ptr)
+    }
+
+    fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
+        let key = Self::key(ptr.content_id);
+        let snap = self.store.snapshot()?;
+        snap.get_with(&key, |raw| Ok(bytes::Bytes::copy_from_slice(raw)))?
+            .ok_or(Error::NotFound)
+    }
+
+    fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+        ptrs.iter().map(|p| self.get(p)).collect()
+    }
+
+    fn release(&self, _ptr: &contracts::slab::ExtentPtr) -> Result<()> {
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<contracts::slab::CompactReport> {
+        Ok(contracts::slab::CompactReport::default())
     }
 }

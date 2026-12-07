@@ -488,7 +488,7 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("block-cow.img");
     let store = open_test_store(&img, 128 << 20);
-    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(1));
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(1));
     let access = contracts::block::Access {
         volume: VolumeId([0xAB; 16]),
         shard: ShardId(1),
@@ -544,7 +544,7 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
         Group::open(std::slice::from_ref(&img))?,
         Limits::default(),
     )?);
-    let shard = crate::block::NativeBlockShard::new(Arc::clone(&reopened), ShardId(1));
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&reopened), ShardId(1));
     let branch_vol = shard.open_volume_cow_branch(access.volume, clone_id, None)?;
     let rep = branch_vol.restore_to_main(MergeStrategy::FastForward)?;
     assert_eq!((rep.merged_keys, rep.deleted_keys), (1, 1));
@@ -561,7 +561,7 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("block-restore.img");
     let store = open_test_store(&img, 128 << 20);
-    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(3));
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(3));
     let vol_a = VolumeId([0xAA; 16]);
     let vol_b = VolumeId([0xBB; 16]);
     let epoch = OwnerEpoch(1);
@@ -651,7 +651,7 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
         Group::open(std::slice::from_ref(&img))?,
         Limits::default(),
     )?);
-    let shard2 = crate::block::NativeBlockShard::new(Arc::clone(&reopened), ShardId(3));
+    let shard2 = crate::block::NativeBlockShard::new_for_test(Arc::clone(&reopened), ShardId(3));
     let att_a2 = Attachment {
         generation: 2,
         writer: [0x21; 16],
@@ -768,7 +768,7 @@ fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("block-pin-cache.img");
     let store = open_test_store(&img, 128 << 20);
-    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(7));
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(7));
     let branches = BranchStore::new(Arc::clone(&store));
     assert!(Arc::ptr_eq(shard.pin_cache(), branches.pin_cache()));
 
@@ -887,7 +887,7 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
 
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("approval-pin-cache.img"), 64 << 20);
-    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(4));
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(4));
     let access = contracts::block::Access {
         volume: VolumeId([0x66; 16]),
         shard: ShardId(4),

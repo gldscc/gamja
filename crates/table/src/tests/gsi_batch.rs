@@ -156,7 +156,7 @@ fn gsi_batch_collapses_insert_overwrite_delete_chronologically() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("gsi-collapse.img"));
     let bridge = Arc::new(TxCountBridge::default());
-    let engine = TableEngine::with_bridge(store.clone(), bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(store.clone(), bridge.clone());
     let tid = TableId(910);
     let schema = gsi_schema(tid);
     engine.create_table(&schema)?;
@@ -257,7 +257,7 @@ fn apply_local_gsi_batch_commits_10_records_in_single_tx_and_drains_cdc_atomical
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("gsi-single-tx.img"));
     let bridge = Arc::new(TxCountBridge::default());
-    let engine = TableEngine::with_bridge(store.clone(), bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(store.clone(), bridge.clone());
     let tid = TableId(911);
     engine.create_table(&gsi_schema(tid))?;
 
@@ -316,7 +316,7 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
 
     {
         let store = open_store(&img);
-        let engine = TableEngine::new(store.clone());
+        let engine = TableEngine::new_for_test(store.clone());
         engine.create_table(&schema)?;
 
         put(&engine, tid, gsi_item("r1", 1, "live", 10, "c1", "one"))?;
@@ -344,7 +344,7 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
 
     // Reopen Store from disk to verify WAL/B+Tree durability across restart.
     let reopened_store = open_store(&img);
-    let reopened_engine = TableEngine::new(reopened_store.clone());
+    let reopened_engine = TableEngine::new_for_test(reopened_store.clone());
     let reopened_applier = GsiApplier::new(&reopened_engine);
 
     assert_eq!(reopened_engine.table_metrics(tid)?.cdc_events_pending, 0);

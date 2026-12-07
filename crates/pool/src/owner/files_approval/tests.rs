@@ -109,7 +109,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let (pool, shared) = (&bound.pool, &bound.shared);
     let (files, block_owner) = (
         pool.filesystem(DATASET, false)?,
-        NativeBlockShard::new(pool.store.clone(), SHARD),
+        NativeBlockShard::new_for_test(pool.store.clone(), SHARD),
     );
     let (executor, files_view, block_view, s3_view) = (
         &shared.executor,
@@ -351,7 +351,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     let (pool, shared) = (&bound.pool, &bound.shared);
     let files = pool.filesystem(DATASET, false)?;
     let mut block_data = [0; SECTOR_BYTES];
-    NativeBlockShard::new(pool.store.clone(), SHARD).read(BLOCK, 0, &mut block_data)?;
+    NativeBlockShard::new_for_test(pool.store.clone(), SHARD).read(BLOCK, 0, &mut block_data)?;
     assert_eq!(block_data, [7; SECTOR_BYTES]);
     check_files(&shared.files, &files, inode)?;
 

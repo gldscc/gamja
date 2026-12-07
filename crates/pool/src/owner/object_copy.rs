@@ -520,11 +520,8 @@ mod tests {
             if files {
                 s.filesystem(DATASET, true)?;
             } else {
-                crate::block::NativeBlockShard::new(s.raw_store(), ShardId(0)).create_volume(
-                    VolumeId([1; 16]),
-                    OwnerEpoch(1),
-                    4096,
-                )?;
+                s.block_owner(ShardId(0))
+                    .create_volume(VolumeId([1; 16]), OwnerEpoch(1), 4096)?;
             }
             drop(s);
             assert!(matches!(

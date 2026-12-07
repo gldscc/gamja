@@ -124,7 +124,7 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
         let store = open_store(&img);
         let clock = Arc::new(AtomicU64::new(1_000));
         let ck = Arc::clone(&clock);
-        let engine = TableEngine::new(Arc::clone(&store))
+        let engine = TableEngine::new_for_test(Arc::clone(&store))
             .with_clock(Arc::new(move || ck.load(Ordering::Relaxed)));
         engine.create_table(&branch_schema(tid, "orders")).unwrap();
 
@@ -376,7 +376,7 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
     }
 
     // Reopen durability.
-    let engine = TableEngine::new(open_store(&img));
+    let engine = TableEngine::new_for_test(open_store(&img));
     assert!(get_br(&engine, tid, "a1", 2, Some(&branch_ctx("feat-a", None))).is_some());
 }
 
@@ -473,11 +473,12 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     let store = open_store(&dir.path().join("branch-bridge.img"));
     let bridge = Arc::new(FencingBranchBridge::new(Arc::clone(&store)));
     let clock = Arc::new(AtomicU64::new(1_000));
-    let engine =
-        TableEngine::with_bridge(Arc::clone(&store), bridge.clone()).with_clock(Arc::new({
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone()).with_clock(
+        Arc::new({
             let c = Arc::clone(&clock);
             move || c.load(Ordering::Relaxed)
-        }));
+        }),
+    );
 
     let tid = TableId(601);
     engine.create_table(&branch_schema(tid, "bridge-branch"))?;

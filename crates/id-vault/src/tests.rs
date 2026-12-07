@@ -122,6 +122,85 @@ impl PartitionDirectoryPort for LocalTableEnsure {
     }
 }
 
+struct TestMemSlab {
+    blobs: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Bytes>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl TestMemSlab {
+    fn shared() -> Arc<dyn contracts::slab::SlabPort> {
+        Arc::new(Self {
+            blobs: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+}
+
+impl contracts::slab::SlabPort for TestMemSlab {
+    fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
+        let cid = contracts::slab::ContentId::from_bytes(raw);
+        self.blobs.lock().insert(cid.0, Bytes::copy_from_slice(raw));
+        Ok(contracts::slab::ExtentPtr {
+            content_id: cid,
+            slab_id: contracts::slab::SlabId(
+                self.next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
+            byte_offset: 0,
+            stored_len: raw.len() as u32,
+            raw_len: raw.len() as u32,
+            codec: contracts::slab::Codec::Raw,
+            delta_base: None,
+        })
+    }
+
+    fn put_batch(
+        &self,
+        chunks: &[(&[u8], model::cdc::Sketch)],
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+    }
+
+    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        let mut buf = Vec::new();
+        input.read_to_end(&mut buf)?;
+        Ok(vec![self.put(&buf)?])
+    }
+
+    fn put_aligned(
+        &self,
+        raw: &[u8],
+        _frame_bytes: usize,
+    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
+        Ok(vec![self.put(raw)?])
+    }
+
+    fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
+        let _ = self.get(ptr)?;
+        Ok(*ptr)
+    }
+
+    fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<Bytes> {
+        self.blobs
+            .lock()
+            .get(&ptr.content_id.0)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+
+    fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<Bytes>> {
+        ptrs.iter().map(|p| self.get(p)).collect()
+    }
+
+    fn release(&self, _ptr: &contracts::slab::ExtentPtr) -> Result<()> {
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<contracts::slab::CompactReport> {
+        Ok(contracts::slab::CompactReport::default())
+    }
+}
+
 fn open_test_vault(
     unseal: Arc<dyn UnsealProvider>,
 ) -> Result<(TempDir, Arc<IdVaultService>, Arc<InMemoryMailSender>)> {
@@ -129,7 +208,7 @@ fn open_test_vault(
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
     let vol = Arc::new(Store::new(group, Limits::default())?);
-    let engine = Arc::new(TableEngine::new(vol));
+    let engine = Arc::new(TableEngine::new(vol, TestMemSlab::shared()));
     let ensure = LocalTableEnsure {
         engine: Arc::clone(&engine),
     };
