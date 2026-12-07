@@ -38,9 +38,8 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, dir.path(), |cfg| {
-        cfg.security
-            .buckets
-            .insert("src-bucket".into(), DatasetId(2));
+        cfg.security.bucket_directory =
+            StaticDirectory::new([("test-bucket", DatasetId(1)), ("src-bucket", DatasetId(2))]);
         cfg.limits.max_object_bytes = 16 << 20;
         cfg.limits.max_spool_bytes = 64 << 20;
     })
@@ -336,10 +335,10 @@ async fn http_upload_part_copy_preconditions_ranges_unsupported_and_iam() {
     srv.stop().await;
 
     // 6. Unauthorized source s3:GetObject -> 403 AccessDenied via CredentialProvider.
-    let mut cfg = Config::new(memory_persistent_state());
-    cfg.security
-        .buckets
-        .insert("test-bucket".into(), DatasetId(1));
+    let mut cfg = Config::new(
+        memory_persistent_state(),
+        StaticDirectory::new([("test-bucket", DatasetId(1))]),
+    );
     cfg.security.credential_provider = Some(Arc::new(SourceGetDenyProvider));
     let srv = Running::serve_config(Arc::new(MemoryStore::default()), cfg).await;
 

@@ -118,10 +118,10 @@ mod tests {
                 self.0.store(false, Ordering::Release);
             }
         }
-        let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
-        cfg.security
-            .buckets
-            .insert("test-bucket".into(), DatasetId(1));
+        let mut cfg = crate::Config::new(
+            crate::test_support::in_memory_persistent_state(),
+            crate::test_support::StaticBucketDirectory::new([("test-bucket", DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));

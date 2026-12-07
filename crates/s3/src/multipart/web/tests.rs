@@ -16,10 +16,13 @@ fn tgt(owner: &str, key: &str) -> Target {
     }
 }
 fn cfg(p: &pool::Pool, _work: &std::path::Path) -> Config {
-    let mut c = Config::new(crate::PersistentState {
-        tables: crate::test_support::pool_tables(p),
-        parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
-    });
+    let mut c = Config::new(
+        crate::PersistentState {
+            tables: crate::test_support::pool_tables(p),
+            parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
+        },
+        crate::test_support::StaticBucketDirectory::empty(),
+    );
     (c.limits.max_object_bytes, c.limits.max_spool_bytes) = (20 << 20, 50 << 20);
     c
 }

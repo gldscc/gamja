@@ -6120,3 +6120,173 @@ fn wave16b_table_cdc_split_autorag_guards() {
         0
     );
 }
+
+const WAVE16C_FORBIDDEN_VOLUME_JOURNAL_IDENTS: &[&str] = &[
+    "create_segmented",
+    "open_settled",
+    "prepare_instance_path",
+    "create_directory",
+    "open_journal_file",
+    "attach_journal_io_file",
+    "fs_ops",
+];
+
+const WAVE16C_FORBIDDEN_VOLUME_WAL_IDENTS: &[&str] =
+    &["resolve_wal_path", "wal_enabled", "is_wal_enabled"];
+
+fn scan_wave16c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with("crates/volume/src/") {
+            if code.contains(".overlay.wal") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden external `.overlay.wal` sidecar reference (use embedded Region-2 `RingLane::OverlayWal`)"
+                ));
+            }
+            for &forbidden in WAVE16C_FORBIDDEN_VOLUME_WAL_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 16C OverlayWal sidecar/toggle symbol `{forbidden}`"
+                    ));
+                }
+            }
+            for &forbidden in WAVE16C_FORBIDDEN_VOLUME_JOURNAL_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 16C external journal fs_ops symbol `{forbidden}` (use embedded Region-2 `Shard::create_embedded*`/`open_embedded`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with("crates/nfs/src/") {
+            if code.contains("recovery-values/") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden monolithic NFS `recovery-values/` overflow blob key (use per-client `client/<id_hex>` rows)"
+                ));
+            }
+            if rel == "crates/nfs/src/state/persistence.rs" {
+                if idents.contains(&"RefCell") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden pod-local non-`Sync` `RefCell` revision cache in NFS `Persistence` (use stateless reload+CAS retry)"
+                    ));
+                }
+                if code.contains("\"recovery\"") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden monolithic `\"recovery\"` row key in NFS `Persistence` (use `meta/epoch` + `client/<id_hex>`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with("crates/s3/src/") {
+            if compact.contains("bucket_directory:Option<") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden optional `bucket_directory: Option<...>` in `crates/s3` (`Directory` port is mandatory)"
+                ));
+            }
+            if rel == "crates/s3/src/server/config.rs" && compact.contains("pubbuckets:") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden static `S3SecurityConfig::buckets` map (use mandatory `bucket_directory: Arc<dyn Directory>`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave16c_wal_journal_nfs_s3_guards() {
+    let root = workspace_root();
+    assert!(
+        !root.join("crates/volume/src/journal/fs_ops.rs").exists(),
+        "crates/volume/src/journal/fs_ops.rs must remain physically deleted"
+    );
+    let persistence_src = model::fs::read_text(
+        &root.join("crates/nfs/src/state/persistence.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("read crates/nfs/src/state/persistence.rs");
+    assert!(
+        persistence_src.contains("verify_blake3_frame")
+            && persistence_src.contains("Magic::NfsStatePersistence"),
+        "crates/nfs/src/state/persistence.rs must enforce strict Magic::NfsStatePersistence framing"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave16c_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 16C Embedded WAL/Journal & NFS/S3 SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: catches synthetic regressions in prod lines and ignores comments/tests.
+    let bad_volume = r#"
+        // .overlay.wal resolve_wal_path create_segmented fs_ops ignored in comments
+        mod fs_ops;
+        fn bad() {
+            let _ = ".overlay.wal";
+            let _ = resolve_wal_path();
+            let _ = create_segmented();
+            let _ = open_journal_file();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok() { let _ = create_segmented(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/volume/src/journal/bad.rs", bad_volume).len(),
+        5
+    );
+
+    let bad_nfs = r#"
+        // recovery-values/ RefCell "recovery" ignored in comments
+        struct Persistence { rev: RefCell<Option<u64>> }
+        fn bad() {
+            let _ = "recovery-values/abc";
+            let _ = "recovery";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok() { let _ = "recovery-values/abc"; }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/nfs/src/state/persistence.rs", bad_nfs).len(),
+        3
+    );
+
+    let bad_s3 = r#"
+        // bucket_directory: Option<Arc<dyn Directory>> pub buckets: ignored in comments
+        pub struct S3SecurityConfig {
+            pub buckets: BTreeMap<String, DatasetId>,
+            pub bucket_directory: Option<Arc<dyn Directory>>,
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/s3/src/server/config.rs", bad_s3).len(),
+        2
+    );
+}

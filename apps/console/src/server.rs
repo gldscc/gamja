@@ -264,10 +264,13 @@ fn build_uploads(
     config: &ConsoleConfig,
     backends: &StorageBackends,
 ) -> Result<(s3::Gateway, Arc<RemoteUploads>)> {
-    let mut upload_cfg = s3::Config::new(s3::PersistentState {
-        tables: backends.tables.clone(),
-        parts: Arc::clone(&backends.web_parts),
-    });
+    let mut upload_cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: backends.tables.clone(),
+            parts: Arc::clone(&backends.web_parts),
+        },
+        Arc::clone(&backends.catalog) as Arc<dyn contracts::containers::Directory>,
+    );
     upload_cfg.limits.max_object_bytes = config.max_upload_bytes;
     upload_cfg.limits.max_spool_bytes = config.max_pending_upload_bytes;
     upload_cfg.multipart.max_multipart_uploads = config.max_upload_sessions;

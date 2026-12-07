@@ -55,20 +55,20 @@ fn approve_one(
 }
 
 fn open_pair(
-    paths: &[std::path::PathBuf; 2],
     store: &Arc<Store>,
     create: bool,
     f: impl FnMut(Payload<'_>, &crate::journal::Record, Decision<'_>) -> Result<()>,
 ) -> Result<ApprovalJournal> {
+    let container = store.block_container();
     let shards = if create {
         [
-            Shard::create_segmented(&paths[0], store.clone(), 0)?,
-            Shard::create_segmented(&paths[1], store.clone(), 1)?,
+            Shard::create_embedded(container, store.clone(), 0)?,
+            Shard::create_embedded(container, store.clone(), 1)?,
         ]
     } else {
         [
-            Shard::open(&paths[0], store.clone(), 0)?,
-            Shard::open(&paths[1], store.clone(), 1)?,
+            Shard::open_embedded(container, store.clone(), 0, true)?,
+            Shard::open_embedded(container, store.clone(), 1, true)?,
         ]
     };
     ApprovalJournal::recover(shards, f)
@@ -206,9 +206,8 @@ fn schedule_ordering_cancellation_fairness_ownership_and_batch_picking() -> Resu
 fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result<()> {
     {
         let dir = tempfile::tempdir()?;
-        let paths = [dir.path().join("a"), dir.path().join("b")];
         let store = create_pool(dir.path());
-        let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
         let checkpoint_writer = store.begin_write()?;
         thread::scope(|scope| -> Result<()> {
             let ((staged, ready), (resume, released)) = (mpsc::channel(), mpsc::channel());
@@ -238,15 +237,13 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
         checkpoint_writer.abort()?;
         drop((journal, store));
 
-        let payload = paths[0].join("payload-0000000000000000");
-        assert!(payload.metadata()?.len() > crate::PAGE_BYTES as u64);
         let store = reopen_pool(dir.path());
         let mut first_orders = Vec::new();
-        let journal = open_pair(&paths, &store, false, |lane, _, d| {
+        let journal = open_pair(&store, false, |lane, _, d| {
             first_orders.push((lane.lane(), d.order));
             Ok(())
         })?;
-        assert!(first_orders == [(1, 1)] && payload.metadata()?.len() == crate::PAGE_BYTES as u64);
+        assert_eq!(first_orders, [(1, 1)]);
         assert_eq!(
             journal
                 .checkpoint(
@@ -265,7 +262,7 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
 
         let store = reopen_pool(dir.path());
         let mut recovered = Vec::new();
-        let journal = open_pair(&paths, &store, false, |lane, rec, d| {
+        let journal = open_pair(&store, false, |lane, rec, d| {
             recovered.push((lane.lane(), rec.sequence(), d.order, d.epoch));
             Ok(())
         })?;
@@ -279,9 +276,8 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
 
     {
         let dir = tempfile::tempdir()?;
-        let paths = [dir.path().join("a"), dir.path().join("b")];
         let store = create_pool(dir.path());
-        let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+        let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
         thread::scope(|scope| -> Result<()> {
             let ((started, projecting), (resume, released)) = (mpsc::channel(), mpsc::channel());
             let jref = &journal;
@@ -337,7 +333,7 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
             Some(b"b".as_slice())
         );
         let mut replayed = Vec::new();
-        open_pair(&paths, &store, false, |lane, _, d| {
+        open_pair(&store, false, |lane, _, d| {
             replayed.push((lane.lane(), d.order, d.mutation[0]));
             Ok(())
         })?;
@@ -348,9 +344,8 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
         let key = |lane| [b'k', lane as u8];
         let run = |fault: Option<FaultInjection>| -> Result<usize> {
             let dir = tempfile::tempdir()?;
-            let paths = [dir.path().join("a"), dir.path().join("b")];
             let store = create_pool(dir.path());
-            let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+            let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
             approve_one(&journal, 1, &mut edit(1), b"a", |_, _| {
                 approve_one(&journal, 1, &mut edit(2), b"b", |_, _| Ok(()))?;
                 Ok(())
@@ -374,7 +369,7 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
 
             let store = reopen_pool(dir.path());
             let mut replayed = Vec::new();
-            open_pair(&paths, &store, false, |lane, _, d| {
+            open_pair(&store, false, |lane, _, d| {
                 replayed.push((lane.lane(), d.order));
                 Ok(())
             })?;
@@ -402,8 +397,7 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
 
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
-    let paths = [dir.path().join("a"), dir.path().join("b")];
-    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     let mut decision = edit(0);
     for seq in 1..=SLOTS {
         let (lane, rec) = approve_one(&journal, 1, &mut decision, b"a", |_, _| Ok(()))?;
@@ -439,12 +433,7 @@ fn approval_journal_recovery_checkpoint_faults_and_lane_availability() -> Result
 fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_operation_id()
 -> Result<()> {
     let dir_primary = tempfile::tempdir()?;
-    let ppaths = [
-        dir_primary.path().join("lane-a"),
-        dir_primary.path().join("lane-b"),
-    ];
     let primary_exec = Executor::<[Access<Resource>; 1], u8, 4>::new(open_pair(
-        &ppaths,
         &create_pool(dir_primary.path()),
         true,
         |_, _, _| unreachable!(),
@@ -511,12 +500,7 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
     let (origin_incarnation, origin_sequence) = captured_origin.expect("GJA2 carries origin");
     let dir_follower = tempfile::tempdir()?;
     let follower_store = create_pool(dir_follower.path());
-    let fpaths = [
-        dir_follower.path().join("lane-a"),
-        dir_follower.path().join("lane-b"),
-    ];
     let follower_exec = Executor::<[Access<Resource>; 1], u8, 4>::new(open_pair(
-        &fpaths,
         &follower_store,
         true,
         |_, _, _| unreachable!(),
@@ -552,7 +536,6 @@ fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_oper
     follower_exec.checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
     drop((follower_exec, follower_store));
     let reopened = open_pair(
-        &fpaths,
         &reopen_pool(dir_follower.path()),
         false,
         |_, _, _| unreachable!(),
@@ -623,9 +606,8 @@ fn log_terms(journal: &ApprovalJournal) -> Result<Vec<(u64, u64, Vec<u8>)>> {
 #[test]
 fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     // One publication batch holding orders 1..=3, all written in deposed term 1.
     journal.append_replicated(&[
         replicated(1, 1, b"a"),
@@ -656,7 +638,7 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
     // Crash: the trimmed batch head (order 1) must not be discarded as a torn tail.
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.last_term()), (3, 2));
     assert_eq!(log_terms(&journal)?, expected);
     // Recovery projects nothing above the checkpoint: commitment is re-learned from the leader.
@@ -669,9 +651,8 @@ fn replicated_log_divergent_suffix_truncates_mid_batch_and_survives_reopen() -> 
 #[test]
 fn replicated_log_checkpoint_never_crosses_committed_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     journal.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"b")])?;
     let mut checkpointed = Vec::new();
     // Nothing committed: checkpoint has nothing to cut.
@@ -698,7 +679,7 @@ fn replicated_log_checkpoint_never_crosses_committed_order() -> Result<()> {
     assert_eq!(journal.last_order(), 1);
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.projected_order()), (1, 1));
     assert!(log_terms(&journal)?.is_empty());
     Ok(())
@@ -709,9 +690,8 @@ fn replicated_log_checkpoint_never_crosses_committed_order() -> Result<()> {
 #[test]
 fn replicated_log_interrupted_truncation_settles_on_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     journal.append_replicated(&[
         replicated(1, 1, b"a"),
         replicated(2, 1, b"stale-b"),
@@ -720,13 +700,13 @@ fn replicated_log_interrupted_truncation_settles_on_reopen() -> Result<()> {
     journal.lanes[0].trim_after_crash_before_clear(1)?;
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
     assert_eq!(log_terms(&journal)?, vec![(1, 1, b"a".to_vec())]);
     journal.append_replicated(&[replicated(2, 2, b"b")])?;
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!(
         log_terms(&journal)?,
         vec![(1, 1, b"a".to_vec()), (2, 2, b"b".to_vec())]
@@ -791,9 +771,8 @@ fn approve_replicated(
 #[test]
 fn leadership_barrier_commits_earlier_term_tail_only_after_current_term_quorum() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let exec = ReplExec::new(open_pair(&paths, &store, true, |_, _, _| unreachable!())?)?;
+    let exec = ReplExec::new(open_pair(&store, true, |_, _, _| unreachable!())?)?;
     exec.append_replicated(&[replicated(1, 1, b"a"), replicated(2, 1, b"b")])?;
     assert_eq!(exec.append_barrier(2)?, 3);
     assert!(matches!(exec.append_barrier(1), Err(Error::Conflict(_))));
@@ -851,7 +830,7 @@ fn leadership_barrier_commits_earlier_term_tail_only_after_current_term_quorum()
     assert_eq!((cut.count(), checkpointed), (4, vec![1, 2, 4]));
     drop((exec, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!(
         (
             journal.last_order(),
@@ -868,9 +847,8 @@ fn leadership_barrier_commits_earlier_term_tail_only_after_current_term_quorum()
 #[test]
 fn leadership_barrier_tail_stays_uncommitted_when_quorum_fails() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let exec = ReplExec::new(open_pair(&paths, &store, true, |_, _, _| unreachable!())?)?;
+    let exec = ReplExec::new(open_pair(&store, true, |_, _, _| unreachable!())?)?;
     exec.append_replicated(&[replicated(1, 1, b"a")])?;
     exec.append_barrier(2)?;
     let (mut tail, mut batch) = (Vec::new(), Vec::new());
@@ -890,7 +868,7 @@ fn leadership_barrier_tail_stays_uncommitted_when_quorum_fails() -> Result<()> {
     );
     drop((exec, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.projected_order()), (3, 0));
     journal.truncate_after(1)?;
     assert_eq!((journal.last_order(), journal.last_term()), (1, 1));
@@ -902,15 +880,14 @@ fn leadership_barrier_tail_stays_uncommitted_when_quorum_fails() -> Result<()> {
 #[test]
 fn leadership_barrier_restart_recovers_the_committed_floor() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let paths = [dir.path().join("lane-a"), dir.path().join("lane-b")];
     let store = create_pool(dir.path());
-    let journal = open_pair(&paths, &store, true, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, true, |_, _, _| unreachable!())?;
     journal.append_replicated(&[replicated(1, 1, b"a")])?;
     assert_eq!(journal.append_barrier(2)?, 2);
     // Crash before quorum on the barrier.
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!(
         (
             journal.last_order(),
@@ -930,14 +907,14 @@ fn leadership_barrier_restart_recovers_the_committed_floor() -> Result<()> {
     // Crash after quorum but before any checkpoint: commitment is re-learned, nothing is lost.
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!((journal.last_order(), journal.projected_order()), (2, 0));
     journal.project_through(2, |_, _, _| Ok(()))?;
     let cut = journal.checkpoint(16, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
     assert_eq!(cut.count(), 2);
     drop((journal, store));
     let store = reopen_pool(dir.path());
-    let journal = open_pair(&paths, &store, false, |_, _, _| unreachable!())?;
+    let journal = open_pair(&store, false, |_, _, _| unreachable!())?;
     assert_eq!(
         (
             journal.last_order(),

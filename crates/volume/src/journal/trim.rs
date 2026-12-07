@@ -9,8 +9,7 @@
 use super::{
     Shard,
     format::{Cursor, Removal},
-    fs_ops::offsets,
-    proof,
+    offsets, proof,
 };
 use crate::{Error, Result};
 use std::time::Duration;

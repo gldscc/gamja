@@ -6,7 +6,7 @@ use super::{
     MAX_BATCH_OPS,
     ops::{BatchResults, DirectOp, validate_batch_ops},
 };
-use crate::{Error, Result};
+use crate::Result;
 #[cfg(unix)]
 use std::os::unix::{fs::FileExt, io::AsRawFd};
 use std::{
@@ -42,30 +42,6 @@ pub(super) fn open_device_file(path: &Path, open_flags: super::DirectOpenFlags) 
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     Ok(options.open(path)?)
-}
-
-pub(super) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
-    if directory.restricts_members() {
-        use rustix::fs::{Mode, OFlags, openat};
-        let name = path
-            .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal member".into()))?;
-        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        if create {
-            flags |= OFlags::CREATE | OFlags::EXCL;
-        }
-        let file = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
-            .map_err(io::Error::from)?;
-        return IoFile::from_directory(File::from(file), directory);
-    }
-    IoFile::from_directory(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .open(path)?,
-        directory,
-    )
 }
 
 fn errno_code(error: &io::Error) -> i32 {

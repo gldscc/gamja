@@ -236,7 +236,10 @@ mod tests {
     async fn state_encapsulates_closing_locks_and_cleanup_cursors() {
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let cfg = Config::new(persistent);
+        let cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::empty(),
+        );
         let gw = Gateway::build(storage, cfg, true).unwrap();
 
         assert!(!gw.state.is_closing());

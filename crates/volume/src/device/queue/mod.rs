@@ -87,31 +87,6 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn attach_journal_io_file(&self, file: &mut IoFile) -> Result<()> {
-        if let Some(expected) = self.inner.journal.approved_backings.get() {
-            if !file.metadata()?.is_dir()
-                || !file
-                    .stable_backing_id()
-                    .is_some_and(|id| expected.contains(&id))
-            {
-                return Err(Error::Conflict(
-                    "journal directory is outside the approved Store backing devices".into(),
-                ));
-            }
-            file.restrict_members();
-        }
-        let limits = self
-            .inner
-            .group
-            .lock()
-            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
-            .io_limits();
-        if let Some(limits) = limits {
-            file.enable_queue(limits)?;
-        }
-        Ok(())
-    }
-
     pub fn device_io_stats(&self) -> Result<Vec<DeviceIoStats>> {
         let mut stats = self
             .inner

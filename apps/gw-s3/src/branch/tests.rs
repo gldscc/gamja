@@ -448,15 +448,56 @@ impl s3::CredentialProvider for BranchTestProvider {
     }
 }
 
+struct DemoBucketDir;
+
+impl contracts::containers::Directory for DemoBucketDir {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> model::Result<Vec<contracts::containers::Container>> {
+        if kind != contracts::containers::Kind::Bucket {
+            return Ok(Vec::new());
+        }
+        Ok(vec![contracts::containers::Container {
+            kind: contracts::containers::Kind::Bucket,
+            id: "demo".to_owned(),
+            name: "demo".to_owned(),
+            dataset: 1,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        }])
+    }
+    fn create(
+        &self,
+        _: contracts::containers::Create,
+    ) -> model::Result<contracts::containers::Container> {
+        Err(model::Error::InvalidArgument("static test dir".into()))
+    }
+    fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> model::Result<()> {
+        Err(model::Error::InvalidArgument("static test dir".into()))
+    }
+    fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+    fn bucket(&self, name: &str) -> model::Result<DatasetId> {
+        (name == "demo")
+            .then_some(DatasetId(1))
+            .ok_or(model::Error::NotFound)
+    }
+}
+
 #[tokio::test]
 async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac() {
     let raw = Arc::new(TestObjects::default());
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw.clone()));
-    let mut cfg = s3::Config::new(s3::PersistentState {
-        tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
-        parts: Arc::new(TestObjects::default()),
-    });
-    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    let mut cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
+            parts: Arc::new(TestObjects::default()),
+        },
+        Arc::new(DemoBucketDir),
+    );
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     let gw = s3::Gateway::new(objects, cfg).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -622,8 +663,10 @@ fn build_gateway_for_branch_mpu(
     parts: Arc<TestObjects>,
 ) -> s3::Gateway {
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
-    let mut cfg = s3::Config::new(s3::PersistentState { tables, parts });
-    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    let mut cfg = s3::Config::new(
+        s3::PersistentState { tables, parts },
+        Arc::new(DemoBucketDir),
+    );
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     s3::Gateway::new(objects, cfg).unwrap()
 }

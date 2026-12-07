@@ -782,8 +782,10 @@ mod tests {
             tables: mem_tables(),
             parts,
         };
-        let mut cfg = Config::new(persistent);
-        cfg.security.buckets.insert("bucket".into(), DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(AllowAllTestProvider::arc("key", "secret"));
         Gateway::build(storage, cfg, false).unwrap()
     }

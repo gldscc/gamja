@@ -393,8 +393,52 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let parts = Arc::new(BenchMemObjects::default());
     let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
 
-    let mut cfg = s3::Config::new(s3::PersistentState { tables, parts });
-    cfg.security.buckets.insert(BUCKET.into(), DATASET);
+    struct BenchBucketDirectory;
+    impl contracts::containers::Directory for BenchBucketDirectory {
+        fn containers(
+            &self,
+            kind: contracts::containers::Kind,
+        ) -> model::Result<Vec<contracts::containers::Container>> {
+            if kind != contracts::containers::Kind::Bucket {
+                return Ok(Vec::new());
+            }
+            Ok(vec![contracts::containers::Container {
+                kind: contracts::containers::Kind::Bucket,
+                id: BUCKET.to_owned(),
+                name: BUCKET.to_owned(),
+                dataset: DATASET.0,
+                revision: 1,
+                slot: 0,
+                read_only: false,
+            }])
+        }
+        fn create(
+            &self,
+            _: contracts::containers::Create,
+        ) -> model::Result<contracts::containers::Container> {
+            Err(model::Error::InvalidArgument(
+                "bench static directory".into(),
+            ))
+        }
+        fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> model::Result<()> {
+            Err(model::Error::InvalidArgument(
+                "bench static directory".into(),
+            ))
+        }
+        fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+        fn bucket(&self, name: &str) -> model::Result<DatasetId> {
+            (name == BUCKET)
+                .then_some(DATASET)
+                .ok_or(model::Error::NotFound)
+        }
+    }
+
+    let mut cfg = s3::Config::new(
+        s3::PersistentState { tables, parts },
+        Arc::new(BenchBucketDirectory),
+    );
     cfg.security.credential_provider = Some(Arc::new(BenchAllowAllProvider));
     cfg.limits.storage_workers = 16;
     cfg.limits.read_workers = 16;
