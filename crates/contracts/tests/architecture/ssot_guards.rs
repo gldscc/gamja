@@ -3272,3 +3272,135 @@ fn wave7f_track1_guard_detector_catches_violations_and_ignores_comments() {
     let hits = scan_wave7f_track1_forbidden_tokens("crates/auth/src/lib.rs", sample);
     assert_eq!(hits.len(), 9, "unexpected Wave 7f Track-1 hits: {hits:?}");
 }
+
+const WAVE10B_FORBIDDEN_TOKENS: &[&str] = &[
+    "multipart_dir",
+    ".gateway.lock",
+    "reference multipart uploads",
+    "upload_work_directory",
+    "GAMJA_S3_WORK_DIR",
+    "GAMJA_CONSOLE_UPLOAD_WORK_DIR",
+    "/var/spool/gamja/s3",
+    "/var/spool/gamja/console",
+    "require_sigv4",
+    "GAMJA_TABLE_REQUIRE_SIGV4",
+    "GAMJA_SQS_REQUIRE_SIGV4",
+    "GAMJA_RDB_REQUIRE_SIGV4",
+    "allow_direct_admin",
+    "allowDirectAdmin",
+    "GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN",
+    "register_external_jwks",
+];
+
+fn scan_wave10b_rust_tokens(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        for token in WAVE10B_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 10B purged symbol/token `{token}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave10b_deploy_tokens(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE10B_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 10B purged deploy symbol/token `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave10b_gateways_spool_auth_guards() {
+    let root = workspace_root();
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    rs_paths.sort();
+    assert!(rs_paths.len() > 100);
+
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave10b_rust_tokens(&rel, &content));
+    }
+
+    let mut deploy_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    assert!(deploy_files.len() > 20);
+    for (rel, path) in &deploy_files {
+        // `deploy/helm/tests/check.py` explicitly tests that schema validation rejects purged keys.
+        if rel == "deploy/helm/tests/check.py" {
+            continue;
+        }
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave10b_deploy_tokens(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 10B gateway spool & auth hard-cut guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check detectors catch synthetic regressions and ignore Rust comments.
+    let rust_sample = r#"
+        // multipart_dir .gateway.lock require_sigv4 allow_direct_admin register_external_jwks
+        struct Bad {
+            multipart_dir: String,
+            upload_work_directory: String,
+            require_sigv4: bool,
+            allow_direct_admin: bool,
+        }
+        fn bad() {
+            let _ = (".gateway.lock", "reference multipart uploads", "GAMJA_TABLE_REQUIRE_SIGV4");
+            let _ = ("GAMJA_SQS_REQUIRE_SIGV4", "GAMJA_RDB_REQUIRE_SIGV4", "GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN");
+            let _ = ("GAMJA_S3_WORK_DIR", "GAMJA_CONSOLE_UPLOAD_WORK_DIR", "allowDirectAdmin");
+            let _ = ("/var/spool/gamja/s3", "/var/spool/gamja/console", register_external_jwks);
+        }
+    "#;
+    let rust_hits = scan_wave10b_rust_tokens("apps/gw-s3/src/lib.rs", rust_sample);
+    assert_eq!(
+        rust_hits.len(),
+        16,
+        "unexpected Wave 10B Rust hits: {rust_hits:?}"
+    );
+
+    let deploy_sample = "allowDirectAdmin: true\nwork_directory: /var/spool/gamja/s3\n";
+    let deploy_hits = scan_wave10b_deploy_tokens("deploy/helm/values.yaml", deploy_sample);
+    assert_eq!(
+        deploy_hits.len(),
+        2,
+        "unexpected Wave 10B deploy hits: {deploy_hits:?}"
+    );
+}

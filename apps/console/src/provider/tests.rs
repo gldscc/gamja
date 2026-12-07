@@ -472,7 +472,7 @@ fn parallel_telemetry_fanout_completes_within_single_timeout_and_degrades_slow_a
     let pool = AgentPool::new(endpoints, pool_cfg)?;
     let direct_peers = DirectPeerPool::new_mtls(&pki.ca_pem, &pki.console_cert, &pki.console_key)?;
     let telemetry_timeout = Duration::from_millis(400);
-    let provider = ClusterProvider::new(pool, Some(controller), false)
+    let provider = ClusterProvider::new(pool, Some(controller))
         .with_telemetry_peers(direct_peers)
         .with_telemetry_timeout(telemetry_timeout);
 
@@ -580,7 +580,7 @@ fn telemetry_client_pool_reuses_connections_and_rotates_on_mtls_reload() -> Resu
     assert_eq!(direct_peers.generation(), 1);
 
     let provider =
-        ClusterProvider::new(pool.clone(), None, false).with_telemetry_peers(direct_peers.clone());
+        ClusterProvider::new(pool.clone(), None).with_telemetry_peers(direct_peers.clone());
     let c1 = provider
         .telemetry_resolver
         .agent_client_for("node-a", Some(addr_a))
@@ -692,7 +692,7 @@ fn single_flight_cluster_view_cache_coalesces_concurrent_callers_and_respects_tt
 
     // Use a 250ms TTL so we can verify both hot hits and expiry cleanly without a long test sleep.
     let provider = Arc::new(
-        ClusterProvider::new(pool, Some(controller), false)
+        ClusterProvider::new(pool, Some(controller))
             .with_telemetry_peers(direct_peers)
             .with_cluster_view_ttl_ms(250),
     );

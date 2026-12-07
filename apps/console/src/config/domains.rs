@@ -3,10 +3,9 @@
 use super::types::{
     default_history_samples, default_interval_secs, default_max_pending_upload_bytes,
     default_max_upload_bytes, default_max_upload_sessions, default_nfs_host, default_nfs_port,
-    default_upload_ttl_secs, default_upload_work_dir,
+    default_upload_ttl_secs,
 };
 use model::{Error, Result};
-use std::path::PathBuf;
 
 /// Advertised protocol gateway endpoints and optional Autopilot proxy coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,10 +47,9 @@ impl ConsoleEndpointsConfig {
     }
 }
 
-/// Resumable console upload spool path, byte caps, concurrency, and TTL bounds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Resumable console upload byte caps, concurrency, and TTL bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleUploadLimits {
-    pub upload_work_directory: PathBuf,
     pub max_upload_bytes: u64,
     pub max_pending_upload_bytes: u64,
     pub max_upload_sessions: usize,
@@ -61,7 +59,6 @@ pub struct ConsoleUploadLimits {
 impl Default for ConsoleUploadLimits {
     fn default() -> Self {
         Self {
-            upload_work_directory: default_upload_work_dir(),
             max_upload_bytes: default_max_upload_bytes(),
             max_pending_upload_bytes: default_max_pending_upload_bytes(),
             max_upload_sessions: default_max_upload_sessions(),
@@ -81,12 +78,11 @@ impl ConsoleUploadLimits {
     }
 }
 
-/// Telemetry polling cadence, ring history depth, and direct-admin toggle for `gamja-console`.
+/// Telemetry polling cadence and ring history depth for `gamja-console`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsoleTelemetryConfig {
     pub interval_seconds: u64,
     pub history_samples: usize,
-    pub allow_direct_admin: bool,
 }
 
 impl Default for ConsoleTelemetryConfig {
@@ -94,7 +90,6 @@ impl Default for ConsoleTelemetryConfig {
         Self {
             interval_seconds: default_interval_secs(),
             history_samples: default_history_samples(),
-            allow_direct_admin: false,
         }
     }
 }

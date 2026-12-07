@@ -16,8 +16,8 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 gamja \
-    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/spool/gamja --shell /usr/sbin/nologin gamja \
-    && install -d -o 10001 -g 10001 -m 0750 /var/spool/gamja/s3 /run/gamja/pki \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /run/gamja --shell /usr/sbin/nologin gamja \
+    && install -d -o 10001 -g 10001 -m 0750 /run/gamja/pki \
     && install -d -m 0755 /etc/gamja
 ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072
 COPY --from=build /out/gamja-gw-s3 /usr/local/bin/gamja-gw-s3

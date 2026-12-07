@@ -393,7 +393,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let parts = Arc::new(BenchMemObjects::default());
     let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
 
-    let mut cfg = s3::Config::new(dir.join("spool"), s3::PersistentState { tables, parts });
+    let mut cfg = s3::Config::new(s3::PersistentState { tables, parts });
     cfg.security.buckets.insert(BUCKET.into(), DATASET);
     cfg.security.credential_provider = Some(Arc::new(BenchAllowAllProvider));
     cfg.limits.storage_workers = 16;

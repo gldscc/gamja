@@ -1,6 +1,6 @@
 //! S3 gateway configuration, validation, and multipart workspace initialization.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use contracts::{ObjectService, table::PlatformTableClient};
 use model::{DatasetId, Error, Result};
@@ -32,17 +32,14 @@ pub struct S3SecurityConfig {
 
 #[derive(Clone)]
 pub struct S3MultipartConfig {
-    /// Gateway lock directory and bounded spill fallback for unreserved or large request bodies.
-    pub multipart_dir: PathBuf,
     pub persistent_state: PersistentState,
     pub max_multipart_uploads: usize,
     pub multipart_ttl: Duration,
 }
 
 impl S3MultipartConfig {
-    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
+    pub fn new(persistent_state: PersistentState) -> Self {
         Self {
-            multipart_dir,
             persistent_state,
             max_multipart_uploads: 1024,
             multipart_ttl: Duration::from_secs(86400),
@@ -102,10 +99,10 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
+    pub fn new(persistent_state: PersistentState) -> Self {
         Self {
             security: S3SecurityConfig::default(),
-            multipart: S3MultipartConfig::new(multipart_dir, persistent_state),
+            multipart: S3MultipartConfig::new(persistent_state),
             limits: S3LimitsConfig::default(),
             admission: S3AdmissionConfig::default(),
         }
@@ -161,36 +158,9 @@ fn validate_buckets(config: &Config) -> Result<()> {
 
 pub(super) fn prepare_workspace(
     config: &Config,
-) -> Result<(std::fs::File, Arc<Quota>, crate::multipart::S3Tables)> {
+) -> Result<(Arc<Quota>, crate::multipart::S3Tables)> {
     let mp = &config.multipart;
-    std::fs::create_dir_all(mp.multipart_dir.join("temporary"))?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(mp.multipart_dir.join(".gateway.lock"))?;
-    lock.try_lock()
-        .map_err(|_| Error::Conflict("S3 workspace is already in use".into()))?;
-    if mp.multipart_dir.join("uploads").exists()
-        && std::fs::read_dir(mp.multipart_dir.join("uploads"))?
-            .next()
-            .is_some()
-    {
-        return Err(Error::Conflict(
-            "reference multipart uploads require explicit migration before native mode"
-                .to_owned()
-                .into(),
-        ));
-    }
-    // The workspace belongs to this gateway. Incomplete transient spill files are never objects.
-    for entry in std::fs::read_dir(mp.multipart_dir.join("temporary"))? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
     let (tables, used) = crate::multipart::initialize(&mp.persistent_state)?;
     let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
-    Ok((lock, quota, tables))
+    Ok((quota, tables))
 }

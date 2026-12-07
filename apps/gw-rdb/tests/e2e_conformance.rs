@@ -448,8 +448,9 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let authority = stack.authority();
 
     let resource_arn = "arn:aws:rds:us-east-1:root:cluster:default";
+    let secret_arn = "arn:aws:secretsmanager:us-east-1:root:secret:db-creds";
     let allow_data_policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-data:*","Resource":"{resource_arn}"}}]}}"#
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-data:*","Resource":"{resource_arn}"}},{{"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":"{secret_arn}"}}]}}"#
     );
     let (akia, akia_sk) = mint_akia_key(&authority, "rds-data-akia", &allow_data_policy).await;
     let (asia, asia_sk, asia_tok) =
@@ -462,7 +463,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
-            "secretArn": "arn:aws:secretsmanager:us-east-1:root:secret:db-creds",
+            "secretArn": secret_arn,
             "database": "postgres",
             "sql": "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL)"
         }),
@@ -479,6 +480,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/BeginTransaction",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres"
         }),
         &asia,
@@ -495,6 +497,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "transactionId": tx_id,
             "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
@@ -517,6 +520,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/BatchExecute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "transactionId": tx_id,
             "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
@@ -546,6 +550,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/CommitTransaction",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "transactionId": tx_id
         }),
         &asia,
@@ -562,6 +567,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "includeResultMetadata": true,
             "sql": "SELECT id, owner, balance FROM accounts WHERE balance >= :min_bal ORDER BY id ASC",
@@ -584,6 +590,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "formatRecordsAs": "JSON",
             "sql": "SELECT id, owner, balance FROM accounts ORDER BY id ASC"
@@ -604,7 +611,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let (st, _, rb_begin) = send_rds_data_request(
         data_addr,
         "/BeginTransaction",
-        &json!({"resourceArn": resource_arn, "database": "postgres"}),
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "postgres"}),
         &akia,
         &akia_sk,
         None,
@@ -617,6 +624,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "transactionId": rb_tx,
             "sql": "INSERT INTO accounts (id, owner, balance) VALUES (99, 'ghost', 0)"
@@ -630,7 +638,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let (st, _, rb_done) = send_rds_data_request(
         data_addr,
         "/RollbackTransaction",
-        &json!({"resourceArn": resource_arn, "transactionId": rb_tx}),
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tx}),
         &akia,
         &akia_sk,
         None,
@@ -644,6 +652,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "formatRecordsAs": "JSON",
             "sql": "SELECT id FROM accounts WHERE id = 99"
@@ -664,6 +673,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
+            "secretArn": secret_arn,
             "database": "postgres",
             "sql": "SELECT 1"
         }),
@@ -675,6 +685,170 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(st, 403);
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
+    // 6. Missing or invalid secretArn fails closed with HTTP 400 BadRequestException.
+    for (path, payload) in [
+        (
+            "/Execute",
+            json!({"resourceArn": resource_arn, "database": "postgres", "sql": "SELECT 1"}),
+        ),
+        (
+            "/Execute",
+            json!({"resourceArn": resource_arn, "secretArn": "arn:aws:s3:::not-a-secret", "database": "postgres", "sql": "SELECT 1"}),
+        ),
+        (
+            "/BatchExecute",
+            json!({"resourceArn": resource_arn, "database": "postgres", "sql": "SELECT 1", "parameterSets": []}),
+        ),
+        (
+            "/BeginTransaction",
+            json!({"resourceArn": resource_arn, "database": "postgres"}),
+        ),
+    ] {
+        let (st, err_type, _) =
+            send_rds_data_request(data_addr, path, &payload, &akia, &akia_sk, None).await;
+        assert_eq!(st, 400, "expected 400 for {path} with {payload}");
+        assert_eq!(err_type.as_deref(), Some("BadRequestException"));
+    }
+
+    // 7. Caller with rds-data:* ONLY (no secretsmanager:GetSecretValue on secretArn) fails closed with 403.
+    let no_secret_policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-data:*","Resource":"{resource_arn}"}}]}}"#
+    );
+    let (no_sec_ak, no_sec_sk) =
+        mint_akia_key(&authority, "rds-data-no-secret", &no_secret_policy).await;
+    let (st, err_type, _) = send_rds_data_request(
+        data_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": secret_arn,
+            "database": "postgres",
+            "sql": "SELECT 1"
+        }),
+        &no_sec_ak,
+        &no_sec_sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
+
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let good_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-creds";
+    let bad_pw_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-bad-pw";
+
+    // Minimal mock Secrets Manager HTTP/1.1 responder (`X-Amz-Target: secretsmanager.GetSecretValue`).
+    let sm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = sm_listener.local_addr().unwrap();
+    let sm_good_arn = good_secret_arn.to_owned();
+    let sm_bad_arn = bad_pw_secret_arn.to_owned();
+    let sm_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = streaming::net::accept_resilient(&sm_listener).await;
+            let g_arn = sm_good_arn.clone();
+            let b_arn = sm_bad_arn.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                let body = req_txt.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let sid = parsed["SecretId"].as_str().unwrap_or("");
+                let (status, resp_body) = if sid == g_arn {
+                    let inner = json!({"username": "app_secret_user", "password": "Secret-Role-Password-123!"})
+                        .to_string();
+                    (
+                        "200 OK",
+                        json!({"ARN": g_arn, "SecretString": inner}).to_string(),
+                    )
+                } else if sid == b_arn {
+                    let inner =
+                        json!({"username": "app_secret_user", "password": "wrong-password"})
+                            .to_string();
+                    (
+                        "200 OK",
+                        json!({"ARN": b_arn, "SecretString": inner}).to_string(),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        json!({"message": "secret not found"}).to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let stack = LiveRdbStack::start_with_id_vault(Some(format!("http://{sm_addr}"))).await;
+    let pg_addr = stack.gw.pg_addr();
+    let data_addr = stack.gw.data_api_addr();
+    let authority = stack.authority();
+
+    // Create DB role `app_secret_user` with SCRAM-SHA-256 password via postgres superuser.
+    let mut su = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+        .await
+        .unwrap();
+    let r = su
+        .simple_query("CREATE ROLE app_secret_user LOGIN PASSWORD 'Secret-Role-Password-123!'")
+        .await;
+    assert!(r.error_sqlstate.is_none(), "{r:?}");
+
+    let resource_arn = "arn:aws:rds:us-east-1:root:cluster:default";
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"rds-data:*","Resource":"{resource_arn}"}},{{"Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":["{good_secret_arn}","{bad_pw_secret_arn}"]}}]}}"#
+    );
+    let (ak, sk) = mint_akia_key(&authority, "rds-data-secret-resolver", &policy).await;
+    stack.sync_gw_authz();
+
+    // 1. Valid secret resolves DB credentials and binds RdbSessionContext.user = "app_secret_user".
+    let (st, _, resp) = send_rds_data_request(
+        data_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": good_secret_arn,
+            "database": "postgres",
+            "sql": "SELECT current_user"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "resp={resp}");
+    assert_eq!(resp["records"][0][0]["stringValue"], "app_secret_user");
+
+    // 2. Wrong password in secret fails closed with 403 AccessDeniedException.
+    let (st, err_type, _) = send_rds_data_request(
+        data_addr,
+        "/Execute",
+        &json!({
+            "resourceArn": resource_arn,
+            "secretArn": bad_pw_secret_arn,
+            "database": "postgres",
+            "sql": "SELECT current_user"
+        }),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
+
+    sm_task.abort();
     stack.shutdown().await;
 }
 

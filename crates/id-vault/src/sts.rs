@@ -7,86 +7,32 @@ use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
     idp::{jwks::AwsTagsClaim, oauth::OidcIdp},
-    sts_xml::{JwksDoc, jwk_to_decoding_key, new_request_id, parse_sts_tags, req_param},
+    sts_xml::{new_request_id, parse_sts_tags, req_param},
 };
 use auth::{
     identity::{Identity, IdentityProvider},
     sts::{VerifiedWebIdentityInput, assume::AssumeRoleRequest},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::iam_actions::sts as sts_act;
-use jsonwebtoken::{Validation, decode, decode_header};
 use model::{
     Error, Result,
     encoding::xml_escape,
     time::{format_rfc3339_utc, now_secs},
 };
-use parking_lot::RwLock;
-use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use crate::sts_xml::format_sts_error_xml;
-
-#[derive(Clone, Debug, Deserialize)]
-struct ExternalJwtClaims {
-    iss: String,
-    sub: String,
-    #[serde(default)]
-    exp: Option<u64>,
-    #[serde(default)]
-    aud: AudClaim,
-    #[serde(default)]
-    email_verified: Option<bool>,
-    #[serde(default)]
-    groups: Vec<String>,
-    #[serde(rename = "https://aws.amazon.com/tags", default)]
-    aws_tags: Option<AwsTagsClaim>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(untagged)]
-enum AudClaim {
-    #[default]
-    None,
-    One(String),
-    Many(Vec<String>),
-}
-
-impl AudClaim {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::None => Vec::new(),
-            Self::One(s) => vec![s],
-            Self::Many(v) => v,
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct StsService {
     pub iam: Arc<IamBridge>,
     pub idp: Arc<OidcIdp>,
     pub audit: Arc<AuditLog>,
-    external_jwks: Arc<RwLock<BTreeMap<String, JwksDoc>>>,
 }
 
 impl StsService {
     pub fn new(iam: Arc<IamBridge>, idp: Arc<OidcIdp>, audit: Arc<AuditLog>) -> Self {
-        Self {
-            iam,
-            idp,
-            audit,
-            external_jwks: Arc::new(RwLock::new(BTreeMap::new())),
-        }
-    }
-
-    pub fn register_external_jwks(&self, issuer: &str, jwks_json: &str) -> Result<()> {
-        let doc: JwksDoc = serde_json::from_str(jwks_json)
-            .map_err(|_| Error::InvalidArgument("invalid JWKS".into()))?;
-        let norm = issuer.trim_end_matches('/');
-        self.external_jwks.write().insert(norm.to_owned(), doc);
-        self.iam.authority.register_local_issuer(norm);
-        Ok(())
+        Self { iam, idp, audit }
     }
 
     /// Dispatch a Query XML request (`application/x-www-form-urlencoded` or query params).
@@ -323,12 +269,7 @@ impl StsService {
             ));
         }
 
-        // 2. Registered static external JWKS (if configured for this issuer).
-        if let Ok(verified) = self.verify_registered_external_jwks(token) {
-            return Ok(verified);
-        }
-
-        // 3. Authority external OIDC / Kubernetes workload OIDC issuers.
+        // 2. Authority external OIDC / Kubernetes workload OIDC issuers (`_gamja.auth.*`).
         let (identity, token_exp) = self
             .iam
             .authority
@@ -344,45 +285,6 @@ impl StsService {
             token_exp,
             email_verified,
         })
-    }
-
-    fn verify_registered_external_jwks(&self, token: &str) -> Result<VerifiedTokenIdentity> {
-        let hdr = decode_header(token).map_err(|_| Error::Unauthorized)?;
-        let kid = hdr.kid.ok_or(Error::Unauthorized)?;
-        let payload_b64 = token.split('.').nth(1).ok_or(Error::Unauthorized)?;
-        let payload_bytes = URL_SAFE_NO_PAD
-            .decode(payload_b64)
-            .map_err(|_| Error::Unauthorized)?;
-        let unverified: ExternalJwtClaims =
-            serde_json::from_slice(&payload_bytes).map_err(|_| Error::Unauthorized)?;
-        let iss = unverified.iss.trim_end_matches('/').to_owned();
-        let doc = self
-            .external_jwks
-            .read()
-            .get(&iss)
-            .cloned()
-            .ok_or(Error::Unauthorized)?;
-        let jwk = doc
-            .keys
-            .iter()
-            .find(|k| k.kid.as_deref() == Some(kid.as_str()))
-            .ok_or(Error::Unauthorized)?;
-        let dec_key = jwk_to_decoding_key(jwk, hdr.alg)?;
-        let mut real_val = Validation::new(hdr.alg);
-        real_val.set_issuer(&[&unverified.iss]);
-        real_val.validate_aud = false;
-        let verified = decode::<ExternalJwtClaims>(token, &dec_key, &real_val)
-            .map_err(|_| Error::Unauthorized)?;
-        let exp = verified.claims.exp.unwrap_or_else(|| now_secs() + 43_200);
-        Ok(build_token_identity(
-            verified.claims.iss,
-            verified.claims.sub,
-            verified.claims.aud.into_vec(),
-            exp,
-            verified.claims.email_verified,
-            verified.claims.groups,
-            verified.claims.aws_tags,
-        ))
     }
 }
 

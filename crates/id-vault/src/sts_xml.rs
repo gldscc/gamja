@@ -1,30 +1,7 @@
-//! STS Query XML formatters, request param validators, and external JWK conversion.
+//! STS Query XML formatters and request parameter validators.
 
-use jsonwebtoken::{Algorithm, DecodingKey};
 use model::{Error, Result, encoding::xml_escape};
-use serde::Deserialize;
 use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct JwkEntry {
-    pub kid: Option<String>,
-    pub kty: String,
-    #[serde(default)]
-    pub crv: Option<String>,
-    #[serde(default)]
-    pub x: Option<String>,
-    #[serde(default)]
-    pub y: Option<String>,
-    #[serde(default)]
-    pub n: Option<String>,
-    #[serde(default)]
-    pub e: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct JwksDoc {
-    pub keys: Vec<JwkEntry>,
-}
 
 pub fn format_sts_error_xml(code: &str, message: &str) -> String {
     let req_id = new_request_id().unwrap_or_else(|_| "req-0".to_owned());
@@ -36,40 +13,6 @@ pub fn format_sts_error_xml(code: &str, message: &str) -> String {
         xml_escape(message),
         xml_escape(&req_id),
     )
-}
-
-pub(crate) fn jwk_to_decoding_key(jwk: &JwkEntry, alg: Algorithm) -> Result<DecodingKey> {
-    match (jwk.kty.as_str(), alg) {
-        ("RSA", Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512) => {
-            let (n, e) = (
-                jwk.n.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.e.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            DecodingKey::from_rsa_components(n, e).map_err(|_| Error::Unauthorized)
-        }
-        ("EC", Algorithm::ES256 | Algorithm::ES384) => {
-            if jwk
-                .crv
-                .as_deref()
-                .is_some_and(|c| !matches!(c, "P-256" | "P-384"))
-            {
-                return Err(Error::Unauthorized);
-            }
-            let (x, y) = (
-                jwk.x.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.y.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            DecodingKey::from_ec_components(x, y).map_err(|_| Error::Unauthorized)
-        }
-        ("OKP", Algorithm::EdDSA) => {
-            if jwk.crv.as_deref().is_some_and(|c| c != "Ed25519") {
-                return Err(Error::Unauthorized);
-            }
-            let x = jwk.x.as_deref().ok_or(Error::Unauthorized)?;
-            DecodingKey::from_ed_components(x).map_err(|_| Error::Unauthorized)
-        }
-        _ => Err(Error::Unauthorized),
-    }
 }
 
 pub(crate) fn req_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {

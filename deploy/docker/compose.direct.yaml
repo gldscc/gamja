@@ -23,7 +23,6 @@ services:
       GAMJA_JOIN_TOKEN: ""
       GAMJA_AGENT: gamja-agent:7000
       GAMJA_TLS_DIR: /etc/gamja/tls
-      GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN: "true"
     volumes:
       - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
 

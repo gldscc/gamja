@@ -3,8 +3,8 @@
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
     default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_timeout_secs, default_true, load_env,
-    loopback_addr, read_config, resolve_relative_path,
+    default_security_max_staleness_secs, default_timeout_secs, load_env, loopback_addr,
+    read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -67,8 +67,6 @@ pub struct SqsGatewayConfig {
     pub metrics_bind: Option<SocketAddr>,
     #[serde(default = "default_region")]
     pub region: String,
-    #[serde(default = "default_true")]
-    pub require_sigv4: bool,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default)]
@@ -103,7 +101,6 @@ impl Default for SqsGatewayConfig {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
             region: default_region(),
-            require_sigv4: true,
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
             bootstrap: base.bootstrap,
@@ -196,7 +193,6 @@ impl SqsGatewayConfig {
             &mut self.max_blocking_workers,
             "invalid GAMJA_SQS_MAX_BLOCKING_WORKERS",
         )?;
-        env.set_bool("GAMJA_SQS_REQUIRE_SIGV4", &mut self.require_sigv4)?;
         Ok(())
     }
 

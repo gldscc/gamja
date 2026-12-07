@@ -336,8 +336,7 @@ async fn http_upload_part_copy_preconditions_ranges_unsupported_and_iam() {
     srv.stop().await;
 
     // 6. Unauthorized source s3:GetObject -> 403 AccessDenied via CredentialProvider.
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::new(dir.path().to_owned(), memory_persistent_state());
+    let mut cfg = Config::new(memory_persistent_state());
     cfg.security
         .buckets
         .insert("test-bucket".into(), DatasetId(1));

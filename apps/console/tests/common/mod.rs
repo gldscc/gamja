@@ -1780,7 +1780,7 @@ impl Session {
 }
 
 async fn start_console(
-    dir: &std::path::Path,
+    _dir: &std::path::Path,
     pw: &str,
     metrics_bind: Option<SocketAddr>,
     with_ep: bool,
@@ -1795,9 +1795,7 @@ async fn start_console(
         metrics_bind,
         public_origin: origin.clone(),
         allow_insecure_loopback: true,
-        upload_work_directory: dir.join("uploads"),
         interval_seconds: 1,
-        allow_direct_admin: true,
         s3_endpoint: ep("s3"),
         table_endpoint: ep("table"),
         registry_endpoint: ep("registry"),

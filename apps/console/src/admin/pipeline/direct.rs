@@ -1,4 +1,4 @@
-//! Direct-agent fallback execution for guarded admin ops (when `allow_direct_admin` is enabled).
+//! Direct mTLS agent execution for guarded admin ops strictly in controller-less `DirectAgent` mode.
 
 use super::executor::ExecutionOutcome;
 use contracts::{

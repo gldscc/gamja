@@ -59,11 +59,11 @@ impl s3::CredentialProvider for Provider {
 
 async fn start(
     store: Arc<dyn ObjectService>,
-    path: &Path,
+    _path: &Path,
     prov: Arc<Provider>,
     pers: PersistentState,
 ) -> Running {
-    let mut cfg = Config::new(path.to_owned(), pers);
+    let mut cfg = Config::new(pers);
     cfg.security.buckets.extend([
         ("test-bucket".into(), DatasetId(1)),
         ("hidden-bucket".into(), DatasetId(2)),
@@ -296,10 +296,9 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
             Ok(())
         }
     }
-    let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let prov = Arc::new(Provider::default());
-    let mut cfg = Config::new(tmp.path().into(), memory_persistent_state());
+    let mut cfg = Config::new(memory_persistent_state());
     cfg.security.credential_provider = Some(prov.clone());
     cfg.security.bucket_directory = Some(Arc::new(Buckets(
         Mutex::default(),

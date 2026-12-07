@@ -551,7 +551,6 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
 
     let ver = Arc::new(SigV4Verifier::new(
         "us-east-1",
-        true,
         300,
         Some(Arc::clone(&auth)),
     )?);
@@ -945,7 +944,6 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     let mut cfg = TableGatewayConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         metrics_bind: None,
-        require_sigv4: true,
         bootstrap: Some(transport::BootstrapSettings {
             controller_seeds: vec![],
             join_token: None,

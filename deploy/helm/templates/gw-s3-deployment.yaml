@@ -96,8 +96,6 @@ spec:
               readOnly: true
             - name: pki
               mountPath: /run/gamja/pki
-            - name: spool
-              mountPath: /var/spool/gamja/s3
             - name: tmp
               mountPath: /tmp
             {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
@@ -116,8 +114,6 @@ spec:
                 path: gw-s3.toml
         - name: pki
           emptyDir: {sizeLimit: 16Mi}
-        - name: spool
-          emptyDir: {sizeLimit: {{ .Values.s3.spoolSizeLimit | quote }}}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
         {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}

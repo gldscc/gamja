@@ -38,7 +38,6 @@ pub(in crate::admin) struct GuardedOpPipeline<'a> {
     pub(in crate::admin) signer: &'a ConfirmationSigner,
     pub(in crate::admin) pool: &'a AgentPool,
     pub(in crate::admin) controller: Option<&'a ControllerClient>,
-    pub(in crate::admin) allow_direct_admin: bool,
     pub(in crate::admin) direct_audit: &'a Mutex<DirectAuditRing>,
 }
 
@@ -123,9 +122,6 @@ impl GuardedOpPipeline<'_> {
         }
         self.signer
             .verify(session_id, actor, &validated.cmd_hash, confirmation_token)?;
-        if self.controller.is_none() && !self.allow_direct_admin {
-            return Err(Error::Unauthorized);
-        }
         Ok(())
     }
 
@@ -154,7 +150,6 @@ impl GuardedOpPipeline<'_> {
                 let res = table_admin::execute_compact(
                     self.controller,
                     self.pool,
-                    self.allow_direct_admin,
                     table,
                     index_name,
                     *partition_id,

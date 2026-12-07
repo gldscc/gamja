@@ -87,7 +87,6 @@ pub(crate) struct State {
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub(crate) create_combiner: crate::multipart::MultipartCreateCombiner,
     cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
-    _workspace_lock: std::fs::File,
 }
 
 impl State {
@@ -168,7 +167,7 @@ impl Gateway {
         internal: bool,
     ) -> Result<Self> {
         config::validate(&config, internal)?;
-        let (lock, quota, s3_tables) = config::prepare_workspace(&config)?;
+        let (quota, s3_tables) = config::prepare_workspace(&config)?;
         let workers = Arc::new(Semaphore::new(config.limits.storage_workers));
         let read_workers = Arc::new(Semaphore::new(config.limits.read_workers));
         Ok(Self {
@@ -190,7 +189,6 @@ impl Gateway {
                     .collect(),
                 create_combiner: crate::multipart::MultipartCreateCombiner::new(),
                 cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
-                _workspace_lock: lock,
             }),
         })
     }
@@ -230,10 +228,9 @@ mod tests {
 
     #[tokio::test]
     async fn state_encapsulates_closing_locks_and_cleanup_cursors() {
-        let dir = tempfile::tempdir().unwrap();
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let cfg = Config::new(dir.path().to_owned(), persistent);
+        let cfg = Config::new(persistent);
         let gw = Gateway::build(storage, cfg, true).unwrap();
 
         assert!(!gw.state.is_closing());

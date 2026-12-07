@@ -9,7 +9,6 @@ use gateway_kit::{
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -17,9 +16,6 @@ use transport::BootstrapConfig;
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(9000)
-}
-fn default_work_dir() -> PathBuf {
-    std::env::temp_dir().join("gamja-gw-s3-spool")
 }
 const fn default_active_requests() -> usize {
     16
@@ -120,11 +116,9 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 /// stored in `gamja-agent`'s shared `identity` namespace.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-/// Identity authority and seeded bucket-dataset mapping for `gamja-gw-s3`.
+/// Identity authority configuration for `gamja-gw-s3`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct S3AuthAccessConfig {
-    #[serde(default)]
-    pub buckets: BTreeMap<String, u64>,
     #[serde(default)]
     pub auth: AuthSettings,
 }
@@ -218,8 +212,6 @@ pub struct S3GatewayConfig {
     pub kms: KmsSettings,
     #[serde(flatten)]
     pub limits: S3TransferLimits,
-    #[serde(default = "default_work_dir")]
-    pub work_directory: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -238,8 +230,6 @@ struct S3GatewayConfigWire {
     stream: TransferLimitsWire,
     #[serde(flatten)]
     limits: S3TransferBoundsWire,
-    #[serde(default = "default_work_dir")]
-    work_directory: PathBuf,
     #[serde(flatten)]
     _deny_unknown: RejectUnknownFields,
 }
@@ -253,7 +243,6 @@ impl From<S3GatewayConfigWire> for S3GatewayConfig {
             authz: w.authz,
             kms: w.kms,
             limits: w.limits.into_limits(w.stream),
-            work_directory: w.work_directory,
         }
     }
 }
@@ -267,7 +256,6 @@ impl Default for S3GatewayConfig {
             authz: AuthzSettings::default(),
             kms: KmsSettings::default(),
             limits: S3TransferLimits::default(),
-            work_directory: default_work_dir(),
         }
     }
 }
@@ -282,7 +270,6 @@ impl S3GatewayConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::S3.invalid_toml_err.into()))
             },
             |base, cfg| {
-                resolve_relative_path(base, &mut cfg.work_directory);
                 if let Some(ref mut bootstrap) = cfg.authz.bootstrap_file {
                     resolve_relative_path(base, bootstrap);
                 }
@@ -303,7 +290,6 @@ impl S3GatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::S3)?;
-        env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
         env.apply_authz_env(
             &mut self.authz.bootstrap_file,
             &mut self.authz.security_max_staleness_secs,
@@ -319,12 +305,6 @@ impl S3GatewayConfig {
             "GAMJA_S3_MAX_CONNECTIONS",
             &mut self.limits.stream.max_connections,
             "invalid GAMJA_S3_MAX_CONNECTIONS",
-        )?;
-        env.insert_u64_map(
-            "GAMJA_S3_BUCKETS",
-            &mut self.access.buckets,
-            "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
-            "invalid bucket dataset id",
         )?;
         self.kms.apply_env(&env)?;
         Ok(())

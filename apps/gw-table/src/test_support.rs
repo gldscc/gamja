@@ -509,7 +509,11 @@ static GATEWAY_TEST_CREDS: std::sync::LazyLock<Mutex<BTreeMap<SocketAddr, (Strin
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 pub fn make_verifier(_auth_enabled: bool, _policy_json: Option<&str>) -> Arc<SigV4Verifier> {
-    Arc::new(SigV4Verifier::new("us-east-1", false, 300, None).unwrap())
+    Arc::new(SigV4Verifier::new("us-east-1", 300, None).unwrap())
+}
+
+pub fn register_test_creds(addr: SocketAddr, ak: String, sk: String) {
+    GATEWAY_TEST_CREDS.lock().unwrap().insert(addr, (ak, sk));
 }
 
 pub async fn make_auth_verifier(policy_json: Option<&str>) -> (Arc<SigV4Verifier>, String, String) {
@@ -546,7 +550,7 @@ pub async fn make_auth_verifier(policy_json: Option<&str>) -> (Arc<SigV4Verifier
         .unwrap();
     let ak = created.access_key;
     let sk = created.secret_access_key.expose_secret().to_owned();
-    let ver = Arc::new(SigV4Verifier::new("us-east-1", true, 300, Some(authority)).unwrap());
+    let ver = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
     (ver, ak, sk)
 }
 
@@ -554,15 +558,11 @@ pub async fn start_gateway<
     B: TableControlPlane + PartitionExecutor + VectorGatewayBackend + 'static,
 >(
     backend: Arc<B>,
-    auth_enabled: bool,
+    _auth_enabled: bool,
     policy_json: Option<&str>,
 ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-    let (verifier, creds) = if auth_enabled {
-        let (ver, ak, sk) = make_auth_verifier(policy_json).await;
-        (ver, Some((ak, sk)))
-    } else {
-        (make_verifier(false, None), None)
-    };
+    let (verifier, ak, sk) = make_auth_verifier(policy_json).await;
+    let creds = Some((ak, sk));
     let adm = Arc::new(TableAdmissionController::new(16, 4 << 20, 0, 0, 5).unwrap());
     let app = GatewayApp::new(
         backend.clone(),

@@ -3,8 +3,8 @@
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, check_distinct_port,
     default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
-    default_security_max_staleness_secs, default_timeout_secs, default_true, load_env,
-    loopback_addr, read_config, resolve_relative_path,
+    default_security_max_staleness_secs, default_timeout_secs, load_env, loopback_addr,
+    read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -89,8 +89,9 @@ pub struct RdbGatewayConfig {
     pub region: String,
     #[serde(default = "default_cluster")]
     pub cluster: String,
-    #[serde(default = "default_true")]
-    pub require_sigv4: bool,
+    /// Optional `gamja-id` Secrets Manager endpoint URL for resolving RDS Data API `secretArn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_vault_url: Option<String>,
     #[serde(default)]
     pub pg_tls: PgTlsSettings,
     #[serde(default)]
@@ -129,7 +130,7 @@ impl Default for RdbGatewayConfig {
             metrics_bind: base.metrics_bind,
             region: default_region(),
             cluster: default_cluster(),
-            require_sigv4: true,
+            id_vault_url: None,
             pg_tls: PgTlsSettings::default(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
@@ -224,6 +225,7 @@ impl RdbGatewayConfig {
         )?;
         env.set_str(gamja_env::RDB_REGION, &mut self.region);
         env.set_str(gamja_env::RDB_CLUSTER, &mut self.cluster);
+        env.set_opt_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
         if let Some(cert) = env.get("GAMJA_RDB_TLS_CERT") {
             self.pg_tls.cert_file = Some(PathBuf::from(cert));
         }
@@ -251,7 +253,6 @@ impl RdbGatewayConfig {
             &mut self.max_blocking_workers,
             "invalid GAMJA_RDB_MAX_BLOCKING_WORKERS",
         )?;
-        env.set_bool("GAMJA_RDB_REQUIRE_SIGV4", &mut self.require_sigv4)?;
         Ok(())
     }
 
@@ -270,6 +271,9 @@ impl RdbGatewayConfig {
             || self.cluster.contains(':')
         {
             return Err(Error::InvalidArgument("invalid RDB cluster name".into()));
+        }
+        if let Some(ref url) = self.id_vault_url {
+            transport::http_client::parse_http_url(url)?;
         }
         if self.pg_tls.cert_file.is_some() != self.pg_tls.key_file.is_some() {
             return Err(Error::InvalidArgument(

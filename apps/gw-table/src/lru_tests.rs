@@ -218,13 +218,13 @@ async fn live_backend_lru_bounded_eviction_steady_state_hits_and_split_retry() -
             && backend.cached_directory(TableId(3)).is_some()
     );
 
-    let (addr, tx, srv) = start_gateway(backend.clone(), false, None).await;
+    let (addr, tx, srv) = start_gateway(backend.clone(), true, None).await;
     epoch.store(2, Ordering::Release);
     let (st, _) = http_post_json(
         addr,
         "/",
         Some("DynamoDB_20120810.PutItem"),
-        None,
+        Some("dynamodb"),
         &json!({"TableName":"tbl_1","Item":{"pk":{"S":"zeta"}}}),
     )
     .await;
@@ -241,7 +241,7 @@ async fn live_backend_lru_bounded_eviction_steady_state_hits_and_split_retry() -
         addr,
         "/",
         Some("DynamoDB_20120810.GetItem"),
-        None,
+        Some("dynamodb"),
         &json!({"TableName":"tbl_1","Key":{"pk":{"S":"zeta"}}}),
     )
     .await;

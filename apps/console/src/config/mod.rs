@@ -13,19 +13,19 @@ pub use types::{AuthSettings, BootstrapSettings};
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, OriginSecurity, OriginSecurityView,
-    OriginSecurityViewMut, load_env, read_config, resolve_relative_path,
+    OriginSecurityViewMut, load_env, read_config,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use types::{
     default_agent_wait_secs, default_bind, default_drain_secs, default_history_samples,
     default_interval_secs, default_max_pending_upload_bytes, default_max_upload_bytes,
     default_max_upload_sessions, default_metrics_bind, default_nfs_host, default_nfs_port,
-    default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
+    default_public_origin, default_upload_ttl_secs,
 };
 
 /// Top-level configuration for stateless `gamja-console`.
@@ -56,8 +56,6 @@ pub struct ConsoleConfig {
     pub nfs_public_port: u16,
     #[serde(default)]
     pub registry_endpoint: Option<String>,
-    #[serde(default = "default_upload_work_dir")]
-    pub upload_work_directory: PathBuf,
     #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: u64,
     #[serde(default = "default_max_pending_upload_bytes")]
@@ -70,9 +68,6 @@ pub struct ConsoleConfig {
     pub interval_seconds: u64,
     #[serde(default = "default_history_samples")]
     pub history_samples: usize,
-    /// Allow guarded admin ops to execute directly against `GAMJA_AGENT` in direct bypass mode.
-    #[serde(default)]
-    pub allow_direct_admin: bool,
     #[serde(default = "default_drain_secs")]
     pub drain_timeout_seconds: u64,
     #[serde(default = "default_agent_wait_secs")]
@@ -112,14 +107,12 @@ impl Default for ConsoleConfig {
             nfs_public_host: endpoints.nfs_public_host,
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
-            upload_work_directory: uploads.upload_work_directory,
             max_upload_bytes: uploads.max_upload_bytes,
             max_pending_upload_bytes: uploads.max_pending_upload_bytes,
             max_upload_sessions: uploads.max_upload_sessions,
             upload_ttl_seconds: uploads.upload_ttl_seconds,
             interval_seconds: telemetry.interval_seconds,
             history_samples: telemetry.history_samples,
-            allow_direct_admin: telemetry.allow_direct_admin,
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             autopilot_url: endpoints.autopilot_url,
@@ -220,10 +213,9 @@ impl ConsoleConfig {
         self
     }
 
-    /// Snapshot the resumable upload spool and size/concurrency/TTL limits.
-    pub fn upload_limits(&self) -> ConsoleUploadLimits {
+    /// Snapshot the resumable upload size/concurrency/TTL limits.
+    pub const fn upload_limits(&self) -> ConsoleUploadLimits {
         ConsoleUploadLimits {
-            upload_work_directory: self.upload_work_directory.clone(),
             max_upload_bytes: self.max_upload_bytes,
             max_pending_upload_bytes: self.max_pending_upload_bytes,
             max_upload_sessions: self.max_upload_sessions,
@@ -232,8 +224,7 @@ impl ConsoleConfig {
     }
 
     /// Apply a cohesive [`ConsoleUploadLimits`] block.
-    pub fn with_upload_limits(mut self, limits: ConsoleUploadLimits) -> Self {
-        self.upload_work_directory = limits.upload_work_directory;
+    pub const fn with_upload_limits(mut self, limits: ConsoleUploadLimits) -> Self {
         self.max_upload_bytes = limits.max_upload_bytes;
         self.max_pending_upload_bytes = limits.max_pending_upload_bytes;
         self.max_upload_sessions = limits.max_upload_sessions;
@@ -241,12 +232,11 @@ impl ConsoleConfig {
         self
     }
 
-    /// Snapshot the telemetry sampling and direct-admin settings.
+    /// Snapshot the telemetry sampling settings.
     pub const fn telemetry(&self) -> ConsoleTelemetryConfig {
         ConsoleTelemetryConfig {
             interval_seconds: self.interval_seconds,
             history_samples: self.history_samples,
-            allow_direct_admin: self.allow_direct_admin,
         }
     }
 
@@ -254,7 +244,6 @@ impl ConsoleConfig {
     pub const fn with_telemetry(mut self, telemetry: ConsoleTelemetryConfig) -> Self {
         self.interval_seconds = telemetry.interval_seconds;
         self.history_samples = telemetry.history_samples;
-        self.allow_direct_admin = telemetry.allow_direct_admin;
         self
     }
 
@@ -266,9 +255,7 @@ impl ConsoleConfig {
                 toml::from_str(text)
                     .map_err(|e| Error::invalid_input(BaseSpec::CONSOLE.invalid_toml_err, e))
             },
-            |base, cfg| {
-                resolve_relative_path(base, &mut cfg.upload_work_directory);
-            },
+            |_base, _cfg| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
         )

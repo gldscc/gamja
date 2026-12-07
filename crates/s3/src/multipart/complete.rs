@@ -773,7 +773,7 @@ mod tests {
     }
 
     fn build_test_gateway(
-        dir: &std::path::Path,
+        _dir: &std::path::Path,
         storage: Arc<CountingObjectStore>,
         parts: Arc<CountingObjectStore>,
     ) -> Gateway {
@@ -781,7 +781,7 @@ mod tests {
             tables: mem_tables(),
             parts,
         };
-        let mut cfg = Config::new(dir.join("spool"), persistent);
+        let mut cfg = Config::new(persistent);
         cfg.security.buckets.insert("bucket".into(), DatasetId(1));
         cfg.security.credential_provider = Some(AllowAllTestProvider::arc("key", "secret"));
         Gateway::build(storage, cfg, false).unwrap()

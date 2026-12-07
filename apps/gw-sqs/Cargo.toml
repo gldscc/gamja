@@ -27,6 +27,7 @@ url.workspace = true
 xmltree.workspace = true
 
 [dev-dependencies]
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pki = { path = "../../crates/pki" }
 tempfile.workspace = true
 

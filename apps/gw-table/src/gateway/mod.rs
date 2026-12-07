@@ -85,7 +85,6 @@ impl TableGatewayNode {
         let verifier = Arc::new(
             SigV4Verifier::new(
                 config.region,
-                config.require_sigv4,
                 config.max_clock_skew_seconds,
                 Some(Arc::clone(&authority)),
             )?

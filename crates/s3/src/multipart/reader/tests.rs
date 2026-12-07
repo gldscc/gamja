@@ -159,7 +159,7 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
 }
 
 fn setup_parts_state(
-    dir: &std::path::Path,
+    _dir: &std::path::Path,
     tables: PlatformTableClient,
     parts: Arc<CountingPartsStore>,
 ) -> Arc<crate::server::State> {
@@ -167,7 +167,7 @@ fn setup_parts_state(
         tables,
         parts: parts.clone(),
     };
-    let cfg = Config::new(dir.join("spool"), persistent);
+    let cfg = Config::new(persistent);
     Gateway::build(parts, cfg, true).unwrap().state
 }
 

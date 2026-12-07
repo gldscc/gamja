@@ -5,13 +5,10 @@ pub(super) use gateway_kit::{
     default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
     default_nfs_port, default_public_origin,
 };
-use std::{net::SocketAddr, path::PathBuf};
+use std::net::SocketAddr;
 
 pub(super) const fn default_bind() -> SocketAddr {
     loopback_addr(8080)
-}
-pub(super) fn default_upload_work_dir() -> PathBuf {
-    std::env::temp_dir().join("gamja-console-uploads")
 }
 pub(super) const fn default_interval_secs() -> u64 {
     5

@@ -18,7 +18,11 @@ async fn put_prefix(
 }
 
 fn spools(path: &Path) -> Vec<std::fs::Metadata> {
-    std::fs::read_dir(path.join("temporary"))
+    let tmp = path.join("temporary");
+    if !tmp.exists() {
+        return Vec::new();
+    }
+    std::fs::read_dir(tmp)
         .unwrap()
         .map(|e| e.unwrap().metadata().unwrap())
         .filter(|m| m.is_file())

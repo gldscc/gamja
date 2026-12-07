@@ -903,7 +903,7 @@ pub(crate) fn boot_replicated_agents(
 }
 
 fn spawn_s3(
-    dir: &Path,
+    _dir: &Path,
     tag: &str,
     a: SocketAddr,
     m: SocketAddr,
@@ -914,10 +914,7 @@ fn spawn_s3(
         "gamja-gw-s3",
         &format!("s3-{tag}"),
         &["serve"],
-        &format!(
-            "GAMJA_NODE_ID=gw-s3-{tag}\nGAMJA_S3_BIND={a}\nGAMJA_METRICS_BIND={m}\nGAMJA_S3_WORK_DIR={}\n{auth}",
-            dir.join(format!("s3-{tag}")).display()
-        ),
+        &format!("GAMJA_NODE_ID=gw-s3-{tag}\nGAMJA_S3_BIND={a}\nGAMJA_METRICS_BIND={m}\n{auth}"),
         m,
         logs,
     )
@@ -935,7 +932,7 @@ fn spawn_nfs(a: SocketAddr, m: SocketAddr, auth: &str, logs: &Path) -> ProcessGu
     )
 }
 fn spawn_console(
-    dir: &Path,
+    _dir: &Path,
     tag: &str,
     a: SocketAddr,
     m: SocketAddr,
@@ -947,8 +944,7 @@ fn spawn_console(
         &format!("con-{tag}"),
         &["serve"],
         &format!(
-            "GAMJA_NODE_ID=console-{tag}\nGAMJA_CONSOLE_BIND={a}\nGAMJA_METRICS_BIND={m}\nGAMJA_PUBLIC_ORIGIN=http://{a}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\nGAMJA_ADMIN_BOOTSTRAP_PASSWORD={ADMIN_PW}\nGAMJA_CONSOLE_UPLOAD_WORK_DIR={}\n{auth}",
-            dir.join(format!("con-{tag}")).display()
+            "GAMJA_NODE_ID=console-{tag}\nGAMJA_CONSOLE_BIND={a}\nGAMJA_METRICS_BIND={m}\nGAMJA_PUBLIC_ORIGIN=http://{a}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\nGAMJA_ADMIN_BOOTSTRAP_PASSWORD={ADMIN_PW}\n{auth}",
         ),
         m,
         logs,
@@ -1070,10 +1066,9 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let pool0 = ag_cli.status().unwrap().pool_id;
 
         let da = format!("GAMJA_AGENT={}\nGAMJA_AGENT_TOKEN={DIRECT_TOK}", a[0]);
-        let ca = format!("{da}\nGAMJA_CONSOLE_ALLOW_DIRECT_ADMIN=true");
         let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da, &logs);
         let nfsp = spawn_nfs(a[4], a[5], &da, &logs);
-        let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &ca, &logs);
+        let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &da, &logs);
         let http = HttpClient::new(HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() }).unwrap();
         let con_o = format!("http://{}", a[6]);
 
@@ -1102,7 +1097,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         conp.terminate_and_wait();
         assert_eq!(ns.renew(), 0);
         ns.write(&fh, lid, 14, b"after");
-        let con_v2 = spawn_console(dir.path(), "v2", a[6], a[7], &ca, &logs);
+        let con_v2 = spawn_console(dir.path(), "v2", a[6], a[7], &da, &logs);
 
         assert!(ns.renew() == 0 && ns.read(&fh, lid, 0, 19) == b"before-during-after");
         assert!(agent.child.try_wait().unwrap().is_none() && agent.child.id() == pid0 && ag_cli.status().unwrap().pool_id == pool0);

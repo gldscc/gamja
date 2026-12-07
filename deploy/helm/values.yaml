@@ -168,8 +168,6 @@ console:
   port: 8080
   metricsPort: 9090
   drainTimeoutSeconds: 30
-  allowDirectAdmin: false
-  uploadSpoolSizeLimit: 4Gi
   resources:
     requests:
       cpu: 50m
@@ -257,7 +255,6 @@ s3:
   maxSpoolBytes: 17179869184
   maxMultipartUploads: 1024
   multipartTTLSeconds: 86400
-  spoolSizeLimit: 20Gi
   resources:
     requests:
       cpu: 50m
