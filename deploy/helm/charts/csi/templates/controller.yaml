@@ -1,20 +1,3 @@
-{{- if not .Values.controller.stateClaim }}
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: {{ include "gamja-block.claim" . }}
-  annotations: {helm.sh/resource-policy: keep}
-spec:
-  accessModes: [ReadWriteOnce]
-  volumeMode: Filesystem
-  {{- if ne .Values.controller.stateStorageClass nil }}
-  storageClassName: {{ .Values.controller.stateStorageClass | quote }}
-  {{- end }}
-  resources:
-    requests:
-      storage: {{ .Values.controller.stateSize | quote }}
----
-{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,6 +32,17 @@ spec:
           image: {{ include "gamja-block.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: [controller, /etc/gamja-csi/controller.toml]
+          env:
+            - name: GAMJA_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: GAMJA_K8S_SA_TOKEN_FILE
+              value: /var/run/secrets/gamja.io/serviceaccount/token
+            {{- if .Values.controller.controllerCaPin }}
+            - name: GAMJA_CA_SHA256_PIN
+              value: {{ .Values.controller.controllerCaPin | quote }}
+            {{- end }}
           {{- if .Values.controller.metricsPort }}
           ports:
             - name: metrics
@@ -72,9 +66,11 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: socket, mountPath: /socket}
-            - {name: state, mountPath: /state}
+            - {name: pki, mountPath: /run/gamja/pki}
             - {name: config, mountPath: /etc/gamja-csi, readOnly: true}
-            - {name: credentials, mountPath: /credentials, readOnly: true}
+            - name: k8s-enroll-token
+              mountPath: /var/run/secrets/gamja.io/serviceaccount
+              readOnly: true
             {{- if .Values.failover.enabled }}
             - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
             - {name: power, mountPath: /power, readOnly: true}
@@ -94,15 +90,21 @@ spec:
       volumes:
         - name: socket
           emptyDir: {sizeLimit: 4Mi}
-        - name: state
-          persistentVolumeClaim: {claimName: {{ include "gamja-block.claim" . }}}
+        - name: pki
+          emptyDir: {sizeLimit: 16Mi}
         - name: config
           configMap: {name: {{ include "gamja-block.name" . }}}
-        - name: credentials
-          secret: {secretName: {{ .Values.controller.credentialsSecret | quote }}}
+        - name: k8s-enroll-token
+          projected:
+            defaultMode: 288
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.controller.k8sEnroll.audience | quote }}
+                  expirationSeconds: {{ int .Values.controller.k8sEnroll.expirationSeconds }}
+                  path: token
         {{- if .Values.failover.enabled }}
         - name: power
-          secret: {secretName: {{ .Values.failover.credentialsSecret | quote }}}
+          secret: {secretName: {{ .Values.failover.redfishSecret | quote }}}
         {{- end }}
         - name: api
           projected:

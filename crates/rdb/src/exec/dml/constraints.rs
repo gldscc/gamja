@@ -296,10 +296,13 @@ impl RdbEngine {
                     && let Some(cidx) = dctx.tbl.column_index(cname)
                     && let RdbValue::Vector(vec) = &values[cidx]
                 {
+                    let store = self.store_for_table(dctx.root_db_id, dctx.tbl.table_oid)?;
                     self.vector_indexes.upsert(
                         (dctx.db.db_id, ix.index_oid),
                         pk_bytes.to_vec(),
                         vec.clone(),
+                        &store,
+                        self.slab.as_ref(),
                     )?;
                 }
                 continue;
@@ -352,8 +355,13 @@ impl RdbEngine {
     ) -> RdbResult<()> {
         for ix in dctx.indexes {
             if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                self.vector_indexes
-                    .delete((dctx.db.db_id, ix.index_oid), pk_bytes)?;
+                let store = self.store_for_table(dctx.root_db_id, dctx.tbl.table_oid)?;
+                self.vector_indexes.delete(
+                    (dctx.db.db_id, ix.index_oid),
+                    pk_bytes,
+                    &store,
+                    self.slab.as_ref(),
+                )?;
                 continue;
             }
             let idx_vals: Vec<RdbValue> = ix

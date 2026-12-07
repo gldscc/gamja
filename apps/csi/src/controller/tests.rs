@@ -1,13 +1,14 @@
 #![allow(clippy::disallowed_types)]
 use super::{
-    Controller, DetachAuthority, HeldLane, LaneRelocation, Ledger, LiveRelocation, PublishGrant,
-    ResumedLane, RouteChange, Target,
+    Controller, DetachAuthority, HeldLane, LaneRelocation, LiveRelocation, PlatformTableCsiStore,
+    PublishGrant, ResumedLane, RouteChange, SnapshotRecord, Target,
     control::Control,
-    ledger::{Attachment, Phase, Volume},
+    discover_targets,
     rpc::MIN_VOLUME,
+    store::{Attachment, Phase, Volume},
 };
 use crate::{
-    config::{self, Route, STRIPE_BYTES},
+    config::{self, ControllerConfig, Route, STRIPE_BYTES},
     csi,
 };
 use contracts::{
@@ -17,6 +18,15 @@ use contracts::{
         flush_after_write_error,
     },
     routing::{OwnerEpoch, OwnerMap, ShardId},
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq, GetItemResp, Item,
+        KeyScalar, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
+        PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
+        TableId, TableKey, TableMetricsSnapshot, TablePort, TransactWriteAction, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
 };
 use csi::controller_server::Controller as _;
 use model::Error;
@@ -25,11 +35,224 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tonic::Request;
 use volume::Limits;
+
+#[derive(Default)]
+struct MockCsiPlatformTable {
+    tables: Mutex<BTreeMap<String, TableId>>,
+    next_id: AtomicU64,
+    items: Mutex<BTreeMap<(TableId, String, String), Item>>,
+}
+
+impl MockCsiPlatformTable {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tables: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+            items: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn client(self: &Arc<Self>) -> PlatformTableClient {
+        PlatformTableClient::new(
+            Arc::clone(self) as Arc<dyn TablePort>,
+            Arc::clone(self) as Arc<dyn PlatformTableEnsurePort>,
+        )
+    }
+
+    fn item_pk_sk(item: &Item) -> (String, String) {
+        let pk = match item.get("cluster_id") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let sk = match item.get("record_key").or_else(|| item.get("snapshot_id")) {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => String::new(),
+        };
+        (pk, sk)
+    }
+
+    fn key_pk_sk(key: &TableKey) -> (String, String) {
+        let pk = match &key.pk {
+            KeyScalar::String(s) => s.clone(),
+            _ => String::new(),
+        };
+        let sk = match &key.sk {
+            Some(KeyScalar::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        (pk, sk)
+    }
+}
+
+impl PlatformTableEnsurePort for MockCsiPlatformTable {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> model::Result<EnsurePlatformTablesReply> {
+        let mut guard = self.tables.lock().unwrap();
+        let mut out = Vec::with_capacity(req.tables.len());
+        for spec in &req.tables {
+            let (table_id, created) = if let Some(&id) = guard.get(&spec.name) {
+                (id, false)
+            } else {
+                let id = TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
+                guard.insert(spec.name.clone(), id);
+                (id, true)
+            };
+            out.push(EnsuredPlatformTable {
+                table_id,
+                name: spec.name.clone(),
+                service: spec.service,
+                created,
+            });
+        }
+        Ok(EnsurePlatformTablesReply { tables: out })
+    }
+}
+
+impl TablePort for MockCsiPlatformTable {
+    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+        let mut guard = self.items.lock().unwrap();
+        let (pk, sk) = Self::item_pk_sk(&req.item);
+        let key = (req.table_id, pk, sk);
+        if let Some(cond) = &req.condition
+            && cond.expression == "attribute_not_exists(cluster_id)"
+            && guard.contains_key(&key)
+        {
+            return Err(Error::Conflict("ConditionalCheckFailedException".into()));
+        }
+        guard.insert(key, req.item.clone());
+        Ok(PutItemResp { attributes: None })
+    }
+
+    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+        let (pk, sk) = Self::key_pk_sk(&req.key);
+        let item = self
+            .items
+            .lock()
+            .unwrap()
+            .get(&(req.table_id, pk, sk))
+            .cloned();
+        Ok(GetItemResp { item })
+    }
+
+    fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+        Err(Error::NotFound)
+    }
+
+    fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+        let (pk, sk) = Self::key_pk_sk(&req.key);
+        self.items.lock().unwrap().remove(&(req.table_id, pk, sk));
+        Ok(DeleteItemResp { attributes: None })
+    }
+
+    fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+        let cid = match req.key_condition.expr_attr_values.get(":cid") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let pfx = match req.key_condition.expr_attr_values.get(":pfx") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let after_sk = req.exclusive_start_key.as_ref().and_then(|k| match &k.sk {
+            Some(KeyScalar::String(s)) => Some(s.as_str()),
+            _ => None,
+        });
+        let guard = self.items.lock().unwrap();
+        let matched: Vec<(String, Item)> = guard
+            .iter()
+            .filter(|((tid, pk, sk), _)| {
+                *tid == req.table_id
+                    && pk == &cid
+                    && sk.starts_with(&pfx)
+                    && after_sk.is_none_or(|start| sk.as_str() > start)
+            })
+            .map(|((_, _, sk), item)| (sk.clone(), item.clone()))
+            .collect();
+        let limit = if req.limit == 0 {
+            usize::MAX
+        } else {
+            req.limit
+        };
+        let has_more = matched.len() > limit;
+        let page: Vec<(String, Item)> = matched.into_iter().take(limit).collect();
+        let last_evaluated_key = if has_more {
+            page.last().map(|(sk, _)| TableKey {
+                pk: KeyScalar::String(cid.clone()),
+                sk: Some(KeyScalar::String(sk.clone())),
+            })
+        } else {
+            None
+        };
+        let items: Vec<Item> = page.into_iter().map(|(_, item)| item).collect();
+        let scanned_count = items.len();
+        Ok(QueryResp {
+            items,
+            scanned_count,
+            last_evaluated_key,
+        })
+    }
+
+    fn scan(&self, _: &ScanReq) -> model::Result<ScanResp> {
+        Err(Error::NotFound)
+    }
+
+    fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
+        Err(Error::NotFound)
+    }
+
+    fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+        Err(Error::NotFound)
+    }
+
+    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+        let mut guard = self.items.lock().unwrap();
+        for action in &req.items {
+            match action {
+                TransactWriteAction::Put {
+                    table_id,
+                    item,
+                    condition: _,
+                } => {
+                    let (pk, sk) = Self::item_pk_sk(item);
+                    guard.insert((*table_id, pk, sk), item.clone());
+                }
+                TransactWriteAction::Delete {
+                    table_id,
+                    key,
+                    condition: _,
+                } => {
+                    let (pk, sk) = Self::key_pk_sk(key);
+                    guard.remove(&(*table_id, pk, sk));
+                }
+                _ => return Err(Error::InvalidArgument("unsupported transact action".into())),
+            }
+        }
+        Ok(TransactWriteResp { committed_at_ms: 0 })
+    }
+
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> model::Result<PrepareTransactResp> {
+        Err(Error::NotFound)
+    }
+
+    fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
+        Ok(())
+    }
+
+    fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
+        Ok(())
+    }
+
+    fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
+        Err(Error::NotFound)
+    }
+}
 
 struct BlockRoute {
     owner_epoch: OwnerEpoch,
@@ -276,9 +499,9 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             ],
         )
     };
-    let (cluster, state, power_off) = (
+    let (cluster, mock_tables, power_off) = (
         [4; 16],
-        dir.path().join("controller.img"),
+        MockCsiPlatformTable::new(),
         Arc::new(AtomicBool::new(false)),
     );
     let now = pki::now_secs();
@@ -365,14 +588,14 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             ck.key_pem.as_bytes(),
         )?;
         let ctrl = Control::new(
-            Ledger::open(&state, &cluster)?,
+            PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
             cluster,
             targets(),
             Some(power_off.clone()),
             Some(cli),
             false,
         )?;
-        Ok::<_, model::Error>(Controller::from_control(ctrl))
+        Ok::<_, model::Error>(Controller::from_control(ctrl, None))
     };
 
     let cap = csi::VolumeCapability {
@@ -652,13 +875,13 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
             node: node.clone(),
             generation: old_g.generation,
         };
-        let (state, cluster) = (dir.path().join("reloc.img"), [9; 16]);
+        let (mock_tables, cluster) = (MockCsiPlatformTable::new(), [9; 16]);
         let att = if live {
             Attachment::Active(node.clone())
         } else {
             Attachment::Detached
         };
-        Ledger::open(&state, &cluster)?.save(&mk_vol(
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?.save(&mk_vol(
             &vid,
             "attached-data",
             cap * 2,
@@ -678,7 +901,7 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
         };
         let open_ctrl = |t| {
             Control::new(
-                Ledger::open(&state, &cluster)?,
+                PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
                 cluster,
                 t,
                 None,
@@ -872,8 +1095,8 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
         lose_finish: AtomicBool::new(true),
     });
     let dst_port: Arc<dyn BlockAdmin> = Interrupt::new(next.clone(), false, true);
-    let (state, cluster) = (dir.path().join("lane.img"), [9; 16]);
-    Ledger::open(&state, &cluster)?.save(&mk_vol(
+    let (mock_tables, cluster) = (MockCsiPlatformTable::new(), [9; 16]);
+    PlatformTableCsiStore::open(mock_tables.client(), &cluster)?.save(&mk_vol(
         &vid,
         "managed-lane",
         2 * cap,
@@ -883,7 +1106,7 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
     ))?;
     let reopen = || {
         Control::new(
-            Ledger::open(&state, &cluster)?,
+            PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
             cluster,
             mk_targets(
                 cap,
@@ -1009,7 +1232,7 @@ async fn concurrent_create_volume_overlaps_distinct_volumes_and_rejects_same_vol
     let a = open_owner(&dir, "pool-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "pool-b", 2, 16 << 20)?;
     let cluster = [11; 16];
-    let state = dir.path().join("concurrent.img");
+    let mock_tables = MockCsiPlatformTable::new();
 
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1043,7 +1266,7 @@ async fn concurrent_create_volume_overlaps_distinct_volumes_and_rejects_same_vol
     });
 
     let ctrl = Control::new(
-        Ledger::open(&state, &cluster)?,
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
         cluster,
         mk_targets(
             MIN_VOLUME * 4,
@@ -1056,7 +1279,7 @@ async fn concurrent_create_volume_overlaps_distinct_volumes_and_rejects_same_vol
         None,
         false,
     )?;
-    let controller = Arc::new(Controller::from_control(ctrl));
+    let controller = Arc::new(Controller::from_control(ctrl, None));
 
     let c1 = controller.clone();
     let task_a = tokio::spawn(async move { c1.create_volume(create_request("vol-a")).await });
@@ -1094,7 +1317,7 @@ async fn concurrent_create_volume_enforces_capacity_budget_atomically()
     let a = open_owner(&dir, "cap-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "cap-b", 2, 16 << 20)?;
     let cluster = [12; 16];
-    let state = dir.path().join("capacity.img");
+    let mock_tables = MockCsiPlatformTable::new();
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
@@ -1115,7 +1338,7 @@ async fn concurrent_create_volume_enforces_capacity_budget_atomically()
 
     // Pool capacity fits exactly ONE MIN_VOLUME across the two owners.
     let ctrl = Control::new(
-        Ledger::open(&state, &cluster)?,
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
         cluster,
         mk_targets(
             MIN_VOLUME / 2,
@@ -1128,7 +1351,7 @@ async fn concurrent_create_volume_enforces_capacity_budget_atomically()
         None,
         false,
     )?;
-    let controller = Arc::new(Controller::from_control(ctrl));
+    let controller = Arc::new(Controller::from_control(ctrl, None));
 
     let c1 = controller.clone();
     let task_a = tokio::spawn(async move { c1.create_volume(create_request("cap-a")).await });
@@ -1151,7 +1374,7 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
     let a = open_owner(&dir, "cancel-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "cancel-b", 2, 16 << 20)?;
     let cluster = [13; 16];
-    let state = dir.path().join("cancel.img");
+    let mock_tables = MockCsiPlatformTable::new();
 
     let target_vol_id = {
         let mut body = cluster.to_vec();
@@ -1188,7 +1411,7 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
     });
 
     let ctrl = Control::new(
-        Ledger::open(&state, &cluster)?,
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
         cluster,
         mk_targets(
             MIN_VOLUME * 4,
@@ -1201,7 +1424,7 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
         None,
         false,
     )?;
-    let controller = Arc::new(Controller::from_control(ctrl));
+    let controller = Arc::new(Controller::from_control(ctrl, None));
 
     let c1 = controller.clone();
     let caller = tokio::spawn(async move { c1.create_volume(create_request("cancel-a")).await });
@@ -1246,10 +1469,9 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
 }
 
 #[test]
-fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
+fn a3_deleted_platform_store_entries_and_witnesses_purge_on_ttl_and_bound()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let state = dir.path().join("ctrl.img");
     let cluster = [9u8; 16];
     let a = open_owner(&dir, "pool-1", 1, 512 << 20)?;
     let b = open_owner(&dir, "pool-2", 2, 512 << 20)?;
@@ -1259,8 +1481,9 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
     let mut r1_reloc = r1.clone();
     r1_reloc.epoch = 2;
 
-    // 1. Direct Ledger::purge_deleted test: expired TTL + bounded tombstone cap + witness cleanup.
-    let ledger = Ledger::open(&state, &cluster)?;
+    // 1. Direct PlatformTableCsiStore::purge_deleted test: expired TTL + bounded tombstone cap + witness cleanup.
+    let mock_tables = MockCsiPlatformTable::new();
+    let store = PlatformTableCsiStore::open(mock_tables.client(), &cluster)?;
     for i in 1..=5u64 {
         let id = format!("{i:032x}");
         let mut vol = mk_vol(
@@ -1273,7 +1496,7 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
         );
         vol.phase = Phase::Deleted;
         vol.deleted_at_ms = Some(i * 1_000);
-        ledger.publish_relocation(
+        store.publish_relocation(
             &vol,
             0,
             placement::PublishedOwner {
@@ -1284,22 +1507,22 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
         )?;
     }
     // At now=62_500, ttl=60_000: 1,2 are expired (age >= 60_000) and 3,4,5 remain; cap=2 evicts 3.
-    let purged = ledger.purge_deleted(62_500, 60_000, 2)?;
+    let purged = store.purge_deleted(62_500, 60_000, 2)?;
     assert_eq!(purged, 3);
     let mut remaining = Vec::new();
-    ledger.visit(|v| {
+    store.visit(|v| {
         remaining.push(v.name);
         Ok(())
     })?;
     remaining.sort();
     assert_eq!(remaining, vec!["vol-4", "vol-5"]);
-    drop(ledger);
+    drop(store);
 
-    // 2. End-to-end Control churn > MAX_DELETED_TOMBSTONES keeps ledger bounded and active count 0.
-    let churn_state = dir.path().join("churn.img");
-    let ledger2 = Ledger::open(&churn_state, &cluster)?;
+    // 2. End-to-end Control churn > MAX_DELETED_TOMBSTONES keeps store bounded and active count 0.
+    let churn_tables = MockCsiPlatformTable::new();
+    let store2 = PlatformTableCsiStore::open(churn_tables.client(), &cluster)?;
     let control = Control::new(
-        ledger2,
+        store2,
         cluster,
         mk_targets(
             512 << 20,
@@ -1312,7 +1535,7 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
         None,
         false,
     )?;
-    let total_cycles = super::ledger::MAX_DELETED_TOMBSTONES + 12;
+    let total_cycles = super::store::MAX_DELETED_TOMBSTONES + 12;
     for i in 0..total_cycles {
         let name = format!("churn-{i}");
         let (vid, _) = control
@@ -1324,13 +1547,149 @@ fn a3_deleted_ledger_entries_and_witnesses_purge_on_ttl_and_bound()
     }
     drop(control);
 
-    let reopened = Ledger::open(&churn_state, &cluster)?;
+    let reopened = PlatformTableCsiStore::open(churn_tables.client(), &cluster)?;
     let mut total_entries = 0usize;
     reopened.visit(|v| {
         assert_eq!(v.phase, Phase::Deleted);
         total_entries += 1;
         Ok(())
     })?;
-    assert_eq!(total_entries, super::ledger::MAX_DELETED_TOMBSTONES);
+    assert_eq!(total_entries, super::store::MAX_DELETED_TOMBSTONES);
+    Ok(())
+}
+
+#[test]
+fn platform_csi_store_enforces_cluster_ownership_and_persists_snapshots() -> model::Result<()> {
+    let tables = MockCsiPlatformTable::new();
+    let cluster_a = [0xAA; 16];
+    let cluster_b = [0xBB; 16];
+
+    let store_a = PlatformTableCsiStore::open(tables.client(), &cluster_a)?;
+    // Reopening for another cluster must fail closed with Conflict.
+    assert!(matches!(
+        PlatformTableCsiStore::open(tables.client(), &cluster_b),
+        Err(Error::Conflict(_))
+    ));
+
+    let snap = SnapshotRecord {
+        snapshot_id: "snap-0001".to_owned(),
+        source_volume_id: config::hex([0x42; 16]),
+        bytes: MIN_VOLUME,
+        created_at_ms: 1_700_000_000_000,
+        ready: true,
+    };
+    store_a.put_snapshot(&snap)?;
+    let reopened = PlatformTableCsiStore::open(tables.client(), &cluster_a)?;
+    assert_eq!(reopened.get_snapshot("snap-0001")?, Some(snap));
+    reopened.delete_snapshot("snap-0001")?;
+    assert_eq!(reopened.get_snapshot("snap-0001")?, None);
+    Ok(())
+}
+
+#[test]
+fn controller_config_rejects_legacy_local_state_and_static_credentials() -> model::Result<()> {
+    let valid_toml = r#"
+socket = "/run/csi/csi.sock"
+cluster = "11111111111111111111111111111111"
+controller_seeds = ["https://gamja-controller.gamja.svc:7443"]
+pki_dir = "/run/gamja/pki"
+node_id = "gamja-csi-0"
+rendezvous = true
+"#;
+    let cfg: ControllerConfig = toml::from_str(valid_toml).unwrap();
+    cfg.validate()?;
+    let boot = cfg.build_bootstrap_config()?;
+    assert!(matches!(
+        boot.mode,
+        transport::BootstrapMode::Cluster { .. }
+    ));
+
+    // Legacy local state, static credentials, and static owners must be hard-rejected.
+    for legacy_field in [
+        r#"state = "/var/lib/gamja/csi.img""#,
+        "[credentials]\nca = \"/a\"\ncertificate = \"/b\"\nkey = \"/c\"",
+        "[[owners]]\nshard = 1\npool = \"22222222222222222222222222222222\"\naddress = \"127.0.0.1:7001\"\nepoch = 1\ncapacity = 1048576",
+    ] {
+        let bad = format!("{valid_toml}\n{legacy_field}\n");
+        assert!(
+            toml::from_str::<ControllerConfig>(&bad).is_err(),
+            "legacy field should be rejected: {legacy_field}"
+        );
+    }
+
+    // Non-HTTPS controller seed must be rejected.
+    let insecure_toml = r#"
+socket = "/run/csi/csi.sock"
+cluster = "11111111111111111111111111111111"
+controller_seeds = ["http://gamja-controller.gamja.svc:7443"]
+"#;
+    let insecure: ControllerConfig = toml::from_str(insecure_toml).unwrap();
+    assert!(insecure.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn discover_targets_builds_pooled_block_admin_clients_from_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = pki::now_secs();
+    let (_, ca) = pki::CaAuthority::generate("csi-discover", now)?;
+    let ck = pki::generate_keypair_and_pop(|_| Vec::new())?;
+    let ccert = ca.sign_leaf(&pki::LeafCertSpec {
+        serial: 1,
+        role: contracts::controller::PeerRole::CsiController,
+        node_id: "csi-test",
+        dns_names: &[],
+        ip_addrs: &[],
+        pubkey_sec1: &ck.pubkey_sec1,
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+    let pool = transport::AgentPool::direct(
+        transport::AgentEndpoint::direct("127.0.0.1:19401".parse()?),
+        transport::AgentPoolConfig::mtls(
+            ca.cert_pem().as_bytes(),
+            ccert.cert_pem.as_bytes(),
+            ck.key_pem.as_bytes(),
+        )?,
+    )?;
+    let mk_agent = |id: u8, port: u16, shard: u32| -> contracts::controller::AgentRecord {
+        let pool_hex = config::hex([id; 16]);
+        let rid = contracts::replication::ReplicaId([id; 16]).to_hex();
+        let gid = contracts::replication::ReplicaGroupId([1; 16]).to_hex();
+        serde_json::from_str(&format!(
+            r#"{{"replica_id":"{rid}","pool_id":"{pool_hex}","node_id":"node-{id}","rack":"rack-{id}","rpc_addr":"127.0.0.1:{port}","role":"primary","node_state":"active","last_heartbeat_ms":1,"labels":{{"block_shard":"{shard}","block_epoch":"3"}},"last_status":{{"replica_id":"{rid}","pool_id":"{pool_hex}","node_id":"node-{id}","rack":"rack-{id}","node_state":"active","role":"primary","group_id":"{gid}","last_term":1,"last_order":1,"committed_order":1,"applied_order":1,"generation":3,"uptime_secs":10,"version":"0.1.0","rpc_addr":"127.0.0.1:{port}","disk":{{"capacity_bytes":67108864,"committed_bytes":0,"reusable_bytes":0,"unallocated_bytes":67108864,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":67108864,"used_bytes":0,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
+        ))
+        .unwrap()
+    };
+    let snap = contracts::controller::ClusterSnapshot {
+        cluster_id: "csi-discover".into(),
+        revision: 1,
+        term: contracts::replication::AuthorityTerm(1),
+        committed_order: 1,
+        applied_order: 1,
+        leader_id: contracts::replication::ReplicaId([1; 16]),
+        leader_addr: "https://127.0.0.1:7443".into(),
+        quorum_size: 1,
+        controllers: vec![],
+        agents: vec![mk_agent(1, 19401, 10), mk_agent(2, 19402, 20)],
+        replica_groups: vec![],
+        ca_sha256_pin: ca.sha256_pin(),
+        active_join_tokens: 0,
+        issued_certs_count: 1,
+        audit_head_seq: 0,
+        audit_head_hash: [0; 32],
+        captured_at_ms: 0,
+    };
+    let targets = discover_targets(&snap, &pool)?;
+    assert_eq!(targets.len(), 2);
+    let t1 = &targets[&config::hex([1; 16])];
+    assert_eq!(t1.route.shard, 10);
+    assert_eq!(t1.route.epoch, 3);
+    assert_eq!(t1.admin.shard(), ShardId(10));
+    assert_eq!(t1.admin.pool_id(), [1; 16]);
+    let t2 = &targets[&config::hex([2; 16])];
+    assert_eq!(t2.route.shard, 20);
+    assert_eq!(t2.admin.shard(), ShardId(20));
+    assert_eq!(t2.admin.pool_id(), [2; 16]);
     Ok(())
 }

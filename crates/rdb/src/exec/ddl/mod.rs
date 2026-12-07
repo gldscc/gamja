@@ -33,7 +33,7 @@ impl RdbEngine {
                 template,
             } => self.exec_create_database(session, &name, if_not_exists, template.as_deref()),
             Statement::DropDatabase { name, if_exists } => {
-                if self.catalog.get_database(cluster, &name)?.is_none() {
+                let Some(db) = self.catalog.get_database(cluster, &name)? else {
                     if if_exists {
                         return Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id));
                     }
@@ -41,6 +41,20 @@ impl RdbEngine {
                         RdbErrorCode::InvalidCatalogName,
                         format!("database \"{name}\" does not exist"),
                     ));
+                };
+                let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+                for ix in self.catalog.list_indexes(db.db_id)? {
+                    if matches!(
+                        ix.method,
+                        crate::catalog::IndexMethod::Hnsw | crate::catalog::IndexMethod::Spfresh
+                    ) {
+                        let store = self.store_for_table(root_db_id, ix.table_oid)?;
+                        self.vector_indexes.drop_index(
+                            (db.db_id, ix.index_oid),
+                            &store,
+                            self.slab.as_ref(),
+                        )?;
+                    }
                 }
                 self.catalog.delete_database(cluster, &name)?;
                 Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id))
@@ -84,8 +98,29 @@ impl RdbEngine {
                     ));
                 }
                 if cascade {
+                    let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
                     for t in self.catalog.list_tables(db.db_id)? {
                         if t.schema_name.eq_ignore_ascii_case(&name) {
+                            let store = self.store_for_table(root_db_id, t.table_oid)?;
+                            for ix in self.catalog.list_indexes_for_table(db.db_id, t.table_oid)? {
+                                if matches!(
+                                    ix.method,
+                                    crate::catalog::IndexMethod::Hnsw
+                                        | crate::catalog::IndexMethod::Spfresh
+                                ) {
+                                    self.vector_indexes.drop_index(
+                                        (db.db_id, ix.index_oid),
+                                        &store,
+                                        self.slab.as_ref(),
+                                    )?;
+                                }
+                                self.catalog.delete_index(
+                                    cluster,
+                                    db.db_id,
+                                    &ix.schema_name,
+                                    &ix.name,
+                                )?;
+                            }
                             self.catalog.delete_table(
                                 cluster,
                                 db.db_id,
@@ -125,12 +160,17 @@ impl RdbEngine {
                         "table \"{s}.{name}\" does not exist"
                     )));
                 };
+                let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+                let store = self.store_for_table(root_db_id, tbl.table_oid)?;
                 for ix in self
                     .catalog
                     .list_indexes_for_table(db.db_id, tbl.table_oid)?
                 {
-                    self.vector_indexes
-                        .drop_index((db.db_id, ix.index_oid), self.slab.as_ref());
+                    self.vector_indexes.drop_index(
+                        (db.db_id, ix.index_oid),
+                        &store,
+                        self.slab.as_ref(),
+                    )?;
                     self.catalog
                         .delete_index(cluster, db.db_id, &ix.schema_name, &ix.name)?;
                 }
@@ -172,8 +212,13 @@ impl RdbEngine {
                 });
                 match existing {
                     Some(ix) => {
-                        self.vector_indexes
-                            .drop_index((db.db_id, ix.index_oid), self.slab.as_ref());
+                        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+                        let store = self.store_for_table(root_db_id, ix.table_oid)?;
+                        self.vector_indexes.drop_index(
+                            (db.db_id, ix.index_oid),
+                            &store,
+                            self.slab.as_ref(),
+                        )?;
                         self.catalog.delete_index(cluster, db.db_id, &s, &name)?;
                         Ok(empty_result(RdbCommandTag::DropIndex, session.tx_id))
                     }

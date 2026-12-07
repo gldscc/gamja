@@ -2,9 +2,9 @@
 mod relocation;
 pub use relocation::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
-use super::ledger::{
-    Attachment, DELETED_TOMBSTONE_TTL_MS, Ledger, MAX_DELETED_TOMBSTONES, MAX_VOLUMES, Phase,
-    Volume,
+use super::store::{
+    Attachment, DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES, MAX_VOLUMES, Phase,
+    PlatformTableCsiStore, Volume,
 };
 use crate::{
     config::{self, Route, STRIPE_BYTES},
@@ -32,7 +32,7 @@ pub(super) trait DetachAuthority: Send + Sync {
 }
 
 pub(super) struct Control {
-    ledger: Mutex<Ledger>,
+    store: Mutex<PlatformTableCsiStore>,
     cluster: [u8; 16],
     targets: BTreeMap<String, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
@@ -57,7 +57,7 @@ impl From<Error> for Rejection {
 
 impl Control {
     pub(super) fn new(
-        ledger: Ledger,
+        store: PlatformTableCsiStore,
         cluster: [u8; 16],
         targets: BTreeMap<String, Target>,
         failover: Option<Arc<dyn DetachAuthority>>,
@@ -65,19 +65,19 @@ impl Control {
         rendezvous: bool,
     ) -> model::Result<Self> {
         let control = Self {
-            ledger: Mutex::new(ledger),
+            store: Mutex::new(store),
             cluster,
             targets,
             failover,
             control_plane,
             rendezvous,
         };
-        control.ledger.lock().purge_deleted(
+        control.store.lock().purge_deleted(
             model::time::now_ms(),
             DELETED_TOMBSTONE_TTL_MS,
             MAX_DELETED_TOMBSTONES,
         )?;
-        control.ledger.lock().visit(|volume| {
+        control.store.lock().visit(|volume| {
             if volume.phase != Phase::Deleted {
                 control.verify(&volume)?;
             }
@@ -133,16 +133,19 @@ impl Control {
         config::hex(prefix)
     }
 
-    fn reserved_locked(&self, ledger: &Ledger) -> model::Result<(usize, BTreeMap<String, u64>)> {
+    fn reserved_locked(
+        &self,
+        store: &PlatformTableCsiStore,
+    ) -> model::Result<(usize, BTreeMap<String, u64>)> {
         let mut used = BTreeMap::<String, u64>::new();
         let mut active_count = 0usize;
-        ledger.visit(|volume| {
+        store.visit(|volume| {
             if volume.phase != Phase::Deleted {
                 active_count += 1;
                 let layout = Self::layout(&volume)?;
                 let staging = match &volume.attachment {
                     Attachment::MovingLane { request, phase }
-                        if *phase != super::ledger::LanePhase::Published =>
+                        if *phase != super::store::LanePhase::Published =>
                     {
                         Some(&request.intent.change.destination)
                     }
@@ -249,7 +252,7 @@ impl Control {
         limit: u64,
     ) -> Result<(String, u64), Rejection> {
         let id = self.volume_id(&name);
-        let existing = self.ledger.lock().find(&id)?;
+        let existing = self.store.lock().find(&id)?;
         let mut record = match existing {
             Some(record) => {
                 Self::validate_existing_create(&record, &name, size, limit)?;
@@ -260,20 +263,20 @@ impl Control {
             }
             None => {
                 self.admit_mutation()?;
-                let ledger = self.ledger.lock();
-                if let Some(record) = ledger.find(&id)? {
+                let store = self.store.lock();
+                if let Some(record) = store.find(&id)? {
                     Self::validate_existing_create(&record, &name, size, limit)?;
                     record
                 } else {
-                    ledger.purge_deleted(
+                    store.purge_deleted(
                         model::time::now_ms(),
                         DELETED_TOMBSTONE_TTL_MS,
                         MAX_DELETED_TOMBSTONES,
                     )?;
-                    let (count, used) = self.reserved_locked(&ledger)?;
+                    let (count, used) = self.reserved_locked(&store)?;
                     if count >= MAX_VOLUMES {
                         return Err(Rejection::Limit(
-                            "CSI reservation ledger has reached its record limit",
+                            "CSI reservation store has reached its record limit",
                         ));
                     }
                     let routes = self.select(config::identity(&id)?, size, &used)?;
@@ -287,7 +290,7 @@ impl Control {
                         generation: 0,
                         attachment: Attachment::Detached,
                     };
-                    ledger.save(&record)?;
+                    store.save(&record)?;
                     record
                 }
             }
@@ -300,7 +303,7 @@ impl Control {
                 owner.create(layout.volume(), OwnerEpoch(route.epoch), shard_bytes)
             })?;
             record.phase = Phase::Ready;
-            self.ledger.lock().save(&record)?;
+            self.store.lock().save(&record)?;
         }
         Ok((record.id, record.bytes))
     }
@@ -335,16 +338,16 @@ impl Control {
         }
         self.admit_mutation()?;
         record.phase = Phase::Deleting;
-        self.ledger.lock().save(&record)?;
+        self.store.lock().save(&record)?;
         self.each(&record, |route, owner, layout| {
             owner.delete(layout.volume(), OwnerEpoch(route.epoch))
         })?;
         let deleted_at = model::time::now_ms();
         record.phase = Phase::Deleted;
         record.deleted_at_ms = Some(deleted_at);
-        let ledger = self.ledger.lock();
-        ledger.save(&record)?;
-        ledger
+        let store = self.store.lock();
+        store.save(&record)?;
+        store
             .purge_deleted(deleted_at, DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES)
             .map(|_| ())
             .map_err(Into::into)
@@ -358,7 +361,7 @@ impl Control {
 
     fn find(&self, id: &str) -> Result<Option<Volume>, Rejection> {
         config::identity(id)?;
-        self.ledger.lock().find(id).map_err(Into::into)
+        self.store.lock().find(id).map_err(Into::into)
     }
 
     pub(super) fn publish(&self, id: &str, node: String) -> Result<PublishGrant, Rejection> {
@@ -375,7 +378,7 @@ impl Control {
                     .checked_add(1)
                     .ok_or_else(|| Rejection::Limit("writer generations exhausted"))?;
                 record.attachment = Attachment::Attaching(node.clone());
-                self.ledger.lock().save(&record)?;
+                self.store.lock().save(&record)?;
             }
             Attachment::Attaching(previous) if previous == &node => self.admit_mutation()?,
             Attachment::Active(previous) if previous == &node => {}
@@ -400,7 +403,7 @@ impl Control {
             owner.grant(layout.volume(), OwnerEpoch(route.epoch), attachment)
         })?;
         record.attachment = Attachment::Active(node);
-        self.ledger.lock().save(record)?;
+        self.store.lock().save(record)?;
         model::log::info(
             "csi_writer",
             "granted",
@@ -448,10 +451,10 @@ impl Control {
         };
         self.admit_mutation()?;
         record.attachment = Attachment::Revoking(attached);
-        self.ledger.lock().save(&record)?;
+        self.store.lock().save(&record)?;
         self.revoke(&record, attachment)?;
         record.attachment = Attachment::Detached;
-        self.ledger.lock().save(&record)?;
+        self.store.lock().save(&record)?;
         model::log::info(
             "csi_writer",
             "detached",

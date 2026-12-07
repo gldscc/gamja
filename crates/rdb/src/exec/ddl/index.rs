@@ -115,7 +115,7 @@ impl RdbEngine {
                 }
             }
             self.vector_indexes
-                .build_index(&meta, dim, &initial, self.slab.as_ref())?;
+                .build_index(&meta, dim, &initial, &store, self.slab.as_ref())?;
         } else {
             let mut mutations = Vec::new();
             let mut seen_unique = std::collections::BTreeSet::new();

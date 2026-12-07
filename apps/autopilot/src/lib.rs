@@ -14,7 +14,8 @@ pub use backend::ControllerBackend;
 pub use config::{AutopilotAppConfig, AutopilotTokenConfig};
 pub use service::{AskRequest, AutopilotService, SetModeRequest};
 
-use autopilot::FileAutopilotStore;
+use autopilot::PlatformTableAutopilotStore;
+use contracts::table::PlatformTableClient;
 use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::{Error, Result};
 use server::{AutopilotHttpServer, start_api_server, start_ops_server};
@@ -99,7 +100,7 @@ pub struct AutopilotNode {
     api_server: Option<AutopilotHttpServer>,
     ops_server: Option<MetricsServerHandle>,
     subscriber: Option<EventSubscriberHandle>,
-    state_store: Option<Arc<FileAutopilotStore>>,
+    state_store: Option<Arc<PlatformTableAutopilotStore>>,
     bootstrap: Option<BootstrapHandle>,
 }
 
@@ -110,7 +111,7 @@ impl AutopilotNode {
             Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into())
         })?;
         config.validate()?;
-        let (bootstrap, controller) = match config.build_bootstrap_config()? {
+        let (bootstrap, controller, platform_tables) = match config.build_bootstrap_config()? {
             Some(boot_cfg) => {
                 let boot_res = tokio::task::spawn_blocking(move || bootstrap(boot_cfg, None))
                     .await
@@ -118,7 +119,8 @@ impl AutopilotNode {
                 match boot_res {
                     Ok(handle) => {
                         let ctrl = handle.controller().cloned();
-                        (Some(handle), ctrl)
+                        let pt = handle.agent_pool().platform_tables();
+                        (Some(handle), ctrl, Some(pt))
                     }
                     Err(Error::NotFound) if config.join_token.is_none() => {
                         if let Some(dir) = &config.tls_dir {
@@ -126,7 +128,7 @@ impl AutopilotNode {
                                 config.controller_endpoints.clone(),
                                 dir,
                             )?;
-                            (None, Some(ctrl))
+                            (None, Some(ctrl), None)
                         } else {
                             return Err(Error::NotFound);
                         }
@@ -134,40 +136,45 @@ impl AutopilotNode {
                     Err(err) => return Err(err),
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        Self::start_internal(config, controller, bootstrap).await
+        Self::start_internal(config, controller, platform_tables, bootstrap).await
     }
 
     async fn start_internal(
         config: AutopilotAppConfig,
         controller: Option<ControllerClient>,
+        platform_tables: Option<PlatformTableClient>,
         bootstrap: Option<BootstrapHandle>,
     ) -> Result<Self> {
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let poll_interval = Duration::from_millis(config.event_poll_interval_ms);
-        let state_store = match &config.state_dir {
-            Some(dir) => {
+        let state_store = match platform_tables {
+            Some(pt) => {
                 let seq = REPLICA_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
                 let holder_id = format!("{}-pid{}-{seq}", config.node_id, std::process::id());
-                let store = Arc::new(FileAutopilotStore::open(
-                    dir,
-                    holder_id,
-                    config.replica_lease_ttl_ms,
-                )?);
-                store
-                    .try_become_leader(autopilot::now_ms())
-                    .map_err(Error::backend_message)?;
+                let ttl_ms = config.replica_lease_ttl_ms;
+                let store = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let store = Arc::new(PlatformTableAutopilotStore::open(pt, holder_id, ttl_ms)?);
+                    store
+                        .try_become_leader(autopilot::now_ms())
+                        .map_err(Error::backend_message)?;
+                    Ok(store)
+                })
+                .await
+                .map_err(|_| Error::ResourceExhausted("autopilot store init failed".into()))??;
                 Some(store)
             }
             None => None,
         };
         let backend = Arc::new(ControllerBackend::new(controller.clone()));
-        let service = Arc::new(AutopilotService::new_with_store(
-            config.ai,
-            backend,
-            state_store.clone(),
-        )?);
+        let ai_cfg = config.ai;
+        let store_for_svc = state_store.clone();
+        let service = tokio::task::spawn_blocking(move || {
+            AutopilotService::new_with_store(ai_cfg, backend, store_for_svc).map(Arc::new)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("autopilot service init failed".into()))??;
 
         let api_server = start_api_server(
             config.listen_addr,
@@ -226,7 +233,7 @@ impl AutopilotNode {
             sub.shutdown().await;
         }
         if let Some(store) = self.state_store.take() {
-            let _ = store.release_lease();
+            let _ = tokio::task::spawn_blocking(move || store.release_lease()).await;
         }
         let mut first_err: Option<Error> = None;
         if let Some(api) = self.api_server.take()

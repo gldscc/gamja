@@ -285,6 +285,21 @@ pub(super) const CSI_CONTROLLER_POLICY_JSON: &str = r#"{
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "CsiControllerRpcRoutes",
+      "Effect": "Allow",
+      "Action": "peer:RpcInvoke",
+      "Resource": [
+        "arn:gamja:rpc:::/v1/platform-table/rpc",
+        "arn:gamja:rpc:::/v1/platform-table/ensure"
+      ]
+    },
+    {
+      "Sid": "CsiControllerPlatformTableReadWrite",
+      "Effect": "Allow",
+      "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
+      "Resource": "arn:gamja:platform-table:::service/csi/*"
+    },
+    {
       "Sid": "CsiControllerBlockAdmin",
       "Effect": "Allow",
       "Action": "peer:BlockAdmin",

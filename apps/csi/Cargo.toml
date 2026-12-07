@@ -12,11 +12,10 @@ workspace = true
 placement = { path = "../../crates/placement" }
 base64.workspace = true
 bytes.workspace = true
-contracts = { path = "../../crates/contracts", features = ["block"] }
+contracts = { path = "../../crates/contracts", features = ["block", "control", "table"] }
 http.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
-kv = { path = "../../crates/kv" }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 transport = { path = "../../crates/transport" }
@@ -30,7 +29,6 @@ toml.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tower = { workspace = true, features = ["util"] }
-volume = { path = "../../crates/volume" }
 zeroize.workspace = true
 
 [build-dependencies]

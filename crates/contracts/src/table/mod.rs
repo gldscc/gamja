@@ -86,7 +86,7 @@ pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
 pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId};
 pub use platform_client::PlatformTableClient;
 pub use ports::{
-    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TablePort,
+    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TablePort,
     VectorSearchPort,
 };
 pub use schema::{

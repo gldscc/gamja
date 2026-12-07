@@ -43,6 +43,7 @@ enum RespTag {
     Metrics = 17,
     HybridQuery = 18,
     MultiVectorQuery = 19,
+    TableList = 20,
 }
 
 impl RespTag {
@@ -68,6 +69,7 @@ impl RespTag {
             TableRpcResponse::Metrics(_) => Self::Metrics,
             TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
             TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
+            TableRpcResponse::TableList(_) => Self::TableList,
         }
     }
 
@@ -93,6 +95,7 @@ impl RespTag {
             17 => Ok(Self::Metrics),
             18 => Ok(Self::HybridQuery),
             19 => Ok(Self::MultiVectorQuery),
+            20 => Ok(Self::TableList),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -163,6 +166,13 @@ impl Writer<'_> {
             TableRpcResponse::MultiVectorQuery(r) => {
                 self.u8(tag as u8);
                 self.write_multi_vector_query_resp(r)
+            }
+            TableRpcResponse::TableList(tables) => {
+                self.u8(tag as u8);
+                self.vec(tables, |w, s| {
+                    s.validate()?;
+                    w.write_schema(s)
+                })
             }
         }
     }
@@ -353,6 +363,11 @@ impl<'a> Reader<'a> {
             RespTag::MultiVectorQuery => Ok(TableRpcResponse::MultiVectorQuery(
                 self.read_multi_vector_query_resp()?,
             )),
+            RespTag::TableList => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
+                let s = r.read_schema()?;
+                s.validate()?;
+                Ok(s)
+            })?)),
         }
     }
 
@@ -809,7 +824,7 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (13, TableRpcResponse::TableSchema(Box::new(schema))),
+            (13, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
@@ -864,9 +879,10 @@ mod tests {
                     }),
                 }),
             ),
+            (20, TableRpcResponse::TableList(vec![schema])),
         ];
 
-        assert_eq!(cases.len(), 20);
+        assert_eq!(cases.len(), 21);
         for (expected_tag, resp) in cases {
             let encoded = encode_rpc_response(&resp).unwrap();
             assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
@@ -881,7 +897,7 @@ mod tests {
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
-        assert!(decode_rpc_response(&frame(20, &[])).is_err());
+        assert!(decode_rpc_response(&frame(21, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

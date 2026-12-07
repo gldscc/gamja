@@ -78,3 +78,10 @@ pub trait PlatformTableEnsurePort: Send + Sync {
         req: &super::schema::EnsurePlatformTablesRequest,
     ) -> Result<super::schema::EnsurePlatformTablesReply>;
 }
+
+/// Direct-agent user-table DDL port (`CreateTable`, `ListTables`, `DeleteTable`) for controller-less topologies.
+pub trait TableDdlPort: Send + Sync {
+    fn create_table(&self, schema: &TableSchema) -> Result<()>;
+    fn list_tables(&self) -> Result<Vec<TableSchema>>;
+    fn delete_table(&self, table_id: TableId) -> Result<()>;
+}

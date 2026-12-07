@@ -1,0 +1,558 @@
+//! Durable KV + `SlabFabric` binary persistence for `crates/rdb` `pgvector` indexes.
+//!
+//! Layout inside each shard's `volume::Store` (`\x83rdb/v` prefix):
+//! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `m` -> manifest (method, metric, dim,
+//!   next_id, generation, and authoritative `SlabFabric` `ExtentPtr` for `CentroidDirectory`)
+//! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `p` + `list_id:u32be` -> encoded `PostingList`
+//! - `\x83rdb/v` + `db_id:u32be` + `index_oid:u32be` + `k` + `rec_id:u64be` -> `(list_id, version, pk)`
+
+use crate::catalog::IndexMethod;
+use contracts::{
+    rdb::{RdbError, RdbResult},
+    slab::{ExtentPtr, SlabPort},
+};
+use model::binary::{ByteCursor, checked_u32_len};
+use std::collections::BTreeMap;
+use vector::{
+    DistanceMetric,
+    spfresh::{CentroidDirectory, PostingList, PostingListId},
+};
+use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
+
+use super::VectorIndexKey;
+
+const VEC_IDX_PREFIX: &[u8] = b"\x83rdb/v";
+const TAG_MANIFEST: u8 = b'm';
+const TAG_POSTING: u8 = b'p';
+const TAG_RECORD: u8 = b'k';
+const MANIFEST_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 1;
+const MAX_EXTENT_PTR_BYTES: usize = 256;
+const MAX_PK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VectorIndexManifest {
+    pub(super) method: IndexMethod,
+    pub(super) metric: DistanceMetric,
+    pub(super) dim: usize,
+    pub(super) next_id: u64,
+    pub(super) generation: u64,
+    pub(super) dir_extent_ptr: Option<ExtentPtr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordMapping {
+    pub(super) list_id: Option<PostingListId>,
+    pub(super) version: u64,
+    pub(super) pk: Vec<u8>,
+}
+
+pub(super) struct HydratedVectorIndex {
+    pub(super) manifest: VectorIndexManifest,
+    pub(super) directory: CentroidDirectory,
+    pub(super) lists: BTreeMap<PostingListId, PostingList>,
+    pub(super) id_to_pk: BTreeMap<u64, Vec<u8>>,
+    pub(super) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
+}
+
+pub(super) struct DurableBuildBatch<'a> {
+    pub(super) key: VectorIndexKey,
+    pub(super) manifest: &'a VectorIndexManifest,
+    pub(super) directory: &'a CentroidDirectory,
+    pub(super) lists: &'a BTreeMap<PostingListId, PostingList>,
+    pub(super) records: &'a [(u64, RecordMapping)],
+}
+
+pub(super) struct DurableDeltaBatch<'a> {
+    pub(super) key: VectorIndexKey,
+    pub(super) manifest: &'a VectorIndexManifest,
+    pub(super) directory: &'a CentroidDirectory,
+    pub(super) updated_lists: &'a [PostingList],
+    pub(super) deleted_list_ids: &'a [PostingListId],
+    pub(super) put_records: &'a [(u64, RecordMapping)],
+    pub(super) delete_record_ids: &'a [u64],
+}
+
+pub(super) fn index_prefix(key: VectorIndexKey) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VEC_IDX_PREFIX.len() + 8);
+    out.extend_from_slice(VEC_IDX_PREFIX);
+    out.extend_from_slice(&key.0.to_be_bytes());
+    out.extend_from_slice(&key.1.to_be_bytes());
+    out
+}
+
+pub(super) fn manifest_key(key: VectorIndexKey) -> Vec<u8> {
+    let mut out = index_prefix(key);
+    out.push(TAG_MANIFEST);
+    out
+}
+
+pub(super) fn posting_prefix(key: VectorIndexKey) -> Vec<u8> {
+    let mut out = index_prefix(key);
+    out.push(TAG_POSTING);
+    out
+}
+
+pub(super) fn posting_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8> {
+    let mut out = posting_prefix(key);
+    out.extend_from_slice(&list_id.to_be_bytes());
+    out
+}
+
+pub(super) fn record_prefix(key: VectorIndexKey) -> Vec<u8> {
+    let mut out = index_prefix(key);
+    out.push(TAG_RECORD);
+    out
+}
+
+pub(super) fn record_key(key: VectorIndexKey, rec_id: u64) -> Vec<u8> {
+    let mut out = record_prefix(key);
+    out.extend_from_slice(&rec_id.to_be_bytes());
+    out
+}
+
+fn metric_to_u8(metric: DistanceMetric) -> u8 {
+    match metric {
+        DistanceMetric::L2 => 0,
+        DistanceMetric::Cosine => 1,
+        DistanceMetric::Dot => 2,
+    }
+}
+
+fn metric_from_u8(tag: u8) -> model::Result<DistanceMetric> {
+    match tag {
+        0 => Ok(DistanceMetric::L2),
+        1 => Ok(DistanceMetric::Cosine),
+        2 => Ok(DistanceMetric::Dot),
+        _ => Err(model::Error::corruption(
+            "unknown vector distance metric tag",
+        )),
+    }
+}
+
+pub(super) fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
+    let dim = checked_u32_len(m.dim, "vector index dim").map_err(RdbError::from_model_error)?;
+    let mut out = Vec::with_capacity(64);
+    out.push(MANIFEST_VERSION);
+    out.push(m.method as u8);
+    out.push(metric_to_u8(m.metric));
+    out.extend_from_slice(&dim.to_be_bytes());
+    out.extend_from_slice(&m.next_id.to_be_bytes());
+    out.extend_from_slice(&m.generation.to_be_bytes());
+    match &m.dir_extent_ptr {
+        None => out.push(0),
+        Some(ptr) => {
+            let encoded = ptr.encode().map_err(RdbError::from_model_error)?;
+            let len = checked_u32_len(encoded.len(), "vector dir extent ptr")
+                .map_err(RdbError::from_model_error)?;
+            out.push(1);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&encoded);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
+    let mut cur = ByteCursor::new(bytes);
+    let version = cur.read_u8().map_err(RdbError::from_model_error)?;
+    if version != MANIFEST_VERSION {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "unsupported vector index manifest version",
+        )));
+    }
+    let method = IndexMethod::from_u8(cur.read_u8().map_err(RdbError::from_model_error)?)
+        .ok_or_else(|| {
+            RdbError::from_model_error(model::Error::corruption("invalid vector index method"))
+        })?;
+    let metric = metric_from_u8(cur.read_u8().map_err(RdbError::from_model_error)?)
+        .map_err(RdbError::from_model_error)?;
+    let dim = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
+    let next_id = cur.read_u64_be().map_err(RdbError::from_model_error)?;
+    let generation = cur.read_u64_be().map_err(RdbError::from_model_error)?;
+    let has_ptr = cur.read_u8().map_err(RdbError::from_model_error)?;
+    let dir_extent_ptr = match has_ptr {
+        0 => None,
+        1 => {
+            let len = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
+            if len > MAX_EXTENT_PTR_BYTES {
+                return Err(RdbError::from_model_error(model::Error::corruption(
+                    "vector dir extent ptr exceeds bound",
+                )));
+            }
+            let raw = cur.read_slice(len).map_err(RdbError::from_model_error)?;
+            Some(ExtentPtr::decode(raw).map_err(RdbError::from_model_error)?)
+        }
+        _ => {
+            return Err(RdbError::from_model_error(model::Error::corruption(
+                "invalid vector dir extent ptr flag",
+            )));
+        }
+    };
+    if !cur.is_empty() {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "trailing bytes in vector index manifest",
+        )));
+    }
+    Ok(VectorIndexManifest {
+        method,
+        metric,
+        dim,
+        next_id,
+        generation,
+        dir_extent_ptr,
+    })
+}
+
+pub(super) fn encode_record(rec: &RecordMapping) -> RdbResult<Vec<u8>> {
+    let pk_len =
+        checked_u32_len(rec.pk.len(), "vector record pk").map_err(RdbError::from_model_error)?;
+    let mut out = Vec::with_capacity(18 + rec.pk.len());
+    out.push(RECORD_VERSION);
+    match rec.list_id {
+        None => out.push(0),
+        Some(lid) => {
+            out.push(1);
+            out.extend_from_slice(&lid.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&rec.version.to_be_bytes());
+    out.extend_from_slice(&pk_len.to_be_bytes());
+    out.extend_from_slice(&rec.pk);
+    Ok(out)
+}
+
+pub(super) fn decode_record(bytes: &[u8]) -> RdbResult<RecordMapping> {
+    let mut cur = ByteCursor::new(bytes);
+    let version = cur.read_u8().map_err(RdbError::from_model_error)?;
+    if version != RECORD_VERSION {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "unsupported vector index record version",
+        )));
+    }
+    let list_id = match cur.read_u8().map_err(RdbError::from_model_error)? {
+        0 => None,
+        1 => Some(cur.read_u32_be().map_err(RdbError::from_model_error)?),
+        _ => {
+            return Err(RdbError::from_model_error(model::Error::corruption(
+                "invalid vector record list flag",
+            )));
+        }
+    };
+    let rec_version = cur.read_u64_be().map_err(RdbError::from_model_error)?;
+    let pk_len = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
+    if pk_len > MAX_PK_BYTES {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "vector record pk exceeds bound",
+        )));
+    }
+    let pk = cur
+        .read_slice(pk_len)
+        .map_err(RdbError::from_model_error)?
+        .to_vec();
+    if !cur.is_empty() {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "trailing bytes in vector index record",
+        )));
+    }
+    Ok(RecordMapping {
+        list_id,
+        version: rec_version,
+        pk,
+    })
+}
+
+fn scan_prefix_entries(snap: &Snapshot, prefix: &[u8]) -> RdbResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap
+            .scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)
+            .map_err(RdbError::from_model_error)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        let len = page.entries.len();
+        cursor = page.entries.last().map(|(k, _)| k.clone());
+        out.extend(page.entries.iter().cloned());
+        if len < volume::tree::MAX_SCAN {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn read_manifest(
+    store: &Store,
+    key: VectorIndexKey,
+) -> RdbResult<Option<VectorIndexManifest>> {
+    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    let mkey = manifest_key(key);
+    let raw = snap
+        .get_with(&mkey, |v| Ok(v.to_vec()))
+        .map_err(RdbError::from_model_error)?;
+    raw.as_deref().map(decode_manifest).transpose()
+}
+
+/// Atomically persist a freshly built vector index (KV manifest + postings + records + `SlabFabric`
+/// centroid directory) and release any replaced `SlabFabric` extent on commit (or the newly
+/// allocated extent on failure).
+pub(super) fn persist_full_index(
+    batch: &DurableBuildBatch<'_>,
+    store: &Store,
+    slab: &dyn SlabPort,
+) -> RdbResult<Option<ExtentPtr>> {
+    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    let pfx = index_prefix(batch.key);
+    let old_entries = scan_prefix_entries(&snap, &pfx)?;
+    let old_ptr = old_entries
+        .iter()
+        .find(|(k, _)| k.as_slice() == manifest_key(batch.key).as_slice())
+        .map(|(_, v)| decode_manifest(v))
+        .transpose()?
+        .and_then(|m| m.dir_extent_ptr);
+
+    let dir_bytes = batch
+        .directory
+        .encode()
+        .map_err(RdbError::from_model_error)?;
+    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+
+    let mut manifest = batch.manifest.clone();
+    manifest.dir_extent_ptr = Some(new_ptr);
+
+    let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        Vec::with_capacity(old_entries.len() + batch.lists.len() + batch.records.len() + 1);
+    for (old_k, _) in old_entries {
+        owned_ops.push((old_k, None));
+    }
+    for (&list_id, list) in batch.lists {
+        let encoded = match list.encode() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = slab.release(&new_ptr);
+                return Err(RdbError::from_model_error(err));
+            }
+        };
+        owned_ops.push((posting_key(batch.key, list_id), Some(encoded)));
+    }
+    for (rec_id, rec) in batch.records {
+        let encoded = match encode_record(rec) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = slab.release(&new_ptr);
+                return Err(err);
+            }
+        };
+        owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
+    }
+    let manifest_bytes = match encode_manifest(&manifest) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = slab.release(&new_ptr);
+            return Err(err);
+        }
+    };
+    owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
+
+    if let Err(err) = commit_owned_ops(store, &owned_ops) {
+        let _ = slab.release(&new_ptr);
+        return Err(err);
+    }
+    if let Some(old) = old_ptr
+        && old != new_ptr
+    {
+        let _ = slab.release(&old);
+    }
+    Ok(Some(new_ptr))
+}
+
+/// Atomically persist incremental vector mutations (`upsert` / `delete`) and swap the
+/// `SlabFabric` centroid directory extent pointer with zero orphaned extents.
+pub(super) fn persist_delta(
+    batch: &DurableDeltaBatch<'_>,
+    old_ptr: Option<&ExtentPtr>,
+    store: &Store,
+    slab: &dyn SlabPort,
+) -> RdbResult<Option<ExtentPtr>> {
+    let dir_bytes = batch
+        .directory
+        .encode()
+        .map_err(RdbError::from_model_error)?;
+    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+
+    let mut manifest = batch.manifest.clone();
+    manifest.dir_extent_ptr = Some(new_ptr);
+
+    let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
+        batch.updated_lists.len()
+            + batch.deleted_list_ids.len()
+            + batch.put_records.len()
+            + batch.delete_record_ids.len()
+            + 1,
+    );
+    for list in batch.updated_lists {
+        let encoded = match list.encode() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = slab.release(&new_ptr);
+                return Err(RdbError::from_model_error(err));
+            }
+        };
+        owned_ops.push((posting_key(batch.key, list.list_id), Some(encoded)));
+    }
+    for &list_id in batch.deleted_list_ids {
+        owned_ops.push((posting_key(batch.key, list_id), None));
+    }
+    for (rec_id, rec) in batch.put_records {
+        let encoded = match encode_record(rec) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = slab.release(&new_ptr);
+                return Err(err);
+            }
+        };
+        owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
+    }
+    for &rec_id in batch.delete_record_ids {
+        owned_ops.push((record_key(batch.key, rec_id), None));
+    }
+    let manifest_bytes = match encode_manifest(&manifest) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = slab.release(&new_ptr);
+            return Err(err);
+        }
+    };
+    owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
+
+    if let Err(err) = commit_owned_ops(store, &owned_ops) {
+        let _ = slab.release(&new_ptr);
+        return Err(err);
+    }
+    if let Some(old) = old_ptr
+        && *old != new_ptr
+    {
+        let _ = slab.release(old);
+    }
+    Ok(Some(new_ptr))
+}
+
+/// Remove all persisted KV entries for `key` and release any `SlabFabric` centroid directory extent.
+pub(super) fn purge_persisted_index(
+    key: VectorIndexKey,
+    in_mem_ptr: Option<ExtentPtr>,
+    store: &Store,
+    slab: &dyn SlabPort,
+) -> RdbResult<()> {
+    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    let pfx = index_prefix(key);
+    let entries = scan_prefix_entries(&snap, &pfx)?;
+    let mkey = manifest_key(key);
+    let disk_ptr = entries
+        .iter()
+        .find(|(k, _)| k.as_slice() == mkey.as_slice())
+        .and_then(|(_, v)| decode_manifest(v).ok())
+        .and_then(|m| m.dir_extent_ptr);
+
+    if !entries.is_empty() {
+        let owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            entries.into_iter().map(|(k, _)| (k, None)).collect();
+        commit_owned_ops(store, &owned_ops)?;
+    }
+
+    match (in_mem_ptr, disk_ptr) {
+        (Some(a), Some(b)) if a == b => {
+            let _ = slab.release(&a);
+        }
+        (a, b) => {
+            if let Some(ptr) = a {
+                let _ = slab.release(&ptr);
+            }
+            if let Some(ptr) = b {
+                let _ = slab.release(&ptr);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hydrate a persisted vector index (`CentroidDirectory` from `SlabFabric`, postings & record
+/// mappings from `volume::Store`). Returns `Ok(None)` when no persisted manifest exists.
+pub(super) fn hydrate_persisted_index(
+    key: VectorIndexKey,
+    store: &Store,
+    slab: &dyn SlabPort,
+) -> RdbResult<Option<HydratedVectorIndex>> {
+    let Some(manifest) = read_manifest(store, key)? else {
+        return Ok(None);
+    };
+    let Some(ptr) = manifest.dir_extent_ptr.as_ref() else {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "persisted vector index manifest missing SlabFabric directory pointer",
+        )));
+    };
+    let dir_bytes = slab.get(ptr).map_err(RdbError::from_model_error)?;
+    let directory = CentroidDirectory::decode(&dir_bytes).map_err(RdbError::from_model_error)?;
+
+    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    let p_prefix = posting_prefix(key);
+    let mut lists = BTreeMap::new();
+    for (k, v) in scan_prefix_entries(&snap, &p_prefix)? {
+        if k.len() != p_prefix.len() + 4 {
+            return Err(RdbError::from_model_error(model::Error::corruption(
+                "corrupt vector posting key length",
+            )));
+        }
+        let lid =
+            u32::from_be_bytes(k[p_prefix.len()..].try_into().map_err(|_| {
+                RdbError::from_model_error(model::Error::corruption("bad list id"))
+            })?);
+        let list = PostingList::decode(&v).map_err(RdbError::from_model_error)?;
+        lists.insert(lid, list);
+    }
+
+    let r_prefix = record_prefix(key);
+    let mut id_to_pk = BTreeMap::new();
+    let mut pk_to_meta = BTreeMap::new();
+    for (k, v) in scan_prefix_entries(&snap, &r_prefix)? {
+        if k.len() != r_prefix.len() + 8 {
+            return Err(RdbError::from_model_error(model::Error::corruption(
+                "corrupt vector record key length",
+            )));
+        }
+        let rec_id = u64::from_be_bytes(
+            k[r_prefix.len()..]
+                .try_into()
+                .map_err(|_| RdbError::from_model_error(model::Error::corruption("bad rec id")))?,
+        );
+        let rec = decode_record(&v)?;
+        id_to_pk.insert(rec_id, rec.pk.clone());
+        pk_to_meta.insert(rec.pk, (rec_id, rec.list_id, rec.version));
+    }
+
+    Ok(Some(HydratedVectorIndex {
+        manifest,
+        directory,
+        lists,
+        id_to_pk,
+        pk_to_meta,
+    }))
+}
+
+fn commit_owned_ops(store: &Store, owned_ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> RdbResult<()> {
+    if owned_ops.is_empty() {
+        return Ok(());
+    }
+    let kv_ops: Vec<KvOp<'_>> = owned_ops
+        .iter()
+        .map(|(k, v)| match v {
+            Some(bytes) => KvOp::Put(k.as_slice(), bytes.as_slice()),
+            None => KvOp::Delete(k.as_slice()),
+        })
+        .collect();
+    store
+        .commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        .map_err(RdbError::from_model_error)?;
+    Ok(())
+}

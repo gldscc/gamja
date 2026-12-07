@@ -1,37 +1,44 @@
-//! Wiring for the CSI controller and its owner clients.
+//! Wiring for the CSI controller backed by `_gamja.csi.*` platform tables, Zero-Touch mTLS
+//! (`transport::BootstrapConfig`), and pooled `AgentPool` `BlockAdminClient` discovery.
 mod control;
-mod ledger;
 mod rpc;
+mod store;
 
 use crate::{
     blocking::{KeyedGate, volume_key},
-    config::{self, ControllerConfig},
-    credentials::OwnerTls,
+    config::{self, ControllerConfig, MAX_OWNERS, Route, STRIPE_BYTES},
     failover::Failover,
 };
-use contracts::routing::ShardId;
+use contracts::{
+    block::SECTOR_BYTES,
+    controller::{AgentRecord, ClusterSnapshot},
+    routing::ShardId,
+};
 use control::{Control, DetachAuthority, Target};
-use ledger::Ledger;
 use model::Error;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     sync::Arc,
 };
-use transport::{BlockAdminClient, ControllerClient};
+use transport::{AgentPool, BootstrapHandle};
 
 pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
 pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
+pub use store::{PlatformTableCsiStore, SnapshotRecord};
 
 pub struct Controller {
     control: Arc<Control>,
     gate: KeyedGate<String>,
+    _bootstrap: Option<BootstrapHandle>,
 }
 
 impl Controller {
-    fn from_control(control: Control) -> Self {
+    fn from_control(control: Control, bootstrap: Option<BootstrapHandle>) -> Self {
         Self {
             control: Arc::new(control),
             gate: KeyedGate::default_bounded(),
+            _bootstrap: bootstrap,
         }
     }
 
@@ -39,25 +46,29 @@ impl Controller {
         config: &ControllerConfig,
         failover: Option<Arc<crate::failover::Failover>>,
     ) -> model::Result<Self> {
-        Ok(Self::from_control(Self::open_control(config, failover)?))
+        let (control, bootstrap) = Self::open_control(config, failover)?;
+        Ok(Self::from_control(control, Some(bootstrap)))
     }
 
     pub fn rebind(config: &ControllerConfig, change: RouteChange) -> model::Result<()> {
-        Self::open_control(config, None)?.rebind(change)
+        let (control, _bootstrap) = Self::open_control(config, None)?;
+        control.rebind(change)
     }
 
     pub fn fence_relocation(
         config: &ControllerConfig,
         intent: LiveRelocation,
     ) -> model::Result<()> {
-        Self::open_control(config, None)?.fence_live(intent)
+        let (control, _bootstrap) = Self::open_control(config, None)?;
+        control.fence_live(intent)
     }
 
     pub fn finish_relocation(
         config: &ControllerConfig,
         intent: LiveRelocation,
     ) -> model::Result<PublishGrant> {
-        Self::open_control(config, None)?.finish_live(intent)
+        let (control, _bootstrap) = Self::open_control(config, None)?;
+        control.finish_live(intent)
     }
 
     async fn run_lane<U: Send + 'static>(
@@ -103,61 +114,118 @@ impl Controller {
     fn open_control(
         config: &ControllerConfig,
         failover: Option<Arc<crate::failover::Failover>>,
-    ) -> model::Result<Control> {
+    ) -> model::Result<(Control, BootstrapHandle)> {
         let cluster = config::identity(&config.cluster)?;
-        let ledger = Ledger::open(&config.state, &cluster)?;
-        let tls = OwnerTls::read(&config.credentials)?;
-        let mut targets = BTreeMap::new();
-        let mut pools = BTreeSet::new();
-        let mut addresses = BTreeSet::new();
-        for target in &config.owners {
-            let route = &target.route;
-            let pool = config::identity(&route.pool)?;
-            if !pools.insert(pool) || !addresses.insert(route.address) {
-                return Err(Error::InvalidArgument(
-                    "CSI owner routes need distinct Pools and endpoints".into(),
-                ));
-            }
-            let admin = Arc::new(BlockAdminClient::with_tls(
-                tls.client(route.address),
-                ShardId(route.shard),
-                pool,
-                &tls.ca,
-                &tls.certificate,
-                &tls.key,
-            )?);
-            targets.insert(
-                route.pool.clone(),
-                Target {
-                    route: route.clone(),
-                    capacity: target.capacity_bytes,
-                    node: target.node.clone(),
-                    weight: target.weight,
-                    admin,
-                },
-            );
-        }
+        let boot_cfg = config.build_bootstrap_config()?;
+        let handle = transport::bootstrap(boot_cfg, None)?;
+        let pool = handle.agent_pool().clone();
+        let control_plane = handle.controller().cloned().ok_or_else(|| {
+            Error::InvalidArgument("CSI controller requires gamja-controller bootstrap".into())
+        })?;
+        let store = PlatformTableCsiStore::open(pool.platform_tables(), &cluster)?;
+        let snapshot = control_plane.cluster_snapshot()?;
+        let targets = discover_targets(&snapshot, &pool)?;
         let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
-        let seeds = config.effective_controller_seeds();
-        let control_plane = if seeds.is_empty() {
-            None
-        } else {
-            Some(ControllerClient::connect_mtls(
-                seeds,
-                &tls.ca,
-                &tls.certificate,
-                &tls.key,
-            )?)
-        };
-        Control::new(
-            ledger,
+        let control = Control::new(
+            store,
             cluster,
             targets,
             authority,
-            control_plane,
+            Some(control_plane),
             config.rendezvous,
-        )
+        )?;
+        Ok((control, handle))
     }
+}
+
+fn discover_targets(
+    snapshot: &ClusterSnapshot,
+    pool: &AgentPool,
+) -> model::Result<BTreeMap<String, Target>> {
+    let mut agents: Vec<&AgentRecord> = snapshot.agents.iter().collect();
+    agents.sort_unstable_by(|a, b| {
+        a.pool_id
+            .cmp(&b.pool_id)
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+
+    let mut targets = BTreeMap::new();
+    let mut pools = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    let mut shards = BTreeSet::new();
+    for agent in agents {
+        if targets.len() >= MAX_OWNERS {
+            break;
+        }
+        let Ok(pool_bytes) = config::identity(&agent.pool_id) else {
+            continue;
+        };
+        let Ok(address) = agent.rpc_addr.parse::<SocketAddr>() else {
+            continue;
+        };
+        let raw_capacity = agent
+            .last_status
+            .as_ref()
+            .map_or(0, |s| s.disk.capacity_bytes);
+        let capacity = raw_capacity / (SECTOR_BYTES as u64) * (SECTOR_BYTES as u64);
+        if capacity < STRIPE_BYTES {
+            continue;
+        }
+        let mut shard = agent
+            .labels
+            .get("block_shard")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&s| s < 65_536)
+            .unwrap_or_else(|| {
+                u32::from(u16::from_be_bytes([pool_bytes[0], pool_bytes[1]])).max(1)
+            });
+        while !shards.insert(shard) {
+            shard = (shard + 1) % 65_536;
+        }
+        let epoch = agent
+            .labels
+            .get("block_epoch")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&e| e > 0)
+            .unwrap_or_else(|| {
+                agent
+                    .last_status
+                    .as_ref()
+                    .map_or(1, |s| s.generation.max(1))
+            });
+        let pool_hex = config::hex(pool_bytes);
+        if !pools.insert(pool_bytes) || !addresses.insert(address) {
+            continue;
+        }
+        let route = Route {
+            shard,
+            pool: pool_hex.clone(),
+            address,
+            epoch,
+        };
+        route.validate()?;
+        let weight = agent
+            .primary_affinity
+            .unwrap_or(1)
+            .clamp(1, placement::MAX_WEIGHT);
+        let admin = Arc::new(pool.block_admin_client_at(address, ShardId(shard), pool_bytes)?);
+        targets.insert(
+            pool_hex,
+            Target {
+                route,
+                capacity,
+                node: Some(agent.node_id.clone()),
+                weight,
+                admin,
+            },
+        );
+    }
+    if targets.len() < 2 {
+        return Err(Error::InvalidArgument(
+            "CSI requires at least 2 active Block owners discovered from gamja-controller".into(),
+        ));
+    }
+    Ok(targets)
 }
 
 impl DetachAuthority for Failover {

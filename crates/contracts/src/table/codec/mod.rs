@@ -84,6 +84,9 @@ pub enum TableRpcRequest {
     GetMetrics(TableId),
     HybridQuery(HybridQueryReq),
     MultiVectorQuery(MultiVectorQueryReq),
+    CreateTable(Box<TableSchema>),
+    ListTables,
+    DeleteTable(TableId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +111,7 @@ pub enum TableRpcResponse {
     Metrics(TableMetricsSnapshot),
     HybridQuery(HybridQueryResp),
     MultiVectorQuery(MultiVectorQueryResp),
+    TableList(Vec<TableSchema>),
 }
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {

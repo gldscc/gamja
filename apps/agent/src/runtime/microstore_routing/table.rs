@@ -436,6 +436,20 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
     }
 }
 
+impl TableDdlPort for MicroStoreTableRouter {
+    fn create_table(&self, schema: &TableSchema) -> Result<()> {
+        MicroStoreTableRouter::create_table(self, schema)
+    }
+
+    fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        MicroStoreTableRouter::list_tables(self)
+    }
+
+    fn delete_table(&self, table_id: TableId) -> Result<()> {
+        MicroStoreTableRouter::delete_table(self, table_id)
+    }
+}
+
 /// Extract the [`TableSchema`] from the `GJSPL1` split snapshot header so `import_range_snapshot`
 /// routes deterministically to the owning [`MicroStoreShard`].
 fn peek_split_snapshot_schema(bytes: &[u8]) -> Result<TableSchema> {

@@ -1,6 +1,9 @@
-//! Native `pgvector` index engine (`USING hnsw` & `USING spfresh`) backed directly by
+//! Native durable `pgvector` index engine (`USING hnsw` & `USING spfresh`) backed by
 //! `crates/vector` (`CentroidDirectory`, `SpfreshConfig`, `apply_mutations`, `search_spfresh`,
-//! SIMD distance kernels) with `SlabPort` cold-tier snapshot persistence.
+//! SIMD distance kernels) with durable shard `volume::Store` KV + zero-leak `SlabFabric`
+//! centroid directory extent persistence and automatic restart hydration.
+
+mod persist;
 
 use crate::catalog::{IndexMeta, IndexMethod, VectorOpClass};
 use contracts::{
@@ -8,14 +11,19 @@ use contracts::{
     slab::{ExtentPtr, SlabPort},
 };
 use parking_lot::RwLock;
+use persist::{
+    DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexManifest,
+    hydrate_persisted_index, persist_delta, persist_full_index, purge_persisted_index,
+};
 use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{
-        CentroidDirectory, InMemoryPostingStorage, PostingListId, SearchParams, SearchScratch,
-        SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations, search_spfresh,
+        CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SearchParams,
+        SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations, search_spfresh,
     },
 };
+use volume::Store;
 
 /// Key uniquely identifying a vector index (`(db_id, index_oid)`).
 pub type VectorIndexKey = (u32, u32);
@@ -23,22 +31,72 @@ pub type VectorIndexKey = (u32, u32);
 /// `(primary_key_bytes, distance)` hit returned from a vector Top-K search.
 pub type VectorSearchHit = (Vec<u8>, f32);
 
+/// Parameters for Top-K vector search against a durable `pgvector` index.
+pub struct VectorQueryParams<'a> {
+    pub query: &'a [f32],
+    pub metric: DistanceMetric,
+    pub top_k: usize,
+}
+
+#[derive(Default)]
+struct CachedPostingStorage {
+    lists: BTreeMap<PostingListId, PostingList>,
+}
+
+impl CachedPostingStorage {
+    fn apply(&mut self, outcome: &LireOutcome) {
+        for id in &outcome.deleted_list_ids {
+            self.lists.remove(id);
+        }
+        for list in &outcome.updated_lists {
+            self.lists.insert(list.list_id, list.clone());
+        }
+    }
+
+    fn get(&self, list_id: PostingListId) -> Option<&PostingList> {
+        self.lists.get(&list_id)
+    }
+}
+
+impl PostingStorage for CachedPostingStorage {
+    fn load_list(&mut self, list_id: PostingListId) -> model::Result<PostingList> {
+        self.lists
+            .get(&list_id)
+            .cloned()
+            .ok_or(model::Error::NotFound)
+    }
+}
+
 struct LiveVectorIndex {
     method: IndexMethod,
     metric: DistanceMetric,
     dim: usize,
     directory: CentroidDirectory,
-    storage: InMemoryPostingStorage,
+    storage: CachedPostingStorage,
     /// Map stable `VectorRecordId` -> encoded primary row key bytes.
     id_to_pk: BTreeMap<u64, Vec<u8>>,
     /// Map encoded primary row key -> `(rec_id, current_list_id, version)`.
     pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
     next_id: u64,
-    /// Optional cold-tiered serialized snapshot pointer in `SlabFabric`.
-    cold_snapshot_ptr: Option<ExtentPtr>,
+    generation: u64,
+    /// Authoritative `SlabFabric` extent pointer for the serialized `CentroidDirectory`.
+    dir_extent_ptr: Option<ExtentPtr>,
 }
 
-/// Manages active `USING hnsw` and `USING spfresh` `pgvector` indexes in `crates/rdb`.
+impl LiveVectorIndex {
+    fn manifest(&self) -> VectorIndexManifest {
+        VectorIndexManifest {
+            method: self.method,
+            metric: self.metric,
+            dim: self.dim,
+            next_id: self.next_id,
+            generation: self.generation,
+            dir_extent_ptr: self.dir_extent_ptr,
+        }
+    }
+}
+
+/// Manages durable `USING hnsw` and `USING spfresh` `pgvector` indexes in `crates/rdb`.
 #[derive(Default)]
 pub struct VectorIndexRegistry {
     indexes: RwLock<BTreeMap<VectorIndexKey, LiveVectorIndex>>,
@@ -55,14 +113,54 @@ impl VectorIndexRegistry {
         Self::default()
     }
 
-    /// Create or replace an index entry and optionally seed initial `(pk, vector)` entries.
+    /// Returns `true` when `key` is currently resident in the registry cache.
+    pub fn is_loaded(&self, key: VectorIndexKey) -> bool {
+        self.indexes.read().contains_key(&key)
+    }
+
+    /// Hydrate `key` from durable `(store, slab)` state into RAM if not already loaded.
+    /// Returns `Ok(true)` if the index exists (cached or hydrated), `Ok(false)` if absent.
+    pub fn hydrate_index(
+        &self,
+        key: VectorIndexKey,
+        store: &Store,
+        slab: &dyn SlabPort,
+    ) -> RdbResult<bool> {
+        if self.indexes.read().contains_key(&key) {
+            return Ok(true);
+        }
+        let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
+            return Ok(false);
+        };
+        let mut guard = self.indexes.write();
+        guard.entry(key).or_insert_with(|| LiveVectorIndex {
+            method: hydrated.manifest.method,
+            metric: hydrated.manifest.metric,
+            dim: hydrated.manifest.dim,
+            directory: hydrated.directory,
+            storage: CachedPostingStorage {
+                lists: hydrated.lists,
+            },
+            id_to_pk: hydrated.id_to_pk,
+            pk_to_meta: hydrated.pk_to_meta,
+            next_id: hydrated.manifest.next_id,
+            generation: hydrated.manifest.generation,
+            dir_extent_ptr: hydrated.manifest.dir_extent_ptr,
+        });
+        Ok(true)
+    }
+
+    /// Create or replace an index entry, persisting metadata, postings, record mappings, and
+    /// `SlabFabric` centroid directory durably while releasing any replaced extent.
     pub fn build_index(
         &self,
         meta: &IndexMeta,
         dim: usize,
         initial: &[(Vec<u8>, Vec<f32>)],
+        store: &Store,
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
+        let key = (meta.db_id, meta.index_oid);
         let metric = meta
             .vector_op_class
             .unwrap_or(VectorOpClass::L2)
@@ -75,11 +173,12 @@ impl VectorIndexRegistry {
             metric,
             dim: effective_dim,
             directory: dir,
-            storage: InMemoryPostingStorage::default(),
+            storage: CachedPostingStorage::default(),
             id_to_pk: BTreeMap::new(),
             pk_to_meta: BTreeMap::new(),
             next_id: 1,
-            cold_snapshot_ptr: None,
+            generation: 1,
+            dir_extent_ptr: None,
         };
         if !initial.is_empty() {
             let mut upserts = Vec::with_capacity(initial.len());
@@ -113,55 +212,91 @@ impl VectorIndexRegistry {
                         .insert(pk.clone(), (rec_id, Some(list_id), ver));
                 }
             }
-            let dir_bytes = live
-                .directory
-                .encode()
-                .map_err(RdbError::from_model_error)?;
-            if let Ok(ptr) = slab.put(&dir_bytes) {
-                live.cold_snapshot_ptr = Some(ptr);
-            }
         }
-        let prev = self
-            .indexes
-            .write()
-            .insert((meta.db_id, meta.index_oid), live);
+
+        let records: Vec<(u64, RecordMapping)> = live
+            .pk_to_meta
+            .iter()
+            .map(|(pk, &(rec_id, list_id, version))| {
+                (
+                    rec_id,
+                    RecordMapping {
+                        list_id,
+                        version,
+                        pk: pk.clone(),
+                    },
+                )
+            })
+            .collect();
+        let manifest = live.manifest();
+        let new_ptr = persist_full_index(
+            &DurableBuildBatch {
+                key,
+                manifest: &manifest,
+                directory: &live.directory,
+                lists: &live.storage.lists,
+                records: &records,
+            },
+            store,
+            slab,
+        )?;
+        live.dir_extent_ptr = new_ptr;
+
+        let prev = self.indexes.write().insert(key, live);
         if let Some(old) = prev
-            && let Some(ptr) = old.cold_snapshot_ptr
+            && let Some(ptr) = old.dir_extent_ptr
+            && Some(&ptr)
+                != self
+                    .indexes
+                    .read()
+                    .get(&key)
+                    .and_then(|l| l.dir_extent_ptr.as_ref())
         {
+            // Already released by `persist_full_index` when matching on-disk manifest; ignore error.
             let _ = slab.release(&ptr);
         }
         Ok(())
     }
 
-    /// Incrementally upsert a vector for `pk` into an existing index.
-    pub fn upsert(&self, key: VectorIndexKey, pk: Vec<u8>, vec: Vec<f32>) -> RdbResult<()> {
+    /// Incrementally upsert a vector for `pk` into an existing index and commit durably.
+    pub fn upsert(
+        &self,
+        key: VectorIndexKey,
+        pk: Vec<u8>,
+        vec: Vec<f32>,
+        store: &Store,
+        slab: &dyn SlabPort,
+    ) -> RdbResult<()> {
+        if !self.hydrate_index(key, store, slab)? {
+            return Ok(());
+        }
         let mut guard = self.indexes.write();
         let Some(live) = guard.get_mut(&key) else {
             return Ok(());
         };
-        if live.id_to_pk.is_empty() && live.dim != vec.len() {
+        let mut next_dir = live.directory.clone();
+        let mut next_dim = live.dim;
+        if live.id_to_pk.is_empty() && next_dim != vec.len() {
             let cfg = SpfreshConfig::new(vec.len(), live.metric, QuantizerKind::Float32);
-            live.directory = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
-            live.dim = vec.len();
+            next_dir = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
+            next_dim = vec.len();
         }
-        if vec.len() != live.dim {
+        if vec.len() != next_dim {
             return Err(RdbError::invalid_text_rep(format!(
                 "vector dimension {} does not match index dimension {}",
                 vec.len(),
-                live.dim
+                next_dim
             )));
         }
-        let (rec_id, old_list_id, version) =
+
+        let (rec_id, old_list_id, version, allocated_new) =
             if let Some(&(id, list_id, ver)) = live.pk_to_meta.get(&pk) {
-                (id, list_id, ver.saturating_add(1))
+                (id, list_id, ver.saturating_add(1), false)
             } else {
-                let id = live.next_id;
-                live.next_id = live.next_id.saturating_add(1);
-                live.id_to_pk.insert(id, pk.clone());
-                (id, None, 1)
+                (live.next_id, None, 1, true)
             };
         let outcome = apply_mutations(
-            &live.directory,
+            &next_dir,
             &mut live.storage,
             &[VectorUpsert {
                 id: rec_id,
@@ -173,13 +308,71 @@ impl VectorIndexRegistry {
             &[],
         )
         .map_err(RdbError::from_model_error)?;
-        live.directory = outcome.directory.clone();
-        live.storage.apply(&outcome);
+
         let mut updated_list = old_list_id;
-        for (moved_id, list_id, moved_ver) in outcome.moved_records {
+        let mut put_records = Vec::with_capacity(outcome.moved_records.len() + 1);
+        for &(moved_id, list_id, moved_ver) in &outcome.moved_records {
             if moved_id == rec_id {
                 updated_list = Some(list_id);
+            } else if let Some(mpk) = live.id_to_pk.get(&moved_id) {
+                put_records.push((
+                    moved_id,
+                    RecordMapping {
+                        list_id: Some(list_id),
+                        version: moved_ver,
+                        pk: mpk.clone(),
+                    },
+                ));
             }
+        }
+        put_records.push((
+            rec_id,
+            RecordMapping {
+                list_id: updated_list,
+                version,
+                pk: pk.clone(),
+            },
+        ));
+
+        let next_id = if allocated_new {
+            live.next_id.saturating_add(1)
+        } else {
+            live.next_id
+        };
+        let next_gen = live.generation.saturating_add(1);
+        let manifest = VectorIndexManifest {
+            method: live.method,
+            metric: live.metric,
+            dim: next_dim,
+            next_id,
+            generation: next_gen,
+            dir_extent_ptr: live.dir_extent_ptr,
+        };
+        let new_ptr = persist_delta(
+            &DurableDeltaBatch {
+                key,
+                manifest: &manifest,
+                directory: &outcome.directory,
+                updated_lists: &outcome.updated_lists,
+                deleted_list_ids: &outcome.deleted_list_ids,
+                put_records: &put_records,
+                delete_record_ids: &[],
+            },
+            live.dir_extent_ptr.as_ref(),
+            store,
+            slab,
+        )?;
+
+        live.dim = next_dim;
+        live.next_id = next_id;
+        live.generation = next_gen;
+        live.directory = outcome.directory.clone();
+        live.storage.apply(&outcome);
+        live.dir_extent_ptr = new_ptr;
+        if allocated_new {
+            live.id_to_pk.insert(rec_id, pk.clone());
+        }
+        for (moved_id, list_id, moved_ver) in outcome.moved_records {
             if let Some(mpk) = live.id_to_pk.get(&moved_id) {
                 live.pk_to_meta
                     .insert(mpk.clone(), (moved_id, Some(list_id), moved_ver));
@@ -189,67 +382,128 @@ impl VectorIndexRegistry {
         Ok(())
     }
 
-    /// Incrementally delete a vector for `pk` from an existing index.
-    pub fn delete(&self, key: VectorIndexKey, pk: &[u8]) -> RdbResult<()> {
+    /// Incrementally delete a vector for `pk` from an existing index and commit durably.
+    pub fn delete(
+        &self,
+        key: VectorIndexKey,
+        pk: &[u8],
+        store: &Store,
+        slab: &dyn SlabPort,
+    ) -> RdbResult<()> {
+        if !self.hydrate_index(key, store, slab)? {
+            return Ok(());
+        }
         let mut guard = self.indexes.write();
         let Some(live) = guard.get_mut(&key) else {
             return Ok(());
         };
-        let Some((rec_id, list_id, _)) = live.pk_to_meta.remove(pk) else {
+        let Some(&(rec_id, list_id, _)) = live.pk_to_meta.get(pk) else {
             return Ok(());
         };
-        live.id_to_pk.remove(&rec_id);
-        if let Some(lid) = list_id
-            && let Ok(outcome) = apply_mutations(
-                &live.directory,
-                &mut live.storage,
-                &[],
-                &[VectorDelete {
-                    id: rec_id,
-                    list_id: lid,
-                }],
+
+        let outcome = if let Some(lid) = list_id {
+            Some(
+                apply_mutations(
+                    &live.directory,
+                    &mut live.storage,
+                    &[],
+                    &[VectorDelete {
+                        id: rec_id,
+                        list_id: lid,
+                    }],
+                )
+                .map_err(RdbError::from_model_error)?,
             )
-        {
-            live.directory = outcome.directory.clone();
-            live.storage.apply(&outcome);
+        } else {
+            None
+        };
+
+        let next_gen = live.generation.saturating_add(1);
+        let dir_ref = outcome
+            .as_ref()
+            .map_or(&live.directory, |out| &out.directory);
+        let manifest = VectorIndexManifest {
+            method: live.method,
+            metric: live.metric,
+            dim: live.dim,
+            next_id: live.next_id,
+            generation: next_gen,
+            dir_extent_ptr: live.dir_extent_ptr,
+        };
+        let new_ptr = persist_delta(
+            &DurableDeltaBatch {
+                key,
+                manifest: &manifest,
+                directory: dir_ref,
+                updated_lists: outcome
+                    .as_ref()
+                    .map_or(&[][..], |o| o.updated_lists.as_slice()),
+                deleted_list_ids: outcome
+                    .as_ref()
+                    .map_or(&[][..], |o| o.deleted_list_ids.as_slice()),
+                put_records: &[],
+                delete_record_ids: &[rec_id],
+            },
+            live.dir_extent_ptr.as_ref(),
+            store,
+            slab,
+        )?;
+
+        live.pk_to_meta.remove(pk);
+        live.id_to_pk.remove(&rec_id);
+        live.generation = next_gen;
+        live.dir_extent_ptr = new_ptr;
+        if let Some(out) = outcome {
+            live.directory = out.directory.clone();
+            live.storage.apply(&out);
         }
         Ok(())
     }
 
-    /// Drop an index and release any `SlabFabric` cold snapshot pointer.
-    pub fn drop_index(&self, key: VectorIndexKey, slab: &dyn SlabPort) {
-        if let Some(old) = self.indexes.write().remove(&key)
-            && let Some(ptr) = old.cold_snapshot_ptr
-        {
-            let _ = slab.release(&ptr);
-        }
+    /// Drop an index from RAM, purge its durable KV state, and release its `SlabFabric` extent.
+    pub fn drop_index(
+        &self,
+        key: VectorIndexKey,
+        store: &Store,
+        slab: &dyn SlabPort,
+    ) -> RdbResult<()> {
+        let in_mem_ptr = self
+            .indexes
+            .write()
+            .remove(&key)
+            .and_then(|old| old.dir_extent_ptr);
+        purge_persisted_index(key, in_mem_ptr, store, slab)
     }
 
-    /// Search Top-K candidate primary keys via `crates/vector::spfresh::search_spfresh`.
+    /// Search Top-K candidate primary keys via `crates/vector::spfresh::search_spfresh`,
+    /// automatically hydrating persisted index state after restart.
     pub fn search_top_k(
         &self,
         key: VectorIndexKey,
-        query: &[f32],
-        metric: DistanceMetric,
-        top_k: usize,
+        store: &Store,
+        slab: &dyn SlabPort,
+        params: VectorQueryParams<'_>,
     ) -> RdbResult<Option<Vec<VectorSearchHit>>> {
+        if !self.hydrate_index(key, store, slab)? {
+            return Ok(None);
+        }
         let guard = self.indexes.read();
         let Some(live) = guard.get(&key) else {
             return Ok(None);
         };
-        if live.metric != metric || live.id_to_pk.is_empty() {
+        if live.metric != params.metric || live.id_to_pk.is_empty() {
             return Ok(None);
         }
-        if query.len() != live.dim {
+        if params.query.len() != live.dim {
             return Err(RdbError::invalid_text_rep(format!(
                 "query vector dimension {} does not match index dimension {}",
-                query.len(),
+                params.query.len(),
                 live.dim
             )));
         }
         let nprobe = live.directory.entries.len().clamp(1, 32);
-        let params = SearchParams {
-            k: top_k.max(1),
+        let sp_params = SearchParams {
+            k: params.top_k.max(1),
             nprobe,
             oversample: 2,
         };
@@ -257,8 +511,8 @@ impl VectorIndexRegistry {
         let mut scratch = SearchScratch::default();
         let (hits, _probed) = search_spfresh(
             &live.directory,
-            query,
-            params,
+            params.query,
+            sp_params,
             None,
             |_| true,
             |list_id| {
@@ -274,7 +528,7 @@ impl VectorIndexRegistry {
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
             if let Some(pk) = live.id_to_pk.get(&hit.id) {
-                let score = match metric {
+                let score = match params.metric {
                     DistanceMetric::L2 => hit.distance.max(0.0).sqrt(),
                     DistanceMetric::Cosine | DistanceMetric::Dot => hit.distance,
                 };

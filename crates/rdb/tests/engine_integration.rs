@@ -956,3 +956,173 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
             .is_some_and(|v| v.starts_with("SCRAM-SHA-256$4096:"))
     );
 }
+
+#[tokio::test]
+async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_extents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img = dir.path().join("rdb-vec-restart.img");
+    let slab = Arc::new(CountingSlab::default());
+    let sqs = Arc::new(RecordingSqs::default());
+
+    let open_engine = |create: bool| -> Arc<RdbEngine> {
+        let group = if create {
+            Group::create_image(&img, 32 << 20).expect("create image")
+        } else {
+            Group::open(std::slice::from_ref(&img)).expect("reopen image")
+        };
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+        let tbl_engine = Arc::new(TableEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+        ));
+        let ensure: Arc<dyn PlatformTableEnsurePort> =
+            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let table_port: Arc<dyn TablePort> = tbl_engine;
+        let platform = PlatformTableClient::new(table_port, ensure);
+        let router = Arc::new(SingleStoreRouter::new(Arc::clone(&store)));
+        RdbEngine::open(
+            router,
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            platform,
+            Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
+            RdbConfig::default(),
+        )
+    };
+
+    let s = RdbSessionContext::default();
+    let (db_id, hnsw_oid, spfresh_oid) = {
+        let eng = open_engine(true);
+        eng.execute_statement(&s, "CREATE EXTENSION IF NOT EXISTS vector", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(
+            &s,
+            "CREATE TABLE items (id INT4 PRIMARY KEY, emb vector(3))",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(
+            &s,
+            "INSERT INTO items (id, emb) VALUES
+             (1, '[1.0, 0.0, 0.0]'::vector(3)),
+             (2, '[0.0, 1.0, 0.0]'::vector(3))",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(
+            &s,
+            "CREATE INDEX idx_items_hnsw ON items USING hnsw (emb vector_l2_ops)",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(
+            &s,
+            "CREATE INDEX idx_items_spfresh ON items USING spfresh (emb vector_cosine_ops)",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Exactly 2 SlabFabric extents (1 per vector index directory).
+        assert_eq!(slab.live_refs(), 2);
+
+        // Incremental INSERT, UPDATE, and DELETE must swap extents cleanly with 0 leaks.
+        eng.execute_statement(
+            &s,
+            "INSERT INTO items (id, emb) VALUES (3, '[0.9, 0.1, 0.0]'::vector(3)), (4, '[0.0, 0.0, 1.0]'::vector(3))",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(
+            &s,
+            "UPDATE items SET emb = '[0.95, 0.05, 0.0]'::vector(3) WHERE id = 3",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(&s, "DELETE FROM items WHERE id = 4", &[])
+            .await
+            .unwrap();
+        assert_eq!(slab.live_refs(), 2);
+
+        let db = eng
+            .catalog()
+            .require_database(&s.cluster, &s.database)
+            .unwrap();
+        let ixs = eng.catalog().list_indexes(db.db_id).unwrap();
+        let hnsw = ixs.iter().find(|i| i.name == "idx_items_hnsw").unwrap();
+        let spfresh = ixs.iter().find(|i| i.name == "idx_items_spfresh").unwrap();
+        (db.db_id, hnsw.index_oid, spfresh.index_oid)
+    };
+
+    // Full restart: brand-new Store, TableEngine, and RdbEngine hydrate both vector indexes
+    // automatically on first vector query from shard KV + SlabFabric (zero fallback to full scan).
+    {
+        let reopened = open_engine(false);
+        assert!(!reopened.vector_indexes().is_loaded((db_id, hnsw_oid)));
+        assert!(!reopened.vector_indexes().is_loaded((db_id, spfresh_oid)));
+        assert_eq!(slab.live_refs(), 2);
+
+        let top_l2 = reopened
+            .execute_statement(
+                &s,
+                "SELECT id FROM items ORDER BY emb <-> '[1.0, 0.0, 0.0]'::vector(3) LIMIT 2",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            reopened.vector_indexes().is_loaded((db_id, hnsw_oid)),
+            "HNSW index must hydrate automatically from durable shard KV + SlabFabric on query"
+        );
+        assert_eq!(top_l2.rows.len(), 2);
+        assert_eq!(top_l2.rows[0].values[0], RdbValue::Int4(1));
+        assert_eq!(top_l2.rows[1].values[0], RdbValue::Int4(3));
+
+        let top_cos = reopened
+            .execute_statement(
+                &s,
+                "SELECT id FROM items ORDER BY emb <=> '[0.0, 1.0, 0.0]'::vector(3) LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            reopened.vector_indexes().is_loaded((db_id, spfresh_oid)),
+            "SPFresh index must hydrate automatically from durable shard KV + SlabFabric on query"
+        );
+        assert_eq!(top_cos.rows[0].values[0], RdbValue::Int4(2));
+
+        // DROP INDEX releases its SlabFabric extent immediately (1 remaining).
+        reopened
+            .execute_statement(&s, "DROP INDEX idx_items_hnsw", &[])
+            .await
+            .unwrap();
+        assert!(!reopened.vector_indexes().is_loaded((db_id, hnsw_oid)));
+        assert_eq!(slab.live_refs(), 1);
+    }
+
+    // Reopen again, verify explicit hydrate_vector_indexes() warms remaining SPFresh index,
+    // and DROP TABLE reclaims all remaining SlabFabric extents to 0.
+    {
+        let reopened2 = open_engine(false);
+        assert_eq!(reopened2.hydrate_vector_indexes(&s.cluster).unwrap(), 1);
+        assert!(!reopened2.vector_indexes().is_loaded((db_id, hnsw_oid)));
+        assert!(reopened2.vector_indexes().is_loaded((db_id, spfresh_oid)));
+        assert_eq!(slab.live_refs(), 1);
+
+        reopened2
+            .execute_statement(&s, "DROP TABLE items", &[])
+            .await
+            .unwrap();
+        assert!(!reopened2.vector_indexes().is_loaded((db_id, spfresh_oid)));
+        assert_eq!(
+            slab.live_refs(),
+            0,
+            "zero SlabFabric extents may leak after DROP INDEX / DROP TABLE"
+        );
+    }
+}

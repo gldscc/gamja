@@ -82,8 +82,6 @@ pub struct AutopilotAppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_token: Option<SecretString>,
     #[serde(default = "default_node_id")]
     pub node_id: String,
@@ -108,7 +106,6 @@ impl Default for AutopilotAppConfig {
             metrics_addr: default_metrics_addr(),
             controller_endpoints: Vec::new(),
             tls_dir: None,
-            state_dir: None,
             join_token: None,
             node_id: default_node_id(),
             ingest_token: None,
@@ -128,9 +125,6 @@ impl AutopilotAppConfig {
         let mut cfg = Self::parse_str(&text)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(dir) = &mut cfg.tls_dir {
-            resolve_relative_path(base, dir);
-        }
-        if let Some(dir) = &mut cfg.state_dir {
             resolve_relative_path(base, dir);
         }
         cfg.apply_env_with(|k| std::env::var(k).ok())?;
@@ -170,7 +164,6 @@ impl AutopilotAppConfig {
             Ok(s.trim_end_matches('/').to_owned())
         })?;
         env.set_opt_path(env::PKI_DIR, &mut self.tls_dir);
-        env.set_opt_path("GAMJA_AUTOPILOT_STATE_DIR", &mut self.state_dir);
         if let Some(v) = env.get(env::JOIN_TOKEN) {
             self.join_token = Some(SecretString::new(v));
         }
@@ -270,13 +263,6 @@ impl AutopilotAppConfig {
         {
             return Err(Error::InvalidArgument(
                 "autopilot tls_dir must not be empty".into(),
-            ));
-        }
-        if let Some(dir) = &self.state_dir
-            && dir.as_os_str().is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "autopilot state_dir must not be empty".into(),
             ));
         }
         if let Some(token) = &self.join_token {

@@ -1,7 +1,7 @@
 //! Background Event Bus outbox subscriber feeding anomaly CloudEvents into Plane 1 DecisionEngine.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
-use autopilot::{FileAutopilotStore, LeaseAcquireOutcome, now_ms};
+use autopilot::{LeaseAcquireOutcome, PlatformTableAutopilotStore, now_ms};
 use contracts::events::{CloudEvent, EventSeverity, OutboxEventRecord};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -72,7 +72,7 @@ impl EventSubscriberHandle {
         controller: Option<ControllerClient>,
         service: Arc<AutopilotService>,
         poll_interval: Duration,
-        state_store: Option<Arc<FileAutopilotStore>>,
+        state_store: Option<Arc<PlatformTableAutopilotStore>>,
     ) -> Self {
         let (stop, mut stopping) = watch::channel(false);
         let Some(ctrl) = controller else {
@@ -82,9 +82,20 @@ impl EventSubscriberHandle {
         let mut initial_seq: Option<u64> = None;
         let mut was_leader = false;
         if let Some(store) = &state_store {
-            if let Ok(LeaseAcquireOutcome::Leader { .. }) = store.try_become_leader(now_ms()) {
+            let s = Arc::clone(store);
+            let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms()))
+                .await
+                .ok()
+                .and_then(std::result::Result::ok);
+            if let Some(LeaseAcquireOutcome::Leader { .. }) = outcome {
                 was_leader = true;
-                if let Ok(Some(saved)) = store.load_outbox_cursor() {
+                let s = Arc::clone(store);
+                let saved = tokio::task::spawn_blocking(move || s.load_outbox_cursor())
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .flatten();
+                if let Some(saved) = saved {
                     initial_seq = Some(saved);
                 } else {
                     let init_ctrl = ctrl.clone();
@@ -96,7 +107,10 @@ impl EventSubscriberHandle {
                     })
                     .await
                     .unwrap_or(0);
-                    let _ = store.save_outbox_cursor(tail, now_ms());
+                    let s = Arc::clone(store);
+                    let _ =
+                        tokio::task::spawn_blocking(move || s.save_outbox_cursor(tail, now_ms()))
+                            .await;
                     initial_seq = Some(tail);
                 }
             }
@@ -122,12 +136,25 @@ impl EventSubscriberHandle {
                     break;
                 }
                 let can_poll = if let Some(store) = &state_store {
-                    match store.try_become_leader(now_ms()) {
-                        Ok(LeaseAcquireOutcome::Leader { .. }) => {
+                    let s = Arc::clone(store);
+                    let outcome =
+                        tokio::task::spawn_blocking(move || s.try_become_leader(now_ms()))
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok);
+                    match outcome {
+                        Some(LeaseAcquireOutcome::Leader { .. }) => {
                             if !was_leader {
                                 was_leader = true;
                                 let _ = service.reload_state_snapshot().await;
-                                if let Ok(Some(saved)) = store.load_outbox_cursor() {
+                                let s = Arc::clone(store);
+                                let saved =
+                                    tokio::task::spawn_blocking(move || s.load_outbox_cursor())
+                                        .await
+                                        .ok()
+                                        .and_then(std::result::Result::ok)
+                                        .flatten();
+                                if let Some(saved) = saved {
                                     last_seq = saved;
                                     initialized_cursor = true;
                                 } else if !initialized_cursor {
@@ -142,7 +169,12 @@ impl EventSubscriberHandle {
                                     })
                                     .await
                                     .unwrap_or(0);
-                                    let _ = store.save_outbox_cursor(last_seq, now_ms());
+                                    let s = Arc::clone(store);
+                                    let seq = last_seq;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        s.save_outbox_cursor(seq, now_ms())
+                                    })
+                                    .await;
                                     initialized_cursor = true;
                                 }
                             }
@@ -170,7 +202,7 @@ impl EventSubscriberHandle {
                             &records,
                             &mut last_seq,
                             &service,
-                            state_store.as_deref(),
+                            state_store.as_ref(),
                         )
                         .await;
                         if !ok {
@@ -229,16 +261,21 @@ async fn process_outbox_batch(
     records: &[OutboxEventRecord],
     last_seq: &mut u64,
     service: &AutopilotService,
-    state_store: Option<&FileAutopilotStore>,
+    state_store: Option<&Arc<PlatformTableAutopilotStore>>,
 ) -> bool {
     for rec in records {
         if rec.seq <= *last_seq {
             continue;
         }
-        if let Some(store) = state_store
-            && store.verify_lease_at(now_ms()).is_err()
-        {
-            return false;
+        if let Some(store) = state_store {
+            let s = Arc::clone(store);
+            let verified = tokio::task::spawn_blocking(move || s.verify_lease_at(now_ms()))
+                .await
+                .ok()
+                .is_some_and(|r| r.is_ok());
+            if !verified {
+                return false;
+            }
         }
         if is_anomaly_event(&rec.event) {
             let alert = alert_from_cloud_event(&rec.event);
@@ -249,10 +286,16 @@ async fn process_outbox_batch(
             .metrics()
             .subscriber_events_total
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(store) = state_store
-            && store.save_outbox_cursor(*last_seq, now_ms()).is_err()
-        {
-            return false;
+        if let Some(store) = state_store {
+            let s = Arc::clone(store);
+            let seq = *last_seq;
+            let saved = tokio::task::spawn_blocking(move || s.save_outbox_cursor(seq, now_ms()))
+                .await
+                .ok()
+                .is_some_and(|r| r.is_ok());
+            if !saved {
+                return false;
+            }
         }
     }
     true

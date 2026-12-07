@@ -9,20 +9,19 @@ sidecars:
   registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0
 controller:
   rendezvous: false # Stable weighted placement for new PVCs.
-  clusterId: "" # Stable, nonzero, 32 hexadecimal digits. Keep this with the ledger.
-  credentialsSecret: "" # ca.crt, tls.crt, tls.key with PeerRole::CsiController SPIFFE SAN.
-  owners: [] # [{shard: 1, pool: 32-hex UUID, address: "10.0.0.1:7000", epoch: 1, capacityBytes: 10737418240}]
-  controllerSeeds: [] # Optional gamja-controller:7443 HTTPS origins (e.g. ["https://gamja-controller:7443"]).
+  clusterId: "" # Stable, nonzero, 32 hexadecimal digits.
+  controllerSeeds: [] # Required gamja-controller:7443 HTTPS origins (e.g. ["https://gamja-controller:7443"]).
+  controllerCaPin: "" # Optional 64-hex SHA-256 CA pin for Zero-Touch K8s SA enrollment.
+  k8sEnroll:
+    audience: gamja-enroll
+    expirationSeconds: 600
   metricsPort: 9090
-  stateClaim: "" # Existing Filesystem PVC, or the chart creates a retained claim.
-  stateStorageClass: null
-  stateSize: 1Gi
 failover:
   enabled: false
   pollSeconds: 2
   powerConfirmMillis: null # Delay after first Off. Defaults to pollSeconds converted to milliseconds.
   fastPodRecoveryNamespaces: [] # Namespaces allowed to finish eviction of opted-in Gamja Block Pods.
-  credentialsSecret: "" # ca.crt and the read-only Redfish username/password keys for each managed worker.
+  redfishSecret: "" # ca.crt and the read-only Redfish username/password keys for each managed worker.
   nodes: [] # [{name: worker-a, nodeUid: K8s-Node-UID, systemUuid: Redfish-System-UUID, redfishUrl: https://bmc/redfish/v1/Systems/1, usernameKey: worker-a-user, passwordKey: worker-a-password}]
 node:
   kubeletRoot: /var/lib/kubelet

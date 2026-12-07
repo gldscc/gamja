@@ -6,11 +6,9 @@ metadata:
 data:
   controller.toml: |
     socket = "/socket/csi.sock"
-    state = "/state/controller.img"
     cluster = {{ .Values.controller.clusterId | quote }}
-    {{- if .Values.controller.controllerSeeds }}
     controller_seeds = {{ .Values.controller.controllerSeeds | toJson }}
-    {{- end }}
+    pki_dir = "/run/gamja/pki"
     {{- if .Values.controller.metricsPort }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.controller.metricsPort) | quote }}
     {{- end }}
@@ -18,25 +16,6 @@ data:
     failover_config = "/etc/gamja-csi/failover.toml"
     {{- end }}
     rendezvous = {{ .Values.controller.rendezvous }}
-    [credentials]
-    ca = "/credentials/ca.crt"
-    certificate = "/credentials/tls.crt"
-    key = "/credentials/tls.key"
-    {{- range .Values.controller.owners }}
-    [[owners]]
-    capacity_bytes = {{ .capacityBytes | int64 }}
-    {{- if hasKey . "weight" }}
-    weight = {{ .weight | int }}
-    {{- end }}
-    {{- with .node }}
-    node = {{ . | quote }}
-    {{- end }}
-    [owners.route]
-    pool = {{ .pool | lower | quote }}
-    shard = {{ .shard | int }}
-    address = {{ .address | quote }}
-    epoch = {{ .epoch | int64 }}
-    {{- end }}
   {{- if .Values.failover.enabled }}
   failover.toml: |
     api_origin = "https://kubernetes.default.svc"
