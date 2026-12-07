@@ -226,6 +226,16 @@ define_magics! {
     RpcStream => b"GJRPCSTM",
     /// Transport table split wire payload header (`crates/transport/src/wire/table.rs`).
     TransportTableSplitWire => b"GJTBS1",
+    /// Branch control `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
+    BranchRpcWire => b"GJBRW1",
+    /// Table branch `:7000` RPC wire header (`crates/contracts/src/table/branch_rpc.rs`).
+    BranchTableRpcWire => b"GJBTW1",
+    /// Projection `:7000` RPC wire header (`crates/contracts/src/projection_rpc.rs`).
+    ProjectionRpcWire => b"GJPRW1",
+    /// Auto-RAG `:7000` RPC wire header (`crates/contracts/src/auto_rag/rpc.rs`).
+    AutoRagRpcWire => b"GJRGW1",
+    /// Shield `:7000` RPC wire header (`crates/contracts/src/shield/rpc.rs`).
+    ShieldRpcWire => b"GJSHW1",
 
     // --- SQS message queue engine & RPC wire (crates/contracts, crates/sqs) ---
     /// SQS internal `:7000` RPC binary wire framing header (`crates/contracts/src/sqs/codec.rs`).
@@ -349,7 +359,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 93);
+        assert_eq!(Magic::ALL.len(), 98);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use model::ChunkId;
 use sha2::Digest;
 
 pub(crate) fn append(
@@ -10,7 +11,7 @@ pub(crate) fn append(
     range: Option<&str>,
     finalizing: bool,
 ) -> Result<Upload> {
-    let (value, raw) = get(state, repo, id, owner)?;
+    let (value, rev) = get(state, repo, id, owner)?;
     if value.phase != "active" {
         return Err(Error::unknown());
     }
@@ -25,7 +26,7 @@ pub(crate) fn append(
     }
     match staged.take_payload() {
         StagedPayload::Empty => Ok(value),
-        StagedPayload::Inline(bytes) => append_inline(state, id, value, &raw, &bytes, finalizing),
+        StagedPayload::Inline(bytes) => append_inline(state, id, value, rev, &bytes, finalizing),
         StagedPayload::Object(obj) => append_staged_object(
             state,
             &AppendStageReq {
@@ -50,7 +51,7 @@ fn append_inline(
     state: &Arc<State>,
     id: &str,
     value: Upload,
-    raw: &[u8],
+    rev: ChunkId,
     bytes: &[u8],
     finalizing: bool,
 ) -> Result<Upload> {
@@ -63,7 +64,6 @@ fn append_inline(
         id: id.into(),
     };
     let intent_key = format!("intent/{:020}/{id}/{nonce}", value.expires);
-    let intent_bytes = encoded(&intent)?;
     let mut next = value.clone();
     next.bytes += byte_len;
     next.parts += 1;
@@ -73,29 +73,25 @@ fn append_inline(
         .filter(|cp| cp.total_bytes == value.bytes)
         .and_then(|cp| cp.advance(bytes));
     if finalizing {
-        // The durable part and frozen offset become visible in the same CAS.
         next.phase = "finalizing".into();
     }
-    let next_bytes = encoded(&next)?;
     state.reserve_spool_quota(byte_len)?;
-    let intent_changes = [change(intent_key.clone(), None, Some(intent_bytes.clone()))];
-    if let Err(error) = storage::preflight(&intent_changes) {
-        let _ = state.release_spool_quota(byte_len);
-        return Err(error);
-    }
-    match state.records.apply(&intent_changes) {
-        Ok(()) => {}
-        Err(error @ model::Error::OutcomeUnknown(_)) => {
-            if state.records.load(&intent_key)?.as_deref() != Some(&intent_bytes) {
+    let intent_rev = match storage::put_intent(state, &intent_key, &intent, value.expires) {
+        Ok(r) => r,
+        Err(error) if matches!(error.status, 503 | 500) => {
+            if let Some((_, existing_rev)) = storage::load_upload_kv::<Intent>(state, &intent_key)?
+            {
+                existing_rev
+            } else {
                 let _ = state.release_spool_quota(byte_len);
-                return Err(error.into());
+                return Err(error);
             }
         }
         Err(error) => {
             let _ = state.release_spool_quota(byte_len);
-            return Err(error.into());
+            return Err(error);
         }
-    }
+    };
     let uploaded = match state.objects.put_object_bytes(
         state.config.dataset,
         &object_key,
@@ -106,13 +102,13 @@ fn append_inline(
         Ok(info) => info,
         Err(error) => {
             if !matches!(error, model::Error::OutcomeUnknown(_)) {
-                let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+                let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
             }
             return Err(error.into());
         }
     };
     if uploaded.size != byte_len {
-        let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+        let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
         return Err(Error::new(500, "UNKNOWN", "uploaded part size mismatch"));
     }
     let part = Part {
@@ -127,33 +123,32 @@ fn append_inline(
     let part_bytes = match encoded(&part) {
         Ok(bytes) => bytes,
         Err(error) => {
-            let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+            let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
             return Err(error);
         }
     };
-    let changes = [
-        change(key(id), Some(raw), Some(next_bytes)),
-        change(part_key(id, value.parts), None, Some(part_bytes)),
-        change(intent_key.clone(), Some(&intent_bytes), None),
-    ];
-    if let Err(error) = storage::preflight(&changes) {
-        let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
-        return Err(error);
-    }
-    match state.records.apply(&changes) {
+    match storage::commit_append_part(
+        state,
+        &storage::AppendPartCommit {
+            upload_k: &key(id),
+            upload_rev: rev,
+            next: &next,
+            part_k: &part_key(id, value.parts),
+            part_bytes: &part_bytes,
+            intent_k: &intent_key,
+            intent_rev,
+        },
+    ) {
         Ok(()) => Ok(next),
-        Err(error @ model::Error::OutcomeUnknown(_)) => {
-            if storage::load::<Part>(state, &part_key(id, value.parts))?
+        Err(error) => {
+            if storage::load_upload_kv::<Part>(state, &part_key(id, value.parts))?
                 .is_some_and(|(stored, _)| stored.key == object_key)
             {
                 Ok(next)
             } else {
-                Err(error.into())
+                let _ = cleanup_intent(state, &intent_key, &intent, intent_rev);
+                Err(error)
             }
-        }
-        Err(error) => {
-            let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
-            Err(error.into())
         }
     }
 }
@@ -217,7 +212,7 @@ fn append_staged_object(
         return Err(err);
     }
     for _ in 0..8 {
-        let (value, raw) = match get(state, req.repo, req.id, req.owner) {
+        let (value, rev) = match get(state, req.repo, req.id, req.owner) {
             Ok(loaded) => loaded,
             Err(err) => {
                 let _ = state.release_spool_quota(staged_bytes);
@@ -257,43 +252,38 @@ fn append_staged_object(
             .map(|(_, cp)| cp.clone())
             .or_else(|| advance_staged_object_checkpoint(state, &value, &obj));
         if req.finalizing {
-            // The durable part, quota charge, and frozen offset become visible in the same CAS.
             next.phase = "finalizing".into();
         }
-        let changes = match (encoded(&next), encoded(&part)) {
-            (Ok(n), Ok(p)) => [
-                change(key(req.id), Some(&raw), Some(n)),
-                change(part_key(req.id, value.parts), None, Some(p)),
-                change(obj.intent_key.clone(), Some(&obj.intent_bytes), None),
-            ],
-            (Err(e), _) | (_, Err(e)) => {
+        let part_bytes = match encoded(&part) {
+            Ok(p) => p,
+            Err(e) => {
                 let _ = state.release_spool_quota(staged_bytes);
                 staged.restore_object(obj);
                 return Err(e);
             }
         };
-        if let Err(err) = storage::preflight(&changes) {
-            let _ = state.release_spool_quota(staged_bytes);
-            staged.restore_object(obj);
-            return Err(err);
-        }
-        match state.records.apply(&changes) {
+        match storage::commit_append_part(
+            state,
+            &storage::AppendPartCommit {
+                upload_k: &key(req.id),
+                upload_rev: rev,
+                next: &next,
+                part_k: &part_key(req.id, value.parts),
+                part_bytes: &part_bytes,
+                intent_k: &obj.intent_key,
+                intent_rev: obj.intent_rev,
+            },
+        ) {
             Ok(()) => return Ok(next),
-            Err(model::Error::Conflict(_)) => continue,
-            Err(error @ model::Error::OutcomeUnknown(_)) => {
-                // Keep `staged` consumed so uncommitted cleanup does not delete a live object.
-                if storage::load::<Part>(state, &part_key(req.id, value.parts))?
+            Err(error) if matches!(error.status, 409) => continue,
+            Err(error) => {
+                if storage::load_upload_kv::<Part>(state, &part_key(req.id, value.parts))?
                     .is_some_and(|(stored, _)| stored.key == obj.object_key)
                 {
                     return Ok(next);
                 }
                 let _ = state.release_spool_quota(staged_bytes);
-                return Err(error.into());
-            }
-            Err(error) => {
-                let _ = state.release_spool_quota(staged_bytes);
-                staged.restore_object(obj);
-                return Err(error.into());
+                return Err(error);
             }
         }
     }

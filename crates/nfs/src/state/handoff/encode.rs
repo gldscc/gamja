@@ -2,10 +2,9 @@ use super::{Capture, age};
 use crate::{
     replay_log::ReplayLog,
     server::Config,
-    state::{OwnerKey, State},
+    state::{OwnerKey, State, persistence::MAX_STATE_BYTES},
     wire::*,
 };
-use contracts::state::MAX_STATE_BYTES;
 use std::net::IpAddr;
 
 pub(super) struct Writer {

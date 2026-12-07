@@ -12,9 +12,9 @@ pub use crate::user::storage_ops::{
 };
 #[cfg(test)]
 pub(crate) use backend::InMemoryUserStateBackend;
-pub(crate) use backend::{
-    StateStoreUserStateBackend, UnavailableUserStateBackend, UserStateBackend,
-};
+#[cfg(test)]
+pub(crate) use backend::UnavailableUserStateBackend;
+pub(crate) use backend::{TableUserStateBackend, UserStateBackend};
 pub use sts::StsCredentialsRequest;
 
 use crate::{
@@ -26,7 +26,8 @@ use crate::{
     user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
 use auth::Authority;
-use contracts::StateStore;
+#[cfg(test)]
+use contracts::table::PlatformTableClient;
 use model::Result;
 use serde::Serialize;
 use std::sync::Arc;
@@ -75,50 +76,47 @@ impl UserOpsService {
             endpoints,
         } = params;
         let pool = ops.provider().agent_pool();
-        let user_state: Arc<dyn UserStateBackend> = match pool.pooled_state("web-multipart").ok() {
-            Some(store) => Arc::new(StateStoreUserStateBackend::new(
-                Arc::new(store) as Arc<dyn StateStore>
-            )),
-            None => Arc::new(UnavailableUserStateBackend),
-        };
-        let branch_state: Option<Arc<dyn StateStore>> = pool
-            .pooled_state(contracts::branch::BRANCH_STATE_NS)
-            .ok()
-            .map(|s| Arc::new(s) as Arc<dyn StateStore>);
-        let proj_state = pool
-            .pooled_state(contracts::projection::PROJECTION_STATE_NS)
-            .ok();
-        let autorag_state = pool
-            .pooled_state(contracts::auto_rag::AUTO_RAG_STATE_NS)
-            .ok();
+        let user_state: Arc<dyn UserStateBackend> =
+            Arc::new(TableUserStateBackend::new(pool.platform_tables()));
+        let branch_client = pool.branch_client().ok();
+        let proj_client = pool.projection_client().ok();
+        let autorag_client = pool.autorag_client().ok();
         Ok(Self {
             authority,
             ops,
             bucket_storage,
             file_share_storage,
             user_state,
-            branches: BranchCatalogService::with_store(branch_state.clone()),
-            block_volumes: BlockVolumeCatalog::with_store(branch_state),
-            projections: ProjectionCatalogService::new(proj_state),
-            autorag: AutoRagCatalogService::new(autorag_state),
+            branches: BranchCatalogService::new(branch_client.clone()),
+            block_volumes: BlockVolumeCatalog::new(branch_client),
+            projections: ProjectionCatalogService::new(proj_client),
+            autorag: AutoRagCatalogService::new(autorag_client),
             endpoints,
             public_origin,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn with_state_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
-        self.user_state = match state {
-            Some(store) => Arc::new(StateStoreUserStateBackend::new(store)),
+    pub(crate) fn with_platform_tables(mut self, tables: Option<PlatformTableClient>) -> Self {
+        self.user_state = match tables {
+            Some(t) => Arc::new(TableUserStateBackend::new(t)),
             None => Arc::new(UnavailableUserStateBackend),
         };
         self
     }
 
     #[cfg(test)]
-    pub(crate) fn with_branch_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
-        self.branches = BranchCatalogService::with_store(state.clone());
-        self.block_volumes = BlockVolumeCatalog::with_store(state);
+    pub(crate) fn with_branch_backend(
+        mut self,
+        backend: Option<Arc<dyn crate::user_volumes_hooks::block_client::BlockVolumePort>>,
+    ) -> Self {
+        match backend {
+            Some(b) => self.block_volumes = BlockVolumeCatalog::with_backend(b),
+            None => {
+                self.branches = BranchCatalogService::new(None);
+                self.block_volumes = BlockVolumeCatalog::new(None);
+            }
+        }
         self
     }
 
@@ -171,22 +169,22 @@ impl UserOpsService {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        provider::ClusterProvider, shared::error_mapper::ConsoleErrorMapper,
-        shared::tests::TestStateStore, user_volumes_hooks::VolumeOwnerMeta,
+        provider::ClusterProvider,
+        shared::error_mapper::ConsoleErrorMapper,
+        shared::tests::{test_failing_write_tables, test_tables},
+        user_volumes_hooks::VolumeOwnerMeta,
     };
     use http::StatusCode;
     use model::Error;
     use std::net::{Ipv4Addr, SocketAddr};
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
-    pub(crate) async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
+    pub(crate) async fn test_user_ops(tables: Option<PlatformTableClient>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         cfg.network.allow_insecure_loopback = true;
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg)
-            .await
-            .unwrap();
+        let authority = Authority::new(test_tables(), cfg).await.unwrap();
         let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
         let pool =
             AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
@@ -223,14 +221,14 @@ pub(crate) mod tests {
             },
         })
         .unwrap()
-        .with_state_store(state)
+        .with_platform_tables(tables)
     }
 
     #[tokio::test]
     async fn state_save_failures_propagate_and_backends_roundtrip_cleanly() -> Result<()> {
-        let failing = test_user_ops(Some(Arc::new(TestStateStore::failing())))
+        let failing = test_user_ops(Some(test_failing_write_tables()))
             .await
-            .with_branch_store(Some(Arc::new(TestStateStore::failing())));
+            .with_branch_backend(None);
         let is_503 = |e: Error| {
             ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
         };
@@ -255,7 +253,7 @@ pub(crate) mod tests {
                 && is_503(failing.block_volumes.list_volumes().unwrap_err())
         );
 
-        let unavail = test_user_ops(None).await.with_branch_store(None);
+        let unavail = test_user_ops(None).await.with_branch_backend(None);
         assert!(
             is_503(unavail.load_table_owners().unwrap_err())
                 && is_503(unavail.save_table_owner("orders", "alice").unwrap_err())
@@ -273,7 +271,7 @@ pub(crate) mod tests {
         );
 
         for svc in [
-            test_user_ops(Some(Arc::new(TestStateStore::mem()))).await,
+            test_user_ops(Some(test_tables())).await,
             test_user_ops(None)
                 .await
                 .with_user_state_backend(Arc::new(InMemoryUserStateBackend::default())),

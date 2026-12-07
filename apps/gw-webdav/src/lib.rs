@@ -3,8 +3,8 @@
 //!
 //! Connects remotely to `gamja-agent:7000` via `transport::bootstrap` (`GAMJA_CONTROLLER`+
 //! `GAMJA_JOIN_TOKEN` or direct `GAMJA_AGENT`), implementing `auth::user::storage::Storage` over
-//! `FilesClient` + `CatalogClient` alongside `StateClient(webdav-locks)` and
-//! `auth::Authority(StateClient(identity))`, with ZERO `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`registry`/`dashboard` deps.
+//! `FilesClient` + `CatalogClient` alongside `_gamja.webdav.locks` and `_gamja.auth.*`
+//! platform tables, with ZERO `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`registry`/`dashboard` deps.
 
 pub mod config;
 mod gateway;

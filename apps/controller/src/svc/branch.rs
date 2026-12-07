@@ -1,24 +1,18 @@
 //! Control-plane [`contracts::branch::BranchPort`] service unified onto live `gamja-agent`
-//! `pool::BranchStore` over [`contracts::branch::BRANCH_STATE_NS`] (`__gamja_branch`).
+//! `pool::BranchStore` over typed `:7000` `/v1/branch/call`.
 
 use crate::{
-    admin_proxy::{build_agent_state_client_with_timeout, parse_agent_addr},
-    consensus::ConsensusEngine,
-    service_ctx::ControllerServiceCtx,
+    admin_proxy::parse_agent_addr, consensus::ConsensusEngine, service_ctx::ControllerServiceCtx,
 };
 use contracts::{
-    StateStore,
     branch::{
-        AsOfPoint, BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DIFF_PREFIX,
-        BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_LIST_PREFIX, BRANCH_KEY_MERGE_PREFIX,
-        BRANCH_KEY_RESOLVE_AS_OF_PREFIX, BRANCH_STATE_NS, BranchDiffEntry, BranchId, BranchPort,
-        BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
-        MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
     controller::{AgentRecord, PeerRole},
 };
 use model::{Error, Result, time::now_ms};
-use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
 
 const BRANCH_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,30 +53,14 @@ impl<'a> MtlsBranchExecutor<'a> {
         Self { consensus }
     }
 
-    fn branch_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
+    fn branch_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::BranchClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for branch operation")
         })?;
         let addr = parse_agent_addr(&agent.rpc_addr)?;
-        build_agent_state_client_with_timeout(
-            self.consensus,
-            addr,
-            BRANCH_STATE_NS,
-            BRANCH_AGENT_TIMEOUT,
-        )
-    }
-
-    fn load_json<T: DeserializeOwned>(
-        &self,
-        agents: &[Arc<AgentRecord>],
-        key: &str,
-        label: &str,
-    ) -> Result<T> {
-        let raw = self.branch_client(agents)?.load(key)?.ok_or_else(|| {
-            Error::backend_message(format!("empty response from __gamja_branch {label}"))
-        })?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption(format!("invalid __gamja_branch {label} JSON").into()))
+        self.consensus
+            .peer_pool()
+            .branch_client(addr, BRANCH_AGENT_TIMEOUT)
     }
 }
 
@@ -92,23 +70,28 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         req: &CreateBranchReq,
     ) -> Result<BranchRef> {
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(
-            agents,
-            &format!("{BRANCH_KEY_CREATE_PREFIX}{payload}"),
-            "create",
-        )
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::CreateBranch(req.clone()))?
+        {
+            BranchRpcResp::CreatedBranch(r) => Ok(r),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call create reply".into(),
+            )),
+        }
     }
 
     fn get_branch(&self, agents: &[Arc<AgentRecord>], branch_id: &BranchId) -> Result<BranchRef> {
-        let Some(raw) = self
+        match self
             .branch_client(agents)?
-            .load(&format!("{BRANCH_KEY_GET_PREFIX}{branch_id}"))?
-        else {
-            return Err(Error::NotFound);
-        };
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_branch get JSON".into()))
+            .call(&BranchRpcReq::GetBranch(branch_id.clone()))?
+        {
+            BranchRpcResp::Branch(Some(r)) => Ok(r),
+            BranchRpcResp::Branch(None) => Err(Error::NotFound),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call get reply".into(),
+            )),
+        }
     }
 
     fn list_branches(
@@ -116,19 +99,28 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         scope: Option<&BranchScope>,
     ) -> Result<Vec<BranchRef>> {
-        let key = match scope {
-            Some(s) => {
-                let payload = serde_json::to_string(s).map_err(Error::backend)?;
-                format!("{BRANCH_KEY_LIST_PREFIX}{payload}")
-            }
-            None => BRANCH_KEY_LIST.to_owned(),
-        };
-        self.load_json(agents, &key, "list")
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::ListBranches {
+                scope: scope.cloned(),
+            })? {
+            BranchRpcResp::Branches(list) => Ok(list),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call list reply".into(),
+            )),
+        }
     }
 
     fn delete_branch(&self, agents: &[Arc<AgentRecord>], req: &DeleteBranchReq) -> Result<()> {
-        self.branch_client(agents)?
-            .remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}{}", req.branch_id))
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::DeleteBranch(req.clone()))?
+        {
+            BranchRpcResp::Unit => Ok(()),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call delete reply".into(),
+            )),
+        }
     }
 
     fn diff_branches(
@@ -136,12 +128,15 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         req: &DiffBranchReq,
     ) -> Result<Vec<BranchDiffEntry>> {
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(
-            agents,
-            &format!("{BRANCH_KEY_DIFF_PREFIX}{payload}"),
-            "diff",
-        )
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::DiffBranches(req.clone()))?
+        {
+            BranchRpcResp::Diff(entries) => Ok(entries),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call diff reply".into(),
+            )),
+        }
     }
 
     fn merge_branch(
@@ -149,25 +144,31 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         req: &MergeBranchReq,
     ) -> Result<MergeReport> {
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(
-            agents,
-            &format!("{BRANCH_KEY_MERGE_PREFIX}{payload}"),
-            "merge",
-        )
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::MergeBranch(req.clone()))?
+        {
+            BranchRpcResp::Merge(report) => Ok(report),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call merge reply".into(),
+            )),
+        }
     }
 
     fn resolve_as_of(&self, agents: &[Arc<AgentRecord>], as_of: AsOfPoint) -> Result<u64> {
-        let payload = serde_json::to_string(&as_of).map_err(Error::backend)?;
-        self.load_json(
-            agents,
-            &format!("{BRANCH_KEY_RESOLVE_AS_OF_PREFIX}{payload}"),
-            "resolve_as_of",
-        )
+        match self
+            .branch_client(agents)?
+            .call(&BranchRpcReq::ResolveAsOf(as_of))?
+        {
+            BranchRpcResp::ResolvedGen(gen_n) => Ok(gen_n),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/branch/call resolve_as_of reply".into(),
+            )),
+        }
     }
 }
 
-/// Synchronous control-plane branch service forwarding to `gamja-agent`'s `__gamja_branch`.
+/// Synchronous control-plane branch service forwarding to `gamja-agent` `/v1/branch/call`.
 pub struct BranchService<'a> {
     ctx: ControllerServiceCtx<'a>,
     consensus: &'a ConsensusEngine,

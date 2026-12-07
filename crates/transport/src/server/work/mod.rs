@@ -8,7 +8,7 @@ pub(super) use admit::{
 };
 pub(crate) use admit::{Work, admit_class};
 pub(super) use stream::single_frame_stream;
-pub(crate) use stream::{stream, stream_bounded, upload_class, upload_prefixed_class};
+pub(crate) use stream::{stream, stream_bounded, upload_class};
 
 use super::{ResponseBody, ServerState, limits::InboundBody, reply_error, response};
 use crate::wire;

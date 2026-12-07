@@ -185,20 +185,40 @@ impl Uploads {
                 });
             }
             let page = state
-                .config
-                .multipart
-                .persistent_state
-                .records
-                .list(&format!("p/{id}/"), Some(&part_key(&id, after)), 64)
+                .s3_tables
+                .client
+                .tables()
+                .query(&contracts::table::QueryReq {
+                    table_id: state.s3_tables.parts,
+                    index_name: None,
+                    key_condition: contracts::table::KeyCondition {
+                        expression: "upload_id = :id AND part_number > :m".to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([
+                            (
+                                ":id".to_owned(),
+                                contracts::table::AttributeValue::S(id.clone()),
+                            ),
+                            (
+                                ":m".to_owned(),
+                                contracts::table::AttributeValue::N(after.to_string()),
+                            ),
+                        ]),
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    scan_index_forward: true,
+                    consistent_read: true,
+                    limit: 64,
+                    exclusive_start_key: None,
+                })
                 .map_err(error)?;
             let mut parts = Vec::new();
-            for key in &page.keys {
-                let number = key
-                    .rsplit('/')
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| s3s::s3_error!(InternalError))?;
-                let Some(p) = load_part(&state, &upload.value, number)? else {
+            for item in &page.items {
+                let record = decode_item::<PartRecord>(item)?;
+                let number = record.value.part.number;
+                if validate_part_record(&state, &upload.value, number, &record.value).is_err() {
                     let current =
                         load_upload(&state, &id, &target.namespace, &target.key, &target.owner)?;
                     if matches!(current.value.phase, Phase::Done | Phase::Aborting)
@@ -218,8 +238,8 @@ impl Uploads {
                         });
                     }
                     return Err(s3s::s3_error!(OperationAborted));
-                };
-                let p = p.value.part;
+                }
+                let p = record.value.part;
                 parts.push(WebPart {
                     number,
                     size: p.bytes,
@@ -233,7 +253,7 @@ impl Uploads {
             Ok(Status {
                 session,
                 next_part: page
-                    .next_cursor
+                    .last_evaluated_key
                     .and_then(|_| parts.last().map(|p| p.number)),
                 parts,
             })
@@ -251,31 +271,63 @@ impl Uploads {
             {
                 return Err(s3s::s3_error!(InvalidArgument));
             }
+            let mut expr_vals = BTreeMap::from([(
+                ":ds".to_owned(),
+                contracts::table::AttributeValue::S(dataset_key_val(target.dataset)),
+            )]);
+            let key_expr = if let Some(a) = after.as_deref() {
+                expr_vals.insert(
+                    ":a".to_owned(),
+                    contracts::table::AttributeValue::S(a.to_owned()),
+                );
+                "dataset_key = :ds AND object_sort > :a".to_owned()
+            } else {
+                expr_vals.insert(
+                    ":p".to_owned(),
+                    contracts::table::AttributeValue::S(prefix.clone()),
+                );
+                "dataset_key = :ds AND begins_with(object_sort, :p)".to_owned()
+            };
             let page = state
-                .config
-                .multipart
-                .persistent_state
-                .records
-                .list(&prefix, after.as_deref(), 20)
+                .s3_tables
+                .client
+                .tables()
+                .query(&contracts::table::QueryReq {
+                    table_id: state.s3_tables.uploads,
+                    index_name: Some("by_dataset".to_owned()),
+                    key_condition: contracts::table::KeyCondition {
+                        expression: key_expr,
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: expr_vals,
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    scan_index_forward: true,
+                    consistent_read: false,
+                    limit: 21,
+                    exclusive_start_key: None,
+                })
                 .map_err(error)?;
             let mut sessions = Vec::new();
-            for k in &page.keys {
-                let id = {
-                    let raw = state
-                        .config
-                        .multipart
-                        .persistent_state
-                        .records
-                        .load(k)
-                        .map_err(error)?
-                        .ok_or_else(|| s3s::s3_error!(InternalError))?;
-                    std::str::from_utf8(&raw)
-                        .map_err(crate::server::internal)?
-                        .to_owned()
+            let mut last_sort = None;
+            let mut hit_prefix_end = false;
+            let mut count = 0usize;
+            for item in &page.items {
+                let Some(contracts::table::AttributeValue::S(sort_k)) = item.get("object_sort")
+                else {
+                    return Err(s3s::s3_error!(InternalError));
                 };
-                let Some(upload) = load::<Upload>(&state, &upload_key(&id))? else {
-                    continue;
-                };
+                if !sort_k.starts_with(&prefix) {
+                    hit_prefix_end = true;
+                    break;
+                }
+                count += 1;
+                if count > 20 {
+                    break;
+                }
+                last_sort = Some(sort_k.clone());
+                let upload = decode_item::<Upload>(item)?;
                 if upload.value.web.is_some()
                     && upload.value.dataset == target.dataset
                     && upload.value.session.key.starts_with(&target.key)
@@ -288,9 +340,10 @@ impl Uploads {
                     )?);
                 }
             }
+            let more = !hit_prefix_end && (count > 20 || page.last_evaluated_key.is_some());
             Ok(Page {
                 sessions,
-                next_cursor: page.next_cursor,
+                next_cursor: more.then_some(last_sort).flatten(),
             })
         })
         .await
@@ -453,17 +506,32 @@ impl Uploads {
 pub fn activity(
     persistent: crate::PersistentState,
 ) -> model::Result<Arc<dyn contracts::containers::UploadActivity>> {
-    super::initialize(&persistent)?;
-    Ok(Arc::new(Activity(persistent.records)))
+    let (tables, _) = super::initialize(&persistent)?;
+    Ok(Arc::new(Activity(Arc::new(tables))))
 }
-struct Activity(Arc<dyn contracts::StateStore>);
+struct Activity(Arc<S3Tables>);
 impl contracts::containers::UploadActivity for Activity {
     fn has_pending(&self, dataset: model::DatasetId) -> model::Result<bool> {
-        Ok(!self
-            .0
-            .list(&dataset_prefix(dataset.0), None, 1)?
-            .keys
-            .is_empty())
+        let resp = self.0.client.tables().query(&contracts::table::QueryReq {
+            table_id: self.0.uploads,
+            index_name: Some("by_dataset".to_owned()),
+            key_condition: contracts::table::KeyCondition {
+                expression: "dataset_key = :ds".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":ds".to_owned(),
+                    contracts::table::AttributeValue::S(dataset_key_val(dataset.0)),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: false,
+            limit: 1,
+            exclusive_start_key: None,
+        })?;
+        Ok(!resp.items.is_empty())
     }
 }
 

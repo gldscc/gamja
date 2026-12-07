@@ -40,16 +40,16 @@ pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<M
         ));
     }
     let record = manifest::resolve(state, repo, reference)?;
-    let key = if wire::tag(reference) {
-        manifest::tkey(repo, reference)
+    let rev = if wire::tag(reference) {
+        storage::load_tag(state, repo, reference)?
+            .ok_or_else(|| wire::Error::new(404, "MANIFEST_UNKNOWN", "reference changed"))?
+            .1
     } else {
-        manifest::mkey(repo, reference)
+        storage::load_manifest(state, repo, reference)?
+            .ok_or_else(|| wire::Error::new(404, "MANIFEST_UNKNOWN", "reference changed"))?
+            .1
     };
-    let raw = state
-        .records
-        .load(&key)?
-        .ok_or_else(|| wire::Error::new(404, "MANIFEST_UNKNOWN", "reference changed"))?;
-    let image = super::image(reference.into(), record.clone(), &raw)?;
+    let image = super::image(reference.into(), record.clone(), rev)?;
     let (bytes, truncated) = preview(state, &record.key, 64 * 1024)?;
     let document = if truncated {
         None

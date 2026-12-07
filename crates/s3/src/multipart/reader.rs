@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{records::*, *};
+use super::*;
 
 /// Bounded per-reader read-ahead chunk size (2 MiB) for multipart part assembly.
 pub(crate) const PARTS_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -77,7 +77,7 @@ impl PartsReader {
         let number = selected
             .part_number
             .ok_or_else(|| io_error("missing part number"))?;
-        let record = load::<PartRecord>(&self.state, &part_key(&self.upload, number))
+        let record = super::records::load_part_by_number(&self.state, &self.upload, number)
             .map_err(io_error)?
             .ok_or_else(|| io_error("missing part"))?
             .value;

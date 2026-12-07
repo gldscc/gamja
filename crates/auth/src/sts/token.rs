@@ -302,13 +302,13 @@ impl Authority {
                         }
                         issued.revoked = true;
                         Ok(crate::cas::CasStep::Apply {
-                            changes: vec![contracts::StateMutation {
-                                key: key.clone(),
-                                condition: contracts::StateCondition::Revision(
+                            changes: vec![crate::table_store::AuthRecordMutation::put(
+                                key.clone(),
+                                crate::table_store::RecordCondition::Revision(
                                     model::ChunkId::from_bytes(&raw),
                                 ),
-                                value: Some(crate::records::encode(&issued)?),
-                            }],
+                                crate::records::encode(&issued)?,
+                            )],
                             output: (),
                         })
                     },

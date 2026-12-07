@@ -228,7 +228,7 @@ async fn mount_blob(
                     model::ObjectCondition::Any,
                     digest_probe.as_bytes(),
                 )?;
-                state.records.apply(&[storage::mark_repo(&repo_probe)])?;
+                storage::mark_repo(&state, &repo_probe)?;
                 return Ok(None);
             }
             Ok(Some(object))
@@ -281,10 +281,7 @@ async fn mount_blob(
         consumer_result
             .map_err(|_| Error::new(500, "UNKNOWN", "registry mount worker failed"))??;
         gateway
-            .work(move |state| {
-                state.records.apply(&[storage::mark_repo(&repo)])?;
-                Ok(())
-            })
+            .work(move |state| storage::mark_repo(&state, &repo))
             .await?;
     }
     let mut response = wire::empty(201);

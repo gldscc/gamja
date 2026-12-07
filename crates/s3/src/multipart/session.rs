@@ -104,15 +104,15 @@ fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S
     if matches!(upload.value.phase, Phase::Aborting) {
         return Ok(());
     }
+    let old_ttl = ttl_sk(&upload.value);
     upload.value.phase = Phase::Aborting;
-    let index = index_key(&upload.value);
-    let dataset_index = dataset_key(&upload.value);
-    let work = contracts::StateMutation {
-        key: format!("g/{}", upload.value.id),
-        condition: contracts::StateCondition::Any,
-        value: Some(upload.value.id.as_bytes().to_vec()),
+    let (gc_item, _) = build_bucket_item(BUCKET_GC, &upload.value.id, upload.value.id.as_bytes())?;
+    let work = contracts::table::TransactWriteAction::Put {
+        table_id: state.s3_tables.buckets,
+        item: gc_item,
+        condition: None,
     };
-    save_upload(state, upload, &[remove(index), remove(dataset_index), work])
+    save_upload(state, upload, &old_ttl, vec![work])
 }
 
 fn recover_pending_intents(
@@ -120,19 +120,14 @@ fn recover_pending_intents(
     after: Option<&str>,
     remaining: &mut usize,
 ) -> S3Result<()> {
-    let pending = state
-        .config
-        .multipart
-        .persistent_state
-        .records
-        .list("q/", after, (*remaining).min(64))
-        .map_err(error)?;
-    for key in &pending.keys {
+    let (keys, next_cursor) =
+        query_bucket_keys(state, BUCKET_INTENT, None, after, (*remaining).min(64))?;
+    for key in &keys {
         if *remaining == 0 {
             break;
         }
         *remaining -= 1;
-        let Some(intent) = load::<Intent>(state, key)? else {
+        let Some(intent) = load_intent(state, key)? else {
             continue;
         };
         let Some(_lock) = state.try_lock_upload(&intent.value.upload) else {
@@ -140,7 +135,7 @@ fn recover_pending_intents(
         };
         quota::recover_intent(state, key)?;
     }
-    state.set_pending_intent_cursor(pending.next_cursor);
+    state.set_pending_intent_cursor(next_cursor);
     Ok(())
 }
 
@@ -149,22 +144,14 @@ fn reap_gc_jobs(
     after: Option<&str>,
     remaining: &mut usize,
 ) -> S3Result<usize> {
-    let jobs = state
-        .config
-        .multipart
-        .persistent_state
-        .records
-        .list("g/", after, (*remaining).min(32))
-        .map_err(error)?;
+    let (keys, next_cursor) =
+        query_bucket_keys(state, BUCKET_GC, None, after, (*remaining).min(32))?;
     let mut removed = 0;
-    for key in &jobs.keys {
+    for id in &keys {
         if *remaining == 0 {
             break;
         }
         *remaining -= 1;
-        let id = key
-            .strip_prefix("g/")
-            .ok_or_else(|| s3s::s3_error!(InternalError))?;
         crate::server::safe_id(id)?;
         let Some(_lock) = state.try_lock_upload(id) else {
             continue;
@@ -173,7 +160,7 @@ fn reap_gc_jobs(
             removed += 1;
         }
     }
-    state.set_gc_job_cursor(jobs.next_cursor);
+    state.set_gc_job_cursor(next_cursor);
     Ok(removed)
 }
 
@@ -182,24 +169,19 @@ fn expire_stale_uploads(
     after: Option<&str>,
     remaining: &mut usize,
 ) -> S3Result<usize> {
-    let expired = state
-        .config
-        .multipart
-        .persistent_state
-        .records
-        .list("t/", after, (*remaining).min(64))
-        .map_err(error)?;
+    let (keys, next_cursor) =
+        query_bucket_keys(state, BUCKET_TTL, None, after, (*remaining).min(64))?;
     let cutoff = now().saturating_sub(state.config.multipart.multipart_ttl.as_secs());
     let mut removed = 0;
     let mut last = None;
     let mut future = false;
-    for key in &expired.keys {
+    for key in &keys {
         if *remaining == 0 {
             break;
         }
         *remaining -= 1;
         last = Some(key.clone());
-        let (touched, id) = parse_ttl_key(key)?;
+        let (touched, id) = parse_ttl_sk(key)?;
         if touched > cutoff {
             future = true;
             break;
@@ -207,7 +189,7 @@ fn expire_stale_uploads(
         let Some(_lock) = state.try_lock_upload(id) else {
             continue;
         };
-        let Some(mut upload) = load::<Upload>(state, &upload_key(id))? else {
+        let Some(mut upload) = load_upload_raw(state, id)? else {
             continue;
         };
         if upload
@@ -219,7 +201,7 @@ fn expire_stale_uploads(
         {
             continue;
         }
-        if ttl_key(&upload.value) != *key {
+        if ttl_sk(&upload.value) != *key {
             continue;
         }
         mark_aborting(state, &mut upload)?;
@@ -227,7 +209,7 @@ fn expire_stale_uploads(
             removed += 1;
         }
     }
-    state.set_ttl_upload_cursor(if future || expired.next_cursor.is_none() {
+    state.set_ttl_upload_cursor(if future || next_cursor.is_none() {
         None
     } else {
         last
@@ -235,16 +217,13 @@ fn expire_stale_uploads(
     Ok(removed)
 }
 
-fn parse_ttl_key(key: &str) -> S3Result<(u64, &str)> {
-    let mut fields = key.split('/');
-    if fields.next() != Some("t") {
+fn parse_ttl_sk(key: &str) -> S3Result<(u64, &str)> {
+    let Some((touched_raw, id)) = key.split_once('/') else {
         return Err(s3s::s3_error!(InternalError));
-    }
-    let touched = fields
-        .next()
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| s3s::s3_error!(InternalError))?;
-    let id = fields.next().ok_or_else(|| s3s::s3_error!(InternalError))?;
+    };
+    let touched = touched_raw
+        .parse::<u64>()
+        .map_err(|_| s3s::s3_error!(InternalError))?;
     crate::server::safe_id(id)?;
     Ok((touched, id))
 }

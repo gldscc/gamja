@@ -1,29 +1,89 @@
+mod gc;
+mod manifests;
+mod uploads;
+
 use crate::{
     server::State,
-    wire::{Error, Result},
+    wire::{self, Error, Result},
 };
-use contracts::{StateCondition, StateMutation};
+use contracts::table::{AttributeValue, ConditionExpr, Item, PlatformTableClient, TableId};
 use model::ChunkId;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
+
+pub(crate) use gc::{delete_manifest_gc, list_manifest_gc, put_manifest_gc};
+pub(crate) use manifests::{
+    batch_get_manifests, create_repo_strict, delete_manifest_tx, delete_tag_if_rev, list_manifests,
+    list_referrers, list_repos, list_tags, load_manifest, load_tag, mark_repo, put_manifest_bundle,
+    repo_exists,
+};
+pub(crate) use uploads::{
+    AppendPartCommit, cleanup_part_tx, clear_gc_marker, commit_append_part, create_upload_tx,
+    delete_intent, list_uploads_prefix, load_counters, load_upload_kv, put_intent,
+    put_upload_kv_rev, release_spool_bytes, remove_upload_expired, reserve_spool_bytes,
+    terminal_upload_tx,
+};
+
+#[derive(Clone)]
+pub(crate) struct RegistryTables {
+    pub client: PlatformTableClient,
+}
+
+impl RegistryTables {
+    pub fn ensure(client: PlatformTableClient) -> model::Result<Self> {
+        client.ensure_tables(&[
+            contracts::table::platform_specs::registry_manifests_spec(),
+            contracts::table::platform_specs::registry_tags_spec(),
+            contracts::table::platform_specs::registry_uploads_spec(),
+        ])?;
+        Ok(Self { client })
+    }
+
+    pub fn lazy(client: PlatformTableClient) -> Self {
+        Self { client }
+    }
+
+    pub fn manifests_opt(&self) -> model::Result<Option<TableId>> {
+        self.client
+            .ensure_or_resolve(&contracts::table::platform_specs::registry_manifests_spec())
+    }
+
+    pub fn tags_opt(&self) -> model::Result<Option<TableId>> {
+        self.client
+            .ensure_or_resolve(&contracts::table::platform_specs::registry_tags_spec())
+    }
+
+    pub fn uploads_opt(&self) -> model::Result<Option<TableId>> {
+        self.client
+            .ensure_or_resolve(&contracts::table::platform_specs::registry_uploads_spec())
+    }
+
+    pub fn manifests(&self) -> model::Result<TableId> {
+        self.client
+            .ensure_table(&contracts::table::platform_specs::registry_manifests_spec())
+    }
+
+    pub fn tags(&self) -> model::Result<TableId> {
+        self.client
+            .ensure_table(&contracts::table::platform_specs::registry_tags_spec())
+    }
+
+    pub fn uploads(&self) -> model::Result<TableId> {
+        self.client
+            .ensure_table(&contracts::table::platform_specs::registry_uploads_spec())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Counters {
-    pub version: u8,
     pub uploads: u64,
     pub bytes: u64,
 }
-impl Default for Counters {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            uploads: 0,
-            bytes: 0,
-        }
-    }
-}
+
 pub(crate) fn now() -> u64 {
     model::time::now_secs()
 }
+
 pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Error::new(500, "UNKNOWN", "registry state encoding failed"))?;
@@ -36,9 +96,8 @@ pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(crate) fn decode<T: DeserializeOwned>(
-    raw: contracts::StateValue,
-) -> Result<(T, contracts::StateValue)> {
+
+pub(crate) fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<(T, ChunkId)> {
     if raw.len() > 60 * 1024 {
         return Err(Error::new(
             500,
@@ -46,85 +105,56 @@ pub(crate) fn decode<T: DeserializeOwned>(
             "oversized registry state record",
         ));
     }
-    let value = serde_json::from_slice(&raw)
+    let value = serde_json::from_slice(raw)
         .map_err(|_| Error::new(500, "UNKNOWN", "invalid registry state record"))?;
-    Ok((value, raw))
-}
-pub(crate) fn load_from<T: DeserializeOwned>(
-    records: &dyn contracts::StateStore,
-    key: &str,
-) -> Result<Option<(T, contracts::StateValue)>> {
-    records.load(key)?.map(decode).transpose()
-}
-pub(crate) fn load<T: DeserializeOwned>(
-    state: &State,
-    key: &str,
-) -> Result<Option<(T, contracts::StateValue)>> {
-    load_from(state.records.as_ref(), key)
-}
-pub(crate) fn change(key: String, old: Option<&[u8]>, value: Option<Vec<u8>>) -> StateMutation {
-    StateMutation {
-        key,
-        condition: old.map_or(StateCondition::Missing, |old| {
-            StateCondition::Revision(ChunkId::from_bytes(old))
-        }),
-        value,
-    }
-}
-pub(crate) fn any(key: String, value: Option<Vec<u8>>) -> StateMutation {
-    StateMutation {
-        key,
-        condition: StateCondition::Any,
-        value,
-    }
-}
-pub(crate) fn counters(state: &State) -> Result<(Counters, contracts::StateValue)> {
-    load(state, "control")?
-        .ok_or_else(|| Error::new(500, "UNKNOWN", "registry control record missing"))
-}
-pub(crate) fn mark_repo(repo: &str) -> StateMutation {
-    any(
-        format!("repo/{}", model::hex::encode(repo.as_bytes())),
-        Some(repo.as_bytes().to_vec()),
-    )
-}
-pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
-    Ok(state
-        .records
-        .load(&format!("repo/{}", model::hex::encode(repo.as_bytes())))?
-        .is_some())
+    Ok((value, ChunkId::from_bytes(raw)))
 }
 
-pub(crate) fn preflight(changes: &[StateMutation]) -> Result<()> {
-    let mut bytes = 0usize;
-    if changes.is_empty() || changes.len() > contracts::state::MAX_STATE_MUTATIONS {
-        return Err(Error::new(
-            413,
-            "SIZE_INVALID",
-            "registry atomic metadata batch too large",
-        ));
+pub(crate) fn counters(state: &State) -> Result<Counters> {
+    load_counters(&state.tables)
+}
+
+pub(crate) fn manifest_sk(digest: &str) -> String {
+    format!("m/{}", wire::digest_hex(digest))
+}
+
+pub(crate) fn referrer_prefix(subject: &str) -> String {
+    format!("f/{}/", wire::digest_hex(subject))
+}
+
+pub(crate) fn referrer_sk(subject: &str, digest: &str) -> String {
+    format!("{}{}", referrer_prefix(subject), wire::digest_hex(digest))
+}
+
+pub(crate) fn tag_sk(tag: &str) -> String {
+    format!("{}!{tag}", tag.to_ascii_lowercase())
+}
+
+pub(crate) fn map_table_err(err: model::Error) -> Error {
+    err.into()
+}
+
+pub(super) fn rev_from_item(item: &Item, val: &[u8]) -> ChunkId {
+    if let Some(AttributeValue::B(b)) = item.get("rev")
+        && let Ok(arr) = <[u8; 32]>::try_from(b.as_slice())
+    {
+        return ChunkId(arr);
     }
-    for (index, change) in changes.iter().enumerate() {
-        if change.key.len() > contracts::state::MAX_STATE_KEY_BYTES
-            || changes[..index].iter().any(|old| old.key == change.key)
-        {
-            return Err(Error::new(
-                413,
-                "SIZE_INVALID",
-                "invalid registry metadata batch",
-            ));
-        }
-        bytes = bytes
-            .checked_add(change.key.len())
-            .and_then(|n| n.checked_add(change.value.as_ref().map_or(0, Vec::len)))
-            .filter(|n| *n <= contracts::state::MAX_ATOMIC_STATE_BYTES)
-            .ok_or_else(|| {
-                Error::new(
-                    413,
-                    "SIZE_INVALID",
-                    "registry atomic metadata bytes exceed bound",
-                )
-            })?;
+    ChunkId::from_bytes(val)
+}
+
+pub(super) fn extract_val<T: DeserializeOwned>(item: &Item) -> Result<(T, ChunkId)> {
+    let Some(AttributeValue::B(raw)) = item.get("val") else {
+        return Err(Error::new(500, "UNKNOWN", "registry row missing payload"));
+    };
+    let (val, _) = decode::<T>(raw)?;
+    Ok((val, rev_from_item(item, raw)))
+}
+
+pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
+    ConditionExpr {
+        expression: "rev = :rev".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
     }
-    Ok(())
 }

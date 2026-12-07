@@ -2,8 +2,12 @@
 //! SCIM identity-lifecycle linkage cascading user deprovisioning to owned service accounts.
 
 use super::{SA_PREFIX, ServiceAccountRecord};
-use crate::{Authority, identity::IdentityProvider, records};
-use contracts::{StateCondition, StateMutation};
+use crate::{
+    Authority,
+    identity::IdentityProvider,
+    records,
+    table_store::{AuthRecordMutation, RecordCondition},
+};
 use model::{ChunkId, Error, Result};
 
 impl Authority {
@@ -39,11 +43,11 @@ impl Authority {
                         }
                         record.revoked = true;
                         Ok(crate::cas::CasStep::Apply {
-                            changes: vec![StateMutation {
-                                key: key.clone(),
-                                condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                                value: Some(records::encode(&record)?),
-                            }],
+                            changes: vec![AuthRecordMutation::put(
+                                key.clone(),
+                                RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                                records::encode(&record)?,
+                            )],
                             output: (),
                         })
                     },

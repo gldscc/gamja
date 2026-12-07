@@ -5,15 +5,16 @@
 )]
 use bytes::Bytes;
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     agent::*,
+    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Container, Create, Directory, Kind as CK},
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
     events::{HookConfig, HookDlqEntry, HookUpsertRequest},
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     replication::*,
-    state::RecordVisit,
     table::*,
-    test_support::{MemFiles, MemObjects},
+    test_support::{MemFiles, MemObjects, MemTable},
 };
 use gamja_console::{
     ConsoleConfig, ConsoleNode,
@@ -22,7 +23,7 @@ use gamja_console::{
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
-use model::{ChunkId, DatasetId, Error, Result};
+use model::{DatasetId, Error, Result};
 use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -40,10 +41,12 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest,
-    DeleteTableRequest, DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices,
-    ObjectServices, ServerConfig, ServerHandle, StateServices, TableDirectoryRequest,
-    TableServices, start_controller_tls, start_multiplex, start_multiplex_tls,
+    AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler, CatalogServices,
+    ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest, DeleteTableRequest,
+    DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices, ObjectServices,
+    ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, ServerHandle,
+    TableDirectoryRequest, TableServices, start_controller_tls, start_multiplex,
+    start_multiplex_tls,
 };
 
 pub const AGENT_TOKEN: &str = "gamja-console-integration-token-32b";
@@ -69,16 +72,6 @@ pub fn free_addr() -> SocketAddr {
         .unwrap()
         .local_addr()
         .unwrap()
-}
-
-fn paginate<T>(mut v: Vec<T>, lim: usize, key: impl Fn(&T) -> String) -> (Vec<T>, Option<String>) {
-    let cur = (v.len() > lim)
-        .then(|| {
-            v.pop();
-            v.last().map(key)
-        })
-        .flatten();
-    (v, cur)
 }
 
 pub fn assert_subset(actual: &Value, expected: &Value) {
@@ -152,61 +145,6 @@ fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body)))
         .unwrap()
-}
-
-#[derive(Default)]
-pub struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-impl StateStore for MemState {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Into::into))
-    }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), b.to_vec());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
-        Ok(())
-    }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let v = self
-            .0
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim + 1)
-            .cloned()
-            .collect();
-        let (keys, next_cursor) = paginate(v, lim, Clone::clone);
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut g = self.0.lock().unwrap();
-        for c in changes {
-            let cur = g.get(&c.key);
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => cur.is_none(),
-                StateCondition::Revision(r) => cur.is_some_and(|v| ChunkId::from_bytes(v) == r),
-            };
-            if !ok {
-                return Err(Error::Conflict("CAS".into()));
-            }
-        }
-        for c in changes {
-            if let Some(v) = &c.value {
-                g.insert(c.key.clone(), v.clone());
-            } else {
-                g.remove(&c.key);
-            }
-        }
-        Ok(())
-    }
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        let map = self.0.lock().unwrap().clone();
-        visit(&mut |k| Ok(map.get(k).cloned().map(Into::into)))
-    }
 }
 
 pub struct MemCatalog(pub Mutex<Vec<Container>>);
@@ -423,277 +361,233 @@ impl MockBranchStateHandler {
     }
 }
 
-impl StateStore for MockBranchStateHandler {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+impl MockBranchStateHandler {
+    pub fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp> {
         use contracts::branch::*;
-        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
-            Ok(Some(StateValue::from(
-                serde_json::to_vec(v).map_err(Error::backend)?,
-            )))
-        }
         let mut g = self.inner.lock().unwrap();
-        if key == BRANCH_KEY_LIST {
-            let list: Vec<BranchRef> = g.branches.values().cloned().collect();
-            return enc(&list);
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
-            let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
-            let list: Vec<BranchRef> = g
-                .branches
-                .values()
-                .filter(|b| b.scope == scope)
-                .cloned()
-                .collect();
-            return enc(&list);
-        }
-        if let Some(raw_id) = key.strip_prefix(BRANCH_KEY_GET_PREFIX) {
-            let id = BranchId::parse(raw_id)?;
-            if id.is_main() {
-                return enc(&BranchRef {
-                    branch_id: BranchId::main(),
-                    parent_branch: None,
-                    scope: BranchScope::Namespace("main".into()),
-                    base_generation: g.next_gen,
-                    base_timestamp_ms: 0,
-                    created_at_ms: 0,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                });
+        match req {
+            BranchRpcReq::ListBranches { scope } => {
+                let list: Vec<BranchRef> = match scope {
+                    Some(scope) => g
+                        .branches
+                        .values()
+                        .filter(|b| b.scope == scope)
+                        .cloned()
+                        .collect(),
+                    None => g.branches.values().cloned().collect(),
+                };
+                Ok(BranchRpcResp::Branches(list))
             }
-            return match g.branches.get(id.as_str()) {
-                Some(b) => enc(b),
-                None => Ok(None),
-            };
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_RESOLVE_AS_OF_PREFIX) {
-            let pt: AsOfPoint = serde_json::from_str(rest).map_err(Error::backend)?;
-            let gen_num = match pt {
-                AsOfPoint::Latest => g.next_gen,
-                AsOfPoint::Generation(v) if v <= g.next_gen => v,
-                AsOfPoint::TimestampMs(ts) => g
-                    .timestamps
-                    .range(..=ts)
-                    .next_back()
-                    .map(|(_, v)| *v)
-                    .ok_or(Error::NotFound)?,
-                _ => return Err(Error::NotFound),
-            };
-            return enc(&gen_num);
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_CREATE_PREFIX) {
-            let req: CreateBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-            req.validate()?;
-            if g.branches.contains_key(req.branch_id.as_str()) {
-                return Err(Error::Conflict("branch already exists".into()));
-            }
-            let base_gen = g.next_gen;
-            g.next_gen += 1;
-            let now = 1_700_000_000_000 + g.next_gen;
-            let next_gen = g.next_gen;
-            g.timestamps.insert(now, next_gen);
-            let b = BranchRef {
-                branch_id: req.branch_id.clone(),
-                parent_branch: req.parent_branch,
-                scope: req.scope,
-                base_generation: base_gen,
-                base_timestamp_ms: now,
-                created_at_ms: now,
-                overlay_key_count: 0,
-                status: BranchStatus::Active,
-            };
-            g.branches
-                .insert(req.branch_id.as_str().to_owned(), b.clone());
-            return enc(&b);
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_DIFF_PREFIX) {
-            let req: DiffBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-            req.validate()?;
-            if !req.source_branch.is_main() && !g.branches.contains_key(req.source_branch.as_str())
-            {
-                return Err(Error::NotFound);
-            }
-            let ts = g.table_state.lock().unwrap();
-            let mut entries = Vec::new();
-            for ((br, _tid), map) in &ts.branch_overlays {
-                if br == req.source_branch.as_str() {
-                    for (k, v) in map {
-                        entries.push(BranchDiffEntry {
-                            key_hex: model::hex::encode(k.as_bytes()),
-                            kind: if v.is_some() {
-                                BranchDiffKind::Modified
-                            } else {
-                                BranchDiffKind::Deleted
-                            },
-                            source_size: v.as_ref().map(|_| 1),
-                            target_size: None,
-                        });
-                    }
+            BranchRpcReq::GetBranch(id) => {
+                if id.is_main() {
+                    return Ok(BranchRpcResp::Branch(Some(BranchRef {
+                        branch_id: BranchId::main(),
+                        parent_branch: None,
+                        scope: BranchScope::Namespace("main".into()),
+                        base_generation: g.next_gen,
+                        base_timestamp_ms: 0,
+                        created_at_ms: 0,
+                        overlay_key_count: 0,
+                        status: BranchStatus::Active,
+                    })));
                 }
+                Ok(BranchRpcResp::Branch(g.branches.get(id.as_str()).cloned()))
             }
-            return enc(&entries);
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_MERGE_PREFIX) {
-            let req: MergeBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-            req.validate()?;
-            let src = g
-                .branches
-                .get_mut(req.source_branch.as_str())
-                .ok_or(Error::NotFound)?;
-            src.status = BranchStatus::Merged;
-            let mut merged_keys = 0u64;
-            let mut deleted_keys = 0u64;
-            if req.target_branch.is_main() {
-                let mut ts = g.table_state.lock().unwrap();
-                let matching: Vec<(String, u64)> = ts
-                    .branch_overlays
-                    .keys()
-                    .filter(|(b, _)| b == req.source_branch.as_str())
-                    .cloned()
-                    .collect();
-                for k_ov in matching {
-                    if let Some(ov) = ts.branch_overlays.remove(&k_ov) {
-                        let main_tbl = ts.items.entry(k_ov.1).or_default();
-                        for (rk, opt_item) in ov {
-                            match opt_item {
-                                Some(it) => {
-                                    main_tbl.insert(rk, it);
-                                    merged_keys += 1;
-                                }
-                                None => {
-                                    main_tbl.remove(&rk);
-                                    deleted_keys += 1;
-                                }
-                            }
-                        }
-                    }
+            BranchRpcReq::ResolveAsOf(pt) => {
+                let gen_num = match pt {
+                    AsOfPoint::Latest => g.next_gen,
+                    AsOfPoint::Generation(v) if v <= g.next_gen => v,
+                    AsOfPoint::TimestampMs(ts) => g
+                        .timestamps
+                        .range(..=ts)
+                        .next_back()
+                        .map(|(_, v)| *v)
+                        .ok_or(Error::NotFound)?,
+                    _ => return Err(Error::NotFound),
+                };
+                Ok(BranchRpcResp::ResolvedGen(gen_num))
+            }
+            BranchRpcReq::CreateBranch(req) => {
+                req.validate()?;
+                if g.branches.contains_key(req.branch_id.as_str()) {
+                    return Err(Error::Conflict("branch already exists".into()));
                 }
-            }
-            g.next_gen += 1;
-            return enc(&MergeReport {
-                source_branch: req.source_branch,
-                target_branch: req.target_branch,
-                strategy: req.strategy,
-                merged_keys,
-                deleted_keys,
-                overwritten_keys: 0,
-                conflicts: Vec::new(),
-                committed_generation: Some(g.next_gen),
-                merged_at_ms: 1_700_000_000_000 + g.next_gen,
-            });
-        }
-        if key == BRANCH_KEY_BLOCK_VOLUMES_LIST {
-            let list: Vec<contracts::block::BlockVolumeInfo> =
-                g.block_volumes.values().cloned().collect();
-            return enc(&list);
-        }
-        if let Some(vid) = key.strip_prefix(BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX) {
-            let _ = contracts::block::VolumeId::from_hex(vid)?;
-            return match g.block_volumes.get(vid) {
-                Some(info) => enc(info),
-                None => Ok(None),
-            };
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX) {
-            let req: contracts::block::BlockBranchCloneReq =
-                serde_json::from_str(rest).map_err(Error::backend)?;
-            let vid = req.source_volume.to_hex();
-            let vol = g.block_volumes.get(&vid).cloned().ok_or(Error::NotFound)?;
-            let name = req
-                .branch_name
-                .clone()
-                .ok_or_else(|| Error::InvalidArgument("missing branch_name".into()))?;
-            let bid = BranchId::parse(&name)?;
-            if g.branches.contains_key(bid.as_str()) {
-                return Err(Error::Conflict("branch already exists".into()));
-            }
-            let base_gen = g.next_gen;
-            g.next_gen += 1;
-            let now = 1_700_000_000_000 + g.next_gen;
-            g.branches.insert(
-                bid.as_str().to_owned(),
-                BranchRef {
-                    branch_id: bid.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Volume(vid),
+                let base_gen = g.next_gen;
+                g.next_gen += 1;
+                let now = 1_700_000_000_000 + g.next_gen;
+                let next_gen = g.next_gen;
+                g.timestamps.insert(now, next_gen);
+                let b = BranchRef {
+                    branch_id: req.branch_id.clone(),
+                    parent_branch: req.parent_branch,
+                    scope: req.scope,
                     base_generation: base_gen,
                     base_timestamp_ms: now,
                     created_at_ms: now,
                     overlay_key_count: 0,
                     status: BranchStatus::Active,
-                },
-            );
-            return enc(&contracts::block::BlockBranchCloneResp {
-                branch_id: bid.as_str().to_owned(),
-                base_generation: base_gen,
-                bytes: vol.capacity_bytes,
-                branch_name: req.branch_name,
-                as_of_ms: req.as_of_ms,
-            });
-        }
-        if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX) {
-            let req: contracts::block::BlockVolumeRestoreReq =
-                serde_json::from_str(rest).map_err(Error::backend)?;
-            let vol = g
-                .block_volumes
-                .get(&req.volume_id)
-                .cloned()
-                .ok_or(Error::NotFound)?;
-            if vol.status != contracts::block::BlockVolumeStatus::Detached {
-                return Err(Error::Conflict(
-                    "cannot restore snapshot onto an attached block volume; detach volume first"
-                        .into(),
-                ));
+                };
+                g.branches
+                    .insert(req.branch_id.as_str().to_owned(), b.clone());
+                Ok(BranchRpcResp::CreatedBranch(b))
             }
-            let b = g.branches.get(&req.branch_id).ok_or(Error::NotFound)?;
-            if b.scope != BranchScope::Volume(req.volume_id.clone()) {
-                return Err(Error::InvalidArgument(
-                    "snapshot branch does not belong to target block volume".into(),
-                ));
+            BranchRpcReq::DiffBranches(req) => {
+                req.validate()?;
+                if !req.source_branch.is_main()
+                    && !g.branches.contains_key(req.source_branch.as_str())
+                {
+                    return Err(Error::NotFound);
+                }
+                let ts = g.table_state.lock().unwrap();
+                let mut entries = Vec::new();
+                for ((br, _tid), map) in &ts.branch_overlays {
+                    if br == req.source_branch.as_str() {
+                        for (k, v) in map {
+                            entries.push(BranchDiffEntry {
+                                key_hex: model::hex::encode(k.as_bytes()),
+                                kind: if v.is_some() {
+                                    BranchDiffKind::Modified
+                                } else {
+                                    BranchDiffKind::Deleted
+                                },
+                                source_size: v.as_ref().map(|_| 1),
+                                target_size: None,
+                            });
+                        }
+                    }
+                }
+                Ok(BranchRpcResp::Diff(entries))
             }
-            g.next_gen += 1;
-            return enc(&contracts::block::BlockVolumeRestoreResp {
-                volume_id: req.volume_id,
-                branch_id: req.branch_id,
-                shard: vol.shard,
-                restored_sectors: 1,
-                deleted_sectors: 0,
-                committed_generation: g.next_gen,
-                restored_at_ms: 1_700_000_000_000 + g.next_gen,
-            });
+            BranchRpcReq::MergeBranch(req) => {
+                req.validate()?;
+                let src = g
+                    .branches
+                    .get_mut(req.source_branch.as_str())
+                    .ok_or(Error::NotFound)?;
+                src.status = BranchStatus::Merged;
+                let mut merged_keys = 0u64;
+                let mut deleted_keys = 0u64;
+                if req.target_branch.is_main() {
+                    let mut ts = g.table_state.lock().unwrap();
+                    let matching: Vec<(String, u64)> = ts
+                        .branch_overlays
+                        .keys()
+                        .filter(|(b, _)| b == req.source_branch.as_str())
+                        .cloned()
+                        .collect();
+                    for k_ov in matching {
+                        if let Some(ov) = ts.branch_overlays.remove(&k_ov) {
+                            let main_tbl = ts.items.entry(k_ov.1).or_default();
+                            for (rk, opt_item) in ov {
+                                match opt_item {
+                                    Some(it) => {
+                                        main_tbl.insert(rk, it);
+                                        merged_keys += 1;
+                                    }
+                                    None => {
+                                        main_tbl.remove(&rk);
+                                        deleted_keys += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                g.next_gen += 1;
+                Ok(BranchRpcResp::Merge(MergeReport {
+                    source_branch: req.source_branch,
+                    target_branch: req.target_branch,
+                    strategy: req.strategy,
+                    merged_keys,
+                    deleted_keys,
+                    overwritten_keys: 0,
+                    conflicts: Vec::new(),
+                    committed_generation: Some(g.next_gen),
+                    merged_at_ms: 1_700_000_000_000 + g.next_gen,
+                }))
+            }
+            BranchRpcReq::DeleteBranch(req) => {
+                req.validate()?;
+                g.branches
+                    .remove(req.branch_id.as_str())
+                    .ok_or(Error::NotFound)?;
+                Ok(BranchRpcResp::Unit)
+            }
+            BranchRpcReq::ListBlockVolumes => Ok(BranchRpcResp::BlockVolumes(
+                g.block_volumes.values().cloned().collect(),
+            )),
+            BranchRpcReq::GetBlockVolume(vid) => Ok(BranchRpcResp::BlockVolume(
+                g.block_volumes.get(&vid.to_hex()).cloned(),
+            )),
+            BranchRpcReq::CreateBlockSnapshot(req) => {
+                let vid = req.source_volume.to_hex();
+                let vol = g.block_volumes.get(&vid).cloned().ok_or(Error::NotFound)?;
+                let name = req
+                    .branch_name
+                    .clone()
+                    .ok_or_else(|| Error::InvalidArgument("missing branch_name".into()))?;
+                let bid = BranchId::parse(&name)?;
+                if g.branches.contains_key(bid.as_str()) {
+                    return Err(Error::Conflict("branch already exists".into()));
+                }
+                let base_gen = g.next_gen;
+                g.next_gen += 1;
+                let now = 1_700_000_000_000 + g.next_gen;
+                g.branches.insert(
+                    bid.as_str().to_owned(),
+                    BranchRef {
+                        branch_id: bid.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Volume(vid),
+                        base_generation: base_gen,
+                        base_timestamp_ms: now,
+                        created_at_ms: now,
+                        overlay_key_count: 0,
+                        status: BranchStatus::Active,
+                    },
+                );
+                Ok(BranchRpcResp::BlockSnapshot(
+                    contracts::block::BlockBranchCloneResp {
+                        branch_id: bid.as_str().to_owned(),
+                        base_generation: base_gen,
+                        bytes: vol.capacity_bytes,
+                        branch_name: req.branch_name,
+                        as_of_ms: req.as_of_ms,
+                    },
+                ))
+            }
+            BranchRpcReq::RestoreBlockSnapshot(req) => {
+                let vol = g
+                    .block_volumes
+                    .get(&req.volume_id)
+                    .cloned()
+                    .ok_or(Error::NotFound)?;
+                if vol.status != contracts::block::BlockVolumeStatus::Detached {
+                    return Err(Error::Conflict(
+                        "cannot restore snapshot onto an attached block volume; detach volume first"
+                            .into(),
+                    ));
+                }
+                let b = g.branches.get(&req.branch_id).ok_or(Error::NotFound)?;
+                if b.scope != BranchScope::Volume(req.volume_id.clone()) {
+                    return Err(Error::InvalidArgument(
+                        "snapshot branch does not belong to target block volume".into(),
+                    ));
+                }
+                g.next_gen += 1;
+                Ok(BranchRpcResp::BlockRestore(
+                    contracts::block::BlockVolumeRestoreResp {
+                        volume_id: req.volume_id,
+                        branch_id: req.branch_id,
+                        shard: vol.shard,
+                        restored_sectors: 1,
+                        deleted_sectors: 0,
+                        committed_generation: g.next_gen,
+                        restored_at_ms: 1_700_000_000_000 + g.next_gen,
+                    },
+                ))
+            }
         }
-        Err(Error::InvalidArgument(
-            "unsupported __gamja_branch key".into(),
-        ))
-    }
-
-    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
-        Ok(())
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        use contracts::branch::{BRANCH_KEY_DELETE_ID_PREFIX, BranchId};
-        let raw_id = key
-            .strip_prefix(BRANCH_KEY_DELETE_ID_PREFIX)
-            .ok_or(Error::InvalidArgument("bad remove key".into()))?;
-        let id = BranchId::parse(raw_id)?;
-        let mut g = self.inner.lock().unwrap();
-        g.branches.remove(id.as_str()).ok_or(Error::NotFound)?;
-        Ok(())
-    }
-
-    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-        Ok(StatePage {
-            keys: Vec::new(),
-            next_cursor: None,
-        })
-    }
-
-    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-        Err(Error::InvalidArgument("apply unsupported".into()))
     }
 }
 
@@ -702,41 +596,19 @@ pub struct MockProjectionStateHandler {
     projections: Mutex<BTreeMap<String, contracts::projection::ProjectionRef>>,
 }
 
-impl StateStore for MockProjectionStateHandler {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+impl ProjectionRpcHandler for MockProjectionStateHandler {
+    fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         use contracts::projection::*;
-        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
-            Ok(Some(StateValue::from(
-                serde_json::to_vec(v).map_err(Error::backend)?,
-            )))
-        }
-        let g = self.projections.lock().unwrap();
-        if key == PROJECTION_KEY_LIST {
-            let list: Vec<ProjectionRef> = g.values().cloned().collect();
-            return enc(&list);
-        }
-        if let Some(raw_id) = key.strip_prefix(PROJECTION_KEY_GET_PREFIX) {
-            let id = ProjectionId::parse(raw_id)?;
-            return match g.get(id.as_str()) {
-                Some(p) => enc(p),
-                None => Ok(None),
-            };
-        }
-        Err(Error::InvalidArgument(
-            "unsupported __gamja_projection key".into(),
-        ))
-    }
-
-    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        use contracts::projection::*;
-        match key {
-            PROJECTION_KEY_CREATE => {
-                let req: CreateProjectionReq =
-                    serde_json::from_slice(bytes).map_err(Error::backend)?;
+        match req {
+            ProjectionRpcReq::List => {
+                let g = self.projections.lock().unwrap();
+                Ok(ProjectionRpcResp::List(g.values().cloned().collect()))
+            }
+            ProjectionRpcReq::Get(id) => {
+                let g = self.projections.lock().unwrap();
+                Ok(ProjectionRpcResp::Get(g.get(id.as_str()).cloned()))
+            }
+            ProjectionRpcReq::Create(req) => {
                 req.validate()?;
                 let mut g = self.projections.lock().unwrap();
                 if g.contains_key(req.spec.projection_id.as_str()) {
@@ -754,48 +626,17 @@ impl StateStore for MockProjectionStateHandler {
                     copied_bytes: 0,
                     created_at_ms: 1_700_000_000_000,
                 };
-                g.insert(pref.projection_id.as_str().to_owned(), pref);
-                Ok(())
+                g.insert(pref.projection_id.as_str().to_owned(), pref.clone());
+                Ok(ProjectionRpcResp::Create(pref))
             }
-            PROJECTION_KEY_DELETE => {
-                let req: DeleteProjectionReq =
-                    serde_json::from_slice(bytes).map_err(Error::backend)?;
-                self.projections
-                    .lock()
-                    .unwrap()
-                    .remove(req.projection_id.as_str())
-                    .map(|_| ())
-                    .ok_or(Error::NotFound)
-            }
-            _ => Err(Error::InvalidArgument(
-                "unsupported __gamja_projection save key".into(),
-            )),
+            ProjectionRpcReq::Delete(req) => self
+                .projections
+                .lock()
+                .unwrap()
+                .remove(req.projection_id.as_str())
+                .map(|_| ProjectionRpcResp::Unit)
+                .ok_or(Error::NotFound),
         }
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        use contracts::projection::{PROJECTION_KEY_DELETE_ID_PREFIX, ProjectionId};
-        let raw_id = key
-            .strip_prefix(PROJECTION_KEY_DELETE_ID_PREFIX)
-            .ok_or(Error::InvalidArgument("bad projection remove key".into()))?;
-        let id = ProjectionId::parse(raw_id)?;
-        self.projections
-            .lock()
-            .unwrap()
-            .remove(id.as_str())
-            .map(|_| ())
-            .ok_or(Error::NotFound)
-    }
-
-    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-        Ok(StatePage {
-            keys: Vec::new(),
-            next_cursor: None,
-        })
-    }
-
-    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-        Err(Error::InvalidArgument("apply unsupported".into()))
     }
 }
 
@@ -804,152 +645,130 @@ pub struct MockAutoRagStateHandler {
     records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
 }
 
-impl StateStore for MockAutoRagStateHandler {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        use contracts::auto_rag::*;
-        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
-            Ok(Some(StateValue::from(
-                serde_json::to_vec(v).map_err(Error::backend)?,
-            )))
-        }
-        let g = self.records.lock().unwrap();
-        if key == AUTO_RAG_KEY_LIST_POLICIES {
-            let list: Vec<AutoRagPolicy> = g.values().map(|r| r.policy.masked()).collect();
-            return enc(&list);
-        }
-        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_STATUS_PREFIX) {
-            validate_policy_id(pid)?;
-            return match g.get(pid) {
-                Some(r) => enc(&AutoRagStatusReply {
-                    policy: r.policy.masked(),
-                    stats: r.stats.clone(),
-                    dlq_entries: r.dlq_entries.clone(),
-                }),
-                None => Ok(None),
-            };
-        }
-        if key == AUTO_RAG_KEY_LIST_DLQ {
-            let entries: Vec<AutoRagDlqEntry> = g
-                .values()
-                .flat_map(|r| r.dlq_entries.iter().cloned())
-                .collect();
-            return enc(&entries);
-        }
-        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_LIST_DLQ_PREFIX) {
-            validate_policy_id(pid)?;
-            let entries = g
-                .get(pid)
-                .map(|r| r.dlq_entries.clone())
-                .unwrap_or_default();
-            return enc(&entries);
-        }
-        Ok(None)
-    }
-
-    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        use contracts::auto_rag::*;
-        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX) {
-            validate_policy_id(pid)?;
-            let mut next: AutoRagPolicy = serde_json::from_slice(bytes).map_err(Error::backend)?;
-            if next.policy_id != pid {
-                return Err(Error::InvalidArgument("policy_id mismatch".into()));
+impl AutoRagRpcHandler for MockAutoRagStateHandler {
+    fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+        use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
+        match req {
+            AutoRagRpcReq::ListPolicies => {
+                let g = self.records.lock().unwrap();
+                Ok(AutoRagRpcResp::Policies(
+                    g.values().map(|r| r.policy.masked()).collect(),
+                ))
             }
-            let mut g = self.records.lock().unwrap();
-            let (stats, dlq_entries) = if let Some(prev) = g.get(pid) {
-                next.created_at_ms = prev.policy.created_at_ms;
-                next.preserve_secrets_from(&prev.policy);
-                (prev.stats.clone(), prev.dlq_entries.clone())
-            } else {
-                (
-                    AutoRagStats {
-                        policy_id: pid.to_owned(),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                )
-            };
-            next.validate()?;
-            g.insert(
-                pid.to_owned(),
-                AutoRagStatusReply {
-                    policy: next,
-                    stats,
-                    dlq_entries,
-                },
-            );
-            return Ok(());
-        }
-        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_REPLAY_DLQ_PREFIX) {
-            validate_policy_id(pid)?;
-            let mut g = self.records.lock().unwrap();
-            let rec = g.get_mut(pid).ok_or(Error::NotFound)?;
-            let entry_id: Option<String> = if bytes.is_empty() {
-                None
-            } else {
-                serde_json::from_slice::<serde_json::Value>(bytes)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("entry_id")
-                            .and_then(|e| e.as_str())
-                            .map(str::to_owned)
+            AutoRagRpcReq::GetStatus { policy_id } => {
+                validate_policy_id(&policy_id)?;
+                let g = self.records.lock().unwrap();
+                Ok(AutoRagRpcResp::Status(g.get(&policy_id).map(|r| {
+                    Box::new(AutoRagStatusReply {
+                        policy: r.policy.masked(),
+                        stats: r.stats.clone(),
+                        dlq_entries: r.dlq_entries.clone(),
                     })
-            };
-            if let Some(eid) = entry_id.as_deref()
-                && !rec.dlq_entries.iter().any(|e| e.entry_id == eid)
-            {
-                return Err(Error::NotFound);
+                })))
             }
-            rec.dlq_entries
-                .retain(|e| entry_id.as_deref().is_some_and(|eid| e.entry_id != eid));
-            rec.stats.dlq_count = rec.dlq_entries.len() as u64;
-            return Ok(());
+            AutoRagRpcReq::ListDlq { policy_id } => {
+                let g = self.records.lock().unwrap();
+                let entries = match policy_id {
+                    Some(pid) => {
+                        validate_policy_id(&pid)?;
+                        g.get(&pid)
+                            .map(|r| r.dlq_entries.clone())
+                            .unwrap_or_default()
+                    }
+                    None => g
+                        .values()
+                        .flat_map(|r| r.dlq_entries.iter().cloned())
+                        .collect(),
+                };
+                Ok(AutoRagRpcResp::Dlq(entries))
+            }
+            AutoRagRpcReq::QueueStats => Ok(AutoRagRpcResp::QueueStats(Default::default())),
+            AutoRagRpcReq::UpsertPolicy(mut next)
+            | AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                policy: mut next, ..
+            } => {
+                validate_policy_id(&next.policy_id)?;
+                let pid = next.policy_id.clone();
+                let mut g = self.records.lock().unwrap();
+                let (stats, dlq_entries) = if let Some(prev) = g.get(&pid) {
+                    next.created_at_ms = prev.policy.created_at_ms;
+                    next.preserve_secrets_from(&prev.policy);
+                    (prev.stats.clone(), prev.dlq_entries.clone())
+                } else {
+                    (
+                        AutoRagStats {
+                            policy_id: pid.clone(),
+                            ..Default::default()
+                        },
+                        Vec::new(),
+                    )
+                };
+                next.validate()?;
+                g.insert(
+                    pid,
+                    AutoRagStatusReply {
+                        policy: next,
+                        stats,
+                        dlq_entries,
+                    },
+                );
+                Ok(AutoRagRpcResp::Unit)
+            }
+            AutoRagRpcReq::DeletePolicy { policy_id } => {
+                validate_policy_id(&policy_id)?;
+                self.records
+                    .lock()
+                    .unwrap()
+                    .remove(&policy_id)
+                    .map(|_| AutoRagRpcResp::Unit)
+                    .ok_or(Error::NotFound)
+            }
+            AutoRagRpcReq::EnqueueEvent { .. } => Ok(AutoRagRpcResp::Unit),
+            AutoRagRpcReq::ReplayDlq {
+                policy_id,
+                entry_id,
+                limit,
+            } => {
+                let pid =
+                    policy_id.ok_or_else(|| Error::InvalidArgument("policy_id required".into()))?;
+                validate_policy_id(&pid)?;
+                let mut g = self.records.lock().unwrap();
+                let rec = g.get_mut(&pid).ok_or(Error::NotFound)?;
+                if let Some(eid) = entry_id.as_deref()
+                    && !rec.dlq_entries.iter().any(|e| e.entry_id == eid)
+                {
+                    return Err(Error::NotFound);
+                }
+                let target_ids: Vec<String> = rec
+                    .dlq_entries
+                    .iter()
+                    .filter(|e| entry_id.as_deref().is_none_or(|eid| e.entry_id == eid))
+                    .take(limit)
+                    .map(|e| e.entry_id.clone())
+                    .collect();
+                rec.dlq_entries
+                    .retain(|e| !target_ids.iter().any(|tid| tid == &e.entry_id));
+                rec.stats.dlq_count = rec.dlq_entries.len() as u64;
+                let count = target_ids.len();
+                Ok(AutoRagRpcResp::ReplayReport(AutoRagDlqReplayReport {
+                    attempted: count,
+                    recovered: count,
+                    still_failing: 0,
+                    replayed_ids: target_ids,
+                }))
+            }
+            AutoRagRpcReq::DrainNow => Ok(AutoRagRpcResp::Drained(0)),
         }
-        Err(Error::InvalidArgument(
-            "unsupported __gamja_auto_rag save key".into(),
-        ))
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        use contracts::auto_rag::{AUTO_RAG_KEY_POLICY_PREFIX, validate_policy_id};
-        let pid = key
-            .strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX)
-            .ok_or(Error::InvalidArgument("bad autorag remove key".into()))?;
-        validate_policy_id(pid)?;
-        self.records
-            .lock()
-            .unwrap()
-            .remove(pid)
-            .map(|_| ())
-            .ok_or(Error::NotFound)
-    }
-
-    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-        Ok(StatePage {
-            keys: Vec::new(),
-            next_cursor: None,
-        })
-    }
-
-    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-        Err(Error::InvalidArgument("apply unsupported".into()))
     }
 }
 
 pub struct MockBranchTableHandler {
     state: Arc<Mutex<TableState>>,
-    staged: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl MockBranchTableHandler {
     pub fn new(state: Arc<Mutex<TableState>>) -> Self {
-        Self {
-            state,
-            staged: Mutex::new(BTreeMap::new()),
-        }
+        Self { state }
     }
 
     fn merged_items(g: &TableState, tid: u64, branch: Option<&str>) -> BTreeMap<String, Item> {
@@ -971,9 +790,7 @@ impl MockBranchTableHandler {
         out
     }
 
-    fn execute(&self, raw: &[u8]) -> Result<Vec<u8>> {
-        let req: BranchTableRpcReq = serde_json::from_slice(raw)
-            .map_err(|_| Error::InvalidArgument("invalid BranchTableRpcReq".into()))?;
+    pub fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         let mut g = self.state.lock().unwrap();
         let resp = match req {
             BranchTableRpcReq::PutItem { req, ctx } => {
@@ -985,10 +802,9 @@ impl MockBranchTableHandler {
                     let s = match g.by_id.get(&req.table_id.0) {
                         Some(s) => s.clone(),
                         None => {
-                            return serde_json::to_vec(&BranchTableRpcResp::Err(
-                                BranchRpcError::from_model(&Error::NotFound),
-                            ))
-                            .map_err(Error::backend);
+                            return Ok(BranchTableRpcResp::Err(BranchRpcError::from_model(
+                                &Error::NotFound,
+                            )));
                         }
                     };
                     let rk = rk_item(&s, &req.item);
@@ -1079,52 +895,223 @@ impl MockBranchTableHandler {
                 "unsupported mock branch op".into(),
             ))),
         };
-        serde_json::to_vec(&resp).map_err(Error::backend)
+        Ok(resp)
     }
 }
 
-impl StateStore for MockBranchTableHandler {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        let payload = if let Some(stage_key) = key.strip_prefix("staged:") {
-            let bytes = self
-                .staged
-                .lock()
-                .unwrap()
-                .remove(stage_key)
-                .ok_or(Error::NotFound)?;
-            self.execute(&bytes)?
+pub struct MockBranchAndTableHandler {
+    pub branch: Arc<MockBranchStateHandler>,
+    pub table: Arc<MockBranchTableHandler>,
+}
+
+impl BranchRpcHandler for MockBranchAndTableHandler {
+    fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp> {
+        self.branch.handle_branch(req)
+    }
+    fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+        self.table.handle_table_branch(req)
+    }
+}
+
+pub fn new_platform_mem_table() -> Arc<MemTable> {
+    let mem = MemTable::new();
+    let sentinel: TableSchema = de(
+        r#"{"id":1000000,"name":"__reserved_sentinel","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":0}"#,
+    );
+    mem.create_table(&sentinel).unwrap();
+    Arc::new(mem)
+}
+
+pub struct CombinedTableService {
+    pub user: Option<Arc<MockTableService>>,
+    pub platform: Arc<MemTable>,
+}
+
+impl CombinedTableService {
+    pub fn new(user: Option<Arc<MockTableService>>, platform: Arc<MemTable>) -> Arc<Self> {
+        Arc::new(Self { user, platform })
+    }
+    fn user_ref(&self) -> Result<&MockTableService> {
+        self.user.as_deref().ok_or(Error::NotFound)
+    }
+    fn is_platform(id: TableId) -> bool {
+        id.0 > 1_000_000
+    }
+}
+
+impl PlatformTableEnsurePort for CombinedTableService {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.platform.ensure_platform_tables(req)
+    }
+}
+
+impl TablePort for CombinedTableService {
+    fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.put_item(r)
         } else {
-            self.execute(key.as_bytes())?
+            self.user_ref()?.put_item(r)
+        }
+    }
+    fn get_item(&self, r: &GetItemReq) -> Result<GetItemResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.get_item(r)
+        } else {
+            self.user_ref()?.get_item(r)
+        }
+    }
+    fn update_item(&self, r: &UpdateItemReq) -> Result<UpdateItemResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.update_item(r)
+        } else {
+            self.user_ref()?.update_item(r)
+        }
+    }
+    fn delete_item(&self, r: &DeleteItemReq) -> Result<DeleteItemResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.delete_item(r)
+        } else {
+            self.user_ref()?.delete_item(r)
+        }
+    }
+    fn table_metrics(&self, tid: TableId) -> Result<TableMetricsSnapshot> {
+        if Self::is_platform(tid) {
+            self.platform.table_metrics(tid)
+        } else {
+            self.user_ref()?.table_metrics(tid)
+        }
+    }
+    fn query(&self, r: &QueryReq) -> Result<QueryResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.query(r)
+        } else {
+            self.user_ref()?.query(r)
+        }
+    }
+    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.scan(r)
+        } else {
+            self.user_ref()?.scan(r)
+        }
+    }
+    fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
+        if r.tables
+            .first()
+            .is_some_and(|t| Self::is_platform(t.table_id))
+        {
+            self.platform.batch_get(r)
+        } else {
+            self.user_ref()?.batch_get(r)
+        }
+    }
+    fn batch_write(&self, r: &BatchWriteReq) -> Result<BatchWriteResp> {
+        if r.tables
+            .first()
+            .is_some_and(|t| Self::is_platform(t.table_id))
+        {
+            self.platform.batch_write(r)
+        } else {
+            self.user_ref()?.batch_write(r)
+        }
+    }
+    fn transact_write(&self, r: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let is_plat = r.items.first().is_some_and(|a| match a {
+            TransactWriteAction::Put { table_id, .. }
+            | TransactWriteAction::Update { table_id, .. }
+            | TransactWriteAction::Delete { table_id, .. }
+            | TransactWriteAction::ConditionCheck { table_id, .. } => Self::is_platform(*table_id),
+        });
+        if is_plat {
+            self.platform.transact_write(r)
+        } else {
+            self.user_ref()?.transact_write(r)
+        }
+    }
+    fn prepare_transact_item(&self, r: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        let tid = match &r.action {
+            TransactWriteAction::Put { table_id, .. }
+            | TransactWriteAction::Update { table_id, .. }
+            | TransactWriteAction::Delete { table_id, .. }
+            | TransactWriteAction::ConditionCheck { table_id, .. } => *table_id,
         };
-        Ok(Some(StateValue::from(payload)))
+        if Self::is_platform(tid) {
+            self.platform.prepare_transact_item(r)
+        } else {
+            self.user_ref()?.prepare_transact_item(r)
+        }
     }
-
-    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-        Ok(())
+    fn commit_transact(&self, r: &CommitTransactReq) -> Result<()> {
+        if self.user.is_some() {
+            self.user_ref()?.commit_transact(r)
+        } else {
+            self.platform.commit_transact(r)
+        }
     }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.staged
-            .lock()
-            .unwrap()
-            .insert(key.to_owned(), bytes.to_vec());
-        Ok(())
+    fn abort_transact(&self, r: &AbortTransactReq) -> Result<()> {
+        if self.user.is_some() {
+            self.user_ref()?.abort_transact(r)
+        } else {
+            self.platform.abort_transact(r)
+        }
     }
+}
 
-    fn remove(&self, key: &str) -> Result<()> {
-        self.staged.lock().unwrap().remove(key);
-        Ok(())
+impl PartitionDirectoryPort for CombinedTableService {
+    fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
+        if Self::is_platform(id) {
+            self.platform.get_table_schema(id)
+        } else {
+            self.user_ref()?.get_table_schema(id)
+        }
     }
-
-    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-        Ok(StatePage {
-            keys: Vec::new(),
-            next_cursor: None,
-        })
+    fn get_table_schema_by_name(&self, n: &TableName) -> Result<TableSchema> {
+        if n.as_str().starts_with("_gamja.") {
+            self.platform.get_table_schema_by_name(n)
+        } else {
+            self.user_ref()?.get_table_schema_by_name(n)
+        }
     }
+    fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
+        if Self::is_platform(tid) {
+            self.platform.get_directory(tid)
+        } else {
+            self.user_ref()?.get_directory(tid)
+        }
+    }
+    fn route_key(&self, tid: TableId, k: &[u8]) -> Result<PartitionRange> {
+        if Self::is_platform(tid) {
+            self.platform.route_key(tid, k)
+        } else {
+            self.user_ref()?.route_key(tid, k)
+        }
+    }
+}
 
-    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-        Err(Error::InvalidArgument("apply unsupported".into()))
+impl VectorSearchPort for CombinedTableService {
+    fn vector_query(&self, r: &VectorQueryReq) -> Result<VectorQueryResp> {
+        self.user_ref()?.vector_query(r)
+    }
+    fn compact_vectors(&self, r: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        self.user_ref()?.compact_vectors(r)
+    }
+    fn hybrid_query(&self, r: &HybridQueryReq) -> Result<HybridQueryResp> {
+        self.user_ref()?.hybrid_query(r)
+    }
+    fn multi_vector_query(&self, r: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        self.user_ref()?.multi_vector_query(r)
+    }
+}
+
+impl StreamConsumerPort for CombinedTableService {
+    fn poll_cdc(&self, r: &PollCdcReq) -> Result<PollCdcResp> {
+        self.user_ref()?.poll_cdc(r)
+    }
+    fn ack_cdc(&self, r: &AckCdcReq) -> Result<()> {
+        self.user_ref()?.ack_cdc(r)
     }
 }
 pub struct MockTableService {
@@ -1872,33 +1859,18 @@ impl DirectHarness {
                 "tenant:web-multipart-parts",
                 Arc::new(MemObjects::default()),
             );
-        let sts = StateServices::new()
-            .with_namespace(
-                contracts::state::IDENTITY_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace(
-                contracts::state::AUTHZ_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace(
-                contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace("web-multipart", Arc::new(MemState::default()));
-        let mut svcs = MultiplexServices::default()
+        let platform = new_platform_mem_table();
+        let combined = CombinedTableService::new(table_svc, platform);
+        let tbls = TableServices::new(combined.clone())
+            .with_vector(combined.clone())
+            .with_directory(combined.clone())
+            .with_stream(combined.clone())
+            .with_platform_ensure(combined);
+        let svcs = MultiplexServices::default()
             .with_objects(objs)
-            .with_state(sts)
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
-            .with_agent_admin(agent.clone());
-        if let Some(t) = table_svc {
-            svcs = svcs.with_table(
-                TableServices::new(t.clone())
-                    .with_vector(t.clone())
-                    .with_directory(t.clone())
-                    .with_stream(t),
-            );
-        }
+            .with_agent_admin(agent.clone())
+            .with_table(tbls);
         let rpc_server = start_multiplex(sc, svcs)?;
         *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
@@ -1929,7 +1901,7 @@ pub struct TlsClusterHarness {
     pub ctrl_srv: ServerHandle,
     pub origin: String,
     pub objects: Arc<MemObjects>,
-    pub web_state: Arc<MemState>,
+    pub platform_tables: Arc<MemTable>,
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
@@ -1977,12 +1949,8 @@ impl TlsClusterHarness {
             std::fs::write(pki_dir.join(f), b)?;
         }
 
-        let (objects, web_state, reg_state) = (
-            Arc::new(MemObjects::default()),
-            Arc::new(MemState::default()),
-            Arc::new(MemState::default()),
-        );
-        reg_state.save("control", br#"{"version":1,"uploads":0,"bytes":0}"#)?;
+        let (objects, platform_tables) =
+            (Arc::new(MemObjects::default()), new_platform_mem_table());
         let catalog = Arc::new(MemCatalog(Mutex::new(vec![
             MemCatalog::ctr(CK::Bucket, "bucket-a", 11, 1),
             MemCatalog::ctr(CK::Bucket, "bucket-b", 12, 2),
@@ -2018,45 +1986,34 @@ impl TlsClusterHarness {
             )
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
         let branch_state = Arc::new(MockBranchStateHandler::new(ts.clone()));
-        let sts = StateServices::new()
-            .with_namespace("web-multipart", web_state.clone())
-            .with_namespace("registry", reg_state)
-            .with_namespace(
-                contracts::state::IDENTITY_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace(
-                contracts::state::AUTHZ_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace(
-                contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                Arc::new(MemState::default()),
-            )
-            .with_namespace(contracts::branch::BRANCH_STATE_NS, branch_state.clone())
-            .with_namespace(
-                contracts::table::BRANCH_TABLE_STATE_NS,
-                Arc::new(MockBranchTableHandler::new(ts.clone())),
-            )
-            .with_namespace(
-                contracts::projection::PROJECTION_STATE_NS,
-                Arc::new(MockProjectionStateHandler::default()),
-            )
-            .with_namespace(
-                contracts::auto_rag::AUTO_RAG_STATE_NS,
-                Arc::new(MockAutoRagStateHandler::default()),
-            );
-        let tbls = TableServices::new(tsvc.clone())
-            .with_vector(tsvc.clone())
-            .with_directory(tsvc.clone())
-            .with_stream(tsvc);
+        let branch_table = Arc::new(MockBranchTableHandler::new(ts.clone()));
+        let branch_ext = Arc::new(BranchRpcExtension::new(Arc::new(
+            MockBranchAndTableHandler {
+                branch: branch_state.clone(),
+                table: branch_table,
+            },
+        )));
+        let proj_ext = Arc::new(ProjectionRpcExtension::new(Arc::new(
+            MockProjectionStateHandler::default(),
+        )));
+        let autorag_ext = Arc::new(AutoRagRpcExtension::new(Arc::new(
+            MockAutoRagStateHandler::default(),
+        )));
+        let combined = CombinedTableService::new(Some(tsvc), platform_tables.clone());
+        let tbls = TableServices::new(combined.clone())
+            .with_vector(combined.clone())
+            .with_directory(combined.clone())
+            .with_stream(combined.clone())
+            .with_platform_ensure(combined);
         let ag_svcs = MultiplexServices::default()
             .with_objects(objs)
-            .with_state(sts)
             .with_catalog(CatalogServices::new(catalog))
             .with_files(FilesServices::single(files.clone()))
             .with_agent_admin(Arc::new(MockAgent::new(None)))
-            .with_table(tbls);
+            .with_table(tbls)
+            .with_extension(branch_ext.as_ref())?
+            .with_extension(proj_ext.as_ref())?
+            .with_extension(autorag_ext.as_ref())?;
         let agent_srv = start_multiplex_tls(ag_cfg, ag_svcs, &ac, &ak, &ca_pem)?;
 
         let hooks: Arc<Mutex<Vec<HookConfig>>> = Arc::new(Mutex::new(webhook_url.map(|u| de(&format!(r#"{{"id":"admin-global-hook","name":"Admin","preset":"webhook","url":{},"secret_masked":null,"enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}"#, to_j(&u)))).into_iter().collect()));
@@ -2228,7 +2185,7 @@ impl TlsClusterHarness {
             ctrl_srv,
             origin,
             objects,
-            web_state,
+            platform_tables,
             branch_state,
             files,
             dlq,

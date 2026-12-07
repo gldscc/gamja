@@ -1,20 +1,17 @@
 #![forbid(unsafe_code)]
-//! Real `gamja-agent` block volume & COW snapshot client over `__gamja_branch` (`BRANCH_STATE_NS`).
+//! Real `gamja-agent` block volume & COW snapshot client over typed `:7000` `/v1/branch/call` RPCs.
 
 use crate::shared::controller_unavailable;
 use contracts::{
-    StateStore,
     block::{
         BlockBranchCloneReq, BlockBranchCloneResp, BlockVolumeInfo, BlockVolumeRestoreReq,
         BlockVolumeRestoreResp, VolumeId,
     },
-    branch::{
-        BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX, BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX,
-        BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX, BRANCH_KEY_BLOCK_VOLUMES_LIST,
-    },
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
-use model::{Error, Result};
+use model::Result;
 use std::sync::Arc;
+use transport::{BranchClient, unexpected_rpc_reply};
 
 /// Storage-backed block volume & COW snapshot port backed by `gamja-agent`.
 pub(crate) trait BlockVolumePort: Send + Sync {
@@ -24,61 +21,53 @@ pub(crate) trait BlockVolumePort: Send + Sync {
     fn restore_snapshot(&self, req: &BlockVolumeRestoreReq) -> Result<BlockVolumeRestoreResp>;
 }
 
-/// Live `StateStore`-backed client forwarding to `gamja-agent`'s `__gamja_branch` handler.
-pub(crate) struct StateStoreBlockVolumeBackend {
-    state: Arc<dyn StateStore>,
+/// Typed `:7000` `/v1/branch/call` client forwarding to `gamja-agent`'s block/branch handler.
+pub(crate) struct RpcBlockVolumeBackend {
+    client: BranchClient,
 }
 
-impl StateStoreBlockVolumeBackend {
-    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
-        Self { state }
-    }
-
-    fn load_json<T: serde::de::DeserializeOwned>(&self, key: &str, label: &str) -> Result<T> {
-        let raw = self.state.load(key)?.ok_or_else(|| {
-            Error::backend_message(format!("empty response from __gamja_branch {label}"))
-        })?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption(format!("invalid __gamja_branch {label} JSON").into()))
+impl RpcBlockVolumeBackend {
+    pub(crate) fn new(client: BranchClient) -> Self {
+        Self { client }
     }
 }
 
-impl BlockVolumePort for StateStoreBlockVolumeBackend {
+impl BlockVolumePort for RpcBlockVolumeBackend {
     fn list_volumes(&self) -> Result<Vec<BlockVolumeInfo>> {
-        self.load_json(BRANCH_KEY_BLOCK_VOLUMES_LIST, "block_volumes_list")
+        match self.client.call(&BranchRpcReq::ListBlockVolumes)? {
+            BranchRpcResp::BlockVolumes(v) => Ok(v),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::BlockVolumes")),
+        }
     }
 
     fn get_volume(&self, volume_id: &str) -> Result<Option<BlockVolumeInfo>> {
         let parsed = VolumeId::from_hex(volume_id)?;
-        let canonical = parsed.to_hex();
-        let Some(raw) = self
-            .state
-            .load(&format!("{BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX}{canonical}"))?
-        else {
-            return Ok(None);
-        };
-        let info = serde_json::from_slice(&raw).map_err(|_| {
-            Error::Corruption("invalid __gamja_branch block_volume_get JSON".into())
-        })?;
-        Ok(Some(info))
+        match self.client.call(&BranchRpcReq::GetBlockVolume(parsed))? {
+            BranchRpcResp::BlockVolume(v) => Ok(v),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::BlockVolume")),
+        }
     }
 
     fn create_snapshot(&self, req: &BlockBranchCloneReq) -> Result<BlockBranchCloneResp> {
         req.source_volume.validate()?;
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(
-            &format!("{BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX}{payload}"),
-            "block_snapshot_create",
-        )
+        match self
+            .client
+            .call(&BranchRpcReq::CreateBlockSnapshot(req.clone()))?
+        {
+            BranchRpcResp::BlockSnapshot(r) => Ok(r),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::BlockSnapshot")),
+        }
     }
 
     fn restore_snapshot(&self, req: &BlockVolumeRestoreReq) -> Result<BlockVolumeRestoreResp> {
         let _ = VolumeId::from_hex(&req.volume_id)?;
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(
-            &format!("{BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX}{payload}"),
-            "block_snapshot_restore",
-        )
+        match self
+            .client
+            .call(&BranchRpcReq::RestoreBlockSnapshot(req.clone()))?
+        {
+            BranchRpcResp::BlockRestore(r) => Ok(r),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::BlockRestore")),
+        }
     }
 }
 
@@ -110,11 +99,16 @@ pub(crate) struct BlockVolumeCatalog {
 }
 
 impl BlockVolumeCatalog {
-    pub(crate) fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        let backend: Arc<dyn BlockVolumePort> = match state {
-            Some(store) => Arc::new(StateStoreBlockVolumeBackend::new(store)),
+    pub(crate) fn new(client: Option<BranchClient>) -> Self {
+        let backend: Arc<dyn BlockVolumePort> = match client {
+            Some(c) => Arc::new(RpcBlockVolumeBackend::new(c)),
             None => Arc::new(UnavailableBlockVolumeBackend),
         };
+        Self { backend }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend(backend: Arc<dyn BlockVolumePort>) -> Self {
         Self { backend }
     }
 

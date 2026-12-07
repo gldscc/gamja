@@ -1,7 +1,7 @@
-use super::{Record, Tag, by_digest, delete::Orphan, fkey, json, mkey, tkey};
+use super::{Record, by_digest, delete::Orphan, json};
 use crate::{
     server::{Gateway, State},
-    storage::{self, change, encoded, load},
+    storage::{self, encoded},
     wire::{self, Error, Reply, Result},
 };
 use hyper::body::Body as _;
@@ -148,7 +148,7 @@ fn build_record(
     byte_len: u64,
     document: json::Document,
 ) -> Result<Record> {
-    let old = load::<Record>(state, &mkey(repo, digest))?;
+    let old = storage::load_manifest(state, repo, digest)?;
     let incarnation = old
         .as_ref()
         .map(|(old, _)| old.incarnation.clone())
@@ -173,28 +173,6 @@ fn stage_and_publish(
     bytes: &[u8],
     record: &Record,
 ) -> Result<()> {
-    let mut changes = vec![
-        storage::any(mkey(repo, &record.digest), Some(encoded(record)?)),
-        storage::mark_repo(repo),
-    ];
-    if wire::tag(&reference) {
-        changes.push(storage::any(
-            tkey(repo, &reference),
-            Some(encoded(&Tag {
-                digest: record.digest.clone(),
-                incarnation: record.incarnation.clone(),
-                name: reference,
-            })?),
-        ));
-    }
-    if let Some(subject) = &record.subject {
-        changes.push(storage::any(
-            fkey(repo, subject, &record.digest),
-            Some(encoded(record)?),
-        ));
-    }
-    // Validate all escaped metadata/batch bytes before any body namespace write.
-    storage::preflight(&changes)?;
     let orphan_key = format!(
         "manifest-gc/{:020}/{}",
         storage::now() + state.config.upload_ttl.as_secs(),
@@ -205,11 +183,7 @@ fn stage_and_publish(
         digest: record.digest.clone(),
         key: record.key.clone(),
     };
-    changes.push(storage::any(orphan_key.clone(), None));
-    storage::preflight(&changes)?;
-    state
-        .records
-        .apply(&[change(orphan_key, None, Some(encoded(&orphan)?))])?;
+    storage::put_manifest_gc(state, &orphan_key, &encoded(&orphan)?)?;
     state.objects.put_object(
         state.config.dataset,
         &record.key,
@@ -217,7 +191,8 @@ fn stage_and_publish(
         model::ObjectCondition::Any,
         record.digest.as_bytes(),
     )?;
-    state.records.apply(&changes)?;
+    let tag_ref = wire::tag(&reference).then_some(reference.as_str());
+    storage::put_manifest_bundle(state, repo, tag_ref, record, &orphan_key)?;
     Ok(())
 }
 

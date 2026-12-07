@@ -1,12 +1,14 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
-use bytes::Bytes;
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     containers::{Container, Create, Directory, Kind as ContainerKind},
     security_shield::QuarantinedPrincipal,
-    state::RecordVisit,
-    test_support::MemFiles,
+    table::{
+        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableKey, TablePort,
+        platform_specs::shield_quarantine_spec,
+    },
+    test_support::{MemFiles, MemTable},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
         ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode,
@@ -30,7 +32,7 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, FilesServices, MultiplexServices, ServerConfig, StateServices, start_multiplex,
+    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices, start_multiplex,
 };
 
 const AGENT_TOKEN: &str = "gamja-gw-nfs-integration-token-32bytes";
@@ -50,54 +52,11 @@ fn mem_files(dataset: u64) -> Arc<MemFiles> {
     )
 }
 
-#[derive(Default)]
-struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-impl StateStore for MemState {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Bytes::from))
-    }
-    fn read_inline(&self, v: &mut RecordVisit<'_>) -> Result<()> {
-        v(&|k| self.load(k))
-    }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), b.into());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
-        Ok(())
-    }
-    fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let keys = self
-            .0
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(p) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim)
-            .cloned()
-            .collect();
-        Ok(StatePage {
-            keys,
-            next_cursor: None,
-        })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut m = self.0.lock().unwrap();
-        if changes
-            .iter()
-            .any(|c| matches!(c.condition, StateCondition::Missing) && m.contains_key(&c.key))
-        {
-            return Err(Error::Conflict("exists".into()));
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => m.insert(c.key.clone(), v.clone()),
-                None => m.remove(&c.key),
-            };
-        }
-        Ok(())
-    }
+fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
+    let mut svc = TableServices::new(Arc::clone(mem) as Arc<dyn TablePort>);
+    svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
+    svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
+    svc
 }
 
 struct MemCatalog(Vec<Container>);
@@ -490,9 +449,10 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
         slot: 0,
         read_only: false,
     };
+    let mem_tables = Arc::new(MemTable::new());
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
-        .with_state(StateServices::new().with_namespace("nfs-20", Arc::new(MemState::default())))
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
     let gw = NfsGatewayNode::start(
@@ -550,14 +510,12 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
 
 #[test]
 fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() -> Result<()> {
-    let shield = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
+        .ensure_table(&shield_quarantine_spec())?;
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_default(mem_files(30)))
-        .with_state(
-            StateServices::new()
-                .with_namespace("nfs-30", Arc::new(MemState::default()))
-                .with_namespace("__gamja_shield", shield.clone()),
-        )
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
 
@@ -727,7 +685,7 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     )?;
     assert_eq!(ro_check, &c0[10..21]);
 
-    let q = vec![QuarantinedPrincipal {
+    let q = QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
             principal_id: "alice".into(),
             reason: "ransomware".into(),
@@ -736,8 +694,19 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
         incident_id: "inc-1".into(),
         quarantined_at_ms: 1,
         quarantined_by: "engine".into(),
-    }];
-    shield.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    };
+    mem_tables.put_item(&PutItemReq {
+        table_id: quarantine_tid,
+        item: BTreeMap::from([
+            ("principal_id".into(), AttributeValue::S("alice".into())),
+            (
+                "record".into(),
+                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
+            ),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(gw.is_quarantined("alice"));
     let w_op = |d: &[u8]| ArgOp::Write {
@@ -761,7 +730,9 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
 
 #[test]
 fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Result<()> {
-    let shield = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
+        .ensure_table(&shield_quarantine_spec())?;
     let team_share = Container {
         kind: ContainerKind::Share,
         name: "team-share".into(),
@@ -777,11 +748,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
                 .with_dataset(DatasetId(40), mem_files(40))
                 .with_dataset(DatasetId(41), mem_files(41)),
         )
-        .with_state(
-            StateServices::new()
-                .with_namespace("nfs-40", Arc::new(MemState::default()))
-                .with_namespace("__gamja_shield", shield.clone()),
-        )
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![team_share]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
     let gw = NfsGatewayNode::start(
@@ -845,9 +812,19 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     );
 
     let set_quarantine = |principals: &[&str]| -> Result<()> {
-        let records: Vec<QuarantinedPrincipal> = principals
-            .iter()
-            .map(|p| QuarantinedPrincipal {
+        for key in ["nfs:share:team-share", gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL] {
+            let _ = mem_tables.delete_item(&DeleteItemReq {
+                table_id: quarantine_tid,
+                key: TableKey {
+                    pk: KeyScalar::String(key.into()),
+                    sk: None,
+                },
+                condition: None,
+                return_values: ReturnValues::None,
+            });
+        }
+        for p in principals {
+            let rec = QuarantinedPrincipal {
                 target: contracts::security_shield::QuarantineTarget {
                     principal_id: (*p).into(),
                     reason: "ransomware".into(),
@@ -856,9 +833,20 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
                 incident_id: "inc-std-1".into(),
                 quarantined_at_ms: 1,
                 quarantined_by: "engine".into(),
-            })
-            .collect();
-        shield.save("quarantine_list", &serde_json::to_vec(&records).unwrap())?;
+            };
+            mem_tables.put_item(&PutItemReq {
+                table_id: quarantine_tid,
+                item: BTreeMap::from([
+                    ("principal_id".into(), AttributeValue::S((*p).into())),
+                    (
+                        "record".into(),
+                        AttributeValue::B(serde_json::to_vec(&rec).unwrap()),
+                    ),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
         gw.sync_quarantine_now()
     };
 

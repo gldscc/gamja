@@ -10,19 +10,11 @@ pub use mutation::{delete_table_item, put_table_item, update_table_item};
 pub use query::query_table_items;
 
 use contracts::{
-    StateStore,
     branch::BranchId,
-    table::{
-        BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchTableRpcReq, BranchTableRpcResp,
-        TableBranchContext,
-    },
+    table::{BranchTableRpcReq, BranchTableRpcResp, TableBranchContext},
 };
 use model::{Error, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
 use transport::AgentPool;
-
-const INLINE_BRANCH_KEY_LIMIT: usize = 6 * 1024;
-static BRANCH_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validate `(branch_name, as_of_ms)` and build an optional [`TableBranchContext`].
 ///
@@ -61,21 +53,7 @@ pub(super) fn send_branch_table_rpc(
     pool: &AgentPool,
     rpc_req: &BranchTableRpcReq,
 ) -> Result<BranchTableRpcResp> {
-    let client = pool.state_client(BRANCH_TABLE_STATE_NS)?;
-    let encoded = serde_json::to_string(rpc_req).map_err(Error::backend)?;
-    let raw_bytes = if encoded.len() <= INLINE_BRANCH_KEY_LIMIT {
-        client.load(&encoded)?
-    } else {
-        let stage_key = format!(
-            "{BRANCH_STAGING_PREFIX}{}",
-            BRANCH_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        client.save(&stage_key, encoded.as_bytes())?;
-        client.load(&format!("staged:{stage_key}"))?
-    };
-    let bytes = raw_bytes
-        .ok_or_else(|| Error::backend_message("empty response from branch table state handler"))?;
-    let resp: BranchTableRpcResp = serde_json::from_slice(&bytes).map_err(Error::backend)?;
+    let resp = pool.branch_table_client()?.call(rpc_req)?;
     if let BranchTableRpcResp::Err(err) = resp {
         return Err(err.into_model());
     }

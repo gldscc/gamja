@@ -1,11 +1,10 @@
 //! Shared HTTP error mapping, proxy transport, response/pagination builders,
-//! auth gates, and `StateStore` pagination helpers for `gamja-console`.
+//! and auth gates for `gamja-console`.
 
 pub(crate) mod auth_gate;
 pub(crate) mod error_mapper;
 pub(crate) mod http;
 pub(crate) mod proxy_transport;
-pub(crate) mod state_store;
 
 #[cfg(test)]
 pub(crate) mod tests;

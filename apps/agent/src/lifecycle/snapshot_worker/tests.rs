@@ -2,12 +2,12 @@
 
 use super::{AgentSnapshotRuntime, exec::SnapshotCaptureLimits};
 use crate::{
-    catalog::{Catalog, StateUploadActivity},
+    catalog::Catalog,
     lifecycle::dataset::{ResolvedDataset, scheduled_principal_id, scheduled_snapshot_id},
 };
 use contracts::{
     ObjectService,
-    containers::{Create, Directory, Kind},
+    containers::{Create, Directory, Kind, UploadActivity},
     ops::SnapshotSchedule,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -36,7 +36,13 @@ impl TestHarness {
             None,
             volume::Limits::default(),
         )?);
-        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads = Arc::new(NoUploads);
         let catalog = Catalog::open(
             owner.clone(),
             &toml::from_str("devices = []").unwrap(),

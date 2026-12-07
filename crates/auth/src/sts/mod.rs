@@ -358,7 +358,7 @@ impl Authority {
             let _permit = permit;
             let mut session = None;
             store.read_inline(&mut |lookup| {
-                session = resolve_stored_sts_session(lookup, &key)?;
+                session = resolve_stored_sts_session(&|k| lookup(k), &key)?;
                 Ok(())
             })?;
             Ok::<_, Error>(session)
@@ -476,11 +476,11 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         issued.revoked = true;
-        self.apply(vec![contracts::StateMutation {
+        self.apply(vec![crate::table_store::AuthRecordMutation::put(
             key,
-            condition: contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&issued)?),
-        }])
+            crate::table_store::RecordCondition::Revision(model::ChunkId::from_bytes(&raw)),
+            records::encode(&issued)?,
+        )])
         .await?;
         self.bump_revocation_epoch_for_access(access).await?;
         Ok(())
@@ -495,9 +495,9 @@ mod tests {
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         identity::Identity,
         session::Principal,
-        test_support::MemState,
+        test_support::CountingMemTable,
     };
-    use contracts::{StateStore, security_shield::QuarantinedPrincipal};
+    use contracts::security_shield::QuarantinedPrincipal;
     use std::time::Duration;
 
     const ISS: &str = "https://idp.example.test";
@@ -541,17 +541,17 @@ mod tests {
             .unwrap();
     }
 
-    async fn test_auth(store: Arc<MemState>) -> Arc<Authority> {
+    async fn test_auth(store: Arc<CountingMemTable>) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
         cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        let auth = Authority::new(store, cfg).await.unwrap();
+        let auth = Authority::new(store.into_client(), cfg).await.unwrap();
         seed_writer_role(&auth, true);
         auth
     }
 
-    fn seed_issued(store: &MemState, idx: u8, sub: &str, expires: u64) -> String {
+    fn seed_issued(auth: &Authority, idx: u8, sub: &str, expires: u64) -> String {
         let access = format!("GJAS{idx:032X}");
         let issued = Issued {
             identity: Identity {
@@ -568,7 +568,7 @@ mod tests {
             chain_depth: 0,
             revocation_epoch: None,
         };
-        store
+        auth.records
             .save(&key(&access).unwrap(), &records::encode(&issued).unwrap())
             .unwrap();
         access
@@ -576,14 +576,15 @@ mod tests {
 
     #[tokio::test]
     async fn signing_session_cache_hits_invalidation_quarantine_and_expiry() -> Result<()> {
-        let store = Arc::new(MemState::default());
+        let store = Arc::new(CountingMemTable::default());
         let auth = test_auth(Arc::clone(&store)).await;
         let admin = auth.create_session(Principal::LocalAdmin).await?;
-        let ak = seed_issued(&store, 1, "alice", crate::now()? + 600);
+        let ak = seed_issued(&auth, 1, "alice", crate::now()? + 600);
 
+        let before_reads = auth.records.inline_calls();
         let s1 = auth.signing_session(&ak).await?.unwrap();
         let s2 = auth.signing_session(&ak).await?.unwrap();
-        assert_eq!(store.inline_calls(), 1);
+        assert_eq!(auth.records.inline_calls(), before_reads + 1);
         assert_eq!(s1.credential.secret_key, s2.credential.secret_key);
         use contracts::iam_actions::s3 as s3_actions;
         assert!(s2.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?);
@@ -601,7 +602,7 @@ mod tests {
         })?;
         let q = auth.signing_session(&ak).await?.unwrap();
         assert!(
-            store.inline_calls() == 1
+            auth.records.inline_calls() == before_reads + 1
                 && q.is_quarantined()
                 && q.check_quarantine(s3_actions::PUT_OBJECT).is_err()
         );
@@ -628,27 +629,39 @@ mod tests {
         auth.sts_cache.invalidate_role(ROLE);
         let s3 = auth.signing_session(&ak).await?.unwrap();
         assert!(
-            store.inline_calls() == 2
+            auth.records.inline_calls() == before_reads + 2
                 && s3.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/doc.csv")?
                 && !s3.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/doc.csv")?
         );
 
         auth.sts_cache.set_ttl(Duration::from_millis(20));
         tokio::time::sleep(Duration::from_millis(35)).await;
-        assert!(auth.signing_session(&ak).await?.is_some() && store.inline_calls() == 3);
+        assert!(
+            auth.signing_session(&ak).await?.is_some()
+                && auth.records.inline_calls() == before_reads + 3
+        );
         auth.sts_cache.set_ttl(Duration::from_secs(5));
 
         auth.revoke(&admin.cookie, &admin.csrf_token, &ak).await?;
-        assert!(auth.signing_session(&ak).await?.is_none() && store.inline_calls() == 4);
+        assert!(
+            auth.signing_session(&ak).await?.is_none()
+                && auth.records.inline_calls() == before_reads + 4
+        );
 
         // Credential expiry rejects on cache hit even inside cache TTL.
-        let short = seed_issued(&store, 4, "alice", crate::now()? + 1);
-        assert!(auth.signing_session(&short).await?.is_some() && store.inline_calls() == 5);
+        let short = seed_issued(&auth, 4, "alice", crate::now()? + 1);
+        assert!(
+            auth.signing_session(&short).await?.is_some()
+                && auth.records.inline_calls() == before_reads + 5
+        );
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert!(auth.signing_session(&short).await?.is_none() && store.inline_calls() == 5);
+        assert!(
+            auth.signing_session(&short).await?.is_none()
+                && auth.records.inline_calls() == before_reads + 5
+        );
 
         for i in 10..90u8 {
-            let a = seed_issued(&store, i, "alice", crate::now()? + 600);
+            let a = seed_issued(&auth, i, "alice", crate::now()? + 600);
             assert!(auth.signing_session(&a).await?.is_some());
         }
         assert!(auth.sts_cache.len() <= cache::MAX_STS_SESSION_CACHE_CAPACITY);

@@ -1,9 +1,4 @@
-//! Format shared by existing durable route publishers. A witness and its exact
-//! route bytes are installed atomically after the owner's fence/copy proof.
-use contracts::{StateCondition, StateMutation, StateStore};
 use model::{ChunkId, Error, Result, binary::ByteCursor};
-
-const PREFIX: &str = "published-owner/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublishedOwner {
@@ -63,48 +58,4 @@ impl PublishedOwner {
             epoch,
         })
     }
-}
-
-fn witness_key(route_key: &str) -> String {
-    format!("{PREFIX}{route_key}")
-}
-
-pub fn read_publication(
-    load: &dyn Fn(&str) -> Result<Option<contracts::StateValue>>,
-    route_key: &str,
-    route: Option<&[u8]>,
-) -> Result<Option<PublishedOwner>> {
-    load(&witness_key(route_key))?
-        .map(|value| {
-            let route = route.ok_or_else(|| {
-                Error::Corruption("owner publication has no durable route".into())
-            })?;
-            PublishedOwner::decode(route, &value)
-        })
-        .transpose()
-}
-
-/// Caller must first verify the protocol-specific copy, identity and fence.
-/// Route CAS and witness are one commit; no new in-memory route can precede it.
-pub fn publish_owner(
-    records: &dyn StateStore,
-    route_key: String,
-    condition: StateCondition,
-    witness_condition: StateCondition,
-    route: Vec<u8>,
-    owner: PublishedOwner,
-) -> Result<()> {
-    let witness = owner.encode(&route);
-    records.apply(&[
-        StateMutation {
-            key: witness_key(&route_key),
-            condition: witness_condition,
-            value: Some(witness.to_vec()),
-        },
-        StateMutation {
-            key: route_key,
-            condition,
-            value: Some(route),
-        },
-    ])
 }

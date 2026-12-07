@@ -362,13 +362,9 @@ mod tests {
             Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
         let authorize_context_calls = Arc::new(AtomicUsize::new(0));
         if let Some(json) = policy_json {
-            let authz_ns: Arc<dyn contracts::StateStore> =
-                crate::test_support::in_memory_persistent_state().records;
-            let res_ns: Arc<dyn contracts::StateStore> =
-                crate::test_support::in_memory_persistent_state().records;
-            let authz_store = Arc::new(
-                auth::authz::AuthzStore::new(authz_ns, res_ns, Default::default()).unwrap(),
-            );
+            let authz_tables = crate::test_support::mem_tables();
+            let authz_store =
+                Arc::new(auth::authz::AuthzStore::new(authz_tables, Default::default()).unwrap());
             authz_store
                 .put_resource_policy(
                     &auth::authz::ActorAuthority::root(),

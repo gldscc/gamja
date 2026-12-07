@@ -1,0 +1,105 @@
+//! Typed `:7000` RPC wire contract for `/v1/autorag/call` live Auto-RAG triggers and status.
+
+use super::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply};
+use crate::{
+    events::CloudEvent,
+    rpc_wire::{decode_rpc_wire, encode_rpc_wire},
+    table::TableId,
+};
+use model::{Result, binary::Magic};
+use serde::{Deserialize, Serialize};
+
+/// Canonical `:7000` multiplexed RPC path for live Auto-RAG operations.
+pub const PATH_AUTORAG_CALL: &str = "/v1/autorag/call";
+
+/// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagQueueStats {
+    pub enqueued_total: u64,
+    pub dropped_full_total: u64,
+    pub processed_events_total: u64,
+    pub failed_events_total: u64,
+    pub queue_len: usize,
+}
+
+/// Summary returned after replaying pending Auto-RAG DLQ entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagDlqReplayReport {
+    pub attempted: usize,
+    pub recovered: usize,
+    pub still_failing: usize,
+    pub replayed_ids: Vec<String>,
+}
+
+/// Typed binary-framed request routed to `/v1/autorag/call`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AutoRagRpcReq {
+    ListPolicies,
+    GetStatus {
+        policy_id: String,
+    },
+    ListDlq {
+        policy_id: Option<String>,
+    },
+    QueueStats,
+    UpsertPolicy(AutoRagPolicy),
+    EnsureTableAndUpsertPolicy {
+        table_id: TableId,
+        policy: AutoRagPolicy,
+    },
+    DeletePolicy {
+        policy_id: String,
+    },
+    EnqueueEvent {
+        event: CloudEvent,
+        dataset_hint_id: Option<u64>,
+    },
+    ReplayDlq {
+        policy_id: Option<String>,
+        entry_id: Option<String>,
+        limit: usize,
+    },
+    DrainNow,
+}
+
+/// Typed binary-framed reply returned by `/v1/autorag/call`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AutoRagRpcResp {
+    Policies(Vec<AutoRagPolicy>),
+    Status(Option<Box<AutoRagStatusReply>>),
+    Dlq(Vec<AutoRagDlqEntry>),
+    QueueStats(AutoRagQueueStats),
+    ReplayReport(AutoRagDlqReplayReport),
+    Drained(usize),
+    Unit,
+}
+
+pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::AutoRagRpcWire, req)
+}
+
+pub fn decode_autorag_rpc_req(bytes: &[u8]) -> Result<AutoRagRpcReq> {
+    decode_rpc_wire(Magic::AutoRagRpcWire, bytes)
+}
+
+pub fn encode_autorag_rpc_resp(resp: &AutoRagRpcResp) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::AutoRagRpcWire, resp)
+}
+
+pub fn decode_autorag_rpc_resp(bytes: &[u8]) -> Result<AutoRagRpcResp> {
+    decode_rpc_wire(Magic::AutoRagRpcWire, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::contract::assert_codec_contract;
+
+    #[test]
+    fn autorag_rpc_wire_codec_contract() {
+        let req = AutoRagRpcReq::QueueStats;
+        let resp = AutoRagRpcResp::QueueStats(AutoRagQueueStats::default());
+        assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
+        assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
+    }
+}

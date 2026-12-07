@@ -14,7 +14,7 @@ pub(crate) struct StagedObject {
     pub object_key: String,
     pub intent_key: String,
     pub intent: crate::upload::Intent,
-    pub intent_bytes: Vec<u8>,
+    pub intent_rev: model::ChunkId,
     pub sha256: String,
     pub object_version: String,
     pub cumulative_sha256: Option<(u64, crate::upload::Sha256Checkpoint)>,
@@ -24,7 +24,7 @@ struct PendingStage {
     object_key: String,
     intent_key: String,
     intent: crate::upload::Intent,
-    intent_bytes: Vec<u8>,
+    intent_rev: model::ChunkId,
 }
 
 pub(crate) enum StagedPayload {
@@ -169,12 +169,8 @@ impl StagedBody {
         if let StagedPayload::Object(obj) =
             std::mem::replace(&mut self.payload, StagedPayload::Committed)
         {
-            let _ = crate::upload::cleanup_intent(
-                state,
-                &obj.intent_key,
-                &obj.intent,
-                &obj.intent_bytes,
-            );
+            let _ =
+                crate::upload::cleanup_intent(state, &obj.intent_key, &obj.intent, obj.intent_rev);
         }
     }
 }
@@ -341,24 +337,17 @@ impl ActiveStream {
             bytes: 0,
             id: id.to_owned(),
         };
-        let intent_bytes = storage::encoded(&intent)?;
-
         let ikey = intent_key.clone();
-        let ibytes = intent_bytes.clone();
-        gateway
-            .work(move |state| {
-                let changes = [storage::change(ikey, None, Some(ibytes))];
-                storage::preflight(&changes)?;
-                state.records.apply(&changes)?;
-                Ok(())
-            })
+        let intent_c = intent.clone();
+        let intent_rev = gateway
+            .work(move |state| storage::put_intent(&state, &ikey, &intent_c, expires))
             .await?;
 
         let pending = PendingStage {
             object_key: object_key.clone(),
             intent_key,
             intent,
-            intent_bytes,
+            intent_rev,
         };
 
         if state.is_closed() {
@@ -484,7 +473,7 @@ impl ActiveStream {
                     object_key: self.pending.object_key,
                     intent_key: self.pending.intent_key,
                     intent: self.pending.intent,
-                    intent_bytes: self.pending.intent_bytes,
+                    intent_rev: self.pending.intent_rev,
                     sha256: result.sha256,
                     object_version: model::hex::encode(&result.info.version.0),
                     cumulative_sha256: result.cumulative_sha256,
@@ -515,7 +504,7 @@ async fn cleanup_pending_intent(gateway: &Gateway, pending: PendingStage) {
                 &state,
                 &pending.intent_key,
                 &pending.intent,
-                &pending.intent_bytes,
+                pending.intent_rev,
             )
         })
         .await;

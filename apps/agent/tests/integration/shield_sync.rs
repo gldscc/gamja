@@ -7,12 +7,9 @@
 
 use super::{base_cfg, sign_leaf};
 use contracts::{
-    StateStore,
     controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
     replication::ReplicaId,
-    security_shield::{
-        QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS, ShieldPolicy, ShieldStatusReply,
-    },
+    security_shield::{QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
 };
 use gamja_agent::AgentNode;
 use model::Result;
@@ -30,8 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    ClientConfig, ControllerHttpRequest, ControllerHttpResponse, MultiplexServices, ServerConfig,
-    StateClient, bootstrap::write_pki_files_atomic, start_controller_tls,
+    ControllerHttpRequest, ControllerHttpResponse, DirectPeerPool, MultiplexServices, ServerConfig,
+    ShieldRpcReq, ShieldRpcResp, bootstrap::write_pki_files_atomic, start_controller_tls,
 };
 use volume::Limits;
 
@@ -247,18 +244,13 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
         "initial shield quarantine and policy must sync from controller on startup"
     );
 
-    // Also verify remote gateways reading `__gamja_shield/quarantine_list` see the synced principal.
-    let state_client = StateClient::with_tls(
-        ClientConfig::mtls(node.rpc_addr()),
-        SHIELD_STATE_NS,
-        &ca_pem,
-        &gw_cert,
-        &gw_key,
-    )?;
-    let raw = state_client
-        .load("quarantine_list")?
-        .expect("quarantine_list key");
-    let published: Vec<QuarantinedPrincipal> = serde_json::from_slice(&raw).unwrap();
+    // Also verify remote gateways reading `/v1/shield/read` see the synced principal.
+    let peer_pool = DirectPeerPool::new_mtls(&ca_pem, &gw_cert, &gw_key)?;
+    let shield_client = peer_pool.shield_client(node.rpc_addr(), Duration::from_secs(5))?;
+    let published = match shield_client.call(&ShieldRpcReq::ListQuarantine)? {
+        ShieldRpcResp::QuarantineList(list) => list,
+        other => panic!("unexpected shield reply: {other:?}"),
+    };
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].target.principal_id, "user:mallory");
 

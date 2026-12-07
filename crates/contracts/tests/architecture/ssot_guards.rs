@@ -883,29 +883,7 @@ fn pack13_legacy_guard_detectors_catch_synthetic_violations_and_ignore_comments_
     assert_eq!(zstd_hits.len(), 1, "unexpected zstd hits: {zstd_hits:?}");
 }
 
-const POOL_PROTOCOL_STATE_PREFIX: &str = "crates/pool/src/protocol/state/";
-const POOL_PROTOCOL_STATE_MOD_REL: &str = "crates/pool/src/protocol/state/mod.rs";
-const POOL_PROTOCOL_STATE_CLEANUP_REL: &str = "crates/pool/src/protocol/state/cleanup.rs";
 const VOLUME_SPACE_MOD_REL: &str = "crates/volume/src/space/mod.rs";
-
-fn scan_protocol_state_legacy_tx_waits(rel: &str, content: &str) -> Vec<String> {
-    let prod_lines = extract_production_lines(content);
-    let cleaned = strip_rust_comments(&prod_lines);
-    let mut violations = Vec::new();
-    for (line_no, code) in cleaned {
-        let masked = mask_rust_string_literals(&code);
-        let trimmed = masked.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.contains("transaction_wait(") || trimmed.contains("begin_write_wait(") {
-            violations.push(format!(
-                "{rel}:{line_no}: forbidden legacy `transaction_wait(` / `begin_write_wait(` in protocol StateStore (use `Store::commit_kv_ops`): {trimmed}"
-            ));
-        }
-    }
-    violations
-}
 
 fn scan_legacy_volume_bankcache_mutex(rel: &str, content: &str) -> Vec<String> {
     let prod_lines = extract_production_lines(content);
@@ -924,51 +902,6 @@ fn scan_legacy_volume_bankcache_mutex(rel: &str, content: &str) -> Vec<String> {
         }
     }
     violations
-}
-
-#[test]
-fn protocol_state_store_uses_commit_kv_ops() {
-    let root = workspace_root();
-    let files = collect_production_rs_files(&root);
-    let mut state_files = 0usize;
-    let mut saw_mod_commit_kv_ops = false;
-    let mut saw_cleanup_commit_kv_ops = false;
-    let mut violations = Vec::new();
-
-    for (rel, path) in &files {
-        if !rel.starts_with(POOL_PROTOCOL_STATE_PREFIX) {
-            continue;
-        }
-        state_files += 1;
-        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-        violations.extend(scan_protocol_state_legacy_tx_waits(rel, &content));
-        if rel == POOL_PROTOCOL_STATE_MOD_REL && content.contains("commit_kv_ops(") {
-            saw_mod_commit_kv_ops = true;
-        }
-        if rel == POOL_PROTOCOL_STATE_CLEANUP_REL && content.contains("commit_kv_ops(") {
-            saw_cleanup_commit_kv_ops = true;
-        }
-    }
-
-    assert!(
-        state_files >= 3,
-        "expected >=3 production files under `{POOL_PROTOCOL_STATE_PREFIX}`, found {state_files}"
-    );
-    assert!(
-        saw_mod_commit_kv_ops,
-        "{POOL_PROTOCOL_STATE_MOD_REL}: expected canonical `commit_kv_ops(`"
-    );
-    assert!(
-        saw_cleanup_commit_kv_ops,
-        "{POOL_PROTOCOL_STATE_CLEANUP_REL}: expected canonical `commit_kv_ops(`"
-    );
-    assert!(
-        violations.is_empty(),
-        "Protocol StateStore commit_kv_ops violations ({}):\n  - {}",
-        violations.len(),
-        violations.join("\n  - ")
-    );
 }
 
 #[test]
@@ -991,23 +924,6 @@ fn volume_bankcache_is_lockfree() {
 
 #[test]
 fn pack14_15_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
-    let protocol_state_sample = r#"
-        // store.transaction_wait(w, |_| Ok(())) and store.begin_write_wait(w) in comments are ignored.
-        fn bad_writes(store: &Store) {
-            let _ = "transaction_wait( begin_write_wait(";
-            let _ = store.transaction_wait(WAIT, |_| Ok(()));
-            let _ = store.begin_write_wait(WAIT);
-        }
-        #[cfg(test)]
-        fn ok_in_test(store: &Store) {
-            let _ = store.transaction_wait(WAIT, |_| Ok(()));
-            let _ = store.begin_write_wait(WAIT);
-        }
-    "#;
-    let state_hits =
-        scan_protocol_state_legacy_tx_waits(POOL_PROTOCOL_STATE_MOD_REL, protocol_state_sample);
-    assert_eq!(state_hits.len(), 2, "unexpected state hits: {state_hits:?}");
-
     let bank_cache_sample = r#"
         // Mutex<Option<CachedBankPage>> in comment must be ignored.
         struct BankCache {
@@ -1965,7 +1881,7 @@ fn scan_authz_evaluate_calls(rel: &str, content: &str) -> Vec<String> {
 }
 
 #[test]
-fn transport_peer_rbac_uses_peer_policies_and_state_namespaces_ssot() {
+fn transport_peer_rbac_uses_peer_policies_ssot() {
     let root = workspace_root();
     let files = collect_production_rs_files(&root);
     let mut saw_rbac = false;
@@ -1985,14 +1901,7 @@ fn transport_peer_rbac_uses_peer_policies_and_state_namespaces_ssot() {
                     .map(|(_, line)| line)
                     .collect::<Vec<_>>()
                     .join("\n");
-                for required in [
-                    "PEER_POLICIES",
-                    "evaluate(",
-                    "Principal::authenticated(",
-                    "contracts::state::namespace::",
-                    "state_namespace_access",
-                    "validate_state_namespace",
-                ] {
+                for required in ["PEER_POLICIES", "evaluate(", "Principal::authenticated("] {
                     assert!(
                         prod_code.contains(required),
                         "{TRANSPORT_RBAC_REL}: missing required SSOT usage `{required}` in production code"
@@ -2010,7 +1919,7 @@ fn transport_peer_rbac_uses_peer_policies_and_state_namespaces_ssot() {
     );
     assert!(
         violations.is_empty(),
-        "Transport peer authz / STATE_NAMESPACES SSOT violations ({}):\n  - {}",
+        "Transport peer authz SSOT violations ({}):\n  - {}",
         violations.len(),
         violations.join("\n  - ")
     );
@@ -2078,7 +1987,7 @@ const AUTO_RAG_WORKER_REL: &str = "crates/table/src/auto_rag/worker.rs";
 const AUTO_RAG_STORE_REL: &str = "crates/table/src/auto_rag/store.rs";
 const POOL_BRANCH_MUTATE_REL: &str = "crates/pool/src/branch/catalog/mutate.rs";
 const POOL_BRANCH_DIFF_MERGE_REL: &str = "crates/pool/src/branch/diff_merge.rs";
-const AGENT_TABLE_RUNTIME_BRANCH_REL: &str = "apps/agent/src/table_runtime/branch.rs";
+const AGENT_TABLE_RUNTIME_BRANCH_REL: &str = "apps/agent/src/table_runtime/branch_ops.rs";
 
 const A13_NO_DIRECT_STORE_WRITES_RELS: &[&str] = &[
     TABLE_BRANCH_WRITE_REL,
@@ -2959,4 +2868,100 @@ fn id_vault_isolation_and_table_port_only_ssot_guards() {
         violations.len(),
         violations.join("\n  - ")
     );
+}
+
+const WAVE7E_PURGED_STATE_PATHS: &[&str] = &[
+    "crates/contracts/src/state",
+    "crates/transport/src/wire/state.rs",
+    "crates/transport/src/client/state.rs",
+    "crates/transport/src/server/state.rs",
+    "crates/pool/src/protocol/state",
+    "apps/agent/src/catalog/branch_state.rs",
+    "apps/agent/src/catalog/state.rs",
+    "apps/agent/src/runtime/projection_state.rs",
+    "apps/agent/src/runtime/shield_service/state.rs",
+    "apps/agent/src/table_runtime/auto_rag/state_handler.rs",
+    "apps/agent/src/table_runtime/branch.rs",
+    "apps/console/src/shared/state_store.rs",
+];
+
+const WAVE7E_FORBIDDEN_STATE_IDENTS: &[&str] = &[
+    "StateStore",
+    "StateClient",
+    "PooledStateClient",
+    "StateServices",
+    "STATE_NAMESPACES",
+    "MAX_CACHED_STATE_NAMESPACES",
+];
+
+fn scan_wave7e_purged_state_symbols(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        for forbidden in WAVE7E_FORBIDDEN_STATE_IDENTS {
+            if idents.contains(forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged StateStore identifier `{forbidden}`"
+                ));
+            }
+        }
+        for literal in ["x-gamja-state-ns", "/v1/state"] {
+            if code.contains(literal) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden purged state literal `{literal}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave7e_state_store_zero_trace_purge() {
+    let root = workspace_root();
+    for removed in WAVE7E_PURGED_STATE_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged StateStore path must not be reintroduced"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave7e_purged_state_symbols(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 7e StateStore zero-trace purge violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wave7e_state_store_purge_detector_catches_violations_and_ignores_comments_and_tests() {
+    let sample = r#"
+        // trait StateStore StateClient STATE_NAMESPACES /v1/state x-gamja-state-ns in comment ignored.
+        pub trait StateStore {}
+        fn bad(c: StateClient, p: PooledStateClient, s: StateServices) {
+            let _ = STATE_NAMESPACES;
+            let _ = MAX_CACHED_STATE_NAMESPACES;
+            let _ = "/v1/state";
+            let _ = "x-gamja-state-ns";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ignored_in_test() { let _ = "/v1/state"; }
+        }
+    "#;
+    let hits = scan_wave7e_purged_state_symbols("crates/transport/src/lib.rs", sample);
+    assert_eq!(hits.len(), 8, "unexpected Wave 7e hits: {hits:?}");
 }

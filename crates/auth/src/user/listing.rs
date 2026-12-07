@@ -156,9 +156,9 @@ mod tests {
         }
     }
     fn access() -> Access {
-        let store = std::sync::Arc::new(crate::test_support::MemState::default());
         let authz_store = std::sync::Arc::new(
-            crate::authz::AuthzStore::new(store.clone(), store, Default::default()).unwrap(),
+            crate::authz::AuthzStore::new(crate::test_support::mem_tables(), Default::default())
+                .unwrap(),
         );
         let actor = crate::authz::ActorAuthority::root();
         authz_store

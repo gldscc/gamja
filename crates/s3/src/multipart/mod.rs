@@ -20,7 +20,7 @@ pub(crate) use complete::complete;
 pub(crate) use copy_part::copy_part;
 pub(crate) use listing::{parts, uploads};
 pub(crate) use part::upload;
-pub(crate) use records::initialize;
+pub(crate) use records::{S3Tables, initialize};
 pub(crate) use session::{abort, cleanup_state, create};
 
 use std::collections::BTreeMap;
@@ -33,26 +33,6 @@ const PART_CHARGE: u64 = 4096;
 const RETRIES: usize = 16;
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Control {
-    version: u8,
-    #[serde(default)]
-    dataset_indexed: bool,
-    slots: u64,
-    bytes: u64,
-}
-
-impl Default for Control {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            dataset_indexed: true,
-            slots: 0,
-            bytes: 0,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
 struct Completion {
     signature: String,
     etag: String,
@@ -149,35 +129,19 @@ struct PartRecord {
 
 struct Loaded<T> {
     value: T,
-    bytes: contracts::StateValue,
+    rev: model::ChunkId,
 }
 
 fn data_key(upload: &str, data: &str) -> String {
     format!("data/{upload}/{data}")
 }
 
-fn dataset_prefix(dataset: u64) -> String {
-    format!("d/{dataset:020}/")
+fn dataset_key_val(dataset: u64) -> String {
+    format!("{dataset:020}")
 }
 
-fn dataset_key(upload: &Upload) -> String {
-    format!("{}{}", dataset_prefix(upload.dataset), upload.id)
-}
-
-fn upload_key(id: &str) -> String {
-    format!("u/{id}")
-}
-
-fn part_key(id: &str, number: i32) -> String {
-    format!("p/{id}/{number:05}")
-}
-
-fn intent_key(id: &str, intent: &str) -> String {
-    format!("q/{id}/{intent}")
-}
-
-fn ttl_key(upload: &Upload) -> String {
-    format!("t/{:020}/{}", upload.session.touched, upload.id)
+fn ttl_sk(upload: &Upload) -> String {
+    format!("{:020}/{}", upload.session.touched, upload.id)
 }
 
 fn index_prefix(bucket: &str, owner: &str) -> String {
@@ -201,7 +165,7 @@ fn web_index_prefix(bucket: &str, owner: &str) -> String {
     format!("wi/{}/", model::hex::encode(&hash.finalize()))
 }
 
-fn index_key(upload: &Upload) -> String {
+fn object_sort_key(upload: &Upload) -> String {
     if upload.web.is_some() {
         return format!(
             "{}{}",

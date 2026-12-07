@@ -1,29 +1,26 @@
 use super::super::{
-    admin::AgentAdminService,
-    projection_state::ProjectionStateHandler,
-    quota::AgentQuotaRuntime,
-    shield::{AgentShieldRuntime, SHIELD_STATE_NS},
-    shield_service::ShieldStateHandler,
-    telemetry::AgentTelemetryEngine,
+    AgentProjectionRpc, AgentShieldRpc, admin::AgentAdminService, quota::AgentQuotaRuntime,
+    shield::AgentShieldRuntime, telemetry::AgentTelemetryEngine,
 };
 use super::storage::StoragePlane;
 use crate::{
     block::BlockHandle,
-    catalog::{AdmittedObjects, Catalog, StateUploadActivity, UserObjectRouter},
+    catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
-    table_runtime::{TableRuntime, TableRuntimeConfig},
+    table_runtime::{AgentAutoRagRpc, TableRuntime, TableRuntimeConfig},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     agent::NodeState,
-    containers::Directory,
+    containers::{Directory, UploadActivity},
     files::FilesPort,
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
+    table::TablePort,
 };
-use model::{Result, ShardedCache};
+use model::Result;
 use parking_lot::Mutex;
 use pool::IntoPoolStorageAccess;
 use std::{
@@ -31,11 +28,10 @@ use std::{
     time::Instant,
 };
 use transport::{
-    BlockAdminPeer, BlockServices, CatalogServices, FilesServices, MultiplexServices,
-    ObjectServices, StateServices, TableServices,
+    AutoRagRpcExtension, BlockAdminPeer, BlockServices, BranchRpcExtension, CatalogServices,
+    FilesServices, MultiplexServices, ObjectServices, ProjectionRpcExtension, ShieldRpcExtension,
+    TableServices,
 };
-
-const MAX_CACHED_STATE_NAMESPACES: usize = 256;
 
 pub(super) struct DataServices {
     pub(super) catalog: Arc<Catalog>,
@@ -66,7 +62,12 @@ pub(super) fn init_data_services(
     storage: &StoragePlane,
 ) -> Result<(DataServices, MultiplexServices)> {
     let owner = &storage.owner;
-    let uploads = StateUploadActivity::open(owner.as_ref())?;
+    let (table_runtime, table_port, table_services) =
+        open_table_services(owner.as_ref(), config, storage)?;
+    let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
+        Arc::clone(&table_port),
+        table_runtime.clone(),
+    ));
     let catalog = Catalog::open(
         owner.clone(),
         config,
@@ -99,8 +100,6 @@ pub(super) fn init_data_services(
     let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
     let registry_objects = owner.protocol_objects("registry")?;
 
-    let (table_runtime, table_port, table_services) =
-        open_table_services(owner.as_ref(), config, storage)?;
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
         CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
@@ -120,13 +119,20 @@ pub(super) fn init_data_services(
         table_port,
         Arc::clone(&table_runtime) as Arc<dyn contracts::table::PlatformTableEnsurePort>,
     );
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        owner.raw_store(),
+        Arc::clone(&table_runtime),
+    ));
+    let projection_rpc = Arc::new(AgentProjectionRpc::new(owner.pool().projection_store()));
 
     let services = MultiplexServices::default()
         .with_files(files_services)
         .with_catalog(catalog_services)
         .with_table(table_services)
         .with_extension(&storage.slab_plane.rpc_extension())?
-        .with_extension(&sqs_extension)?;
+        .with_extension(&sqs_extension)?
+        .with_extension(&BranchRpcExtension::new(branch_rpc))?
+        .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
     let (block_handle, services) = attach_block_services(
         config,
@@ -200,11 +206,7 @@ fn open_table_services(
     owner: &pool::approval::Owner,
     config: &AgentConfig,
     storage: &StoragePlane,
-) -> Result<(
-    Arc<TableRuntime>,
-    Arc<dyn contracts::table::TablePort>,
-    TableServices,
-)> {
+) -> Result<(Arc<TableRuntime>, Arc<dyn TablePort>, TableServices)> {
     let table_cfg = TableRuntimeConfig {
         group_id: config
             .replication
@@ -416,7 +418,13 @@ pub(super) fn init_replication_and_shield(
 
     data.table_runtime
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let state_services = build_state_services(storage, data, &shield);
+    let shield_for_rag = Arc::clone(&shield);
+    let autorag_rpc = Arc::new(
+        AgentAutoRagRpc::new(data.table_runtime.auto_rag().clone()).with_shield_hook(Arc::new(
+            move |evt| shield_for_rag.record_external_event(evt),
+        )),
+    );
+    let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {
         node_id: config.identity.node_id.clone(),
@@ -450,7 +458,8 @@ pub(super) fn init_replication_and_shield(
 
     services = services
         .with_objects(object_services)
-        .with_state(state_services)
+        .with_extension(&AutoRagRpcExtension::new(autorag_rpc))?
+        .with_extension(&ShieldRpcExtension::new(shield_rpc))?
         .with_agent_admin(admin.clone());
 
     Ok((
@@ -461,124 +470,4 @@ pub(super) fn init_replication_and_shield(
         },
         services,
     ))
-}
-
-fn build_state_services(
-    storage: &StoragePlane,
-    data: &DataServices,
-    shield: &Arc<AgentShieldRuntime>,
-) -> StateServices {
-    let branch_state: Arc<dyn StateStore> = Arc::new(crate::catalog::BranchStateHandler::new(
-        storage.owner.raw_store(),
-    ));
-    let branch_table_state: Arc<dyn StateStore> = Arc::new(
-        crate::table_runtime::BranchTableStateHandler::new(data.table_runtime.clone()),
-    );
-    let shield_for_rag = Arc::clone(shield);
-    let auto_rag_state: Arc<dyn StateStore> = Arc::new(
-        crate::table_runtime::AutoRagStateHandler::new(data.table_runtime.auto_rag().clone())
-            .with_shield_hook(Arc::new(move |evt| {
-                shield_for_rag.record_external_event(evt)
-            })),
-    );
-    let projection_state: Arc<dyn StateStore> = Arc::new(ProjectionStateHandler::new(
-        storage.owner.pool().projection_store(),
-    ));
-    let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
-
-    let state_owner = storage.owner.clone();
-    let state_cache = Arc::new(ShardedCache::<String, Arc<dyn StateStore>>::new(
-        MAX_CACHED_STATE_NAMESPACES,
-    ));
-    StateServices::new().with_resolver(Arc::new(move |ns: &str| {
-        if ns == contracts::branch::BRANCH_STATE_NS {
-            return Ok(branch_state.clone());
-        }
-        if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
-            return Ok(branch_table_state.clone());
-        }
-        if ns == contracts::auto_rag::AUTO_RAG_STATE_NS {
-            return Ok(auto_rag_state.clone());
-        }
-        if ns == contracts::projection::PROJECTION_STATE_NS {
-            return Ok(projection_state.clone());
-        }
-        if ns == SHIELD_STATE_NS {
-            return Ok(shield_state.clone());
-        }
-        resolve_cached_namespace(&state_cache, ns, |name| state_owner.protocol_records(name))
-    }))
-}
-
-fn resolve_cached_namespace(
-    state_cache: &ShardedCache<String, Arc<dyn StateStore>>,
-    ns: &str,
-    open: impl FnOnce(&str) -> Result<Arc<dyn StateStore>>,
-) -> Result<Arc<dyn StateStore>> {
-    state_cache.get_or_try_insert_with(ns, || open(ns))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::{StateMutation, StatePage, StateValue, state::RecordVisit};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Dummy(String);
-    impl StateStore for Dummy {
-        fn load(&self, k: &str) -> Result<Option<StateValue>> {
-            Ok((k == "__ns").then(|| StateValue::from(self.0.as_bytes().to_vec())))
-        }
-        fn read_inline(&self, _: &mut RecordVisit<'_>) -> Result<()> {
-            Ok(())
-        }
-        fn save(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn remove(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: vec![],
-                next_cursor: None,
-            })
-        }
-        fn apply(&self, _: &[StateMutation]) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
-        let (cache, opens) = (
-            Arc::new(ShardedCache::<String, Arc<dyn StateStore>>::new(
-                MAX_CACHED_STATE_NAMESPACES,
-            )),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    for i in 0..200 {
-                        let ns = format!("ns-{}", i % 16);
-                        let st = resolve_cached_namespace(&cache, &ns, |n| {
-                            opens.fetch_add(1, Ordering::Relaxed);
-                            Ok(Arc::new(Dummy(n.into())))
-                        })
-                        .unwrap();
-                        assert_eq!(&st.load("__ns").unwrap().unwrap()[..], ns.as_bytes());
-                    }
-                });
-            }
-        });
-        assert!(opens.load(Ordering::Relaxed) <= 16);
-        for i in 0..(MAX_CACHED_STATE_NAMESPACES + 10) {
-            resolve_cached_namespace(&cache, &format!("evict-{i}"), |n| {
-                Ok(Arc::new(Dummy(n.into())))
-            })?;
-        }
-        assert!(cache.len() <= MAX_CACHED_STATE_NAMESPACES);
-        Ok(())
-    }
 }

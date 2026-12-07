@@ -1,7 +1,19 @@
 #![allow(clippy::disallowed_types)]
 use super::*;
 use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
-use contracts::{StateCondition, StateMutation, StatePage};
+use contracts::{
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName,
+        TablePort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp, platform_specs::webdav_locks_spec,
+    },
+    test_support::MemTable,
+};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -33,7 +45,7 @@ impl Storage for Unused {
 
 #[derive(Default)]
 struct Records {
-    rows: Mutex<BTreeMap<String, Vec<u8>>>,
+    inner: MemTable,
     pause: AtomicBool,
     fail_apply: AtomicBool,
     entered: tokio::sync::Notify,
@@ -63,55 +75,129 @@ impl OneShotBarrier {
     }
 }
 impl Records {
+    fn client(self: &Arc<Self>) -> PlatformTableClient {
+        PlatformTableClient::from_unified(Arc::clone(self))
+    }
+
     fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.changed.notify_all();
     }
-    fn set_control(&self, count: u64) {
-        self.save("control", &encode(&Control { count, after: None }).unwrap())
+
+    fn lock_count_in(self: &Arc<Self>, scope_filter: Option<&str>) -> usize {
+        let tid = self.client().ensure_table(&webdav_locks_spec()).unwrap();
+        let resp = self
+            .inner
+            .scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                segment: 0,
+                total_segments: 1,
+                exclusive_start_key: None,
+            })
+            .unwrap();
+        resp.items
+            .iter()
+            .filter(|item| {
+                let is_meta = matches!(
+                    item.get("token"),
+                    Some(AttributeValue::S(t)) if t == store::META_TOKEN
+                );
+                if is_meta {
+                    return false;
+                }
+                match scope_filter {
+                    None => true,
+                    Some(sk) => matches!(
+                        item.get("scope_key"),
+                        Some(AttributeValue::S(s)) if s == sk
+                    ),
+                }
+            })
+            .count()
+    }
+
+    fn count(self: &Arc<Self>) -> usize {
+        self.lock_count_in(None)
+    }
+
+    fn load_rec(self: &Arc<Self>, l: &Locks, token: &str) -> Option<Record> {
+        let id = l.token_id(token).unwrap();
+        store::load_with_rev(&self.client(), l.scope_key(), &id)
+            .unwrap()
+            .map(|(r, _)| r)
+    }
+
+    fn save_rec(self: &Arc<Self>, l: &Locks, token: &str, rec: &Record) {
+        let id = l.token_id(token).unwrap();
+        let tid = self.client().ensure_table(&webdav_locks_spec()).unwrap();
+        let item = store::lock_item(l.scope_key(), &id, rec).unwrap();
+        self.inner
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
             .unwrap();
     }
-    fn count(&self) -> u64 {
-        load::<Control>(self, "control").unwrap().unwrap().count
+
+    fn delete_rec(self: &Arc<Self>, l: &Locks, token: &str) {
+        let id = l.token_id(token).unwrap();
+        let tid = self.client().ensure_table(&webdav_locks_spec()).unwrap();
+        self.inner
+            .delete_item(&DeleteItemReq {
+                table_id: tid,
+                key: store::lock_key(l.scope_key(), &id),
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
     }
 }
-impl StateStore for Records {
-    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self.rows.lock().unwrap().get(k).cloned().map(Into::into))
+
+impl TablePort for Records {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.inner.put_item(req)
     }
-    fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.rows.lock().unwrap().insert(k.into(), v.into());
-        Ok(())
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.inner.get_item(req)
     }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.rows.lock().unwrap().remove(k);
-        Ok(())
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.inner.update_item(req)
     }
-    fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let mut keys: Vec<_> = self
-            .rows
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|s| s.starts_with(p) && after.is_none_or(|a| s.as_str() > a))
-            .take(lim + 1)
-            .cloned()
-            .collect();
-        let more = keys.len() > lim;
-        keys.truncate(lim);
-        Ok(StatePage {
-            next_cursor: more.then(|| keys.last().unwrap().clone()),
-            keys,
-        })
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.inner.delete_item(req)
     }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         if self.fail_apply.load(Ordering::Acquire) {
             return Err(Error::backend_message("injected"));
         }
-        if changes
-            .iter()
-            .any(|c| c.key.starts_with("l/") && c.value.is_some())
-        {
+        let is_lock_put = req.items.iter().any(|item| match item {
+            TransactWriteAction::Put { item, .. } => matches!(
+                item.get("token"),
+                Some(AttributeValue::S(t)) if t != store::META_TOKEN
+            ),
+            _ => false,
+        });
+        if is_lock_put {
             let barrier = self.race_barrier.lock().unwrap().clone();
             if let Some(barrier) = barrier {
                 barrier.wait();
@@ -124,28 +210,49 @@ impl StateStore for Records {
                     .unwrap();
             }
         }
-        let mut rows = self.rows.lock().unwrap();
-        for c in changes {
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => !rows.contains_key(&c.key),
-                StateCondition::Revision(r) => rows
-                    .get(&c.key)
-                    .is_some_and(|b| model::ChunkId::from_bytes(b) == r),
-            };
-            if !ok {
-                return Err(Error::Conflict("changed".into()));
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => rows.insert(c.key.clone(), v.clone()),
-                None => rows.remove(&c.key),
-            };
-        }
-        Ok(())
+        self.inner.transact_write(req)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
     }
 }
+
+impl PartitionDirectoryPort for Records {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for Records {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
+    }
+}
+
 struct Release(Arc<Records>);
 impl Drop for Release {
     fn drop(&mut self) {
@@ -154,7 +261,7 @@ impl Drop for Release {
 }
 
 fn gw(r: &Arc<Records>) -> Gateway {
-    Gateway::new(Arc::new(Unused), r.clone(), Config::default()).unwrap()
+    Gateway::new(Arc::new(Unused), r.client(), Config::default()).unwrap()
 }
 fn bound(g: &Gateway, owner: &str, id: &str) -> Locks {
     Locks::new(request::test_scope_with_binding(g.0.clone(), owner, id))
@@ -171,7 +278,7 @@ async fn acq(l: &Locks, path: &str, owner: &str, ttl: Option<u64>, deep: bool) -
     .await
     .unwrap()
 }
-fn seed(r: &Records, l: &Locks, idx: usize, path: &str, expires: u64) -> String {
+fn seed(r: &Arc<Records>, l: &Locks, idx: usize, path: &str, expires: u64) -> String {
     let token = format!("urn:uuid:00000000-0000-4000-8000-{idx:012x}");
     let rec = Record {
         path: path.into(),
@@ -182,8 +289,15 @@ fn seed(r: &Records, l: &Locks, idx: usize, path: &str, expires: u64) -> String 
         shared: false,
         deep: false,
     };
-    r.save(&l.key(&token).unwrap(), &encode(&rec).unwrap())
-        .unwrap();
+    let id = l.token_id(&token).unwrap();
+    let tid = r.client().ensure_table(&webdav_locks_spec()).unwrap();
+    r.put_item(&PutItemReq {
+        table_id: tid,
+        item: store::lock_item(l.scope_key(), &id, &rec).unwrap(),
+        condition: None,
+        return_values: contracts::table::ReturnValues::None,
+    })
+    .unwrap();
     token
 }
 
@@ -228,10 +342,7 @@ async fn cancelled_lock_keeps_actual_worker_serialization_until_the_record_commi
             .unwrap()
             .is_err()
     );
-    assert_eq!(
-        (r.count(), r.list("l/", None, 256).unwrap().keys.len()),
-        (1, 1)
-    );
+    assert_eq!(r.count(), 1);
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
 
@@ -276,13 +387,21 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         .is_ok()
     );
     a.unlock(&p, &lock.token).await.unwrap();
-    r.set_control(MAX_LOCKS);
+    let cap_scope = bound(&g, "a", "cap");
+    let mut cap_tokens = Vec::new();
+    let future = now() + 600;
+    for i in 1..=(MAX_LOCKS as usize) {
+        cap_tokens.push(seed(&r, &cap_scope, 1000 + i, &format!("cap/{i}"), future));
+    }
     assert!(
-        a.lock(&p, Some("a"), None, None, false, false)
+        cap_scope
+            .lock(&p, Some("a"), None, None, false, false)
             .await
             .is_err()
     );
-    r.set_control(0);
+    for tok in cap_tokens {
+        r.delete_rec(&cap_scope, &tok);
+    }
 
     // 2. Cached prefix escaping and covers() path boundary semantics.
     for (id, exp) in [
@@ -314,12 +433,11 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         assert_eq!(covers(x, y, deep), exp);
     }
 
-    // 3. Lazy pruning, scope isolation, bounded batch, CAS on refreshed lock, apply error & underflow safety.
-    let (l, other, past, future) = (
+    // 3. Lazy pruning, scope isolation, bounded batch, CAS on refreshed lock, apply error safety.
+    let (l, other, past) = (
         bound(&g, "owner", "share/1"),
         bound(&g, "owner", "share/2"),
         now().saturating_sub(10),
-        now() + 600,
     );
     let (ea, aa, eb, ab, oe) = (
         acq(&l, "/exp-a", "owner", None, false).await,
@@ -329,10 +447,9 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         acq(&other, "/other", "owner", None, false).await,
     );
     for (lk, tok) in [(&l, &ea.token), (&l, &eb.token), (&other, &oe.token)] {
-        let k = lk.key(tok).unwrap();
-        let mut rec = load::<Record>(r.as_ref(), &k).unwrap().unwrap();
+        let mut rec = r.load_rec(lk, tok).unwrap();
         rec.expires = past;
-        r.save(&k, &encode(&rec).unwrap()).unwrap();
+        r.save_rec(lk, tok, &rec);
     }
     let mut paths: Vec<_> = l
         .scan()
@@ -346,15 +463,9 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         (paths, r.count()),
         (vec!["act-a".into(), "act-b".into()], 3)
     );
-    assert!(
-        r.load(&l.key(&ea.token).unwrap()).unwrap().is_none()
-            && r.load(&l.key(&eb.token).unwrap()).unwrap().is_none()
-    );
-    assert!(
-        r.load(&l.key(&aa.token).unwrap()).unwrap().is_some()
-            && r.load(&l.key(&ab.token).unwrap()).unwrap().is_some()
-    );
-    assert!(r.load(&other.key(&oe.token).unwrap()).unwrap().is_some());
+    assert!(r.load_rec(&l, &ea.token).is_none() && r.load_rec(&l, &eb.token).is_none());
+    assert!(r.load_rec(&l, &aa.token).is_some() && r.load_rec(&l, &ab.token).is_some());
+    assert!(r.load_rec(&other, &oe.token).is_some());
 
     let bl = bound(&g, "owner", "bounded");
     let total = MAX_PRUNE_PER_SCAN + 5;
@@ -362,30 +473,26 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
         seed(&r, &bl, i, &format!("exp/{i}"), past);
     }
     let active = seed(&r, &bl, total + 1, "active", future);
-    r.set_control((total + 1) as u64);
     let first = bl.scan().await.unwrap();
     assert_eq!(
         (
             first.len(),
             first[0].token.as_str(),
-            r.list(bl.prefix(), None, 128).unwrap().keys.len(),
-            r.count()
+            r.lock_count_in(Some(bl.scope_key())),
         ),
-        (1, active.as_str(), 6, 6)
+        (1, active.as_str(), 6)
     );
 
-    let ref_key = bl
-        .key(&seed(&r, &bl, total + 2, "refreshed", future))
-        .unwrap();
-    r.set_control(7);
-    prune_expired(r.as_ref(), std::slice::from_ref(&ref_key)).unwrap();
-    assert!(r.load(&ref_key).unwrap().is_some() && r.count() == 7);
+    let ref_tok = seed(&r, &bl, total + 2, "refreshed", future);
+    let ref_id = bl.token_id(&ref_tok).unwrap();
+    prune_expired(&r.client(), bl.scope_key(), std::slice::from_ref(&ref_id)).unwrap();
+    assert!(r.load_rec(&bl, &ref_tok).is_some());
 
     r.fail_apply.store(true, Ordering::Release);
     assert_eq!(
         (
             bl.scan().await.unwrap().len(),
-            r.list(bl.prefix(), None, 128).unwrap().keys.len()
+            r.lock_count_in(Some(bl.scope_key()))
         ),
         (2, 7)
     );
@@ -393,14 +500,12 @@ async fn locks_owner_expiry_prefix_covers_and_lazy_pruning() {
     assert_eq!(
         (
             bl.scan().await.unwrap().len(),
-            r.list(bl.prefix(), None, 128).unwrap().keys.len(),
-            r.count()
+            r.lock_count_in(Some(bl.scope_key())),
         ),
-        (2, 2, 2)
+        (2, 2)
     );
 
-    seed(&r, &bl, total + 3, "underflow", past);
-    r.set_control(0);
+    seed(&r, &bl, total + 3, "extra-expired", past);
     assert_eq!(bl.scan().await.unwrap().len(), 2);
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
@@ -459,7 +564,7 @@ async fn distributed_locks_enforce_cas_fencing_across_replicas_and_restarts() {
             .await
             .is_err()
     );
-    assert!(r.list("l/", None, 16).unwrap().keys.is_empty());
+    assert_eq!(r.count(), 0);
 
     // 2. Simultaneous conflicting lock race across two replicas: CAS fencing admits exactly one.
     let gw_1 = gw(&r);

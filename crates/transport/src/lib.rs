@@ -5,6 +5,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
+pub mod ext_rpc;
 pub mod http_client;
 pub mod http_server;
 pub mod metrics;
@@ -24,8 +25,8 @@ pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
     FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, SlabAppendItem,
-    SlabClient, SqsRpcClient, StateClient, TableClient,
+    PooledFilesClient, PooledObjectClient, PooledTableClient, SlabAppendItem, SlabClient,
+    SqsRpcClient, TableClient,
 };
 pub use control::{
     ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
@@ -33,6 +34,15 @@ pub use control::{
     ListTablesReply, ListTablesRequest, ListTablesScope, QuarantineRequest, RestoreWormReply,
     RestoreWormRequest, SealWormRequest, SplitPartitionReply, SplitPartitionRequest,
     TableDirectoryRequest, UnquarantineReply, UnquarantineRequest,
+};
+pub use ext_rpc::{
+    AutoRagClient, BranchClient, BranchTableClient, ProjectionClient, ShieldClient, ShieldRpcReq,
+    ShieldRpcResp,
+    handlers::{
+        AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler,
+        ProjectionRpcExtension, ProjectionRpcHandler, ShieldRpcExtension, ShieldRpcHandler,
+    },
+    unexpected_rpc_reply,
 };
 pub use http_server::{
     COMPACT_HTTP1_MAX_BUF_SIZE, COMPACT_HTTP1_MAX_HEADERS, DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
@@ -57,9 +67,9 @@ pub use server::{
     FilesAdmissionHook, FilesDatasetResolver, FilesServices, MAX_EXTENSION_PATH_LEN, MemoryReserve,
     MultiplexRouter, MultiplexServices, MultiplexServicesBuilder, ObjectScopeResolver,
     ObjectServices, QosTier, ReplicationPlaneServices, RpcServiceExtension, ServerConfig,
-    ServerHandle, StateNamespaceResolver, StateServices, TableServices, TableSplitPort,
-    authorize_platform_table_peer, start_blob, start_block, start_block_tls, start_controller_tls,
-    start_metadata, start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
+    ServerHandle, TableServices, TableSplitPort, authorize_platform_table_peer, start_blob,
+    start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
+    start_multiplex_tls, start_objects, start_objects_tls,
 };
 pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 

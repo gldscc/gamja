@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 [dependencies]
 auth = { path = "../auth" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["control", "table"] }
 model = { path = "../model" }
 streaming = { path = "../streaming", features = ["http"] }
 dav-server = { workspace = true, features = ["proppatch"] }
@@ -22,5 +22,9 @@ url.workspace = true
 getrandom.workspace = true
 xmltree.workspace = true
 parking_lot.workspace = true
+
+[dev-dependencies]
+contracts = { path = "../contracts", features = ["test-support"] }
+
 [lints]
 workspace = true

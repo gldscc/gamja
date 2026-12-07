@@ -4,11 +4,10 @@ use crate::{
     server::Config,
     state::{
         Cached, Client, Control, Lock, LockRange, Open, Owner, OwnerKey, ServingLifecycle, State,
-        persistence::Persistence,
+        persistence::{MAX_STATE_BYTES, Persistence},
     },
     wire::*,
 };
-use contracts::state::MAX_STATE_BYTES;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},

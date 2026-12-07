@@ -1,12 +1,11 @@
 use super::*;
+use model::ChunkId;
 use sha2::Digest;
 mod clone;
 mod compose;
-fn digest_failure(state: &State, value: &mut Upload, raw: &[u8]) -> Result<Error> {
+fn digest_failure(state: &State, value: &mut Upload, rev: ChunkId) -> Result<Error> {
     value.phase = "active".into();
-    let _ = state
-        .records
-        .apply(&[change(key(&value.id), Some(raw), Some(encoded(value)?))]);
+    let _ = storage::put_upload_kv_rev(state, &key(&value.id), rev, value, Some(value.expires));
     Ok(Error::new(
         400,
         "DIGEST_INVALID",
@@ -20,7 +19,7 @@ pub(crate) fn finish(
     owner: &str,
     digest: &str,
 ) -> Result<Upload> {
-    let (mut value, mut raw) = get(state, repo, id, owner)?;
+    let (mut value, mut rev) = get(state, repo, id, owner)?;
     if value.phase == "complete" {
         if value.digest.as_deref() == Some(digest)
             && state
@@ -37,10 +36,7 @@ pub(crate) fn finish(
     }
     if value.phase == "active" {
         value.phase = "finalizing".into();
-        state
-            .records
-            .apply(&[change(key(id), Some(&raw), Some(encoded(&value)?))])?;
-        raw = encoded(&value)?.into();
+        rev = storage::put_upload_kv_rev(state, &key(id), rev, &value, Some(value.expires))?;
     }
     let _repo = state.lock_repository(repo);
     let object = if value.parts == 0 {
@@ -53,7 +49,7 @@ pub(crate) fn finish(
         }
         let empty_digest = format!("sha256:{}", model::hex::encode(&sha2::Sha256::digest(b"")));
         if digest != empty_digest {
-            return Err(digest_failure(state, &mut value, &raw)?);
+            return Err(digest_failure(state, &mut value, rev)?);
         }
         state.objects.put_object_bytes(
             state.config.dataset,
@@ -65,7 +61,7 @@ pub(crate) fn finish(
     } else if value.parts == 1 {
         let source = match clone::verified_source(state, &value, digest) {
             Err(error) if error.code == "DIGEST_INVALID" => {
-                return Err(digest_failure(state, &mut value, &raw)?);
+                return Err(digest_failure(state, &mut value, rev)?);
             }
             result => result?,
         }
@@ -81,7 +77,7 @@ pub(crate) fn finish(
     } else {
         let composed = match compose::try_compose(state, &value, repo, digest) {
             Err(error) if error.code == "DIGEST_INVALID" => {
-                return Err(digest_failure(state, &mut value, &raw)?);
+                return Err(digest_failure(state, &mut value, rev)?);
             }
             result => result?,
         };
@@ -92,7 +88,7 @@ pub(crate) fn finish(
     }
     value.phase = "complete".into();
     value.digest = Some(digest.into());
-    terminal(state, &value, &raw)?;
+    terminal(state, &value, rev)?;
     // Namespace and repository publication are durable. Private cleanup stays
     // under the upload guard, without holding up other repository operations.
     drop(_repo);

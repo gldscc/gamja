@@ -1,13 +1,18 @@
 //! Verifies zero-copy clone/compose reads zero payload bytes on verified parts,
 //! producer error/panic safety on version-mismatch fallback, and digest rejection.
 use crate::support::*;
-use contracts::StateStore;
+use contracts::table::PlatformTableClient;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
-async fn counted_server(p: &pool::Pool, bytes: Arc<AtomicU64>, fault: Arc<AtomicU64>) -> Running {
+async fn counted_server(
+    p: &pool::Pool,
+    recs: PlatformTableClient,
+    bytes: Arc<AtomicU64>,
+    fault: Arc<AtomicU64>,
+) -> Running {
     let mut h = HookObjects::new(p.tenant_protocol_objects("counted-registry").unwrap());
     h.on_read_before = Some(Box::new(move |o, n| {
         if o.key.starts_with("upload-data/") {
@@ -25,22 +30,16 @@ async fn counted_server(p: &pool::Pool, bytes: Arc<AtomicU64>, fault: Arc<Atomic
         }
         Ok(())
     }));
-    let r = p.protocol_records("counted-registry-state").unwrap();
-    Running::with_stores(Arc::new(h), r, |_| {}).await
+    Running::with_stores(Arc::new(h), recs, |_| {}).await
 }
 
-fn tamper_part_version(recs: &dyn StateStore, loc: &str, part_idx: u32) {
+fn tamper_part_version(recs: &PlatformTableClient, loc: &str, part_idx: u32) {
     let upload_id = path(loc).rsplit('/').next().unwrap().to_owned();
     let pkey = format!("part/{upload_id}/{part_idx:08}");
-    let raw = recs.load(&pkey).unwrap().unwrap();
+    let raw = load_upload_val(recs, &pkey).unwrap();
     let mut part: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     part["object_version"] = serde_json::json!("0".repeat(64));
-    recs.apply(&[contracts::StateMutation {
-        key: pkey,
-        condition: contracts::StateCondition::Any,
-        value: Some(serde_json::to_vec(&part).unwrap()),
-    }])
-    .unwrap();
+    save_upload_val(recs, &pkey, &serde_json::to_vec(&part).unwrap());
 }
 
 #[tokio::test]
@@ -49,15 +48,15 @@ async fn finalization_single_pass_producer_faults_and_digest_rejection() {
     let img = dir.path().join("parts.img");
     let p = pool(&img);
     let (bytes, fault) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let srv = counted_server(&p, bytes.clone(), fault.clone()).await;
-    let recs = p.protocol_records("counted-registry-state").unwrap();
+    let recs = mem_tables();
+    let srv = counted_server(&p, recs.clone(), bytes.clone(), fault.clone()).await;
 
     // 1. Producer error or panic on fallback verification read is never clean EOF or visible blob.
     for mode in [1u64, 2] {
         let loc = srv.begin("producer").await;
         let payload = vec![mode as u8; 65536];
         assert_eq!(srv.patch(&loc, &payload, None).await.status, 202);
-        tamper_part_version(recs.as_ref(), &loc, 0);
+        tamper_part_version(&recs, &loc, 0);
         fault.store(mode, Ordering::Release);
         let d = digest(&payload);
         assert_eq!(srv.put(&param(&loc, "digest", &d), &[]).await.status, 500);
@@ -90,11 +89,10 @@ async fn finalization_single_pass_producer_faults_and_digest_rejection() {
         sessions.push((loc, payload));
     }
     srv.stop().await;
-    drop(recs);
     drop(p);
 
     let p = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
-    let srv = counted_server(&p, bytes.clone(), fault).await;
+    let srv = counted_server(&p, recs.clone(), bytes.clone(), fault).await;
     for (loc, payload) in sessions {
         bytes.store(0, Ordering::Relaxed);
         assert_eq!(

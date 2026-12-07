@@ -1,19 +1,16 @@
 #![forbid(unsafe_code)]
 //! Bounded P2 (`io::Class::Background`) Auto-RAG runtime, object reader, and
-//! `__gamja_auto_rag` `StateStore` RPC dispatcher for `apps/agent`.
+//! `/v1/autorag/*` RPC dispatcher for `apps/agent`.
 
 mod reader;
+mod rpc_handler;
 mod runtime;
-mod state_handler;
 
 pub use reader::{AutoRagObjectReader, CatalogAutoRagObjectReader};
+pub use rpc_handler::AgentAutoRagRpc;
 pub use runtime::{AutoRagQueueStats, AutoRagRuntime};
-pub use state_handler::AutoRagStateHandler;
 
 use std::time::Duration;
-
-/// State namespace exposing async Auto-RAG event ingestion & status RPCs over `:7000`.
-pub use contracts::auto_rag::AUTO_RAG_STATE_NS;
 
 /// Default bounded capacity for the P2 Auto-RAG event queue.
 pub const DEFAULT_AUTO_RAG_QUEUE_CAPACITY: usize = 1024;

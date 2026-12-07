@@ -5,7 +5,6 @@ pub const BRANCH: &str = "x-gamja-branch";
 pub const AS_OF: &str = "x-gamja-as-of";
 pub const OWNER_EPOCH: &str = "x-gamja-owner-epoch";
 pub const OBJECT_SCOPE: &str = "x-gamja-object-scope";
-pub const STATE_NS: &str = "x-gamja-state-ns";
 pub const DATASET: &str = "x-gamja-dataset";
 
 /// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).

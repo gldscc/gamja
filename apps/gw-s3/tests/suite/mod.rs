@@ -1,15 +1,17 @@
 mod shield_and_outbox;
 mod sts_service_account;
 
-use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings, outbox::AUTO_RAG_STATE_NS};
+use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
-use bytes::Bytes;
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
-    state::RecordVisit,
-    test_support::MemObjects,
+    table::{
+        AttributeValue, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
+    },
+    test_support::{MemObjects, MemTable},
 };
 use model::{DatasetId, Error, Result};
 use std::{
@@ -20,8 +22,8 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, MultiplexServices, ObjectServices, ServerConfig, ServerHandle, StateServices,
-    start_multiplex,
+    AutoRagRpcExtension, AutoRagRpcHandler, CatalogServices, MultiplexServices, ObjectServices,
+    ServerConfig, ServerHandle, TableServices, start_multiplex,
 };
 
 const AGENT_TOKEN: &str = "gamja-gw-s3-integration-token-32bytes";
@@ -60,16 +62,15 @@ async fn create_test_sa(
 }
 
 #[derive(Default)]
-struct MemState {
-    map: Mutex<BTreeMap<String, Vec<u8>>>,
+struct MemAutoRag {
     events: Mutex<Vec<CloudEvent>>,
-    save_delay: Duration,
+    emit_delay: Duration,
 }
 
-impl MemState {
-    fn with_delay(save_delay: Duration) -> Self {
+impl MemAutoRag {
+    fn with_delay(emit_delay: Duration) -> Self {
         Self {
-            save_delay,
+            emit_delay,
             ..Default::default()
         }
     }
@@ -78,66 +79,18 @@ impl MemState {
     }
 }
 
-impl StateStore for MemState {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.map.lock().unwrap().get(key).cloned().map(Bytes::from))
-    }
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        visit(&|k| self.load(k))
-    }
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        if !self.save_delay.is_zero() {
-            std::thread::sleep(self.save_delay);
-        }
-        if key.starts_with("event/") {
-            self.events
-                .lock()
-                .unwrap()
-                .push(CloudEvent::from_json_bytes(bytes)?);
-            return Ok(());
-        }
-        self.map.lock().unwrap().insert(key.into(), bytes.to_vec());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.map.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let m = self.map.lock().unwrap();
-        let keys = m
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim)
-            .cloned()
-            .collect();
-        Ok(StatePage {
-            keys,
-            next_cursor: None,
-        })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut m = self.map.lock().unwrap();
-        for c in changes {
-            match &c.condition {
-                StateCondition::Missing if m.contains_key(&c.key) => {
-                    return Err(Error::Conflict("exists".into()));
+impl AutoRagRpcHandler for MemAutoRag {
+    fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+        match req {
+            AutoRagRpcReq::EnqueueEvent { event, .. } => {
+                if !self.emit_delay.is_zero() {
+                    std::thread::sleep(self.emit_delay);
                 }
-                StateCondition::Revision(rev)
-                    if m.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("rev".into()));
-                }
-                _ => {}
+                self.events.lock().unwrap().push(event);
+                Ok(AutoRagRpcResp::Unit)
             }
+            _ => Err(Error::InvalidArgument("unsupported test autorag op".into())),
         }
-        for c in changes {
-            match &c.value {
-                Some(v) => _ = m.insert(c.key.clone(), v.clone()),
-                None => _ = m.remove(&c.key),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -286,13 +239,10 @@ async fn send_signed(
     client.send(req).await.unwrap()
 }
 
-fn start_agent_with_authz(
+fn start_agent_with_tables(
     buckets: &[&str],
-    id: Arc<MemState>,
-    authz: Arc<MemState>,
-    authz_resource: Arc<MemState>,
-    outbox: Arc<MemState>,
-    shield: Arc<MemState>,
+    tables: Arc<MemTable>,
+    outbox: Arc<MemAutoRag>,
 ) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
         .with_scope(
@@ -300,16 +250,13 @@ fn start_agent_with_authz(
             Arc::new(MemObjects::new().with_branch_envelopes(true)),
         )
         .with_scope("tenant:s3-parts", Arc::new(MemObjects::default()));
-    let state = StateServices::new()
-        .with_namespace("s3-state", Arc::new(MemState::default()))
-        .with_namespace("identity", id)
-        .with_namespace(contracts::state::AUTHZ_STATE_NS, authz)
-        .with_namespace(contracts::state::AUTHZ_RESOURCE_STATE_NS, authz_resource)
-        .with_namespace(AUTO_RAG_STATE_NS, outbox)
-        .with_namespace("__gamja_shield", shield);
+    let mut table_svc = TableServices::new(Arc::clone(&tables) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&tables) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&tables) as Arc<dyn PlatformTableEnsurePort>);
     let svc = MultiplexServices::default()
         .with_objects(objs)
-        .with_state(state)
+        .with_table(table_svc)
+        .with_extension(&AutoRagRpcExtension::new(outbox))?
         .with_catalog(CatalogServices::new(MemCatalog::buckets(buckets)));
     start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svc)
 }
@@ -320,8 +267,8 @@ struct Harness {
     gw: S3GatewayNode,
     seed_auth: Arc<auth::Authority>,
     client: transport::http_client::HttpClient,
-    outbox: Arc<MemState>,
-    shield: Arc<MemState>,
+    outbox: Arc<MemAutoRag>,
+    tables: Arc<MemTable>,
     ak: String,
     sk: String,
     principal: String,
@@ -334,34 +281,21 @@ impl Harness {
         adjust: impl FnOnce(&mut S3GatewayConfig),
     ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let (id, authz, authz_resource, outbox, shield) = (
-            Arc::new(MemState::default()),
-            Arc::new(MemState::default()),
-            Arc::new(MemState::default()),
-            Arc::new(MemState::with_delay(delay)),
-            Arc::new(MemState::default()),
-        );
+        let tables = Arc::new(MemTable::new());
+        let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
+        let outbox = Arc::new(MemAutoRag::with_delay(delay));
         let mut seed_cfg = auth::Config::new("http://127.0.0.1:8080")?;
         seed_cfg.network.allow_insecure_loopback = true;
         seed_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()));
-        seed_cfg.ports.authz_state = Some(authz.clone());
-        seed_cfg.ports.authz_resource_state = Some(authz_resource.clone());
-        let seed_auth = auth::Authority::new(id.clone(), seed_cfg).await?;
+        let seed_auth = auth::Authority::new(platform, seed_cfg).await?;
         let (ak, sk) = create_test_sa(
             &seed_auth,
             "default-writer",
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"arn:aws:s3:::*"}]}"#,
         )
         .await;
-        let agent = start_agent_with_authz(
-            buckets,
-            id,
-            authz,
-            authz_resource,
-            outbox.clone(),
-            shield.clone(),
-        )?;
+        let agent = start_agent_with_tables(buckets, Arc::clone(&tables), Arc::clone(&outbox))?;
         let mut cfg = base_cfg(&dir.path().join("spool"), agent.address());
         adjust(&mut cfg);
         let gw = S3GatewayNode::start(cfg).await?;
@@ -373,11 +307,35 @@ impl Harness {
             seed_auth,
             client: transport::http_client::HttpClient::new(Default::default()).unwrap(),
             outbox,
-            shield,
+            tables,
             ak,
             sk,
             principal,
         })
+    }
+
+    fn set_quarantine(
+        &self,
+        item: &contracts::security_shield::QuarantinedPrincipal,
+    ) -> Result<()> {
+        let tid = PlatformTableClient::from_unified(Arc::clone(&self.tables))
+            .ensure_table(&shield_quarantine_spec())?;
+        self.tables.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                (
+                    "principal_id".into(),
+                    AttributeValue::S(item.target.principal_id.clone()),
+                ),
+                (
+                    "record".into(),
+                    AttributeValue::B(serde_json::to_vec(item).map_err(Error::backend)?),
+                ),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        Ok(())
     }
     async fn call(
         &self,

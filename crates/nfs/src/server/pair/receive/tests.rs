@@ -36,9 +36,10 @@ fn ready(s: &TcpStream, len: usize) {
     }
 }
 fn cfg() -> Config {
-    Config::with_state_store(std::sync::Arc::new(
-        crate::server::pair::tests::support::MemoryStateStore::default(),
-    ))
+    Config::with_tables(
+        std::sync::Arc::new(crate::server::pair::tests::support::MemoryTableStore::default())
+            .client(),
+    )
 }
 
 #[test]

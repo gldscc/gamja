@@ -1,20 +1,13 @@
 //! Control-plane unified projection catalog service unified onto live `gamja-agent`
-//! `pool::projection::ProjectionStore` over [`contracts::projection::PROJECTION_STATE_NS`]
-//! (`__gamja_projection`).
+//! `pool::projection::ProjectionStore` over typed `:7000` `/v1/projection/*`.
 
 use crate::{
-    admin_proxy::{build_agent_state_client_with_timeout, parse_agent_addr},
-    consensus::ConsensusEngine,
-    service_ctx::ControllerServiceCtx,
+    admin_proxy::parse_agent_addr, consensus::ConsensusEngine, service_ctx::ControllerServiceCtx,
 };
 use contracts::{
-    StateStore,
     controller::{AgentRecord, PeerRole},
-    projection::{
-        CreateProjectionReq, DeleteProjectionReq, PROJECTION_KEY_CREATE,
-        PROJECTION_KEY_DELETE_ID_PREFIX, PROJECTION_KEY_GET_PREFIX, PROJECTION_KEY_LIST,
-        PROJECTION_STATE_NS, ProjectionId, ProjectionRef,
-    },
+    projection::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
 };
 use model::{Error, Result, time::now_ms};
 use std::{sync::Arc, time::Duration};
@@ -51,28 +44,17 @@ impl<'a> MtlsProjectionExecutor<'a> {
         Self { consensus }
     }
 
-    fn projection_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
+    fn projection_client(
+        &self,
+        agents: &[Arc<AgentRecord>],
+    ) -> Result<transport::ProjectionClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for projection operation")
         })?;
         let addr = parse_agent_addr(&agent.rpc_addr)?;
-        build_agent_state_client_with_timeout(
-            self.consensus,
-            addr,
-            PROJECTION_STATE_NS,
-            PROJECTION_AGENT_TIMEOUT,
-        )
-    }
-
-    fn get_with_client(
-        client: &transport::StateClient,
-        projection_id: &ProjectionId,
-    ) -> Result<ProjectionRef> {
-        let Some(raw) = client.load(&format!("{PROJECTION_KEY_GET_PREFIX}{projection_id}"))? else {
-            return Err(Error::NotFound);
-        };
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_projection get JSON".into()))
+        self.consensus
+            .peer_pool()
+            .projection_client(addr, PROJECTION_AGENT_TIMEOUT)
     }
 }
 
@@ -82,10 +64,15 @@ impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         req: &CreateProjectionReq,
     ) -> Result<ProjectionRef> {
-        let client = self.projection_client(agents)?;
-        let encoded = serde_json::to_vec(req).map_err(Error::backend)?;
-        client.save(PROJECTION_KEY_CREATE, &encoded)?;
-        Self::get_with_client(&client, &req.spec.projection_id)
+        match self
+            .projection_client(agents)?
+            .call(&ProjectionRpcReq::Create(Box::new(req.clone())))?
+        {
+            ProjectionRpcResp::Create(r) => Ok(r),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/projection/write create reply".into(),
+            )),
+        }
     }
 
     fn get_projection(
@@ -93,17 +80,28 @@ impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         projection_id: &ProjectionId,
     ) -> Result<ProjectionRef> {
-        let client = self.projection_client(agents)?;
-        Self::get_with_client(&client, projection_id)
+        match self
+            .projection_client(agents)?
+            .call(&ProjectionRpcReq::Get(projection_id.clone()))?
+        {
+            ProjectionRpcResp::Get(Some(r)) => Ok(r),
+            ProjectionRpcResp::Get(None) => Err(Error::NotFound),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/projection/read get reply".into(),
+            )),
+        }
     }
 
     fn list_projections(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<ProjectionRef>> {
-        let raw = self
+        match self
             .projection_client(agents)?
-            .load(PROJECTION_KEY_LIST)?
-            .ok_or_else(|| Error::backend_message("empty response from __gamja_projection list"))?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_projection list JSON".into()))
+            .call(&ProjectionRpcReq::List)?
+        {
+            ProjectionRpcResp::List(list) => Ok(list),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/projection/read list reply".into(),
+            )),
+        }
     }
 
     fn delete_projection(
@@ -111,14 +109,19 @@ impl ProjectionStorageExecutor for MtlsProjectionExecutor<'_> {
         agents: &[Arc<AgentRecord>],
         req: &DeleteProjectionReq,
     ) -> Result<()> {
-        self.projection_client(agents)?.remove(&format!(
-            "{PROJECTION_KEY_DELETE_ID_PREFIX}{}",
-            req.projection_id
-        ))
+        match self
+            .projection_client(agents)?
+            .call(&ProjectionRpcReq::Delete(req.clone()))?
+        {
+            ProjectionRpcResp::Unit => Ok(()),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/projection/write delete reply".into(),
+            )),
+        }
     }
 }
 
-/// Synchronous control-plane projection service forwarding to `gamja-agent`'s `__gamja_projection`.
+/// Synchronous control-plane projection service forwarding to `gamja-agent` `/v1/projection/*`.
 pub struct ProjectionService<'a> {
     ctx: ControllerServiceCtx<'a>,
     consensus: &'a ConsensusEngine,

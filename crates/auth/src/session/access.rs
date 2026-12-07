@@ -386,7 +386,7 @@ mod tests {
     use super::*;
     use crate::{
         authz::{ActorAuthority, UpsertRoleInput},
-        test_support::{MemState, loopback_cfg},
+        test_support::{loopback_cfg, mem_tables},
         user::registry::{Grants, Registry as UserRegistry},
     };
     use contracts::registry::{Image, Manifest, Page, Registry};
@@ -436,7 +436,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_access_context_denies_storage_actions() {
-        let store = Arc::new(MemState::default());
+        let store = mem_tables();
         let mut cfg = loopback_cfg();
         cfg.ports.user_registry = Some(Arc::new(StubRegistry { any_access: true }));
         let auth = Authority::new(store, cfg).await.unwrap();
@@ -464,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn role_access_context_enforces_authz_role_policies() {
-        let store = Arc::new(MemState::default());
+        let store = mem_tables();
         let mut cfg = loopback_cfg();
         cfg.providers.oidc = Some(crate::OidcConfig::new("https://idp.example", "console"));
         let auth = Authority::new(store, cfg).await.unwrap();

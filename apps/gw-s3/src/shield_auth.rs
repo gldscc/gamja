@@ -288,83 +288,21 @@ pub(crate) fn parse_s3_resource(resource: &str) -> (Option<&str>, Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use contracts::{
-        StateCondition, StateMutation, StatePage, StateStore, StateValue,
         security_shield::{QuarantineTarget, QuarantinedPrincipal},
+        table::PlatformTableClient,
+        test_support::MemTable,
     };
-    use parking_lot::Mutex;
     use s3::CredentialProvider;
-    use std::collections::BTreeMap;
-
-    #[derive(Default)]
-    struct TestState(Mutex<BTreeMap<String, Vec<u8>>>);
-
-    impl StateStore for TestState {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self.0.lock().get(key).cloned().map(Bytes::from))
-        }
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.0.lock().insert(key.to_owned(), value.to_vec());
-            Ok(())
-        }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.0.lock().remove(key);
-            Ok(())
-        }
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let g = self.0.lock();
-            let mut keys: Vec<String> = g
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let more = keys.len() > limit;
-            keys.truncate(limit);
-            Ok(StatePage {
-                next_cursor: more.then(|| keys.last().cloned()).flatten(),
-                keys,
-            })
-        }
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut g = self.0.lock();
-            for c in changes {
-                match &c.condition {
-                    StateCondition::Any => {}
-                    StateCondition::Missing if g.contains_key(&c.key) => {
-                        return Err(Error::Conflict("exists".into()));
-                    }
-                    StateCondition::Missing => {}
-                    StateCondition::Revision(r)
-                        if g.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*r) =>
-                    {
-                        return Err(Error::Conflict("rev".into()));
-                    }
-                    StateCondition::Revision(_) => {}
-                }
-            }
-            for c in changes {
-                match &c.value {
-                    Some(v) => _ = g.insert(c.key.clone(), v.clone()),
-                    None => _ = g.remove(&c.key),
-                }
-            }
-            Ok(())
-        }
-    }
 
     #[tokio::test]
     async fn authority_provider_enforces_quarantine_short_circuits_reads_and_tracks_writers() {
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("GwS3-Unit-Test-Admin-1234!".into()));
-        auth_cfg.ports.authz_state = Some(Arc::new(TestState::default()));
-        auth_cfg.ports.authz_resource_state = Some(Arc::new(TestState::default()));
-        let authority = auth::Authority::new(Arc::new(TestState::default()), auth_cfg)
-            .await
-            .unwrap();
+        let authority = auth::Authority::new(tables, auth_cfg).await.unwrap();
         let sess = authority
             .local_login(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

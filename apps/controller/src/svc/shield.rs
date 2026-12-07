@@ -1,24 +1,23 @@
 //! Control-plane Ransomware Shield & WORM Retention Lock service backed by [`ConsensusEngine`].
 
 use crate::{
-    admin_proxy::{build_agent_state_client_with_timeout, parse_agent_addr},
+    admin_proxy::parse_agent_addr,
     consensus::ConsensusEngine,
     service_ctx::ControllerServiceCtx,
     store::{ControllerCommand, RestoreWormSnapshotCmd},
 };
 use contracts::{
-    StateStore,
     controller::{AgentRecord, PeerRole},
     security_shield::{
-        MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, SHIELD_STATE_NS, ShieldPolicy,
-        ShieldStatusReply, WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY, WormLockRecord,
-        derive_worm_lock_id, validate_path_safe_id,
+        MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply,
+        WormLockRecord, derive_worm_lock_id, validate_path_safe_id,
     },
 };
 use model::{Error, Result, time::now_ms};
 use std::{sync::Arc, time::Duration};
 use transport::{
-    QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, UnquarantineReply,
+    QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, ShieldClient,
+    ShieldRpcReq, UnquarantineReply,
 };
 
 const WORM_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,39 +38,36 @@ impl<'a> MtlsWormExecutor<'a> {
         Self { consensus }
     }
 
-    fn shield_client(&self, agent: &AgentRecord) -> Result<transport::StateClient> {
+    fn shield_client(&self, agent: &AgentRecord) -> Result<ShieldClient> {
         let addr = parse_agent_addr(&agent.rpc_addr)?;
-        build_agent_state_client_with_timeout(
-            self.consensus,
-            addr,
-            SHIELD_STATE_NS,
-            WORM_AGENT_TIMEOUT,
-        )
+        self.consensus
+            .peer_pool()
+            .shield_client(addr, WORM_AGENT_TIMEOUT)
     }
 }
 
 impl WormStorageExecutor for MtlsWormExecutor<'_> {
     fn seal_worm(&self, agents: &[Arc<AgentRecord>], req: &SealWormRequest) -> Result<()> {
-        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
         for agent in agents {
-            self.shield_client(agent)?.save(WORM_SEAL_KEY, &payload)?;
+            self.shield_client(agent)?
+                .call(&ShieldRpcReq::WormSeal(req.clone()))?;
         }
         Ok(())
     }
 
     fn restore_worm(&self, agents: &[Arc<AgentRecord>], req: &RestoreWormRequest) -> Result<()> {
-        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
         for agent in agents {
             self.shield_client(agent)?
-                .save(WORM_RESTORE_KEY, &payload)?;
+                .call(&ShieldRpcReq::WormRestore(req.clone()))?;
         }
         Ok(())
     }
 
     fn delete_worm(&self, agents: &[Arc<AgentRecord>], lock_id: &str) -> Result<()> {
-        let key = format!("{WORM_DELETE_PREFIX}{lock_id}");
         for agent in agents {
-            self.shield_client(agent)?.remove(&key)?;
+            self.shield_client(agent)?.call(&ShieldRpcReq::WormDelete {
+                lock_id: lock_id.to_owned(),
+            })?;
         }
         Ok(())
     }

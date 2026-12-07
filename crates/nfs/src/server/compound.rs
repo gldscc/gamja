@@ -428,9 +428,9 @@ mod tests {
             gid: 0,
             groups: vec![],
         };
-        let mut cfg = Config::with_state_store(Arc::new(
-            crate::server::pair::tests::support::MemoryStateStore::default(),
-        ));
+        let mut cfg = Config::with_tables(
+            Arc::new(crate::server::pair::tests::support::MemoryTableStore::default()).client(),
+        );
         cfg.read_only = false;
 
         for ops in [
@@ -700,9 +700,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut cfg = Config::with_state_store(Arc::new(
-            crate::server::pair::tests::support::MemoryStateStore::default(),
-        ));
+        let mut cfg = Config::with_tables(
+            Arc::new(crate::server::pair::tests::support::MemoryTableStore::default()).client(),
+        );
         cfg.allowed_peers = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
         let srv = Server::bind("127.0.0.1:0", fs.clone(), cfg)
             .unwrap()

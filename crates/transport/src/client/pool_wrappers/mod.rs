@@ -26,4 +26,4 @@ mod services;
 
 pub use files::PooledFilesClient;
 pub use objects::PooledObjectClient;
-pub use services::{PooledAgentClient, PooledCatalogClient, PooledStateClient};
+pub use services::{PooledAgentClient, PooledCatalogClient};

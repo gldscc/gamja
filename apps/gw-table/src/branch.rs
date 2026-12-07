@@ -1,14 +1,11 @@
-//! `BranchName`/`AsOfMs` request parsing and `StateStore`-tunneled RPC adapter for `gamja-gw-table`.
+//! `BranchName`/`AsOfMs` request parsing and typed `:7000` RPC adapter for `gamja-gw-table`.
 
 use crate::{
-    error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
+    error::{DynamoError, DynamoErrorMapper},
     gateway::gateway_backend::LiveTableBackend,
 };
-pub use contracts::table::{
-    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchTableRpcReq, BranchTableRpcResp,
-};
+pub use contracts::table::{BranchTableRpcReq, BranchTableRpcResp};
 use contracts::{
-    StateStore,
     branch::BranchId,
     table::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
@@ -18,11 +15,7 @@ use contracts::{
     },
 };
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
 use transport::AgentPool;
-
-const INLINE_KEY_LIMIT: usize = 6 * 1024;
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Parse optional canonical DynamoDB PascalCase `BranchName` and `AsOfMs` fields from JSON body.
 pub fn parse_table_branch_context(
@@ -161,45 +154,24 @@ pub trait TableBranchPort: Send + Sync {
     ) -> Result<MultiVectorQueryResp, DynamoError>;
 }
 
-fn internal_err(msg: impl Into<String>) -> DynamoError {
-    DynamoError::new(DynamoErrorCode::InternalServerError, msg)
-}
-
 pub(crate) fn send_branch_rpc(
     pool: &AgentPool,
     rpc_req: &BranchTableRpcReq,
 ) -> Result<BranchTableRpcResp, DynamoError> {
     let client = pool
-        .state_client(BRANCH_TABLE_STATE_NS)
+        .branch_table_client()
         .map_err(DynamoErrorMapper::from_model_error)?;
-    let encoded = serde_json::to_string(rpc_req).map_err(|e| internal_err(e.to_string()))?;
-
-    let raw_bytes = if encoded.len() <= INLINE_KEY_LIMIT {
-        client
-            .load(&encoded)
-            .map_err(DynamoErrorMapper::from_model_error)?
-    } else {
-        let stage_key = format!(
-            "{BRANCH_STAGING_PREFIX}{}",
-            STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        client
-            .save(&stage_key, encoded.as_bytes())
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        let exec_key = format!("staged:{stage_key}");
-        client
-            .load(&exec_key)
-            .map_err(DynamoErrorMapper::from_model_error)?
-    };
-
-    let bytes =
-        raw_bytes.ok_or_else(|| internal_err("empty response from branch table state handler"))?;
-    let resp: BranchTableRpcResp =
-        serde_json::from_slice(&bytes).map_err(|e| internal_err(e.to_string()))?;
+    let resp = client
+        .call(rpc_req)
+        .map_err(DynamoErrorMapper::from_model_error)?;
     if let BranchTableRpcResp::Err(err) = resp {
         return Err(DynamoErrorMapper::from_model_error(err.into_model()));
     }
     Ok(resp)
+}
+
+fn internal_err(msg: &'static str) -> DynamoError {
+    DynamoErrorMapper::from_model_error(model::Error::backend_message(msg))
 }
 
 pub(crate) fn ensure_branch_port(

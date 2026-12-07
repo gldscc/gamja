@@ -1,0 +1,224 @@
+use contracts::{
+    containers::UploadActivity,
+    table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
+};
+use model::{ChunkId, DatasetId, Error, Result};
+use parking_lot::Mutex;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use volume::{KvOp, Store};
+
+const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
+const MAX_CATALOG_VALUE_BYTES: usize = 4096;
+const KV_COMMIT_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KvCondition {
+    Any,
+    Missing,
+}
+
+pub(super) struct KvMutation {
+    pub(super) key: String,
+    pub(super) condition: KvCondition,
+    pub(super) value: Option<Vec<u8>>,
+}
+
+pub(super) fn put_kv(key: String, value: Vec<u8>) -> KvMutation {
+    KvMutation {
+        key,
+        condition: KvCondition::Any,
+        value: Some(value),
+    }
+}
+
+/// Atomic pure-KV store over `volume::Store::commit_kv_ops` for local container metadata.
+pub(super) struct CatalogKv {
+    store: Arc<Store>,
+    write_lock: Mutex<()>,
+}
+
+impl CatalogKv {
+    pub(super) fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn full_key(key: &str) -> Result<Vec<u8>> {
+        if key.is_empty() || CATALOG_KV_PREFIX.len() + key.len() > volume::tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("invalid catalog record key".into()));
+        }
+        let mut out = Vec::with_capacity(CATALOG_KV_PREFIX.len() + key.len());
+        out.extend_from_slice(CATALOG_KV_PREFIX);
+        out.extend_from_slice(key.as_bytes());
+        Ok(out)
+    }
+
+    fn encode_inline(bytes: &[u8]) -> Result<Vec<u8>> {
+        if bytes.len() > MAX_CATALOG_VALUE_BYTES {
+            return Err(Error::InvalidArgument(
+                "catalog record exceeds bound".into(),
+            ));
+        }
+        let mut row = Vec::with_capacity(42 + bytes.len());
+        row.extend([1, 0]);
+        row.extend(ChunkId::from_bytes(bytes).0);
+        row.extend((bytes.len() as u64).to_be_bytes());
+        row.extend(bytes);
+        Ok(row)
+    }
+
+    fn decode_inline(row: &[u8]) -> Result<Vec<u8>> {
+        if row.len() < 42 || row[0] != 1 || row[1] != 0 {
+            return Err(Error::Corruption("invalid catalog record envelope".into()));
+        }
+        let len_bytes: [u8; 8] = row[34..42]
+            .try_into()
+            .map_err(|_| Error::Corruption("invalid catalog record length".into()))?;
+        let len = u64::from_be_bytes(len_bytes) as usize;
+        if len > MAX_CATALOG_VALUE_BYTES || row.len() != 42 + len {
+            return Err(Error::Corruption("invalid catalog record length".into()));
+        }
+        let payload = &row[42..];
+        if ChunkId::from_bytes(payload).0 != row[2..34] {
+            return Err(Error::Corruption("catalog record checksum mismatch".into()));
+        }
+        Ok(payload.to_vec())
+    }
+
+    pub(super) fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let full = Self::full_key(key)?;
+        let snapshot = self.store.snapshot()?;
+        snapshot.get_with(&full, Self::decode_inline)
+    }
+
+    pub(super) fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.apply(&[put_kv(key.to_owned(), bytes.to_vec())])
+    }
+
+    pub(super) fn remove(&self, key: &str) -> Result<()> {
+        self.apply(&[KvMutation {
+            key: key.to_owned(),
+            condition: KvCondition::Any,
+            value: None,
+        }])
+    }
+
+    pub(super) fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        let full_prefix = if prefix.is_empty() {
+            CATALOG_KV_PREFIX.to_vec()
+        } else {
+            Self::full_key(prefix)?
+        };
+        let full_after = after.map(Self::full_key).transpose()?;
+        let snapshot = self.store.snapshot()?;
+        let page = snapshot.scan_prefix(&full_prefix, full_after.as_deref(), limit)?;
+        let mut keys = Vec::with_capacity(page.entries.len());
+        for (raw_key, _) in &page.entries {
+            let suffix = raw_key
+                .strip_prefix(CATALOG_KV_PREFIX)
+                .ok_or_else(|| Error::Corruption("invalid catalog prefix key".into()))?;
+            let key = std::str::from_utf8(suffix)
+                .map_err(|_| Error::Corruption("non-utf8 catalog key".into()))?
+                .to_owned();
+            keys.push(key);
+        }
+        let next_cursor = page.next_cursor.as_ref().and_then(|_| keys.last().cloned());
+        Ok((keys, next_cursor))
+    }
+
+    pub(super) fn apply(&self, changes: &[KvMutation]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock();
+        let mut encoded = Vec::with_capacity(changes.len());
+        let snapshot = self.store.snapshot()?;
+        for change in changes {
+            let full = Self::full_key(&change.key)?;
+            if change.condition == KvCondition::Missing
+                && snapshot.get_with(&full, |_| Ok(()))?.is_some()
+            {
+                return Err(Error::Conflict("catalog record already exists".into()));
+            }
+            let val = change
+                .value
+                .as_deref()
+                .map(Self::encode_inline)
+                .transpose()?;
+            encoded.push((full, val));
+        }
+        let ops: Vec<KvOp<'_>> = encoded
+            .iter()
+            .map(|(k, v)| match v {
+                Some(bytes) => KvOp::Put(k.as_slice(), bytes.as_slice()),
+                None => KvOp::Delete(k.as_slice()),
+            })
+            .collect();
+        self.store.commit_kv_ops(&ops, KV_COMMIT_WAIT)
+    }
+}
+
+/// Checks active S3/Web uploads by querying `_gamja.s3.uploads` `by_dataset` GSI
+/// without depending on the `s3` crate.
+///
+/// Holds [`Weak`] references so `Catalog` (`uploads`) <-> `TableRuntime` (`AutoRag`)
+/// never forms an `Arc` cycle that keeps `Owner` / `Pool` device locks open on shutdown.
+pub struct TableUploadActivity {
+    tables: Weak<dyn TablePort>,
+    directory: Weak<dyn PartitionDirectoryPort>,
+}
+
+impl TableUploadActivity {
+    pub fn new(tables: Arc<dyn TablePort>, directory: Arc<dyn PartitionDirectoryPort>) -> Self {
+        Self {
+            tables: Arc::downgrade(&tables),
+            directory: Arc::downgrade(&directory),
+        }
+    }
+}
+
+impl UploadActivity for TableUploadActivity {
+    fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
+        let (Some(tables), Some(directory)) = (self.tables.upgrade(), self.directory.upgrade())
+        else {
+            return Ok(false);
+        };
+        let name = TableName::parse("_gamja.s3.uploads")?;
+        let schema = match directory.get_table_schema_by_name(&name) {
+            Ok(schema) => schema,
+            Err(Error::NotFound) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let resp = tables.query(&QueryReq {
+            table_id: schema.id,
+            index_name: Some("by_dataset".to_owned()),
+            key_condition: KeyCondition {
+                expression: "dataset_key = :ds".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":ds".to_owned(),
+                    AttributeValue::S(format!("{:020}", dataset.0)),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: false,
+            limit: 1,
+            exclusive_start_key: None,
+        })?;
+        Ok(!resp.items.is_empty())
+    }
+}

@@ -5,7 +5,6 @@ mod codec;
 mod error;
 pub(crate) mod files;
 pub(crate) mod input;
-pub(crate) mod state;
 pub(crate) mod stream;
 pub(crate) mod table;
 

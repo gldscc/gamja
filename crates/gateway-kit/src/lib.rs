@@ -86,7 +86,7 @@ pub use runtime::{
     serve_sync_gateway, spawn_periodic_blocking_task, wait_shutdown_signal,
 };
 pub use security::{
-    DEFAULT_SECURITY_SYNC_INTERVAL, GatewaySecurityStates, SecuritySyncStatus, SecuritySyncTracker,
+    DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
     open_gateway_authority, sync_security_state, sync_security_state_tracked,
 };
 pub use supervisor::{

@@ -1,12 +1,12 @@
 use super::{
     Locks,
     store::{
-        Control, MAX_CAS_RETRIES, MAX_LOCKS, MAX_PRUNE_PER_SCAN, Record, control_mutation, encode,
-        load_control, load_with_rev, now, revision_mutation, scan_prefix_with_revs,
+        MAX_CAS_RETRIES, MAX_LOCKS, MAX_PRUNE_PER_SCAN, Record, load_with_rev, lock_item, lock_key,
+        meta_put_action, missing_condition, now, rev_condition, scan_scope_with_revs, table_id,
     },
 };
 use crate::{Error, Result};
-use contracts::{StateCondition, StateMutation, StateStore};
+use contracts::table::{TransactWriteAction, TransactWriteReq};
 use dav_server::{davpath::DavPath, ls::*};
 use std::{
     sync::Arc,
@@ -43,39 +43,6 @@ fn sentinel_lock(
         shared,
         deep,
     }
-}
-
-fn lazy_prune_global(
-    store: &dyn StateStore,
-    control: &mut Control,
-    control_rev: Option<model::ChunkId>,
-) -> Result<bool> {
-    let page = store.list("l/", control.after.as_deref(), 16)?;
-    let cutoff = now();
-    let mut changes = Vec::new();
-    let mut pruned = 0u64;
-    for key in &page.keys {
-        if changes.len() >= MAX_PRUNE_PER_SCAN {
-            break;
-        }
-        if let Some((old, rev)) = load_with_rev::<Record>(store, key)?
-            && old.expires <= cutoff
-        {
-            changes.push(revision_mutation(key.clone(), rev, None));
-            pruned += 1;
-        }
-    }
-    control.after = page.next_cursor;
-    if pruned == 0 {
-        return Ok(false);
-    }
-    control.count = control
-        .count
-        .checked_sub(pruned)
-        .ok_or(Error::Corruption("DAV lock count underflow".into()))?;
-    changes.push(control_mutation(control, control_rev)?);
-    store.apply(&changes)?;
-    Ok(true)
 }
 
 fn new_lock_token() -> Result<(String, String)> {
@@ -134,7 +101,7 @@ impl DavLockSystem for Locks {
             let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let state = locks.scope.state().clone();
             let owner_id = locks.scope.auth().owner.clone();
-            let prefix = locks.prefix.clone();
+            let scope_key = locks.scope_key.to_string();
             let held = locks.scope.clone();
             let err_sentinel = sentinel.clone();
             locks
@@ -143,40 +110,30 @@ impl DavLockSystem for Locks {
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
+                    let tid = table_id(&state.tables)?;
                     for _ in 0..MAX_CAS_RETRIES {
-                        let (mut control, mut control_rev) = load_control(state.records.as_ref())?;
-                        match lazy_prune_global(state.records.as_ref(), &mut control, control_rev) {
-                            Ok(true) => {
-                                (control, control_rev) = load_control(state.records.as_ref())?;
-                            }
-                            Ok(false) => {}
-                            Err(Error::Conflict(_)) => continue,
-                            Err(err) => return Err(err),
-                        }
-                        let scanned = scan_prefix_with_revs(state.records.as_ref(), &prefix)?;
-                        let active = scanned.active;
-                        let expired_prefix = scanned.expired;
-                        if !expired_prefix.is_empty() {
-                            let mut prune_changes: Vec<StateMutation> = expired_prefix
+                        let scanned = scan_scope_with_revs(&state.tables, &scope_key)?;
+                        if !scanned.expired.is_empty() {
+                            let prune_actions: Vec<TransactWriteAction> = scanned
+                                .expired
                                 .into_iter()
-                                .map(|(k, rev)| revision_mutation(k, rev, None))
+                                .map(|(tok_id, rev)| TransactWriteAction::Delete {
+                                    table_id: tid,
+                                    key: lock_key(&scope_key, &tok_id),
+                                    condition: Some(rev_condition(rev)),
+                                })
                                 .collect();
-                            control.count =
-                                control
-                                    .count
-                                    .checked_sub(prune_changes.len() as u64)
-                                    .ok_or(Error::Corruption("DAV lock count underflow".into()))?;
-                            prune_changes.push(control_mutation(&control, control_rev)?);
-                            match state.records.apply(&prune_changes) {
-                                Ok(()) => {
-                                    (control, control_rev) = load_control(state.records.as_ref())?;
-                                }
-                                Err(Error::Conflict(_)) => continue,
+                            match state.tables.tables().transact_write(&TransactWriteReq {
+                                client_request_token: None,
+                                items: prune_actions,
+                            }) {
+                                Ok(_) | Err(Error::Conflict(_)) => {}
                                 Err(err) => return Err(err),
                             }
+                            continue;
                         }
                         let mut covering = 0;
-                        for (_, old, _) in &active {
+                        for (_, old, _) in &scanned.active {
                             if covers(&old.path, &path, old.deep) || covers(&path, &old.path, deep)
                             {
                                 covering += 1;
@@ -185,7 +142,7 @@ impl DavLockSystem for Locks {
                                 }
                             }
                         }
-                        if control.count >= MAX_LOCKS {
+                        if scanned.active.len() >= MAX_LOCKS as usize {
                             return Err(Error::ResourceExhausted("DAV lock limit reached".into()));
                         }
                         let (id, token) = new_lock_token()?;
@@ -198,16 +155,24 @@ impl DavLockSystem for Locks {
                             shared,
                             deep,
                         };
-                        control.count += 1;
-                        match state.records.apply(&[
-                            StateMutation {
-                                key: format!("{prefix}{id}"),
-                                condition: StateCondition::Missing,
-                                value: Some(encode(&record)?),
+                        let actions = vec![
+                            TransactWriteAction::Put {
+                                table_id: tid,
+                                item: lock_item(&scope_key, &id, &record)?,
+                                condition: Some(missing_condition()),
                             },
-                            control_mutation(&control, control_rev)?,
-                        ]) {
-                            Ok(()) => return record.dav().map(Ok),
+                            meta_put_action(
+                                tid,
+                                &scope_key,
+                                scanned.meta_epoch.wrapping_add(1),
+                                scanned.meta_rev,
+                            ),
+                        ];
+                        match state.tables.tables().transact_write(&TransactWriteReq {
+                            client_request_token: None,
+                            items: actions,
+                        }) {
+                            Ok(_) => return record.dav().map(Ok),
                             Err(Error::Conflict(_)) => continue,
                             Err(err) => return Err(err),
                         }
@@ -221,13 +186,14 @@ impl DavLockSystem for Locks {
 
     fn unlock(&self, path: &DavPath, token: &str) -> LsFuture<'_, std::result::Result<(), ()>> {
         let locks = self.clone();
-        let key = locks.key(token);
+        let token_id = locks.token_id(token);
         let path = relative(path);
         Box::pin(async move {
-            let key = key.map_err(|_| ())?;
+            let token_id = token_id.map_err(|_| ())?;
             let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let state = locks.scope.state().clone();
             let owner = locks.scope.auth().owner.clone();
+            let scope_key = locks.scope_key.to_string();
             let held = locks.scope.clone();
             locks
                 .scope
@@ -235,25 +201,25 @@ impl DavLockSystem for Locks {
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
+                    let tid = table_id(&state.tables)?;
                     for _ in 0..MAX_CAS_RETRIES {
                         let Some((old, old_rev)) =
-                            load_with_rev::<Record>(state.records.as_ref(), &key)?
+                            load_with_rev(&state.tables, &scope_key, &token_id)?
                         else {
                             return Err(Error::NotFound);
                         };
                         if old.path != path || old.principal != owner || old.expires <= now() {
                             return Err(Error::Unauthorized);
                         }
-                        let (mut control, control_rev) = load_control(state.records.as_ref())?;
-                        control.count = control
-                            .count
-                            .checked_sub(1)
-                            .ok_or(Error::Corruption("DAV lock count underflow".into()))?;
-                        match state.records.apply(&[
-                            revision_mutation(key.clone(), old_rev, None),
-                            control_mutation(&control, control_rev)?,
-                        ]) {
-                            Ok(()) => return Ok(()),
+                        match state.tables.tables().transact_write(&TransactWriteReq {
+                            client_request_token: None,
+                            items: vec![TransactWriteAction::Delete {
+                                table_id: tid,
+                                key: lock_key(&scope_key, &token_id),
+                                condition: Some(rev_condition(old_rev)),
+                            }],
+                        }) {
+                            Ok(_) => return Ok(()),
                             Err(Error::Conflict(_)) => continue,
                             Err(err) => return Err(err),
                         }
@@ -272,17 +238,18 @@ impl DavLockSystem for Locks {
         timeout: Option<Duration>,
     ) -> LsFuture<'_, std::result::Result<DavLock, ()>> {
         let locks = self.clone();
-        let key = locks.key(token);
+        let token_id = locks.token_id(token);
         let path = relative(path);
         let timeout = timeout
             .unwrap_or(Duration::from_secs(600))
             .as_secs()
             .clamp(1, 600);
         Box::pin(async move {
-            let key = key.map_err(|_| ())?;
+            let token_id = token_id.map_err(|_| ())?;
             let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let state = locks.scope.state().clone();
             let owner = locks.scope.auth().owner.clone();
+            let scope_key = locks.scope_key.to_string();
             let held = locks.scope.clone();
             locks
                 .scope
@@ -290,9 +257,10 @@ impl DavLockSystem for Locks {
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
+                    let tid = table_id(&state.tables)?;
                     for _ in 0..MAX_CAS_RETRIES {
                         let Some((mut old, old_rev)) =
-                            load_with_rev::<Record>(state.records.as_ref(), &key)?
+                            load_with_rev(&state.tables, &scope_key, &token_id)?
                         else {
                             return Err(Error::NotFound);
                         };
@@ -300,12 +268,15 @@ impl DavLockSystem for Locks {
                             return Err(Error::Unauthorized);
                         }
                         old.expires = now() + timeout;
-                        match state.records.apply(&[revision_mutation(
-                            key.clone(),
-                            old_rev,
-                            Some(encode(&old)?),
-                        )]) {
-                            Ok(()) => return old.dav(),
+                        match state.tables.tables().transact_write(&TransactWriteReq {
+                            client_request_token: None,
+                            items: vec![TransactWriteAction::Put {
+                                table_id: tid,
+                                item: lock_item(&scope_key, &token_id, &old)?,
+                                condition: Some(rev_condition(old_rev)),
+                            }],
+                        }) {
+                            Ok(_) => return old.dav(),
                             Err(Error::Conflict(_)) => continue,
                             Err(err) => return Err(err),
                         }
@@ -378,7 +349,7 @@ impl DavLockSystem for Locks {
             }
             let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let state = locks.scope.state().clone();
-            let prefix = locks.prefix.clone();
+            let scope_key = locks.scope_key.to_string();
             let held = locks.scope.clone();
             locks
                 .scope
@@ -386,9 +357,10 @@ impl DavLockSystem for Locks {
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
+                    let tid = table_id(&state.tables)?;
                     let mut retries = 0usize;
                     loop {
-                        let scanned = scan_prefix_with_revs(state.records.as_ref(), &prefix)?;
+                        let scanned = scan_scope_with_revs(&state.tables, &scope_key)?;
                         let matching: Vec<_> = scanned
                             .active
                             .into_iter()
@@ -398,18 +370,19 @@ impl DavLockSystem for Locks {
                         if matching.is_empty() {
                             return Ok(());
                         }
-                        let (mut control, control_rev) = load_control(state.records.as_ref())?;
-                        control.count = control
-                            .count
-                            .checked_sub(matching.len() as u64)
-                            .ok_or(Error::Corruption("DAV lock count underflow".into()))?;
-                        let mut changes: Vec<StateMutation> = matching
+                        let actions: Vec<TransactWriteAction> = matching
                             .into_iter()
-                            .map(|(k, _, rev)| revision_mutation(k, rev, None))
+                            .map(|(tok_id, _, rev)| TransactWriteAction::Delete {
+                                table_id: tid,
+                                key: lock_key(&scope_key, &tok_id),
+                                condition: Some(rev_condition(rev)),
+                            })
                             .collect();
-                        changes.push(control_mutation(&control, control_rev)?);
-                        match state.records.apply(&changes) {
-                            Ok(()) => retries = 0,
+                        match state.tables.tables().transact_write(&TransactWriteReq {
+                            client_request_token: None,
+                            items: actions,
+                        }) {
+                            Ok(_) => retries = 0,
                             Err(Error::Conflict(_)) => {
                                 retries += 1;
                                 if retries >= MAX_CAS_RETRIES {

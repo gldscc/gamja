@@ -67,7 +67,7 @@ impl FileKind {
     }
 }
 use bytes::Bytes;
-use contracts::StateStore;
+use contracts::table::PlatformTableClient;
 use http_body_util::BodyExt;
 use model::{Error, Result};
 use std::{
@@ -93,7 +93,7 @@ impl Default for Config {
 }
 struct State {
     files: Arc<dyn Storage>,
-    records: Arc<dyn StateStore>,
+    tables: PlatformTableClient,
     config: Config,
     requests: Arc<Semaphore>,
     workers: Arc<Semaphore>,
@@ -108,7 +108,7 @@ pub struct Gateway(Arc<State>);
 impl Gateway {
     pub fn new(
         files: Arc<dyn Storage>,
-        records: Arc<dyn StateStore>,
+        tables: PlatformTableClient,
         config: Config,
     ) -> Result<Self> {
         if config.max_file_bytes == 0 || config.max_file_bytes > i64::MAX as u64 {
@@ -116,7 +116,7 @@ impl Gateway {
         }
         Ok(Self(Arc::new(State {
             files,
-            records,
+            tables,
             config,
             requests: Arc::new(Semaphore::new(4)),
             workers: Arc::new(Semaphore::new(2)),

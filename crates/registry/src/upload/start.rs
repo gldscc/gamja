@@ -1,14 +1,16 @@
 use super::*;
+
 pub(crate) fn get(
     state: &State,
     repo: &str,
     id: &str,
     owner: &str,
-) -> Result<(Upload, contracts::StateValue)> {
+) -> Result<(Upload, model::ChunkId)> {
     if !wire::valid_id(id) {
         return Err(Error::unknown());
     }
-    let (value, raw) = storage::load::<Upload>(state, &key(id))?.ok_or_else(Error::unknown)?;
+    let (value, rev) =
+        storage::load_upload_kv::<Upload>(state, &key(id))?.ok_or_else(Error::unknown)?;
     if value.repo != repo
         || value.owner != owner
         || value.id != id
@@ -18,12 +20,13 @@ pub(crate) fn get(
     {
         return Err(Error::unknown());
     }
-    Ok((value, raw))
+    Ok((value, rev))
 }
+
 pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
     let _counter = state.lock_counter();
     for _ in 0..8 {
-        let (mut counters, raw) = storage::counters(state)?;
+        let counters = storage::counters(state)?;
         if counters.uploads >= state.config.max_uploads {
             return Err(Error::busy());
         }
@@ -40,21 +43,14 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
             cleanup: 0,
             sha256_state: Some(Sha256Checkpoint::new()),
         };
-        counters.uploads += 1;
-        let changes = [
-            change("control".into(), Some(&raw), Some(encoded(&counters)?)),
-            change(key(&id), None, Some(encoded(&value)?)),
-            storage::mark_repo(repo),
-            change(
-                format!("expiry/{:020}/{id}", value.expires),
-                None,
-                Some(vec![1]),
-            ),
-        ];
-        match state.records.apply(&changes) {
+        match storage::create_upload_tx(state, &key(&id), &value, state.config.max_uploads) {
             Ok(()) => return Ok(value),
-            Err(model::Error::Conflict(_)) => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) if matches!(error.status, 409) => {
+                if storage::counters(state)?.uploads >= state.config.max_uploads {
+                    return Err(Error::busy());
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
     Err(Error::busy())

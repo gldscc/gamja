@@ -3,11 +3,15 @@
 
 use super::{ProcessGuard, base_cfg, free_addrs};
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     containers::{Create, Directory, Kind as ContainerKind},
     files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
     routing::{OwnerEpoch, ShardId},
+    table::{
+        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
+        TableKey, platform_specs::s3_buckets_spec,
+    },
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
 use model::{DatasetId, ObjectCondition};
@@ -15,10 +19,11 @@ use std::{
     collections::BTreeMap,
     fs::{self, TryLockError},
     path::Path,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-use transport::{BlockClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient};
+use transport::{BlockClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, TableClient};
 
 const TOK: &str = "gamja-agent-shared-approval-sigkill-token-32b";
 const WRITER_ID: [u8; 16] = [
@@ -137,9 +142,21 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             b"",
         )
         .unwrap();
-    StateClient::with_config(cc.clone(), "identity")
-        .unwrap()
-        .save("marker", b"v1")
+    let pt1 = PlatformTableClient::from_unified(Arc::new(
+        TableClient::platform_with_config(cc.clone()).unwrap(),
+    ));
+    let tid1 = pt1.ensure_table(&s3_buckets_spec()).unwrap();
+    pt1.tables()
+        .put_item(&PutItemReq {
+            table_id: tid1,
+            item: BTreeMap::from([
+                ("bucket".into(), AttributeValue::S("approval-test".into())),
+                ("record_key".into(), AttributeValue::S("marker".into())),
+                ("val".into(), AttributeValue::B(b"v1".to_vec())),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
         .unwrap();
     let fs1 = FilesClient::with_config(cc.clone(), Some(DatasetId(20))).unwrap();
     let ino = fs1
@@ -185,13 +202,28 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let mut got_o = Vec::new();
     objs2.get_range(&hd, 0, hd.size, &mut got_o).unwrap();
     assert!(hd.size == oinfo.size && got_o == obj_d);
+    let pt2 = PlatformTableClient::from_unified(Arc::new(
+        TableClient::platform_with_config(cc.clone()).unwrap(),
+    ));
+    let tid2 = pt2.ensure_table(&s3_buckets_spec()).unwrap();
+    let got_item = pt2
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: tid2,
+            key: TableKey {
+                pk: KeyScalar::String("approval-test".into()),
+                sk: Some(KeyScalar::String("marker".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
     assert_eq!(
-        StateClient::with_config(cc.clone(), "identity")
-            .unwrap()
-            .load("marker")
-            .unwrap()
-            .as_deref(),
-        Some(&b"v1"[..])
+        got_item.get("val"),
+        Some(&AttributeValue::B(b"v1".to_vec()))
     );
 
     let fs2 = FilesClient::with_config(cc, Some(DatasetId(20))).unwrap();

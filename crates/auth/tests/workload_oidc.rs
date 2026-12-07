@@ -5,17 +5,14 @@ use auth::{
     oidc::JwtAlgorithm,
 };
 use common::{
-    Memory, MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, now_secs, seed_role, sign_ec,
+    MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, mem_tables, now_secs, seed_role, sign_ec,
     sign_eddsa,
 };
 use ed25519_dalek::SigningKey;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{Error, Result};
 use serde_json::json;
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
 
 fn base_cfg() -> Config {
     loopback_cfg("http://127.0.0.1:39111", None)
@@ -50,7 +47,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     let mut p = OidcConfig::new(&k8s_idp.issuer, "sts.gamja.internal");
     p.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     cfg.providers.oidc = Some(p);
-    let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     let probe = auth.test_oidc_discovery(&k8s_idp.issuer).await;
     assert!(probe.ok && probe.authorization_endpoint.is_none() && probe.token_endpoint.is_none());
     let tok = ed_jwt(
@@ -97,7 +94,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         WorkloadOidcConfig::new("k8s-prod", &k8s2.issuer, vec!["sts.gamja.internal".into()]),
         sh_wl,
     ];
-    let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     seed_role(
         &auth,
         "123456789012",
@@ -206,7 +203,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     dis.enabled = false;
     let mut cfg = base_cfg();
     cfg.providers.workload_oidc = vec![wl, dis];
-    let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     assert_eq!(
         auth.verify_identity(&ed_jwt(
             &ov_k,
@@ -325,7 +322,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         w.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
         cfg.providers.workload_oidc.push(w);
     }
-    let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     for i in 0..17usize {
         let aud = if i == 0 {
             "p-aud"

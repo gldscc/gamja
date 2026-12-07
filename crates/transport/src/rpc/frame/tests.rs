@@ -22,7 +22,7 @@ fn gjrpc01_header_and_heads_roundtrip_and_tamper_rejection() {
     let cr = FrameHeader::credit(256).encode();
     assert_eq!(FrameHeader::decode(&cr).unwrap(), FrameHeader::credit(256));
 
-    let base = FrameHeader::new(QosTier::P1, 0, opcode::STATE, 1, 10, 0)
+    let base = FrameHeader::new(QosTier::P1, 0, opcode::OBJECTS, 1, 10, 0)
         .unwrap()
         .encode();
     let bad_frames = [

@@ -270,8 +270,8 @@ impl Server {
             )
             .map_err(io::Error::other)?
         } else {
-            let state = State::load_store(
-                config.state_store.clone(),
+            let state = State::load_tables(
+                config.tables.clone(),
                 filesystem.export_id(),
                 config.max_clients,
                 config.max_states,
@@ -410,7 +410,7 @@ impl RunningServer {
                 .map_err(io::Error::other)
         })
     }
-    pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<contracts::StateValue> {
+    pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<bytes::Bytes> {
         let state = self.shared.state.lock();
         state.export_snapshot(token).map_err(io::Error::other)
     }
@@ -453,7 +453,7 @@ impl Drop for RunningServer {
 }
 
 fn persistence(config: &Config, export: [u8; 16]) -> crate::state::persistence::Persistence {
-    crate::state::persistence::Persistence::native(config.state_store.clone(), export)
+    crate::state::persistence::Persistence::native(config.tables.clone(), export)
 }
 
 #[cfg(test)]

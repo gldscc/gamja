@@ -4,14 +4,13 @@ use auth::{
     Authority, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
     parse_saml_idp_metadata_xml,
 };
-use common::{Memory, loopback_cfg, secret};
+use common::{loopback_cfg, mem_tables, secret};
 use model::Result;
-use std::sync::Arc;
 
 #[tokio::test]
 async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result<()> {
     let authority = Authority::new(
-        Arc::new(Memory::default()),
+        mem_tables(),
         loopback_cfg("http://127.0.0.1:39000", Some("reload-test-pass-123")),
     )
     .await?;

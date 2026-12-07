@@ -390,7 +390,7 @@ impl ConsoleShieldService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::test_tables};
     use http::StatusCode;
     use model::Error;
 
@@ -398,7 +398,7 @@ mod tests {
     async fn in_memory_shield_backend_lifecycle_and_quarantine_mirror() -> Result<()> {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
         cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+        let authority = Authority::new(test_tables(), cfg).await?;
         let svc = ConsoleShieldService::with_backend(
             Arc::clone(&authority),
             Arc::new(InMemoryShieldBackend::default()),
@@ -438,7 +438,7 @@ mod tests {
     async fn shield_without_controller_fails_closed_with_503() -> Result<()> {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
         cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+        let authority = Authority::new(test_tables(), cfg).await?;
         let svc = ConsoleShieldService::new(Arc::clone(&authority), None);
         let is_503 = |e: Error| {
             ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
@@ -518,7 +518,7 @@ mod tests {
     async fn quarantine_preserves_existing_principals_when_status_refresh_fails() -> Result<()> {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
         cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+        let authority = Authority::new(test_tables(), cfg).await?;
 
         for (principal, inc) in [("alice", "inc-a"), ("bob", "inc-b")] {
             authority.quarantine_principal(QuarantinedPrincipal {

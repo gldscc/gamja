@@ -1,7 +1,7 @@
 use super::common::{TestCerts, http_req, id16, mtls_addr};
 use bytes::Bytes;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StateStore,
+    ObjectService,
     admission::Credits,
     agent::*,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -10,6 +10,15 @@ use contracts::{
     files::*,
     replication::*,
     routing::{OwnerEpoch, ShardId},
+    table::{
+        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+        BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
+        Item, KeyAttribute, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
+        PartitionRange, PlatformService, PrepareTransactReq, PrepareTransactResp,
+        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
+        ScanResp, TableId, TableMetricsSnapshot, TableName, TableOwnership, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteMountRouter;
@@ -26,7 +35,7 @@ use std::{
 use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, AuthMode, BlockAdminPeer,
     BlockServices, CatalogServices, ClientConfig, FilesClient, FilesServices, MetricsSnapshot,
-    MultiplexServices, ObjectClient, ObjectServices, ServerConfig, StateClient, StateServices,
+    MultiplexServices, ObjectClient, ObjectServices, ServerConfig, TableClient, TableServices,
     start_metrics_server, start_multiplex,
 };
 
@@ -350,7 +359,6 @@ impl MtlsAgentFixture {
         let bo = Arc::new(pool.block_owner(sid));
         bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
 
-        let sp = pool.clone();
         let cat = Arc::new(MockCatalog::new(vec![
             share("shared", 10, 1, false),
             share("roshare", 11, 2, true),
@@ -373,9 +381,6 @@ impl MtlsAgentFixture {
                         "tenant:web-multipart-parts",
                         pool.tenant_protocol_objects("web-multipart-parts")?,
                     ),
-            )
-            .with_state(
-                StateServices::new().with_resolver(Arc::new(move |ns| sp.protocol_records(ns))),
             )
             .with_files(
                 FilesServices::new()
@@ -589,55 +594,6 @@ fn mtls_objects_cloning_and_scope_spiffe_rbac() -> Result<()> {
 }
 
 #[test]
-fn mtls_state_namespaces_large_values_cas_and_console_readonly_registry() -> Result<()> {
-    let fx = MtlsAgentFixture::start()?;
-    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
-    let gw_nfs = fx.pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
-    let gw_reg = fx.pki.issue(PeerRole::GatewayRegistry, "gw-reg-1")?;
-    let console = fx.pki.issue(PeerRole::Console, "console-1")?;
-    let a = fx.addr();
-
-    let s3s = gw_s3.state(a, "s3-state")?;
-    let big = vec![0xABu8; 96 * 1024];
-    s3s.save("big", &big)?;
-    assert_eq!(s3s.load("big")?.as_deref(), Some(big.as_slice()));
-    s3s.apply(&[StateMutation {
-        key: "cas-a".into(),
-        condition: StateCondition::Missing,
-        value: Some(b"a".into()),
-    }])?;
-    assert!(matches!(
-        s3s.apply(&[StateMutation {
-            key: "cas-a".into(),
-            condition: StateCondition::Missing,
-            value: Some(b"d".into())
-        }]),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(
-        s3s.read_inline_batch(&["cas-a", "missing"])?[0].as_deref(),
-        Some(&b"a"[..])
-    );
-    assert!(matches!(
-        gw_s3.state(a, "registry")?.load("x"),
-        Err(Error::Unauthorized)
-    ));
-    gw_reg.state(a, "registry")?.save("r/t", b"d1")?;
-    let cro = console.state(a, "registry")?;
-    assert!(
-        cro.load("r/t")?.as_deref() == Some(&b"d1"[..])
-            && matches!(cro.save("r/t", b"x"), Err(Error::Unauthorized))
-    );
-    gw_nfs.state(a, "nfs-10")?.save("c/1", b"ok")?;
-    assert!(matches!(
-        gw_nfs.state(a, "identity")?.load("u"),
-        Err(Error::Unauthorized)
-    ));
-    fx.shutdown()?;
-    Ok(())
-}
-
-#[test]
 fn mtls_files_streaming_replace_rbac_remote_mount_router_and_durable_reopen() -> Result<()> {
     let fx = MtlsAgentFixture::start()?;
     let gw_dav = fx.pki.issue(PeerRole::GatewayWebdav, "gw-dav-1")?;
@@ -842,9 +798,107 @@ fn mtls_live_tls_reload_dual_auth_endpoint_replacement_and_invalid_server_config
     Ok(())
 }
 
+#[derive(Default)]
+struct LoopbackTable {
+    calls: AtomicUsize,
+}
+
+impl TablePort for LoopbackTable {
+    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(PutItemResp { attributes: None })
+    }
+    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+        Err(Error::InvalidArgument("unused".into()))
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        Ok(TableMetricsSnapshot {
+            table_id,
+            ..Default::default()
+        })
+    }
+}
+
+impl LoopbackTable {
+    fn schema(&self) -> TableSchema {
+        TableSchema {
+            id: TableId(1),
+            name: "_gamja.s3.buckets".into(),
+            ownership: TableOwnership::PlatformManaged {
+                service: PlatformService::S3,
+            },
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: vec![],
+            gsis: vec![],
+            vector_indexes: vec![],
+            sparse_indexes: vec![],
+            payload_indexes: vec![],
+            multi_vector_indexes: vec![],
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1,
+        }
+    }
+}
+
+impl PartitionDirectoryPort for LoopbackTable {
+    fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
+        (tid == TableId(1))
+            .then(|| self.schema())
+            .ok_or(Error::NotFound)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        (name.as_str() == "_gamja.s3.buckets")
+            .then(|| self.schema())
+            .ok_or(Error::NotFound)
+    }
+    fn get_directory(&self, _: TableId) -> Result<PartitionDirectorySnapshot> {
+        Err(Error::NotFound)
+    }
+    fn route_key(&self, _: TableId, _: &[u8]) -> Result<PartitionRange> {
+        Err(Error::NotFound)
+    }
+}
+
 struct LoopbackServerFixture {
     _work: tempfile::TempDir,
-    ss: Arc<dyn StateStore>,
+    tbl: Arc<LoopbackTable>,
     admin: Arc<MockAdmin>,
     denials: Arc<AtomicUsize>,
     credits: Arc<Credits>,
@@ -859,9 +913,9 @@ impl LoopbackServerFixture {
             128 << 20,
             volume::Limits::default(),
         )?);
-        let (fp, ss, uo, admin) = (
+        let (fp, tbl, uo, admin) = (
             sp.files_port(DatasetId(12), true)?,
-            sp.protocol_records("s3-state")?,
+            Arc::new(LoopbackTable::default()),
             sp.user_objects(),
             Arc::new(MockAdmin::new()),
         );
@@ -884,13 +938,13 @@ impl LoopbackServerFixture {
             cfg,
             MultiplexServices::default()
                 .with_objects(ObjectServices::single(uo, NonZeroU64::new(1).unwrap()))
-                .with_state(StateServices::new().with_namespace("s3-state", ss.clone()))
+                .with_table(TableServices::new(tbl.clone()).with_directory(tbl.clone()))
                 .with_files(FilesServices::single(fp))
                 .with_agent_admin(admin.clone()),
         )?;
         Ok(Self {
             _work: work,
-            ss,
+            tbl,
             admin,
             denials,
             credits,
@@ -903,15 +957,24 @@ impl LoopbackServerFixture {
 fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> {
     let fx = LoopbackServerFixture::start()?;
     let addr = fx.server.address();
-    let (sc, fc, oc) = (
-        StateClient::with_config(ClientConfig::new(addr, BEARER), "s3-state")?,
+    let (tc, fc, oc) = (
+        TableClient::platform_with_config(ClientConfig::new(addr, BEARER))?,
         FilesClient::with_config(ClientConfig::new(addr, BEARER), None)?,
         ObjectClient::with_config(ClientConfig::new(addr, BEARER), 1)?,
     );
+    let mut big_item = Item::new();
+    big_item.insert("pk".into(), AttributeValue::S("over".into()));
+    big_item.insert("v".into(), AttributeValue::B(vec![0x11; 600 * 1024]));
     assert!(
-        sc.save("over", &vec![0x11; 600 * 1024]).is_err()
+        tc.put_item(&PutItemReq {
+            table_id: TableId(1),
+            item: big_item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .is_err()
             && fx.denials.load(Ordering::SeqCst) >= 1
-            && fx.ss.load("over")?.is_none()
+            && fx.tbl.calls.load(Ordering::SeqCst) == 0
     );
     let root = fc.export_info().unwrap().root;
     let sdata = vec![0x42u8; 768 * 1024];
@@ -932,7 +995,22 @@ fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> 
             == sdata.len() as u64
             && sout == sdata
     );
-    sc.save("ok", b"small")?;
+    let mut small_item = Item::new();
+    small_item.insert("pk".into(), AttributeValue::S("ok".into()));
+    small_item.insert("v".into(), AttributeValue::B(b"small".to_vec()));
+    tc.put_item(&PutItemReq {
+        table_id: TableId(1),
+        item: small_item,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(fx.tbl.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        AgentClient::with_config(ClientConfig::new(addr, BEARER))?
+            .status()?
+            .node_id,
+        "agent-1"
+    );
     oc.put_object_bytes(
         DatasetId(12),
         "obj",
@@ -941,10 +1019,12 @@ fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> 
         &[],
     )?;
     let cs = fx.credits.stats();
+    let ctrl_acc = cs.classes[Class::Control as usize].accepted;
+    let nfs_acc = cs.classes[Class::Nfs as usize].accepted;
+    let s3_acc = cs.classes[Class::S3 as usize].accepted;
     assert!(
-        cs.classes[Class::Control as usize].accepted >= 2
-            && cs.classes[Class::Nfs as usize].accepted >= 1
-            && cs.classes[Class::S3 as usize].accepted >= 1
+        ctrl_acc >= 2 && nfs_acc >= 1 && s3_acc >= 1,
+        "unexpected qos stats: ctrl={ctrl_acc} nfs={nfs_acc} s3={s3_acc}"
     );
     fx.server.shutdown()
 }

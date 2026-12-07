@@ -406,8 +406,6 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     ),
     spec(peer::BLOCK_ADMIN, "rpc", false, &[]),
     spec(peer::OBJECT_SCOPE, "object-scope", false, &[]),
-    spec(peer::STATE_READ, "state", true, &[]),
-    spec(peer::STATE_WRITE, "state", false, &[]),
     spec(peer::CATALOG_CREATE, "catalog", false, &[]),
     spec(peer::CATALOG_DELETE, "catalog", false, &[]),
     spec(peer::COMPACT_VECTORS, "table", false, &[]),

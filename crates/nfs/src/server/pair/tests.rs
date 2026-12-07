@@ -18,7 +18,7 @@ use std::{
 #[allow(dead_code)]
 #[path = "../../../tests/integration/support/mod.rs"]
 pub(crate) mod support;
-use support::{MemoryFs, MemoryStateStore};
+use support::{MemoryFs, MemoryTableStore};
 
 const IO_BYTES: usize = 4096;
 pub(in crate::server) struct Fixture {
@@ -43,7 +43,7 @@ impl Fixture {
                 None,
             )
             .unwrap();
-        let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
+        let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
         (cfg.max_io_bytes, cfg.max_record_bytes) = (bytes as u32, bytes + 4096);
         let server = Server::bind("127.0.0.1:0", fs.clone(), cfg).unwrap();
         let handle = operations::handle((inode, 1), &server.shared.state.lock(), fs.export_id());

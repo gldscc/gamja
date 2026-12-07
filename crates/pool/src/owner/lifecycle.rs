@@ -258,7 +258,6 @@ impl Pool {
             protocol_service,
             files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             files_approval: CachePadded::new(ArcSwapOption::empty()),
-            records: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             explicit_approval_dir,
         }
     }

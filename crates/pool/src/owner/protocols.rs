@@ -5,7 +5,7 @@ use metadata::MetadataStore;
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
-use super::{Files, FilesApprovalFactory, Objects, Pool, dataset_shard, scope_shard};
+use super::{Files, FilesApprovalFactory, Objects, Pool, dataset_shard};
 
 impl Pool {
     pub fn objects(&self) -> Arc<Objects> {
@@ -57,27 +57,6 @@ impl Pool {
             Arc::clone(&self.protocol_service),
             scope,
         )?))
-    }
-
-    pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn contracts::StateStore>> {
-        let shard = scope_shard(scope);
-        if let Some(records) = self.records.get_cached(shard, scope) {
-            return Ok(records);
-        }
-        let records = self.records.get_or_insert_with(
-            shard,
-            scope,
-            str::to_owned,
-            "protocol scope limit reached",
-            || {
-                Ok(Arc::new(crate::protocol::Records::new(
-                    Arc::clone(&self.store),
-                    self.protocol_objects(&format!("records-{scope}"))?,
-                    scope,
-                )?))
-            },
-        )?;
-        Ok(records)
     }
 
     pub fn projection_store(&self) -> crate::projection::ProjectionStore {

@@ -236,7 +236,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let idp = MockIdp::start().await;
         // Phase 1: file & object streaming CRUD + RBAC isolation + read-only guard.
         let tree = Arc::new(Tree::new(&["dataset-7", "data", "private"]));
-        let auth = Authority::new(Arc::new(Memory::default()), files_cfg(&idp, tree.clone())).await.unwrap();
+        let auth = Authority::new(mem_tables(), files_cfg(&idp, tree.clone())).await.unwrap();
         seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
@@ -283,7 +283,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let mut gt = Tree::new(&["dataset-7"]);
         gt.gate = Some(gate.clone());
         let gated = Arc::new(gt);
-        let auth = Authority::new(Arc::new(Memory::default()), files_cfg(&idp, gated.clone())).await.unwrap();
+        let auth = Authority::new(mem_tables(), files_cfg(&idp, gated.clone())).await.unwrap();
         seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
@@ -311,7 +311,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let mut cfg = files_cfg(&idp, gated.clone());
         let obs = charged.clone();
         cfg.ports.memory_reserve = Some(Arc::new(move |n| { obs.fetch_add(n, Ordering::SeqCst); Ok(Box::new(Lease(obs.clone(), n))) }));
-        let auth = Authority::new(Arc::new(Memory::default()), cfg).await.unwrap();
+        let auth = Authority::new(mem_tables(), cfg).await.unwrap();
         seed_files_role(&auth, &idp.issuer);
         let sess = oidc_session(&idp, &auth).await;
         let srv = auth.clone().serve_with_shutdown_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100)).await.unwrap();

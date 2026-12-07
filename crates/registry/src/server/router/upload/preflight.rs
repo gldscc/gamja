@@ -82,7 +82,7 @@ impl Plan {
     ) -> Result<(u64, u64, u64, Option<crate::upload::Sha256Checkpoint>)> {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
         let limit = self.check_value(state, &value, self.length)?;
-        let (counters, _) = storage::counters(state)?;
+        let counters = storage::counters(state)?;
         let durable_bytes = state.durable_spool_bytes(counters.bytes);
         let occupied = durable_bytes.saturating_add(state.inflight_bytes());
         if self.length.is_some_and(|length| {

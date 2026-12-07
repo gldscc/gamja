@@ -2,7 +2,7 @@
 
 use crate::server::{BlockAdminPeer, ControllerHandler, TableServices};
 use contracts::{
-    BlobPort, NamespacePort, ObjectService, StateStore,
+    BlobPort, NamespacePort, ObjectService,
     agent::AgentAdmin,
     block::BlockOwner,
     containers::{Directory, UploadActivity},
@@ -13,7 +13,6 @@ use model::{DatasetId, Error, Result};
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 pub type ObjectScopeResolver = dyn Fn(&str) -> Result<Arc<dyn ObjectService>> + Send + Sync;
-pub type StateNamespaceResolver = dyn Fn(&str) -> Result<Arc<dyn StateStore>> + Send + Sync;
 pub type FilesDatasetResolver = dyn Fn(DatasetId) -> Result<Arc<dyn FilesPort>> + Send + Sync;
 pub type FilesAdmissionHook = dyn Fn(DatasetId) -> Result<Box<dyn Send + Sync>> + Send + Sync;
 
@@ -68,39 +67,6 @@ impl ObjectServices {
             return Ok(default.clone());
         }
         Err(Error::InvalidArgument("unknown object scope".into()))
-    }
-}
-
-/// Namespaced state stores served under `/v1/state`.
-#[derive(Clone, Default)]
-pub struct StateServices {
-    pub namespaces: BTreeMap<String, Arc<dyn StateStore>>,
-    pub resolver: Option<Arc<StateNamespaceResolver>>,
-}
-
-impl StateServices {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_namespace(mut self, ns: impl Into<String>, store: Arc<dyn StateStore>) -> Self {
-        self.namespaces.insert(ns.into(), store);
-        self
-    }
-
-    pub fn with_resolver(mut self, resolver: Arc<StateNamespaceResolver>) -> Self {
-        self.resolver = Some(resolver);
-        self
-    }
-
-    pub(in crate::server) fn resolve(&self, namespace: &str) -> Result<Arc<dyn StateStore>> {
-        if let Some(store) = self.namespaces.get(namespace) {
-            return Ok(store.clone());
-        }
-        if let Some(resolver) = &self.resolver {
-            return resolver(namespace);
-        }
-        Err(Error::NotFound)
     }
 }
 
@@ -204,7 +170,6 @@ pub struct BlockServices {
 #[derive(Clone, Default)]
 pub struct DataPlaneServices {
     pub objects: Option<ObjectServices>,
-    pub state: Option<StateServices>,
     pub files: Option<FilesServices>,
     pub catalog: Option<CatalogServices>,
     pub block: Option<BlockServices>,
@@ -216,7 +181,6 @@ pub struct DataPlaneServices {
 impl DataPlaneServices {
     pub fn is_empty(&self) -> bool {
         self.objects.is_none()
-            && self.state.is_none()
             && self.files.is_none()
             && self.catalog.is_none()
             && self.block.is_none()
@@ -227,11 +191,6 @@ impl DataPlaneServices {
 
     pub fn with_objects(mut self, objects: ObjectServices) -> Self {
         self.objects = Some(objects);
-        self
-    }
-
-    pub fn with_state(mut self, state: StateServices) -> Self {
-        self.state = Some(state);
         self
     }
 
@@ -267,7 +226,6 @@ impl DataPlaneServices {
 
     pub(in crate::server) fn wants_keep_alive(&self) -> bool {
         self.objects.is_some()
-            || self.state.is_some()
             || self.files.is_some()
             || self.catalog.is_some()
             || self.block.is_some()

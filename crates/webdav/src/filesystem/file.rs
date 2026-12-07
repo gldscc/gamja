@@ -439,35 +439,13 @@ mod tests {
     use auth::user::storage::{
         Collection, CollectionStorage, Directory, MoveOutcome, Reader, Share,
     };
-    use contracts::{StateMutation, StatePage};
+    use contracts::{table::PlatformTableClient, test_support::MemTable};
     use std::{
         collections::HashSet,
         io::Write,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread::ThreadId,
     };
-
-    struct EmptyRecords;
-    impl StateStore for EmptyRecords {
-        fn load(&self, _: &str) -> Result<Option<Bytes>> {
-            Ok(None)
-        }
-        fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-        fn apply(&self, _: &[StateMutation]) -> Result<()> {
-            Ok(())
-        }
-        fn save(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn remove(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-    }
 
     struct TrackingReader {
         data: Vec<u8>,
@@ -640,9 +618,8 @@ mod tests {
     }
 
     fn test_state(storage: Arc<MockStorage>) -> Arc<crate::State> {
-        Gateway::new(storage, Arc::new(EmptyRecords), Config::default())
-            .unwrap()
-            .0
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        Gateway::new(storage, tables, Config::default()).unwrap().0
     }
 
     #[test]

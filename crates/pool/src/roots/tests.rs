@@ -56,27 +56,6 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
         )
         .unwrap();
 
-    let records = pool.protocol_records("snapshots").unwrap();
-    let system_bytes = vec![7; 80_000];
-    records.save("nfs", &system_bytes).unwrap();
-    let backing = pool.protocol_objects("records-snapshots").unwrap();
-    let state_obj = backing
-        .list_objects(crate::SYSTEM_DATASET, "records/", None, 128)
-        .unwrap()
-        .objects
-        .pop()
-        .unwrap();
-    let ObjectReference::Blob(state_receipt) = state_obj.reference else {
-        panic!()
-    };
-    backing
-        .delete_object(
-            crate::SYSTEM_DATASET,
-            &state_obj.key,
-            ObjectCondition::Version(state_obj.version),
-        )
-        .unwrap();
-
     let fs = pool.filesystem(DatasetId(2), true).unwrap();
     let body = vec![b'b'; 180_000];
     let (attrs, base_hash) = fs
@@ -163,18 +142,12 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
         }
     }
 
-    assert_eq!(records.load("nfs").unwrap().unwrap(), system_bytes);
     let source = pool.raw_store().snapshot().unwrap();
     assert!(pool.drain(Duration::from_millis(1)).is_err());
     let roots = collect(&source);
     assert!(
         roots.iter().any(|r| r.reason == RootReason::Live
             && r.receipt.content_hash == current.content_hash.unwrap())
-    );
-    assert!(
-        roots
-            .iter()
-            .any(|r| r.reason == RootReason::Live && r.receipt == state_receipt)
     );
     assert_eq!(
         roots

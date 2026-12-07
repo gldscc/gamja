@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
-//! Generic optimistic compare-and-swap retry combinators for auth `StateStore` mutations.
+//! Generic optimistic compare-and-swap retry combinators for auth [`AuthTable`] mutations.
 
-use crate::Authority;
-use contracts::{StateMutation, StateStore};
+use crate::{
+    Authority,
+    table_store::{AuthRecordMutation, AuthTable},
+};
 use model::{Error, Result};
 use std::future::Future;
 
-/// Bounded retry limit for optimistic `StateStore` CAS mutations.
+/// Bounded retry limit for optimistic [`AuthTable`] CAS mutations.
 pub(crate) const DEFAULT_CAS_RETRIES: usize = 8;
 
 /// Outcome of one optimistic CAS preparation step.
 pub(crate) enum CasStep<T> {
-    /// Apply conditional state mutations and return `output` on commit.
+    /// Apply conditional record mutations and return `output` on commit.
     Apply {
-        changes: Vec<StateMutation>,
+        changes: Vec<AuthRecordMutation>,
         output: T,
     },
     /// No mutation is needed; finish immediately with `output`.
@@ -22,7 +24,7 @@ pub(crate) enum CasStep<T> {
 
 /// Retry a synchronous optimistic CAS mutation against `store` until commit or contention limit.
 pub(crate) fn cas_mutate<T, F>(
-    store: &dyn StateStore,
+    store: &AuthTable,
     max_retries: usize,
     exhausted_context: &'static str,
     mut build: F,

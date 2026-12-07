@@ -25,8 +25,19 @@ use std::{
 
 use bytes::Bytes;
 use contracts::{
-    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
-    StateValue,
+    ObjectPublication, ObjectService,
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, ConditionExpr, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition, KeyScalar,
+        MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
+        TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+    },
+    test_support::MemTable,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full};
@@ -220,68 +231,193 @@ impl ObjectPublication for MemoryStore {
     }
 }
 
-#[derive(Default)]
-struct MemoryStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
+fn mem_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
+}
 
-impl StateStore for MemoryStateStore {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(key).cloned().map(Bytes::from))
-    }
+struct PoolTables {
+    inner: MemTable,
+    objects: Arc<dyn ObjectService>,
+    flush_lock: Mutex<()>,
+}
 
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let map = self.0.lock().unwrap();
-        let mut keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let more = keys.len() > limit;
-        keys.truncate(limit);
-        let next_cursor = more.then(|| keys.last().cloned()).flatten();
-        Ok(StatePage { keys, next_cursor })
-    }
-
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.0.lock().unwrap();
-        for c in changes {
-            match &c.condition {
-                StateCondition::Any => {}
-                StateCondition::Missing if map.contains_key(&c.key) => {
-                    return Err(Error::Conflict("exists".into()));
+impl PoolTables {
+    fn open(p: &pool::Pool) -> Arc<Self> {
+        let objects = p.tenant_protocol_objects("s3-test-tables").unwrap();
+        let inner = MemTable::new();
+        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: specs.to_vec(),
+            })
+            .unwrap();
+        let page = objects
+            .list_objects(DatasetId(1), "snapshot.json", None, 1)
+            .unwrap();
+        if let Some(info) = page.objects.into_iter().find(|o| o.key == "snapshot.json") {
+            let mut raw = Vec::new();
+            objects.get_range(&info, 0, info.size, &mut raw).unwrap();
+            let dump: Vec<(String, Vec<contracts::table::Item>)> =
+                serde_json::from_slice(&raw).unwrap();
+            for (name, items) in dump {
+                let tid = inner
+                    .get_table_schema_by_name(&TableName::parse(&name).unwrap())
+                    .unwrap()
+                    .id;
+                for item in items {
+                    inner
+                        .put_item(&PutItemReq {
+                            table_id: tid,
+                            item,
+                            condition: None,
+                            return_values: ReturnValues::None,
+                        })
+                        .unwrap();
                 }
-                StateCondition::Missing => {}
-                StateCondition::Revision(rev)
-                    if map.get(&c.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("revision".into()));
-                }
-                StateCondition::Revision(_) => {}
             }
         }
-        for c in changes {
-            match &c.value {
-                Some(v) => _ = map.insert(c.key.clone(), v.clone()),
-                None => _ = map.remove(&c.key),
+        Arc::new(Self {
+            inner,
+            objects,
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    fn flush(&self) {
+        let mut dump = Vec::new();
+        for spec in [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()] {
+            let Ok(schema) = self
+                .inner
+                .get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
+            else {
+                continue;
+            };
+            let mut items = Vec::new();
+            let mut start = None;
+            loop {
+                let page = self
+                    .inner
+                    .scan(&ScanReq {
+                        table_id: schema.id,
+                        index_name: None,
+                        filter: None,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                        consistent_read: true,
+                        segment: 0,
+                        total_segments: 1,
+                        limit: MAX_QUERY_LIMIT,
+                        exclusive_start_key: start,
+                    })
+                    .unwrap();
+                items.extend(page.items);
+                if page.last_evaluated_key.is_none() {
+                    break;
+                }
+                start = page.last_evaluated_key;
             }
+            dump.push((spec.name, items));
         }
-        Ok(())
+        let bytes = serde_json::to_vec(&dump).unwrap();
+        self.objects
+            .put_object_bytes(
+                DatasetId(1),
+                "snapshot.json",
+                &bytes,
+                ObjectCondition::Any,
+                &[],
+            )
+            .unwrap();
+    }
+}
+
+impl TablePort for PoolTables {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let _g = self.flush_lock.lock().unwrap();
+        let res = self.inner.put_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.inner.get_item(req)
+    }
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        let _g = self.flush_lock.lock().unwrap();
+        let res = self.inner.update_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        let _g = self.flush_lock.lock().unwrap();
+        let res = self.inner.delete_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        let _g = self.flush_lock.lock().unwrap();
+        let res = self.inner.batch_write(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let _g = self.flush_lock.lock().unwrap();
+        let res = self.inner.transact_write(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for PoolTables {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for PoolTables {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
     }
 }
 
 fn memory_persistent_state() -> PersistentState {
     PersistentState {
-        records: Arc::new(MemoryStateStore::default()),
+        tables: mem_tables(),
         parts: Arc::new(MemoryStore::default()),
     }
 }
@@ -444,46 +580,99 @@ async fn wait_for(dur: Duration, mut pred: impl FnMut() -> bool) {
     }
 }
 
-struct FailRecordBatch {
-    inner: Arc<dyn StateStore>,
-    prefix: &'static str,
+struct FailTable {
+    inner: Arc<PoolTables>,
+    target_table: TableName,
     phase: Option<&'static str>,
     armed: AtomicBool,
 }
 
-impl StateStore for FailRecordBatch {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        self.inner.load(k)
+impl TablePort for FailTable {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.inner.put_item(req)
     }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        self.inner.save(k, b)
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.inner.get_item(req)
     }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.inner.remove(k)
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.inner.update_item(req)
     }
-    fn list(&self, p: &str, a: Option<&str>, l: usize) -> Result<StatePage> {
-        self.inner.list(p, a, l)
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.inner.delete_item(req)
     }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let hit = changes.iter().any(|c| {
-            c.key.starts_with(self.prefix)
-                && c.value.as_ref().is_some_and(|b| {
-                    self.phase.is_none_or(|ph| {
-                        serde_json::from_slice::<serde_json::Value>(b)
-                            .is_ok_and(|v| v["phase"] == ph)
-                    })
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let target_id = self.inner.get_table_schema_by_name(&self.target_table)?.id;
+        let hit = req.items.iter().any(|a| match a {
+            TransactWriteAction::Put { table_id, item, .. } if *table_id == target_id => {
+                self.phase.is_none_or(|ph| match item.get("val") {
+                    Some(AttributeValue::B(b)) => serde_json::from_slice::<serde_json::Value>(b)
+                        .is_ok_and(|v| v["phase"] == ph),
+                    _ => false,
                 })
+            }
+            _ => false,
         });
         if hit && self.armed.swap(false, Ordering::AcqRel) {
             return Err(Error::Io(std::io::Error::other("injected state failure")));
         }
-        self.inner.apply(changes)
+        self.inner.transact_write(req)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for FailTable {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for FailTable {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
     }
 }
 
 fn native_state(pool: &pool::Pool) -> PersistentState {
     PersistentState {
-        records: pool.protocol_records("s3-state").unwrap(),
+        tables: PlatformTableClient::from_unified(PoolTables::open(pool)),
         parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
     }
 }
@@ -659,15 +848,17 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let (img, tr) = (dir.path().join("pool.img"), dir.path().join("transient"));
     let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
-    let recs: Arc<dyn StateStore> = Arc::new(FailRecordBatch {
-        inner: pool.protocol_records("s3-state").unwrap(),
-        prefix: "p/",
+    let pool_tbls = PoolTables::open(&pool);
+    let recs = PlatformTableClient::from_unified(pool_tbls.clone());
+    let fail_tables = PlatformTableClient::from_unified(Arc::new(FailTable {
+        inner: pool_tbls,
+        target_table: TableName::parse("_gamja.s3.parts").unwrap(),
         phase: None,
         armed: AtomicBool::new(true),
-    });
+    }));
     let parts = pool.tenant_protocol_objects("s3-parts").unwrap();
     let st = PersistentState {
-        records: recs.clone(),
+        tables: fail_tables,
         parts,
     };
     let srv = Running::start_cfg(pool.user_objects(), &tr, |c| {
@@ -680,22 +871,65 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let rid = srv.init_mpu("retry", &[]).await;
     let body = b"retry payload";
     assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 500);
-    assert_eq!(recs.list("q/", None, 128).unwrap().keys.len(), 1);
+    let buckets_tid = recs.ensure_table(&s3_buckets_spec()).unwrap();
+    let intent_cnt = recs
+        .tables()
+        .query(&QueryReq {
+            table_id: buckets_tid,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "bucket = :b".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":b".to_owned(),
+                    AttributeValue::S("__intent__".to_owned()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: true,
+            limit: 128,
+            exclusive_start_key: None,
+        })
+        .unwrap()
+        .items
+        .len();
+    assert_eq!(intent_cnt, 1);
     assert_eq!(srv.part("retry", &rid, 1, body, &[]).await.status, 200);
-    let ctl = |r: &dyn StateStore| {
-        let raw = r.load("control").unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        (v["bytes"].as_u64(), v["slots"].as_u64())
+    let ctl = |t: &PlatformTableClient| {
+        let item = t
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: buckets_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("__quota__".to_owned()),
+                    sk: Some(KeyScalar::String("counters".to_owned())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item;
+        let read_n = |attr: &str| {
+            item.as_ref().and_then(|it| match it.get(attr) {
+                Some(AttributeValue::N(n)) => n.parse::<u64>().ok(),
+                _ => None,
+            })
+        };
+        (read_n("bytes"), read_n("slots"))
     };
     assert_eq!(
-        ctl(recs.as_ref()),
+        ctl(&recs),
         (Some(64 * 1024 + 4096 + body.len() as u64), Some(1))
     );
     assert_eq!(
         srv.del(&format!("/test-bucket/retry?uploadId={rid}")).await,
         204
     );
-    assert_eq!(ctl(recs.as_ref()), (Some(0), Some(0)));
+    assert_eq!(ctl(&recs), (Some(0), Some(0)));
 
     // 2. Ordered paged upload listing via raw index.
     let mut ids = Vec::new();
@@ -766,38 +1000,133 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     std::fs::remove_dir_all(&tr).unwrap();
 
     let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
-    let recs = pool.protocol_records("s3-state").unwrap();
     let srv = Running::start_native(&pool, &tr).await;
+    let recs = srv
+        .gateway
+        .config()
+        .multipart
+        .persistent_state
+        .tables
+        .clone();
+    let buckets_tid = recs.ensure_table(&s3_buckets_spec()).unwrap();
+    let uploads_tid = recs.ensure_table(&s3_uploads_spec()).unwrap();
+    let ctl = |t: &PlatformTableClient| {
+        let item = t
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: buckets_tid,
+                key: TableKey {
+                    pk: KeyScalar::String("__quota__".to_owned()),
+                    sk: Some(KeyScalar::String("counters".to_owned())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item;
+        let read_n = |attr: &str| {
+            item.as_ref().and_then(|it| match it.get(attr) {
+                Some(AttributeValue::N(n)) => n.parse::<u64>().ok(),
+                _ => None,
+            })
+        };
+        (read_n("bytes"), read_n("slots"))
+    };
     let rep = srv.done_mpu("raw-multi", &id, &xml, &ck_h).await;
     assert!(rep.status == 200 && rep.tag("ETag") == done.tag("ETag"));
 
-    let key = format!("u/{id}");
-    let old = recs.load(&key).unwrap().unwrap();
-    let mut up: serde_json::Value = serde_json::from_slice(&old).unwrap();
+    let mut uitem = recs
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: uploads_tid,
+            key: TableKey {
+                pk: KeyScalar::String(id.clone()),
+                sk: None,
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let old_val = match uitem.get("val").unwrap() {
+        AttributeValue::B(b) => b.clone(),
+        _ => unreachable!(),
+    };
+    let old_rev = match uitem.get("rev").unwrap() {
+        AttributeValue::B(b) => b.clone(),
+        _ => unreachable!(),
+    };
+    let mut up: serde_json::Value = serde_json::from_slice(&old_val).unwrap();
     let touched = up["session"]["touched"].as_u64().unwrap();
     up["session"]["touched"] = 0.into();
-    let m = [
-        StateMutation {
-            key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&old)),
-            value: Some(serde_json::to_vec(&up).unwrap()),
-        },
-        StateMutation {
-            key: format!("t/{touched:020}/{id}"),
-            condition: StateCondition::Any,
-            value: None,
-        },
-        StateMutation {
-            key: format!("t/{:020}/{id}", 0),
-            condition: StateCondition::Missing,
-            value: Some(id.as_bytes().to_vec()),
-        },
-    ];
-    recs.apply(&m).unwrap();
+    let new_val = serde_json::to_vec(&up).unwrap();
+    let new_rev = ChunkId::from_bytes(&new_val);
+    uitem.insert("val".into(), AttributeValue::B(new_val));
+    uitem.insert("rev".into(), AttributeValue::B(new_rev.0.to_vec()));
+    let ttl_item = BTreeMap::from([
+        ("bucket".into(), AttributeValue::S("__ttl__".into())),
+        (
+            "record_key".into(),
+            AttributeValue::S(format!("{:020}/{id}", 0)),
+        ),
+        ("val".into(), AttributeValue::B(id.as_bytes().to_vec())),
+        (
+            "rev".into(),
+            AttributeValue::B(ChunkId::from_bytes(id.as_bytes()).0.to_vec()),
+        ),
+    ]);
+    recs.tables()
+        .transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: uploads_tid,
+                    item: uitem,
+                    condition: Some(ConditionExpr {
+                        expression: "rev = :r".to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":r".to_owned(),
+                            AttributeValue::B(old_rev),
+                        )]),
+                    }),
+                },
+                TransactWriteAction::Delete {
+                    table_id: buckets_tid,
+                    key: TableKey {
+                        pk: KeyScalar::String("__ttl__".to_owned()),
+                        sk: Some(KeyScalar::String(format!("{touched:020}/{id}"))),
+                    },
+                    condition: None,
+                },
+                TransactWriteAction::Put {
+                    table_id: buckets_tid,
+                    item: ttl_item,
+                    condition: None,
+                },
+            ],
+        })
+        .unwrap();
     srv.gateway.uploads().cleanup().await.unwrap();
     assert!(
-        recs.load(&format!("u/{id}")).unwrap().is_none()
-            && ctl(recs.as_ref()) == (Some(0), Some(0))
+        recs.tables()
+            .get_item(&GetItemReq {
+                table_id: uploads_tid,
+                key: TableKey {
+                    pk: KeyScalar::String(id.clone()),
+                    sk: None,
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .is_none()
+            && ctl(&recs) == (Some(0), Some(0))
     );
     assert_eq!(
         srv.get("/test-bucket/raw-multi").await.body.len(),
@@ -821,12 +1150,12 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         };
         let be = open_be(&pool, true);
         let st = PersistentState {
-            records: Arc::new(FailRecordBatch {
-                inner: pool.protocol_records("s3-state").unwrap(),
-                prefix: "u/",
+            tables: PlatformTableClient::from_unified(Arc::new(FailTable {
+                inner: PoolTables::open(&pool),
+                target_table: TableName::parse("_gamja.s3.uploads").unwrap(),
                 phase: Some("Done"),
                 armed: AtomicBool::new(true),
-            }),
+            })),
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
         let srv = Running::start_cfg(be.clone(), &tmp, |c| c.multipart.persistent_state = st).await;
@@ -930,14 +1259,8 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
 async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
-    let authz_store = Arc::new(
-        auth::authz::AuthzStore::new(
-            Arc::new(MemoryStateStore::default()),
-            Arc::new(MemoryStateStore::default()),
-            Default::default(),
-        )
-        .unwrap(),
-    );
+    let authz_store =
+        Arc::new(auth::authz::AuthzStore::new(mem_tables(), Default::default()).unwrap());
     let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
     authz_store
         .put_resource_policy(

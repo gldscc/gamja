@@ -154,7 +154,7 @@ async fn try_clone_whole_part(gateway: &Gateway, ctx: ClonePartCtx) -> S3Result<
                     Err(model::Error::InvalidArgument(_)) => {
                         let _ = quota::recover_intent(
                             &state,
-                            &super::intent_key(&ctx.meta.id, &intent_id),
+                            &super::records::intent_sk(&ctx.meta.id, &intent_id),
                         );
                         return Ok(FastCloneOutcome::Fallback);
                     }
@@ -739,7 +739,7 @@ mod tests {
         let img = dir.path().join("copy-part.img");
         let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
         let persistent = crate::server::PersistentState {
-            records: pool.protocol_records("s3-state").unwrap(),
+            tables: crate::test_support::mem_tables(),
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
         let storage = Arc::new(CountingUserObjects {

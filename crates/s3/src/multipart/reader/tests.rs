@@ -1,6 +1,11 @@
 use super::*;
-use crate::{Config, Gateway, PersistentState, test_support::MemStateStore};
-use contracts::{ObjectService, StateStore};
+use crate::{
+    Config, Gateway, PersistentState, multipart::records::build_part_item, test_support::mem_tables,
+};
+use contracts::{
+    ObjectService,
+    table::{PlatformTableClient, PutItemReq, ReturnValues, platform_specs::s3_parts_spec},
+};
 use md5::{Digest, Md5};
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
@@ -155,11 +160,11 @@ fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
 
 fn setup_parts_state(
     dir: &std::path::Path,
-    records: Arc<MemStateStore>,
+    tables: PlatformTableClient,
     parts: Arc<CountingPartsStore>,
 ) -> Arc<crate::server::State> {
     let persistent = PersistentState {
-        records,
+        tables,
         parts: parts.clone(),
     };
     let cfg = Config::new(dir.join("spool"), persistent);
@@ -167,7 +172,7 @@ fn setup_parts_state(
 }
 
 fn register_part(
-    records: &MemStateStore,
+    tables: &PlatformTableClient,
     parts: &CountingPartsStore,
     upload: &str,
     dataset: u64,
@@ -190,8 +195,17 @@ fn register_part(
             checksums: BTreeMap::new(),
         },
     };
-    let encoded = serde_json::to_vec(&record).unwrap();
-    records.save(&part_key(upload, number), &encoded).unwrap();
+    let tid = tables.ensure_table(&s3_parts_spec()).unwrap();
+    let (item, _) = build_part_item(upload, &record, 1_800_000_000).unwrap();
+    tables
+        .tables()
+        .put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
     CompletedPart {
         part_number: Some(number),
         e_tag: Some(ETag::Strong(etag)),
@@ -202,14 +216,14 @@ fn register_part(
 #[test]
 fn five_mib_part_uses_at_most_three_get_range_rpcs_with_exact_bytes_and_md5() {
     let dir = tempfile::tempdir().unwrap();
-    let records = Arc::new(MemStateStore::default());
+    let tables = mem_tables();
     let parts = Arc::new(CountingPartsStore::new());
-    let state = setup_parts_state(dir.path(), records.clone(), parts.clone());
+    let state = setup_parts_state(dir.path(), tables.clone(), parts.clone());
 
     let expected = deterministic_bytes(5 * 1024 * 1024, 0x5eed_1234_5678_9abc);
     let expected_md5 = model::hex::encode(&Md5::digest(&expected));
     let completed = register_part(
-        &records,
+        &tables,
         &parts,
         "upload-5m",
         7,
@@ -248,9 +262,9 @@ fn five_mib_part_uses_at_most_three_get_range_rpcs_with_exact_bytes_and_md5() {
 #[test]
 fn multi_part_reuses_buffer_and_detects_md5_corruption_and_truncation() {
     let dir = tempfile::tempdir().unwrap();
-    let records = Arc::new(MemStateStore::default());
+    let tables = mem_tables();
     let parts = Arc::new(CountingPartsStore::new());
-    let state = setup_parts_state(dir.path(), records.clone(), parts.clone());
+    let state = setup_parts_state(dir.path(), tables.clone(), parts.clone());
 
     let p1 = deterministic_bytes(3 * 1024 * 1024, 11);
     let p2 = Vec::new();
@@ -258,9 +272,9 @@ fn multi_part_reuses_buffer_and_detects_md5_corruption_and_truncation() {
     const P1: &str = "00000000000000000000000000000011";
     const P2: &str = "00000000000000000000000000000022";
     const P3: &str = "00000000000000000000000000000033";
-    let c1 = register_part(&records, &parts, "upload-mp", 9, 1, P1, p1.clone());
-    let c2 = register_part(&records, &parts, "upload-mp", 9, 2, P2, p2);
-    let c3 = register_part(&records, &parts, "upload-mp", 9, 3, P3, p3.clone());
+    let c1 = register_part(&tables, &parts, "upload-mp", 9, 1, P1, p1.clone());
+    let c2 = register_part(&tables, &parts, "upload-mp", 9, 2, P2, p2);
+    let c3 = register_part(&tables, &parts, "upload-mp", 9, 3, P3, p3.clone());
     let selected = Arc::new(vec![c1, c2, c3]);
 
     // Read with an unaligned 13 KiB caller buffer across 3 parts (including an empty part).

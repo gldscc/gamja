@@ -6,93 +6,134 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+use contracts::{
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
+    test_support::MemTable,
+};
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use http::{HeaderMap, HeaderValue};
 use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use model::{ChunkId, Error, Result};
-use parking_lot::Mutex;
+use model::{Error, Result};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[derive(Default)]
-pub(crate) struct MemState {
-    pub data: Mutex<BTreeMap<String, Vec<u8>>>,
-    pub read_inline_calls: AtomicUsize,
-    pub fail_next_apply: AtomicBool,
+pub(crate) struct CountingMemTable {
+    pub inner: MemTable,
+    pub get_calls: AtomicUsize,
+    pub query_calls: AtomicUsize,
+    pub scan_calls: AtomicUsize,
+    pub fail_next_write: AtomicBool,
+    pub fail_next_transact: AtomicBool,
 }
 
-impl MemState {
-    pub fn inline_calls(&self) -> usize {
-        self.read_inline_calls.load(Ordering::Acquire)
+impl CountingMemTable {
+    pub fn into_client(self: &Arc<Self>) -> PlatformTableClient {
+        PlatformTableClient::from_unified(Arc::clone(self))
+    }
+
+    pub fn read_calls(&self) -> usize {
+        self.get_calls.load(Ordering::Acquire)
+    }
+
+    pub fn list_calls(&self) -> usize {
+        self.query_calls.load(Ordering::Acquire) + self.scan_calls.load(Ordering::Acquire)
     }
 }
 
-impl StateStore for MemState {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.data.lock().get(key).cloned().map(Into::into))
-    }
-    fn read_inline(&self, visit: &mut contracts::state::RecordVisit<'_>) -> Result<()> {
-        self.read_inline_calls.fetch_add(1, Ordering::AcqRel);
-        visit(&|k| self.load(k))
-    }
-    fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.data.lock().insert(key.into(), value.into());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.data.lock().remove(key);
-        Ok(())
-    }
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let data = self.data.lock();
-        let mut keys: Vec<_> = data
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let next_cursor = if keys.len() > limit {
-            keys.pop();
-            keys.last().cloned()
-        } else {
-            None
-        };
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        if self.fail_next_apply.swap(false, Ordering::SeqCst) {
-            return Err(Error::backend_message("injected apply failure"));
+impl TablePort for CountingMemTable {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        if self.fail_next_write.swap(false, Ordering::SeqCst) {
+            return Err(Error::backend_message("injected put failure"));
         }
-        let mut data = self.data.lock();
-        for c in changes {
-            let cur = data.get(&c.key);
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => cur.is_none(),
-                StateCondition::Revision(rev) => cur.is_some_and(|v| ChunkId::from_bytes(v) == rev),
-            };
-            if !ok {
-                return Err(Error::Conflict("CAS".into()));
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => {
-                    data.insert(c.key.clone(), v.clone());
-                }
-                None => {
-                    data.remove(&c.key);
-                }
-            }
-        }
-        Ok(())
+        self.inner.put_item(req)
     }
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.get_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.get_item(req)
+    }
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.inner.update_item(req)
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.inner.delete_item(req)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.query_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.scan_calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        if self.fail_next_transact.swap(false, Ordering::SeqCst) {
+            return Err(Error::backend_message("injected transact failure"));
+        }
+        self.inner.transact_write(req)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for CountingMemTable {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for CountingMemTable {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
+    }
+}
+
+pub(crate) fn mem_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
 
 pub(crate) fn loopback_cfg() -> Config {

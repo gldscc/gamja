@@ -30,8 +30,6 @@ pub(crate) enum RouteRbacPolicy {
     AgentAdmin,
     /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke` + `peer:ObjectScope`) via `x-gamja-object-scope`; produces `AuthorizedScope::Object`.
     ObjectScope,
-    /// Evaluated against `STATE_NAMESPACES` & `PEER_POLICIES` (`peer:RpcInvoke` + `peer:State{Read,Write}`) via `x-gamja-state-ns`; produces `AuthorizedScope::State`.
-    StateNamespace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +105,6 @@ pub(crate) enum RouteId {
     FilesCall,
     FilesRead,
     FilesWrite,
-    State,
     Catalog,
     Metadata,
     BlobPrepare,
@@ -141,18 +138,17 @@ impl RouteId {
             Self::FilesCall => 15,
             Self::FilesRead => 16,
             Self::FilesWrite => 17,
-            Self::State => 18,
-            Self::Catalog => 19,
-            Self::Metadata => 20,
-            Self::BlobPrepare => 21,
-            Self::BlobRead => 22,
-            Self::BlobApply => 23,
-            Self::TableOp => 24,
-            Self::TableSplit => 25,
-            Self::AgentTelemetry => 26,
-            Self::TableAdmin => 27,
-            Self::PlatformTableOp => 28,
-            Self::PlatformTableEnsure => 29,
+            Self::Catalog => 18,
+            Self::Metadata => 19,
+            Self::BlobPrepare => 20,
+            Self::BlobRead => 21,
+            Self::BlobApply => 22,
+            Self::TableOp => 23,
+            Self::TableSplit => 24,
+            Self::AgentTelemetry => 25,
+            Self::TableAdmin => 26,
+            Self::PlatformTableOp => 27,
+            Self::PlatformTableEnsure => 28,
         }
     }
 }
@@ -164,7 +160,6 @@ pub(crate) enum DispatchTarget {
     Metadata,
     Blob(BlobRoute),
     Objects(ObjectRoute),
-    State,
     Files(FilesRoute),
     Catalog,
     Block(BlockRoute),
@@ -353,14 +348,6 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         target: DispatchTarget::Files(FilesRoute::Write),
     },
     RpcRoute {
-        id: RouteId::State,
-        path: wire::state::PATH,
-        opcode: opcode::STATE,
-        qos: QosTier::P1,
-        rbac: RouteRbacPolicy::StateNamespace,
-        target: DispatchTarget::State,
-    },
-    RpcRoute {
         id: RouteId::Catalog,
         path: wire::catalog::PATH,
         opcode: opcode::CATALOG,
@@ -545,7 +532,7 @@ mod tests {
         rpc::qos::{opcode_for_route, tier_for_opcode, tier_for_route},
         server::rbac::{self, AuthorizedScope},
     };
-    use hyper::{HeaderMap, header::HeaderValue};
+    use hyper::HeaderMap;
     use model::Error;
     use pki::{PeerPrincipal, PeerRole};
     use std::collections::HashSet;
@@ -624,9 +611,7 @@ mod tests {
             DispatchTarget::Table(TableRoute::PlatformOp | TableRoute::PlatformEnsure) => {
                 ROLES_PLATFORM_TABLE
             }
-            DispatchTarget::Agent(AgentRoute::Admin)
-            | DispatchTarget::Objects(_)
-            | DispatchTarget::State => &[],
+            DispatchTarget::Agent(AgentRoute::Admin) | DispatchTarget::Objects(_) => &[],
         }
     }
 
@@ -658,7 +643,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 30);
+        assert_eq!(ROUTE_TABLE.len(), 29);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -708,7 +693,6 @@ mod tests {
             opcode::FILES,
             opcode::FILES_READ,
             opcode::FILES_WRITE,
-            opcode::STATE,
             opcode::CATALOG,
             opcode::METADATA,
             opcode::BLOB_PREPARE,
@@ -732,19 +716,9 @@ mod tests {
 
     #[test]
     fn route_table_rbac_exhaustive_parity_across_all_roles() {
-        let mut state_headers = HeaderMap::new();
-        state_headers.insert(
-            contracts::headers::STATE_NS,
-            HeaderValue::from_static("identity"),
-        );
-
         for route in ROUTE_TABLE {
-            // Unauthenticated loopback mode succeeds for every known route (with required scope header).
-            let headers = if matches!(route.rbac, RouteRbacPolicy::StateNamespace) {
-                &state_headers
-            } else {
-                &HeaderMap::new()
-            };
+            // Unauthenticated loopback mode succeeds for every known route.
+            let headers = &HeaderMap::new();
             assert!(
                 rbac::authorize_route(route.path, headers, false, None, false).is_ok(),
                 "loopback mode must accept route {}",
@@ -833,28 +807,6 @@ mod tests {
                             assert!(matches!(result, Err(Error::Unauthorized)));
                         }
                     }
-                    RouteRbacPolicy::StateNamespace => {
-                        let expected_ok = matches!(
-                            role,
-                            PeerRole::GatewayS3
-                                | PeerRole::GatewayTable
-                                | PeerRole::GatewayRegistry
-                                | PeerRole::GatewayWebdav
-                                | PeerRole::Console
-                                | PeerRole::Controller
-                        );
-                        if expected_ok {
-                            assert_eq!(
-                                result.unwrap(),
-                                AuthorizedScope::State {
-                                    namespace: "identity".into(),
-                                    read_only: false,
-                                }
-                            );
-                        } else {
-                            assert!(matches!(result, Err(Error::Unauthorized)));
-                        }
-                    }
                 }
             }
         }
@@ -889,7 +841,6 @@ mod tests {
                 DispatchTarget::Block(BlockRoute::Admin) => MetricsRpcRoute::BlockAdmin,
                 DispatchTarget::Replication => MetricsRpcRoute::ReplQuorum,
                 DispatchTarget::Objects(_) => MetricsRpcRoute::Objects,
-                DispatchTarget::State => MetricsRpcRoute::State,
                 DispatchTarget::Files(_) => MetricsRpcRoute::Files,
                 DispatchTarget::Catalog => MetricsRpcRoute::Catalog,
                 DispatchTarget::Agent(AgentRoute::ReadOnly) => MetricsRpcRoute::AgentRead,

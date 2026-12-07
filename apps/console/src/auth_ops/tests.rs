@@ -2,7 +2,7 @@ use super::{
     backend::{AuthConfigFuture, AuthSecretCache},
     *,
 };
-use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+use crate::shared::{error_mapper::ConsoleErrorMapper, tests::test_tables};
 use contracts::events::mask_secret;
 use http::StatusCode;
 
@@ -122,7 +122,7 @@ async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate
         "https://k8s-init.example.test",
         vec!["gamja-sts".into()],
     )];
-    let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+    let auth = Authority::new(test_tables(), cfg).await?;
     let origin = "https://console.example.test".to_owned();
     let initial = build_config_from_authority(&auth.active_external_auth(), &origin);
     let svc = ConsoleAuthService::with_backend(
@@ -163,7 +163,7 @@ async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate
 #[tokio::test]
 async fn external_auth_without_controller_fails_closed_with_503() -> Result<()> {
     let cfg = auth::Config::new("https://console.example.test")?;
-    let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+    let auth = Authority::new(test_tables(), cfg).await?;
     let svc = ConsoleAuthService::new(auth, None, "https://console.example.test".into(), false);
     let is_503 =
         |e: Error| ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE;
@@ -227,8 +227,7 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
     let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
 
     // Console #1 saves OIDC (with client_secret), SAML, SCIM, Workload OIDC, and rotates SCIM token.
-    let auth1 =
-        Authority::new(Arc::new(TestStateStore::mem()), auth::Config::new(&origin)?).await?;
+    let auth1 = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
     let svc1 = ConsoleAuthService::with_backend(auth1, backend.clone(), origin.clone(), false);
     let req = ExternalAuthUpsertReq {
         oidc: contracts::ops::OidcExternalAuthUpsertReq {
@@ -259,8 +258,7 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
     let rotated = svc1.rotate_scim_token().await?;
 
     // Console #2 boots fresh with empty Authority pointing at the same Controller backend.
-    let auth2 =
-        Authority::new(Arc::new(TestStateStore::mem()), auth::Config::new(&origin)?).await?;
+    let auth2 = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
     assert!(
         auth2.active_external_auth().oidc.is_none()
             && auth2.active_external_auth().saml.is_none()
@@ -373,7 +371,7 @@ async fn periodic_sync_loop_tracks_changes_preserves_state_on_outage_and_shuts_d
         inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()),
         fail_runtime: AtomicBool::new(false),
     });
-    let auth = Authority::new(Arc::new(TestStateStore::mem()), auth::Config::new(&origin)?).await?;
+    let auth = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
     let svc = Arc::new(ConsoleAuthService::with_backend(
         auth.clone(),
         backend.clone(),
@@ -473,7 +471,7 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
     let origin = "http://127.0.0.1:8080".to_owned();
     let mut cfg = auth::Config::new(&origin)?;
     cfg.network.allow_insecure_loopback = true;
-    let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+    let auth = Authority::new(test_tables(), cfg).await?;
     let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
     let svc = ConsoleAuthService::with_backend(auth.clone(), backend.clone(), origin, true);
 
@@ -496,11 +494,7 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
 
     // Also test SSRF/disallowed URL when allow_insecure_loopback is false.
     let strict_origin = "https://console.example.test".to_owned();
-    let strict_auth = Authority::new(
-        Arc::new(TestStateStore::mem()),
-        auth::Config::new(&strict_origin)?,
-    )
-    .await?;
+    let strict_auth = Authority::new(test_tables(), auth::Config::new(&strict_origin)?).await?;
     let strict_svc =
         ConsoleAuthService::with_backend(strict_auth, backend.clone(), strict_origin, false);
     let bad_url_req = ExternalAuthUpsertReq {

@@ -1,0 +1,367 @@
+//! `:7000` `RpcServiceExtension` handlers for `/v1/branch/*`, `/v1/projection/*`,
+//! `/v1/autorag/*`, and `/v1/shield/*`.
+
+use super::{
+    PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN,
+    PATH_SHIELD_EVENT, PATH_SHIELD_READ, ShieldRpcReq, ShieldRpcResp, decode_shield_rpc_req,
+    encode_shield_rpc_resp,
+};
+use crate::{
+    rpc::frame::QosTier,
+    server::{
+        CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
+        ExtensionRoute, MultiplexRouter, RpcServiceExtension,
+    },
+    wire::MAX_MESSAGE,
+};
+use bytes::Bytes;
+use contracts::{
+    auto_rag::rpc::{
+        AutoRagRpcReq, AutoRagRpcResp, decode_autorag_rpc_req, encode_autorag_rpc_resp,
+    },
+    branch_rpc::{
+        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
+        encode_branch_rpc_resp,
+    },
+    projection_rpc::{
+        PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
+        decode_projection_rpc_req, encode_projection_rpc_resp,
+    },
+    table::{
+        BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req,
+        encode_branch_table_rpc_resp,
+    },
+};
+use model::{Error, Result, io::Class};
+use pki::PeerRole;
+use std::sync::Arc;
+
+async fn run_blocking<F>(f: F) -> Result<Bytes>
+where
+    F: FnOnce() -> Result<Vec<u8>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Error::OutcomeUnknown("extension RPC blocking task panicked".into()))?
+        .map(Bytes::from)
+}
+
+fn wire_route<Req, Resp, F>(
+    path: &str,
+    qos: QosTier,
+    io_class: Class,
+    rbac: ExtensionRbacPolicy,
+    decode: fn(&[u8]) -> Result<Req>,
+    encode: fn(&Resp) -> Result<Vec<u8>>,
+    handler: F,
+) -> ExtensionRoute
+where
+    Req: Send + 'static,
+    Resp: Send + 'static,
+    F: Fn(Req) -> Result<Resp> + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    let custom: Arc<dyn CustomRouteHandler> =
+        Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
+            let h = Arc::clone(&handler);
+            Box::pin(run_blocking(move || {
+                let req = decode(&ctx.body)?;
+                let resp = h(req)?;
+                encode(&resp)
+            }))
+        });
+    ExtensionRoute::new(path, rbac, custom)
+        .with_qos(qos)
+        .with_io_class(io_class)
+        .with_max_body_bytes(MAX_MESSAGE)
+}
+
+/// Sync handler implemented by `gamja-agent` for `/v1/branch/*`.
+pub trait BranchRpcHandler: Send + Sync + 'static {
+    fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp>;
+    fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp>;
+}
+
+/// `:7000` extension mounting `/v1/branch/call` and `/v1/branch/table`.
+pub struct BranchRpcExtension {
+    handler: Arc<dyn BranchRpcHandler>,
+}
+
+impl BranchRpcExtension {
+    pub fn new(handler: Arc<dyn BranchRpcHandler>) -> Self {
+        Self { handler }
+    }
+}
+
+impl RpcServiceExtension for BranchRpcExtension {
+    fn name(&self) -> &str {
+        "branch-rpc"
+    }
+
+    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+        let h = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_BRANCH_CALL,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([
+                PeerRole::Agent,
+                PeerRole::Controller,
+                PeerRole::Console,
+                PeerRole::GatewayS3,
+                PeerRole::GatewayTable,
+            ]),
+            decode_branch_rpc_req,
+            encode_branch_rpc_resp,
+            move |req| h.handle_branch(req),
+        ))?;
+
+        let ht = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_BRANCH_TABLE_CALL,
+            QosTier::P1,
+            Class::Other,
+            ExtensionRbacPolicy::roles([
+                PeerRole::Agent,
+                PeerRole::Controller,
+                PeerRole::Console,
+                PeerRole::GatewayTable,
+            ]),
+            decode_branch_table_rpc_req,
+            encode_branch_table_rpc_resp,
+            move |req| ht.handle_table_branch(req),
+        ))?;
+        Ok(())
+    }
+}
+
+/// Sync handler implemented by `gamja-agent` for `/v1/projection/*`.
+pub trait ProjectionRpcHandler: Send + Sync + 'static {
+    fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp>;
+}
+
+/// `:7000` extension mounting `/v1/projection/read` and `/v1/projection/write`.
+pub struct ProjectionRpcExtension {
+    handler: Arc<dyn ProjectionRpcHandler>,
+}
+
+impl ProjectionRpcExtension {
+    pub fn new(handler: Arc<dyn ProjectionRpcHandler>) -> Self {
+        Self { handler }
+    }
+}
+
+impl RpcServiceExtension for ProjectionRpcExtension {
+    fn name(&self) -> &str {
+        "projection-rpc"
+    }
+
+    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+        let hr = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_PROJECTION_READ,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([
+                PeerRole::Agent,
+                PeerRole::Controller,
+                PeerRole::Console,
+                PeerRole::GatewayNfs,
+            ]),
+            decode_projection_rpc_req,
+            encode_projection_rpc_resp,
+            move |req| match req {
+                ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => hr.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+
+        let hw = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_PROJECTION_WRITE,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([PeerRole::Agent, PeerRole::Controller, PeerRole::Console]),
+            decode_projection_rpc_req,
+            encode_projection_rpc_resp,
+            move |req| match req {
+                ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => hw.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+        Ok(())
+    }
+}
+
+/// Sync handler implemented by `gamja-agent` for `/v1/autorag/*`.
+pub trait AutoRagRpcHandler: Send + Sync + 'static {
+    fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp>;
+}
+
+/// `:7000` extension mounting `/v1/autorag/{read,event,admin}`.
+pub struct AutoRagRpcExtension {
+    handler: Arc<dyn AutoRagRpcHandler>,
+}
+
+impl AutoRagRpcExtension {
+    pub fn new(handler: Arc<dyn AutoRagRpcHandler>) -> Self {
+        Self { handler }
+    }
+}
+
+impl RpcServiceExtension for AutoRagRpcExtension {
+    fn name(&self) -> &str {
+        "autorag-rpc"
+    }
+
+    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+        let hr = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_AUTORAG_READ,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([
+                PeerRole::Agent,
+                PeerRole::Controller,
+                PeerRole::Console,
+                PeerRole::GatewayS3,
+            ]),
+            decode_autorag_rpc_req,
+            encode_autorag_rpc_resp,
+            move |req| match req {
+                AutoRagRpcReq::ListPolicies
+                | AutoRagRpcReq::GetStatus { .. }
+                | AutoRagRpcReq::ListDlq { .. }
+                | AutoRagRpcReq::QueueStats => hr.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+
+        let he = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_AUTORAG_EVENT,
+            QosTier::P2,
+            Class::Background,
+            ExtensionRbacPolicy::roles([
+                PeerRole::Agent,
+                PeerRole::Controller,
+                PeerRole::Console,
+                PeerRole::GatewayS3,
+            ]),
+            decode_autorag_rpc_req,
+            encode_autorag_rpc_resp,
+            move |req| match req {
+                AutoRagRpcReq::EnqueueEvent { .. } => he.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+
+        let ha = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_AUTORAG_ADMIN,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([PeerRole::Agent, PeerRole::Controller, PeerRole::Console]),
+            decode_autorag_rpc_req,
+            encode_autorag_rpc_resp,
+            move |req| match req {
+                AutoRagRpcReq::UpsertPolicy(_)
+                | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
+                | AutoRagRpcReq::DeletePolicy { .. }
+                | AutoRagRpcReq::ReplayDlq { .. }
+                | AutoRagRpcReq::DrainNow => ha.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+        Ok(())
+    }
+}
+
+/// Sync handler implemented by `gamja-agent` for `/v1/shield/*`.
+pub trait ShieldRpcHandler: Send + Sync + 'static {
+    fn handle(&self, req: ShieldRpcReq) -> Result<ShieldRpcResp>;
+}
+
+/// `:7000` extension mounting `/v1/shield/{read,event,admin}`.
+pub struct ShieldRpcExtension {
+    handler: Arc<dyn ShieldRpcHandler>,
+}
+
+impl ShieldRpcExtension {
+    pub fn new(handler: Arc<dyn ShieldRpcHandler>) -> Self {
+        Self { handler }
+    }
+}
+
+const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 10] = [
+    PeerRole::Agent,
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::GatewayS3,
+    PeerRole::GatewayNfs,
+    PeerRole::GatewayRegistry,
+    PeerRole::GatewayWebdav,
+    PeerRole::GatewayTable,
+    PeerRole::GatewaySqs,
+    PeerRole::GatewayRdb,
+];
+
+impl RpcServiceExtension for ShieldRpcExtension {
+    fn name(&self) -> &str {
+        "shield-rpc"
+    }
+
+    fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+        let hr = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_SHIELD_READ,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
+            decode_shield_rpc_req,
+            encode_shield_rpc_resp,
+            move |req| match req {
+                ShieldRpcReq::Status
+                | ShieldRpcReq::GetPolicy
+                | ShieldRpcReq::ListQuarantine
+                | ShieldRpcReq::ListEvents => hr.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+
+        let he = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_SHIELD_EVENT,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
+            decode_shield_rpc_req,
+            encode_shield_rpc_resp,
+            move |req| match req {
+                ShieldRpcReq::RecordEvent(_) => he.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+
+        let ha = Arc::clone(&self.handler);
+        router.register(wire_route(
+            PATH_SHIELD_ADMIN,
+            QosTier::P0,
+            Class::Control,
+            ExtensionRbacPolicy::roles([PeerRole::Agent, PeerRole::Controller, PeerRole::Console]),
+            decode_shield_rpc_req,
+            encode_shield_rpc_resp,
+            move |req| match req {
+                ShieldRpcReq::UpdatePolicy(_)
+                | ShieldRpcReq::Quarantine(_)
+                | ShieldRpcReq::Unquarantine { .. }
+                | ShieldRpcReq::ReplaceQuarantineList(_)
+                | ShieldRpcReq::WormSeal(_)
+                | ShieldRpcReq::WormRestore(_)
+                | ShieldRpcReq::WormDelete { .. } => ha.handle(req),
+                _ => Err(Error::Unauthorized),
+            },
+        ))?;
+        Ok(())
+    }
+}

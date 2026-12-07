@@ -14,7 +14,6 @@ pub(crate) mod rbac;
 mod registry;
 pub(crate) mod routes;
 mod services;
-mod state;
 mod table;
 pub(crate) mod work;
 
@@ -39,7 +38,6 @@ pub use registry::{
 pub use services::{
     BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesAdmissionHook,
     FilesDatasetResolver, FilesServices, MultiplexServices, MultiplexServicesBuilder,
-    ObjectScopeResolver, ObjectServices, ReplicationPlaneServices, StateNamespaceResolver,
-    StateServices,
+    ObjectScopeResolver, ObjectServices, ReplicationPlaneServices,
 };
 pub use table::{TableServices, TableSplitPort};

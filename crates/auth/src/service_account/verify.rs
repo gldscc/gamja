@@ -8,11 +8,9 @@ use crate::{
     identity::IdentityProvider,
     records,
     sts::{CachedServiceAccountInput, CachedSigningSession, SigningSession},
+    table_store::AuthTable,
 };
-use contracts::{
-    authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-    state::{RecordLookup, StateStore},
-};
+use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -51,7 +49,7 @@ impl Authority {
 
         let Some(resolved) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            load_service_account_bundle(store.as_ref(), &authz_store, &storage_key, &access_owned)
+            load_service_account_bundle(&store, &authz_store, &storage_key, &access_owned)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))??
@@ -105,14 +103,14 @@ impl Authority {
 }
 
 fn load_service_account_bundle(
-    store: &dyn StateStore,
+    store: &AuthTable,
     authz_store: &AuthzStore,
     storage_key: &str,
     access_owned: &str,
 ) -> Result<Option<ResolvedServiceAccount>> {
     let mut record_opt = None;
     store.read_inline(&mut |lookup| {
-        record_opt = load_active_service_account(lookup, storage_key, access_owned)?;
+        record_opt = load_active_service_account(&|k| lookup(k), storage_key, access_owned)?;
         Ok(())
     })?;
     let Some(record) = record_opt else {
@@ -209,7 +207,7 @@ fn load_service_account_bundle(
 }
 
 fn load_active_service_account(
-    lookup: &RecordLookup<'_>,
+    lookup: &dyn Fn(&str) -> Result<Option<Vec<u8>>>,
     storage_key: &str,
     access_owned: &str,
 ) -> Result<Option<ServiceAccountRecord>> {

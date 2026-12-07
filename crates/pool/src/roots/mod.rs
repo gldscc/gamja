@@ -5,7 +5,6 @@ use model::{DatasetId, Error, PreparedReceipt, Result};
 use crate::filesystem::{CATALOGUE, namespace, read_registration};
 pub use crate::projection::visit_projection_live_receipts;
 const PAGE: usize = 128;
-const PROTOCOL: &[u8] = b"\x81pool/protocol/v1/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootReason {
@@ -27,7 +26,6 @@ pub fn visit_live_receipts(
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     format::check(source.get(FORMAT_KEY)?.as_deref())?;
-    visit_protocol_receipts(source, emit)?;
     crate::branch::visit_branch_live_receipts(source, emit)?;
     crate::backup::visit_worm_live_receipts(source, emit)?;
     visit_projection_live_receipts(source, emit)?;
@@ -94,55 +92,6 @@ pub fn visit_live_receipts(
         if page.next_cursor.is_none() {
             break;
         }
-    }
-    Ok(())
-}
-
-fn visit_protocol_receipts(
-    source: &volume::Snapshot,
-    emit: &mut dyn FnMut(RootReference) -> Result<()>,
-) -> Result<()> {
-    if source.get(PROTOCOL)?.is_some() {
-        return Err(Error::Corruption("protocol record lacks scope".into()));
-    }
-    let mut after = source.retain_bytes(PROTOCOL)?;
-    loop {
-        let page = source.scan(Some(after.as_slice()), PAGE)?;
-        for (key, row) in &page.entries {
-            let Some(suffix) = key.strip_prefix(PROTOCOL) else {
-                return Ok(());
-            };
-            let Some(&length) = suffix.first() else {
-                return Err(Error::Corruption("protocol record lacks scope".into()));
-            };
-            let length = length as usize;
-            if length == 0
-                || length > 64
-                || suffix.len() <= length + 2
-                || suffix[length + 1] != 0
-                || !suffix[1..=length]
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                || std::str::from_utf8(&suffix[length + 2..]).is_err()
-            {
-                return Err(Error::Corruption(
-                    "invalid protocol record scope/key".into(),
-                ));
-            }
-            if let Some(receipt) = crate::protocol::Records::root_receipt(row)? {
-                emit(RootReference {
-                    receipt,
-                    reason: RootReason::Live,
-                })?;
-            }
-        }
-        if page.next_cursor.is_none() {
-            break;
-        }
-        let Some((last, _)) = page.entries.last() else {
-            break;
-        };
-        after = source.retain_bytes(last)?;
     }
     Ok(())
 }

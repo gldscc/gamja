@@ -283,8 +283,7 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
     );
     let mut q_item_2 = q_item;
     q_item_2.target.principal_id = h.principal.clone();
-    let q_bytes_2 = serde_json::to_vec(&vec![q_item_2]).unwrap();
-    h.shield.save("quarantine_list", &q_bytes_2)?;
+    h.set_quarantine(&q_item_2)?;
     h.gw.sync_quarantine_now()?;
     assert_eq!(h.put_status("/demo/docs/after.txt", b"blocked").await, 403);
     h.shutdown().await?;
@@ -330,8 +329,7 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
         quarantined_at_ms: 1_700_000_300,
         quarantined_by: "engine".into(),
     };
-    let q_bytes = serde_json::to_vec(&vec![q_item]).unwrap();
-    h.shield.save("quarantine_list", &q_bytes)?;
+    h.set_quarantine(&q_item)?;
     h.gw.sync_quarantine_now()?;
     assert!(
         h.gw.is_quarantined(&h.principal)

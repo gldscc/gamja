@@ -15,7 +15,11 @@ pub(super) const GATEWAY_S3_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/write",
         "arn:gamja:rpc:::/v1/objects/activation",
         "arn:gamja:rpc:::/v1/objects/clone",
-        "arn:gamja:rpc:::/v1/state"
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/autorag/read",
+        "arn:gamja:rpc:::/v1/autorag/event",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
@@ -34,31 +38,13 @@ pub(super) const GATEWAY_S3_POLICY_JSON: &str = r#"{
       "Resource": "arn:gamja:catalog:::bucket"
     },
     {
-      "Sid": "GatewayS3StateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::s3-state",
-        "arn:gamja:state:::identity",
-        "arn:gamja:state:::__gamja_auto_rag",
-        "arn:gamja:state:::authz-resource"
-      ]
-    },
-    {
-      "Sid": "GatewayS3StateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::authz"
-      ]
-    },
-    {
       "Sid": "GatewayS3PlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
       "Resource": [
         "arn:gamja:platform-table:::service/s3/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.resource_policies",
         "arn:gamja:platform-table:::service/autorag/_gamja.autorag.outbox"
       ]
     },
@@ -89,24 +75,9 @@ pub(super) const GATEWAY_NFS_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
-        "arn:gamja:rpc:::/v1/state"
-      ]
-    },
-    {
-      "Sid": "GatewayNfsStateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": "arn:gamja:state:::nfs-?*"
-    },
-    {
-      "Sid": "GatewayNfsStateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::__gamja_projection",
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource"
+        "arn:gamja:rpc:::/v1/projection/read",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
@@ -138,27 +109,17 @@ pub(super) const GATEWAY_TABLE_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
-        "arn:gamja:rpc:::/v1/state"
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/table",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
-      "Sid": "GatewayTableStateReadWrite",
+      "Sid": "GatewayTablePlatformTableReadWrite",
       "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::identity",
-        "arn:gamja:state:::__gamja_table_branch"
-      ]
-    },
-    {
-      "Sid": "GatewayTableStateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource"
-      ]
+      "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
+      "Resource": "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
     },
     {
       "Sid": "GatewayTablePlatformTableReadOnly",
@@ -188,7 +149,8 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/write",
         "arn:gamja:rpc:::/v1/objects/activation",
         "arn:gamja:rpc:::/v1/objects/clone",
-        "arn:gamja:rpc:::/v1/state"
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
@@ -198,29 +160,13 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
       "Resource": "arn:gamja:object-scope:::protocol:registry"
     },
     {
-      "Sid": "GatewayRegistryStateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::registry",
-        "arn:gamja:state:::identity"
-      ]
-    },
-    {
-      "Sid": "GatewayRegistryStateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource"
-      ]
-    },
-    {
       "Sid": "GatewayRegistryPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": "arn:gamja:platform-table:::service/registry/*"
+      "Resource": [
+        "arn:gamja:platform-table:::service/registry/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
     },
     {
       "Sid": "GatewayRegistryPlatformTableReadOnly",
@@ -249,33 +195,18 @@ pub(super) const GATEWAY_WEBDAV_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
-        "arn:gamja:rpc:::/v1/state"
-      ]
-    },
-    {
-      "Sid": "GatewayWebdavStateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::webdav-locks",
-        "arn:gamja:state:::identity"
-      ]
-    },
-    {
-      "Sid": "GatewayWebdavStateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource"
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
       "Sid": "GatewayWebdavPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": "arn:gamja:platform-table:::service/webdav/*"
+      "Resource": [
+        "arn:gamja:platform-table:::service/webdav/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
     },
     {
       "Sid": "GatewayWebdavPlatformTableReadOnly",
@@ -298,14 +229,19 @@ pub(super) const GATEWAY_SQS_POLICY_JSON: &str = r#"{
       "Action": "peer:RpcInvoke",
       "Resource": [
         "arn:gamja:rpc:::/v1/platform-table/rpc",
-        "arn:gamja:rpc:::/v1/platform-table/ensure"
+        "arn:gamja:rpc:::/v1/platform-table/ensure",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
       "Sid": "GatewaySqsPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": "arn:gamja:platform-table:::service/sqs/*"
+      "Resource": [
+        "arn:gamja:platform-table:::service/sqs/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
     },
     {
       "Sid": "GatewaySqsPlatformTableReadOnly",
@@ -328,14 +264,19 @@ pub(super) const GATEWAY_RDB_POLICY_JSON: &str = r#"{
       "Action": "peer:RpcInvoke",
       "Resource": [
         "arn:gamja:rpc:::/v1/platform-table/rpc",
-        "arn:gamja:rpc:::/v1/platform-table/ensure"
+        "arn:gamja:rpc:::/v1/platform-table/ensure",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
       ]
     },
     {
       "Sid": "GatewayRdbPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": "arn:gamja:platform-table:::service/rdb/*"
+      "Resource": [
+        "arn:gamja:platform-table:::service/rdb/*",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
+      ]
     },
     {
       "Sid": "GatewayRdbPlatformTableReadOnly",

@@ -5,9 +5,16 @@
 //! - running quarantine sync alongside an injected revocation-epoch sync hook so transient
 //!   quarantine load failures never short-circuit revocation-epoch invalidation.
 
-use contracts::{StateStore, security_shield::QuarantinedPrincipal, state};
-use model::Result;
+use contracts::{
+    security_shield::QuarantinedPrincipal,
+    table::{
+        AttributeValue, MAX_QUERY_LIMIT, PlatformTableClient, ScanReq,
+        platform_specs::shield_quarantine_spec,
+    },
+};
+use model::{Error, Result, time::now_secs};
 use std::{
+    collections::BTreeMap,
     future::Future,
     sync::{
         Arc,
@@ -86,29 +93,17 @@ impl Default for SecuritySyncTracker {
     }
 }
 
-/// Shared pooled security state stores resolved from [`AgentPool`] for `auth::Authority` (`#273`).
-pub struct GatewaySecurityStates {
-    pub identity_state: Arc<dyn StateStore>,
-    pub authz_state: Arc<dyn StateStore>,
-    pub authz_resource_state: Arc<dyn StateStore>,
-}
-
-/// Open the canonical identity, authz, and authz-resource pooled [`StateStore`] handles
+/// Open the canonical [`PlatformTableClient`] handle for `auth::Authority`
 /// alongside a [`SecuritySyncTracker`] configured with `security_max_staleness_secs` (`#273`).
 pub async fn open_gateway_authority<T, Fut>(
     pool: &AgentPool,
     security_max_staleness_secs: u64,
-    init: impl FnOnce(GatewaySecurityStates) -> Fut,
+    init: impl FnOnce(PlatformTableClient) -> Fut,
 ) -> Result<(T, Arc<SecuritySyncTracker>)>
 where
     Fut: Future<Output = Result<T>>,
 {
-    let states = GatewaySecurityStates {
-        identity_state: Arc::new(pool.pooled_state(state::IDENTITY_STATE_NS)?),
-        authz_state: Arc::new(pool.pooled_state(state::AUTHZ_STATE_NS)?),
-        authz_resource_state: Arc::new(pool.pooled_state(state::AUTHZ_RESOURCE_STATE_NS)?),
-    };
-    let authority = init(states).await?;
+    let authority = init(pool.platform_tables()).await?;
     let sync_tracker = Arc::new(SecuritySyncTracker::new(
         model::time::now_ms(),
         security_max_staleness_secs.saturating_mul(1_000),
@@ -120,9 +115,45 @@ fn sync_quarantine_records(
     pool: &AgentPool,
     apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
 ) -> Result<()> {
-    if let Some(records) = pool.load_quarantine_list()? {
-        apply_quarantine(records)?;
+    let tables = pool.platform_tables();
+    let spec = shield_quarantine_spec();
+    let Some(table_id) = tables.resolve_readonly(&spec.name)? else {
+        return Ok(());
+    };
+    let mut records = Vec::new();
+    let mut cursor = None;
+    let now = now_secs();
+    loop {
+        let page = tables.tables().scan(&ScanReq {
+            table_id,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            limit: MAX_QUERY_LIMIT,
+            segment: 0,
+            total_segments: 1,
+            exclusive_start_key: cursor,
+        })?;
+        for item in &page.items {
+            if let Some(AttributeValue::N(ttl)) = item.get("ttl_secs")
+                && ttl.parse::<u64>().is_ok_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            if let Some(AttributeValue::B(raw)) = item.get("record") {
+                let rec: QuarantinedPrincipal = serde_json::from_slice(raw)
+                    .map_err(|_| Error::Corruption("invalid shield quarantine row JSON".into()))?;
+                records.push(rec);
+            }
+        }
+        if page.last_evaluated_key.is_none() {
+            break;
+        }
+        cursor = page.last_evaluated_key;
     }
+    apply_quarantine(records)?;
     Ok(())
 }
 
@@ -169,90 +200,173 @@ pub fn sync_security_state_tracked(
 mod tests {
     use super::*;
     use contracts::{
-        QuarantineSet, StateCondition, StateMutation, StatePage, StateStore, StateValue,
-        security_shield::{QUARANTINE_LIST_KEY, SHIELD_STATE_NS},
-        state::RecordVisit,
-    };
-    use model::Error;
-    use parking_lot::Mutex;
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+        QuarantineSet,
+        table::{
+            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+            PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
+            TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+            UpdateItemResp, platform_specs::shield_quarantine_spec,
         },
+        test_support::MemTable,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use transport::{
-        AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, StateServices,
+        AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
         start_multiplex,
     };
 
     const TEST_TOKEN: &str = "gamja-gateway-kit-sec-unit-tok-32";
 
     #[derive(Default)]
-    struct ToggleShieldState {
-        records: Mutex<BTreeMap<String, Vec<u8>>>,
-        fail_loads: AtomicBool,
+    struct ToggleShieldTable {
+        inner: MemTable,
+        fail_scans: AtomicBool,
     }
 
-    impl StateStore for ToggleShieldState {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            if self.fail_loads.load(Ordering::Acquire) {
-                return Err(Error::backend_message("transient shield state failure"));
-            }
-            Ok(self.records.lock().get(key).cloned().map(StateValue::from))
-        }
-
-        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-            visit(&|key| self.load(key))
-        }
-
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            self.records.lock().insert(key.to_owned(), bytes.to_vec());
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.records.lock().remove(key);
-            Ok(())
-        }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut records = self.records.lock();
-            if changes.iter().any(|c| {
-                matches!(c.condition, StateCondition::Missing) && records.contains_key(&c.key)
-            }) {
-                return Err(Error::Conflict("exists".into()));
-            }
-            for change in changes {
-                match &change.value {
-                    Some(v) => {
-                        records.insert(change.key.clone(), v.clone());
-                    }
-                    None => {
-                        records.remove(&change.key);
-                    }
+    impl ToggleShieldTable {
+        fn set_quarantine_list(&self, list: Vec<QuarantinedPrincipal>) -> Result<()> {
+            let spec = shield_quarantine_spec();
+            let tid = self
+                .inner
+                .ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![spec] })?
+                .tables[0]
+                .table_id;
+            let existing = self.inner.scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                segment: 0,
+                total_segments: 1,
+                exclusive_start_key: None,
+            })?;
+            for item in existing.items {
+                if let Some(AttributeValue::S(pid)) = item.get("principal_id") {
+                    self.inner.delete_item(&DeleteItemReq {
+                        table_id: tid,
+                        key: contracts::table::TableKey {
+                            pk: contracts::table::KeyScalar::String(pid.clone()),
+                            sk: None,
+                        },
+                        condition: None,
+                        return_values: contracts::table::ReturnValues::None,
+                    })?;
                 }
             }
+            for rec in list {
+                let raw = serde_json::to_vec(&rec).map_err(Error::backend)?;
+                self.inner.put_item(&PutItemReq {
+                    table_id: tid,
+                    item: BTreeMap::from([
+                        (
+                            "principal_id".to_owned(),
+                            AttributeValue::S(rec.target.principal_id),
+                        ),
+                        ("record".to_owned(), AttributeValue::B(raw)),
+                    ]),
+                    condition: None,
+                    return_values: contracts::table::ReturnValues::None,
+                })?;
+            }
             Ok(())
         }
+    }
+
+    impl TablePort for ToggleShieldTable {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            if self.fail_scans.load(Ordering::Acquire) {
+                return Err(Error::backend_message("transient shield table failure"));
+            }
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl PartitionDirectoryPort for ToggleShieldTable {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+
+    impl PlatformTableEnsurePort for ToggleShieldTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
+        }
+    }
+
+    fn mount_shield_table(shield_table: Arc<ToggleShieldTable>) -> TableServices {
+        let mut svc = TableServices::new(Arc::clone(&shield_table) as Arc<dyn TablePort>);
+        svc.directory = Some(Arc::clone(&shield_table) as Arc<dyn PartitionDirectoryPort>);
+        svc.platform_ensure = Some(shield_table as Arc<dyn PlatformTableEnsurePort>);
+        svc
     }
 
     #[test]
     fn sync_security_state_updates_and_preserves_state_resiliently() -> Result<()> {
-        let shield_state = Arc::new(ToggleShieldState::default());
+        let shield_table = Arc::new(ToggleShieldTable::default());
         let agent = start_multiplex(
             ServerConfig::loopback(0, TEST_TOKEN),
-            MultiplexServices::default().with_state(
-                StateServices::new().with_namespace(SHIELD_STATE_NS, shield_state.clone()),
-            ),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
         )?;
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
@@ -260,7 +374,7 @@ mod tests {
         )?;
         let quarantine = QuarantineSet::new();
 
-        // 1. Absent quarantine_list key is a clean no-op.
+        // 1. Absent quarantine table is a clean no-op.
         sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -269,9 +383,9 @@ mod tests {
         )?;
         assert!(!quarantine.is_quarantined("alice"));
 
-        // 2. Populated quarantine_list updates target via sync_security_state and revocation hook runs.
+        // 2. Populated quarantine row updates target via sync_security_state and revocation hook runs.
         let payload = br#"[{"principal_id":"alice","reason":"ransomware","worm_lock_id":null,"incident_id":"inc-gk-1","quarantined_at_ms":10,"quarantined_by":"controller"}]"#;
-        shield_state.save(QUARANTINE_LIST_KEY, payload)?;
+        shield_table.set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
 
         let revocations = AtomicUsize::new(0);
         sync_security_state(
@@ -287,7 +401,7 @@ mod tests {
         assert_eq!(revocations.load(Ordering::Acquire), 1);
 
         // 3. Transient quarantine failure preserves last-known quarantine AND still runs revocation.
-        shield_state.fail_loads.store(true, Ordering::Release);
+        shield_table.fail_scans.store(true, Ordering::Release);
         let err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -302,8 +416,8 @@ mod tests {
         assert_eq!(revocations.load(Ordering::Acquire), 2);
 
         // 4. Revocation failure still lets quarantine update succeed and returns Err.
-        shield_state.save(QUARANTINE_LIST_KEY, b"[]")?;
-        shield_state.fail_loads.store(false, Ordering::Release);
+        shield_table.set_quarantine_list(Vec::new())?;
+        shield_table.fail_scans.store(false, Ordering::Release);
         let rev_err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -328,27 +442,23 @@ mod tests {
         assert!(!tracker.is_stale(130_000, DEFAULT_SECURITY_MAX_STALENESS_MS));
         assert!(tracker.is_stale(130_001, DEFAULT_SECURITY_MAX_STALENESS_MS));
 
-        let shield_state = Arc::new(ToggleShieldState::default());
+        let shield_table = Arc::new(ToggleShieldTable::default());
         let agent = start_multiplex(
             ServerConfig::loopback(0, TEST_TOKEN),
-            MultiplexServices::default().with_state(
-                StateServices::new().with_namespace(SHIELD_STATE_NS, shield_state.clone()),
-            ),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
         )?;
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
             AgentPoolConfig::loopback(TEST_TOKEN),
         )?;
-        shield_state.save(
-            QUARANTINE_LIST_KEY,
-            br#"[{"principal_id":"bob","reason":"anomaly","worm_lock_id":null,"incident_id":"inc-gk-2","quarantined_at_ms":1,"quarantined_by":"controller"}]"#,
-        )?;
+        let payload = br#"[{"principal_id":"bob","reason":"anomaly","worm_lock_id":null,"incident_id":"inc-gk-2","quarantined_at_ms":1,"quarantined_by":"controller"}]"#;
+        shield_table.set_quarantine_list(serde_json::from_slice(payload).unwrap())?;
         let quarantine = QuarantineSet::new();
         let revocations = AtomicUsize::new(0);
         let authz_syncs = AtomicUsize::new(0);
 
         // Fail quarantine load: revocation and authz_epoch still execute unconditionally.
-        shield_state.fail_loads.store(true, Ordering::Release);
+        shield_table.fail_scans.store(true, Ordering::Release);
         let (status, err) = sync_security_state_tracked(
             &tracker,
             &pool,
@@ -372,7 +482,7 @@ mod tests {
         assert_eq!(tracker.last_sync_at_ms(), 10_000);
 
         // Fail authz_epoch: quarantine still updates cleanly.
-        shield_state.fail_loads.store(false, Ordering::Release);
+        shield_table.fail_scans.store(false, Ordering::Release);
         let err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),

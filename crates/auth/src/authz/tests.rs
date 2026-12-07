@@ -6,18 +6,17 @@ use crate::{
     Authority, OidcConfig,
     sigv4::SigV4Request,
     sts::{AssumeWebIdentityParams, assume::AssumeRoleRequest},
-    test_support::{MemState, loopback_cfg, signed_sts_headers, xml_tag},
+    test_support::{CountingMemTable, loopback_cfg, mem_tables, signed_sts_headers, xml_tag},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::table::PlatformTableClient;
 use contracts::{
-    StateMutation, StatePage, StateStore, StateValue,
     authz::{
         AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, ContextNeeds, Decision, DenyReason,
         Principal, PrincipalKind,
     },
     events::CloudEvent,
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
-    state::RecordVisit,
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use http_body_util::Full;
@@ -39,38 +38,19 @@ use transport::http_client::{HttpClient, HttpRequest};
 
 #[derive(Default)]
 struct CountingStore {
-    inner: MemState,
-    list_calls: AtomicUsize,
+    inner: Arc<CountingMemTable>,
 }
 
 impl CountingStore {
     fn list_calls(&self) -> usize {
-        self.list_calls.load(Ordering::Acquire)
+        self.inner.list_calls()
     }
     fn reset_list_calls(&self) {
-        self.list_calls.store(0, Ordering::Release);
+        self.inner.query_calls.store(0, Ordering::Release);
+        self.inner.scan_calls.store(0, Ordering::Release);
     }
-}
-
-impl StateStore for CountingStore {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        self.inner.load(key)
-    }
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        self.inner.read_inline(visit)
-    }
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.inner.save(key, bytes)
-    }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.inner.remove(key)
-    }
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        self.list_calls.fetch_add(1, Ordering::AcqRel);
-        self.inner.list(prefix, after, limit)
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        self.inner.apply(changes)
+    fn client(&self) -> PlatformTableClient {
+        self.inner.into_client()
     }
 }
 
@@ -211,7 +191,7 @@ fn store_o1_quotas_and_cas_epoch_without_prefix_scan() -> Result<()> {
         max_roles_per_namespace: 2,
         ..AuthzQuotas::default()
     };
-    let store = AuthzStore::new(raw_store.clone(), raw_store.clone(), quotas)?;
+    let store = AuthzStore::new(raw_store.client(), quotas)?;
     let root = ActorAuthority::root();
 
     raw_store.reset_list_calls();
@@ -332,8 +312,7 @@ fn store_o1_quotas_and_cas_epoch_without_prefix_scan() -> Result<()> {
 
 #[test]
 fn store_cursor_pagination_and_dual_arn_resolution() -> Result<()> {
-    let mem = Arc::new(MemState::default());
-    let store = AuthzStore::new(mem.clone(), mem, AuthzQuotas::default())?;
+    let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
     let root = ActorAuthority::root();
 
     for ns in ["root", "alpha", "beta", "gamma"] {
@@ -444,8 +423,7 @@ fn store_cursor_pagination_and_dual_arn_resolution() -> Result<()> {
 
 #[test]
 fn delegation_authority_and_namespace_boundary_enforcement() -> Result<()> {
-    let mem = Arc::new(MemState::default());
-    let store = AuthzStore::new(mem.clone(), mem, AuthzQuotas::default())?;
+    let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
     let root = ActorAuthority::root();
 
     store.upsert_namespace(
@@ -626,15 +604,17 @@ fn delegation_authority_and_namespace_boundary_enforcement() -> Result<()> {
 
 #[tokio::test]
 async fn startup_refuses_legacy_rbac_and_mapping_keys_fail_closed() -> Result<()> {
-    let st1 = Arc::new(MemState::default());
+    use crate::table_store::{AuthTable, AuthTableKind};
+    let st1 = mem_tables();
     drop(Authority::new(st1.clone(), loopback_cfg()).await?);
-    st1.save("auth/v1/rbac/policy", br#"{}"#)?;
+    AuthTable::new(st1.clone(), AuthTableKind::Policies).save("auth/v1/rbac/policy", br#"{}"#)?;
     let err1 = Authority::new(st1, loopback_cfg()).await.err().unwrap();
     assert!(matches!(err1, Error::InvalidArgument(_)), "{err1:?}");
 
-    let st2 = Arc::new(MemState::default());
+    let st2 = mem_tables();
     drop(Authority::new(st2.clone(), loopback_cfg()).await?);
-    st2.save("auth/v1/mapping/old-role", br#"{}"#)?;
+    AuthTable::new(st2.clone(), AuthTableKind::Policies)
+        .save("auth/v1/mapping/old-role", br#"{}"#)?;
     let err2 = Authority::new(st2, loopback_cfg()).await.err().unwrap();
     assert!(matches!(err2, Error::InvalidArgument(_)), "{err2:?}");
     Ok(())
@@ -642,8 +622,7 @@ async fn startup_refuses_legacy_rbac_and_mapping_keys_fail_closed() -> Result<()
 
 #[test]
 fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilities() -> Result<()> {
-    let mem = Arc::new(MemState::default());
-    let store = Arc::new(AuthzStore::new(mem.clone(), mem, AuthzQuotas::default())?);
+    let store = Arc::new(AuthzStore::new(mem_tables(), AuthzQuotas::default())?);
     let root = ActorAuthority::root();
     store.upsert_namespace(
         &root,
@@ -850,7 +829,7 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
 #[tokio::test]
 async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining() -> Result<()> {
     let idp = CustomOidcServer::start().await;
-    let state = Arc::new(MemState::default());
+    let state = mem_tables();
     let mut cfg = loopback_cfg();
     let mut oidc = OidcConfig::new(&idp.issuer, "sts-client");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
@@ -1145,8 +1124,7 @@ roles:
 "#,
         None,
     )?;
-    let mem = Arc::new(MemState::default());
-    let store = AuthzStore::new(mem.clone(), mem, AuthzQuotas::default())?;
+    let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
     let r1 = bootstrap_from_file(&store, &tmp_path)?;
     let r2 = bootstrap_from_file(&store, &tmp_path)?;
     let _ = std::fs::remove_file(&tmp_path);
@@ -1167,7 +1145,7 @@ async fn http_authz_routes_crud_lint_pagination_actions_explain_and_capabilities
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("Strong-Admin-Pass-9876!".into()));
-    let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     let srv = auth.clone().serve(addr).await?;
     let cli = HttpClient::new(Default::default())?;
 

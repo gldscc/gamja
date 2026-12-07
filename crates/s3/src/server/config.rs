@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
-use contracts::{ObjectService, StateStore};
+use contracts::{ObjectService, table::PlatformTableClient};
 use model::{DatasetId, Error, Result};
 
 use super::staging::Quota;
@@ -13,7 +13,7 @@ pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send
 
 #[derive(Clone)]
 pub struct PersistentState {
-    pub records: Arc<dyn StateStore>,
+    pub tables: PlatformTableClient,
     pub parts: Arc<dyn ObjectService>,
 }
 
@@ -159,7 +159,9 @@ fn validate_buckets(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Quota>)> {
+pub(super) fn prepare_workspace(
+    config: &Config,
+) -> Result<(std::fs::File, Arc<Quota>, crate::multipart::S3Tables)> {
     let mp = &config.multipart;
     std::fs::create_dir_all(mp.multipart_dir.join("temporary"))?;
     let lock = std::fs::OpenOptions::new()
@@ -188,7 +190,7 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
             std::fs::remove_file(entry.path())?;
         }
     }
-    let used = crate::multipart::initialize(&mp.persistent_state)?;
+    let (tables, used) = crate::multipart::initialize(&mp.persistent_state)?;
     let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
-    Ok((lock, quota))
+    Ok((lock, quota, tables))
 }

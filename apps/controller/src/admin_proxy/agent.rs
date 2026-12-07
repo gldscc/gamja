@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     time::Duration,
 };
-use transport::{AgentClient, StateClient};
+use transport::AgentClient;
 
 struct AgentRpcOutcome {
     ok: bool,
@@ -356,17 +356,6 @@ pub(crate) fn build_agent_client_with_timeout(
     consensus.peer_pool().agent_client(rpc_addr, timeout)
 }
 
-pub(crate) fn build_agent_state_client_with_timeout(
-    consensus: &ConsensusEngine,
-    rpc_addr: SocketAddr,
-    namespace: &str,
-    timeout: Duration,
-) -> Result<StateClient> {
-    consensus
-        .peer_pool()
-        .state_client(rpc_addr, namespace, timeout)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_and_state_client_builders_reuse_pooled_mtls_clients_and_refresh_on_reload()
+    fn agent_and_extension_client_builders_reuse_pooled_mtls_clients_and_refresh_on_reload()
     -> Result<()> {
         use crate::{
             config::{
@@ -498,8 +487,8 @@ mod tests {
         let a2 = build_agent_client_with_timeout(&consensus, agent_addr, timeout)?;
         assert!(a1.shares_connection(&a2));
 
-        let s1 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
-        let s2 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        let s1 = consensus.peer_pool().branch_client(agent_addr, timeout)?;
+        let s2 = consensus.peer_pool().branch_client(agent_addr, timeout)?;
         assert!(s1.shares_connection(&s2));
 
         // Reloading controller TLS material must bump generation and refresh pooled clients.
@@ -512,8 +501,8 @@ mod tests {
         assert!(!a1.shares_connection(&a3));
         assert!(a3.shares_connection(&a4));
 
-        let s3 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
-        let s4 = build_agent_state_client_with_timeout(&consensus, agent_addr, "branch", timeout)?;
+        let s3 = consensus.peer_pool().branch_client(agent_addr, timeout)?;
+        let s4 = consensus.peer_pool().branch_client(agent_addr, timeout)?;
         assert!(!s1.shares_connection(&s3));
         assert!(s3.shares_connection(&s4));
         Ok(())

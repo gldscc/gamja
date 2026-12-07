@@ -1,5 +1,17 @@
 use crate::support::*;
-use contracts::{ObjectService, StateStore};
+use contracts::{
+    ObjectService,
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
+    test_support::MemTable,
+};
 use model::*;
 use std::sync::{
     Arc,
@@ -15,11 +27,12 @@ struct Counters {
 
 async fn start_clone(
     p: &pool::Pool,
+    recs: PlatformTableClient,
     lost: bool,
 ) -> (
     Running,
     Arc<dyn ObjectService>,
-    Arc<dyn StateStore>,
+    PlatformTableClient,
     Arc<Counters>,
 ) {
     let ctr = Arc::new(Counters {
@@ -45,7 +58,6 @@ async fn start_clone(
         Ok(())
     }));
     let objs: Arc<dyn ObjectService> = Arc::new(h);
-    let recs = p.protocol_records("clone-state").unwrap();
     let srv = Running::with_stores(objs.clone(), recs.clone(), |_| {}).await;
     (srv, objs, recs, ctr)
 }
@@ -56,9 +68,10 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     let img = dir.path().join("pool.img");
     let body = pattern(128 * 1024, 17);
     let lost_target;
+    let shared_recs = mem_tables();
     {
         let p = pool(&img);
-        let (srv, objs, recs, ctr) = start_clone(&p, true).await;
+        let (srv, objs, recs, ctr) = start_clone(&p, shared_recs.clone(), true).await;
 
         // 1. Wrong digest fails immediately via ingress-recorded SHA-256 (0 bytes downloaded),
         // without quota leak on cancel.
@@ -77,7 +90,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
             (0, 0, 0)
         );
         assert_eq!(srv.del(&path(&loc)).await.status, 204);
-        assert_eq!(ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes(), 0);
+        assert_eq!(ctl(&recs).1 - srv.gateway.leased_spool_bytes(), 0);
 
         // 2. Lost clone reply is not auto-retried and preserves source + quota across reopen.
         let loc = srv.begin("lost").await;
@@ -87,8 +100,8 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
             (
                 ctr.clones.load(Ordering::Relaxed),
                 ctr.read_calls.load(Ordering::Relaxed),
-                ctl(recs.as_ref()).0,
-                ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes(),
+                ctl(&recs).0,
+                ctl(&recs).1 - srv.gateway.leased_spool_bytes(),
             ),
             (1, 0, 1, body.len() as u64)
         );
@@ -104,7 +117,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
 
     // 3. Reopen resolves lost clone reply on explicit retry with zero re-downloads and cleans up.
     let p = pool::Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
-    let (srv, objs, recs, ctr) = start_clone(&p, false).await;
+    let (srv, objs, recs, ctr) = start_clone(&p, shared_recs, false).await;
     let res = srv.put(&lost_target, &[]).await;
     assert_eq!(
         (
@@ -117,12 +130,12 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     );
     assert_eq!(
         (
-            ctl(recs.as_ref()).0,
-            ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes()
+            ctl(&recs).0,
+            ctl(&recs).1 - srv.gateway.leased_spool_bytes()
         ),
         (0, 0)
     );
-    assert!(recs.list("gc/", None, 128).unwrap().keys.is_empty());
+    assert!(list_upload_keys(&recs, "gc/").is_empty());
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -143,19 +156,14 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     );
     let upload_id = path(&loc).rsplit('/').next().unwrap().to_owned();
     let pkey = format!("part/{upload_id}/00000000");
-    let raw_part = recs.load(&pkey).unwrap().unwrap();
+    let raw_part = load_upload_val(&recs, &pkey).unwrap();
     let mut incomplete_part: serde_json::Value = serde_json::from_slice(&raw_part).unwrap();
     incomplete_part.as_object_mut().unwrap().remove("sha256");
     incomplete_part
         .as_object_mut()
         .unwrap()
         .remove("object_version");
-    recs.apply(&[contracts::StateMutation {
-        key: pkey,
-        condition: contracts::StateCondition::Any,
-        value: Some(serde_json::to_vec(&incomplete_part).unwrap()),
-    }])
-    .unwrap();
+    save_upload_val(&recs, &pkey, &serde_json::to_vec(&incomplete_part).unwrap());
 
     let before = ctr.clones.load(Ordering::Relaxed);
     let reads_before = ctr.read_calls.load(Ordering::Relaxed);
@@ -175,7 +183,7 @@ async fn verified_clone_zero_redownload_and_version_tamper_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("clone_fast.img");
     let p = pool(&img);
-    let (srv, objs, _recs, ctr) = start_clone(&p, false).await;
+    let (srv, objs, _recs, ctr) = start_clone(&p, mem_tables(), false).await;
 
     // 1. Single-part inline upload (<= 128 KiB inline spool threshold) clones with 0 get_range calls.
     let small = pattern(64 * 1024, 31);
@@ -275,7 +283,7 @@ async fn multi_chunk_patch_compose_reads_zero_payload_bytes_and_rejects_bad_dige
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("compose.img");
     let p = pool(&img);
-    let (srv, _objs, _recs, ctr) = start_clone(&p, false).await;
+    let (srv, _objs, _recs, ctr) = start_clone(&p, mem_tables(), false).await;
 
     let chunk1 = pattern(70 * 1024, 11);
     let chunk2 = pattern(55 * 1024, 29);
@@ -365,33 +373,78 @@ async fn multi_chunk_patch_compose_reads_zero_payload_bytes_and_rejects_bad_dige
 
 #[tokio::test]
 async fn concurrent_patch_appends_across_repos_batch_control_cas() {
-    struct CountingRecords {
-        inner: Arc<dyn StateStore>,
+    #[derive(Default)]
+    struct CountingTables {
+        inner: MemTable,
         control_applies: AtomicUsize,
     }
-    impl StateStore for CountingRecords {
-        fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
-            self.inner.load(key)
+    impl TablePort for CountingTables {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
         }
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.inner.save(key, value)
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
         }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.inner.remove(key)
-        }
-        fn list(
-            &self,
-            prefix: &str,
-            after: Option<&str>,
-            limit: usize,
-        ) -> Result<contracts::StatePage> {
-            self.inner.list(prefix, after, limit)
-        }
-        fn apply(&self, changes: &[contracts::StateMutation]) -> Result<()> {
-            if changes.iter().any(|change| change.key == "control") {
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            if matches!(&req.key.pk, KeyScalar::String(k) if k == "quota/bytes") {
                 self.control_applies.fetch_add(1, Ordering::Relaxed);
             }
-            self.inner.apply(changes)
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+    impl PartitionDirectoryPort for CountingTables {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+    impl PlatformTableEnsurePort for CountingTables {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
         }
     }
 
@@ -400,11 +453,9 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
     let objs: Arc<dyn ObjectService> = Arc::new(HookObjects::new(
         p.tenant_protocol_objects("spool-cas-blobs").unwrap(),
     ));
-    let recs = Arc::new(CountingRecords {
-        inner: p.protocol_records("spool-cas-state").unwrap(),
-        control_applies: AtomicUsize::new(0),
-    });
-    let srv = Running::with_stores(objs, recs.clone(), |_| {}).await;
+    let recs = Arc::new(CountingTables::default());
+    let client = PlatformTableClient::from_unified(Arc::clone(&recs));
+    let srv = Running::with_stores(objs, client.clone(), |_| {}).await;
 
     let mut uploads = Vec::new();
     for i in 0..8u64 {
@@ -454,5 +505,5 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
     }
 
     srv.stop().await;
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(ctl(&client), (0, 0));
 }

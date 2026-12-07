@@ -59,54 +59,6 @@ pub(crate) async fn upload_class(
     finish(result)
 }
 
-pub(crate) async fn upload_prefixed_class(
-    prefixed: Bytes,
-    body: InboundBody,
-    state: &ServerState,
-    class: Class,
-    prefix_limit: usize,
-    max_body_bytes: u64,
-    dispatch: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
-) -> Response<ResponseBody> {
-    let permit = match admit_class(state, class, prefix_limit + 4 * wire::FRAME_BYTES).await {
-        Ok(permit) => permit,
-        Err(e) => return reply_error(e),
-    };
-    let (sender, receiver) = mpsc::channel(2);
-    let task = tokio::task::spawn_blocking(move || {
-        let _hold = &permit;
-        model::io::with_class(permit.class, || {
-            dispatch(&mut limits::InputReader::new(receiver))
-        })
-        .map_err(upload_error)
-    });
-    let timeout = state.config.request_timeout;
-    let pump = async move {
-        let mut sent = 0u64;
-        for chunk in prefixed.chunks(wire::FRAME_BYTES) {
-            sent = match sent.checked_add(chunk.len() as u64) {
-                Some(n) if n <= max_body_bytes => n,
-                _ => {
-                    let _ = sender
-                        .send(limits::Input::Failed(io::ErrorKind::FileTooLarge))
-                        .await;
-                    return;
-                }
-            };
-            if sender
-                .send(limits::Input::Data(Bytes::copy_from_slice(chunk)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        limits::pump(body, sender, max_body_bytes - sent, timeout).await;
-    };
-    let (_, result) = tokio::join!(pump, task);
-    finish(result)
-}
-
 pub(crate) fn stream(
     permit: Work,
     length: u64,

@@ -7,10 +7,11 @@ use crate::{
     storage, wire,
 };
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     registry::{Image, Manifest, Page, Registry},
+    table::PlatformTableClient,
 };
-use model::{Error, Result};
+use model::{ChunkId, Error, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
@@ -36,14 +37,14 @@ impl Gateway {
 }
 
 impl Console {
-    /// Construct a standalone registry metadata/console handle backed by `objects` and `records`
+    /// Construct a standalone registry metadata/console handle backed by `objects` and `tables`
     /// without starting an HTTP [`Gateway`] or requiring an HTTP [`Authorizer`](crate::Authorizer).
     pub fn new(
         objects: Arc<dyn ObjectService>,
-        records: Arc<dyn StateStore>,
+        tables: PlatformTableClient,
         config: Config,
     ) -> Result<Self> {
-        let state = init_state(PersistentState::new(objects, records), config, None)?;
+        let state = init_state(PersistentState::new(objects, tables), config, None, false)?;
         Ok(Self {
             state: ConsoleState::Strong(state),
         })
@@ -76,13 +77,15 @@ impl Console {
         f(&state).map_err(Error::from)
     }
 }
+
 fn bounds(after: Option<&str>, limit: usize) -> Result<()> {
     if !(1..=64).contains(&limit) || after.is_some_and(|s| s.len() > 1024) {
         return Err(Error::InvalidArgument("invalid registry page".into()));
     }
     Ok(())
 }
-fn image(reference: String, r: Record, raw: &[u8]) -> wire::Result<Image> {
+
+fn image(reference: String, r: Record, rev: ChunkId) -> wire::Result<Image> {
     wire::digest(&r.digest)?;
     if r.media.len() > 256 {
         return Err(wire::Error::new(500, "UNKNOWN", "invalid media type"));
@@ -90,74 +93,40 @@ fn image(reference: String, r: Record, raw: &[u8]) -> wire::Result<Image> {
     Ok(Image {
         reference,
         digest: r.digest,
-        revision: manifest::revision(raw),
+        revision: manifest::revision(rev),
         media_type: r.media,
         manifest_bytes: r.size,
     })
 }
-fn load_batch_values(
-    state: &State,
-    keys: &[String],
-) -> wire::Result<Vec<Option<contracts::StateValue>>> {
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let values = state.records.load_batch(&key_refs)?;
-    if values.len() != keys.len() {
-        return Err(wire::Error::new(
-            500,
-            "UNKNOWN",
-            "registry state batch size mismatch",
-        ));
-    }
-    Ok(values)
-}
 
-fn load_manifest_page(state: &State, keys: &[String], items: &mut Vec<Image>) -> wire::Result<()> {
-    for raw in load_batch_values(state, keys)?.into_iter().flatten() {
-        let (record, raw) = storage::decode::<Record>(raw)?;
-        items.push(image(record.digest.clone(), record, &raw)?);
-    }
-    Ok(())
-}
-
-fn load_tag_page(
+fn append_tag_page(
     state: &State,
     repo: &str,
-    keys: &[String],
+    tags: Vec<(Tag, ChunkId)>,
     items: &mut Vec<Image>,
 ) -> wire::Result<()> {
-    let tag_values = load_batch_values(state, keys)?;
-    let mut parsed = Vec::with_capacity(tag_values.len());
-    let mut seen_manifests = HashSet::new();
-    let mut manifest_keys = Vec::new();
-    for raw in tag_values.into_iter().flatten() {
-        let (tag, raw) = storage::decode::<Tag>(raw)?;
+    let mut seen_digests = HashSet::new();
+    let mut digests = Vec::new();
+    for (tag, _) in &tags {
         wire::digest(&tag.digest)?;
         if !wire::tag(&tag.name) {
             return Err(wire::Error::new(500, "UNKNOWN", "invalid tag"));
         }
-        let mkey = manifest::mkey(repo, &tag.digest);
-        if seen_manifests.insert(mkey.clone()) {
-            manifest_keys.push(mkey.clone());
+        if seen_digests.insert(tag.digest.clone()) {
+            digests.push(tag.digest.clone());
         }
-        parsed.push((tag, raw, mkey));
     }
-    if manifest_keys.is_empty() {
+    if digests.is_empty() {
         return Ok(());
     }
-    let manifest_values = load_batch_values(state, &manifest_keys)?;
-    let mut records_by_key = HashMap::with_capacity(manifest_keys.len());
-    for (mkey, entry) in manifest_keys.into_iter().zip(manifest_values) {
-        if let Some(raw) = entry
-            && let Ok((record, _)) = storage::decode::<Record>(raw)
-        {
-            records_by_key.insert(mkey, record);
-        }
-    }
-    for (tag, raw, mkey) in parsed {
-        if let Some(record) = records_by_key.get(&mkey)
+    let records: HashMap<String, Record> = storage::batch_get_manifests(state, repo, &digests)?
+        .into_iter()
+        .collect();
+    for (tag, rev) in tags {
+        if let Some(record) = records.get(&tag.digest)
             && record.incarnation == tag.incarnation
         {
-            items.push(image(tag.name, record.clone(), &raw)?);
+            items.push(image(tag.name, record.clone(), rev)?);
         }
     }
     Ok(())
@@ -182,32 +151,15 @@ impl Registry for Console {
             if let Some(after) = after {
                 wire::repository(after)?;
             }
-            let cursor = after.map(|s| format!("repo/{}", model::hex::encode(s.as_bytes())));
-            let start = format!("repo/{}", model::hex::encode(prefix.as_bytes()));
-            let page = state.records.list(&start, cursor.as_deref(), limit)?;
-            let mut items = Vec::with_capacity(page.keys.len());
-            if !page.keys.is_empty() {
-                for entry in load_batch_values(state, &page.keys)? {
-                    let raw = entry.ok_or_else(|| {
-                        wire::Error::new(500, "UNKNOWN", "repository marker missing")
-                    })?;
-                    if raw.len() > 255 {
-                        return Err(wire::Error::new(
-                            500,
-                            "UNKNOWN",
-                            "invalid repository marker",
-                        ));
-                    }
-                    let name = std::str::from_utf8(&raw)
-                        .map_err(|_| wire::Error::new(500, "UNKNOWN", "invalid repository name"))?;
-                    wire::repository(name)?;
-                    items.push(name.into());
-                }
+            let (items, more) = storage::list_repos(state, prefix, after, limit)?;
+            for name in &items {
+                wire::repository(name)?;
             }
-            let next_cursor = page.next_cursor.and_then(|_| items.last().cloned());
+            let next_cursor = if more { items.last().cloned() } else { None };
             Ok(Page { items, next_cursor })
         })
     }
+
     fn images(
         &self,
         repo: &str,
@@ -221,38 +173,44 @@ impl Registry for Console {
             if !storage::repo_exists(state, repo)? {
                 return Err(wire::Error::new(404, "NAME_UNKNOWN", "repository unknown"));
             }
-            let prefix = if manifests {
-                format!("m/{}/", model::hex::encode(repo.as_bytes()))
-            } else {
-                manifest::tprefix(repo)
-            };
-            if let Some(last) = after
-                && !last.starts_with(&prefix)
-            {
-                return Err(wire::Error::new(400, "UNKNOWN", "invalid registry cursor"));
+            if let Some(last) = after {
+                if manifests {
+                    wire::digest(last)?;
+                } else if !wire::tag(last) {
+                    return Err(wire::Error::new(400, "UNKNOWN", "invalid registry cursor"));
+                }
             }
             let mut cursor = after.map(str::to_owned);
             let mut items = Vec::new();
             let mut more = false;
             let mut scanned = 0;
             while items.len() < limit && scanned < 256 {
-                let page = state.records.list(
-                    &prefix,
-                    cursor.as_deref(),
-                    (limit - items.len()).max(1).min(256 - scanned),
-                )?;
-                if page.keys.is_empty() {
-                    more = false;
-                    break;
-                }
-                cursor = page.keys.last().cloned();
-                scanned += page.keys.len();
+                let want = (limit - items.len()).max(1).min(256 - scanned);
                 if manifests {
-                    load_manifest_page(state, &page.keys, &mut items)?;
+                    let (page, has_more) =
+                        storage::list_manifests(state, repo, cursor.as_deref(), want)?;
+                    if page.is_empty() {
+                        more = false;
+                        break;
+                    }
+                    scanned += page.len();
+                    for (record, rev) in page {
+                        cursor = Some(record.digest.clone());
+                        items.push(image(record.digest.clone(), record, rev)?);
+                    }
+                    more = has_more;
                 } else {
-                    load_tag_page(state, repo, &page.keys, &mut items)?;
+                    let (page, has_more) =
+                        storage::list_tags(state, repo, cursor.as_deref(), want)?;
+                    if page.is_empty() {
+                        more = false;
+                        break;
+                    }
+                    scanned += page.len();
+                    cursor = page.last().map(|(t, _)| t.name.clone());
+                    append_tag_page(state, repo, page, &mut items)?;
+                    more = has_more;
                 }
-                more = page.next_cursor.is_some();
                 if !more {
                     break;
                 }
@@ -263,23 +221,21 @@ impl Registry for Console {
             })
         })
     }
+
     fn manifest(&self, repo: &str, reference: &str) -> Result<Manifest> {
         self.work(2 * 1024 * 1024, |state| {
             detail::read(state, repo, reference)
         })
     }
+
     fn create_repository(&self, repo: &str) -> Result<()> {
         self.work(4096, |state| {
             wire::repository(repo)?;
-            let key = format!("repo/{}", model::hex::encode(repo.as_bytes()));
-            state.records.apply(&[contracts::StateMutation {
-                key,
-                condition: contracts::StateCondition::Missing,
-                value: Some(repo.as_bytes().to_vec()),
-            }])?;
+            storage::create_repo_strict(state, repo)?;
             Ok(())
         })
     }
+
     fn delete(&self, repo: &str, reference: &str, revision: &str) -> Result<()> {
         self.work(8192, |state| {
             wire::repository(repo)?;
@@ -298,7 +254,20 @@ impl Registry for Console {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{StateCondition, StateMutation, StatePage, StateValue};
+    use contracts::{
+        table::{
+            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+            PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
+            TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            platform_specs::{registry_manifests_spec, registry_tags_spec},
+        },
+        test_support::MemTable,
+    };
     use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
@@ -343,72 +312,103 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MemRecords(Mutex<BTreeMap<String, Vec<u8>>>);
-    impl StateStore for MemRecords {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self.0.lock().get(key).cloned().map(StateValue::from))
+    struct CountingTables {
+        inner: MemTable,
+        get_calls: Mutex<Vec<String>>,
+        query_calls: Mutex<usize>,
+        batch_calls: Mutex<Vec<usize>>,
+    }
+
+    impl CountingTables {
+        fn client(self: &Arc<Self>) -> PlatformTableClient {
+            PlatformTableClient::from_unified(Arc::clone(self))
         }
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.0.lock().insert(key.to_owned(), value.to_vec());
-            Ok(())
+        fn reset_counts(&self) {
+            self.get_calls.lock().clear();
+            *self.query_calls.lock() = 0;
+            self.batch_calls.lock().clear();
         }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.0.lock().remove(key);
-            Ok(())
+    }
+
+    impl TablePort for CountingTables {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
         }
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let guard = self.0.lock();
-            let mut keys = Vec::new();
-            for key in guard.keys() {
-                if key.starts_with(prefix) && after.is_none_or(|cursor| key.as_str() > cursor) {
-                    keys.push(key.clone());
-                    if keys.len() == limit {
-                        break;
-                    }
-                }
-            }
-            let next_cursor = if keys.len() == limit {
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.get_calls.lock().push(format!("{:?}", req.key.sk));
+            self.inner.get_item(req)
         }
-        fn apply(&self, mutations: &[StateMutation]) -> Result<()> {
-            let mut guard = self.0.lock();
-            for mutation in mutations {
-                let exists = guard.contains_key(&mutation.key);
-                match mutation.condition {
-                    StateCondition::Missing if exists => {
-                        return Err(Error::Conflict("key exists".into()));
-                    }
-                    StateCondition::Revision(rev)
-                        if guard
-                            .get(&mutation.key)
-                            .is_none_or(|cur| model::ChunkId::from_bytes(cur) != rev) =>
-                    {
-                        return Err(Error::Conflict("revision mismatch".into()));
-                    }
-                    _ => {}
-                }
-                match &mutation.value {
-                    Some(value) => {
-                        guard.insert(mutation.key.clone(), value.clone());
-                    }
-                    None => {
-                        guard.remove(&mutation.key);
-                    }
-                }
-            }
-            Ok(())
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            *self.query_calls.lock() += 1;
+            self.inner.query(req)
+        }
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
+            self.batch_calls.lock().push(total);
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl PartitionDirectoryPort for CountingTables {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+
+    impl PlatformTableEnsurePort for CountingTables {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
         }
     }
 
     #[test]
     fn standalone_console_operates_without_gateway() {
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let console = Console::new(
             Arc::new(EmptyObjects),
-            Arc::new(MemRecords::default()),
+            tables,
             Config::stateless(DatasetId::SYSTEM),
         )
         .unwrap();
@@ -417,51 +417,8 @@ mod tests {
         assert_eq!(page.items, vec!["team/app".to_owned()]);
     }
 
-    #[derive(Default)]
-    struct CountingRecords {
-        inner: MemRecords,
-        load_keys: Mutex<Vec<String>>,
-        batch_calls: Mutex<Vec<Vec<String>>>,
-    }
-
-    impl CountingRecords {
-        fn reset_counts(&self) {
-            self.load_keys.lock().clear();
-            self.batch_calls.lock().clear();
-        }
-    }
-
-    impl StateStore for CountingRecords {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            self.load_keys.lock().push(key.to_owned());
-            self.inner.load(key)
-        }
-        fn load_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
-            self.batch_calls
-                .lock()
-                .push(keys.iter().map(|k| (*k).to_owned()).collect());
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                out.push(self.inner.load(key)?);
-            }
-            Ok(out)
-        }
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.inner.save(key, value)
-        }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.inner.remove(key)
-        }
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            self.inner.list(prefix, after, limit)
-        }
-        fn apply(&self, mutations: &[StateMutation]) -> Result<()> {
-            self.inner.apply(mutations)
-        }
-    }
-
     fn seed_manifest_record(
-        records: &dyn StateStore,
+        tables: &Arc<CountingTables>,
         repo: &str,
         digest: &str,
         inc: &str,
@@ -481,12 +438,37 @@ mod tests {
             annotations: BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&record).unwrap();
-        records.save(&manifest::mkey(repo, digest), &bytes).unwrap();
+        let rev = ChunkId::from_bytes(&bytes);
+        let tid = tables
+            .client()
+            .ensure_table(&registry_manifests_spec())
+            .unwrap();
+        let sk = storage::manifest_sk(digest);
+        let item = BTreeMap::from([
+            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
+            ("digest".to_owned(), AttributeValue::S(sk.clone())),
+            ("kind".to_owned(), AttributeValue::S("manifest".to_owned())),
+            (
+                "repo_digest".to_owned(),
+                AttributeValue::S(format!("{repo}\0{sk}")),
+            ),
+            ("val".to_owned(), AttributeValue::B(bytes.clone())),
+            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        ]);
+        tables
+            .inner
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
         bytes
     }
 
     fn seed_tag_record(
-        records: &dyn StateStore,
+        tables: &Arc<CountingTables>,
         repo: &str,
         tag_name: &str,
         digest: &str,
@@ -498,18 +480,40 @@ mod tests {
             name: tag_name.to_owned(),
         };
         let bytes = serde_json::to_vec(&tag).unwrap();
-        records
-            .save(&manifest::tkey(repo, tag_name), &bytes)
+        let rev = ChunkId::from_bytes(&bytes);
+        let tid = tables.client().ensure_table(&registry_tags_spec()).unwrap();
+        let item = BTreeMap::from([
+            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
+            (
+                "tag".to_owned(),
+                AttributeValue::S(storage::tag_sk(tag_name)),
+            ),
+            ("digest".to_owned(), AttributeValue::S(digest.to_owned())),
+            (
+                "repo_tag".to_owned(),
+                AttributeValue::S(format!("{repo}\0{tag_name}")),
+            ),
+            ("val".to_owned(), AttributeValue::B(bytes.clone())),
+            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        ]);
+        tables
+            .inner
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
             .unwrap();
         bytes
     }
 
     #[test]
-    fn repositories_and_images_use_load_batch_with_zero_entry_loads() {
-        let records = Arc::new(CountingRecords::default());
+    fn repositories_and_images_use_batch_queries_with_zero_entry_loads() {
+        let tables = Arc::new(CountingTables::default());
         let console = Console::new(
             Arc::new(EmptyObjects),
-            records.clone(),
+            tables.client(),
             Config::stateless(DatasetId::SYSTEM),
         )
         .unwrap();
@@ -519,13 +523,12 @@ mod tests {
             console.create_repository(repo).unwrap();
         }
 
-        // 1. repositories() with 20 repos: 1 load_batch call of 20 keys, 0 single-key loads.
-        records.reset_counts();
+        // 1. repositories() with 20 repos: 1 GSI query call, 0 single-key gets.
+        tables.reset_counts();
         let repo_page = console.repositories("", None, 20).unwrap();
         assert_eq!(repo_page.items, expected_repos);
-        assert!(records.load_keys.lock().is_empty());
-        assert_eq!(records.batch_calls.lock().len(), 1);
-        assert_eq!(records.batch_calls.lock()[0].len(), 20);
+        assert!(tables.get_calls.lock().is_empty());
+        assert_eq!(*tables.query_calls.lock(), 1);
 
         // 2. images() for 20 tags pointing to 10 distinct manifests (2 tags per manifest).
         let repo = "team/repo-00";
@@ -534,18 +537,25 @@ mod tests {
         let mut expected_manifest_revs = Vec::new();
         for m in 0..10usize {
             let digest = format!("sha256:{m:064x}");
-            let mraw = seed_manifest_record(records.as_ref(), repo, &digest, "inc-1");
-            expected_manifest_revs.push((digest.clone(), manifest::revision(&mraw)));
+            let mraw = seed_manifest_record(&tables, repo, &digest, "inc-1");
+            expected_manifest_revs.push((
+                digest.clone(),
+                manifest::revision(ChunkId::from_bytes(&mraw)),
+            ));
             expected_digests.push(digest);
         }
         for i in 0..20usize {
             let tag_name = format!("v{i:02}");
             let digest = &expected_digests[i % 10];
-            let traw = seed_tag_record(records.as_ref(), repo, &tag_name, digest, "inc-1");
-            expected_tag_revs.push((tag_name, digest.clone(), manifest::revision(&traw)));
+            let traw = seed_tag_record(&tables, repo, &tag_name, digest, "inc-1");
+            expected_tag_revs.push((
+                tag_name,
+                digest.clone(),
+                manifest::revision(ChunkId::from_bytes(&traw)),
+            ));
         }
 
-        records.reset_counts();
+        tables.reset_counts();
         let tag_page = console.images(repo, false, None, 20).unwrap();
         assert_eq!(tag_page.items.len(), 20);
         for (item, (exp_tag, exp_digest, exp_rev)) in
@@ -556,20 +566,12 @@ mod tests {
             assert_eq!(&item.revision, exp_rev);
             assert_eq!(item.manifest_bytes, 512);
         }
-        // Only the repo existence check may call single-key load; 0 list entries call load().
-        let single_loads = records.load_keys.lock().clone();
-        assert!(
-            single_loads.iter().all(|k| k.starts_with("repo/")),
-            "unexpected single-key load for list entries: {single_loads:?}"
-        );
-        // Exactly 2 load_batch calls: 20 tag keys + 10 distinct manifest keys.
-        let batches = records.batch_calls.lock().clone();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), 20);
-        assert_eq!(batches[1].len(), 10);
+        assert_eq!(tables.get_calls.lock().len(), 1);
+        assert_eq!(*tables.query_calls.lock(), 1);
+        assert_eq!(tables.batch_calls.lock().as_slice(), &[10]);
 
-        // 3. images() for manifests == true: 1 load_batch call of 10 keys, 0 entry loads.
-        records.reset_counts();
+        // 3. images() for manifests == true: 1 query, 0 entry single gets.
+        tables.reset_counts();
         let manifest_page = console.images(repo, true, None, 20).unwrap();
         assert_eq!(manifest_page.items.len(), 10);
         for (item, (exp_digest, exp_rev)) in manifest_page
@@ -581,79 +583,47 @@ mod tests {
             assert_eq!(&item.digest, exp_digest);
             assert_eq!(&item.revision, exp_rev);
         }
-        let manifest_single_loads = records.load_keys.lock().clone();
-        assert!(
-            manifest_single_loads.iter().all(|k| k.starts_with("repo/")),
-            "unexpected single-key load for manifest list entries: {manifest_single_loads:?}"
-        );
-        let manifest_batches = records.batch_calls.lock().clone();
-        assert_eq!(manifest_batches.len(), 1);
-        assert_eq!(manifest_batches[0].len(), 10);
+        assert_eq!(tables.get_calls.lock().len(), 1);
+        assert_eq!(*tables.query_calls.lock(), 1);
+        assert!(tables.batch_calls.lock().is_empty());
     }
 
     #[test]
     fn console_batch_handles_empty_pages_missing_manifests_and_stale_incarnations() {
-        let records = Arc::new(CountingRecords::default());
+        let tables = Arc::new(CountingTables::default());
         let console = Console::new(
             Arc::new(EmptyObjects),
-            records.clone(),
+            tables.client(),
             Config::stateless(DatasetId::SYSTEM),
         )
         .unwrap();
 
-        // Empty repository list does not issue load_batch.
-        records.reset_counts();
+        tables.reset_counts();
         let empty_repos = console.repositories("", None, 10).unwrap();
         assert!(empty_repos.items.is_empty());
         assert!(empty_repos.next_cursor.is_none());
-        assert!(records.batch_calls.lock().is_empty());
+        assert!(tables.batch_calls.lock().is_empty());
 
         console.create_repository("team/edge").unwrap();
-        // Empty images page does not issue load_batch.
-        records.reset_counts();
+        tables.reset_counts();
         let empty_tags = console.images("team/edge", false, None, 10).unwrap();
         assert!(empty_tags.items.is_empty());
         assert!(empty_tags.next_cursor.is_none());
-        assert!(records.batch_calls.lock().is_empty());
+        assert!(tables.batch_calls.lock().is_empty());
 
-        // Mix of valid tag, stale-incarnation tag, and dangling (missing manifest) tag.
         let d_valid = format!("sha256:{:064x}", 1);
         let d_missing = format!("sha256:{:064x}", 2);
-        seed_manifest_record(records.as_ref(), "team/edge", &d_valid, "inc-live");
-        seed_tag_record(
-            records.as_ref(),
-            "team/edge",
-            "a-valid",
-            &d_valid,
-            "inc-live",
-        );
-        seed_tag_record(
-            records.as_ref(),
-            "team/edge",
-            "b-stale",
-            &d_valid,
-            "inc-old",
-        );
-        seed_tag_record(
-            records.as_ref(),
-            "team/edge",
-            "c-dangling",
-            &d_missing,
-            "inc-1",
-        );
+        seed_manifest_record(&tables, "team/edge", &d_valid, "inc-live");
+        seed_tag_record(&tables, "team/edge", "a-valid", &d_valid, "inc-live");
+        seed_tag_record(&tables, "team/edge", "b-stale", &d_valid, "inc-old");
+        seed_tag_record(&tables, "team/edge", "c-dangling", &d_missing, "inc-1");
 
-        records.reset_counts();
+        tables.reset_counts();
         let page = console.images("team/edge", false, None, 10).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].reference, "a-valid");
         assert_eq!(page.items[0].digest, d_valid);
-        assert!(
-            records
-                .load_keys
-                .lock()
-                .iter()
-                .all(|k| k.starts_with("repo/"))
-        );
-        assert_eq!(records.batch_calls.lock().len(), 2);
+        assert_eq!(tables.get_calls.lock().len(), 1);
+        assert_eq!(tables.batch_calls.lock().as_slice(), &[2]);
     }
 }

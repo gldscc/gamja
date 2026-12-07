@@ -3,7 +3,7 @@
 //!
 //! Connects remotely to `gamja-agent:7000` via `transport::bootstrap` (`GAMJA_CONTROLLER`+
 //! `GAMJA_JOIN_TOKEN` or direct `GAMJA_AGENT`), using `ObjectClient(protocol:registry)`,
-//! `StateClient(registry)`, and `auth::Authority(StateClient(identity))` with ZERO
+//! `PlatformTableClient` (`_gamja.registry.*`, `_gamja.auth.*`), with ZERO
 //! `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`webdav`/`dashboard` dependencies.
 
 pub mod config;

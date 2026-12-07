@@ -12,6 +12,7 @@ pub mod hybrid;
 pub mod hybrid_search;
 mod metrics;
 pub mod pipeline;
+mod platform;
 pub mod projection;
 mod registry;
 pub mod scanner;
@@ -71,6 +72,7 @@ pub struct TableEngine {
     pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
+    ensure_lock: Arc<Mutex<()>>,
     schema_catalog: SchemaCatalog,
     vector_registry: VectorIndexRegistry,
     cold_runtime: ColdTierRuntime,
@@ -110,6 +112,7 @@ impl TableEngine {
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
+            ensure_lock: Arc::new(Mutex::new(())),
             schema_catalog,
             vector_registry,
             cold_runtime,

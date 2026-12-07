@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-use contracts::StateMutation;
+use contracts::table::TransactWriteAction;
 use model::DatasetId;
 use parking_lot::Mutex;
 use s3s::{S3ErrorCode, S3Result, dto::ChecksumAlgorithm};
@@ -26,9 +26,9 @@ use tokio::sync::{Semaphore, oneshot};
 use super::{
     Phase, RETRIES, SESSION_CHARGE, Upload,
     common::{NewSessionParams, new_session},
-    dataset_key, index_key, quota,
-    records::{encode, missing},
-    ttl_key, upload_key,
+    quota,
+    records::{BUCKET_TTL, build_bucket_item, build_upload_item, missing_cond, upload_ttl_secs},
+    ttl_sk,
 };
 use crate::{
     Gateway,
@@ -37,8 +37,8 @@ use crate::{
 };
 
 const MAX_QUEUED_CREATES: usize = 16;
-const MUTATIONS_PER_CREATE: usize = 4;
-const MAX_BATCH_CREATES: usize = (contracts::state::MAX_STATE_MUTATIONS - 1) / MUTATIONS_PER_CREATE;
+const MUTATIONS_PER_CREATE: usize = 2;
+const MAX_BATCH_CREATES: usize = 7;
 
 type CreateResult = (String, String, String);
 
@@ -309,8 +309,9 @@ struct PreparedCreate {
 }
 
 fn prepare_create(
+    state: &State,
     item: PendingItem,
-    mutations: &mut Vec<StateMutation>,
+    mutations: &mut Vec<TransactWriteAction>,
 ) -> S3Result<PreparedCreate> {
     let PendingItem {
         params,
@@ -338,10 +339,19 @@ fn prepare_create(
         phase: Phase::Open,
         inflight: None,
     };
-    mutations.push(missing(upload_key(&id), encode(&upload)?));
-    mutations.push(missing(index_key(&upload), id.as_bytes().to_vec()));
-    mutations.push(missing(dataset_key(&upload), id.as_bytes().to_vec()));
-    mutations.push(missing(ttl_key(&upload), id.as_bytes().to_vec()));
+    let ttl = upload_ttl_secs(&upload, state);
+    let (upload_item, _) = build_upload_item(&upload, ttl)?;
+    let (ttl_item, _) = build_bucket_item(BUCKET_TTL, &ttl_sk(&upload), id.as_bytes())?;
+    mutations.push(TransactWriteAction::Put {
+        table_id: state.s3_tables.uploads,
+        item: upload_item,
+        condition: Some(missing_cond("upload_id")),
+    });
+    mutations.push(TransactWriteAction::Put {
+        table_id: state.s3_tables.buckets,
+        item: ttl_item,
+        condition: None,
+    });
     Ok(PreparedCreate {
         result: (params.bucket, params.key, id),
         quota_guard,
@@ -352,8 +362,8 @@ fn prepare_create(
 
 fn execute_single(state: &State, item: PendingItem) -> S3Result<CreateResult> {
     let mut mutations = Vec::with_capacity(MUTATIONS_PER_CREATE);
-    let mut prepared = prepare_create(item, &mut mutations)?;
-    quota::update(state, 1, SESSION_CHARGE as i128, &mutations)?;
+    let mut prepared = prepare_create(state, item, &mut mutations)?;
+    quota::update(state, 1, SESSION_CHARGE as i128, mutations)?;
     prepared.quota_guard.commit();
     Ok(prepared.result)
 }
@@ -369,7 +379,7 @@ fn execute_batch(
     let mut own_err = None;
     let mut own_index = None;
 
-    match prepare_create(own_item, &mut mutations) {
+    match prepare_create(state, own_item, &mut mutations) {
         Ok(entry) => {
             own_index = Some(prepared.len());
             prepared.push(entry);
@@ -381,7 +391,7 @@ fn execute_batch(
 
     for peer in peers {
         let mut peer_mutations = Vec::with_capacity(MUTATIONS_PER_CREATE);
-        match prepare_create(peer.item, &mut peer_mutations) {
+        match prepare_create(state, peer.item, &mut peer_mutations) {
             Ok(mut entry) => {
                 entry.reply = Some(peer.reply);
                 mutations.extend(peer_mutations);
@@ -393,7 +403,7 @@ fn execute_batch(
         }
     }
 
-    let own_outcome = commit_prepared(state, prepared, &mutations, own_index);
+    let own_outcome = commit_prepared(state, prepared, mutations, own_index);
     match own_err {
         Some(err) => Err(err),
         None => own_outcome,
@@ -403,7 +413,7 @@ fn execute_batch(
 fn commit_prepared(
     state: &State,
     prepared: Vec<PreparedCreate>,
-    mutations: &[StateMutation],
+    mutations: Vec<TransactWriteAction>,
     own_index: Option<usize>,
 ) -> S3Result<CreateResult> {
     let k = prepared.len();
@@ -414,11 +424,11 @@ fn commit_prepared(
         state,
         k as i128,
         (k as i128) * (SESSION_CHARGE as i128),
-        mutations,
+        mutations.clone(),
     ) {
         Ok(()) => deliver_outcomes(prepared, k, None, own_index),
         Err(err) if err.code() == &S3ErrorCode::SlowDown => {
-            match commit_partial_fit(state, mutations, k) {
+            match commit_partial_fit(state, &mutations, k) {
                 Ok(fit) => deliver_outcomes(prepared, fit, None, own_index),
                 Err(failure) => deliver_outcomes(prepared, 0, Some(&failure), own_index),
             }
@@ -429,7 +439,7 @@ fn commit_prepared(
 
 fn commit_partial_fit(
     state: &State,
-    mutations: &[StateMutation],
+    mutations: &[TransactWriteAction],
     max_items: usize,
 ) -> S3Result<usize> {
     for _ in 0..RETRIES {
@@ -441,7 +451,7 @@ fn commit_partial_fit(
             state,
             fit as i128,
             (fit as i128) * (SESSION_CHARGE as i128),
-            &mutations[..fit * MUTATIONS_PER_CREATE],
+            mutations[..fit * MUTATIONS_PER_CREATE].to_vec(),
         ) {
             Ok(()) => return Ok(fit),
             Err(err) if err.code() == &S3ErrorCode::SlowDown => continue,
@@ -490,25 +500,37 @@ fn clone_s3_error(err: &s3s::S3Error) -> s3s::S3Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, multipart::Control, multipart::records::control};
-    use contracts::{StatePage, StateStore, StateValue};
+    use crate::{Config, multipart::records::read_quota};
+    use contracts::{
+        table::{
+            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+            EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
+            PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
+            TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+            UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
     use std::{
         collections::HashSet,
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
     use tokio::{sync::Notify, task::JoinSet};
 
-    struct CountingStateStore {
-        inner: Arc<dyn StateStore>,
+    struct CountingTablePort {
+        inner: MemTable,
         apply_calls: AtomicUsize,
         max_apply_len: AtomicUsize,
         gate: Mutex<Option<Arc<Notify>>>,
     }
 
-    impl CountingStateStore {
-        fn new(inner: Arc<dyn StateStore>) -> Self {
+    impl CountingTablePort {
+        fn new() -> Self {
             Self {
-                inner,
+                inner: MemTable::new(),
                 apply_calls: AtomicUsize::new(0),
                 max_apply_len: AtomicUsize::new(0),
                 gate: Mutex::new(None),
@@ -525,50 +547,94 @@ mod tests {
         }
     }
 
-    impl StateStore for CountingStateStore {
-        fn load(&self, key: &str) -> model::Result<Option<StateValue>> {
-            self.inner.load(key)
+    impl TablePort for CountingTablePort {
+        fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+            self.inner.put_item(req)
         }
-
-        fn save(&self, key: &str, bytes: &[u8]) -> model::Result<()> {
-            self.inner.save(key, bytes)
+        fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+            self.inner.get_item(req)
         }
-
-        fn remove(&self, key: &str) -> model::Result<()> {
-            self.inner.remove(key)
+        fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+            self.inner.update_item(req)
         }
-
-        fn list(
-            &self,
-            prefix: &str,
-            after: Option<&str>,
-            limit: usize,
-        ) -> model::Result<StatePage> {
-            self.inner.list(prefix, after, limit)
+        fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+            self.inner.delete_item(req)
         }
-
-        fn apply(&self, changes: &[StateMutation]) -> model::Result<()> {
+        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn scan(&self, req: &ScanReq) -> model::Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
             if let Some(gate) = self.gate.lock().take() {
-                // Allow test coordinator to hold the first apply until all concurrent callers enqueue.
                 let rt = tokio::runtime::Handle::current();
                 rt.block_on(gate.notified());
             }
             self.apply_calls.fetch_add(1, AtomicOrdering::SeqCst);
             self.max_apply_len
-                .fetch_max(changes.len(), AtomicOrdering::SeqCst);
-            self.inner.apply(changes)
+                .fetch_max(req.items.len(), AtomicOrdering::SeqCst);
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(
+            &self,
+            req: &PrepareTransactReq,
+        ) -> model::Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl PartitionDirectoryPort for CountingTablePort {
+        fn get_table_schema(&self, table_id: TableId) -> model::Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> model::Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+            self.inner.is_platform_managed_table(table_id)
+        }
+    }
+
+    impl PlatformTableEnsurePort for CountingTablePort {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> model::Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
         }
     }
 
     fn test_gateway(
         max_uploads: usize,
         max_spool_bytes: u64,
-    ) -> (tempfile::TempDir, Gateway, Arc<CountingStateStore>) {
+    ) -> (tempfile::TempDir, Gateway, Arc<CountingTablePort>) {
         let dir = tempfile::tempdir().unwrap();
         let base = crate::test_support::in_memory_persistent_state();
-        let counting = Arc::new(CountingStateStore::new(base.records));
+        let counting = Arc::new(CountingTablePort::new());
         let persistent = crate::PersistentState {
-            records: counting.clone(),
+            tables: PlatformTableClient::from_unified(counting.clone()),
             parts: base.parts.clone(),
         };
         let mut cfg = Config::new(dir.path().to_owned(), persistent);
@@ -632,9 +698,9 @@ mod tests {
         assert_eq!((bucket.as_str(), key.as_str()), ("bucket-a", "obj-1"));
         assert!(!id.is_empty());
         assert_eq!(store.apply_calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(store.max_apply_len.load(AtomicOrdering::SeqCst), 5);
-        let ctrl: Control = control(&gw.state).unwrap().value;
-        assert_eq!((ctrl.slots, ctrl.bytes), (1, SESSION_CHARGE));
+        assert_eq!(store.max_apply_len.load(AtomicOrdering::SeqCst), 3);
+        let (slots, bytes) = read_quota(&gw.state.s3_tables).unwrap();
+        assert_eq!((slots, bytes), (1, SESSION_CHARGE));
         assert_quota_used_exact(&gw, SESSION_CHARGE);
     }
 
@@ -677,13 +743,13 @@ mod tests {
             "expected <=4 coalesced CAS apply calls for 16 creates, got {calls}"
         );
         assert!(
-            max_len > 5 && max_len <= contracts::state::MAX_STATE_MUTATIONS,
-            "expected batched apply length in (5..=32], got {max_len}"
+            max_len > 3 && max_len <= 1 + MAX_BATCH_CREATES * MUTATIONS_PER_CREATE,
+            "expected batched apply length in (3..=15], got {max_len}"
         );
 
-        let ctrl = control(&gw.state).unwrap().value;
-        assert_eq!(ctrl.slots, 16);
-        assert_eq!(ctrl.bytes, 16 * SESSION_CHARGE);
+        let (slots, bytes) = read_quota(&gw.state.s3_tables).unwrap();
+        assert_eq!(slots, 16);
+        assert_eq!(bytes, 16 * SESSION_CHARGE);
         assert_quota_used_exact(&gw, 16 * SESSION_CHARGE);
     }
 
@@ -722,9 +788,9 @@ mod tests {
         }
         assert_eq!(ok, 5);
         assert_eq!(slow_down, 11);
-        let ctrl = control(&gw.state).unwrap().value;
-        assert_eq!(ctrl.slots, 5);
-        assert_eq!(ctrl.bytes, 5 * SESSION_CHARGE);
+        let (slots, bytes) = read_quota(&gw.state.s3_tables).unwrap();
+        assert_eq!(slots, 5);
+        assert_eq!(bytes, 5 * SESSION_CHARGE);
         assert_quota_used_exact(&gw, 5 * SESSION_CHARGE);
 
         // Full rejection when already at max_multipart_uploads leaves quota untouched.
@@ -761,9 +827,9 @@ mod tests {
             }
         }
         assert_eq!((ok2, rejected2), (3, 5));
-        let ctrl2 = control(&gw2.state).unwrap().value;
-        assert_eq!(ctrl2.slots, 3);
-        assert_eq!(ctrl2.bytes, 3 * SESSION_CHARGE);
+        let (slots2, bytes2) = read_quota(&gw2.state.s3_tables).unwrap();
+        assert_eq!(slots2, 3);
+        assert_eq!(bytes2, 3 * SESSION_CHARGE);
         assert_quota_used_exact(&gw2, 3 * SESSION_CHARGE);
     }
 
@@ -806,9 +872,9 @@ mod tests {
 
         assert!(h1.await.unwrap().is_ok());
         assert!(h3.await.unwrap().is_ok());
-        let ctrl = control(&gw.state).unwrap().value;
-        assert_eq!(ctrl.slots, 2);
-        assert_eq!(ctrl.bytes, 2 * SESSION_CHARGE);
+        let (slots, bytes) = read_quota(&gw.state.s3_tables).unwrap();
+        assert_eq!(slots, 2);
+        assert_eq!(bytes, 2 * SESSION_CHARGE);
         assert_quota_used_exact(&gw, 2 * SESSION_CHARGE);
     }
 }

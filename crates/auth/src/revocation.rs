@@ -10,8 +10,8 @@
 use crate::{
     Authority,
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
+    table_store::{AuthRecordMutation, AuthTable, RecordCondition},
 };
-use contracts::{StateCondition, StateMutation, StateStore, StateValue};
 use model::{ChunkId, Error, Result};
 use std::sync::atomic::Ordering;
 
@@ -25,14 +25,14 @@ pub(crate) fn decode_epoch(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(arr))
 }
 
-fn load_remote_epoch_raw(store: &dyn StateStore) -> Result<(u64, Option<StateValue>)> {
+fn load_remote_epoch_raw(store: &AuthTable) -> Result<(u64, Option<Vec<u8>>)> {
     match store.load(AUTH_REVOCATION_EPOCH_KEY)? {
         Some(raw) => Ok((decode_epoch(&raw)?, Some(raw))),
         None => Ok((0, None)),
     }
 }
 
-fn bump_revocation_epoch_in_store(store: &dyn StateStore, local_epoch: u64) -> Result<u64> {
+fn bump_revocation_epoch_in_store(store: &AuthTable, local_epoch: u64) -> Result<u64> {
     match cas_mutate(
         store,
         DEFAULT_CAS_RETRIES,
@@ -41,15 +41,18 @@ fn bump_revocation_epoch_in_store(store: &dyn StateStore, local_epoch: u64) -> R
             let (remote, raw) = load_remote_epoch_raw(store)?;
             let next = remote.max(local_epoch).saturating_add(1);
             let condition = match raw {
-                Some(bytes) => StateCondition::Revision(ChunkId::from_bytes(&bytes)),
-                None => StateCondition::Missing,
+                Some(bytes) => RecordCondition::Revision(ChunkId::from_bytes(&bytes)),
+                None => RecordCondition::Missing,
             };
             Ok(CasStep::Apply {
-                changes: vec![StateMutation {
-                    key: AUTH_REVOCATION_EPOCH_KEY.to_owned(),
-                    condition,
-                    value: Some(next.to_be_bytes().to_vec()),
-                }],
+                changes: vec![
+                    AuthRecordMutation::put(
+                        AUTH_REVOCATION_EPOCH_KEY,
+                        condition,
+                        next.to_be_bytes().to_vec(),
+                    )
+                    .with_epoch(next),
+                ],
                 output: next,
             })
         },
@@ -92,7 +95,7 @@ impl Authority {
     /// and immediately invalidate this instance's local STS session cache.
     pub fn bump_revocation_epoch(&self) -> Result<u64> {
         let local = self.local_revocation_epoch.load(Ordering::Acquire);
-        let result = bump_revocation_epoch_in_store(self.records.as_ref(), local);
+        let result = bump_revocation_epoch_in_store(&self.records, local);
         match result {
             Ok(next) => {
                 self.local_revocation_epoch
@@ -124,7 +127,7 @@ impl Authority {
         let local = self.local_revocation_epoch.load(Ordering::Acquire);
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            bump_revocation_epoch_in_store(store.as_ref(), local)
+            bump_revocation_epoch_in_store(&store, local)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))
@@ -163,7 +166,7 @@ impl Authority {
     /// Returns `Ok(true)` when the local epoch advanced and cache entries were invalidated, or
     /// `Ok(false)` on the O(1) no-change hot path (zero lock contention).
     pub fn sync_revocation_epoch(&self) -> Result<bool> {
-        let (remote_epoch, _) = load_remote_epoch_raw(self.records.as_ref())?;
+        let (remote_epoch, _) = load_remote_epoch_raw(&self.records)?;
         self.authorizer.record_security_sync();
         let mut local = self.local_revocation_epoch.load(Ordering::Acquire);
         while remote_epoch > local {
@@ -195,9 +198,21 @@ mod tests {
         identity::{Identity, IdentityProvider},
         service_account::{CreateServiceAccountRequest, UpdateServiceAccountRequest},
         session::Principal,
-        test_support::{MemState, MockOidcIdp},
+        test_support::MockOidcIdp,
     };
-    use contracts::StatePage;
+    use contracts::{
+        table::{
+            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+            EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar,
+            PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId,
+            TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
     use http::Method;
     use http_body_util::BodyExt;
     use std::sync::{
@@ -247,7 +262,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn build_authority(store: Arc<dyn StateStore>, idp: &MockOidcIdp) -> Arc<Authority> {
+    async fn build_authority(store: PlatformTableClient, idp: &MockOidcIdp) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
         cfg.network.allow_insecure_loopback = true;
         cfg.providers.oidc = Some(idp.oidc_config());
@@ -288,10 +303,11 @@ mod tests {
     #[tokio::test]
     async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Result<()> {
         let idp = MockOidcIdp::start().await;
-        let store = Arc::new(MemState::default());
-        let console = build_authority(Arc::clone(&store) as Arc<dyn StateStore>, &idp).await;
+        let store = Arc::new(crate::test_support::CountingMemTable::default());
+        let client = store.into_client();
+        let console = build_authority(client.clone(), &idp).await;
         seed_revocation_role(&console);
-        let gateway = build_authority(Arc::clone(&store) as Arc<dyn StateStore>, &idp).await;
+        let gateway = build_authority(client.clone(), &idp).await;
 
         assert_eq!(console.local_revocation_epoch(), 0);
         assert_eq!(gateway.local_revocation_epoch(), 0);
@@ -350,10 +366,10 @@ mod tests {
         // Warm Gateway's STS session cache for both STS & SA credentials and verify cache hits.
         assert!(gateway.signing_session(&sts_ak).await?.is_some());
         assert!(gateway.signing_session(&sa.access_key).await?.is_some());
-        let reads_after_warm = store.inline_calls();
+        let reads_after_warm = store.read_calls();
         assert!(gateway.signing_session(&sts_ak).await?.is_some());
         assert!(gateway.signing_session(&sa.access_key).await?.is_some());
-        assert_eq!(store.inline_calls(), reads_after_warm);
+        assert_eq!(store.read_calls(), reads_after_warm);
 
         // 2. Console deactivates SCIM user "alice" -> bumps shared revocation epoch.
         console
@@ -470,7 +486,7 @@ mod tests {
         assert!(gateway.sync_revocation_epoch()?);
 
         // 8. Fresh Authority initialized on the same store starts synced to the current epoch.
-        let fresh_gateway = build_authority(Arc::clone(&store) as Arc<dyn StateStore>, &idp).await;
+        let fresh_gateway = build_authority(client, &idp).await;
         assert_eq!(
             fresh_gateway.local_revocation_epoch(),
             console.local_revocation_epoch()
@@ -480,35 +496,56 @@ mod tests {
         Ok(())
     }
 
-    struct ConflictInjectingStore {
-        inner: MemState,
+    struct ConflictInjectingTable {
+        inner: MemTable,
         conflicts_remaining: AtomicUsize,
     }
 
-    impl ConflictInjectingStore {
+    impl ConflictInjectingTable {
         fn new(conflicts: usize) -> Self {
             Self {
-                inner: MemState::default(),
+                inner: MemTable::new(),
                 conflicts_remaining: AtomicUsize::new(conflicts),
             }
         }
     }
 
-    impl StateStore for ConflictInjectingStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            self.inner.load(key)
+    impl TablePort for ConflictInjectingTable {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
         }
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            self.inner.save(key, bytes)
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
         }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.inner.remove(key)
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
         }
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            self.inner.list(prefix, after, limit)
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
         }
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            if changes.iter().any(|c| c.key == AUTH_REVOCATION_EPOCH_KEY) {
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            let touches_epoch = req.items.iter().any(|action| match action {
+                TransactWriteAction::Put { item, .. } => {
+                    matches!(item.get("sk"), Some(contracts::table::AttributeValue::S(s)) if s == "revocation_epoch")
+                }
+                TransactWriteAction::Delete { key, .. } => {
+                    matches!(key.sk, Some(KeyScalar::String(ref s)) if s == "revocation_epoch")
+                }
+                _ => false,
+            });
+            if touches_epoch {
                 let prev = self.conflicts_remaining.load(Ordering::Acquire);
                 if prev > 0
                     && self
@@ -519,20 +556,65 @@ mod tests {
                     return Err(Error::Conflict("injected epoch CAS conflict".into()));
                 }
             }
-            self.inner.apply(changes)
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    impl PartitionDirectoryPort for ConflictInjectingTable {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+    }
+
+    impl PlatformTableEnsurePort for ConflictInjectingTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
         }
     }
 
     #[test]
     fn bump_revocation_epoch_handles_cas_retries_fallback_and_corruption() -> Result<()> {
+        use crate::table_store::AuthTableKind;
         // Bounded CAS retry succeeds when conflicts < DEFAULT_CAS_RETRIES.
-        let store_retry = ConflictInjectingStore::new(3);
+        let raw_retry = Arc::new(ConflictInjectingTable::new(3));
+        let store_retry = AuthTable::new(
+            PlatformTableClient::from_unified(Arc::clone(&raw_retry)),
+            AuthTableKind::Sessions,
+        );
         let next = bump_revocation_epoch_in_store(&store_retry, 0)?;
         assert_eq!(next, 1);
-        assert_eq!(store_retry.conflicts_remaining.load(Ordering::Acquire), 0);
+        assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
 
         // Monotonic fallback overwrite succeeds when CAS conflicts exceed DEFAULT_CAS_RETRIES.
-        let store_fallback = ConflictInjectingStore::new(DEFAULT_CAS_RETRIES + 2);
+        let raw_fallback = Arc::new(ConflictInjectingTable::new(DEFAULT_CAS_RETRIES + 2));
+        let store_fallback = AuthTable::new(
+            PlatformTableClient::from_unified(raw_fallback),
+            AuthTableKind::Sessions,
+        );
         store_fallback.save(AUTH_REVOCATION_EPOCH_KEY, &10u64.to_be_bytes())?;
         let next = bump_revocation_epoch_in_store(&store_fallback, 12)?;
         assert_eq!(next, 13);

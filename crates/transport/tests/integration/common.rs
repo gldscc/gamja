@@ -36,15 +36,6 @@ impl CertBundle {
         )?
         .with_scope(scope)
     }
-    pub fn state(&self, a: SocketAddr, ns: &str) -> Result<transport::StateClient> {
-        transport::StateClient::with_tls(
-            transport::ClientConfig::mtls(a),
-            ns,
-            &self.ca_pem,
-            &self.cert_pem,
-            &self.key_pem,
-        )
-    }
     pub fn files(
         &self,
         a: SocketAddr,

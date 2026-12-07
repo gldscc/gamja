@@ -239,7 +239,7 @@ impl ConsensusEngine {
         &self.ephemeral
     }
 
-    /// Access the bounded outbound direct-peer client pool (`AgentClient` / `StateClient` / `TableClient`).
+    /// Access the bounded outbound direct-peer client pool (`AgentClient` / `TableClient` / RPC extensions).
     pub fn peer_pool(&self) -> &DirectPeerPool {
         &self.peer_pool
     }

@@ -339,9 +339,9 @@ mod tests {
         records,
         sigv4::{SigV4Credentials, sha256_hex, sign_v4},
         sts::{CachedSigningSession, key as sts_key},
-        test_support::{MemState, MockOidcIdp, loopback_cfg, signed_sts_headers, xml_tag},
+        test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers, xml_tag},
     };
-    use contracts::{StateStore, security_shield::QuarantinedPrincipal};
+    use contracts::security_shield::QuarantinedPrincipal;
     use serde_json::json;
     use std::{net::SocketAddr, sync::Arc, time::Instant};
 
@@ -478,7 +478,7 @@ mod tests {
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         cfg.providers.oidc = Some(idp.oidc_config());
-        let store = Arc::new(MemState::default());
+        let store = mem_tables();
         let auth = Authority::new(store.clone(), cfg).await.unwrap();
         seed_role(
             &auth,
@@ -677,9 +677,10 @@ mod tests {
 
         // 6. Expiry rejects GetCallerIdentity; disabling role revokes hop1.
         let k2 = sts_key(&ak2).unwrap();
-        let mut issued2: Issued = records::decode(&store.load(&k2).unwrap().unwrap()).unwrap();
+        let mut issued2: Issued =
+            records::decode(&auth.records.load(&k2).unwrap().unwrap()).unwrap();
         issued2.expires = crate::now().unwrap().saturating_sub(1);
-        store
+        auth.records
             .save(&k2, &records::encode(&issued2).unwrap())
             .unwrap();
         auth.sts_cache.invalidate_access(&ak2);
@@ -712,9 +713,7 @@ mod tests {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
         cfg.providers.oidc = Some(idp.oidc_config());
-        let auth = Authority::new(Arc::new(MemState::default()), cfg)
-            .await
-            .unwrap();
+        let auth = Authority::new(mem_tables(), cfg).await.unwrap();
         seed_role(
             &auth,
             "entry-app",

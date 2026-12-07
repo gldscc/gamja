@@ -3,7 +3,7 @@ use crate::{
     ops_proxy::OpsProxyService,
     provider::ClusterProvider,
     router::user::UserHttpAuth,
-    shared::tests::TestStateStore,
+    shared::tests::test_tables,
     user_ops::{UserApiError, UserEndpointsResponse, UserOpsParams, UserOpsService},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
@@ -172,9 +172,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-    let authority = Authority::new(Arc::new(TestStateStore::mem()), auth_cfg)
-        .await
-        .unwrap();
+    let authority = Authority::new(test_tables(), auth_cfg).await.unwrap();
     crate::shared::auth_gate::ensure_root_admin_role(&authority)
         .await
         .unwrap();
@@ -201,7 +199,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     let mut s3_cfg = s3::Config::new(
         tmp.path().to_owned(),
         s3::PersistentState {
-            records: Arc::new(TestStateStore::mem()),
+            tables: test_tables(),
             parts: objects.clone(),
         },
     );

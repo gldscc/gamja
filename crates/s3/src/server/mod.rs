@@ -77,6 +77,7 @@ pub(crate) struct State {
     pub web_workers: Arc<Semaphore>,
     pub web_jobs: Arc<crate::multipart::web::Jobs>,
     pub storage: Arc<dyn ObjectService>,
+    pub(crate) s3_tables: Arc<crate::multipart::S3Tables>,
     pub config: Config,
     pub quota: Arc<Quota>,
     pub workers: Arc<Semaphore>,
@@ -167,13 +168,14 @@ impl Gateway {
         internal: bool,
     ) -> Result<Self> {
         config::validate(&config, internal)?;
-        let (lock, quota) = config::prepare_workspace(&config)?;
+        let (lock, quota, s3_tables) = config::prepare_workspace(&config)?;
         let workers = Arc::new(Semaphore::new(config.limits.storage_workers));
         let read_workers = Arc::new(Semaphore::new(config.limits.read_workers));
         Ok(Self {
             background: false,
             state: Arc::new(State {
                 storage,
+                s3_tables: Arc::new(s3_tables),
                 internal,
                 web_workers: Arc::new(Semaphore::new(1)),
                 web_jobs: Arc::new(crate::multipart::web::Jobs::default()),

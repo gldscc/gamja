@@ -1,7 +1,7 @@
 //! Built-in IAM policies for internal SPIFFE mTLS cluster peer roles (`PEER_POLICIES`).
 //!
 //! Maintains 100% parity with `crates/transport/src/server/rbac.rs` and `routes.rs`
-//! across `:7000` RPC routes, `:7443` consensus routes, `StateStore` namespaces,
+//! across `:7000` RPC routes, `:7443` consensus routes, extension RPCs,
 //! platform-managed `_gamja.*` tables, object scopes, catalog mutations, and vector compaction.
 
 mod core_roles;

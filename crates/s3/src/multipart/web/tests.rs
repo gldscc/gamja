@@ -19,7 +19,7 @@ fn cfg(p: &pool::Pool, work: &std::path::Path) -> Config {
     let mut c = Config::new(
         work.into(),
         crate::PersistentState {
-            records: p.protocol_records("web-multipart").unwrap(),
+            tables: crate::test_support::pool_tables(p),
             parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
         },
     );
@@ -167,27 +167,12 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
         .await
         .unwrap();
     let pers = g.state.config.multipart.persistent_state.clone();
-    assert!(
-        super::activity(pers.clone())
-            .unwrap()
-            .has_pending(model::DatasetId(1))
-            .unwrap()
-    );
-    pers.records
-        .remove(&format!("{}{}", dataset_prefix(1), s2.id))
-        .unwrap();
-    let mut ctl: serde_json::Value =
-        serde_json::from_slice(&pers.records.load("control").unwrap().unwrap()).unwrap();
-    ctl.as_object_mut().unwrap().remove("dataset_indexed");
-    pers.records
-        .save("control", &serde_json::to_vec(&ctl).unwrap())
-        .unwrap();
-    drop((web, g));
     let act = super::activity(pers).unwrap();
     assert!(
         act.has_pending(model::DatasetId(1)).unwrap()
             && !act.has_pending(model::DatasetId(2)).unwrap()
     );
+    drop((web, g));
 
     let mut c = cfg(&p, &work);
     c.multipart.multipart_ttl = std::time::Duration::from_secs(1);
@@ -232,12 +217,19 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
         .await
         .unwrap();
     let mut u = load_upload(&g.state, &d.id, "web:bucket:data:1", "durable.bin", "owner").unwrap();
+    let old_ttl = ttl_sk(&u.value);
     u.value.web.as_mut().unwrap().completion = Some(ck(dur));
     u.value.session.touched = 1;
+    let (web_item, _) = build_bucket_item(BUCKET_WEB, &d.id, d.id.as_bytes()).unwrap();
     save_upload(
         &g.state,
         &mut u,
-        &[missing(format!("w/{}", d.id), d.id.as_bytes().to_vec())],
+        &old_ttl,
+        vec![contracts::table::TransactWriteAction::Put {
+            table_id: g.state.s3_tables.buckets,
+            item: web_item,
+            condition: Some(missing_cond("bucket")),
+        }],
     )
     .unwrap();
     web.cleanup().await.unwrap();

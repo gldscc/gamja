@@ -1,9 +1,12 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
-use crate::{Config, ExternalAuthState, authz, cache, oidc, records, revocation, scim, sts};
+use crate::{
+    Config, ExternalAuthState, authz, cache, oidc, records, revocation, scim, sts,
+    table_store::{AuthTable, AuthTableKind},
+};
 use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::StateStore;
+use contracts::table::PlatformTableClient;
 use model::{CachePadded, Error, Result};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -46,7 +49,7 @@ pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
 }
 
 pub struct Authority {
-    pub(crate) records: Arc<dyn StateStore>,
+    pub(crate) records: AuthTable,
     pub(crate) config: Config,
     pub(crate) external_auth: Arc<ArcSwap<ExternalAuthState>>,
     pub(crate) quarantine: Arc<contracts::QuarantineSet>,
@@ -71,8 +74,9 @@ pub struct Authority {
 }
 
 impl Authority {
-    pub async fn new(records: Arc<dyn StateStore>, mut config: Config) -> Result<Arc<Self>> {
+    pub async fn new(tables: PlatformTableClient, mut config: Config) -> Result<Arc<Self>> {
         config.validate()?;
+        let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
         let bootstrap_file = config.authz.bootstrap_file.take();
@@ -81,21 +85,7 @@ impl Authority {
         let initial_external_auth = Arc::new(ArcSwap::from_pointee(
             config.providers.to_external_auth_state(),
         ));
-        let authz_state = config
-            .ports
-            .authz_state
-            .clone()
-            .unwrap_or_else(|| records.clone());
-        let authz_resource_state = config
-            .ports
-            .authz_resource_state
-            .clone()
-            .unwrap_or_else(|| records.clone());
-        let authz_store = Arc::new(authz::AuthzStore::new(
-            authz_state,
-            authz_resource_state,
-            config.authz.quotas,
-        )?);
+        let authz_store = Arc::new(authz::AuthzStore::new(tables.clone(), config.authz.quotas)?);
         let quarantine = Arc::new(contracts::QuarantineSet::new());
         let denials = Arc::new(authz::DenialEmitter::new(
             Duration::from_secs(authz::DEFAULT_DENIAL_EVENT_TTL_SECS),
@@ -174,7 +164,7 @@ impl Authority {
         let cur_authz_epoch = this.authz_store.epoch()?;
         this.local_authz_epoch
             .store(cur_authz_epoch, Ordering::Release);
-        authz::verify_no_legacy_rbac_keys(this.records.as_ref())?;
+        this.authz_store.verify_no_legacy_rbac_keys()?;
         if let Some(raw) = this
             .load(revocation::AUTH_REVOCATION_EPOCH_KEY.into(), 8)
             .await?
@@ -240,11 +230,7 @@ impl Authority {
         model::crypto::ct_eq(&expected, tag)
     }
 
-    pub(crate) async fn load(
-        &self,
-        key: String,
-        max: usize,
-    ) -> Result<Option<contracts::StateValue>> {
+    pub(crate) async fn load(&self, key: String, max: usize) -> Result<Option<Vec<u8>>> {
         let permit = self
             .state_slots
             .clone()

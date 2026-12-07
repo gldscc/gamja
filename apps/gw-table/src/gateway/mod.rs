@@ -64,11 +64,7 @@ impl TableGatewayNode {
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |states| async move {
-                auth_cfg.ports.authz_state = Some(states.authz_state);
-                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
-                auth::Authority::new(states.identity_state, auth_cfg).await
-            },
+            |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
         )
         .await?;
 

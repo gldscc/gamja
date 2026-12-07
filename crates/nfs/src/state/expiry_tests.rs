@@ -71,10 +71,11 @@ impl FileSystem for Backend {
     }
 }
 
-use crate::server::pair::tests::support::MemoryStateStore;
+use crate::server::pair::tests::support::MemoryTableStore;
+use std::sync::Arc;
 
-fn state(store: Arc<dyn StateStore>) -> State {
-    State::load_store(store, [7; 16], 16, 32, Duration::from_secs(60)).unwrap()
+fn state(store: Arc<MemoryTableStore>) -> State {
+    State::load_tables(store.client(), [7; 16], 16, 32, Duration::from_secs(60)).unwrap()
 }
 fn add_client(s: &mut State, fs: &Backend, name: &[u8], verf: u8) -> u64 {
     let (id, c) = s.set_client(name, [verf; 8], 501).unwrap();
@@ -107,7 +108,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
 
     let mut scans = Vec::new();
     for scheduled in [false, true] {
-        let store = Arc::new(MemoryStateStore::default());
+        let store = Arc::new(MemoryTableStore::default());
         let (fs, mut s) = (Backend::default(), state(store.clone()));
         let owner = key(add_client(&mut s, &fs, b"client", 1), 0);
         s.owners.insert(owner.clone(), Owner::default());
@@ -117,7 +118,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
             gid: 501,
             groups: vec![],
         };
-        let mut cfg = Config::with_state_store(store);
+        let mut cfg = Config::with_tables(store.client());
         cfg.lease = s.lease;
         let mut h = Encoder::default();
         h.u64(1);
@@ -151,7 +152,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     assert_eq!(scans, [64, 1]);
 
     // Hot renewals skip scans; freeze/cancel/restore invalidate advisory hint; grace & failed close retry.
-    let store = Arc::new(MemoryStateStore::default());
+    let store = Arc::new(MemoryTableStore::default());
     let (fs, mut s) = (Backend::default(), state(store.clone()));
     let id = add_client(&mut s, &fs, b"client", 1);
     s.expire_if_due(&fs).unwrap();
@@ -170,7 +171,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
         (renewed, renewed.checked_add(s.lease))
     );
 
-    let mut cfg = Config::with_state_store(store.clone());
+    let mut cfg = Config::with_tables(store.client());
     (cfg.lease, cfg.max_clients, cfg.max_states) = (s.lease, s.max_clients, s.max_states);
     let rlog = || crate::replay_log::ReplayLog::new(cfg.max_replay_bytes);
     let t1 = s.freeze_snapshot(&rlog(), &cfg).unwrap();
@@ -182,7 +183,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     drop(s);
 
     let (mut rest, _) = State::restore(
-        persistence::Persistence::native(store, [7; 16]),
+        persistence::Persistence::native(store.client(), [7; 16]),
         &fs,
         &cfg,
         &t2,
@@ -230,7 +231,7 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
     // 1. Sequenced close invalidates expiry gate, reaps inactive lock owner, preserves close replay.
     let (fs, mut s) = (
         Backend::default(),
-        state(Arc::new(MemoryStateStore::default())),
+        state(Arc::new(MemoryTableStore::default())),
     );
     let id = add_client(&mut s, &fs, b"client", 1);
     let (oo, lo) = (key(id, 0), key(id, 1));
@@ -289,7 +290,7 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
     );
 
     // 2. Write pins protect active writers, block freeze with DELAY, scale >4 clients, and restore deadlines.
-    let store = Arc::new(MemoryStateStore::default());
+    let store = Arc::new(MemoryTableStore::default());
     let (fs, mut s) = (Backend::default(), state(store.clone()));
     let (mut cids, mut sids) = (Vec::new(), Vec::new());
     for i in 0..8u8 {
@@ -334,7 +335,7 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
             && fs.close_attempts.load(Ordering::Relaxed) == 1
     );
 
-    let cfg = crate::server::Config::with_state_store(store);
+    let cfg = crate::server::Config::with_tables(store.client());
     assert_eq!(
         s.freeze_snapshot(
             &crate::replay_log::ReplayLog::new(cfg.max_replay_bytes),

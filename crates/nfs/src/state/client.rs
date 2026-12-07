@@ -87,16 +87,19 @@ impl State {
         }
         // A different client verifier with the same owner denotes a client reboot.
         // Revoke its old state only after the replacement identity is persistent.
-        for (old, _) in replaced {
+        for (old, old_identity) in replaced {
             self.clients.remove(&old);
             self.locks.retain(|_, lock| lock.owner.client != old);
             self.owners.retain(|owner, _| owner.client != old);
             self.close_client_opens(old, fs)?;
+            let _ = self.persistence.remove_client_lease(old_identity);
         }
         self.clients
             .get_mut(&id)
             .ok_or(NfsError(STALE_CLIENTID))?
             .confirmed = true;
+        let ttl = model::time::now_secs().saturating_add(self.lease.as_secs().max(1));
+        let _ = self.persistence.put_client_lease(identity, ttl);
         Ok(())
     }
 

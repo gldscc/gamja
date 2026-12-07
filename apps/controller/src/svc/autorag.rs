@@ -1,28 +1,23 @@
 //! Control-plane Auto-RAG policy catalog, stats, and DLQ service unified onto live
-//! `gamja-agent` `AutoRagRuntime` over [`contracts::auto_rag::AUTO_RAG_STATE_NS`]
-//! (`__gamja_auto_rag`).
+//! `gamja-agent` `AutoRagRuntime` over typed `:7000` `/v1/autorag/*`.
 //!
 //! All API-facing reads ALWAYS return `.masked()` copies so `dense_embed.api_key` is never
 //! exposed in plaintext over GET/list/status/upsert responses.
 
 use crate::{
-    admin_proxy::{build_agent_state_client_with_timeout, parse_agent_addr},
-    consensus::ConsensusEngine,
-    service_ctx::ControllerServiceCtx,
+    admin_proxy::parse_agent_addr, consensus::ConsensusEngine, service_ctx::ControllerServiceCtx,
 };
 use contracts::{
-    StateStore,
     auto_rag::{
-        AUTO_RAG_KEY_LIST_DLQ, AUTO_RAG_KEY_LIST_DLQ_PREFIX, AUTO_RAG_KEY_LIST_POLICIES,
-        AUTO_RAG_KEY_POLICY_PREFIX, AUTO_RAG_KEY_REPLAY_DLQ, AUTO_RAG_KEY_REPLAY_DLQ_PREFIX,
-        AUTO_RAG_KEY_STATUS_PREFIX, AUTO_RAG_STATE_NS, AutoRagDlqEntry, AutoRagPolicy,
-        AutoRagStatusReply, CreateAutoRagPolicyReq, validate_policy_id,
+        AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyReq,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp},
+        validate_policy_id,
     },
     controller::{AgentRecord, PeerRole},
 };
 use model::{Error, Result, time::now_ms};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
 
 const AUTORAG_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REPLAY_LIMIT: usize = 256;
@@ -73,118 +68,46 @@ impl<'a> MtlsAutoRagExecutor<'a> {
         Self { consensus }
     }
 
-    fn autorag_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
+    fn autorag_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::AutoRagClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for autorag operation")
         })?;
         let addr = parse_agent_addr(&agent.rpc_addr)?;
-        build_agent_state_client_with_timeout(
-            self.consensus,
-            addr,
-            AUTO_RAG_STATE_NS,
-            AUTORAG_AGENT_TIMEOUT,
-        )
-    }
-
-    fn load_json_vec<T: DeserializeOwned>(
-        client: &transport::StateClient,
-        key: &str,
-        label: &str,
-    ) -> Result<Vec<T>> {
-        let raw = client.load(key)?.ok_or_else(|| {
-            Error::backend_message(format!("empty response from __gamja_auto_rag {label}"))
-        })?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption(format!("invalid __gamja_auto_rag {label} JSON").into()))
+        self.consensus
+            .peer_pool()
+            .autorag_client(addr, AUTORAG_AGENT_TIMEOUT)
     }
 
     fn get_status_with_client(
-        client: &transport::StateClient,
+        client: &transport::AutoRagClient,
         policy_id: &str,
     ) -> Result<AutoRagStatusReply> {
-        let key = format!("{AUTO_RAG_KEY_STATUS_PREFIX}{policy_id}");
-        let Some(raw) = client.load(&key)? else {
-            return Err(Error::NotFound);
-        };
-        let mut status: AutoRagStatusReply = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_auto_rag status JSON".into()))?;
-        status.policy = status.policy.masked();
-        Ok(status)
-    }
-
-    fn list_dlq_with_client(
-        client: &transport::StateClient,
-        policy_id: Option<&str>,
-    ) -> Result<Vec<AutoRagDlqEntry>> {
-        let key = match policy_id {
-            Some(pid) => format!("{AUTO_RAG_KEY_LIST_DLQ_PREFIX}{pid}"),
-            None => AUTO_RAG_KEY_LIST_DLQ.to_owned(),
-        };
-        Self::load_json_vec(client, &key, "list_dlq")
-    }
-
-    fn replay_policy_dlq(
-        client: &transport::StateClient,
-        policy_id: &str,
-        entry_id: Option<&str>,
-        limit: usize,
-    ) -> Result<AutoRagDlqReplayReport> {
-        let before = Self::get_status_with_client(client, policy_id)?;
-        if let Some(eid) = entry_id
-            && !before.dlq_entries.iter().any(|e| e.entry_id == eid)
-        {
-            return Err(Error::NotFound);
+        match client.call(&AutoRagRpcReq::GetStatus {
+            policy_id: policy_id.to_owned(),
+        })? {
+            AutoRagRpcResp::Status(Some(mut status)) => {
+                status.policy = status.policy.masked();
+                Ok(*status)
+            }
+            AutoRagRpcResp::Status(None) => Err(Error::NotFound),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag status reply".into(),
+            )),
         }
-        let target_ids: Vec<String> = before
-            .dlq_entries
-            .iter()
-            .filter(|e| entry_id.is_none_or(|eid| e.entry_id == eid))
-            .take(limit)
-            .map(|e| e.entry_id.clone())
-            .collect();
-
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "entry_id": entry_id,
-            "limit": limit,
-        }))
-        .map_err(Error::backend)?;
-        client.save(
-            &format!("{AUTO_RAG_KEY_REPLAY_DLQ_PREFIX}{policy_id}"),
-            &payload,
-        )?;
-
-        let after = Self::get_status_with_client(client, policy_id)?;
-        Ok(build_replay_report(&target_ids, &after.dlq_entries))
-    }
-}
-
-fn build_replay_report(
-    target_ids: &[String],
-    after_entries: &[AutoRagDlqEntry],
-) -> AutoRagDlqReplayReport {
-    let remaining: BTreeSet<&str> = after_entries.iter().map(|e| e.entry_id.as_str()).collect();
-    let replayed_ids: Vec<String> = target_ids
-        .iter()
-        .filter(|id| !remaining.contains(id.as_str()))
-        .cloned()
-        .collect();
-    let attempted = target_ids.len();
-    let recovered = replayed_ids.len();
-    let still_failing = attempted.saturating_sub(recovered);
-    AutoRagDlqReplayReport {
-        attempted,
-        recovered,
-        still_failing,
-        replayed_ids,
     }
 }
 
 impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
     fn list_policies(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<AutoRagPolicy>> {
         let client = self.autorag_client(agents)?;
-        let policies: Vec<AutoRagPolicy> =
-            Self::load_json_vec(&client, AUTO_RAG_KEY_LIST_POLICIES, "list_policies")?;
-        Ok(policies.into_iter().map(|p| p.masked()).collect())
+        match client.call(&AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(policies) => {
+                Ok(policies.into_iter().map(|p| p.masked()).collect())
+            }
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag list reply".into(),
+            )),
+        }
     }
 
     fn get_status(
@@ -202,7 +125,14 @@ impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
         policy_id: Option<&str>,
     ) -> Result<Vec<AutoRagDlqEntry>> {
         let client = self.autorag_client(agents)?;
-        Self::list_dlq_with_client(&client, policy_id)
+        match client.call(&AutoRagRpcReq::ListDlq {
+            policy_id: policy_id.map(str::to_owned),
+        })? {
+            AutoRagRpcResp::Dlq(entries) => Ok(entries),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag list_dlq reply".into(),
+            )),
+        }
     }
 
     fn upsert_policy(
@@ -211,17 +141,31 @@ impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
         policy: &AutoRagPolicy,
     ) -> Result<AutoRagStatusReply> {
         let client = self.autorag_client(agents)?;
-        let encoded = serde_json::to_vec(policy).map_err(Error::backend)?;
-        client.save(
-            &format!("{AUTO_RAG_KEY_POLICY_PREFIX}{}", policy.policy_id),
-            &encoded,
-        )?;
-        Self::get_status_with_client(&client, &policy.policy_id)
+        match client.call(&AutoRagRpcReq::UpsertPolicy(policy.clone()))? {
+            AutoRagRpcResp::Status(Some(mut status)) => {
+                status.policy = status.policy.masked();
+                Ok(*status)
+            }
+            AutoRagRpcResp::Status(None) | AutoRagRpcResp::Unit => {
+                Self::get_status_with_client(&client, &policy.policy_id)
+            }
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag upsert reply".into(),
+            )),
+        }
     }
 
     fn delete_policy(&self, agents: &[Arc<AgentRecord>], policy_id: &str) -> Result<()> {
-        self.autorag_client(agents)?
-            .remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}{policy_id}"))
+        match self
+            .autorag_client(agents)?
+            .call(&AutoRagRpcReq::DeletePolicy {
+                policy_id: policy_id.to_owned(),
+            })? {
+            AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag delete reply".into(),
+            )),
+        }
     }
 
     fn replay_dlq(
@@ -232,30 +176,25 @@ impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
         limit: usize,
     ) -> Result<AutoRagDlqReplayReport> {
         let client = self.autorag_client(agents)?;
-        if let Some(pid) = policy_id {
-            return Self::replay_policy_dlq(&client, pid, entry_id, limit);
+        match client.call(&AutoRagRpcReq::ReplayDlq {
+            policy_id: policy_id.map(str::to_owned),
+            entry_id: entry_id.map(str::to_owned),
+            limit,
+        })? {
+            AutoRagRpcResp::ReplayReport(r) => Ok(AutoRagDlqReplayReport {
+                attempted: r.attempted,
+                recovered: r.recovered,
+                still_failing: r.still_failing,
+                replayed_ids: r.replayed_ids,
+            }),
+            _ => Err(Error::Corruption(
+                "unexpected /v1/autorag replay reply".into(),
+            )),
         }
-        if let Some(eid) = entry_id {
-            let all_before = Self::list_dlq_with_client(&client, None)?;
-            let Some(entry) = all_before.into_iter().find(|e| e.entry_id == eid) else {
-                return Err(Error::NotFound);
-            };
-            return Self::replay_policy_dlq(&client, &entry.policy_id, Some(eid), limit);
-        }
-        let before = Self::list_dlq_with_client(&client, None)?;
-        let target_ids: Vec<String> = before.into_iter().take(limit).map(|e| e.entry_id).collect();
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "policy_id": Option::<String>::None,
-            "limit": limit,
-        }))
-        .map_err(Error::backend)?;
-        client.save(AUTO_RAG_KEY_REPLAY_DLQ, &payload)?;
-        let after = Self::list_dlq_with_client(&client, None)?;
-        Ok(build_replay_report(&target_ids, &after))
     }
 }
 
-/// Synchronous control-plane Auto-RAG service forwarding to `gamja-agent`'s `__gamja_auto_rag`.
+/// Synchronous control-plane Auto-RAG service forwarding to `gamja-agent` `/v1/autorag/*`.
 pub struct AutoRagService<'a> {
     ctx: ControllerServiceCtx<'a>,
     consensus: &'a ConsensusEngine,

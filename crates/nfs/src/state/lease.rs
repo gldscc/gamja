@@ -44,6 +44,7 @@ impl State {
                 self.confirmed.remove(&client.identity);
                 self.recovery.remove(&client.identity);
                 self.persist()?;
+                let _ = self.persistence.remove_client_lease(client.identity);
             }
         }
         if !self.grace() && !self.recovery.is_empty() {

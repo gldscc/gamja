@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     use crate::{
         branch_ops::{BranchCatalogService, InMemoryBranchBackend},
-        shared::tests::TestStateStore,
+        shared::tests::{test_failing_write_tables, test_tables},
         user_ops::tests::test_user_ops,
     };
     use std::sync::Arc;
@@ -281,7 +281,7 @@ mod tests {
     #[tokio::test]
     async fn admin_branch_owner_persistence_failure_fails_closed_and_delete_tolerates_owner_error()
     {
-        let mut failing_ops = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
+        let mut failing_ops = test_user_ops(Some(test_failing_write_tables())).await;
         failing_ops.branches =
             BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
 
@@ -301,7 +301,7 @@ mod tests {
         ));
 
         // Healthy user_state persists and cleans up branch owner metadata cleanly.
-        let mut ok_ops = test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let mut ok_ops = test_user_ops(Some(test_tables())).await;
         ok_ops.branches =
             BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
         let created = create_admin_branch(&ok_ops, SAMPLE_CREATE_BODY, "admin").unwrap();

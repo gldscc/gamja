@@ -11,7 +11,7 @@ async fn parallel_eight_mib_uploads_fit_default_native_budget() {
         volume::Limits::default(),
     )
     .unwrap();
-    let recs = p.protocol_records("registry-state").unwrap();
+    let recs = mem_tables();
     let objs = p.tenant_protocol_objects("registry-parallel").unwrap();
     let srv = Running::with_stores(objs, recs.clone(), |_| {}).await;
 
@@ -37,5 +37,5 @@ async fn parallel_eight_mib_uploads_fit_default_native_budget() {
         statuses.iter().all(|(a, b)| *a == 201 && *b == 201),
         "{statuses:?}"
     );
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(ctl(&recs), (0, 0));
 }
