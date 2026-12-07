@@ -235,22 +235,37 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         Q: Eq + Hash + ?Sized,
         V: Clone,
     {
+        self.get_with_hooks(key, Instant::now, || {})
+    }
+
+    fn get_with_hooks<Q>(
+        &self,
+        key: &Q,
+        mut now: impl FnMut() -> Instant,
+        on_before_write_lock: impl FnOnce(),
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+        V: Clone,
+    {
         let idx = shard_index(key, self.shard_mask);
-        let now = Instant::now();
         {
             let shard = self.shards[idx].read();
             if !shard.inner.contains_key(key) {
                 return None;
             }
-            if let Some(val) = shard.get_at(key, now) {
+            if let Some(val) = shard.get_at(key, now()) {
                 return Some(val.clone());
             }
         }
+        on_before_write_lock();
         let mut shard = self.shards[idx].write();
-        if let Some(val) = shard.get_at(key, now) {
+        let write_now = now();
+        if let Some(val) = shard.get_at(key, write_now) {
             return Some(val.clone());
         }
-        shard.remove_at(key, now);
+        shard.remove_at(key, write_now);
         None
     }
 
@@ -274,10 +289,16 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     }
 
     pub fn purge_expired(&self) -> usize {
-        let now = Instant::now();
+        self.purge_expired_with_now(Instant::now)
+    }
+
+    fn purge_expired_with_now(&self, mut now: impl FnMut() -> Instant) -> usize {
         self.shards
             .iter()
-            .map(|s| s.write().purge_expired_at(now))
+            .map(|s| {
+                let mut shard = s.write();
+                shard.purge_expired_at(now())
+            })
             .sum()
     }
 
@@ -291,7 +312,10 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
 
     #[test]
     fn ttl_clock_cache_lazy_expiry_purge_and_clock_eviction() {
@@ -382,6 +406,200 @@ mod tests {
         assert!(cache.len() <= 64);
         assert_eq!(cache.purge_expired(), 0);
         cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn sharded_ttl_clock_cache_get_rechecks_ttl_after_read_lock_wait() {
+        let t0 = Instant::now();
+        let cache: ShardedTtlClockCache<&'static str, u64> =
+            ShardedTtlClockCache::with_shards(8, 1, Duration::from_secs(5));
+        let idx = shard_index(&"k", cache.shard_mask);
+
+        // Deterministic zero-sleep contention: hold the shard write lock while the clock is
+        // before expiry, let `get` wait on the read lock, then advance past expiry and release.
+        let clock_secs = AtomicU64::new(0);
+        let lock_released = AtomicBool::new(false);
+        let started = Barrier::new(2);
+
+        let result = std::thread::scope(|scope| {
+            let mut guard = cache.shards[idx].write();
+            guard.insert_at("k", 42, t0);
+
+            let reader = scope.spawn(|| {
+                started.wait();
+                cache.get_with_hooks(
+                    &"k",
+                    || {
+                        assert!(
+                            lock_released.load(Ordering::Acquire),
+                            "TTL timestamp must be sampled after acquiring shard lock"
+                        );
+                        t0 + Duration::from_secs(clock_secs.load(Ordering::Acquire))
+                    },
+                    || {},
+                )
+            });
+
+            started.wait();
+            clock_secs.store(10, Ordering::Release);
+            lock_released.store(true, Ordering::Release);
+            drop(guard);
+
+            reader.join().expect("reader thread panicked")
+        });
+        assert_eq!(result, None);
+        assert!(cache.is_empty());
+
+        // Real `Instant::now()` contention via the public `get` API: hold the shard write lock
+        // across the real expiry deadline and verify `get` returns `None` and purges the entry.
+        let real_started = Barrier::new(2);
+        let real_result = std::thread::scope(|scope| {
+            let mut guard = cache.shards[idx].write();
+            let inserted_at = Instant::now();
+            let ttl = Duration::from_millis(5);
+            let expires_at = inserted_at + ttl;
+            guard.insert_with_ttl_at("k", 99, ttl, inserted_at);
+
+            let reader = scope.spawn(|| {
+                real_started.wait();
+                cache.get(&"k")
+            });
+
+            real_started.wait();
+            while Instant::now() <= expires_at {
+                std::thread::yield_now();
+            }
+            drop(guard);
+
+            reader.join().expect("reader thread panicked")
+        });
+        assert_eq!(real_result, None);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn sharded_ttl_clock_cache_get_rechecks_ttl_after_write_lock_wait() {
+        let t0 = Instant::now();
+        let cache: ShardedTtlClockCache<&'static str, u64> =
+            ShardedTtlClockCache::with_shards(8, 1, Duration::from_secs(5));
+        let idx = shard_index(&"k", cache.shard_mask);
+
+        // Case 1: Read lock sees expired entry #1 at t1 = t0 + 10s. Before `get` acquires the
+        // write lock, a concurrent writer refreshes "k" = 2 with expires_at = t0 + 15s (live at
+        // stale t1, but expired at t2 = t0 + 20s) and holds the write lock across t2.
+        // Reusing stale t1 after acquiring the write lock would wrongly return Some(2).
+        cache.shards[idx].write().insert_at("k", 1, t0);
+        let clock_secs = AtomicU64::new(10);
+        let write_lock_released = AtomicBool::new(false);
+        let start_writer = Barrier::new(2);
+        let writer_holding_lock = Barrier::new(2);
+
+        let result = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start_writer.wait();
+                let mut guard = cache.shards[idx].write();
+                // Entry expires at t0 + 15s: live at stale read timestamp (t0 + 10s),
+                // expired at fresh write-lock timestamp (t0 + 20s).
+                guard.insert_with_ttl_at(
+                    "k",
+                    2,
+                    Duration::from_secs(5),
+                    t0 + Duration::from_secs(10),
+                );
+                writer_holding_lock.wait();
+                clock_secs.store(20, Ordering::Release);
+                write_lock_released.store(true, Ordering::Release);
+                drop(guard);
+            });
+
+            let val = cache.get_with_hooks(
+                &"k",
+                || t0 + Duration::from_secs(clock_secs.load(Ordering::Acquire)),
+                || {
+                    start_writer.wait();
+                    writer_holding_lock.wait();
+                },
+            );
+            writer.join().expect("writer thread panicked");
+            val
+        });
+        assert!(write_lock_released.load(Ordering::Acquire));
+        assert_eq!(result, None);
+        assert!(cache.is_empty());
+
+        // Case 2: Concurrent writer refreshes "k" = 3 with expires_at = t0 + 30s (still live at
+        // fresh write-lock timestamp t2 = t0 + 20s). Write-lock recheck must return Some(3) and
+        // keep the live entry in the cache.
+        cache.shards[idx].write().insert_at("k", 1, t0);
+        clock_secs.store(10, Ordering::Release);
+        let start_writer = Barrier::new(2);
+        let writer_holding_lock = Barrier::new(2);
+
+        let live_result = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start_writer.wait();
+                let mut guard = cache.shards[idx].write();
+                guard.insert_with_ttl_at(
+                    "k",
+                    3,
+                    Duration::from_secs(20),
+                    t0 + Duration::from_secs(10),
+                );
+                writer_holding_lock.wait();
+                clock_secs.store(20, Ordering::Release);
+                drop(guard);
+            });
+
+            let val = cache.get_with_hooks(
+                &"k",
+                || t0 + Duration::from_secs(clock_secs.load(Ordering::Acquire)),
+                || {
+                    start_writer.wait();
+                    writer_holding_lock.wait();
+                },
+            );
+            writer.join().expect("writer thread panicked");
+            val
+        });
+        assert_eq!(live_result, Some(3));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn sharded_ttl_clock_cache_purge_expired_samples_after_shard_lock() {
+        let t0 = Instant::now();
+        let cache: ShardedTtlClockCache<&'static str, u64> =
+            ShardedTtlClockCache::with_shards(8, 1, Duration::from_secs(5));
+        let idx = shard_index(&"k", cache.shard_mask);
+
+        let clock_secs = AtomicU64::new(0);
+        let lock_released = AtomicBool::new(false);
+        let started = Barrier::new(2);
+
+        let purged = std::thread::scope(|scope| {
+            let mut guard = cache.shards[idx].write();
+            guard.insert_at("k", 7, t0);
+
+            let purger = scope.spawn(|| {
+                started.wait();
+                cache.purge_expired_with_now(|| {
+                    assert!(
+                        lock_released.load(Ordering::Acquire),
+                        "purge_expired must sample timestamp after acquiring shard write lock"
+                    );
+                    t0 + Duration::from_secs(clock_secs.load(Ordering::Acquire))
+                })
+            });
+
+            started.wait();
+            clock_secs.store(10, Ordering::Release);
+            lock_released.store(true, Ordering::Release);
+            drop(guard);
+
+            purger.join().expect("purger thread panicked")
+        });
+        assert_eq!(purged, 1);
         assert!(cache.is_empty());
     }
 }
