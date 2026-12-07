@@ -161,4 +161,54 @@ impl PartitionDirectorySnapshot {
             Err(Error::NotFound)
         }
     }
+
+    /// Deterministically locates the single owning partition for `(index_name, gsi_pk_bytes)`
+    /// in `O(1)` via [`gsi_partition_index`].
+    pub fn locate_gsi(&self, index_name: &str, gsi_pk_bytes: &[u8]) -> Result<&PartitionRange> {
+        let idx = gsi_partition_index(index_name, gsi_pk_bytes, self.partitions.len())?;
+        Ok(&self.partitions[idx])
+    }
+}
+
+/// Deterministically hashes `(index_name, gsi_pk_bytes)` onto one partition index in
+/// `0..partition_count` via domain-separated BLAKE3 + Jump Consistent Hash.
+///
+/// Shared SSOT used by both `RoutedGsiRecordSink` (write projection) and
+/// `PooledTableClient` / `gw-table` (`O(1)` single-partition GSI `QueryReq` routing).
+pub fn gsi_partition_index(
+    index_name: &str,
+    gsi_pk_bytes: &[u8],
+    partition_count: usize,
+) -> Result<usize> {
+    if partition_count == 0 {
+        return Err(Error::InvalidArgument(
+            "partition directory is empty".into(),
+        ));
+    }
+    if partition_count == 1 {
+        return Ok(0);
+    }
+    const DOMAIN: &[u8] = b"gamja/table/gsi/partition/v1";
+    let name_bytes = index_name.as_bytes();
+    let mut input = Vec::with_capacity(DOMAIN.len() + 4 + name_bytes.len() + gsi_pk_bytes.len());
+    input.extend_from_slice(DOMAIN);
+    input.extend_from_slice(&(name_bytes.len() as u32).to_be_bytes());
+    input.extend_from_slice(name_bytes);
+    input.extend_from_slice(gsi_pk_bytes);
+    let hash = model::ChunkId::from_bytes(&input).0;
+    let key = u64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
+    Ok(jump_consistent_hash(key, partition_count))
+}
+
+fn jump_consistent_hash(mut key: u64, num_buckets: usize) -> usize {
+    let mut b: i64 = -1;
+    let mut j: i64 = 0;
+    while j < num_buckets as i64 {
+        b = j;
+        key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
+        j = (((b + 1) as f64) * (((1i64 << 31) as f64) / (((key >> 33) + 1) as f64))) as i64;
+    }
+    b as usize
 }

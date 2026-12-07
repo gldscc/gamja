@@ -8,6 +8,7 @@ pub mod branch_rpc;
 pub mod codec;
 pub mod conflict;
 mod dto;
+mod dto_gsi;
 mod dto_hybrid;
 pub mod expr;
 pub mod item;
@@ -64,6 +65,7 @@ pub use dto::{
     TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
     VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
+pub use dto_gsi::{ApplyGsiBatchReq, GsiMutation, MAX_GSI_MUTATIONS_PER_BATCH};
 pub use dto_hybrid::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
     MAX_HYBRID_EF_SEARCH, MAX_PAYLOAD_LIST_LEN, MAX_PAYLOAD_PREDICATE_DEPTH, MAX_PAYLOAD_STR_BYTES,
@@ -84,7 +86,9 @@ pub use item::{
     validate_item, validate_item_with_limit,
 };
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
-pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId};
+pub use partition::{
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, gsi_partition_index,
+};
 pub use platform_client::PlatformTableClient;
 pub use ports::{
     PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TablePort,

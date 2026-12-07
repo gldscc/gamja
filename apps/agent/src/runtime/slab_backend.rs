@@ -282,6 +282,10 @@ impl PeerTransport {
         }
     }
 
+    pub fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        Arc::clone(&self.pool)
+    }
+
     pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {
         let prev = self.peers.load();
         if **prev == peers {

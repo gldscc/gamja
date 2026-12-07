@@ -2,7 +2,10 @@ use super::decode_u64_meta;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{decode_cdc_from_snapshot_with_limit, encode_lsi_value, release_slab_blob_tx},
+        codec::{
+            decode_cdc_from_snapshot_with_limit, encode_lsi_value, encode_lsi_value_with_limit,
+            release_slab_blob_tx,
+        },
         projection::{extract_gsi_keys, load_counters_tx, project_gsi_item, save_counters_tx},
         store_io::scan_snapshot_range,
         write_tx::TableWriteTx,
@@ -10,9 +13,10 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AckCdcReq, PollCdcReq, PollCdcResp, TableId, TableSchema, TableStreamRecord,
+    AckCdcReq, ApplyGsiBatchReq, GsiMutation, PollCdcReq, PollCdcResp, TableId, TableSchema,
+    TableStreamRecord,
 };
-use model::Result;
+use model::{Error, Result};
 use std::collections::BTreeMap;
 use volume::Snapshot;
 
@@ -245,6 +249,81 @@ impl<'a> GsiApplier<'a> {
                 .after_commit(&ctx, self.engine.store.generation()?)?;
         }
         Ok(applied)
+    }
+
+    /// Atomically applies a routed batch of [`GsiMutation`] puts/deletes onto this owning
+    /// partition in one write transaction.
+    pub fn apply_gsi_mutations(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        let schema = self.engine.get_table_schema(req.table_id)?;
+        req.validate_with_limit(schema.max_item_bytes())?;
+        let mut ops: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for mutation in &req.mutations {
+            match mutation {
+                GsiMutation::Put {
+                    index_name,
+                    gsi_pk,
+                    gsi_sk,
+                    base_key,
+                    projected_item,
+                } => {
+                    let gsi = schema
+                        .gsis
+                        .iter()
+                        .find(|g| g.name == *index_name)
+                        .ok_or_else(|| Error::InvalidArgument("GSI index not found".into()))?;
+                    if gsi_pk.kind() != gsi.key_schema.partition_key.kind {
+                        return Err(Error::InvalidArgument(
+                            "GSI partition key type mismatch".into(),
+                        ));
+                    }
+                    match (gsi_sk, &gsi.key_schema.sort_key) {
+                        (Some(sk), Some(expected)) if sk.kind() == expected.kind => {}
+                        (None, None) => {}
+                        _ => {
+                            return Err(Error::InvalidArgument(
+                                "GSI sort key presence or type mismatch".into(),
+                            ));
+                        }
+                    }
+                    let gsi_id = keys::deterministic_index_id(&gsi.name);
+                    let k = keys::gsi_key(schema.id, gsi_id, gsi_pk, gsi_sk.as_ref(), base_key)?;
+                    let encoded =
+                        encode_lsi_value_with_limit(projected_item, schema.max_item_bytes())?;
+                    ops.insert(k, Some(encoded));
+                }
+                GsiMutation::Delete {
+                    index_name,
+                    gsi_pk,
+                    gsi_sk,
+                    base_key,
+                } => {
+                    let gsi = schema
+                        .gsis
+                        .iter()
+                        .find(|g| g.name == *index_name)
+                        .ok_or_else(|| Error::InvalidArgument("GSI index not found".into()))?;
+                    let gsi_id = keys::deterministic_index_id(&gsi.name);
+                    let k = keys::gsi_key(schema.id, gsi_id, gsi_pk, gsi_sk.as_ref(), base_key)?;
+                    ops.insert(k, None);
+                }
+            }
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id: schema.id,
+            kind: WriteOpKind::GsiApply,
+        };
+        self.engine.bridge.before_write(&ctx)?;
+        self.engine.execute_write_tx(schema.id, &ctx, |tx| {
+            let _ = self.engine.get_table_schema_for_write(tx, schema.id)?;
+            apply_collapsed_gsi_ops_tx(tx, ops)
+        })?;
+        self.engine
+            .bridge
+            .after_commit(&ctx, self.engine.store.generation()?)?;
+        Ok(())
     }
 }
 

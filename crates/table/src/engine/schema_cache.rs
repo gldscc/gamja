@@ -467,6 +467,7 @@ mod tests {
             },
         })?;
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id,
             partition_id,
         })?;

@@ -334,10 +334,12 @@ fn active_2pc_lock_blocks_all_row_write_paths_and_preserves_atomicity() -> Resul
 
     // 7. Committing tx1 and tx_new before lease expiry succeeds cleanly and releases locks.
     engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: tx1,
         partition_id: pid,
     })?;
     engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: tx_new,
         partition_id: pid,
     })?;
@@ -434,6 +436,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         },
     })?;
     engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: tx_prep_new,
         partition_id: pid,
     })?;
@@ -463,6 +466,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
     ] {
         assert_conflict(
             engine.commit_transact(&CommitTransactReq {
+                table_id: tid,
                 tx_id,
                 partition_id: pid,
             }),
@@ -483,6 +487,7 @@ fn coordinator_crash_after_prepare_reclaims_expired_lock_and_fences_late_commit(
         );
         // Late Abort remains idempotent Ok(()).
         engine.abort_transact(&AbortTransactReq {
+            table_id: tid,
             tx_id,
             partition_id: pid,
         })?;
@@ -542,15 +547,16 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     // Advance past TTL with NO intervening writes on either row.
     clock.store(51_000, Ordering::SeqCst);
 
-    // Direct late Commit must fail closed with TransactionAborted and durably persist 2pc_done=[0].
+    // Direct late Commit must fail closed with TransactionAborted and durably persist 2pc_done=[0, ts].
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id: tx_commit,
             partition_id: pid,
         }),
         TableConflict::TransactionAborted,
     );
-    // Retried Prepare after TTL expiry must also fail closed and durably persist 2pc_done=[0].
+    // Retried Prepare after TTL expiry must also fail closed and durably persist 2pc_done=[0, ts].
     assert_conflict(
         engine.prepare_transact_item(&PrepareTransactReq {
             tx_id: tx_reprep,
@@ -564,6 +570,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     clock.store(50_500, Ordering::SeqCst);
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id: tx_commit,
             partition_id: pid,
         }),
@@ -571,6 +578,7 @@ fn expired_commit_and_retried_prepare_fail_closed_and_durably_clean_up() -> Resu
     );
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id: tx_reprep,
             partition_id: pid,
         }),
@@ -629,6 +637,7 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
         },
     })?;
     engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: tx_com,
         partition_id: pid,
     })?;
@@ -648,11 +657,12 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
 
     // At t=12_000, only tx_exp is expired; sweep reclaims tx_exp and leaves tx_act + tx_com intact.
     clock.store(12_000, Ordering::SeqCst);
-    assert_eq!(engine.sweep_expired_2pc_locks_once(16)?, 1);
+    assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 1);
 
     // k-expired is now unlocked for writes, and late commit of tx_exp fails closed.
     assert_conflict(
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id: tx_exp,
             partition_id: pid,
         }),
@@ -677,6 +687,7 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
         TableConflict::ItemLocked,
     );
     engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: tx_act,
         partition_id: pid,
     })?;
@@ -692,5 +703,180 @@ fn sweep_expired_2pc_locks_reclaims_stale_locks_and_preserves_active_and_committ
             .get("val"),
         Some(&AttributeValue::S("committed".into()))
     );
+    Ok(())
+}
+
+fn count_global_prefix(engine: &TableEngine, suffix: &[u8]) -> Result<usize> {
+    let prefix = keys::global_meta_key(suffix)?;
+    let snap = engine.store().snapshot()?;
+    let mut count = 0usize;
+    crate::engine::store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_, _| {
+        count += 1;
+        Ok(true)
+    })?;
+    Ok(count)
+}
+
+#[test]
+fn client_request_token_enforces_ten_minute_window_and_allows_reuse_after_expiry() -> Result<()> {
+    let (_dir, clock, engine) = clocked_engine("2pc-token-window.img", 1_000_000, 5_000)?;
+    let tid = TableId(51);
+    engine.create_table(&simple_schema(tid, "token_tbl", "pk", false))?;
+
+    let req1 = TransactWriteReq {
+        client_request_token: Some("tok-10m".into()),
+        items: vec![TransactWriteAction::Put {
+            table_id: tid,
+            item: row("k1", "v1"),
+            condition: None,
+        }],
+    };
+    let req2_diff = TransactWriteReq {
+        client_request_token: Some("tok-10m".into()),
+        items: vec![TransactWriteAction::Put {
+            table_id: tid,
+            item: row("k1", "v2"),
+            condition: None,
+        }],
+    };
+
+    let first = engine.transact_write(&req1)?;
+    assert_eq!(first.committed_at_ms, 1_000_000);
+
+    // At 9m59.999s (within 600_000 ms window): same payload is idempotent; different payload fails closed.
+    clock.store(1_000_000 + TX_TOKEN_TTL_MS - 1, Ordering::SeqCst);
+    let replay = engine.transact_write(&req1)?;
+    assert_eq!(replay.committed_at_ms, 1_000_000);
+    assert_conflict(
+        engine.transact_write(&req2_diff),
+        TableConflict::ClientRequestTokenReused,
+    );
+
+    // At exact 10m boundary (600_000 ms elapsed): token may be cleanly reused with a new payload,
+    // retiring its old GC key so zero orphaned 2pc_gc/ entries remain.
+    clock.store(1_000_000 + TX_TOKEN_TTL_MS, Ordering::SeqCst);
+    let reused = engine.transact_write(&req2_diff)?;
+    assert_eq!(reused.committed_at_ms, 1_000_000 + TX_TOKEN_TTL_MS);
+    assert_eq!(
+        get(&engine, tid, tkey("k1", None), true)?
+            .unwrap()
+            .get("val"),
+        Some(&AttributeValue::S("v2".into()))
+    );
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 1);
+
+    // Advance past the second token's 10m window and sweep: exact 0 residual.
+    clock.store(1_000_000 + TX_TOKEN_TTL_MS * 2, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 1);
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 0);
+    Ok(())
+}
+
+#[test]
+fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespaces() -> Result<()> {
+    let (_dir, clock, engine) = clocked_engine("2pc-zero-residual.img", 100_000, 5_000)?;
+    let tid = TableId(61);
+    engine.create_table(&simple_schema(tid, "residual_tbl", "pk", false))?;
+    put(&engine, tid, row("k-crashed", "init"))?;
+    put(&engine, tid, row("k-committed", "init"))?;
+    put(&engine, tid, row("k-aborted", "init"))?;
+
+    let pid = PartitionId(1);
+    let tx_crashed = TransactId([0xD1; 16]);
+    let tx_committed = TransactId([0xD2; 16]);
+    let tx_aborted = TransactId([0xD3; 16]);
+
+    // 1. Crashed prepare (expires at 105_000).
+    engine.prepare_transact_item(&PrepareTransactReq {
+        tx_id: tx_crashed,
+        partition_id: pid,
+        action: TransactWriteAction::Update {
+            table_id: tid,
+            key: tkey("k-crashed", None),
+            update: set_val_update("never-committed"),
+            condition: None,
+        },
+    })?;
+    // 2. Committed 2PC transaction (decided at 100_000, done expires at 700_000).
+    engine.prepare_transact_item(&PrepareTransactReq {
+        tx_id: tx_committed,
+        partition_id: pid,
+        action: TransactWriteAction::Update {
+            table_id: tid,
+            key: tkey("k-committed", None),
+            update: set_val_update("done-committed"),
+            condition: None,
+        },
+    })?;
+    engine.commit_transact(&CommitTransactReq {
+        table_id: tid,
+        tx_id: tx_committed,
+        partition_id: pid,
+    })?;
+    // 3. Explicitly aborted 2PC transaction (decided at 100_000, done expires at 700_000).
+    engine.abort_transact(&AbortTransactReq {
+        table_id: tid,
+        tx_id: tx_aborted,
+        partition_id: pid,
+    })?;
+    // 4. Single-node transactional write with token (expires at 700_000).
+    engine.transact_write(&TransactWriteReq {
+        client_request_token: Some("tok-zero-residual".into()),
+        items: vec![TransactWriteAction::Put {
+            table_id: tid,
+            item: row("k-tok", "v1"),
+            condition: None,
+        }],
+    })?;
+
+    assert_eq!(count_global_prefix(&engine, b"2pc/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc_lock/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc_done/")?, 2);
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 4);
+
+    // Sweep at 105_000: only tx_crashed's prepare lock expires (writes aborted 2pc_done expiring at 705_000).
+    clock.store(105_000, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_state_once(32)?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_lock/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_done/")?, 3);
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 4);
+
+    // Sweep at 700_000: tx_committed done + tx_aborted done + tok-zero-residual expire; tx_crashed done (705_000) stays!
+    clock.store(700_000, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_state_once(32)?, 3);
+    assert_eq!(count_global_prefix(&engine, b"2pc_done/")?, 1);
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 1);
+
+    // Sweep at 705_000: tx_crashed done expires -> EXACT ZERO RESIDUAL across all 2PC namespaces!
+    clock.store(705_000, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_state_once(32)?, 1);
+    assert_eq!(count_global_prefix(&engine, b"2pc/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_lock/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_done/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"2pc_gc/")?, 0);
+    assert_eq!(count_global_prefix(&engine, b"tx_token/")?, 0);
+    assert_eq!(engine.sweep_expired_2pc_state_once(32)?, 0);
+
+    // Verify legacy 1-byte done markers are rejected fail-closed as corruption.
+    assert!(matches!(
+        gc::decode_done_marker(&[0]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        gc::decode_done_marker(&[1]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        gc::decode_done_marker(&[2, 0, 0, 0, 0, 0, 0, 0, 1]),
+        Err(Error::Corruption(_))
+    ));
+    let encoded_done = gc::encode_done_marker(true, 123_456);
+    assert_eq!(gc::decode_done_marker(&encoded_done)?, (true, 123_456));
     Ok(())
 }

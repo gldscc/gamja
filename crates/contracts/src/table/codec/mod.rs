@@ -21,6 +21,7 @@ use super::{
         PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
         TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
     },
+    dto_gsi::ApplyGsiBatchReq,
     dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
@@ -87,6 +88,7 @@ pub enum TableRpcRequest {
     CreateTable(Box<TableSchema>),
     ListTables,
     DeleteTable(TableId),
+    ApplyGsiBatch(ApplyGsiBatchReq),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

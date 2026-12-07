@@ -449,8 +449,20 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
         ],
     };
     let resp1 = router.transact_write(&ok_tx)?;
+    assert!(resp1.committed_at_ms > 0);
+    // Replay on the same router AND on a fresh restarted router (zero volatile token cache!)
+    // converges idempotently via durable 2pc_done/ without re-applying.
     let resp2 = router.transact_write(&ok_tx)?;
-    assert_eq!(resp1.committed_at_ms, resp2.committed_at_ms);
+    assert!(resp2.committed_at_ms >= resp1.committed_at_ms);
+
+    let restarted_router = MicroStoreTableRouter::new(
+        Arc::clone(&fx.router),
+        TableRuntimeConfig::default(),
+        Arc::clone(&fx.slab),
+        None,
+    );
+    let resp3 = restarted_router.transact_write(&ok_tx)?;
+    assert!(resp3.committed_at_ms >= resp1.committed_at_ms);
 
     let got0 = router.get_item(&GetItemReq {
         table_id: tid0,
@@ -469,7 +481,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
     assert_eq!(got0.item, Some(item("tx-ok-0", "s0")));
     assert_eq!(got1.item, Some(item("tx-ok-1", "s1")));
 
-    // Explicit 2PC prepare -> cold commit (cache evicted) finds prepared record on shard[1].
+    // Explicit 2PC prepare -> cold commit on a fresh router (zero volatile tx_shards cache)
+    // routes deterministically in O(1) via req.table_id to shard[1].
     let tx_id = TransactId([0x42; 16]);
     let pid = PartitionId(7);
     router.prepare_transact_item(&PrepareTransactReq {
@@ -481,8 +494,8 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
             condition: None,
         },
     })?;
-    router.tx_shards.remove(&(tx_id, pid));
-    router.commit_transact(&CommitTransactReq {
+    restarted_router.commit_transact(&CommitTransactReq {
+        table_id: tid1,
         tx_id,
         partition_id: pid,
     })?;

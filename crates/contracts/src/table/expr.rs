@@ -305,9 +305,35 @@ impl QueryReq {
         {
             return None;
         }
-        let pk_name = &schema.key_schema.partition_key.name;
-        let expected_kind = schema.key_schema.partition_key.kind;
-        let mut candidates = vec![pk_name.as_str()];
+        self.extract_eq_key_bytes(
+            &schema.key_schema.partition_key.name,
+            schema.key_schema.partition_key.kind,
+        )
+    }
+
+    /// Extract `(gsi_index_name, order_encoded_gsi_pk)` from an equality predicate in
+    /// `key_condition` (`gsi_pk = :v` or `#alias = :v`) when querying a Global Secondary Index.
+    ///
+    /// Returns `None` for base-table/LSI queries or when no matching equality predicate exists.
+    pub fn extract_gsi_partition_key_bytes<'a>(
+        &'a self,
+        schema: &'a TableSchema,
+    ) -> Option<(&'a str, Vec<u8>)> {
+        let idx_name = self.index_name.as_deref()?;
+        let gsi = schema.gsis.iter().find(|g| g.name == idx_name)?;
+        let pk_bytes = self.extract_eq_key_bytes(
+            &gsi.key_schema.partition_key.name,
+            gsi.key_schema.partition_key.kind,
+        )?;
+        Some((gsi.name.as_str(), pk_bytes))
+    }
+
+    fn extract_eq_key_bytes(
+        &self,
+        pk_name: &str,
+        expected_kind: super::schema::AttributeType,
+    ) -> Option<Vec<u8>> {
+        let mut candidates = vec![pk_name];
         for (alias, target) in self
             .key_condition
             .expr_attr_names

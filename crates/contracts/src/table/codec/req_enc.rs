@@ -7,6 +7,7 @@ use crate::table::{
         PollCdcReq, PrepareTransactReq, TransactId, TransactWriteAction, TransactWriteReq,
         VectorQueryReq,
     },
+    dto_gsi::{ApplyGsiBatchReq, GsiMutation},
     expr::{
         ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, PutItemReq, QueryReq, ReturnValues,
         ScanReq, UpdateItemReq,
@@ -151,10 +152,10 @@ impl Writer<'_> {
             TableRpcRequest::TransactWrite(r) => self.write_transact_write(r),
             TableRpcRequest::PrepareTransact(r) => self.write_prepare_transact(r),
             TableRpcRequest::CommitTransact(r) => {
-                self.write_transact_decision(10, r.tx_id, r.partition_id)
+                self.write_transact_decision(10, r.table_id, r.tx_id, r.partition_id)
             }
             TableRpcRequest::AbortTransact(r) => {
-                self.write_transact_decision(11, r.tx_id, r.partition_id)
+                self.write_transact_decision(11, r.table_id, r.tx_id, r.partition_id)
             }
             TableRpcRequest::VectorQuery(r) => self.write_vector_query(r),
             TableRpcRequest::CompactVectors(r) => self.write_compact_vectors(r),
@@ -188,6 +189,7 @@ impl Writer<'_> {
                 Ok(())
             }
             TableRpcRequest::DeleteTable(id) => self.write_table_id_req(25, *id),
+            TableRpcRequest::ApplyGsiBatch(r) => self.write_apply_gsi_batch(r),
         }
     }
 
@@ -306,12 +308,15 @@ impl Writer<'_> {
     fn write_transact_decision(
         &mut self,
         tag: u8,
+        table_id: TableId,
         tx_id: TransactId,
         partition_id: PartitionId,
     ) -> Result<()> {
+        table_id.validate()?;
         tx_id.validate()?;
         partition_id.validate()?;
         self.u8(tag);
+        self.u64(table_id.0);
         self.buf.extend_from_slice(&tx_id.0);
         self.u64(partition_id.0);
         Ok(())
@@ -387,5 +392,40 @@ impl Writer<'_> {
         self.u64(r.partition_id.0);
         self.u64(r.up_to_sequence);
         Ok(())
+    }
+
+    fn write_apply_gsi_batch(&mut self, r: &ApplyGsiBatchReq) -> Result<()> {
+        r.validate_with_limit(self.max_item_bytes)?;
+        self.u8(26);
+        self.u64(r.table_id.0);
+        self.u64(r.partition_id.0);
+        self.vec(&r.mutations, |w, m| match m {
+            GsiMutation::Put {
+                index_name,
+                gsi_pk,
+                gsi_sk,
+                base_key,
+                projected_item,
+            } => {
+                w.u8(0);
+                w.str(index_name)?;
+                w.write_scalar(gsi_pk)?;
+                w.opt(gsi_sk.as_ref(), Self::write_scalar)?;
+                w.write_key(base_key)?;
+                w.write_item(projected_item)
+            }
+            GsiMutation::Delete {
+                index_name,
+                gsi_pk,
+                gsi_sk,
+                base_key,
+            } => {
+                w.u8(1);
+                w.str(index_name)?;
+                w.write_scalar(gsi_pk)?;
+                w.opt(gsi_sk.as_ref(), Self::write_scalar)?;
+                w.write_key(base_key)
+            }
+        })
     }
 }

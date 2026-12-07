@@ -187,6 +187,10 @@ impl SlabPlane {
         &self.local
     }
 
+    pub(crate) fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        self.transport.peer_pool()
+    }
+
     pub(crate) fn local_transport(&self) -> Option<&Arc<LocalTransport>> {
         self.local.file_transport()
     }

@@ -5637,3 +5637,204 @@ fn wave15a_volume_qos_consensus_guards() {
         2
     );
 }
+
+const MICROSTORE_ROUTING_PREFIX: &str = "apps/agent/src/runtime/microstore_routing/";
+const TABLE_RUNTIME_PREFIX: &str = "apps/agent/src/table_runtime/";
+const TABLE_POOLED_PREFIX: &str = "crates/transport/src/client/table_pooled/";
+
+fn scan_wave15b_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX) {
+            for forbidden in ["tx_shards", "cross_shard_tokens", "LocalGsiRecordSink"] {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 15B purged symbol `{forbidden}` in microstore routing (use canonical `Table2pcCoordinator`, `TableId`-addressed Commit/Abort, and `RoutedGsiRecordSink`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with(TABLE_RUNTIME_PREFIX) && idents.contains(&"LocalGsiRecordSink") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden co-located `LocalGsiRecordSink` in `table_runtime` (use partition-aware `RoutedGsiRecordSink`)"
+            ));
+        }
+
+        if rel.starts_with(TABLE_SRC_PREFIX) && idents.contains(&"sweep_expired_2pc_locks_once") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `sweep_expired_2pc_locks_once` (use unified `sweep_expired_2pc_state_once`)"
+            ));
+        }
+    }
+
+    if rel.starts_with(TABLE_POOLED_PREFIX) {
+        let compact_all: String = cleaned
+            .iter()
+            .map(|(_, line)| mask_rust_string_literals(line))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if compact_all.contains("ifis_gsi{returnOk((0..partitions.len()).collect());}") {
+            violations.push(format!(
+                "{rel}: forbidden unconditional all-partition GSI scatter (`if is_gsi {{ return Ok((0..partitions.len()).collect()); }}`); route GSI queries in O(1) via `gsi_partition_index`"
+            ));
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn wave15b_table_2pc_gsi_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for required in [
+        "crates/transport/src/table_2pc/mod.rs",
+        "crates/transport/src/table_2pc/phases.rs",
+        "crates/table/src/engine/tx_2pc/gc.rs",
+        "apps/agent/src/table_runtime/gsi_router.rs",
+    ] {
+        assert!(
+            root.join(required).exists(),
+            "{required}: expected Wave 15B canonical SSOT module to exist"
+        );
+    }
+
+    let workers_rel = "apps/agent/src/table_runtime/workers.rs";
+    let workers_src = model::fs::read_text(&root.join(workers_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {workers_rel}: {e}"));
+    assert!(
+        workers_src.contains("sweep_expired_2pc_state_once"),
+        "{workers_rel}: background maintenance loop must invoke `sweep_expired_2pc_state_once`"
+    );
+
+    let fanout_rel = "crates/transport/src/client/table_pooled/fanout/mod.rs";
+    let fanout_src = model::fs::read_text(&root.join(fanout_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {fanout_rel}: {e}"));
+    assert!(
+        fanout_src.contains("gsi_partition_index"),
+        "{fanout_rel}: GSI QueryReq routing must use canonical `gsi_partition_index`"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut saw_microstore = 0usize;
+    let mut saw_table_rt = 0usize;
+    let mut saw_table_pooled = 0usize;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX) {
+            saw_microstore += 1;
+        }
+        if rel.starts_with(TABLE_RUNTIME_PREFIX) {
+            saw_table_rt += 1;
+        }
+        if rel.starts_with(TABLE_POOLED_PREFIX) {
+            saw_table_pooled += 1;
+        }
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX)
+            || rel.starts_with(TABLE_RUNTIME_PREFIX)
+            || rel.starts_with(TABLE_POOLED_PREFIX)
+            || rel.starts_with(TABLE_SRC_PREFIX)
+        {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave15b_source(rel, &content));
+        }
+    }
+
+    assert!(saw_microstore >= 4, "expected >=4 microstore_routing files");
+    assert!(saw_table_rt >= 4, "expected >=4 table_runtime files");
+    assert!(saw_table_pooled >= 3, "expected >=3 table_pooled files");
+    assert!(
+        violations.is_empty(),
+        "Wave 15B 2PC / GSI SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Synthetic self-check: regressions fire in production code and comments/strings/tests are ignored.
+    let bad_routing = r#"
+        // tx_shards and cross_shard_tokens in comments must be ignored.
+        struct BadRouter {
+            tx_shards: ShardedCache<(TransactId, PartitionId), u32>,
+            cross_shard_tokens: ShardedCache<String, ([u8; 32], u64)>,
+        }
+        fn bad() {
+            let _ = "tx_shards cross_shard_tokens";
+            let _ = LocalGsiRecordSink::new(engine);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = tx_shards;
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "apps/agent/src/runtime/microstore_routing/table.rs",
+            bad_routing
+        )
+        .len(),
+        3
+    );
+
+    let bad_table_rt = r#"
+        // LocalGsiRecordSink in comments is ignored.
+        pub struct LocalGsiRecordSink { engine: TableEngine }
+        #[cfg(test)]
+        mod tests {
+            struct LocalGsiRecordSink;
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source("apps/agent/src/table_runtime/workers.rs", bad_table_rt).len(),
+        1
+    );
+
+    let bad_fanout = r#"
+        fn ordered_query_partitions(is_gsi: bool, partitions: &[usize]) -> Result<Vec<usize>> {
+            if is_gsi {
+                return Ok((0..partitions.len()).collect());
+            }
+            Ok(vec![0])
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            bad_fanout
+        )
+        .len(),
+        1
+    );
+
+    let good_fanout = r#"
+        // if is_gsi { return Ok((0..partitions.len()).collect()); } in comment is ignored.
+        fn ordered_query_partitions(req: &QueryReq, partitions: &[usize]) -> Result<Vec<usize>> {
+            let _ = gsi_partition_index("idx", b"pk", partitions.len())?;
+            Ok(vec![0])
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            good_fanout
+        )
+        .len(),
+        0
+    );
+}
