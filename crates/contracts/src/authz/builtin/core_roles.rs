@@ -320,7 +320,14 @@ pub(super) const CLI_ADMIN_POLICY_JSON: &str = r#"{
       "Resource": [
         "arn:gamja:rpc:::/v1/agent/status",
         "arn:gamja:rpc:::/v1/agent/telemetry",
-        "arn:gamja:rpc:::/v1/table/admin"
+        "arn:gamja:rpc:::/v1/table/admin",
+        "arn:gamja:rpc:::/v1/platform-table/rpc",
+        "arn:gamja:rpc:::/v1/platform-table/ensure",
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/projection/read",
+        "arn:gamja:rpc:::/v1/projection/write",
+        "arn:gamja:rpc:::/v1/autorag/read",
+        "arn:gamja:rpc:::/v1/autorag/admin"
       ]
     },
     {
@@ -337,6 +344,15 @@ pub(super) const CLI_ADMIN_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": "peer:CompactVectors",
       "Resource": "*"
+    },
+    {
+      "Sid": "CliAdminAuthzPlatformTables",
+      "Effect": "Allow",
+      "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
+      "Resource": [
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.policies",
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.resource_policies"
+      ]
     }
   ]
 }"#;

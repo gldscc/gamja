@@ -3,7 +3,7 @@
 use super::parse_json_or_yaml;
 use crate::{serde_defaults::default_true, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
@@ -16,7 +16,7 @@ fn default_session_secs() -> u64 {
 }
 
 /// Policy document accepted either as an inline JSON object/map or a JSON string.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PolicyDocInput {
     JsonString(String),
@@ -56,7 +56,7 @@ impl PolicyDocInput {
 }
 
 /// Declarative namespace entry inside [`AuthzManifest`].
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestNamespace {
     pub namespace: String,
@@ -69,7 +69,7 @@ pub struct ManifestNamespace {
 }
 
 /// Declarative managed policy entry inside [`AuthzManifest`].
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestPolicy {
     #[serde(default = "default_root_ns")]
@@ -81,7 +81,7 @@ pub struct ManifestPolicy {
 }
 
 /// Declarative IAM role entry inside [`AuthzManifest`].
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestRole {
     #[serde(default = "default_root_ns")]
@@ -105,7 +105,7 @@ pub struct ManifestRole {
 }
 
 /// Declarative S3 bucket resource policy entry inside [`AuthzManifest`].
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestResourcePolicy {
     pub bucket: String,
@@ -115,7 +115,7 @@ pub struct ManifestResourcePolicy {
 }
 
 /// Declarative authz bundle for `authz.bootstrap_file` and `gamja authz apply`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzManifest {
     #[serde(default)]

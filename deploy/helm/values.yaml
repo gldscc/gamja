@@ -343,7 +343,6 @@ registry:
   maxUploads: 1024
   maxSpoolBytes: 17179869184
   uploadTTLSeconds: 86400
-  spoolSizeLimit: 20Gi
   resources:
     requests:
       cpu: 50m

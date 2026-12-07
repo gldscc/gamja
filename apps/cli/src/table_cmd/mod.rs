@@ -9,24 +9,19 @@ mod tests;
 use crate::{
     ArgCursor, decode_hex, number,
     output::OutputFormat,
-    read_tls_dir,
     remote::{ConnectionFlags, RemoteTarget},
     text,
 };
-use contracts::{
-    controller::AgentRecord,
-    table::{
-        AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort, PartitionId,
-        PartitionRange, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        VectorSearchPort,
-    },
+use contracts::table::{
+    AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort, PartitionId,
+    PartitionRange, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+    VectorSearchPort,
 };
 use model::{Error, Result};
-use std::{collections::BTreeSet, ffi::OsString, net::SocketAddr, path::Path};
+use std::{collections::BTreeSet, ffi::OsString};
 use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, ControllerClient, DEFAULT_PKI_DIR,
-    DescribeTableReply, DescribeTableRequest, ListTablesRequest, ListTablesScope,
-    SplitPartitionRequest,
+    AgentPool, ControllerClient, DescribeTableReply, DescribeTableRequest, ListTablesRequest,
+    ListTablesScope, SplitPartitionRequest,
 };
 
 const TABLE_USAGE: &str = "usage:
@@ -289,52 +284,11 @@ pub(super) fn build_controller_agent_pool(
     conn: &ConnectionFlags,
     ctrl: &ControllerClient,
 ) -> Result<AgentPool> {
-    let snap = ctrl.cluster_snapshot()?;
-    let pki_dir = conn
-        .pki_dir
-        .as_deref()
-        .unwrap_or(Path::new(DEFAULT_PKI_DIR));
-    let (ca, cert, key) = read_tls_dir(pki_dir)?;
-    let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
-    let endpoints = endpoints_from_records(&snap.agents);
-    if endpoints.is_empty() {
-        return Err(Error::NotFound);
-    }
-    let pool = AgentPool::new(endpoints.clone(), cfg)?;
-    pool.replace_topology(snap.revision, endpoints, &snap.replica_groups)?;
-    Ok(pool)
-}
-
-fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
-    agents
-        .iter()
-        .filter_map(|rec| {
-            let addr: SocketAddr = rec.rpc_addr.parse().ok()?;
-            Some(AgentEndpoint {
-                node_id: rec.node_id.clone(),
-                replica_id: Some(rec.replica_id),
-                address: addr,
-                is_primary: true,
-                ready: true,
-            })
-        })
-        .collect()
+    conn.build_controller_agent_pool(ctrl)
 }
 
 pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
-    let addr = conn.agent_addr.ok_or(Error::InvalidArgument(
-        "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
-    ))?;
-    let dir = conn
-        .tls_dir
-        .as_deref()
-        .or(conn.pki_dir.as_deref())
-        .ok_or(Error::InvalidArgument(
-            "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
-        ))?;
-    let (ca, cert, key) = read_tls_dir(dir)?;
-    let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
-    AgentPool::direct(AgentEndpoint::direct(addr), cfg)
+    conn.build_direct_agent_pool()
 }
 
 fn collect_controller_table_metrics(

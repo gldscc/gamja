@@ -361,7 +361,6 @@
         "maxUploads": { "type": "integer", "minimum": 1, "maximum": 8192 },
         "maxSpoolBytes": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "uploadTTLSeconds": { "type": "integer", "minimum": 60, "maximum": 2592000 },
-        "spoolSizeLimit": { "type": "string", "minLength": 1 },
         "resources": { "type": "object" },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
