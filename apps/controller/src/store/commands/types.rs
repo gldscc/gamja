@@ -56,19 +56,6 @@ pub struct RotateScimTokenCmd {
     pub audit: AuditInput,
 }
 
-/// Boxed payload for [`super::ControllerCommand::ReplayAutoRagDlq`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReplayAutoRagDlqCmd {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_id: Option<String>,
-    pub limit: usize,
-    pub now_ms: u64,
-    pub audit: AuditInput,
-}
-
 /// Boxed payload for [`super::ControllerCommand::RestoreWormSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

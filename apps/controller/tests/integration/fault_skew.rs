@@ -3,7 +3,6 @@ use super::common::{
     mk_agent_record, mk_group, peer, replica_id, sample_agent_status, sample_heartbeat,
     wait_for_leader,
 };
-use crate::integration::common::de;
 use contracts::{
     agent::{MaintenanceKind, NodeState},
     controller::{ConsensusHeartbeat, DiscoverRequest, JoinTokenSpec, PeerRole, VoteRequest},
@@ -24,7 +23,7 @@ use gamja_controller::{
     liveness::LivenessLeaseTable,
     store::{ControllerCommand as Cmd, ControllerStore},
 };
-use model::{Error, Result};
+use model::Result;
 use pki::now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -36,9 +35,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-use transport::{
-    bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult, control::Placement,
-};
+use transport::{bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult};
 use zeroize::Zeroizing;
 
 /// Deterministic directed TCP relay matrix simulating arbitrary asymmetric partitions
@@ -903,36 +900,14 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
 }
 
 #[test]
-fn stale_epoch_owner_placement_fencing_blocks_hijack() -> Result<()> {
+fn replica_group_upsert_tracks_leader_and_audit() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "owner-fence-cluster")?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "group-fence-cluster")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let node = ControllerNode::start(cfg)?;
     let admin = mk_admin(seeds, &init)?;
 
-    let active_pl: Placement = de(
-        r#"{"gateway_pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"shard":7,"owner":{"pool":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"address":"127.0.0.1:17002","epoch":2,"dataset":23,"start":"a","end":"z"}}"#,
-    );
-    let stale_pl: Placement = de(
-        r#"{"gateway_pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"shard":7,"owner":{"pool":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"address":"127.0.0.1:17001","epoch":1,"dataset":23,"start":"a","end":"z"}}"#,
-    );
-
-    admin.register_owner(&active_pl.owner)?;
-    admin.create_placement(&active_pl)?;
-    admin.authorize_placement(&active_pl)?;
-
-    // Stale-epoch writer (epoch 1 < registered epoch 2) MUST be rejected on both create and authorize!
-    assert!(matches!(
-        admin.create_placement(&stale_pl),
-        Err(Error::Conflict(_))
-    ));
-    assert!(admin.authorize_placement(&stale_pl).is_err());
-
-    // Active epoch-2 owner remains authorized and audit chain stays intact.
-    admin.authorize_placement(&active_pl)?;
-    audit_verified(&admin)?;
-
-    // Also verify ReplicaGroup upsert & stale group claim cannot silently downgrade leader term.
+    // Verify ReplicaGroup upsert persists and audit chain stays intact.
     let grp = group_id(42);
     node.consensus()
         .propose(Cmd::UpsertReplicaGroup {
@@ -951,5 +926,6 @@ fn stale_epoch_owner_placement_fencing_blocks_hijack() -> Result<()> {
             .leader_replica,
         replica_id(2)
     );
+    audit_verified(&admin)?;
     node.shutdown()
 }

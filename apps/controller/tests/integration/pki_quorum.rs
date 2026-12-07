@@ -28,7 +28,7 @@ use std::{
 use transport::{
     ActiveBootstrapMode, AgentClient, BootstrapConfig, BootstrapMode, ClientConfig,
     ControllerClient, DescribeTableRequest, MultiplexServices, ServerConfig, TableDirectoryRequest,
-    bootstrap, bootstrap::write_pki_files_atomic, control::Placement, start_multiplex_tls,
+    bootstrap, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 use zeroize::Zeroizing;
 
@@ -414,12 +414,6 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
         ReplicaRole::Primary,
         NodeState::Active,
     )))?;
-    let pl: Placement = de(
-        r#"{"gateway_pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"shard":1,"owner":{"pool":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"address":"127.0.0.1:17001","epoch":1,"dataset":23,"start":"m","end":null}}"#,
-    );
-    admin.register_owner(&pl.owner)?;
-    admin.create_placement(&pl)?;
-    admin.authorize_placement(&pl)?;
     assert!(
         admin
             .admin_execute(&AdminOpRequest {
@@ -449,7 +443,6 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
             )
     );
     let (e2, _, _) = enroll_peer(&admin, &seeds, PeerRole::Agent, "agent-ha-2")?;
-    admin.authorize_placement(&pl)?;
     let post = audit_verified(&admin)?;
     assert!(
         e2.serial > e1.serial

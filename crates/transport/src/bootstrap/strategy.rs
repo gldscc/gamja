@@ -124,13 +124,13 @@ pub(super) fn execute_mode(
 impl BootstrapStrategy for DirectAgentStrategy {
     fn execute(self, _on_tls_reload: Option<TlsReloadCallback>) -> Result<BootstrapHandle> {
         let resolved_addr = self.resolve_agent_addr()?;
-        let pool_cfg = self.build_pool_config()?;
+        let (pool_cfg, pki_material) = self.load_tls_and_pool_config()?;
         let agent_pool = AgentPool::direct(AgentEndpoint::direct(resolved_addr), pool_cfg)?;
         Ok(BootstrapHandle {
             mode: ActiveBootstrapMode::DirectAgent,
             agent_pool,
             controller: None,
-            pki: None,
+            pki: Some(Arc::new(RwLock::new(pki_material))),
             dns_names: Vec::new(),
             ip_addrs: Vec::new(),
             on_tls_reload: None,
@@ -149,12 +149,20 @@ impl DirectAgentStrategy {
         resolve_first_addr(&host, port)
     }
 
-    fn build_pool_config(&self) -> Result<AgentPoolConfig> {
+    fn load_tls_and_pool_config(&self) -> Result<(AgentPoolConfig, PkiMaterial)> {
         use contracts::validation::MAX_PEM_BYTES;
-        let ca = read_file(&self.tls_dir.join("ca.crt"), MAX_PEM_BYTES)?;
-        let cert = read_file(&self.tls_dir.join("tls.crt"), MAX_PEM_BYTES)?;
-        let key = read_file(&self.tls_dir.join("tls.key"), MAX_PEM_BYTES)?;
-        AgentPoolConfig::mtls(&ca, &cert, &key)
+        let ca_pem = read_file(&self.tls_dir.join("ca.crt"), MAX_PEM_BYTES)?;
+        let cert_pem = read_file(&self.tls_dir.join("tls.crt"), MAX_PEM_BYTES)?;
+        let key_pem = read_file(&self.tls_dir.join("tls.key"), MAX_PEM_BYTES)?;
+        let pool_cfg = AgentPoolConfig::mtls(&ca_pem, &cert_pem, &key_pem)?;
+        let pki = PkiMaterial {
+            pki_dir: self.tls_dir.clone(),
+            ca_pem: ca_pem.to_vec(),
+            cert_pem: cert_pem.to_vec(),
+            key_pem,
+            expires_at_secs: 0,
+        };
+        Ok((pool_cfg, pki))
     }
 }
 

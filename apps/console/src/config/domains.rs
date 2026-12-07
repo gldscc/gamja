@@ -17,8 +17,6 @@ pub struct ConsoleEndpointsConfig {
     pub nfs_public_port: u16,
     pub registry_endpoint: Option<String>,
     pub autopilot_url: Option<String>,
-    pub autopilot_operator_token: Option<String>,
-    pub autopilot_ingest_token: Option<String>,
 }
 
 impl Default for ConsoleEndpointsConfig {
@@ -31,19 +29,13 @@ impl Default for ConsoleEndpointsConfig {
             nfs_public_port: default_nfs_port(),
             registry_endpoint: None,
             autopilot_url: None,
-            autopilot_operator_token: None,
-            autopilot_ingest_token: None,
         }
     }
 }
 
 impl ConsoleEndpointsConfig {
     pub fn validate(&self) -> Result<()> {
-        validate_autopilot_settings(
-            self.autopilot_url.as_deref(),
-            self.autopilot_operator_token.as_deref(),
-            self.autopilot_ingest_token.as_deref(),
-        )
+        validate_autopilot_settings(self.autopilot_url.as_deref())
     }
 }
 
@@ -124,25 +116,9 @@ pub(super) fn validate_upload_limits(
     Ok(())
 }
 
-pub(super) fn validate_autopilot_settings(
-    autopilot_url: Option<&str>,
-    autopilot_operator_token: Option<&str>,
-    autopilot_ingest_token: Option<&str>,
-) -> Result<()> {
+pub(super) fn validate_autopilot_settings(autopilot_url: Option<&str>) -> Result<()> {
     if let Some(url) = autopilot_url {
         crate::autopilot_proxy::validate_autopilot_url(url)?;
-    }
-    for (name, token) in [
-        ("autopilot_operator_token", autopilot_operator_token),
-        ("autopilot_ingest_token", autopilot_ingest_token),
-    ] {
-        if let Some(tok) = token
-            && tok.trim().is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                format!("{name} must not be empty when set").into(),
-            ));
-        }
     }
     Ok(())
 }

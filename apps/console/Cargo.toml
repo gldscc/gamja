@@ -17,6 +17,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 model = { path = "../../crates/model" }
+pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 registry = { path = "../../crates/registry" }
 s3 = { path = "../../crates/s3" }
@@ -41,8 +42,8 @@ zeroize.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
-pki = { path = "../../crates/pki" }
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

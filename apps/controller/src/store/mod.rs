@@ -21,7 +21,7 @@ pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
@@ -34,17 +34,14 @@ use crate::{
 use arc_swap::ArcSwap;
 use catchup::CatchupLog;
 use contracts::{
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
-    branch::BranchRef,
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableSchema},
-    unified_view::ProjectionRef,
 };
-use kv::{Database, Table, TableDefinition};
+use kv::{Database, TableDefinition};
 use model::{Error, Result};
 use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
 #[allow(clippy::disallowed_types)]
@@ -57,7 +54,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use transport::control::{Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
+use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 use volume::{Limits, Store, device::Group};
 
 /// KV database namespace for `gamja-controller` state.
@@ -78,11 +75,6 @@ pub(super) const COMMAND_MUTATION_TAG: &[u8] =
 
 pub(super) const RAFT_META_TABLE: TypedStoreTable<RaftMeta> =
     TypedStoreTable::new("raft_meta", "corrupt raft_meta record");
-pub(super) const OWNERS_TABLE: TypedStoreTable<Owner> =
-    TypedStoreTable::new("owners", "corrupt owners record");
-pub(super) const PLACEMENTS_TABLE: TypedStoreTable<Placement> =
-    TypedStoreTable::new("placements", "corrupt placements record");
-pub(super) const CLAIMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("claims");
 pub(super) const AGENTS_TABLE: TypedStoreTable<AgentRecord> =
     TypedStoreTable::new("agents", "corrupt agents record");
 pub(super) const REPLICA_GROUPS_TABLE: TypedStoreTable<ReplicaGroupRecord> =
@@ -133,16 +125,6 @@ pub(super) const SHIELD_POLICY_CODEC: TypedKvCodec<ShieldPolicy> =
     TypedKvCodec::new("corrupt ops_state shield_policy record");
 pub(super) const SHIELD_ALERTS_TOTAL_CODEC: TypedKvCodec<u64> =
     TypedKvCodec::new("corrupt ops_state shield_alerts_total record");
-pub(super) const BRANCH_REF_CODEC: TypedKvCodec<BranchRef> =
-    TypedKvCodec::new("corrupt ops_state branch record");
-pub(super) const PROJECTION_REF_CODEC: TypedKvCodec<ProjectionRef> =
-    TypedKvCodec::new("corrupt ops_state projection record");
-pub(super) const AUTORAG_POLICY_CODEC: TypedKvCodec<AutoRagPolicy> =
-    TypedKvCodec::new("corrupt ops_state autorag policy record");
-pub(super) const AUTORAG_STATS_CODEC: TypedKvCodec<AutoRagStats> =
-    TypedKvCodec::new("corrupt ops_state autorag stats record");
-pub(super) const AUTORAG_DLQ_CODEC: TypedKvCodec<AutoRagDlqEntry> =
-    TypedKvCodec::new("corrupt ops_state autorag dlq record");
 pub(super) const WORM_LOCK_CODEC: TypedKvCodec<WormLockRecord> =
     TypedKvCodec::new("corrupt ops_state worm_lock record");
 pub(super) const QUARANTINE_CODEC: TypedKvCodec<QuarantinedPrincipal> =
@@ -216,9 +198,6 @@ impl ControllerStore {
         )?;
         let tx = db.begin_write()?;
         tx.open_table(RAFT_META_TABLE.def())?;
-        tx.open_table(OWNERS_TABLE.def())?;
-        tx.open_table(PLACEMENTS_TABLE.def())?;
-        tx.open_table(CLAIMS)?;
         tx.open_table(AGENTS_TABLE.def())?;
         tx.open_table(REPLICA_GROUPS_TABLE.def())?;
         tx.open_table(CA_STATE_TABLE.def())?;
@@ -415,57 +394,4 @@ pub(super) fn read_raft_meta_in_read(tx: &kv::ReadTransaction) -> Result<RaftMet
 
 pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
     RAFT_META_TABLE.put(tx, META_KEY, meta)
-}
-
-/// Verify bounded-insert preconditions without mutating `table`.
-/// Returns `Ok(true)` if the key should be inserted, or `Ok(false)` if an identical value exists.
-pub(super) fn check_insert_bounded(
-    table: &Table<'_, '_, &[u8], &[u8]>,
-    key: &[u8],
-    value: &[u8],
-    max_records: u64,
-) -> Result<bool> {
-    if let Some(saved) = table.get(key)? {
-        return if saved.value() == value {
-            Ok(false)
-        } else {
-            Err(Error::Conflict(
-                "control topology binding already exists".into(),
-            ))
-        };
-    }
-    if table.len()? >= max_records {
-        return Err(Error::ResourceExhausted(
-            "control topology record limit reached".into(),
-        ));
-    }
-    Ok(true)
-}
-
-pub(super) fn insert_bounded(
-    table: &mut Table<'_, '_, &[u8], &[u8]>,
-    key: &[u8],
-    value: &[u8],
-    max_records: u64,
-) -> Result<()> {
-    if check_insert_bounded(table, key, value, max_records)? {
-        table.insert(key, value)?;
-    }
-    Ok(())
-}
-
-pub(super) fn placement_key(placement: &Placement) -> [u8; 28] {
-    placement_key_parts(
-        placement.gateway_pool,
-        placement.owner.dataset,
-        placement.shard,
-    )
-}
-
-pub(super) fn placement_key_parts(gateway_pool: [u8; 16], dataset: u64, shard: u32) -> [u8; 28] {
-    let mut key = [0; 28];
-    key[..16].copy_from_slice(&gateway_pool);
-    key[16..24].copy_from_slice(&dataset.to_be_bytes());
-    key[24..].copy_from_slice(&shard.to_be_bytes());
-    key
 }

@@ -36,14 +36,6 @@ impl ConsoleConfig {
         )?;
         self.apply_auth_env(&env)?;
         env.set_opt_str(gamja_env::AUTOPILOT_URL, &mut self.autopilot_url);
-        env.set_opt_str(
-            gamja_env::AUTOPILOT_OPERATOR_TOKEN,
-            &mut self.autopilot_operator_token,
-        );
-        env.set_opt_str(
-            gamja_env::AUTOPILOT_INGEST_TOKEN,
-            &mut self.autopilot_ingest_token,
-        );
         Ok(())
     }
 

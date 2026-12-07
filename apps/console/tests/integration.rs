@@ -7,8 +7,7 @@ mod common;
 
 use common::{
     DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
-    http_get_raw, j, principal_hook_tag, rs256, start_mock_autopilot_server, start_mock_oidc_idp,
-    start_mock_webhook_server,
+    http_get_raw, j, principal_hook_tag, rs256, start_mock_oidc_idp, start_mock_webhook_server,
 };
 use contracts::{
     ObjectService,
@@ -565,15 +564,8 @@ POST /console/api/hooks/dlq/entry-1/replay | 503 | {}
 #[tokio::test]
 async fn console_live_autopilot_proxy_admin_audit_telemetry_bands_and_outage() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let (ap_addr, ap_h) = start_mock_autopilot_server("ap-live", cap.clone()).await;
-    let h = DirectHarness::start(
-        "console-pw-auth-123",
-        None,
-        None,
-        None,
-        Some((ap_addr, "ap-live")),
-    )
-    .await?;
+    let mut h =
+        DirectHarness::start("console-pw-auth-123", None, None, None, Some(cap.clone())).await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
 
     adm.run_cases(
@@ -615,8 +607,10 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
         );
     }
 
-    ap_h.abort();
-    let _ = ap_h.await;
+    if let Some(ap_h) = h.ap_handle.take() {
+        ap_h.abort();
+        let _ = ap_h.await;
+    }
     adm.run_cases("GET /console/api/autopilot/status | 503")
         .await;
     h.shutdown().await
@@ -625,20 +619,14 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
 #[tokio::test]
 async fn console_external_auth_oidc_saml_scim_and_role_authz() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let (ap_addr, ap_h) = start_mock_autopilot_server("ap-live", cap).await;
     let mode = Arc::new(Mutex::new(MockOidcMode {
         sub: "viewer-user".into(),
         gamja_role: "viewer".into(),
         nonce: None,
     }));
     let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
-    let h = TlsClusterHarness::start_with_autopilot(
-        "console-pw-auth-123",
-        None,
-        false,
-        Some((ap_addr, "ap-live")),
-    )
-    .await?;
+    let h = TlsClusterHarness::start_with_autopilot("console-pw-auth-123", None, false, Some(cap))
+        .await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
     let saml = format!(
         r#"<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example.com/saml\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><KeyDescriptor use=\"signing\"><KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor><SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"http://127.0.0.1:9443/sso\"/></IDPSSODescriptor></EntityDescriptor>"#,
@@ -762,7 +750,6 @@ GET /console/api/user/tables | 403
     .await;
     oadm.run_cases("GET /console/api/autopilot/status | 200\nPOST /console/api/autopilot/mode | 200 | {\"mode\":\"advisory\"} | {\"tier2_approval_mode\":\"advisory\"}\nGET /console/api/snapshot | 200").await;
 
-    ap_h.abort();
     idp_h.abort();
     h.shutdown().await
 }

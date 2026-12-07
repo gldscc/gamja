@@ -15,8 +15,8 @@ use tokio::sync::watch;
 /// Explicit Facade/Port trait isolating durable Raft-replicated controller state from
 /// high-churn ephemeral runtime state ([`super::EphemeralControlPlane`]).
 ///
-/// Durable control-plane services (`BranchService`, `ProjectionService`, `AutoRagService`,
-/// `ShieldService`, PKI/CA, audit log, table catalog) depend strictly on this port.
+/// Durable control-plane services (`ShieldService`, PKI/CA, audit log, table catalog)
+/// depend strictly on this port.
 pub trait DurableControlPlane: Send + Sync {
     /// Static controller replica configuration.
     fn config(&self) -> &ControllerConfig;

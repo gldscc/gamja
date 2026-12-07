@@ -1029,7 +1029,7 @@ fn sample_dashboard_snapshot() -> Result<Snapshot> {
 }
 
 async fn sample_autopilot_unconfigured() -> Result<serde_json::Value> {
-    let proxy = AutopilotProxy::new(None, None, None)?;
+    let proxy = AutopilotProxy::new(None, None)?;
     let reply = proxy
         .forward_route(true, false, "/console/api/autopilot/status", Bytes::new())
         .await?;

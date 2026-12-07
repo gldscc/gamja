@@ -1,13 +1,10 @@
 mod agents;
 mod autopilot;
-pub(in crate::store) mod autorag;
-pub(in crate::store) mod branches;
 mod cluster;
 mod dedup;
 mod events;
 pub(in crate::store) mod ops;
 mod pki;
-pub(in crate::store) mod projections;
 pub(in crate::store) mod shield;
 mod tables;
 
@@ -17,13 +14,10 @@ use self::{
         apply_admin_audit_and_state, apply_advance_cluster_epoch, apply_record_promotion_audit,
         apply_set_agents_state, apply_upsert_placement_policy,
     },
-    autorag::apply_autorag_command,
-    branches::apply_branches_command,
-    cluster::{apply_create_placement, apply_register_owner, apply_upsert_replica_group},
+    cluster::apply_upsert_replica_group,
     dedup::apply_deduplicated_command,
     ops::apply_ops_command,
     pki::apply_pki_command,
-    projections::apply_projections_command,
     shield::apply_shield_command,
     tables::apply_tables_command,
 };
@@ -99,27 +93,6 @@ impl ApplyRejection {
 pub(super) enum ApplyError {
     Fatal(Error),
     Rejected(ApplyRejection),
-}
-
-impl ApplyError {
-    /// Single classifier for a domain error raised while applying a command.
-    ///
-    /// Rejectable kinds (see [`RejectedKind::from_error_kind`]) become a
-    /// deterministic `Rejected` outcome that carries the error's message
-    /// (`"not found"` / `"unauthorized"` for the fieldless kinds). Infrastructure
-    /// kinds (`Corruption`, `OutcomeUnknown`, `Io`, `Backend`) are `Fatal`: the
-    /// apply transaction is dropped and the entry is retried, exactly like a
-    /// `?` on a KV call, so a local storage fault is never committed as a
-    /// replicated user-facing rejection.
-    pub(super) fn classify(err: Error) -> Self {
-        match RejectedKind::from_error_kind(err.kind()) {
-            Some(kind) => {
-                let message = err.message().map_or_else(|| err.to_string(), str::to_owned);
-                Self::Rejected(ApplyRejection::new(kind, message))
-            }
-            None => Self::Fatal(err),
-        }
-    }
 }
 
 impl From<Error> for ApplyError {
@@ -244,9 +217,6 @@ fn apply_command_in_tx(
         CommandDomain::Ops => {
             finish_apply(apply_ops_command(tx, meta, cmd, ctx.allow_loopback_hooks))
         }
-        CommandDomain::Branches => finish_apply(apply_branches_command(tx, meta, cmd)),
-        CommandDomain::Projections => finish_apply(apply_projections_command(tx, meta, cmd)),
-        CommandDomain::AutoRag => finish_apply(apply_autorag_command(tx, meta, cmd)),
         CommandDomain::Shield => finish_apply(apply_shield_command(tx, meta, cmd)),
     }?;
     if matches!(outcome, ApplyOutcome::Rejected { .. }) {
@@ -294,12 +264,6 @@ fn apply_topology_command(
         ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
         ControllerCommand::UpsertReplicaGroup { record } => {
             apply_upsert_replica_group(tx, meta, *record)
-        }
-        ControllerCommand::RegisterOwner { owner, audit } => {
-            apply_register_owner(tx, meta, *owner, *audit)
-        }
-        ControllerCommand::CreatePlacement { placement, audit } => {
-            apply_create_placement(tx, meta, *placement, *audit)
         }
         ControllerCommand::AdminAuditAndState {
             audit,
@@ -364,53 +328,6 @@ mod classify_tests {
             .filter(|k| RejectedKind::from_error_kind(**k).is_some())
             .count();
         assert_eq!(rejectable, RejectedKind::ALL.len());
-    }
-
-    #[test]
-    fn classify_rejects_domain_kinds_with_their_message() {
-        let cases = [
-            (Error::NotFound, RejectedKind::NotFound, "not found"),
-            (
-                Error::Unauthorized,
-                RejectedKind::Unauthorized,
-                "unauthorized",
-            ),
-            (Error::conflict("dup"), RejectedKind::Conflict, "dup"),
-            (
-                Error::InvalidArgument("bad".into()),
-                RejectedKind::InvalidArgument,
-                "bad",
-            ),
-            (
-                Error::resource_exhausted("full"),
-                RejectedKind::ResourceExhausted,
-                "full",
-            ),
-        ];
-        for (err, kind, message) in cases {
-            match ApplyError::classify(err) {
-                ApplyError::Rejected(rej) => {
-                    assert_eq!(rej.kind, kind);
-                    assert_eq!(rej.message, message);
-                    let back = rej.kind.into_error(rej.message);
-                    assert_eq!(back.kind(), kind.error_kind());
-                }
-                ApplyError::Fatal(err) => panic!("unexpected fatal {err}"),
-            }
-        }
-    }
-
-    #[test]
-    fn classify_keeps_infrastructure_faults_fatal() {
-        for err in [
-            Error::corruption("torn"),
-            Error::outcome_unknown("?"),
-            Error::Io(std::io::Error::other("eio")),
-            Error::backend_message("kv"),
-        ] {
-            let kind = err.kind();
-            assert!(matches!(ApplyError::classify(err), ApplyError::Fatal(e) if e.kind() == kind));
-        }
     }
 
     #[test]

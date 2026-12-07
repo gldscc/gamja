@@ -17,7 +17,6 @@ pub(super) fn dispatch_tier2_action(
     ctx: &CommandContext<'_>,
 ) -> Result<serde_json::Value, String> {
     if !action.automated_execution_supported() {
-        let _ctrl = ctx.require_controller(action.name())?;
         return Err(format!(
             "Tier2Action::{} is not supported for automated controller execution",
             action.name()
@@ -78,7 +77,7 @@ impl ActionCommand for DecommissionNodeCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let digest = format!("tier2:decommission:{}", self.node_id);
         let op = AdminOpKind::SetNodeState {
             target_node_id: self.node_id.to_owned(),
@@ -109,7 +108,7 @@ impl ActionCommand for ForceFailoverCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
             resolve_promote_term_request(&snap, self.group_id, self.target_replica_id, true)?;
@@ -144,7 +143,7 @@ impl ActionCommand for DrainRackCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let fields = serde_json::json!({
             "rack_id": self.rack_id,
             "reason": self.reason,
@@ -179,7 +178,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
         if ctx.actor().trim().is_empty() || ctx.on_behalf_of().trim().is_empty() {
             return Err("ChangeErasurePolicy requires non-empty audited actor".to_owned());
         }
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let record = PlacementPolicyRecord {
             policy_id: self.target.to_owned(),
             erasure_policy: parse_erasure_policy(self.policy),
@@ -212,7 +211,7 @@ impl ActionCommand for RestoreWormSnapshotCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         ctrl.restore_worm_snapshot(self.action, ctx.exec_ctx())
     }
 }

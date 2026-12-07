@@ -5,10 +5,9 @@ mod validate;
 pub use domain::{CommandDomain, ControllerCommand};
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
-    RaftMeta, RecordPromotionAuditCmd, RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd,
-    RotateScimTokenCmd, StoredExternalAuthConfig,
+    RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreWormSnapshotCmd, RotateScimTokenCmd,
+    StoredExternalAuthConfig,
 };
-pub(in crate::store) use validate::validate_autorag_id;
 
 #[cfg(test)]
 mod tests {
@@ -47,9 +46,6 @@ mod tests {
             (CommandDomain::Tables, "delete_table", r#"{"cmd":"delete_table","table_name":"docs"}"#.into()),
             (CommandDomain::Ops, "record_outbox_event", r#"{"cmd":"record_outbox_event","event":{"specversion":"1.0","id":"e1","source":"ctrl/a","type":"io.gamja.ops.test","time_ms":1700000000000,"subject":"s","severity":"info","data":{"ok":true}},"created_at_ms":1700000000000}"#.into()),
             (CommandDomain::Ops, "set_scrub_iops", format!(r#"{{"cmd":"set_scrub_iops","config":{{"target_node_id":"n1","iops_limit":500,"updated_at_ms":1000}},"audit":{audit}}}"#)),
-            (CommandDomain::Branches, "create_branch", format!(r#"{{"cmd":"create_branch","req":{{"branch_id":"exp/t","parent_branch":null,"scope":{{"kind":"table","target":"docs"}},"as_of":null}},"now_ms":1000,"audit":{audit}}}"#)),
-            (CommandDomain::Projections, "create_projection", format!(r#"{{"cmd":"create_projection","req":{{"spec":{{"projection_id":"p1","export_path":"/lake/t","source":{{"kind":"s3_bucket","bucket":"b","prefix":""}},"mode":{{"kind":"read_only"}},"rbac":{{"owner_principal":"a","allowed_principals":[],"allow_read_roles":["r"],"allow_write_roles":[],"read_only_for_non_owners":true}},"entries":[]}}}},"now_ms":1000,"audit":{audit}}}"#)),
-            (CommandDomain::AutoRag, "upsert_auto_rag_policy", format!(r#"{{"cmd":"upsert_auto_rag_policy","req":{{"policy_id":"rag-docs","source_bucket":"bucket-a","prefix_filter":"","target_table":"docs_chunks","vector_index_name":null,"sparse_index_name":null,"chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":null,"max_object_bytes":1048576,"enabled":true}},"now_ms":1000,"audit":{audit}}}"#)),
             (CommandDomain::Shield, "upsert_shield_policy", format!(r#"{{"cmd":"upsert_shield_policy","policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#)),
         ];
 
@@ -89,19 +85,11 @@ mod tests {
             .is_err()
         );
 
-        let bad_rag = ControllerCommand::DeleteAutoRagPolicy {
-            policy_id: "../escape".into(),
-            audit: Box::new(test_audit("del")),
-        };
         let bad_sh = ControllerCommand::UnquarantinePrincipal {
             principal_id: "   ".into(),
             now_ms: 10,
             audit: Box::new(test_audit("uq")),
         };
-        assert!(matches!(
-            bad_rag.validate_payload(),
-            Err((RejectedKind::InvalidArgument, _))
-        ));
         assert!(matches!(
             bad_sh.validate_payload(),
             Err((RejectedKind::InvalidArgument, _))
@@ -113,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_registry_exhaustively_covers_all_50_variants_and_wire_tags() {
+    fn metadata_registry_exhaustively_covers_all_40_variants_and_wire_tags() {
         let audit = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","confirmation_digest":null,"outcome":"ok","detail":"d"}"#;
         let id16 = "01010101010101010101010101010101";
         let arr16 = "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]";
@@ -130,10 +118,6 @@ mod tests {
             r#"{{"table_id":42,"epoch":1,"partitions":[{{"id":1,"table_id":42,"start_key":[],"end_key":null,"group_id":"{id16}","epoch":1}}]}}"#
         );
         let cloud_evt = r#"{"specversion":"1.0","id":"e1","source":"ctrl/a","type":"io.gamja.ops.test","time_ms":1700000000000,"subject":"s","severity":"info","data":{"ok":true}}"#;
-        let owner = format!(
-            r#"{{"pool":{arr16},"address":"127.0.0.1:7001","epoch":1,"dataset":1,"start":"a","end":null}}"#
-        );
-        let gw_pool = "[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]";
 
         let all_raw_commands: Vec<String> = vec![
             // Control (3)
@@ -153,15 +137,11 @@ mod tests {
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
             r#"{"cmd":"gc_expired_state","now_ms":1000}"#.into(),
-            // Topology (10)
+            // Topology (8)
             format!(
                 r#"{{"cmd":"upsert_agent","record":{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}}}"#
             ),
             format!(r#"{{"cmd":"upsert_replica_group","record":{grp}}}"#),
-            format!(r#"{{"cmd":"register_owner","owner":{owner},"audit":{audit}}}"#),
-            format!(
-                r#"{{"cmd":"create_placement","placement":{{"gateway_pool":{gw_pool},"shard":0,"owner":{owner}}},"audit":{audit}}}"#
-            ),
             format!(r#"{{"cmd":"admin_audit_and_state","audit":{audit}}}"#),
             r#"{"cmd":"commit_failover_update"}"#.into(),
             format!(
@@ -213,28 +193,6 @@ mod tests {
             format!(
                 r#"{{"cmd":"set_rebalance_throttle","config":{{"target":"cluster","mbps":100,"updated_at_ms":1}},"audit":{audit}}}"#
             ),
-            // Branches (3)
-            format!(
-                r#"{{"cmd":"create_branch","req":{{"branch_id":"exp/a","parent_branch":null,"scope":{{"kind":"table","target":"docs"}},"as_of":null}},"now_ms":1,"audit":{audit}}}"#
-            ),
-            format!(
-                r#"{{"cmd":"merge_branch","req":{{"source_branch":"exp/a","target_branch":"main","strategy":"fail_on_conflict"}},"now_ms":1,"audit":{audit}}}"#
-            ),
-            format!(r#"{{"cmd":"delete_branch","req":{{"branch_id":"exp/a"}},"audit":{audit}}}"#),
-            // Projections (2)
-            format!(
-                r#"{{"cmd":"create_projection","req":{{"spec":{{"projection_id":"p1","export_path":"/lake/t","source":{{"kind":"s3_bucket","bucket":"b","prefix":""}},"mode":{{"kind":"read_only"}},"rbac":{{"owner_principal":"a","allowed_principals":[],"allow_read_roles":["r"],"allow_write_roles":[],"read_only_for_non_owners":true}},"entries":[]}}}},"now_ms":1,"audit":{audit}}}"#
-            ),
-            format!(
-                r#"{{"cmd":"delete_projection","req":{{"projection_id":"p1"}},"audit":{audit}}}"#
-            ),
-            // AutoRag (4)
-            format!(
-                r#"{{"cmd":"upsert_auto_rag_policy","req":{{"policy_id":"rag1","source_bucket":"b1","prefix_filter":"","target_table":"t1","vector_index_name":null,"sparse_index_name":null,"chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":null,"max_object_bytes":65536,"enabled":true}},"now_ms":1,"audit":{audit}}}"#
-            ),
-            format!(r#"{{"cmd":"delete_auto_rag_policy","policy_id":"rag1","audit":{audit}}}"#),
-            r#"{"cmd":"record_auto_rag_status"}"#.into(),
-            format!(r#"{{"cmd":"replay_auto_rag_dlq","limit":10,"now_ms":1,"audit":{audit}}}"#),
             // Shield (6)
             format!(
                 r#"{{"cmd":"upsert_shield_policy","policy":{{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":60,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":[],"exempt_buckets":[]}},"audit":{audit}}}"#
@@ -256,7 +214,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 51);
+        assert_eq!(ControllerCommand::METADATA.len(), 40);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -300,12 +258,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 51 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and our 40 parsed variants.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 51);
+        assert_eq!(metadata_names.len(), 40);
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);
@@ -324,11 +282,6 @@ mod tests {
             ControllerCommand::DeleteTable {
                 table_name: "docs".into(),
                 audit: Some(Box::new(test_audit("del"))),
-            },
-            ControllerCommand::RecordAutoRagStatus {
-                stats: None,
-                upsert_dlq: Vec::new(),
-                audit: Some(Box::new(test_audit("rag"))),
             },
         ];
         for cmd in optional_with_audit {
@@ -367,12 +320,6 @@ mod tests {
             ),
             format!(
                 r#"{{"cmd":"rotate_scim_token","token_hash":"abcd","token_masked":"****abcd","updated_at_ms":30,"audit":{audit_json}}}"#
-            ),
-            format!(
-                r#"{{"cmd":"replay_auto_rag_dlq","limit":16,"now_ms":40,"audit":{audit_json}}}"#
-            ),
-            format!(
-                r#"{{"cmd":"replay_auto_rag_dlq","policy_id":"rag1","entry_id":"e1","limit":4,"now_ms":41,"audit":{audit_json}}}"#
             ),
             format!(
                 r#"{{"cmd":"restore_worm_snapshot","lock_id":"w1","target_scope":"bucket:b","target_generation":9,"reason":"approved","now_ms":50,"audit":{audit_json}}}"#

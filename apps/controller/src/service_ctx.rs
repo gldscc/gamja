@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 //! Shared Raft quorum-guard and audit-record context for
-//! synchronous control-plane services (`svc::autorag`, `svc::branch`, `svc::projection`, `svc::shield`).
+//! synchronous control-plane services (`svc::shield`).
 
 use crate::{
     audit::AuditInput,
-    consensus::ProposeError,
     planes::DurableControlPlane,
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
@@ -63,28 +62,6 @@ impl<'a> ControllerServiceCtx<'a> {
         detail: String,
     ) -> AuditInput {
         build_ok_audit(&self.actor, self.actor_role, now_ms, action, target, detail)
-    }
-
-    /// Record an immutable BLAKE3 audit entry after an external storage-agent mutation has run,
-    /// reclassifying any leadership/quorum failure via [`ProposeError::after_external_effect`].
-    pub(crate) fn record_audit_after_effect(
-        &self,
-        now_ms: u64,
-        action: &str,
-        target: &str,
-        detail: String,
-    ) -> Result<()> {
-        let audit = self.audit(now_ms, action, target, detail);
-        let outcome = self
-            .durable
-            .propose(ControllerCommand::AdminAuditAndState {
-                audit: Box::new(audit),
-                agent_state_update: None,
-                group_update: None,
-            })
-            .map_err(ProposeError::after_external_effect)?;
-        outcome.into_result()?;
-        Ok(())
     }
 }
 

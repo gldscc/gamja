@@ -11,14 +11,7 @@ use transport::ControllerClient;
 
 const CTRL_MAINT_PREFIX: &str = "ctrl-maint:";
 
-pub(super) fn snapshot_metadata(
-    controller: Option<&ControllerClient>,
-) -> Result<serde_json::Value, String> {
-    let Some(ctrl) = controller else {
-        return Err(
-            "controller endpoint not configured: cannot capture cluster snapshot".to_owned(),
-        );
-    };
+pub(super) fn snapshot_metadata(ctrl: &ControllerClient) -> Result<serde_json::Value, String> {
     let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
     let maint = collect_in_flight_maintenance(&snap);
     Ok(serde_json::json!({
@@ -34,12 +27,7 @@ pub(super) fn snapshot_metadata(
     }))
 }
 
-pub(super) fn live_decision_snapshot(
-    controller: Option<&ControllerClient>,
-) -> (String, serde_json::Value) {
-    let Some(ctrl) = controller else {
-        return ("default".to_owned(), serde_json::Value::Null);
-    };
+pub(super) fn live_decision_snapshot(ctrl: &ControllerClient) -> (String, serde_json::Value) {
     let Ok(snap) = ctrl.cluster_snapshot() else {
         return ("default".to_owned(), serde_json::Value::Null);
     };
@@ -105,14 +93,11 @@ pub(super) fn live_decision_snapshot(
 }
 
 pub(super) fn sync_maintenance_markers(
-    controller: Option<&ControllerClient>,
+    ctrl: &ControllerClient,
     guard: &mut MaintenanceConflictGuard,
     cluster: &str,
     now_ms: u64,
 ) {
-    let Some(ctrl) = controller else {
-        return;
-    };
     let Ok(snap) = ctrl.cluster_snapshot() else {
         return;
     };

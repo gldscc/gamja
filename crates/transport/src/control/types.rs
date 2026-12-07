@@ -1,95 +1,17 @@
-//! Off-path control DTOs for owner admission, placement, and `gamja-controller:7443`.
+//! Off-path control DTOs for `gamja-controller:7443`.
 
-use crate::wire::Encoder;
 use contracts::replication::{
     AuthorityTerm, AutoSchemeResolution, ErasurePolicy, ReplicaGroupId, ReplicaId,
 };
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Owner {
-    pub pool: [u8; 16],
-    pub address: SocketAddr,
-    pub epoch: u64,
-    pub dataset: u64,
-    pub start: String,
-    pub end: Option<String>,
-}
-
-impl Owner {
-    pub fn validate(&self) -> Result<()> {
-        if self.pool == [0; 16]
-            || self.address.port() == 0
-            || self.address.ip().is_unspecified()
-            || self.address.ip().is_multicast()
-            || self.epoch == 0
-            || self.dataset >= (1 << 63)
-            || self.start.len() > 1024
-            || self
-                .end
-                .as_ref()
-                .is_some_and(|end| end <= &self.start || end.len() > 1024)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid storage owner identity or scope".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub fn owner_proof(
-    pool: [u8; 16],
-    dataset: u64,
-    epoch: u64,
-    start: &str,
-    end: Option<&str>,
-) -> Result<[u8; 32]> {
-    let mut bytes = Encoder::request(1);
-    bytes.fixed(&pool);
-    bytes.u64(dataset);
-    bytes.u64(epoch);
-    bytes.string(start)?;
-    bytes.optional_string(end)?;
-    Ok(ChunkId::from_bytes(&bytes.finish()?).0)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Placement {
-    pub gateway_pool: [u8; 16],
-    pub shard: u32,
-    pub owner: Owner,
-}
-
-impl Placement {
-    pub fn validate(&self) -> Result<()> {
-        if self.gateway_pool == [0; 16]
-            || self.gateway_pool == self.owner.pool
-            || self.shard >= 65536
-        {
-            return Err(Error::InvalidArgument(
-                "invalid gateway Pool or shard".into(),
-            ));
-        }
-        self.owner.validate()
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Probe,
-    Register { owner: Owner, admin: String },
-    Place { placement: Placement, admin: String },
-    Authorize { placement: Placement },
 }
 
 #[derive(Clone, Deserialize)]

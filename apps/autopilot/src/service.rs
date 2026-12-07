@@ -6,7 +6,7 @@ use crate::{
         collect_referenced_prescriptions, execute_conversational_directive,
         parse_conversational_directive,
     },
-    backend::ControllerBackend,
+    backend::{AutopilotRuntimeBackend, ControllerBackend},
     read_snapshot::AutopilotReadSnapshot,
 };
 use arc_swap::ArcSwap;
@@ -33,7 +33,7 @@ pub use crate::dto::{
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine`, wait-free read
 /// snapshots (`ArcSwap`), and metrics without holding the engine lock across external LLM I/O.
 pub struct AutopilotService {
-    backend: Arc<ControllerBackend>,
+    backend: Arc<dyn AutopilotRuntimeBackend>,
     engine: Mutex<AutopilotEngine>,
     read_snapshot: ArcSwap<AutopilotReadSnapshot>,
     card_windows: parking_lot::Mutex<HashMap<String, Instant>>,
@@ -41,25 +41,37 @@ pub struct AutopilotService {
 }
 
 impl AutopilotService {
-    pub fn new(config: AutopilotConfig, backend: Arc<ControllerBackend>) -> Result<Self> {
-        Self::new_with_store(config, backend, None)
-    }
-
-    pub fn new_with_store(
+    /// Construct a production [`AutopilotService`] backed by a live [`ControllerBackend`]
+    /// and mandatory durable `_gamja.autopilot.*` [`PlatformTableAutopilotStore`].
+    pub fn new(
         config: AutopilotConfig,
         backend: Arc<ControllerBackend>,
-        store: Option<Arc<PlatformTableAutopilotStore>>,
+        store: Arc<PlatformTableAutopilotStore>,
     ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
-        let engine = match store {
-            Some(s) => AutopilotEngine::with_durability(
-                config,
-                backend.clone(),
-                s as Arc<dyn AutopilotDurabilityPort>,
-            ),
-            None => AutopilotEngine::new(config, backend.clone()),
-        }
+        let engine = AutopilotEngine::with_durability(
+            config,
+            backend.clone(),
+            store as Arc<dyn AutopilotDurabilityPort>,
+        )
         .map_err(Error::backend)?;
+        let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
+        Ok(Self {
+            backend,
+            engine: Mutex::new(engine),
+            read_snapshot: ArcSwap::new(initial_snapshot),
+            card_windows: parking_lot::Mutex::new(HashMap::new()),
+            metrics: AutopilotMetrics::new(llm_enabled),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in_memory_for_test(
+        config: AutopilotConfig,
+        backend: Arc<dyn AutopilotRuntimeBackend>,
+    ) -> Result<Self> {
+        let llm_enabled = config.is_llm_enabled();
+        let engine = AutopilotEngine::new(config, backend.clone()).map_err(Error::backend)?;
         let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
         Ok(Self {
             backend,
@@ -549,9 +561,9 @@ mod tests {
 
     #[tokio::test]
     async fn card_windows_prune_expired_and_remove_decided_cards() {
-        let svc = AutopilotService::new(
+        let svc = AutopilotService::new_in_memory_for_test(
             AutopilotConfig::default(),
-            Arc::new(ControllerBackend::new(None)),
+            Arc::new(crate::backend::MockDisconnectedBackend),
         )
         .unwrap();
         for n in ["node-01", "node-02", "node-03"] {

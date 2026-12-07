@@ -1,12 +1,9 @@
 //! HTTP/1.1 JSON-over-mTLS & SSE handlers for outbox events, hooks, DLQ, telemetry,
 //! doctor/preflight, quotas, ILM, backup schedules, topology planning, and upgrade gates.
 
-mod autorag;
-mod branches;
 mod lifecycle;
 mod limits;
 mod mutations;
-mod projections;
 mod shield;
 
 use crate::{
@@ -74,15 +71,6 @@ pub(crate) async fn handle_request(
         | "/v1/ctrl/ops/auth/upsert"
         | "/v1/ctrl/ops/auth/scim/rotate" => {
             limits::handle_ops_auth_routes(consensus, path, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/autorag/") => {
-            autorag::handle_autorag_request(consensus, p, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/branches/") => {
-            branches::handle_branch_request(consensus, p, req).await
-        }
-        p if p.starts_with("/v1/ctrl/ops/projections/") => {
-            projections::handle_projection_request(consensus, p, req).await
         }
         p if p.starts_with("/v1/ctrl/ops/shield/") => {
             shield::handle_shield_request(consensus, p, req).await

@@ -1,4 +1,4 @@
-use contracts::{auto_rag::validate_policy_id, controller::AdminOpKind};
+use contracts::controller::AdminOpKind;
 use model::Result;
 use std::fmt;
 
@@ -6,11 +6,6 @@ use super::{
     domain::{CommandDomain, ControllerCommand},
     types::RejectedKind,
 };
-
-/// Validate an Auto-RAG identifier (`policy_id` or `entry_id`).
-pub(in crate::store) fn validate_autorag_id(id: &str) -> std::result::Result<(), &'static str> {
-    validate_policy_id(id).map_err(|_| "invalid Auto-RAG policy_id")
-}
 
 impl ControllerCommand {
     /// Validate stateless command invariants, returning a structured rejection reason on failure.
@@ -31,9 +26,6 @@ impl ControllerCommand {
             CommandDomain::Topology => self.validate_topology(),
             CommandDomain::Tables => self.validate_tables(),
             CommandDomain::Ops => self.validate_ops(allow_loopback_hooks),
-            CommandDomain::Branches => self.validate_branches(),
-            CommandDomain::Projections => self.validate_projections(),
-            CommandDomain::AutoRag => self.validate_autorag(),
             CommandDomain::Shield => self.validate_shield(),
         }
     }
@@ -161,57 +153,6 @@ impl ControllerCommand {
             .validate()
             .map_err(map_invalid_arg),
             _ => Ok(()),
-        }
-    }
-
-    fn validate_branches(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
-            Self::CreateBranch { req, .. } => req.validate().map_err(map_invalid_arg),
-            Self::MergeBranch { req, .. } => req.validate().map_err(map_invalid_arg),
-            Self::DeleteBranch { req, .. } => req.validate().map_err(map_invalid_arg),
-            _ => Err(invalid_domain_arg("unexpected non-branches command")),
-        }
-    }
-
-    fn validate_projections(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
-            Self::CreateProjection { req, .. } => req.validate().map_err(map_invalid_arg),
-            Self::DeleteProjection { req, .. } => req.validate().map_err(map_invalid_arg),
-            _ => Err(invalid_domain_arg("unexpected non-projections command")),
-        }
-    }
-
-    fn validate_autorag(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        match self {
-            Self::UpsertAutoRagPolicy { req, now_ms, .. } => {
-                let policy = req.clone().into_policy(*now_ms).map_err(map_invalid_arg)?;
-                policy.validate().map_err(map_invalid_arg)
-            }
-            Self::DeleteAutoRagPolicy { policy_id, .. } => {
-                validate_autorag_id(policy_id).map_err(invalid_domain_arg)
-            }
-            Self::RecordAutoRagStatus {
-                stats, upsert_dlq, ..
-            } => {
-                if let Some(s) = stats {
-                    validate_autorag_id(&s.policy_id).map_err(invalid_domain_arg)?;
-                }
-                for entry in upsert_dlq {
-                    validate_autorag_id(&entry.policy_id).map_err(invalid_domain_arg)?;
-                    validate_autorag_id(&entry.entry_id).map_err(invalid_domain_arg)?;
-                }
-                Ok(())
-            }
-            Self::ReplayAutoRagDlq(cmd) => {
-                if let Some(pid) = cmd.policy_id.as_deref() {
-                    validate_autorag_id(pid).map_err(invalid_domain_arg)?;
-                }
-                if let Some(eid) = cmd.entry_id.as_deref() {
-                    validate_autorag_id(eid).map_err(invalid_domain_arg)?;
-                }
-                Ok(())
-            }
-            _ => Err(invalid_domain_arg("unexpected non-autorag command")),
         }
     }
 

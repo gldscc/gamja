@@ -65,6 +65,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: GAMJA_CERT_DNS
+              value: {{ printf "%s-autopilot,%s-autopilot.%s.svc,%s-autopilot.%s.svc.cluster.local" $fullname $fullname .Release.Namespace $fullname .Release.Namespace | quote }}
             {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- if and .Values.autopilot.aiApiKeySecret.name .Values.autopilot.aiApiKeySecret.key }}
             - name: GAMJA_AI_API_KEY
@@ -72,20 +74,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.autopilot.aiApiKeySecret.name | quote }}
                   key: {{ .Values.autopilot.aiApiKeySecret.key | quote }}
-            {{- end }}
-            {{- if and .Values.autopilot.ingestTokenSecret.name .Values.autopilot.ingestTokenSecret.key }}
-            - name: GAMJA_AUTOPILOT_INGEST_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.autopilot.ingestTokenSecret.name | quote }}
-                  key: {{ .Values.autopilot.ingestTokenSecret.key | quote }}
-            {{- end }}
-            {{- if and .Values.autopilot.operatorTokenSecret.name .Values.autopilot.operatorTokenSecret.key }}
-            - name: GAMJA_AUTOPILOT_OPERATOR_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.autopilot.operatorTokenSecret.name | quote }}
-                  key: {{ .Values.autopilot.operatorTokenSecret.key | quote }}
             {{- end }}
             {{- range .Values.extraEnv }}
             - name: {{ .name }}

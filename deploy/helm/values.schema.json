@@ -263,8 +263,6 @@
         "allowKeylessLocal": { "type": "boolean" },
         "llmEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "aiApiKeySecret": { "$ref": "#/definitions/secretKeyRef" },
-        "ingestTokenSecret": { "$ref": "#/definitions/secretKeyRef" },
-        "operatorTokenSecret": { "$ref": "#/definitions/secretKeyRef" },
         "resources": { "type": "object" },
         "affinity": { "type": "object" },
         "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },

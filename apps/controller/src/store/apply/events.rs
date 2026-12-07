@@ -1,9 +1,5 @@
 //! Strongly typed outbox CloudEvent payloads for `gamja-controller` state mutations.
 
-use contracts::{
-    branch::{BranchId, BranchScope, MergeStrategy},
-    unified_view::ProjectionId,
-};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -49,45 +45,6 @@ pub(super) struct AdminAgentStatePayload<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct AutoRagPolicyUpsertedPayload<'a> {
-    pub policy_id: &'a str,
-    pub source_bucket: &'a str,
-    pub target_table: &'a str,
-    pub enabled: bool,
-    pub mode: &'static str,
-}
-
-#[derive(Serialize)]
-pub(super) struct AutoRagPolicyDeletedPayload<'a> {
-    pub policy_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct AutoRagDlqReplayedPayload {
-    pub replayed_count: usize,
-}
-
-#[derive(Serialize)]
-pub(super) struct BranchCreatedPayload<'a> {
-    pub branch_id: &'a BranchId,
-    pub scope: &'a BranchScope,
-    pub base_generation: u64,
-}
-
-#[derive(Serialize)]
-pub(super) struct BranchMergedPayload<'a> {
-    pub source_branch: &'a BranchId,
-    pub target_branch: &'a BranchId,
-    pub strategy: MergeStrategy,
-    pub committed_generation: u64,
-}
-
-#[derive(Serialize)]
-pub(super) struct BranchDeletedPayload<'a> {
-    pub branch_id: &'a BranchId,
-}
-
-#[derive(Serialize)]
 pub(super) struct QuotaUpdatedPayload<'a> {
     pub tenant_id: &'a str,
     pub soft_bytes: u64,
@@ -113,18 +70,6 @@ pub(super) struct RebalanceThrottleAdjustedPayload<'a> {
 pub(super) struct FeatureGateActivatedPayload<'a> {
     pub min_node_version: &'a str,
     pub active_features: &'a [String],
-}
-
-#[derive(Serialize)]
-pub(super) struct ProjectionCreatedPayload<'a> {
-    pub projection_id: &'a ProjectionId,
-    pub export_path: &'a str,
-    pub source_kind: &'static str,
-}
-
-#[derive(Serialize)]
-pub(super) struct ProjectionDeletedPayload<'a> {
-    pub projection_id: &'a ProjectionId,
 }
 
 #[derive(Serialize)]

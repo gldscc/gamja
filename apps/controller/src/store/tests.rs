@@ -27,7 +27,6 @@ use std::{
     time::Duration,
 };
 use tempfile::tempdir;
-use transport::control::Placement;
 
 const AUD: &str = r#"{"timestamp_ms":100,"actor":"test","actor_role":"cli_admin","action":"op","target":"t","confirmation_digest":null,"outcome":"ok","detail":"d"}"#;
 fn de<T: DeserializeOwned>(s: &str) -> T {
@@ -185,20 +184,6 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
             .revoked
     );
 
-    let owner = r#"{"pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"address":"127.0.0.1:7100","epoch":1,"dataset":42,"start":"a","end":"z"}"#;
-    let pl_raw = format!(
-        r#"{{"gateway_pool":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"shard":7,"owner":{owner}}}"#
-    );
-    let pl: Placement = de(&pl_raw);
-    apply_j(
-        &store,
-        &format!(r#"{{"cmd":"register_owner","owner":{owner},"audit":{AUD}}}"#),
-    );
-    apply_j(
-        &store,
-        &format!(r#"{{"cmd":"create_placement","placement":{pl_raw},"audit":{AUD}}}"#),
-    );
-
     let ((ent_tx, ent_rx), (rel_tx, rel_rx)) = (mpsc::channel(), mpsc::channel());
     let rel_rx = Arc::new(std::sync::Mutex::new(rel_rx));
     store.lock_inner().unwrap().log.sync_hook = Some(Arc::new(move || {
@@ -214,10 +199,10 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
     ent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(store.inner.try_lock().is_err());
 
-    let (rs, epl, (rtx, rrx)) = (Arc::clone(&store), pl.clone(), mpsc::channel());
+    let (rs, (rtx, rrx)) = (Arc::clone(&store), mpsc::channel());
     thread::spawn(move || {
-        let ok = rs.raft_meta().applied_order == 7
-            && rs.last_log_cursor() == (7, AuthorityTerm(1))
+        let ok = rs.raft_meta().applied_order == 5
+            && rs.last_log_cursor() == (5, AuthorityTerm(1))
             && rs.list_agents().unwrap().len() == 3
             && rs
                 .find_agent_by_node_id("node-1")
@@ -227,14 +212,7 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
                 == pid
             && rs.find_agent_by_replica_id(pid).unwrap().unwrap().node_id == "node-1"
             && rs.list_replica_groups().unwrap().len() == 1
-            && rs.find_replica_group(grp).unwrap().unwrap().leader_replica == pid
-            && rs
-                .get_placement(epl.gateway_pool, epl.owner.dataset, epl.shard)
-                .unwrap()
-                .as_deref()
-                == Some(&epl)
-            && rs.list_placements().unwrap().len() == 1
-            && rs.authorize_placement(&epl).is_ok();
+            && rs.find_replica_group(grp).unwrap().unwrap().leader_replica == pid;
         let _ = rtx.send(ok);
     });
     assert!(rrx.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -280,7 +258,7 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
             && is_unk(store.handle_fetch_log(fl))
             && is_unk(store.fetch_batches_after(0, 8, 1024))
             && store.list_agents().unwrap().len() == 4
-            && store.raft_meta().applied_order == 8
+            && store.raft_meta().applied_order == 6
     );
 }
 
@@ -303,10 +281,6 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
         format!("[{}]", vec!["4"; 20].join(",")),
         format!("[{}]", vec!["5"; 32].join(",")),
         format!("[{}]", vec!["8"; 16].join(",")),
-    );
-    let owner = r#"{"pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"address":"127.0.0.1:7100","epoch":1,"dataset":42,"start":"a","end":"z"}"#;
-    let pl = format!(
-        r#"{{"gateway_pool":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"shard":7,"owner":{owner}}}"#
     );
     for raw in [
         format!(
@@ -334,8 +308,6 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
         format!(
             r#"{{"cmd":"commit_failover_update","group_update":null,"agent_updates":[{{"replica_id":"{phex}","role":"primary","node_state":"active","term":2,"durable_order":7,"heartbeat_ms":500}}],"audit":{AUD}}}"#
         ),
-        format!(r#"{{"cmd":"register_owner","owner":{owner},"audit":{AUD}}}"#),
-        format!(r#"{{"cmd":"create_placement","placement":{pl},"audit":{AUD}}}"#),
         format!(
             r#"{{"cmd":"set_scrub_iops","config":{{"target_node_id":"node-1","iops_limit":500,"updated_at_ms":100}},"audit":{AUD}}}"#
         ),
@@ -566,7 +538,12 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     Arc::make_mut(&mut dc.catalog.table_catalog)
         .table_ids
         .insert(TableId(1), "t1".into());
-    Arc::make_mut(&mut dop.ops.branch_timestamps).insert(1_000, 7);
+    Arc::make_mut(&mut dop.ops.scrub_iops_limits).insert(
+        Arc::from("node-diff"),
+        Arc::new(de(
+            r#"{"target_node_id":"node-diff","iops_limit":300,"updated_at_ms":1000}"#,
+        )),
+    );
     ds.security.shield_suspected_alerts_total = 3;
     assert!(base == wr && base != dt && base != dc && base != dop && base != ds);
 
@@ -594,7 +571,9 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
             ..Default::default()
         },
         ops: OpsSnapshotDelta {
-            upsert_branch_timestamps: vec![(1_000, 1)],
+            upsert_scrub_iops: vec![de(
+                r#"{"target_node_id":"node-1","iops_limit":400,"updated_at_ms":1000}"#,
+            )],
             ..Default::default()
         },
         security: SecuritySnapshotDelta {
@@ -824,10 +803,15 @@ fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_j
     store.persist_term_and_vote(1, Some(rid)).unwrap();
     store.set_max_dedup_entries(3).unwrap();
 
-    let owner = |pool_byte: u8| -> transport::control::Owner {
-        de(&format!(
-            r#"{{"pool":[{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte},{pool_byte}],"address":"127.0.0.1:7100","epoch":1,"dataset":42,"start":"a","end":"z"}}"#
-        ))
+    let scrub_cmd = |idx: u32| -> Cmd {
+        Cmd::SetScrubIops {
+            config: transport::control::ScrubIopsLimitRecord {
+                target_node_id: format!("node-{idx}"),
+                iops_limit: 500 + idx,
+                updated_at_ms: 100 + u64::from(idx),
+            },
+            audit: Box::new(de(AUD)),
+        }
     };
 
     // 1. Deterministic join-token ID + request_id deduplication.
@@ -899,10 +883,7 @@ fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_j
         request_id: tok_req_id.into(),
         request_digest: None,
         reply_json: None,
-        command: Cmd::RegisterOwner {
-            owner: Box::new(owner(9)),
-            audit: Box::new(de(AUD)),
-        },
+        command: scrub_cmd(9),
     }));
     assert!(matches!(
         apply_outcome(&store, &conflict_cmd),
@@ -920,10 +901,7 @@ fn request_id_dedup_prevents_double_apply_enforces_bounded_eviction_and_dedups_j
             request_id: (*rid_str).into(),
             request_digest: None,
             reply_json: Some(format!(r#"{{"ok":true,"idx":{idx}}}"#)),
-            command: Cmd::RegisterOwner {
-                owner: Box::new(owner((idx + 10) as u8)),
-                audit: Box::new(de(AUD)),
-            },
+            command: scrub_cmd((idx + 10) as u32),
         }));
         assert!(matches!(
             apply_outcome(&store, &cmd),
@@ -1211,13 +1189,7 @@ fn b8_apply_enroll_cert_is_idempotent_per_token_and_pubkey() {
 
 #[test]
 fn b11_rejected_commands_leave_zero_partial_table_writes() {
-    use crate::store::{
-        ApplyOutcome, CLAIMS, OPS_STATE, PLACEMENTS_TABLE, REPLICA_GROUPS_TABLE,
-        apply::autorag::{autorag_dlq_key, autorag_stats_key},
-        commands::RejectedKind,
-        placement_key,
-    };
-    use contracts::auto_rag::{AutoRagDlqEntry, AutoRagStats};
+    use crate::store::{ApplyOutcome, REPLICA_GROUPS_TABLE, commands::RejectedKind};
 
     let dir = tempdir().unwrap();
     let (gid, rid) = (ReplicaGroupId([42; 16]), ReplicaId([1; 16]));
@@ -1234,108 +1206,7 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
             .1
     };
 
-    // 1. CLAIMS + PLACEMENTS partial-write test:
-    //    Register owner_1 and owner_2. Create placement for (gw_pool, ds=1, shard=1) under owner_1.
-    //    Then propose CreatePlacement for same (gw_pool, ds=1, shard=1) under owner_2:
-    //    CLAIMS[owner_2.pool] would pass, while PLACEMENTS[key] rejects with Conflict.
-    //    Assert ZERO entry exists in CLAIMS for owner_2.pool afterward!
-    let owner_1: transport::control::Owner = de(
-        r#"{"pool":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"address":"127.0.0.1:7101","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
-    );
-    let owner_2: transport::control::Owner = de(
-        r#"{"pool":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"address":"127.0.0.1:7102","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
-    );
-    let owner_3: transport::control::Owner = de(
-        r#"{"pool":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"address":"127.0.0.1:7103","epoch":1,"dataset":1,"start":"a","end":"z"}"#,
-    );
-    for ow in [&owner_1, &owner_2] {
-        assert!(matches!(
-            apply(&Cmd::RegisterOwner {
-                owner: Box::new(ow.clone()),
-                audit: Box::new(de(AUD)),
-            }),
-            ApplyOutcome::Ok { .. }
-        ));
-    }
-    let p1 = Placement {
-        gateway_pool: [0xaa; 16],
-        shard: 1,
-        owner: owner_1.clone(),
-    };
-    assert!(matches!(
-        apply(&Cmd::CreatePlacement {
-            placement: Box::new(p1.clone()),
-            audit: Box::new(de(AUD)),
-        }),
-        ApplyOutcome::Ok { .. }
-    ));
-
-    let p_conflict = Placement {
-        gateway_pool: [0xaa; 16],
-        shard: 1,
-        owner: owner_2.clone(),
-    };
-    let rev_before_reject = store.raft_meta().revision;
-    assert!(matches!(
-        apply(&Cmd::CreatePlacement {
-            placement: Box::new(p_conflict.clone()),
-            audit: Box::new(de(AUD)),
-        }),
-        ApplyOutcome::Rejected {
-            kind: RejectedKind::Conflict,
-            ..
-        }
-    ));
-    assert_eq!(store.raft_meta().revision, rev_before_reject);
-    {
-        let rtx = store.db.begin_read().unwrap();
-        let claims = rtx.open_table(CLAIMS).unwrap();
-        assert!(claims.get(owner_2.pool.as_slice()).unwrap().is_none());
-        drop(claims);
-        assert_eq!(
-            PLACEMENTS_TABLE
-                .get_read(&rtx, placement_key(&p1).as_slice())
-                .unwrap()
-                .unwrap(),
-            p1
-        );
-    }
-
-    // 2. Batch sub-command rejection also leaves zero partial writes for the rejected sub-command
-    //    while keeping valid sibling sub-commands intact.
-    let batch_out = apply(&Cmd::Batch {
-        commands: vec![
-            Cmd::RegisterOwner {
-                owner: Box::new(owner_3.clone()),
-                audit: Box::new(de(AUD)),
-            },
-            Cmd::CreatePlacement {
-                placement: Box::new(p_conflict),
-                audit: Box::new(de(AUD)),
-            },
-        ],
-    });
-    match batch_out {
-        ApplyOutcome::Batch(items) => {
-            assert_eq!(items.len(), 2);
-            assert!(matches!(items[0], ApplyOutcome::Ok { .. }));
-            assert!(matches!(
-                items[1],
-                ApplyOutcome::Rejected {
-                    kind: RejectedKind::Conflict,
-                    ..
-                }
-            ));
-        }
-        other => panic!("expected Batch outcome, got {other:?}"),
-    }
-    {
-        let rtx = store.db.begin_read().unwrap();
-        let claims = rtx.open_table(CLAIMS).unwrap();
-        assert!(claims.get(owner_2.pool.as_slice()).unwrap().is_none());
-    }
-
-    // 3. Multi-table CreateTable rejection (missing partition group after replica_groups list):
+    // 1. Multi-table CreateTable rejection (missing partition group after replica_groups list):
     //    assert the candidate ReplicaGroupRecord is NOT left in REPLICA_GROUPS_TABLE.
     let orphan_gid = ReplicaGroupId([0xee; 16]);
     let missing_gid = ReplicaGroupId([0xef; 16]);
@@ -1355,11 +1226,12 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
         last_promotion_ms: 0,
         sub_quorum_fail_closed: false,
     };
+    let rev_before = store.raft_meta().revision;
     assert!(matches!(
         apply(&Cmd::CreateTable {
-            schema: Box::new(schema),
-            directory: Box::new(dir99),
-            replica_groups: vec![orphan_grp],
+            schema: Box::new(schema.clone()),
+            directory: Box::new(dir99.clone()),
+            replica_groups: vec![orphan_grp.clone()],
             audit: None,
         }),
         ApplyOutcome::Rejected {
@@ -1367,6 +1239,7 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
             ..
         }
     ));
+    assert_eq!(store.raft_meta().revision, rev_before);
     {
         let rtx = store.db.begin_read().unwrap();
         let grp_tbl = rtx.open_table(REPLICA_GROUPS_TABLE.def()).unwrap();
@@ -1378,55 +1251,47 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
         );
     }
 
-    // 4. RecordAutoRagStatus multi-row rejection: valid stats + valid dlq[0] + invalid dlq[1]
-    //    must write ZERO rows to OPS_STATE.
-    assert!(matches!(
-        apply(&Cmd::RecordAutoRagStatus {
-            stats: Some(Box::new(AutoRagStats {
-                policy_id: "rag-valid".into(),
-                ..AutoRagStats::default()
-            })),
-            upsert_dlq: vec![
-                AutoRagDlqEntry {
-                    entry_id: "dlq-ok".into(),
-                    policy_id: "rag-valid".into(),
-                    event_type: "object.put".into(),
-                    bucket: "b".into(),
-                    object_key: "k".into(),
-                    error: "e".into(),
-                    retry_count: 1,
-                    failed_at_ms: 100,
+    // 2. Batch sub-command rejection also leaves zero partial writes for the rejected sub-command
+    //    while keeping valid sibling sub-commands intact.
+    let batch_out = apply(&Cmd::Batch {
+        commands: vec![
+            Cmd::SetScrubIops {
+                config: transport::control::ScrubIopsLimitRecord {
+                    target_node_id: "node-b11".into(),
+                    iops_limit: 250,
+                    updated_at_ms: 100,
                 },
-                AutoRagDlqEntry {
-                    entry_id: "invalid/id!".into(),
-                    policy_id: "rag-valid".into(),
-                    event_type: "object.put".into(),
-                    bucket: "b".into(),
-                    object_key: "k".into(),
-                    error: "e".into(),
-                    retry_count: 1,
-                    failed_at_ms: 100,
-                },
-            ],
-            audit: None,
-        }),
-        ApplyOutcome::Rejected {
-            kind: RejectedKind::InvalidArgument,
-            ..
+                audit: Box::new(de(AUD)),
+            },
+            Cmd::CreateTable {
+                schema: Box::new(schema),
+                directory: Box::new(dir99),
+                replica_groups: vec![orphan_grp],
+                audit: None,
+            },
+        ],
+    });
+    match batch_out {
+        ApplyOutcome::Batch(items) => {
+            assert_eq!(items.len(), 2);
+            assert!(matches!(items[0], ApplyOutcome::Ok { .. }));
+            assert!(matches!(
+                items[1],
+                ApplyOutcome::Rejected {
+                    kind: RejectedKind::NotFound,
+                    ..
+                }
+            ));
         }
-    ));
+        other => panic!("expected Batch outcome, got {other:?}"),
+    }
+    assert!(store.get_scrub_iops_limit("node-b11").is_some());
     {
         let rtx = store.db.begin_read().unwrap();
-        let ops_tbl = rtx.open_table(OPS_STATE).unwrap();
+        let grp_tbl = rtx.open_table(REPLICA_GROUPS_TABLE.def()).unwrap();
         assert!(
-            ops_tbl
-                .get(autorag_stats_key("rag-valid").as_slice())
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            ops_tbl
-                .get(autorag_dlq_key("rag-valid", "dlq-ok").as_slice())
+            grp_tbl
+                .get(orphan_gid.as_bytes().as_slice())
                 .unwrap()
                 .is_none()
         );

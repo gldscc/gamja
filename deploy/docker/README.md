@@ -265,4 +265,4 @@ docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml exec ga
 ```
 
 - **Headless mode**: `gamja-autopilot` polls controller outbox events (`/v1/ctrl/events/outbox`) and answers `gamja ask --autopilot-url http://127.0.0.1:8082 "<question>"` without requiring `gamja-console`.
-- **Console proxy mode**: Set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` so `/console/api/autopilot/*` requests forward to `gamja-autopilot` while `gamja-console` keeps zero LLM keys and zero external egress.
+- **Console proxy mode**: Set `GAMJA_AUTOPILOT_URL=https://gamja-autopilot:8082` on `gamja-console` so `/console/api/autopilot/*` requests forward to `gamja-autopilot` over cluster mTLS while `gamja-console` keeps zero LLM keys and zero external egress.

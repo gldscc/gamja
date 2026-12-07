@@ -6,16 +6,9 @@ use contracts::agent::NodeState;
 use transport::ControllerClient;
 
 pub(super) fn execute_tier0_blocking(
-    controller: Option<&ControllerClient>,
+    ctrl: &ControllerClient,
     tool: &Tier0Tool,
 ) -> Result<serde_json::Value, String> {
-    let Some(ctrl) = controller else {
-        return Err(format!(
-            "controller endpoint not configured: cannot execute Tier-0 tool '{}'",
-            tool.name()
-        ));
-    };
-
     match tool {
         Tier0Tool::GetClusterHealth => get_cluster_health(ctrl),
         Tier0Tool::GetNodeMetrics { node_id } => get_node_metrics(ctrl, node_id.as_deref()),

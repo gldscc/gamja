@@ -10,7 +10,6 @@
 //! - `/v1/ctrl/audit` (mTLS `Controller|Console|CliAdmin`, read-only immutable)
 //! - `/v1/ctrl/admin/execute` (mTLS `Controller|Console|CliAdmin` -> audited admin proxy)
 //! - `/v1/ctrl/consensus/{vote,heartbeat}` (mTLS `Controller` ONLY)
-//! - `/v1/{owners,placements,authorize}` (mTLS placement authority)
 
 mod discovery;
 pub(crate) mod guarded_op;
@@ -26,8 +25,7 @@ pub(crate) use response::{
 use crate::{
     admin_proxy,
     api_pki::{
-        handle_authorize_placement, handle_create_placement, handle_enroll, handle_issue_token,
-        handle_list_audit, handle_list_tokens, handle_register_owner, handle_renew,
+        handle_enroll, handle_issue_token, handle_list_audit, handle_list_tokens, handle_renew,
         handle_revoke_token,
     },
     consensus::ConsensusEngine,
@@ -51,9 +49,7 @@ use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    control::{
-        Owner, Placement, PlacementPolicyGetRequest, PromotionAuditRequest, TreePositionRequest,
-    },
+    control::{PlacementPolicyGetRequest, PromotionAuditRequest, TreePositionRequest},
 };
 
 const ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
@@ -131,9 +127,7 @@ async fn handle_request(
         | "/v1/ctrl/admin/force-recover"
         | "/v1/ctrl/force-recover" => handle_topology_and_autopilot_route(state, req).await,
 
-        "/v1/ctrl/admin/execute" | "/v1/owners" | "/v1/placements" | "/v1/authorize" => {
-            handle_admin_and_placement_route(state, req).await
-        }
+        "/v1/ctrl/admin/execute" => handle_admin_execute_route(state, req).await,
 
         path if path.starts_with("/v1/ctrl/tables/")
             || path == "/v1/ctrl/table/ensure-platform" =>
@@ -438,59 +432,25 @@ async fn handle_topology_and_autopilot_route(
     }
 }
 
-async fn handle_admin_and_placement_route(
+async fn handle_admin_execute_route(
     state: Arc<ApiState>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
-    match req.path.as_str() {
-        "/v1/ctrl/admin/execute" => {
-            dispatch_with_roles_request_id(
-                req,
-                ADMIN_ROLES,
-                "admin execute worker failed",
-                move |peer, body: AdminOpRequest, rid| match admin_proxy::execute_admin_op(
-                    &state.consensus,
-                    &peer,
-                    body,
-                    rid,
-                ) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => propose_error_response(err),
-                },
-            )
-            .await
-        }
-        "/v1/owners" => {
-            dispatch_with_roles_request_id(
-                req,
-                ADMIN_ROLES,
-                "register owner worker failed",
-                move |peer, owner: Owner, rid| handle_register_owner(&state, peer, owner, rid),
-            )
-            .await
-        }
-        "/v1/placements" => {
-            dispatch_with_roles_request_id(
-                req,
-                ADMIN_ROLES,
-                "create placement worker failed",
-                move |peer, placement: Placement, rid| {
-                    handle_create_placement(&state, peer, placement, rid)
-                },
-            )
-            .await
-        }
-        "/v1/authorize" => {
-            dispatch_with_roles(
-                req,
-                READ_AND_AGENT_ROLES,
-                "authorize placement worker failed",
-                move |_, placement: Placement| handle_authorize_placement(&state, placement),
-            )
-            .await
-        }
-        _ => error_json(404, "unknown controller API path"),
-    }
+    dispatch_with_roles_request_id(
+        req,
+        ADMIN_ROLES,
+        "admin execute worker failed",
+        move |peer, body: AdminOpRequest, rid| match admin_proxy::execute_admin_op(
+            &state.consensus,
+            &peer,
+            body,
+            rid,
+        ) {
+            Ok(reply) => ok_json(&reply),
+            Err(err) => propose_error_response(err),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -515,7 +475,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     #[tokio::test]
-    async fn api_request_id_dedup_caches_owner_reply_and_prevents_duplicate_join_tokens() {
+    async fn api_request_id_dedup_caches_admin_reply_and_prevents_duplicate_join_tokens() {
         let dir = tempdir().unwrap();
         let (gid, rid) = (ReplicaGroupId([44; 16]), ReplicaId([1; 16]));
         let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
@@ -559,27 +519,32 @@ mod tests {
             node_id: "cli-1".into(),
         });
 
-        let owner_body = serde_json::to_vec(&serde_json::json!({
-            "pool": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
-            "address": "127.0.0.1:7100",
-            "epoch": 1,
-            "dataset": 42,
-            "start": "a",
-            "end": "z",
-            "request_id": "owner-req-1"
-        }))
+        let mut admin_val = serde_json::to_value(&AdminOpRequest {
+            on_behalf_of: "cli-1".into(),
+            confirmation_digest: "0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            op: contracts::controller::AdminOpKind::AdjustScrubIops {
+                target_node_id: "node-1".into(),
+                iops_limit: 500,
+            },
+        })
         .unwrap();
+        admin_val
+            .as_object_mut()
+            .unwrap()
+            .insert("request_id".into(), serde_json::json!("admin-req-1"));
+        let admin_body = serde_json::to_vec(&admin_val).unwrap();
         let r1 = handler(ControllerHttpRequest {
-            path: "/v1/owners".into(),
-            body: owner_body.clone(),
+            path: "/v1/ctrl/admin/execute".into(),
+            body: admin_body.clone(),
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
         })
         .await;
         assert_eq!(r1.status, 200);
         let r2 = handler(ControllerHttpRequest {
-            path: "/v1/owners".into(),
-            body: owner_body,
+            path: "/v1/ctrl/admin/execute".into(),
+            body: admin_body,
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
         })

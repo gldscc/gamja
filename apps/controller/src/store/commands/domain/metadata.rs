@@ -227,8 +227,6 @@ register_controller_commands! {
     Topology => {
         UpsertAgent => ("upsert_agent", none),
         UpsertReplicaGroup => ("upsert_replica_group", none),
-        RegisterOwner => ("register_owner", required),
-        CreatePlacement => ("create_placement", required),
         AdminAuditAndState => ("admin_audit_and_state", required),
         CommitFailoverUpdate => ("commit_failover_update", optional),
         AdvanceClusterEpoch(boxed) => ("advance_cluster_epoch", required),
@@ -256,21 +254,6 @@ register_controller_commands! {
         RotateScimToken(boxed) => ("rotate_scim_token", required),
         SetScrubIops => ("set_scrub_iops", required),
         SetRebalanceThrottle => ("set_rebalance_throttle", required),
-    },
-    Branches => {
-        CreateBranch => ("create_branch", required),
-        MergeBranch => ("merge_branch", required),
-        DeleteBranch => ("delete_branch", required),
-    },
-    Projections => {
-        CreateProjection => ("create_projection", required),
-        DeleteProjection => ("delete_projection", required),
-    },
-    AutoRag => {
-        UpsertAutoRagPolicy => ("upsert_auto_rag_policy", required),
-        DeleteAutoRagPolicy => ("delete_auto_rag_policy", required),
-        RecordAutoRagStatus => ("record_auto_rag_status", optional),
-        ReplayAutoRagDlq(boxed) => ("replay_auto_rag_dlq", required),
     },
     Shield => {
         UpsertShieldPolicy => ("upsert_shield_policy", required),

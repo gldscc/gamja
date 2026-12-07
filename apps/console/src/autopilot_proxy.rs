@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Stateless HTTP/1.1 proxy to standalone Decision AI (`gamja-autopilot`, `:8082`).
+//! Stateless HTTP/1.1-over-mTLS proxy to standalone Decision AI (`gamja-autopilot`, `:8082`).
 //!
 //! `gamja-console` holds zero embedded AI engines, zero LLM API keys (`GAMJA_AI_API_KEY`),
 //! and zero external internet/LLM egress. When `GAMJA_AUTOPILOT_URL` is unconfigured (`None`),
@@ -10,10 +10,13 @@ use crate::shared::validate_segment_id;
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode};
 use model::{Error, Result};
-use std::time::Duration;
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
+use parking_lot::RwLock;
+use std::{sync::Arc, time::Duration};
+use transport::{
+    bootstrap::PkiMaterial,
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode},
+};
 use url::Url;
-use zeroize::Zeroizing;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -32,42 +35,55 @@ pub struct AutopilotProxyReply {
 struct AutopilotTarget {
     origin: String,
     base_path: String,
-    operator_token: Option<Zeroizing<String>>,
-    ingest_token: Option<Zeroizing<String>>,
 }
 
-/// Stateless proxy to an optional standalone `gamja-autopilot` HTTP service.
+/// Stateless cluster-mTLS proxy to an optional standalone `gamja-autopilot` HTTPS service.
 #[derive(Clone)]
 pub struct AutopilotProxy {
     target: Option<AutopilotTarget>,
-    http: HttpClient,
+    http: Arc<RwLock<Option<HttpClient>>>,
 }
 
-/// Validate a configured `autopilot_url` (`http://` base URL without credentials, query, or fragment).
+/// Validate a configured `autopilot_url` (`https://` base URL without credentials, query, or fragment).
 pub fn validate_autopilot_url(raw: &str) -> Result<()> {
-    let _ = parse_autopilot_target(raw, None, None)?;
+    let _ = parse_autopilot_target(raw)?;
     Ok(())
 }
 
 impl AutopilotProxy {
-    /// Construct a stateless proxy from optional `autopilot_url` and role-scoped bearer tokens.
-    pub fn new(
-        autopilot_url: Option<&str>,
-        operator_token: Option<&str>,
-        ingest_token: Option<&str>,
-    ) -> Result<Self> {
+    /// Construct a stateless mTLS proxy from optional `autopilot_url` and live cluster PKI material.
+    pub fn new(autopilot_url: Option<&str>, pki: Option<&PkiMaterial>) -> Result<Self> {
         let target = match autopilot_url.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(parse_autopilot_target(raw, operator_token, ingest_token)?),
+            Some(raw) => Some(parse_autopilot_target(raw)?),
             None => None,
         };
-        let http = HttpClient::new(HttpClientConfig {
-            tls: TlsMode::PlaintextOnly,
-            connect_timeout: CONNECT_TIMEOUT,
-            request_timeout: REQUEST_TIMEOUT,
-            max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
-            ..HttpClientConfig::default()
-        })?;
-        Ok(Self { target, http })
+        let http = match (&target, pki) {
+            (Some(_), Some(mat)) => Some(build_mtls_http_client(
+                &mat.ca_pem,
+                &mat.cert_pem,
+                &mat.key_pem,
+            )?),
+            (Some(_), None) => {
+                return Err(Error::InvalidArgument(
+                    "GAMJA_AUTOPILOT_URL requires cluster mTLS PKI credentials".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        Ok(Self {
+            target,
+            http: Arc::new(RwLock::new(http)),
+        })
+    }
+
+    /// Hot-reload the mTLS client credentials after background certificate renewal.
+    pub fn reload_mtls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
+        if self.target.is_none() {
+            return Ok(());
+        }
+        let next = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
+        *self.http.write() = Some(next);
+        Ok(())
     }
 
     /// Dispatch a validated `/console/api/autopilot/*` request to standalone `gamja-autopilot`,
@@ -79,37 +95,39 @@ impl AutopilotProxy {
         path: &str,
         body_bytes: Bytes,
     ) -> Result<AutopilotProxyReply> {
-        let (method, upstream_path, is_ingest) = map_autopilot_route(is_get, is_post, path)?;
+        let (method, upstream_path) = map_autopilot_route(is_get, is_post, path)?;
         let Some(target) = &self.target else {
             return Ok(unconfigured_reply(&method));
         };
-        send_upstream(
-            &self.http,
-            target,
-            method,
-            &upstream_path,
-            is_ingest,
-            body_bytes,
-        )
-        .await
+        let Some(http) = self.http.read().clone() else {
+            return Ok(unreachable_reply());
+        };
+        send_upstream(&http, target, method, &upstream_path, body_bytes).await
     }
 }
 
-fn parse_autopilot_target(
-    raw: &str,
-    operator_token: Option<&str>,
-    ingest_token: Option<&str>,
-) -> Result<AutopilotTarget> {
+fn build_mtls_http_client(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<HttpClient> {
+    let tls_cfg = pki::tls::client(ca_pem, cert_pem, key_pem)?;
+    HttpClient::new(HttpClientConfig {
+        tls: TlsMode::Custom(tls_cfg.http_config),
+        connect_timeout: CONNECT_TIMEOUT,
+        request_timeout: REQUEST_TIMEOUT,
+        max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
+        ..HttpClientConfig::default()
+    })
+}
+
+fn parse_autopilot_target(raw: &str) -> Result<AutopilotTarget> {
     let parsed = Url::parse(raw.trim())
         .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL".into()))?;
-    if parsed.scheme() != "http"
+    if parsed.scheme() != "https"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
         return Err(Error::InvalidArgument(
-            "GAMJA_AUTOPILOT_URL must be an http:// base URL without credentials, query, or fragment".into(),
+            "GAMJA_AUTOPILOT_URL must be an https:// base URL without credentials, query, or fragment".into(),
         ));
     }
     let host = parsed
@@ -123,40 +141,30 @@ fn parse_autopilot_target(
         .ok_or(Error::InvalidArgument(
             "GAMJA_AUTOPILOT_URL missing port".into(),
         ))?;
-    let origin = format!("http://{host}:{port}");
+    let origin = format!("https://{host}:{port}");
     let base_path = parsed.path().trim_end_matches('/').to_owned();
-    let trim_tok = |tok: Option<&str>| {
-        tok.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| Zeroizing::new(s.to_owned()))
-    };
-    Ok(AutopilotTarget {
-        origin,
-        base_path,
-        operator_token: trim_tok(operator_token),
-        ingest_token: trim_tok(ingest_token),
-    })
+    Ok(AutopilotTarget { origin, base_path })
 }
 
-fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String, bool)> {
+fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Method, String)> {
     match (is_get, is_post, path) {
         (true, false, "/console/api/autopilot/status") => {
-            Ok((Method::GET, "/v1/autopilot/status".to_owned(), false))
+            Ok((Method::GET, "/v1/autopilot/status".to_owned()))
         }
         (true, false, "/console/api/autopilot/prescriptions") => {
-            Ok((Method::GET, "/v1/autopilot/prescriptions".to_owned(), false))
+            Ok((Method::GET, "/v1/autopilot/prescriptions".to_owned()))
         }
         (false, true, "/console/api/autopilot/decide") => {
-            Ok((Method::POST, "/v1/autopilot/decide".to_owned(), false))
+            Ok((Method::POST, "/v1/autopilot/decide".to_owned()))
         }
         (false, true, "/console/api/autopilot/tickets") => {
-            Ok((Method::POST, "/v1/autopilot/tickets".to_owned(), true))
+            Ok((Method::POST, "/v1/autopilot/tickets".to_owned()))
         }
         (false, true, "/console/api/autopilot/ask") => {
-            Ok((Method::POST, "/v1/autopilot/ask".to_owned(), false))
+            Ok((Method::POST, "/v1/autopilot/ask".to_owned()))
         }
         (false, true, "/console/api/autopilot/mode") => {
-            Ok((Method::POST, "/v1/autopilot/mode".to_owned(), false))
+            Ok((Method::POST, "/v1/autopilot/mode".to_owned()))
         }
         (false, true, p) if p.starts_with("/console/api/autopilot/approvals/") => {
             let rest = p
@@ -167,15 +175,10 @@ fn map_autopilot_route(is_get: bool, is_post: bool, path: &str) -> Result<(Metho
                 Ok((
                     Method::POST,
                     format!("/v1/autopilot/approvals/{id}/approve"),
-                    false,
                 ))
             } else if let Some(id) = rest.strip_suffix("/reject") {
                 validate_segment_id(id)?;
-                Ok((
-                    Method::POST,
-                    format!("/v1/autopilot/approvals/{id}/reject"),
-                    false,
-                ))
+                Ok((Method::POST, format!("/v1/autopilot/approvals/{id}/reject")))
             } else {
                 Err(Error::NotFound)
             }
@@ -235,7 +238,6 @@ async fn send_upstream(
     target: &AutopilotTarget,
     method: Method,
     upstream_path: &str,
-    is_ingest: bool,
     body_bytes: Bytes,
 ) -> Result<AutopilotProxyReply> {
     let url = format!("{}{}{}", target.origin, target.base_path, upstream_path);
@@ -245,17 +247,6 @@ async fn send_upstream(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-    }
-    let role_token = if is_ingest {
-        target.ingest_token.as_ref()
-    } else {
-        target.operator_token.as_ref()
-    };
-    if let Some(tok) = role_token {
-        let auth_val = format!("Bearer {}", tok.as_str());
-        if let Ok(hv) = HeaderValue::from_str(&auth_val) {
-            req = req.header_value(http::header::AUTHORIZATION, hv);
-        }
     }
 
     let resp = match http.send(req).await {
@@ -272,7 +263,7 @@ async fn send_upstream(
                 "error": "autopilot_auth_failed",
                 "enabled": true,
                 "standalone": true,
-                "reason": "Upstream gamja-autopilot rejected console API token",
+                "reason": "Upstream gamja-autopilot rejected console mTLS client certificate",
             }),
         ));
     }
