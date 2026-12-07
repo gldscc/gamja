@@ -41,12 +41,9 @@ impl TableEngine {
         let global_id_key = global_table_id_key(schema.id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
         let local_schema_key = keys::meta_key(schema.id, b"schema")?;
-        let cdc_seq_key = keys::meta_key(schema.id, b"cdc_seq")?;
-        let cdc_ack_key = keys::meta_key(schema.id, b"cdc_ack")?;
         let counters_key = keys::meta_key(schema.id, b"counters")?;
         let split_key = keys::meta_key(schema.id, b"split_state")?;
         let id_bytes = schema.id.get().to_be_bytes();
-        let zero_u64 = 0u64.to_be_bytes();
         let counters_bytes = TableCounters::default().encode();
         let split_bytes = codec::SplitFenceState::default().encode()?;
 
@@ -63,8 +60,6 @@ impl TableEngine {
                 tx.put(&global_id_key, &encoded)?;
                 tx.put(&global_name_key, &id_bytes)?;
                 tx.put(&local_schema_key, &encoded)?;
-                tx.put(&cdc_seq_key, &zero_u64)?;
-                tx.put(&cdc_ack_key, &zero_u64)?;
                 tx.put(&counters_key, &counters_bytes)?;
                 tx.put(&split_key, &split_bytes)?;
                 Ok(())

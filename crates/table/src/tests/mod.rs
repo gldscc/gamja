@@ -3,6 +3,7 @@ mod batch_get;
 mod branch;
 mod gsi_batch;
 mod hybrid;
+mod wave16b_cdc_and_split;
 
 use crate::{
     engine::{KvDurabilityPort, TableEngine, WriteContext},
@@ -129,6 +130,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_and_ttl_reaper() -> Result<()> {
             4,
             4,
         ))?;
+        e.set_cdc_stream_enabled(tid, true)?;
         let mut i1 = make_item(
             "t1",
             1,
@@ -602,7 +604,19 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
 
     // BatchWrite/BatchGet, parallel scan, BETWEEN query, CDC applier, bridge metrics.
     let tid3 = TableId(701);
-    src.create_table(&full_schema(tid3, "batch", QuantizationKind::Float32, 4, 2))?;
+    let mut s3 = full_schema(tid3, "batch", QuantizationKind::Float32, 4, 2);
+    s3.gsis.push(contracts::table::GlobalSecondaryIndex {
+        name: "gsi_tag".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "tag".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        projection: Projection::KeysOnly,
+    });
+    src.create_table(&s3)?;
     let ops = (0..12i64)
         .map(|i| {
             BatchWriteOp::Put(make_item(
@@ -1556,14 +1570,9 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     assert_eq!(purged, 3);
     assert_eq!(src.scan(&scan_req(tid, 16))?.items.len(), 3);
     assert_eq!(src.table_metrics(tid)?.item_count, 3);
-    // Acknowledge pre-split CDC outbox entries so any delta-compressed CDC extents
-    // referencing the purged rows as `delta_base` also release their CAS pins.
-    src.ack_cdc(&contracts::table::AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 6,
-    })?;
-    // Source SlabFabric released CAS refcounts for all 3 purged upper-half rows, while dst kept them pinned.
+    assert_eq!(src.table_metrics(tid)?.cdc_events_pending, 0);
+    // Source SlabFabric released CAS refcounts for all 3 purged upper-half rows immediately
+    // (zero /cdc/ records emitted on non-GSI, non-stream tables), while dst kept them pinned.
     use contracts::slab::SlabPort as _;
     for ptr in &upper_ptrs {
         assert!(

@@ -5975,3 +5975,148 @@ fn wave15c_protocol_retire_bounds_guards() {
         0
     );
 }
+
+const WAVE16B_TABLE_SPLIT_REL: &str = "crates/table/src/engine/split.rs";
+const WAVE16B_AUTORAG_RPC_REL: &str = "apps/agent/src/table_runtime/auto_rag/rpc_handler.rs";
+const WAVE16B_FORBIDDEN_KEYS_HYBRID_REL: &str = "crates/table/src/keys_hybrid.rs";
+
+fn scan_wave16b_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+        if rel.starts_with(TABLE_SRC_PREFIX) && compact.contains("emit_cdc:true") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unconditional `emit_cdc: true` bypass (use demand-gated `CdcEmission::DemandGated`)"
+            ));
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) && rust_identifiers(&masked).contains(&"keys_hybrid") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `keys_hybrid` trampoline reference (use `crate::keys::hybrid`)"
+            ));
+        }
+        if rel == WAVE16B_TABLE_SPLIT_REL
+            && (compact.contains("slab_port().pin_batch(")
+                || compact.contains("slab.pin_batch(")
+                || compact.contains("slab_port.pin_batch("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unguarded `pin_batch` in `split.rs` (use RAII `ScopedSlabPin::pin_batch`)"
+            ));
+        }
+        if rel == WAVE16B_AUTORAG_RPC_REL && compact.contains("all_shard_engines(") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden per-event/CRUD `all_shard_engines(` fan-out in `AgentAutoRagRpc` (anchor policies on canonical authority shard + `O(1)` bucket-prefix matcher)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave16b_table_cdc_split_autorag_guards() {
+    let root = workspace_root();
+    assert!(
+        !root.join(WAVE16B_FORBIDDEN_KEYS_HYBRID_REL).exists(),
+        "forbidden legacy trampoline file `{WAVE16B_FORBIDDEN_KEYS_HYBRID_REL}` must remain deleted"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut saw_split = false;
+    let mut saw_autorag_rpc = false;
+    let mut saw_cdc_gate = false;
+
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        if rel == WAVE16B_TABLE_SPLIT_REL {
+            saw_split = true;
+        }
+        if rel == WAVE16B_AUTORAG_RPC_REL {
+            saw_autorag_rpc = true;
+        }
+        if rel == "crates/table/src/engine/cdc_gate.rs" {
+            saw_cdc_gate = true;
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) || rel == WAVE16B_AUTORAG_RPC_REL {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave16b_source(rel, &content));
+            if rel == WAVE16B_TABLE_SPLIT_REL && !content.contains("ScopedSlabPin") {
+                violations.push(format!(
+                    "{WAVE16B_TABLE_SPLIT_REL}: missing canonical RAII `ScopedSlabPin` guard"
+                ));
+            }
+        }
+    }
+
+    assert!(saw_split, "missing `{WAVE16B_TABLE_SPLIT_REL}`");
+    assert!(saw_autorag_rpc, "missing `{WAVE16B_AUTORAG_RPC_REL}`");
+    assert!(
+        saw_cdc_gate,
+        "missing `crates/table/src/engine/cdc_gate.rs`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 16B Table CDC / Split Slab / Auto-RAG / Hybrid Keys SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code while comments/strings/tests are ignored.
+    let bad_table = r#"
+        // emit_cdc: true and keys_hybrid in comments are ignored.
+        mod keys_hybrid;
+        fn bad() {
+            let _ = ItemTransition { emit_cdc: true };
+            let _ = "emit_cdc: true";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = ItemTransition { emit_cdc: true };
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source("crates/table/src/engine/pipeline.rs", bad_table).len(),
+        2
+    );
+
+    let bad_split = r#"
+        // tx.slab_port().pin_batch(&ptrs) in comment is ignored.
+        fn bad(tx: &TableWriteTx, ptrs: &[ExtentPtr]) {
+            let _ = tx.slab_port().pin_batch(ptrs);
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_TABLE_SPLIT_REL, bad_split).len(),
+        1
+    );
+
+    let bad_rpc = r#"
+        fn bad(&self) {
+            let _ = self.table_router.all_shard_engines();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_AUTORAG_RPC_REL, bad_rpc).len(),
+        1
+    );
+
+    let good_split = r#"
+        fn good(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) -> Result<()> {
+            let _guard = ScopedSlabPin::pin_batch(slab, ptrs)?;
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_TABLE_SPLIT_REL, good_split).len(),
+        0
+    );
+}

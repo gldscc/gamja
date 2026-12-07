@@ -8,7 +8,6 @@ pub mod auto_rag;
 pub mod engine;
 pub mod expr;
 pub mod keys;
-pub(crate) mod keys_hybrid;
 pub mod workers;
 
 #[cfg(test)]

@@ -22,7 +22,8 @@ use std::{
 };
 use table::{
     auto_rag::{
-        AutoRagProcessOutcome, AutoRagWorker, ChunkEmbedder, ReplayDlqReport, ensure_rag_table,
+        AutoRagProcessOutcome, AutoRagTableTarget, AutoRagWorker, ChunkEmbedder, ReplayDlqReport,
+        ensure_rag_table,
     },
     engine::TableEngine,
 };
@@ -51,9 +52,11 @@ pub struct AutoRagRuntime {
     queue: Mutex<VecDeque<QueuedAutoRagItem>>,
     wake_signal: ShutdownSignal,
     reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
+    table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
     tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
+    policy_epoch: AtomicU64,
     enqueued_total: AtomicU64,
     dropped_full_total: AtomicU64,
     processed_events_total: AtomicU64,
@@ -68,9 +71,11 @@ impl AutoRagRuntime {
             queue: Mutex::new(VecDeque::new()),
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
+            table_target: ArcSwapOption::empty(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
+            policy_epoch: AtomicU64::new(1),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
             processed_events_total: AtomicU64::new(0),
@@ -86,12 +91,29 @@ impl AutoRagRuntime {
         self.reader.store(Some(Arc::new(reader)));
     }
 
+    /// Attach a cross-shard [`AutoRagTableTarget`] (e.g. `MicroStoreTableRouter`) so indexing
+    /// routes chunk writes to `policy.target_table`'s owning shard regardless of policy placement.
+    pub fn attach_table_target(&self, target: Arc<dyn AutoRagTableTarget>) {
+        self.table_target.store(Some(Arc::new(target)));
+    }
+
+    /// Returns `true` when a custom [`AutoRagTableTarget`] is already attached.
+    pub fn has_table_target(&self) -> bool {
+        self.table_target.load().is_some()
+    }
+
+    /// Monotonic epoch bumped on every policy upsert or delete on this runtime.
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch.load(Ordering::Acquire)
+    }
+
     pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
         self.tokio_handle.store(Some(Arc::new(handle)));
     }
 
     pub fn detach_runtime_handles(&self) {
         self.reader.store(None);
+        self.table_target.store(None);
         self.tokio_handle.store(None);
     }
 
@@ -99,9 +121,18 @@ impl AutoRagRuntime {
         self.fastcdc.store(Arc::new(params));
     }
 
+    fn attach_target_to_worker(&self, worker: AutoRagWorker) -> AutoRagWorker {
+        match self.table_target.load_full() {
+            Some(target) => worker.with_table_target(Arc::clone(target.as_ref())),
+            None => worker,
+        }
+    }
+
     fn zero_egress_worker(&self) -> AutoRagWorker {
         let cdc = **self.fastcdc.load();
-        AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc)
+        self.attach_target_to_worker(
+            AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc),
+        )
     }
 
     fn worker_for_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagWorker> {
@@ -120,7 +151,9 @@ impl AutoRagRuntime {
             }
             None => Arc::new(table::auto_rag::NoopEmbedder),
         };
-        Ok(AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc))
+        Ok(self.attach_target_to_worker(
+            AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc),
+        ))
     }
 
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
@@ -135,7 +168,9 @@ impl AutoRagRuntime {
         if let Some(dense) = &next.dense_embed {
             dense.validate()?;
         }
-        self.zero_egress_worker().upsert_policy(&next)
+        self.zero_egress_worker().upsert_policy(&next)?;
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Ensure `policy.target_table` exists in `TableEngine` with `table_id`.
@@ -154,7 +189,9 @@ impl AutoRagRuntime {
     }
 
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        self.zero_egress_worker().delete_policy(policy_id)
+        self.zero_egress_worker().delete_policy(policy_id)?;
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     pub fn stats(&self, policy_id: &str) -> Result<AutoRagStats> {

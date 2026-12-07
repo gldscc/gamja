@@ -3,6 +3,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
+        cdc_gate::CdcEmission,
         codec::decode_row_from_snapshot_with_limit,
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
@@ -227,8 +228,9 @@ impl TableEngine {
                 old_item: old_item.as_ref(),
                 old_logical_bytes: old_bytes,
                 new_item: Some(&req.item),
+                preencoded_raw: None,
                 timestamp_ms: now_ms,
-                emit_cdc: true,
+                cdc: CdcEmission::DemandGated,
             },
         )?;
         compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
@@ -325,8 +327,9 @@ impl TableEngine {
                 old_item: old_item.as_ref(),
                 old_logical_bytes: old_bytes,
                 new_item: Some(&new_item),
+                preencoded_raw: None,
                 timestamp_ms: now_ms,
-                emit_cdc: true,
+                cdc: CdcEmission::DemandGated,
             },
         )?;
         Ok(returned)
@@ -392,8 +395,9 @@ impl TableEngine {
                     old_item: old_item.as_ref(),
                     old_logical_bytes: old_bytes,
                     new_item: None,
+                    preencoded_raw: None,
                     timestamp_ms: now_ms,
-                    emit_cdc: true,
+                    cdc: CdcEmission::DemandGated,
                 },
             )?;
         }

@@ -201,6 +201,7 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         let node = AgentNode::start(cfg)?;
         let tr = node.table_runtime().unwrap();
         tr.create_table(&base_schema(901, "docs-vector", false))?;
+        tr.set_cdc_stream_enabled(tid, true)?;
         let cli = test_pki().table(node.rpc_addr())?;
 
         cli.put_item(&put_req(

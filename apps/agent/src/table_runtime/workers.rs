@@ -193,7 +193,8 @@ impl TableRuntime {
         Ok(compacted_total)
     }
 
-    /// Executes one bounded `GsiApplier` CDC consumption pass for tables declaring GSIs.
+    /// Executes one bounded `GsiApplier` CDC consumption pass for user tables declaring async GSIs
+    /// and reclaims 24-hour expired CDC stream records on stream-enabled tables.
     pub fn gsi_apply_step(&self) -> Result<usize> {
         if self.can_mutate().is_err() {
             return Ok(0);
@@ -201,29 +202,41 @@ impl TableRuntime {
         let tables = self.engine.list_tables()?;
         let applier = GsiApplier::new(&self.engine);
         let mut applied_total = 0usize;
+        let mut reclaimed_any = false;
         for schema in tables {
-            if schema.gsis.is_empty() {
-                continue;
-            }
-            let res = match self
-                .gsi_sink
-                .try_apply_local_batch(schema.id, self.config.gsi_batch_limit)
-            {
-                Some(res) => res,
-                None => {
-                    applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |records| {
-                        self.gsi_sink.apply_batch(&schema, records)
-                    })
+            if !schema.is_platform_managed() && !schema.gsis.is_empty() {
+                let res = match self
+                    .gsi_sink
+                    .try_apply_local_batch(schema.id, self.config.gsi_batch_limit)
+                {
+                    Some(res) => res,
+                    None => {
+                        applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |records| {
+                            self.gsi_sink.apply_batch(&schema, records)
+                        })
+                    }
+                };
+                match res {
+                    Ok(n) => applied_total = applied_total.saturating_add(n),
+                    Err(err) if is_skippable_worker_err(&err) => continue,
+                    Err(err) => return Err(err),
                 }
-            };
-            match res {
-                Ok(n) => applied_total = applied_total.saturating_add(n),
-                Err(err) if is_skippable_worker_err(&err) => continue,
-                Err(err) => return Err(err),
+            }
+            if self
+                .engine
+                .is_cdc_stream_enabled(schema.id)
+                .unwrap_or(false)
+            {
+                match applier.reclaim_expired_cdc(schema.id, self.config.gsi_batch_limit) {
+                    Ok(n) if n > 0 => reclaimed_any = true,
+                    Ok(_) => {}
+                    Err(err) if is_skippable_worker_err(&err) => continue,
+                    Err(err) => return Err(err),
+                }
             }
         }
         self.metrics.record_gsi_applied(applied_total);
-        if applied_total > 0 {
+        if applied_total > 0 || reclaimed_any {
             self.metrics.refresh_inventory(&self.engine);
         }
         Ok(applied_total)
