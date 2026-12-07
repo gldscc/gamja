@@ -14,6 +14,6 @@ mod worker;
 
 pub use credentials::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer};
 pub use internal_bridge::{HttpInternalPlatformBridge, parse_internal_endpoint};
-pub use sandbox::SandboxWorkerSpec;
+pub use sandbox::{SANDBOX_RSS_OVERHEAD_MIB, SandboxWorkerSpec};
 pub use v8_runtime::V8FunctionRuntime;
 pub use worker::run_sandbox_worker_stdio;

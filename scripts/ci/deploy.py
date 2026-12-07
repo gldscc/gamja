@@ -532,6 +532,7 @@ def check_helm_lambda(bin_dir: Path):
         ("lambda.requestTimeoutSeconds=59", "maxTimeoutSeconds"),
         ("lambda.drainTimeoutSeconds=66", "drainTimeoutSeconds"),
         ("lambda.maxBodyBytes=4096", "maxPayloadBytes"),
+        ("lambda.resources.limits.memory=1024Mi", "lambda.resources.limits.memory must be at least 2048 MiB"),
         ("networkPolicy.enabled=false", "lambda.enabled requires networkPolicy.enabled=true"),
         ("lambda.externalEgressCIDRs={104.16.0.0/13},lambda.egressBlockedCIDRs={104.16.1.0/24}", "mutually exclusive"),
         ("lambda.egressBlockedCIDRs={0.0.0.0/0}", "egressBlockedCIDRs"),

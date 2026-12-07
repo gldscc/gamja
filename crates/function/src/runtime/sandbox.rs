@@ -21,7 +21,7 @@ use std::{
 };
 
 /// Room for the worker's own code, the unpacked bundle, and V8 bookkeeping above `memory_mb`.
-const RSS_OVERHEAD_BYTES: usize = 256 * MIB;
+pub const SANDBOX_RSS_OVERHEAD_MIB: usize = 128;
 const RSS_POLL: Duration = Duration::from_millis(20);
 const MAX_PROC_STATUS_BYTES: usize = 64 << 10;
 
@@ -77,7 +77,7 @@ pub(super) fn run(
 
     let killed = Arc::new(OnceLock::new());
     let deadline = req.deadline;
-    let max_rss = req.memory_mb as usize * MIB + RSS_OVERHEAD_BYTES;
+    let max_rss = req.memory_mb as usize * MIB + SANDBOX_RSS_OVERHEAD_MIB * MIB;
     let _watchdog = Watchdog(services.executor.spawn({
         let (child, killed) = (sandbox.0.clone(), killed.clone());
         async move {

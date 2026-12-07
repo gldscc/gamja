@@ -1212,6 +1212,18 @@ fn service_principal_trust_compilation_and_matching() {
     )
     .unwrap();
 
+    let wildcard_deny = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"},
+            {"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}
+          ]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
     let svc = |name: &str| {
         Principal::authenticated(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::Service,
@@ -1287,6 +1299,10 @@ fn service_principal_trust_compilation_and_matching() {
     assert_eq!(
         evaluate_trust_policy(&wildcard, "trust", &req_lambda, &mut NoTrace),
         Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard_deny, "trust", &req_lambda, &mut NoTrace),
+        Decision::Deny(DenyReason::ExplicitDeny)
     );
     assert_eq!(
         evaluate_trust_policy(&wildcard, "trust", &req_user, &mut NoTrace),

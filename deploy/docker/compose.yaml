@@ -445,7 +445,7 @@ services:
       context: ../..
       dockerfile: deploy/docker/gw-lambda/Dockerfile
     profiles: [lambda]
-    mem_limit: ${GAMJA_LAMBDA_MEMORY:-1536m}
+    mem_limit: ${GAMJA_LAMBDA_MEMORY:-2560m}
     pids_limit: ${GAMJA_LAMBDA_PIDS_LIMIT:-128}
     environment:
       GAMJA_NODE_ID: ${GAMJA_GW_LAMBDA_NODE_ID:-gamja-gw-lambda-1}

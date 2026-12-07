@@ -168,10 +168,11 @@ pub enum PrincipalMatcher {
 
 impl PrincipalMatcher {
     /// Evaluate whether `principal` satisfies this principal specification.
-    pub fn matches(&self, principal: &Principal) -> bool {
+    pub fn matches(&self, principal: &Principal, effect: Effect) -> bool {
         match self {
             Self::AnyAuthenticated => {
-                principal.is_authenticated() && principal.kind() != PrincipalKind::Service
+                principal.is_authenticated()
+                    && (effect == Effect::Deny || principal.kind() != PrincipalKind::Service)
             }
             Self::Explicit {
                 allow_anonymous,

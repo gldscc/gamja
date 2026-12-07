@@ -26,7 +26,7 @@ pub(super) struct Host {
     pub(super) port: Rc<dyn HostPort>,
     pub(super) executor: Handle,
     pub(super) deadline: Instant,
-    /// Bounds the V8 heap and, separately, live array buffer bytes.
+    /// Shared budget for the V8 heap and live array buffer backing stores.
     pub(super) memory_bytes: usize,
     pub(super) max_body_bytes: usize,
     pub(super) max_response_bytes: usize,
@@ -149,11 +149,17 @@ fn reserve(scope: &mut PinScope, bytes: usize) -> bool {
     let Some(allowed) = limit.checked_sub(bytes) else {
         return false;
     };
-    if scope.get_heap_statistics().external_memory() <= allowed {
+    let fits = |stats: v8::HeapStatistics| {
+        stats
+            .used_heap_size()
+            .saturating_add(stats.external_memory())
+            <= allowed
+    };
+    if fits(scope.get_heap_statistics()) {
         return true;
     }
     scope.low_memory_notification();
-    scope.get_heap_statistics().external_memory() <= allowed
+    fits(scope.get_heap_statistics())
 }
 
 pub(super) fn reserve_bytes(scope: &mut PinScope, args: Args, mut out: ReturnValue) {

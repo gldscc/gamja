@@ -497,7 +497,7 @@ lambda:
   requestTimeoutSeconds: 65 # Must be >= runtime.maxTimeoutSeconds.
   drainTimeoutSeconds: 70 # Must be >= requestTimeoutSeconds + 2.
   runtime:
-    maxIsolates: 4 # Concurrent V8 isolates; size resources.limits.memory for maxIsolates * maxMemoryMb plus overhead.
+    maxIsolates: 4 # Concurrent V8 isolates; reserve maxIsolates * (maxMemoryMb + 128) + 512 MiB, plus code cache above 64 MiB.
     maxMemoryMb: 256 # Largest function MemorySize accepted.
     maxTimeoutSeconds: 60 # Largest function Timeout accepted.
     codeCacheBytes: 67108864
@@ -522,7 +522,7 @@ lambda:
       ephemeral-storage: 256Mi
     limits:
       cpu: "2"
-      memory: 1536Mi
+      memory: 2560Mi
       ephemeral-storage: 2Gi
   affinity: {}
   topologySpreadConstraints: []

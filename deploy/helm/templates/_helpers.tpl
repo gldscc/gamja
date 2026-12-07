@@ -281,6 +281,19 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
   {{- if lt (int $lambda.requestTimeoutSeconds) (int $lambda.runtime.maxTimeoutSeconds) }}{{ fail "lambda.requestTimeoutSeconds must be >= lambda.runtime.maxTimeoutSeconds" }}{{ end -}}
   {{- if gt (add (int $lambda.requestTimeoutSeconds) 2) (int $lambda.drainTimeoutSeconds) }}{{ fail "lambda.drainTimeoutSeconds must exceed lambda.requestTimeoutSeconds by at least 2" }}{{ end -}}
   {{- if gt (int64 $lambda.maxPayloadBytes) (int64 $lambda.maxBodyBytes) }}{{ fail "lambda.maxPayloadBytes exceeds lambda.maxBodyBytes" }}{{ end -}}
+  {{- /* Keep worker overhead, gateway reserve and cache allowance aligned with validate_container_memory. */ -}}
+  {{- $memory := dig "limits" "memory" "" $lambda.resources | toString -}}
+  {{- if not (regexMatch "^[0-9]+([.][0-9]+)?(Mi|Gi|M|G)$" $memory) -}}
+    {{- fail "lambda.resources.limits.memory must specify a quantity in Mi, Gi, M or G" -}}
+  {{- end -}}
+  {{- $unit := regexFind "(Mi|Gi|M|G)$" $memory -}}
+  {{- $unitBytes := get (dict "Mi" 1048576 "Gi" 1073741824 "M" 1000000 "G" 1000000000) $unit -}}
+  {{- $limitBytes := mulf (float64 (trimSuffix $unit $memory)) $unitBytes -}}
+  {{- $cacheExcess := max 0 (sub (int64 $lambda.runtime.codeCacheBytes) 67108864) -}}
+  {{- $requiredMiB := add (mul (int64 $lambda.runtime.maxIsolates) (add (int64 $lambda.runtime.maxMemoryMb) 128)) 512 (div (add $cacheExcess 1048575) 1048576) -}}
+  {{- if lt $limitBytes (float64 (mul $requiredMiB 1048576)) -}}
+    {{- fail (printf "lambda.resources.limits.memory must be at least %d MiB for the configured Lambda runtime (got %s)" $requiredMiB $memory) -}}
+  {{- end -}}
   {{- if and $lambda.externalEgressCIDRs $lambda.egressBlockedCIDRs }}{{ fail "lambda.externalEgressCIDRs (allowlist) and lambda.egressBlockedCIDRs (public egress exclusions) are mutually exclusive" }}{{ end -}}
 {{- end -}}
 {{- range $cidr := $lambda.externalEgressCIDRs -}}

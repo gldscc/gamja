@@ -1,6 +1,9 @@
 //! Lambda daemon configuration shared by serve and check-config.
 
-use function::{ports::RuntimePolicyConfig, runtime::parse_internal_endpoint};
+use function::{
+    ports::RuntimePolicyConfig,
+    runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
+};
 use gateway_kit::{
     BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs, default_connections,
     load_env, read_config,
@@ -211,6 +214,31 @@ impl LambdaGatewayConfig {
         )
     }
 
+    pub(crate) fn validate_container_memory(&self, limit_bytes: Option<u64>) -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        // Covers the gateway, the default code cache and the shared request body budget.
+        const GATEWAY_RESERVE_MIB: u64 = 512;
+
+        let Some(limit_bytes) = limit_bytes else {
+            return Ok(());
+        };
+        let cache_excess_mib = self
+            .runtime
+            .code_cache_bytes
+            .saturating_sub(RuntimePolicyConfig::default().code_cache_bytes)
+            .div_ceil(MIB);
+        let worker_mib = u64::from(self.runtime.max_memory_mb) + SANDBOX_RSS_OVERHEAD_MIB as u64;
+        let required_mib =
+            self.runtime.max_isolates as u64 * worker_mib + GATEWAY_RESERVE_MIB + cache_excess_mib;
+        if limit_bytes / MIB < required_mib {
+            return Err(Error::InvalidArgument(format!(
+                "gw-lambda cgroup memory limit is {} MiB; requires at least {required_mib} MiB for runtime.max_isolates, runtime.max_memory_mb and runtime.code_cache_bytes",
+                limit_bytes / MIB,
+            ).into()));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.base().validate(&BaseSpec::LAMBDA)?;
         self.authz.validate()?;
@@ -256,6 +284,22 @@ impl LambdaGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::LambdaGatewayConfig;
+
+    #[test]
+    fn container_memory_covers_workers_gateway_and_cache() {
+        const MIB: u64 = 1 << 20;
+        let mut config = LambdaGatewayConfig::default();
+        assert!(config.validate_container_memory(None).is_ok());
+        assert!(config.validate_container_memory(Some(2048 * MIB)).is_ok());
+        let Err(error) = config.validate_container_memory(Some(2048 * MIB - 1)) else {
+            panic!("undersized cgroup limit was accepted");
+        };
+        assert!(error.to_string().contains("requires at least 2048 MiB"));
+
+        config.runtime.code_cache_bytes += MIB + 1;
+        assert!(config.validate_container_memory(Some(2049 * MIB)).is_err());
+        assert!(config.validate_container_memory(Some(2050 * MIB)).is_ok());
+    }
 
     #[test]
     fn runtime_leaves_a_blocking_worker_available() {

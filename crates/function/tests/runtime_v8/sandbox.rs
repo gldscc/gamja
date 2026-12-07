@@ -77,6 +77,27 @@ async fn gradual_heap_exhaustion_and_infinite_loop_release_the_sandbox() {
     assert_healthy(&runtime).await;
 }
 
+#[tokio::test]
+async fn heap_and_array_buffers_share_the_function_memory_budget() {
+    let runtime = sandboxed(false, Arc::new(MockBridge::default()));
+    let mut req = request(
+        r#"exports.handler = () => {
+          // Retain 150 MiB of non-Smi numbers in double-element arrays.
+          globalThis.keep = Array.from({length: 150}, () => new Array(131072).fill(1.5));
+          globalThis.buffer = new Uint8Array(150 * 1024 * 1024);
+          return 'allocated';
+        };"#,
+    );
+    req.memory_mb = 256;
+    req.deadline = Instant::now() + Duration::from_secs(30);
+    let output = failed(runtime.invoke(req).await.unwrap(), "RangeError");
+    assert_eq!(
+        output["errorMessage"],
+        "Array buffer allocation exceeds the function memory limit"
+    );
+    assert_healthy(&runtime).await;
+}
+
 /// Each snippet retains more off-heap memory than the function's 128 MiB.
 const OFF_HEAP: &[&str] = &[
     "keep.push(new Uint8Array(512 * 1024 * 1024));",

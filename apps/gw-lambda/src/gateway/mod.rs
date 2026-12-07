@@ -48,6 +48,7 @@ impl LambdaGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8087` + `:9090`.
     pub async fn start(config: LambdaGatewayConfig) -> Result<Self> {
         config.validate()?;
+        config.validate_container_memory(model::sys_mem::detect().cgroup_limit_bytes)?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds());

@@ -599,12 +599,21 @@ def main():
     for bad in invalid:
         render(bad, ok=False)
     assert "lambda.enabled requires networkPolicy.enabled=true" in render({"lambda": {"enabled": True}}, ok=False)
+    lambda_values = {"networkPolicy": {"enabled": True}, "lambda": {"enabled": True}}
+    for memory in ("2Gi", "2048Mi", "2148M", "2.148G"):
+        lambda_values["lambda"]["resources"] = {"limits": {"memory": memory}}
+        render(lambda_values)
+    lambda_values["lambda"]["resources"] = {"limits": {"memory": "1024Mi"}}
+    assert "lambda.resources.limits.memory must be at least 2048 MiB" in render(lambda_values, ok=False)
+    lambda_values["lambda"]["resources"] = {"limits": {"memory": "2Gi"}}
+    lambda_values["lambda"]["runtime"] = {"codeCacheBytes": 67108865}
+    assert "lambda.resources.limits.memory must be at least 2049 MiB" in render(lambda_values, ok=False)
     render({"agent": {"replicaCount": 2}}, ok=False, extra=("--skip-schema-validation",))
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
 
     csi_rejections = check_csi_chart(bin_dir)
-    total_rejections = ctrl_rejections + len(invalid) + 4 + csi_rejections
+    total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
     print(
         f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
