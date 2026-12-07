@@ -248,6 +248,8 @@ define_magics! {
     RdbTupleV1 => b"GJRDT1",
     /// RDB sealed binary catalog record header (`crates/rdb/src/catalog/codec.rs`).
     RdbCatalogV1 => b"GJRDC1",
+    /// RDB sealed transactional SQS outbox record header (`crates/rdb/src/mvcc/outbox.rs`).
+    RdbOutboxV1 => b"GJRDO1",
 
     // --- MSA binaries (apps/controller, apps/csi) ---
     /// Controller catchup log frame header (`apps/controller/src/store/catchup.rs`).
@@ -365,7 +367,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 100);
+        assert_eq!(Magic::ALL.len(), 101);
     }
 
     #[test]

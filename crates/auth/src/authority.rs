@@ -205,6 +205,12 @@ impl Authority {
         Ok(this)
     }
 
+    /// Derive a domain-separated 32-byte HMAC key from the cluster-persisted auth master secret
+    /// so stateless gateway replicas can authenticate cross-pod tokens without pod-local RAM state.
+    pub fn derive_domain_key(&self, domain: &[u8]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(model::crypto::hmac_sha256(&*self.master, domain))
+    }
+
     pub(crate) fn enter(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         if self.closing.load(Ordering::Acquire) {
             return Err(Error::ResourceExhausted("authority is draining".into()));

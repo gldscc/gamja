@@ -195,24 +195,6 @@ fn now_secs() -> u64 {
     model::time::now_secs()
 }
 
-fn amz_date_now() -> String {
-    let s = now_secs();
-    let (days, rem) = ((s / 86_400) as i64, s % 86_400);
-    let (h, m, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, mo) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
-    );
-    let yr = yoe as i64 + era * 400 + i64::from(mo <= 2);
-    format!("{yr:04}{mo:02}{d:02}T{h:02}{m:02}{sc:02}Z")
-}
-
 fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
     let open = format!("<{tag}>");
     let start = xml.find(&open).unwrap() + open.len();
@@ -231,7 +213,10 @@ async fn send_signed(
     (ak, sk, tok): (&str, &str, Option<&str>),
 ) -> transport::http_client::HttpResponse {
     let host = addr.to_string();
-    let (date, hash) = (amz_date_now(), sha256_hex(body));
+    let (date, hash) = (
+        model::time::format_amz_date_utc(now_secs()),
+        sha256_hex(body),
+    );
     let mut hdrs = vec![
         ("host", host.as_str()),
         (contracts::headers::amz::CONTENT_SHA256, &hash),

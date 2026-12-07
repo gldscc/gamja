@@ -26,6 +26,14 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         let shard = self.router.shard_for_key_healthy(shard_key)?;
         Ok(Arc::clone(&shard.store))
     }
+
+    fn all_stores(&self) -> Vec<Arc<Store>> {
+        self.router
+            .shards()
+            .iter()
+            .map(|shard| Arc::clone(&shard.store))
+            .collect()
+    }
 }
 
 /// Dependencies required to mount `:7000` `/v1/rdb/*` on `gamja-agent`.
@@ -39,7 +47,7 @@ pub struct RdbExtensionDeps {
 
 /// Build the `:7000` `/v1/rdb/*` RPC extension backed by unconditional [`MicroStoreRouter`],
 /// `SlabFabric`, `_gamja.rdb.*` platform tables, and `SqsEngine` transactional outbox delivery.
-pub fn build_rdb_extension(deps: RdbExtensionDeps) -> RdbRpcExtension {
+pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbEngine>) {
     let mut config = RdbConfig::default();
     if let Ok(region) = std::env::var(model::env::RDB_REGION)
         && !region.trim().is_empty()
@@ -50,6 +58,17 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> RdbRpcExtension {
         && !cluster.trim().is_empty()
     {
         config.default_cluster = cluster;
+    }
+    if let Ok(pw) = std::env::var("GAMJA_RDB_BOOTSTRAP_PASSWORD")
+        && !pw.is_empty()
+        && let Ok(verifier) = rdb::catalog::scram::hash_scram_sha256(&pw)
+    {
+        config.bootstrap_scram_verifier = Some(verifier);
+    }
+    if let Ok(raw_timeout) = std::env::var("GAMJA_RDB_IDLE_TX_TIMEOUT_MS")
+        && let Ok(ms) = raw_timeout.trim().parse::<u64>()
+    {
+        config.idle_in_transaction_timeout_ms = ms;
     }
     let store_router: Arc<dyn RdbStoreRouter> = Arc::new(MicroStoreRdbRouter {
         router: deps.microstore_router,
@@ -62,5 +81,6 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> RdbRpcExtension {
         Some(deps.sqs),
         config,
     );
-    RdbRpcExtension::new(engine as Arc<dyn RdbPort>)
+    let ext = RdbRpcExtension::new(Arc::clone(&engine) as Arc<dyn RdbPort>);
+    (ext, engine)
 }

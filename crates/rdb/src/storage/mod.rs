@@ -17,6 +17,12 @@ use volume::Store;
 pub trait RdbStoreRouter: Send + Sync {
     /// Resolve the healthy [`volume::Store`] owning the logical database/table shard key.
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>>;
+
+    /// Return all locally mounted healthy shard stores for startup recovery
+    /// (`commit_seq` monotonic hydration and persisted SQS outbox drain).
+    fn all_stores(&self) -> Vec<Arc<Store>> {
+        Vec::new()
+    }
 }
 
 /// Deterministic shard key for a `(root_db_id, table_oid)` storage domain.
@@ -45,5 +51,9 @@ impl SingleStoreRouter {
 impl RdbStoreRouter for SingleStoreRouter {
     fn store_for_shard(&self, _shard_key: &[u8]) -> Result<Arc<Store>> {
         Ok(Arc::clone(&self.store))
+    }
+
+    fn all_stores(&self) -> Vec<Arc<Store>> {
+        vec![Arc::clone(&self.store)]
     }
 }

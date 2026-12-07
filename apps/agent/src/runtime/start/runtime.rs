@@ -210,6 +210,19 @@ pub(super) fn spawn_background_workers(
     // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`, `AutoRagWorker`).
     data.table_router.spawn_workers(&workers)?;
 
+    // Supervised RDB maintenance worker: reaps idle-in-transaction sessions (releasing row locks
+    // and TOAST extents) and drains committed undelivered SQS outbox records on startup + periodically.
+    let rdb_ref = Arc::clone(&data.rdb_engine);
+    let rdb_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| model::Error::backend_message(format!("rdb maint runtime: {e}")))?;
+    workers.spawn_periodic("gamja-rdb-maint", Duration::from_secs(2), move || {
+        let _ = rdb_ref.reap_idle_transactions();
+        let _ = rdb_rt.block_on(rdb_ref.drain_pending_outbox());
+        Ok(())
+    })?;
+
     // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
     if let Some(ctrl) = storage
         .bootstrap_handle

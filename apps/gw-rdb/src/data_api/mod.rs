@@ -1,12 +1,18 @@
 //! `:8086` AWS RDS Data API (`RDSDataService`) REST JSON HTTP/1.1 router & server.
+//!
+//! Strictly stateless across `gamja-gw-rdb` replicas: transaction context is carried inside an
+//! HMAC-SHA256-authenticated `transactionId` token ([`tx_token::StatelessTxToken`]) with zero
+//! pod-local volatile transaction state.
 
 pub mod error;
 mod http_server;
 pub mod params;
 pub mod secret;
+pub mod tx_token;
 pub mod types;
 
 pub use http_server::serve_data_api;
+pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN};
 
 use crate::auth::RdsDataVerifier;
 use auth::sigv4::SigV4Request;
@@ -14,7 +20,7 @@ use bytes::Bytes;
 use contracts::{
     authz::parse_arn,
     iam_actions::rds_data as iam,
-    rdb::{RdbCommandTag, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbTxId},
+    rdb::{RdbCommandTag, RdbIsolationLevel, RdbPort, RdbSessionContext},
 };
 use error::{DataApiError, to_http_error};
 use http::{Method, Request, Response};
@@ -22,11 +28,9 @@ use http_body_util::Full;
 use http_server::{collect_limited_body, ok_json_response};
 use hyper::body::Incoming;
 use params::{bind_parameters, rewrite_named_sql};
-use parking_lot::Mutex;
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{
         Arc,
@@ -35,49 +39,22 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
+use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
     BeginTransactionResponse, CommitTransactionRequest, CommitTransactionResponse,
     ExecuteStatementRequest, ExecuteStatementResponse, RollbackTransactionRequest,
     RollbackTransactionResponse, UpdateResult, column_metadata_from_rdb, format_records_as_json,
 };
+use zeroize::Zeroizing;
 
-const MAX_TRACKED_DATA_API_TXS: usize = 4096;
-
-#[derive(Clone, Debug)]
-struct TrackedTx {
-    cluster: String,
-    database: String,
-    schema: String,
-    user: String,
-}
-
-#[derive(Default)]
-struct TxRegistry {
-    map: HashMap<u64, TrackedTx>,
-    order: VecDeque<u64>,
-}
-
-impl TxRegistry {
-    fn insert(&mut self, tx_id: RdbTxId, meta: TrackedTx) {
-        let id = tx_id.get();
-        if self.map.insert(id, meta).is_none() {
-            self.order.push_back(id);
-            while self.order.len() > MAX_TRACKED_DATA_API_TXS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.map.remove(&oldest);
-                }
-            }
-        }
-    }
-
-    fn get(&self, tx_id: RdbTxId) -> Option<TrackedTx> {
-        self.map.get(&tx_id.get()).cloned()
-    }
-
-    fn remove(&mut self, tx_id: RdbTxId) -> Option<TrackedTx> {
-        self.map.remove(&tx_id.get())
-    }
+/// Runtime options for [`RdsDataApiApp`].
+pub struct DataApiOptions {
+    pub default_cluster: String,
+    pub tx_token_key: Zeroizing<[u8; 32]>,
+    pub max_active_requests: usize,
+    pub max_body_bytes: usize,
+    pub request_timeout: Duration,
 }
 
 /// Shared stateless AWS RDS Data API (`RDSDataService`) application.
@@ -86,52 +63,30 @@ pub struct RdsDataApiApp {
     verifier: Arc<RdsDataVerifier>,
     secret_resolver: Option<Arc<dyn SecretResolver>>,
     default_cluster: String,
+    tx_token_key: Zeroizing<[u8; 32]>,
     active_limit: Arc<Semaphore>,
     max_body_bytes: usize,
     request_timeout: Duration,
     req_seq: AtomicU64,
-    txs: Mutex<TxRegistry>,
 }
 
 impl RdsDataApiApp {
     pub fn new(
         backend: Arc<dyn RdbPort>,
         verifier: Arc<RdsDataVerifier>,
-        default_cluster: impl Into<String>,
-        max_active_requests: usize,
-        max_body_bytes: usize,
-        request_timeout: Duration,
-    ) -> Arc<Self> {
-        Self::with_secret_resolver(
-            backend,
-            verifier,
-            None,
-            default_cluster,
-            max_active_requests,
-            max_body_bytes,
-            request_timeout,
-        )
-    }
-
-    pub fn with_secret_resolver(
-        backend: Arc<dyn RdbPort>,
-        verifier: Arc<RdsDataVerifier>,
         secret_resolver: Option<Arc<dyn SecretResolver>>,
-        default_cluster: impl Into<String>,
-        max_active_requests: usize,
-        max_body_bytes: usize,
-        request_timeout: Duration,
+        options: DataApiOptions,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             verifier,
             secret_resolver,
-            default_cluster: default_cluster.into(),
-            active_limit: Arc::new(Semaphore::new(max_active_requests.max(1))),
-            max_body_bytes,
-            request_timeout,
+            default_cluster: options.default_cluster,
+            tx_token_key: options.tx_token_key,
+            active_limit: Arc::new(Semaphore::new(options.max_active_requests.max(1))),
+            max_body_bytes: options.max_body_bytes,
+            request_timeout: options.request_timeout,
             req_seq: AtomicU64::new(1),
-            txs: Mutex::new(TxRegistry::default()),
         })
     }
 
@@ -217,18 +172,17 @@ impl RdsDataApiApp {
         )
         .await?;
 
-        let tx_id = match req.transaction_id.as_deref() {
-            Some(raw) => Some(parse_tx_id(raw)?),
-            None => None,
-        };
-        let tracked = tx_id.and_then(|id| self.txs.lock().get(id));
+        let tx_token = req
+            .transaction_id
+            .as_deref()
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster))
+            .transpose()?;
         let session = build_session(
             cluster,
             req.database,
             req.schema,
             db_user,
-            tx_id,
-            tracked.as_ref(),
+            tx_token.as_ref(),
         );
 
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
@@ -332,18 +286,17 @@ impl RdsDataApiApp {
         )
         .await?;
 
-        let tx_id = match req.transaction_id.as_deref() {
-            Some(raw) => Some(parse_tx_id(raw)?),
-            None => None,
-        };
-        let tracked = tx_id.and_then(|id| self.txs.lock().get(id));
+        let tx_token = req
+            .transaction_id
+            .as_deref()
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster))
+            .transpose()?;
         let session = build_session(
             cluster,
             req.database,
             req.schema,
             db_user,
-            tx_id,
-            tracked.as_ref(),
+            tx_token.as_ref(),
         );
 
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
@@ -404,14 +357,7 @@ impl RdsDataApiApp {
         )
         .await?;
 
-        let session = build_session(
-            cluster.clone(),
-            req.database,
-            req.schema,
-            db_user,
-            None,
-            None,
-        );
+        let session = build_session(cluster.clone(), req.database, req.schema, db_user, None);
         let resp = tokio::time::timeout(
             self.request_timeout,
             self.backend
@@ -421,18 +367,18 @@ impl RdsDataApiApp {
         .map_err(|_| DataApiError::timeout("BeginTransaction timed out"))?
         .map_err(DataApiError::from_rdb_error)?;
 
-        self.txs.lock().insert(
-            resp.tx_id,
-            TrackedTx {
+        let transaction_id = encode_tx_token(
+            &self.tx_token_key,
+            &StatelessTxToken {
+                tx_id: resp.tx_id,
                 cluster,
                 database: session.database,
                 schema: session.schema,
                 user: session.user,
+                node_hint: String::new(),
             },
-        );
-        to_json_vec(&BeginTransactionResponse {
-            transaction_id: format!("tx-{}", resp.tx_id.get()),
-        })
+        )?;
+        to_json_vec(&BeginTransactionResponse { transaction_id })
     }
 
     async fn handle_commit_tx(
@@ -460,12 +406,11 @@ impl RdsDataApiApp {
             )
             .await?;
 
-        let tx_id = parse_tx_id(&req.transaction_id)?;
-        let tracked = self.txs.lock().remove(tx_id);
-        let session = build_session(cluster, None, None, None, Some(tx_id), tracked.as_ref());
+        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster)?;
+        let session = build_session(cluster, None, None, None, Some(&tx_token));
         tokio::time::timeout(
             self.request_timeout,
-            self.backend.commit_tx(&session, tx_id),
+            self.backend.commit_tx(&session, tx_token.tx_id),
         )
         .await
         .map_err(|_| DataApiError::timeout("CommitTransaction timed out"))?
@@ -501,12 +446,11 @@ impl RdsDataApiApp {
             )
             .await?;
 
-        let tx_id = parse_tx_id(&req.transaction_id)?;
-        let tracked = self.txs.lock().remove(tx_id);
-        let session = build_session(cluster, None, None, None, Some(tx_id), tracked.as_ref());
+        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster)?;
+        let session = build_session(cluster, None, None, None, Some(&tx_token));
         tokio::time::timeout(
             self.request_timeout,
-            self.backend.rollback_tx(&session, tx_id),
+            self.backend.rollback_tx(&session, tx_token.tx_id),
         )
         .await
         .map_err(|_| DataApiError::timeout("RollbackTransaction timed out"))?
@@ -537,37 +481,28 @@ fn parse_cluster_from_arn(
     Ok(cluster.to_owned())
 }
 
-fn parse_tx_id(raw: &str) -> std::result::Result<RdbTxId, DataApiError> {
-    let digits = raw.strip_prefix("tx-").unwrap_or(raw);
-    let id: u64 = digits
-        .parse()
-        .map_err(|_| DataApiError::bad_request(format!("invalid transactionId '{raw}'")))?;
-    Ok(RdbTxId(id))
-}
-
 fn build_session(
     cluster: String,
     database: Option<String>,
     schema: Option<String>,
     resolved_user: Option<String>,
-    tx_id: Option<RdbTxId>,
-    tracked: Option<&TrackedTx>,
+    tx_token: Option<&StatelessTxToken>,
 ) -> RdbSessionContext {
     let db = database
-        .or_else(|| tracked.map(|t| t.database.clone()))
+        .or_else(|| tx_token.map(|t| t.database.clone()))
         .unwrap_or_else(|| "postgres".to_owned());
     let sch = schema
-        .or_else(|| tracked.map(|t| t.schema.clone()))
+        .or_else(|| tx_token.map(|t| t.schema.clone()))
         .unwrap_or_else(|| "public".to_owned());
     let user = resolved_user
-        .or_else(|| tracked.map(|t| t.user.clone()))
+        .or_else(|| tx_token.map(|t| t.user.clone()))
         .unwrap_or_else(|| "postgres".to_owned());
     RdbSessionContext {
-        cluster: tracked.map_or(cluster, |t| t.cluster.clone()),
+        cluster: tx_token.map_or(cluster, |t| t.cluster.clone()),
         database: db,
         schema: sch.clone(),
         user,
-        tx_id,
+        tx_id: tx_token.map(|t| t.tx_id),
         search_path: vec![sch],
         ..Default::default()
     }

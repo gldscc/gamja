@@ -10,6 +10,26 @@ use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
 
 const RDB_HIST_PREFIX: &[u8] = b"\x83rdb_h/";
 const RDB_TS_PREFIX: &[u8] = b"\x83rdb_t/";
+/// Persisted monotonic MVCC commit sequence key stored inside each shard [`Store`].
+pub const RDB_COMMIT_SEQ_KEY: &[u8] = b"\x83rdb_sys/commit_seq";
+
+/// Read the persisted monotonic MVCC `commit_seq` from `store` (`0` if never written).
+pub fn read_persisted_commit_seq(store: &Store) -> Result<u64> {
+    let snap = store.snapshot()?;
+    read_persisted_commit_seq_snap(&snap)
+}
+
+fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
+    snap.get_with(RDB_COMMIT_SEQ_KEY, |raw| {
+        if raw.len() != 8 {
+            return Err(Error::corruption("corrupt RDB persisted commit_seq length"));
+        }
+        Ok(u64::from_be_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]))
+    })
+    .map(|opt| opt.unwrap_or(0))
+}
 
 /// Create a `0ms` COW branch record in `store` for `CREATE DATABASE <target> TEMPLATE <source>`.
 ///
@@ -161,20 +181,22 @@ pub enum LogicalMutation {
     Delete(Vec<u8>),
 }
 
-/// Atomically commit `mutations` to `store` at `commit_seq` via `Store::commit_kv_ops`.
+/// Atomically commit `mutations`, monotonic `RDB_COMMIT_SEQ_KEY`, and any transactional
+/// `outbox_records` to `store` at `commit_seq` in a single `Store::commit_kv_ops` WAL batch.
 pub fn commit_branch_mutations(
     store: &Arc<Store>,
     branch_name: Option<&str>,
     commit_seq: u64,
     mutations: &[LogicalMutation],
+    outbox_records: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<()> {
-    if mutations.is_empty() {
+    if mutations.is_empty() && outbox_records.is_empty() {
         return Ok(());
     }
     let pre_snap = store.snapshot()?;
     let ts_ms = now_ms();
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        Vec::with_capacity(mutations.len() * 2 + 1);
+        Vec::with_capacity(mutations.len() * 2 + outbox_records.len() + 2);
 
     if let Some(bname) = branch_name {
         let bid = BranchId::parse(bname)?;
@@ -190,7 +212,7 @@ pub fn commit_branch_mutations(
                 }
             }
         }
-    } else {
+    } else if !mutations.is_empty() {
         for m in mutations {
             let key = match m {
                 LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,
@@ -209,6 +231,18 @@ pub fn commit_branch_mutations(
         }
         let ts_key = encode_rdb_ts_key(ts_ms, commit_seq);
         owned_ops.push((ts_key, Some(commit_seq.to_be_bytes().to_vec())));
+    }
+
+    let prev_seq = read_persisted_commit_seq_snap(&pre_snap)?;
+    if commit_seq > prev_seq {
+        owned_ops.push((
+            RDB_COMMIT_SEQ_KEY.to_vec(),
+            Some(commit_seq.to_be_bytes().to_vec()),
+        ));
+    }
+
+    for (outbox_key, outbox_val) in outbox_records {
+        owned_ops.push((outbox_key.clone(), Some(outbox_val.clone())));
     }
 
     let kv_ops: Vec<KvOp<'_>> = owned_ops

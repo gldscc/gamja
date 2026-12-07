@@ -146,7 +146,7 @@ impl RdbEngine {
             }
             if !mutations.is_empty() {
                 let seq = self.tx_manager.current_commit_seq();
-                commit_branch_mutations(&store, db.branch_id.as_deref(), seq, &mutations)
+                commit_branch_mutations(&store, db.branch_id.as_deref(), seq, &mutations, &[])
                     .map_err(RdbError::from_model_error)?;
             }
         }

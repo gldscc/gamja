@@ -7,7 +7,7 @@ use crate::{
     Authority,
     authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
     identity::{Identity, IdentityProvider},
-    sigv4::{SigV4Request, SigV4Verifier},
+    sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
 use contracts::authz::{
     PolicyKind, canonical_role_key, compile_policy, format_assumed_role_user_arn,
@@ -105,6 +105,31 @@ impl Authority {
             now_secs,
         )
         .await
+    }
+
+    /// Verify a query-string presigned SigV4 request (e.g. AWS RDS `rds-db:connect` auth token)
+    /// against `_gamja.auth.sessions` (`ASIA...` STS + `AKIA...` static IAM keys).
+    pub async fn verify_presigned_sigv4_session_detailed(
+        &self,
+        request: SigV4PresignedRequest<'_>,
+        region: &str,
+        allowed_services: &[&str],
+        max_clock_skew_secs: u64,
+        now_secs: u64,
+    ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
+        let _permit = self.enter().map_err(SigV4SessionError::Backend)?;
+        let verifier = SigV4Verifier::new(region, allowed_services, max_clock_skew_secs);
+        let validated = verifier
+            .parse_and_validate_presigned_at(request, now_secs)
+            .map_err(SigV4SessionError::SigV4)?;
+        let access_key = validated.access_key().to_owned();
+        let session = self
+            .load_and_check_sigv4_session(&access_key, validated.session_token(), now_secs)
+            .await?;
+        validated
+            .verify_signature(session.credential.secret_key.expose_secret())
+            .map_err(SigV4SessionError::SigV4)?;
+        Ok((access_key, session))
     }
 
     /// Assume a target IAM role using an already-authenticated [`SigningSession`]
@@ -328,7 +353,22 @@ impl Authority {
         )?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .signing_session_inner(&access_key)
+            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs)
+            .await?;
+        validated
+            .verify_signature(session.credential.secret_key.expose_secret())
+            .map_err(SigV4SessionError::SigV4)?;
+        Ok((access_key, session))
+    }
+
+    async fn load_and_check_sigv4_session(
+        &self,
+        access_key: &str,
+        supplied_token: Option<&str>,
+        now_secs: u64,
+    ) -> std::result::Result<SigningSession, SigV4SessionError> {
+        let session = self
+            .signing_session_inner(access_key)
             .await
             .map_err(SigV4SessionError::Backend)?
             .ok_or(SigV4SessionError::UnknownAccessKey)?;
@@ -344,10 +384,7 @@ impl Authority {
             (None, None) => {}
             _ => return Err(SigV4SessionError::InvalidSecurityToken),
         }
-        validated
-            .verify_signature(session.credential.secret_key.expose_secret())
-            .map_err(SigV4SessionError::SigV4)?;
-        Ok((access_key, session))
+        Ok(session)
     }
 
     async fn verify_sigv4_session_at(

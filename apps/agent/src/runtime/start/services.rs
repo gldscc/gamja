@@ -56,6 +56,7 @@ pub(super) struct DataServices {
     pub(super) housekeeping: Arc<NodeHousekeeping>,
     pub(super) scrub_iops_limit: Arc<AtomicU32>,
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
+    pub(super) rdb_engine: Arc<rdb::RdbEngine>,
 }
 
 pub(super) struct ReplicationAndShield {
@@ -132,7 +133,7 @@ pub(super) fn init_data_services(
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.ensure_port),
     );
-    let rdb_extension =
+    let (rdb_extension, rdb_engine) =
         crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
             microstore_router: Arc::clone(router),
             slab: Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
@@ -178,6 +179,7 @@ pub(super) fn init_data_services(
             housekeeping: housekeeping.housekeeping,
             scrub_iops_limit: housekeeping.scrub_iops_limit,
             telemetry_engine: housekeeping.telemetry_engine,
+            rdb_engine,
         },
         services,
     ))

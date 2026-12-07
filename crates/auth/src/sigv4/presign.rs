@@ -1,18 +1,24 @@
 //! Standard AWS SigV4 (`AWS4-HMAC-SHA256`) query-string URL presigner.
 
 use super::{
-    SIGV4_ALGORITHM, SigV4Credentials, UNSIGNED_PAYLOAD,
-    canonical::{canonical_uri, normalize_header_value},
+    SIGV4_ALGORITHM, SigV4Credentials, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD,
+    canonical::{build_string_to_sign, canonical_uri, normalize_header_value, parse_amz_date},
     crypto::sha256_hex,
     derive_signing_key,
 };
 use contracts::headers::amz;
+use http::HeaderMap;
 use model::{
     Error, Result,
-    crypto::hmac_sha256,
+    crypto::{ct_eq_32, hmac_sha256},
     encoding::{uri_encode, uri_encode_bytes},
+    hex::decode_array_exact,
 };
 use std::{collections::BTreeMap, fmt};
+
+/// SHA-256 hex digest of an empty request payload (`""`).
+pub const EMPTY_BODY_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Maximum AWS SigV4 presigned URL lifetime (`X-Amz-Expires`), 7 days in seconds.
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
@@ -297,4 +303,245 @@ fn join_encoded_query(pairs: &[(String, String)]) -> String {
         out.push_str(v);
     }
     out
+}
+
+/// Borrowed HTTP request inputs for query-string presigned SigV4 verification.
+#[derive(Clone, Copy, Debug)]
+pub struct SigV4PresignedRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a HeaderMap,
+    pub max_expires_secs: u64,
+    pub allowed_payload_hashes: &'a [&'a str],
+}
+
+/// Pre-validated query-string presigned SigV4 request awaiting credential lookup and HMAC verification.
+#[derive(Clone, Debug)]
+pub struct ValidatedPresignedRequest {
+    access_key: String,
+    date: String,
+    region: String,
+    service: String,
+    epoch_secs: u64,
+    expires_secs: u64,
+    session_token: Option<String>,
+    candidate_strings_to_sign: Vec<String>,
+    signature: [u8; 32],
+}
+
+impl ValidatedPresignedRequest {
+    pub fn access_key(&self) -> &str {
+        &self.access_key
+    }
+
+    pub fn date(&self) -> &str {
+        &self.date
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn epoch_secs(&self) -> u64 {
+        self.epoch_secs
+    }
+
+    pub fn expires_secs(&self) -> u64 {
+        self.expires_secs
+    }
+
+    pub fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+
+    /// Derive the SigV4 signing key and verify the presigned query signature in constant time.
+    pub fn verify_signature(&self, secret_key: &str) -> std::result::Result<(), SigV4Error> {
+        let k_signing = derive_signing_key(secret_key, &self.date, &self.region, &self.service);
+        for sts in &self.candidate_strings_to_sign {
+            let calculated = hmac_sha256(&*k_signing, sts.as_bytes());
+            if ct_eq_32(&calculated, &self.signature) {
+                return Ok(());
+            }
+        }
+        Err(SigV4Error::new(
+            SigV4ErrorKind::SignatureMismatch,
+            "The presigned request signature we calculated does not match the signature you provided.",
+        ))
+    }
+}
+
+pub(super) fn parse_and_validate_presigned_at(
+    expected_region: &str,
+    allowed_services: &[String],
+    max_clock_skew_secs: u64,
+    request: SigV4PresignedRequest<'_>,
+    now_secs: u64,
+) -> std::result::Result<ValidatedPresignedRequest, SigV4Error> {
+    let mut algorithm: Option<String> = None;
+    let mut credential: Option<String> = None;
+    let mut amz_date: Option<String> = None;
+    let mut expires: Option<String> = None;
+    let mut signed_headers_raw: Option<String> = None;
+    let mut session_token: Option<String> = None;
+    let mut signature_hex: Option<String> = None;
+    let mut unsigned_query_pairs: Vec<(String, String)> = Vec::new();
+
+    for (k, v) in url::form_urlencoded::parse(request.query.as_bytes()) {
+        let key = k.as_ref();
+        let val = v.as_ref();
+        match key {
+            "X-Amz-Algorithm" => algorithm = Some(val.to_owned()),
+            "X-Amz-Credential" => credential = Some(val.to_owned()),
+            "X-Amz-Date" => amz_date = Some(val.to_owned()),
+            "X-Amz-Expires" => expires = Some(val.to_owned()),
+            "X-Amz-SignedHeaders" => signed_headers_raw = Some(val.to_owned()),
+            "X-Amz-Security-Token" => session_token = Some(val.to_owned()),
+            "X-Amz-Signature" => {
+                signature_hex = Some(val.to_owned());
+                continue;
+            }
+            _ => {}
+        }
+        unsigned_query_pairs.push((uri_encode(key.as_bytes()), uri_encode(val.as_bytes())));
+    }
+
+    if algorithm.as_deref() != Some(SIGV4_ALGORITHM) {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::MalformedAuthorization,
+            "presigned SigV4 X-Amz-Algorithm must be AWS4-HMAC-SHA256",
+        ));
+    }
+    let cred_raw = credential.ok_or_else(|| {
+        SigV4Error::new(
+            SigV4ErrorKind::MissingAuthorization,
+            "missing X-Amz-Credential",
+        )
+    })?;
+    let parts: Vec<&str> = cred_raw.split('/').collect();
+    if parts.len() != 5 || parts[4] != "aws4_request" || parts[0].is_empty() {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::InvalidScope,
+            "invalid presigned SigV4 credential scope",
+        ));
+    }
+    let (access_key, short_date, region, service) = (parts[0], parts[1], parts[2], parts[3]);
+    if region != expected_region || !allowed_services.iter().any(|s| s == service) {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::InvalidScope,
+            "presigned credential scope region or service mismatch",
+        ));
+    }
+    let amz_date = amz_date
+        .ok_or_else(|| SigV4Error::new(SigV4ErrorKind::MissingDate, "missing X-Amz-Date"))?;
+    let epoch_secs = parse_amz_date(&amz_date, short_date)?;
+    let expires_secs: u64 = expires
+        .ok_or_else(|| {
+            SigV4Error::new(
+                SigV4ErrorKind::MalformedAuthorization,
+                "missing X-Amz-Expires",
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            SigV4Error::new(
+                SigV4ErrorKind::MalformedAuthorization,
+                "invalid X-Amz-Expires",
+            )
+        })?;
+    let max_exp = request.max_expires_secs.clamp(1, MAX_PRESIGN_EXPIRES_SECS);
+    if expires_secs == 0 || expires_secs > max_exp {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::InvalidDate,
+            format!("presigned X-Amz-Expires exceeds maximum {max_exp} seconds"),
+        ));
+    }
+    if now_secs > epoch_secs.saturating_add(expires_secs) {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::ClockSkewExceeded,
+            "presigned SigV4 request has expired",
+        ));
+    }
+    if max_clock_skew_secs > 0 && epoch_secs > now_secs.saturating_add(max_clock_skew_secs) {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::ClockSkewExceeded,
+            "presigned SigV4 timestamp is too far in the future",
+        ));
+    }
+
+    let signed_headers_raw = signed_headers_raw.ok_or_else(|| {
+        SigV4Error::new(
+            SigV4ErrorKind::MalformedAuthorization,
+            "missing X-Amz-SignedHeaders",
+        )
+    })?;
+    let signed_headers: Vec<&str> = signed_headers_raw.split(';').collect();
+    if signed_headers.is_empty()
+        || signed_headers.iter().any(|h| h.is_empty())
+        || !signed_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("host"))
+    {
+        return Err(SigV4Error::new(
+            SigV4ErrorKind::MalformedAuthorization,
+            "presigned X-Amz-SignedHeaders must be non-empty and include host",
+        ));
+    }
+
+    let sig_raw = signature_hex.ok_or_else(|| {
+        SigV4Error::new(
+            SigV4ErrorKind::MalformedAuthorization,
+            "missing X-Amz-Signature",
+        )
+    })?;
+    let signature = decode_array_exact::<32>(&sig_raw, "invalid presigned SigV4 hex signature")
+        .map_err(|_| {
+            SigV4Error::new(
+                SigV4ErrorKind::MalformedAuthorization,
+                "invalid presigned SigV4 hex signature",
+            )
+        })?;
+
+    unsigned_query_pairs.sort();
+    let unsigned_query = join_encoded_query(&unsigned_query_pairs);
+    let hashes: &[&str] = if request.allowed_payload_hashes.is_empty() {
+        &[UNSIGNED_PAYLOAD]
+    } else {
+        request.allowed_payload_hashes
+    };
+    let sig_req = SigV4Request {
+        method: request.method,
+        path: request.path,
+        query: &unsigned_query,
+        headers: request.headers,
+        body: &[],
+    };
+    let mut candidate_strings_to_sign = Vec::with_capacity(hashes.len());
+    for &payload_hash in hashes {
+        candidate_strings_to_sign.push(build_string_to_sign(
+            sig_req,
+            &signed_headers,
+            &amz_date,
+            short_date,
+            region,
+            service,
+            payload_hash,
+        )?);
+    }
+
+    Ok(ValidatedPresignedRequest {
+        access_key: access_key.to_owned(),
+        date: short_date.to_owned(),
+        region: region.to_owned(),
+        service: service.to_owned(),
+        epoch_secs,
+        expires_secs,
+        session_token,
+        candidate_strings_to_sign,
+        signature,
+    })
 }

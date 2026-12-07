@@ -1,4 +1,4 @@
-//! PostgreSQL v3 authentication handshake (`SCRAM-SHA-256`, AWS `rds-db:connect`, loopback trust).
+//! PostgreSQL v3 authentication handshake (`SCRAM-SHA-256` and AWS `rds-db:connect`).
 
 use super::{
     codec::{
@@ -38,11 +38,6 @@ pub async fn authenticate_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(role.is_superuser);
     }
 
-    let is_loopback = ctx.peer_ip.is_some_and(|ip| ip.is_loopback());
-    if ctx.iam_verifier.allows_insecure_loopback() && is_loopback {
-        out.auth_ok();
-        return Ok(role.is_superuser);
-    }
     Err(RdbError::new(
         RdbErrorCode::InvalidPassword,
         format!(
