@@ -14,7 +14,7 @@ use super::{
     HybridSearchScratch,
     fusion::{DenseLegHits, FilterConstraint, FilterStage, PayloadFilterState},
 };
-use crate::engine::{TableEngine, hybrid::codec::convert_payload_predicate};
+use crate::engine::{TableEngine, hybrid::codec::validate_payload_predicate};
 use contracts::table::{
     MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
 };
@@ -174,11 +174,11 @@ fn plan_payload_filter(
     schema: &TableSchema,
     predicate: &PayloadPredicate,
 ) -> Result<FilterStage> {
-    let vec_pred = convert_payload_predicate(predicate, schema)?;
+    validate_payload_predicate(predicate, schema)?;
     let p_cache = engine.get_or_open_payload_index(snap, schema)?;
     let planned = {
         let guard = p_cache.state.read();
-        vector::plan_filter(&guard.index, &vec_pred, OptimizerConfig::default())?
+        vector::plan_filter(&guard.index, predicate, OptimizerConfig::default())?
     };
     let selectivity_bps = planned.selectivity_bps.min(10_000) as u16;
     let estimated_candidates = planned.matched_count as u64;

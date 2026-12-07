@@ -7,7 +7,7 @@ use super::{
     rebalance::{LireState, mean_centroid},
 };
 use crate::{
-    Error, KmeansConfig, Result,
+    DistanceMetricExt, Error, KmeansConfig, Result,
     kmeans::train_kmeans,
     spfresh::{DirEntry, PostingListId, VectorRecordId, list::PostingList},
 };

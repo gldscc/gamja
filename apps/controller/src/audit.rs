@@ -3,9 +3,12 @@
 //! Entries are ONLY appended inside atomic quorum-committed KV transactions; there is no
 //! delete, overwrite, or truncate API exposed anywhere on the controller.
 
-use contracts::controller::{
-    AuditEntry, MAX_AUDIT_DETAIL_BYTES, MAX_AUDIT_FIELD_BYTES, MAX_AUDIT_LOG_RING, PeerRole,
-    verify_audit_chain,
+use contracts::{
+    audit::{GENESIS_HASH, HashChain},
+    controller::{
+        AuditEntry, MAX_AUDIT_DETAIL_BYTES, MAX_AUDIT_FIELD_BYTES, MAX_AUDIT_LOG_RING, PeerRole,
+        verify_audit_chain,
+    },
 };
 use kv::{ReadOnlyTable, Table};
 use model::{Error, Result, text::truncate_utf8_in_place};
@@ -50,23 +53,26 @@ pub fn append_audit_entry(
     input: AuditInput,
 ) -> Result<AuditEntry> {
     let input = input.bounded();
-    let seq = head_seq
-        .checked_add(1)
-        .ok_or(Error::ResourceExhausted("audit sequence overflow".into()))?;
-    let mut entry = AuditEntry {
-        seq,
-        timestamp_ms: input.timestamp_ms,
-        actor: input.actor,
-        actor_role: input.actor_role,
-        action: input.action,
-        target: input.target,
-        confirmation_digest: input.confirmation_digest,
-        outcome: input.outcome,
-        detail: input.detail,
-        prev_hash: *head_hash,
-        entry_hash: [0; 32],
-    };
-    entry.entry_hash = entry.compute_hash();
+    let mut chain = HashChain::from_head(*head_seq, *head_hash);
+    let entry = chain.append_with(|seq, prev_hash| {
+        let mut entry = AuditEntry {
+            seq,
+            timestamp_ms: input.timestamp_ms,
+            actor: input.actor,
+            actor_role: input.actor_role,
+            action: input.action,
+            target: input.target,
+            confirmation_digest: input.confirmation_digest,
+            outcome: input.outcome,
+            detail: input.detail,
+            prev_hash,
+            entry_hash: GENESIS_HASH,
+        };
+        entry.entry_hash = entry.compute_hash();
+        let hash = entry.entry_hash;
+        (entry, hash)
+    })?;
+    let seq = chain.seq();
     crate::store::AUDIT_LOG_TABLE.put_into(audit_table, seq.to_be_bytes().as_slice(), &entry)?;
 
     // Maintain bounded ring of MAX_AUDIT_LOG_RING latest entries.
@@ -75,8 +81,8 @@ pub fn append_audit_entry(
         let _ = audit_table.remove(evict_seq.to_be_bytes().as_slice())?;
     }
 
-    *head_seq = seq;
-    *head_hash = entry.entry_hash;
+    *head_seq = chain.seq();
+    *head_hash = chain.head_hash();
     Ok(entry)
 }
 

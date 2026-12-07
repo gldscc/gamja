@@ -16,8 +16,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<PreflightReport> {
     let now_ms = now_ms();
-    let sys_mem = volume::Limits::detect_system_memory();
-    let host_ram = sys_mem.host_memory_bytes.unwrap_or(0);
+    let sys_mem = model::sys_mem::detect();
+    let host_ram = sys_mem.host_available_bytes.unwrap_or(0);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let limits = compute_zero_knob_limits(host_ram, cores, 1, sys_mem.cgroup_limit_bytes);
 

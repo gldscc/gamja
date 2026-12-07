@@ -5,6 +5,7 @@ pub mod codec;
 pub mod error;
 pub mod ports;
 pub mod types;
+pub mod vector_text;
 
 pub use codec::{
     MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, decode_rdb_request, decode_rdb_response,
@@ -17,6 +18,7 @@ pub use types::{
     RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest,
     RdbResponse, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
 };
+pub use vector_text::parse_vector_text;
 
 pub const PATH_RDB_EXECUTE: &str = "/v1/rdb/execute";
 pub const PATH_RDB_BATCH: &str = "/v1/rdb/batch";

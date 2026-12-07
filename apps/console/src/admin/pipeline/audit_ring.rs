@@ -2,14 +2,16 @@
 //! backed by [`model::ring::BoundedRing`].
 
 use crate::shared::now_ms;
-use contracts::controller::{AuditEntry, AuditListReply, PeerRole};
+use contracts::{
+    audit::{GENESIS_HASH, HashChain},
+    controller::{AuditEntry, AuditListReply, PeerRole},
+};
 use model::ring::BoundedRing;
 
 const MAX_DIRECT_AUDIT_RING: usize = 1024;
 
 pub(in crate::admin) struct DirectAuditRing {
-    next_seq: u64,
-    head_hash: [u8; 32],
+    chain: HashChain,
     entries: BoundedRing<AuditEntry>,
 }
 
@@ -22,8 +24,7 @@ impl Default for DirectAuditRing {
 impl DirectAuditRing {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            next_seq: 0,
-            head_hash: [0; 32],
+            chain: HashChain::new(),
             entries: BoundedRing::new(capacity),
         }
     }
@@ -37,9 +38,9 @@ impl DirectAuditRing {
         outcome: String,
         detail: String,
     ) -> AuditEntry {
-        self.next_seq = self.next_seq.saturating_add(1);
+        let next_seq = self.chain.seq().saturating_add(1);
         let mut entry = AuditEntry {
-            seq: self.next_seq,
+            seq: next_seq,
             timestamp_ms: now_ms(),
             actor,
             actor_role: PeerRole::Console,
@@ -48,11 +49,11 @@ impl DirectAuditRing {
             confirmation_digest: Some(confirmation_digest),
             outcome,
             detail,
-            prev_hash: self.head_hash,
-            entry_hash: [0; 32],
+            prev_hash: self.chain.head_hash(),
+            entry_hash: GENESIS_HASH,
         };
         entry.entry_hash = entry.compute_hash();
-        self.head_hash = entry.entry_hash;
+        self.chain.commit(next_seq, entry.entry_hash);
         self.entries.push_back(entry.clone());
         entry
     }
@@ -71,8 +72,8 @@ impl DirectAuditRing {
         }
         AuditListReply {
             entries: matched,
-            head_seq: self.next_seq,
-            head_hash: self.head_hash,
+            head_seq: self.chain.seq(),
+            head_hash: self.chain.head_hash(),
             has_more,
         }
     }

@@ -69,6 +69,7 @@ fn exact_top_k(
     m: vector::DistanceMetric,
     k: usize,
 ) -> BTreeSet<String> {
+    use vector::DistanceMetricExt;
     let mut d: Vec<_> = ds
         .iter()
         .enumerate()
@@ -308,7 +309,7 @@ fn recall_at_10_across_quantizers_and_pk_pruned_rabitq4() -> Result<()> {
             put_v(&e, tid, "pk-other", i as i64, other)?;
         }
         SpfreshMaintainer::new(&e).maintain_once(tid, "vec-idx")?;
-        let vm = crate::engine::codec::to_vector_metric(metric);
+        let vm = metric;
         let mut hits = 0;
         for q in 0..n_q {
             let qv = mixed_unit_vec(&ds[q * 13], &unit_vec(q as u64 + 70_000, dim), 1.0, 0.08);

@@ -19,15 +19,12 @@ use contracts::{
     slab::SlabPort,
     table::{
         HybridQueryReq, HybridQueryResp, Item, MultiVectorQueryReq, MultiVectorQueryResp,
-        TableBranchContext, TableId, TableKey, TableSchema, VectorQueryReq, VectorQueryResp,
+        PayloadPredicate, PayloadValue, TableBranchContext, TableId, TableKey, TableSchema,
+        VectorQueryReq, VectorQueryResp,
     },
 };
 use model::{Error, Result};
 use std::collections::BinaryHeap;
-use vector::{
-    PayloadPredicate as VPayloadPredicate, PayloadQueryValue as VPayloadQueryValue,
-    PayloadValue as VPayloadValue,
-};
 use volume::Snapshot;
 
 /// Maximum number of rows scanned by branch-isolated brute-force dense, hybrid, or
@@ -335,63 +332,88 @@ pub(super) fn cmp_table_key(a: &TableKey, b: &TableKey) -> std::cmp::Ordering {
 }
 
 pub(super) fn matches_payload_pred(
-    attrs: &[(String, VPayloadValue)],
-    pred: &VPayloadPredicate,
+    attrs: &[(String, PayloadValue)],
+    pred: &PayloadPredicate,
 ) -> bool {
     match pred {
-        VPayloadPredicate::Eq { field, value } => attrs
+        PayloadPredicate::Eq { attribute, value } => attrs
             .iter()
-            .find(|(f, _)| f == field)
+            .find(|(f, _)| f == attribute)
             .is_some_and(|(_, v)| payload_eq(v, value)),
-        VPayloadPredicate::In { field, values } => attrs
+        PayloadPredicate::In { attribute, values } => attrs
             .iter()
-            .find(|(f, _)| f == field)
+            .find(|(f, _)| f == attribute)
             .is_some_and(|(_, v)| values.iter().any(|q| payload_eq(v, q))),
-        VPayloadPredicate::Range {
-            field,
+        PayloadPredicate::Range {
+            attribute,
+            min,
+            max,
+        } => matches_range(attrs, attribute, *min, true, *max, true),
+        PayloadPredicate::RangeBounds {
+            attribute,
             min,
             min_inclusive,
             max,
             max_inclusive,
-        } => attrs.iter().find(|(f, _)| f == field).is_some_and(|(_, v)| {
-            let VPayloadValue::Numeric(n) = v else {
-                return false;
-            };
-            let lo_ok = min.is_none_or(|lo| if *min_inclusive { *n >= lo } else { *n > lo });
-            let hi_ok = max.is_none_or(|hi| if *max_inclusive { *n <= hi } else { *n < hi });
-            lo_ok && hi_ok
-        }),
-        VPayloadPredicate::BoolEq { field, value } => attrs
+        } => matches_range(attrs, attribute, *min, *min_inclusive, *max, *max_inclusive),
+        PayloadPredicate::BoolEq { attribute, value } => attrs
             .iter()
-            .find(|(f, _)| f == field)
-            .is_some_and(|(_, v)| matches!(v, VPayloadValue::Bool(b) if b == value)),
-        VPayloadPredicate::TagContainsAny { field, tags } => {
-            attrs.iter().find(|(f, _)| f == field).is_some_and(|(_, v)| {
-                matches!(v, VPayloadValue::TagSet(doc_tags) if doc_tags.iter().any(|t| tags.contains(t)))
-            })
-        }
-        VPayloadPredicate::TagContainsAll { field, tags } => {
-            attrs.iter().find(|(f, _)| f == field).is_some_and(|(_, v)| {
-                matches!(v, VPayloadValue::TagSet(doc_tags) if tags.iter().all(|t| doc_tags.contains(t)))
-            })
-        }
-        VPayloadPredicate::And(children) => {
+            .find(|(f, _)| f == attribute)
+            .is_some_and(|(_, v)| matches!(v, PayloadValue::Bool(b) if b == value)),
+        PayloadPredicate::TagContainsAny { attribute, tags } => attrs
+            .iter()
+            .find(|(f, _)| f == attribute)
+            .is_some_and(|(_, v)| {
+                matches!(v, PayloadValue::TagSet(doc_tags) if doc_tags.iter().any(|t| tags.contains(t)))
+            }),
+        PayloadPredicate::TagContainsAll { attribute, tags } => attrs
+            .iter()
+            .find(|(f, _)| f == attribute)
+            .is_some_and(|(_, v)| {
+                matches!(v, PayloadValue::TagSet(doc_tags) if tags.iter().all(|t| doc_tags.contains(t)))
+            }),
+        PayloadPredicate::And(children) => {
             children.iter().all(|c| matches_payload_pred(attrs, c))
         }
-        VPayloadPredicate::Or(children) => {
+        PayloadPredicate::Or(children) => {
             children.iter().any(|c| matches_payload_pred(attrs, c))
         }
     }
 }
 
-fn payload_eq(val: &VPayloadValue, q: &VPayloadQueryValue) -> bool {
+fn matches_range(
+    attrs: &[(String, PayloadValue)],
+    attribute: &str,
+    min: Option<f64>,
+    min_inclusive: bool,
+    max: Option<f64>,
+    max_inclusive: bool,
+) -> bool {
+    attrs
+        .iter()
+        .find(|(f, _)| f == attribute)
+        .is_some_and(|(_, v)| {
+            let Some(n) = v.as_f64() else {
+                return false;
+            };
+            let lo_ok = min.is_none_or(|lo| if min_inclusive { n >= lo } else { n > lo });
+            let hi_ok = max.is_none_or(|hi| if max_inclusive { n <= hi } else { n < hi });
+            lo_ok && hi_ok
+        })
+}
+
+fn payload_eq(val: &PayloadValue, q: &PayloadValue) -> bool {
     match (val, q) {
-        (VPayloadValue::Keyword(a), VPayloadQueryValue::Keyword(b)) => a == b,
-        (VPayloadValue::Numeric(a), VPayloadQueryValue::Numeric(b)) => {
-            (a - b).abs() <= f64::EPSILON
-        }
-        (VPayloadValue::Bool(a), VPayloadQueryValue::Bool(b)) => a == b,
-        (VPayloadValue::TagSet(tags), VPayloadQueryValue::Keyword(b)) => tags.contains(b),
+        (PayloadValue::Keyword(a), PayloadValue::Keyword(b)) => a == b,
+        (
+            a @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
+            b @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
+        ) => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= f64::EPSILON,
+            _ => false,
+        },
+        (PayloadValue::Bool(a), PayloadValue::Bool(b)) => a == b,
+        (PayloadValue::TagSet(tags), PayloadValue::Keyword(b)) => tags.contains(b),
         _ => false,
     }
 }

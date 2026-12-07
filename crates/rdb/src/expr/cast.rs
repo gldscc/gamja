@@ -2,6 +2,7 @@
 //! value ordering, and `LIKE`/`ILIKE` pattern matching.
 
 use super::jsonb::validate_jsonb;
+pub use contracts::rdb::parse_vector_text;
 use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
 use std::cmp::Ordering;
 
@@ -147,36 +148,6 @@ pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
         RdbValue::Array(elems) => elems.iter().map(|e| to_f64(e).map(|f| f as f32)).collect(),
         _ => Err(RdbError::datatype_mismatch("expected vector value")),
     }
-}
-
-pub fn parse_vector_text(raw: &str) -> RdbResult<Vec<f32>> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| {
-            RdbError::invalid_text_rep(format!(
-                "vector must start with '[' and end with ']': {raw}"
-            ))
-        })?;
-    if inner.trim().is_empty() {
-        return Err(RdbError::invalid_text_rep(
-            "vector must have at least 1 dimension",
-        ));
-    }
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let f = part.trim().parse::<f32>().map_err(|_| {
-            RdbError::invalid_text_rep(format!("invalid vector component '{part}'"))
-        })?;
-        if !f.is_finite() {
-            return Err(RdbError::invalid_text_rep(
-                "vector components must be finite",
-            ));
-        }
-        out.push(f);
-    }
-    Ok(out)
 }
 
 pub fn parse_uuid(raw: &str) -> RdbResult<[u8; 16]> {

@@ -40,7 +40,7 @@ impl SnapshotSchedule {
 }
 
 /// Information Lifecycle Management transition or expiration action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum IlmAction {
     TransitionCold { after_days: u32 },

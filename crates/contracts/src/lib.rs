@@ -12,6 +12,7 @@ use std::{
 pub mod admission;
 #[cfg(feature = "control")]
 pub mod agent;
+pub mod audit;
 pub mod authz;
 #[cfg(feature = "table")]
 pub mod auto_rag;
@@ -316,9 +317,7 @@ pub trait NamespacePort: MetadataPort {
         let metadata = self.object_metadata(dataset, object.receipt.operation_id)?;
         Ok((object, metadata))
     }
-    fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
-        None
-    }
+    fn publication_metadata(&self) -> &dyn NamespacePublication;
 
     fn commit_object(
         &self,
@@ -366,9 +365,7 @@ pub trait DecisionOutbox {
 /// [`OperationId`] returns [`model::Error::Conflict`], and `COMMITTED` decisions are irreversible.
 #[cfg(feature = "object")]
 pub trait MetadataPort {
-    fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
-        None
-    }
+    fn decision_outbox(&self) -> &dyn DecisionOutbox;
 
     /// Persist PENDING; the same operation ID with a different request must conflict.
     fn begin_upload(&self, request: &UploadRequest) -> Result<()>;
@@ -383,12 +380,6 @@ pub trait MetadataPort {
     -> Result<OperationDecision>;
     fn decision(&self, dataset: DatasetId, operation: OperationId) -> Result<OperationDecision>;
     fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject>;
-    /// Strictly ordered by (dataset, operation), exclusive cursor, at most 128 entries.
-    fn scan_decisions(
-        &self,
-        after: Option<OperationCursor>,
-        limit: usize,
-    ) -> Result<Vec<OperationDecision>>;
 }
 
 /// Content-addressed streaming blob store contract backing prepared object payloads.

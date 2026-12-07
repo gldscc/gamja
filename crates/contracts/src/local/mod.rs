@@ -7,7 +7,7 @@ use std::{
 };
 
 impl<T: MetadataPort + ?Sized> MetadataPort for Arc<T> {
-    fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
+    fn decision_outbox(&self) -> &dyn DecisionOutbox {
         (**self).decision_outbox()
     }
 
@@ -26,19 +26,12 @@ impl<T: MetadataPort + ?Sized> MetadataPort for Arc<T> {
     fn head(&self, d: DatasetId, k: &str) -> Result<CommittedObject> {
         (**self).head(d, k)
     }
-    fn scan_decisions(
-        &self,
-        a: Option<OperationCursor>,
-        n: usize,
-    ) -> Result<Vec<OperationDecision>> {
-        (**self).scan_decisions(a, n)
-    }
 }
 impl<T: NamespacePort + ?Sized> NamespacePort for Arc<T> {
     fn describe_object(&self, d: DatasetId, k: &str) -> Result<(CommittedObject, Vec<u8>)> {
         (**self).describe_object(d, k)
     }
-    fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
+    fn publication_metadata(&self) -> &dyn NamespacePublication {
         (**self).publication_metadata()
     }
 

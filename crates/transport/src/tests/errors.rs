@@ -1,51 +1,77 @@
 use super::*;
-use model::Error;
+use model::{
+    ChunkId, CommittedObject, Error, ObjectInfo, ObjectPage, OperationId, PreparedReceipt,
+};
 
-struct Failing(bool);
-impl BlobPort for Failing {
-    fn prepare(
-        &self,
-        ds: DatasetId,
-        op: OperationId,
-        input: &mut dyn Read,
-    ) -> Result<PreparedReceipt> {
-        if self.0 {
-            let _ = std::io::copy(input, &mut std::io::sink())?;
-            return Ok(PreparedReceipt {
-                dataset_id: ds,
-                operation_id: op,
-                content_hash: ChunkId([0; 32]),
-                logical_bytes: 0,
-            });
+struct Failing;
+
+fn late_object() -> Result<ObjectInfo> {
+    let digest = ChunkId::from_bytes(b"data");
+    ObjectInfo::from_blob(
+        CommittedObject {
+            dataset_id: DatasetId(7),
+            key: "late".into(),
+            generation: 1,
+            receipt: PreparedReceipt {
+                dataset_id: DatasetId(7),
+                operation_id: OperationId(1),
+                content_hash: digest,
+                logical_bytes: 4,
+            },
+        },
+        vec![],
+    )
+}
+
+impl ObjectService for Failing {
+    fn head_object(&self, _: DatasetId, key: &str) -> Result<ObjectInfo> {
+        if key == "late" {
+            return late_object();
         }
-        Err(match op.0 {
-            1 => Error::InvalidArgument("invalid".into()),
-            2 => Error::NotFound,
-            3 => Error::Conflict("conflict".into()),
-            4 => Error::Corruption("bad data".into()),
-            5 => Error::ResourceExhausted("busy".into()),
-            6 => Error::OutcomeUnknown("unknown".into()),
-            7 => Error::Io(std::io::Error::other("/secret/internal/path")),
-            8 => Error::backend_message("private backend details"),
+        Err(match key {
+            "1" => Error::InvalidArgument("invalid".into()),
+            "2" => Error::NotFound,
+            "3" => Error::Conflict("conflict".into()),
+            "4" => Error::Corruption("bad data".into()),
+            "5" => Error::ResourceExhausted("busy".into()),
+            "6" => Error::OutcomeUnknown("unknown".into()),
+            "7" => Error::Io(std::io::Error::other("/secret/internal/path")),
+            "8" => Error::backend_message("private backend details"),
             _ => Error::Unauthorized,
         })
     }
-    fn read_range(&self, _: &PreparedReceipt, _: u64, _: u64, out: &mut dyn Write) -> Result<()> {
+    fn put_object(
+        &self,
+        _: DatasetId,
+        _: &str,
+        _: &mut dyn Read,
+        _: ObjectCondition,
+        _: &[u8],
+    ) -> Result<ObjectInfo> {
+        Err(Error::Unauthorized)
+    }
+    fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, out: &mut dyn Write) -> Result<()> {
         out.write_all(b"data")?;
         Err(Error::Corruption("failure after partial output".into()))
     }
-    fn apply_decision(&self, _: &OperationDecision) -> Result<()> {
+    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+        Err(Error::Unauthorized)
+    }
+    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+        Err(Error::Unauthorized)
+    }
+    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
         Err(Error::Unauthorized)
     }
 }
 
 #[test]
-fn domain_errors_late_read_failures_and_bad_receipts_fail_closed() -> Result<()> {
-    let srv = start_blob(config(), Arc::new(Failing(false)))?;
-    let cli = BlobClient::new(srv.address(), TOKEN)?;
+fn domain_errors_and_late_read_failures_fail_closed() -> Result<()> {
+    let srv = start_objects(config(), Arc::new(Failing), 1)?;
+    let cli = ObjectClient::with_config(ClientConfig::new(srv.address(), TOKEN), 1)?;
     for kind in 1..=9u128 {
         let err = cli
-            .prepare(DatasetId(7), OperationId(kind), &mut std::io::empty())
+            .head_object(DatasetId(7), &kind.to_string())
             .unwrap_err();
         let got = match &err {
             Error::InvalidArgument(_) => 1,
@@ -63,28 +89,12 @@ fn domain_errors_late_read_failures_and_bad_receipts_fail_closed() -> Result<()>
             !err.to_string().contains("/secret") && !err.to_string().contains("private backend")
         );
     }
-    let r = PreparedReceipt {
-        dataset_id: DatasetId(7),
-        operation_id: OperationId(1),
-        content_hash: ChunkId::from_bytes(b"data"),
-        logical_bytes: 4,
-    };
+    let obj = late_object()?;
     let mut bytes = Vec::new();
     assert!(matches!(
-        cli.read_range(&r, 0, 4, &mut bytes),
+        cli.get_range(&obj, 0, 4, &mut bytes),
         Err(Error::Corruption(_))
     ));
     assert_eq!(bytes, b"data");
-    srv.shutdown()?;
-
-    let wrong = start_blob(config(), Arc::new(Failing(true)))?;
-    assert!(matches!(
-        BlobClient::new(wrong.address(), TOKEN)?.prepare(
-            DatasetId(7),
-            OperationId(1),
-            &mut std::io::empty()
-        ),
-        Err(Error::Corruption(_))
-    ));
-    wrong.shutdown()
+    srv.shutdown()
 }

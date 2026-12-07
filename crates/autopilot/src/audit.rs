@@ -1,12 +1,12 @@
 //! Tamper-evident append-only BLAKE3 hash chain for Autopilot decisions & executions.
 
 use crate::{config::LlmProvider, policy::ActionTier};
+use contracts::audit::{AuditHashBuilder, GENESIS_HASH_HEX, is_valid_blake3_hex};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Canonical zero genesis `prev_hash` (64 hex zeros).
-pub const GENESIS_PREV_HASH: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+pub const GENESIS_PREV_HASH: &str = GENESIS_HASH_HEX;
 
 /// Default maximum number of [`AuditEntry`] records retained in memory by [`AuditLog`].
 pub const MAX_IN_MEMORY_AUDIT_ENTRIES: usize = 10_000;
@@ -319,31 +319,17 @@ impl AuditLog {
     }
 }
 
-fn is_valid_blake3_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn compute_entry_hash(entry: &AuditEntry) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(HASH_DOMAIN);
-    hasher.update(&entry.seq.to_le_bytes());
-    hasher.update(&entry.timestamp_ms.to_le_bytes());
-    hash_len_prefixed(&mut hasher, entry.actor.as_bytes());
-    hash_len_prefixed(&mut hasher, entry.tier.as_str().as_bytes());
-    hash_len_prefixed(&mut hasher, entry.action.as_bytes());
-    hash_len_prefixed(&mut hasher, entry.status.as_bytes());
-    if let Some(detail_text) = entry.detail.as_deref() {
-        hasher.update(&[1u8]);
-        hash_len_prefixed(&mut hasher, detail_text.as_bytes());
-    }
-    hash_len_prefixed(&mut hasher, entry.prev_hash.as_bytes());
-    model::hex::encode(hasher.finalize().as_bytes())
-}
-
-fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    let len = bytes.len() as u64;
-    hasher.update(&len.to_le_bytes());
-    hasher.update(bytes);
+    let mut h = AuditHashBuilder::new(HASH_DOMAIN);
+    h.push_u64_le(entry.seq)
+        .push_u64_le(entry.timestamp_ms)
+        .push_bytes_u64_le(entry.actor.as_bytes())
+        .push_bytes_u64_le(entry.tier.as_str().as_bytes())
+        .push_bytes_u64_le(entry.action.as_bytes())
+        .push_bytes_u64_le(entry.status.as_bytes())
+        .push_opt_str_u64_le(entry.detail.as_deref())
+        .push_bytes_u64_le(entry.prev_hash.as_bytes());
+    h.finalize_hex()
 }
 
 #[cfg(test)]

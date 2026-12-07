@@ -330,7 +330,7 @@ pub fn populate_dense_table(
                 i as u32,
                 &[
                     ("tier", VecPayloadVal::Keyword(tier.into())),
-                    ("score", VecPayloadVal::Numeric(i as f64)),
+                    ("score", VecPayloadVal::Float(i as f64)),
                 ],
             )?;
         }

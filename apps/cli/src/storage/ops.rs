@@ -32,12 +32,8 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
                 "replace-device/remove-device over GAMJA_AGENT requires GAMJA_TLS_DIR or GAMJA_PKI_DIR mTLS certificates".into(),
             ))?;
         let (ca, cert, key) = read_tls_dir(Path::new(&dir))?;
-        let client = transport::AgentClient::with_tls(
-            transport::ClientConfig::mtls(addr),
-            &ca,
-            &cert,
-            &key,
-        )?;
+        let pool = transport::DirectPeerPool::new_mtls(&ca, &cert, &key)?;
+        let client = pool.agent_client(addr, transport::ClientConfig::mtls(addr).timeout)?;
         let outcome = client.device_op(request)?;
         println!("{}", to_pretty_json(&outcome)?);
         return Ok(());

@@ -7,9 +7,10 @@ use crate::{
         DeviceOpRequest, MAX_AGENT_REASON_BYTES, NodeStateRequest, OnlineGcRequest,
         PromoteTermRequest, SealSegmentRequest, StepDownRequest,
     },
+    audit::{AuditChainLink, AuditHashBuilder, verify_hash_chain},
     replication::{ReplicaGroupId, ReplicaId, valid_domain_id},
 };
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// Minimum allowed scrub IOPS limit for controller admin ops.
@@ -45,47 +46,37 @@ pub struct AuditEntry {
 impl AuditEntry {
     /// Compute the deterministic BLAKE3 chain hash for this entry.
     pub fn compute_hash(&self) -> [u8; 32] {
-        fn push_str(buf: &mut Vec<u8>, s: &str) {
-            buf.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX).to_be_bytes());
-            buf.extend_from_slice(s.as_bytes());
-        }
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"gamja-audit-v1");
-        buf.extend_from_slice(&self.seq.to_be_bytes());
-        buf.extend_from_slice(&self.timestamp_ms.to_be_bytes());
-        push_str(&mut buf, &self.actor);
-        push_str(&mut buf, self.actor_role.as_str());
-        push_str(&mut buf, &self.action);
-        push_str(&mut buf, &self.target);
-        match &self.confirmation_digest {
-            Some(digest) => {
-                buf.push(1);
-                push_str(&mut buf, digest);
-            }
-            None => buf.push(0),
-        }
-        push_str(&mut buf, &self.outcome);
-        push_str(&mut buf, &self.detail);
-        buf.extend_from_slice(&self.prev_hash);
-        ChunkId::from_bytes(&buf).0
+        let mut h = AuditHashBuilder::new(b"gamja-audit-v1");
+        h.push_u64_be(self.seq)
+            .push_u64_be(self.timestamp_ms)
+            .push_str_u32_be(&self.actor)
+            .push_str_u32_be(self.actor_role.as_str())
+            .push_str_u32_be(&self.action)
+            .push_str_u32_be(&self.target)
+            .push_opt_str_u32_be(self.confirmation_digest.as_deref())
+            .push_str_u32_be(&self.outcome)
+            .push_str_u32_be(&self.detail)
+            .push_bytes(&self.prev_hash);
+        h.finalize()
     }
 
     pub fn verify_self(&self) -> Result<()> {
-        if self.seq == 0 {
-            return Err(Error::Corruption(
-                "audit entry sequence must be >= 1".into(),
-            ));
-        }
-        if self.compute_hash() != self.entry_hash {
-            return Err(Error::Corruption(
-                format!(
-                    "audit entry {} failed BLAKE3 hash integrity check",
-                    self.seq
-                )
-                .into(),
-            ));
-        }
-        Ok(())
+        AuditChainLink::verify_self(self)
+    }
+}
+
+impl AuditChainLink for AuditEntry {
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+    fn prev_hash(&self) -> [u8; 32] {
+        self.prev_hash
+    }
+    fn entry_hash(&self) -> [u8; 32] {
+        self.entry_hash
+    }
+    fn compute_hash(&self) -> [u8; 32] {
+        Self::compute_hash(self)
     }
 }
 
@@ -94,32 +85,7 @@ pub fn verify_audit_chain(
     entries: &[AuditEntry],
     expected_prev_hash: Option<[u8; 32]>,
 ) -> Result<()> {
-    let mut prev_seq: Option<u64> = None;
-    let mut prev_hash = expected_prev_hash;
-    for entry in entries {
-        entry.verify_self()?;
-        if let Some(expected_seq) = prev_seq.and_then(|s| s.checked_add(1))
-            && entry.seq != expected_seq
-        {
-            return Err(Error::Corruption(
-                format!(
-                    "audit log sequence gap: expected {expected_seq}, got {}",
-                    entry.seq
-                )
-                .into(),
-            ));
-        }
-        if let Some(expected) = prev_hash
-            && entry.prev_hash != expected
-        {
-            return Err(Error::Corruption(
-                format!("audit log hash-chain broken at seq {}", entry.seq).into(),
-            ));
-        }
-        prev_seq = Some(entry.seq);
-        prev_hash = Some(entry.entry_hash);
-    }
-    Ok(())
+    verify_hash_chain(entries, expected_prev_hash)
 }
 
 /// Request for paginated read-only audit log inspection (`POST /v1/ctrl/audit`).

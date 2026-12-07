@@ -23,8 +23,7 @@ struct Fixture {
     commit_unresolved: bool,
     commit_error: Option<fn() -> Error>,
     notification_failures: usize,
-    scan: Option<Vec<OperationDecision>>,
-    outbox_enabled: bool,
+    outbox_override: Option<Vec<OperationDecision>>,
     queued: Option<OperationDecision>,
     acknowledgement_failures: usize,
     publication: Option<ObjectInfo>,
@@ -36,8 +35,8 @@ struct Metadata(Shared);
 struct Blob(Shared);
 
 impl MetadataPort for Metadata {
-    fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
-        self.0.lock().unwrap().outbox_enabled.then_some(self)
+    fn decision_outbox(&self) -> &dyn DecisionOutbox {
+        self
     }
     fn begin_upload(&self, req: &UploadRequest) -> Result<()> {
         let mut s = self.0.lock().unwrap();
@@ -71,9 +70,7 @@ impl MetadataPort for Metadata {
             receipt: receipt.clone(),
         };
         s.decision = Some(OperationDecision::Committed(obj.clone()));
-        if s.outbox_enabled {
-            s.queued = s.decision.clone();
-        }
+        s.queued = s.decision.clone();
         if s.commit_reply_lost {
             return Err(Error::OutcomeUnknown("commit reply lost".into()));
         }
@@ -85,9 +82,7 @@ impl MetadataPort for Metadata {
         if let Some(OperationDecision::Pending(req)) = &s.decision {
             s.decision = Some(OperationDecision::Aborted(req.clone()));
         }
-        if s.outbox_enabled {
-            s.queued = s.decision.clone();
-        }
+        s.queued = s.decision.clone();
         s.decision.clone().ok_or(Error::NotFound)
     }
     fn decision(&self, _: DatasetId, _: OperationId) -> Result<OperationDecision> {
@@ -103,23 +98,6 @@ impl MetadataPort for Metadata {
             _ => Err(Error::NotFound),
         }
     }
-    fn scan_decisions(
-        &self,
-        after: Option<OperationCursor>,
-        limit: usize,
-    ) -> Result<Vec<OperationDecision>> {
-        let mut s = self.0.lock().unwrap();
-        s.events.push("scan");
-        let vals = s
-            .scan
-            .clone()
-            .unwrap_or_else(|| s.decision.iter().cloned().collect());
-        Ok(vals
-            .into_iter()
-            .filter(|d| after.is_none_or(|a| decision_cursor(d).unwrap() > a))
-            .take(limit)
-            .collect())
-    }
 }
 
 impl DecisionOutbox for Metadata {
@@ -130,11 +108,14 @@ impl DecisionOutbox for Metadata {
     ) -> Result<Vec<OperationDecision>> {
         let mut s = self.0.lock().unwrap();
         s.events.push("outbox_scan");
-        Ok(s.queued
-            .iter()
+        let vals = s
+            .outbox_override
+            .clone()
+            .unwrap_or_else(|| s.queued.iter().cloned().collect());
+        Ok(vals
+            .into_iter()
             .filter(|d| after.is_none_or(|a| decision_cursor(d).unwrap() > a))
             .take(limit)
-            .cloned()
             .collect())
     }
     fn acknowledge(&self, decision: &OperationDecision) -> Result<()> {
@@ -191,8 +172,8 @@ impl NamespacePublication for Metadata {
 }
 
 impl NamespacePort for Metadata {
-    fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
-        Some(self)
+    fn publication_metadata(&self) -> &dyn NamespacePublication {
+        self
     }
     fn commit_object(
         &self,
@@ -310,7 +291,7 @@ fn upload_durable_order_retry_prepare_abort_and_lost_commit_reply() {
     assert!(matches!(first.finalization, Finalization::Applied));
     assert_eq!(
         s.lock().unwrap().events,
-        ["begin", "prepare", "commit", "finalize"]
+        ["begin", "prepare", "commit", "finalize", "ack"]
     );
     assert!(st.upload(&req(1), &mut &b"different"[..]).is_err());
     assert!(matches!(
@@ -337,13 +318,12 @@ fn upload_durable_order_retry_prepare_abort_and_lost_commit_reply() {
     s.lock().unwrap().prepare_failure = true;
     assert!(st.upload(&req(1), &mut &b"payload"[..]).is_err());
     assert_eq!(s.lock().unwrap().events, ["begin", "prepare"]);
-    let b = st.reconcile(None, 1).unwrap();
-    assert_eq!((b.pending, b.applied), (1, 0));
+    assert_eq!(st.reconcile_outbox(1).unwrap().applied, 0);
     assert!(matches!(
         st.abort(DatasetId(3), OperationId(1)).unwrap().decision,
         OperationDecision::Aborted(_)
     ));
-    assert_eq!(s.lock().unwrap().events.last(), Some(&"reclaim"));
+    assert!(s.lock().unwrap().events.contains(&"reclaim"));
 
     // Lost commit reply resolves from durable decision.
     let (st, s) = setup();
@@ -358,7 +338,7 @@ fn upload_durable_order_retry_prepare_abort_and_lost_commit_reply() {
     );
     assert_eq!(
         s.lock().unwrap().events,
-        ["begin", "prepare", "commit", "decision", "finalize"]
+        ["begin", "prepare", "commit", "decision", "finalize", "ack"]
     );
 
     // Unresolved commit never aborts or reclaims prepared data.
@@ -374,7 +354,7 @@ fn upload_durable_order_retry_prepare_abort_and_lost_commit_reply() {
 }
 
 #[test]
-fn reconcile_and_outbox_replay_deferred_finalization_with_bounds() {
+fn outbox_replays_deferred_finalization_with_bounds_and_order_checks() {
     let (st, s) = setup();
     s.lock().unwrap().notification_failures = 1;
     assert!(matches!(
@@ -384,43 +364,37 @@ fn reconcile_and_outbox_replay_deferred_finalization_with_bounds() {
         Finalization::Deferred(_)
     ));
     s.lock().unwrap().notification_failures = 1;
-    assert!(st.reconcile(None, 1).is_err());
-    assert_eq!(st.reconcile(None, 1).unwrap().applied, 1);
+    assert!(st.reconcile_outbox(1).is_err());
+    assert_eq!(st.reconcile_outbox(1).unwrap().applied, 1);
     assert!(matches!(
         st.abort(DatasetId(3), OperationId(1)).unwrap().decision,
         OperationDecision::Committed(_)
     ));
 
-    // Bounded reconciliation preserves pending operations and rejects unordered cursors.
+    // Bounded outbox rejects invalid limits, pending entries, and unordered cursors.
     let (st, s) = setup();
-    s.lock().unwrap().scan = Some(vec![
-        OperationDecision::Pending(req(1)),
-        OperationDecision::Aborted(req(2)),
-        OperationDecision::Pending(req(3)),
-    ]);
-    assert!(st.reconcile(None, 0).is_err() && st.reconcile(None, MAX_DECISION_BATCH + 1).is_err());
-    let b1 = st.reconcile(None, 2).unwrap();
-    assert_eq!((b1.scanned, b1.applied, b1.pending), (2, 1, 1));
-    let b2 = st.reconcile(b1.next_cursor, 2).unwrap();
-    assert_eq!((b2.scanned, b2.applied, b2.pending), (1, 0, 1));
+    assert!(
+        st.reconcile_outbox(0).is_err() && st.reconcile_outbox(MAX_DECISION_BATCH + 1).is_err()
+    );
+    s.lock().unwrap().outbox_override = Some(vec![OperationDecision::Pending(req(1))]);
+    assert!(matches!(st.reconcile_outbox(2), Err(Error::Corruption(_))));
     assert!(
         !s.lock()
             .unwrap()
             .events
             .contains(&"bad-pending-notification")
     );
-    s.lock().unwrap().scan = Some(vec![
-        OperationDecision::Pending(req(2)),
-        OperationDecision::Pending(req(1)),
+    s.lock().unwrap().outbox_override = Some(vec![
+        OperationDecision::Aborted(req(2)),
+        OperationDecision::Aborted(req(1)),
     ]);
-    assert!(matches!(st.reconcile(None, 2), Err(Error::Corruption(_))));
+    assert!(matches!(st.reconcile_outbox(2), Err(Error::Corruption(_))));
 
     // Outbox retains failed delivery & ack failure without scanning history.
     for ack_fail in [false, true] {
         let (st, s) = setup();
         {
             let mut g = s.lock().unwrap();
-            g.outbox_enabled = true;
             g.notification_failures = usize::from(!ack_fail);
             g.acknowledgement_failures = usize::from(ack_fail);
         }
@@ -433,7 +407,7 @@ fn reconcile_and_outbox_replay_deferred_finalization_with_bounds() {
         ));
         assert_eq!(st.reconcile_outbox(128).unwrap().applied, 1);
         let g = s.lock().unwrap();
-        assert!(g.queued.is_none() && !g.events.contains(&"scan"));
+        assert!(g.queued.is_none());
     }
 }
 
@@ -497,7 +471,8 @@ fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay
             "prepare",
             "commit_hook",
             "commit",
-            "finalize"
+            "finalize",
+            "ack"
         ]
     );
 

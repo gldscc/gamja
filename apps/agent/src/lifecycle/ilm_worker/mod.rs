@@ -12,14 +12,11 @@ mod execute;
 
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
-use contracts::{
-    ObjectService,
-    ops::{IlmAction as WireIlmAction, IlmPolicy, IlmRule as WireIlmRule},
-};
+use contracts::{ObjectService, ops::IlmPolicy};
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, ObjectVersion, Result, time::now_ms};
 use parking_lot::Mutex;
-use pool::{IlmAction, IlmRule, IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
+use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -266,19 +263,6 @@ pub(crate) fn ilm_worker_loop(
                 &[model::log::Field::display("error", &err)],
             );
         }
-    }
-}
-
-pub(super) fn to_pool_rule(rule: &WireIlmRule) -> IlmRule {
-    let action = match rule.action {
-        WireIlmAction::TransitionCold { after_days } => IlmAction::TransitionCold { after_days },
-        WireIlmAction::Expire { after_days } => IlmAction::Expire { after_days },
-    };
-    IlmRule {
-        id: rule.id.clone(),
-        prefix: rule.prefix.clone(),
-        action,
-        enabled: rule.enabled,
     }
 }
 

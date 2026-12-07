@@ -13,6 +13,7 @@ pub mod expr;
 pub mod item;
 pub mod merge;
 mod number;
+pub mod order_key;
 mod partition;
 pub mod platform_client;
 pub mod platform_specs;
@@ -81,6 +82,7 @@ pub use item::{
     MAX_SORT_KEY_BYTES, MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number,
     validate_item, validate_item_with_limit,
 };
+pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
 pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId};
 pub use platform_client::PlatformTableClient;
 pub use ports::{

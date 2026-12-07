@@ -638,12 +638,7 @@ fn multivec_reopen_flat_decode_bit_for_bit_maxsim_equivalence() -> Result<()> {
             .iter()
             .map(|(sk, toks)| {
                 let d_refs: Vec<&[f32]> = toks.iter().map(Vec::as_slice).collect();
-                let score = vector::max_sim_metric_exact(
-                    &q_refs,
-                    &d_refs,
-                    crate::engine::codec::to_vector_metric(metric),
-                )
-                .unwrap();
+                let score = vector::max_sim_metric_exact(&q_refs, &d_refs, metric).unwrap();
                 (*sk, score)
             })
             .collect();

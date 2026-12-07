@@ -6,7 +6,7 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::{decode_row_from_snapshot, to_vector_metric},
+        codec::decode_row_from_snapshot,
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
     expr::CompiledFilter,
@@ -84,7 +84,7 @@ impl TableEngine {
         target_pk: Option<&KeyScalar>,
     ) -> Result<(Vec<(f32, TableKey)>, usize)> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
-        let metric = to_vector_metric(vidx.metric);
+        let metric = vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
 

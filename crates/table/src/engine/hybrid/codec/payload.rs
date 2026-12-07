@@ -1,11 +1,10 @@
 //! Binary document payload codec and attribute extractor.
 
-use contracts::table::{AttributeValue, Item, PayloadFieldType as CType, TableSchema};
+use contracts::table::{AttributeValue, Item, PayloadFieldType, PayloadValue, TableSchema};
 use model::{
     Error, Result,
     binary::{ByteCursor, Magic},
 };
-use vector::PayloadValue as VVal;
 
 const PAYLOAD_DOC_MAGIC: &[u8; 6] = &Magic::TablePayloadDoc.as_6();
 const TAG_KW: u8 = 1;
@@ -32,7 +31,7 @@ fn read_utf8(cur: &mut ByteCursor<'_>, len: usize, msg: &'static str) -> Result<
 }
 
 /// Encodes indexed payload attributes of a single document for `payload_doc/`.
-pub fn encode_payload_doc(attrs: &[(String, VVal)]) -> Result<Vec<u8>> {
+pub fn encode_payload_doc(attrs: &[(String, PayloadValue)]) -> Result<Vec<u8>> {
     let count = u16::try_from(attrs.len())
         .map_err(|_| Error::InvalidArgument("payload attribute count exceeds u16".into()))?;
     let mut out = Vec::with_capacity(64);
@@ -44,19 +43,23 @@ pub fn encode_payload_doc(attrs: &[(String, VVal)]) -> Result<Vec<u8>> {
         out.extend_from_slice(&nlen.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         match val {
-            VVal::Keyword(s) => {
+            PayloadValue::Keyword(s) => {
                 out.push(TAG_KW);
                 write_str_u32(&mut out, s, "payload keyword exceeds u32")?;
             }
-            VVal::Numeric(n) => {
+            PayloadValue::Int(i) => {
+                out.push(TAG_NUM);
+                out.extend_from_slice(&(*i as f64).to_le_bytes());
+            }
+            PayloadValue::Float(n) => {
                 out.push(TAG_NUM);
                 out.extend_from_slice(&n.to_le_bytes());
             }
-            VVal::Bool(b) => {
+            PayloadValue::Bool(b) => {
                 out.push(TAG_BOOL);
                 out.push(u8::from(*b));
             }
-            VVal::TagSet(tags) => {
+            PayloadValue::TagSet(tags) => {
                 out.push(TAG_TAGS);
                 let tc = u32::try_from(tags.len())
                     .map_err(|_| Error::InvalidArgument("payload tag count exceeds u32".into()))?;
@@ -71,7 +74,7 @@ pub fn encode_payload_doc(attrs: &[(String, VVal)]) -> Result<Vec<u8>> {
 }
 
 /// Decodes indexed payload attributes of a single document from `payload_doc/`.
-pub fn decode_payload_doc(bytes: &[u8]) -> Result<Vec<(String, VVal)>> {
+pub fn decode_payload_doc(bytes: &[u8]) -> Result<Vec<(String, PayloadValue)>> {
     if bytes.len() < 8 || &bytes[..6] != PAYLOAD_DOC_MAGIC {
         return Err(Error::corruption("invalid payload_doc header"));
     }
@@ -82,17 +85,19 @@ pub fn decode_payload_doc(bytes: &[u8]) -> Result<Vec<(String, VVal)>> {
         let nlen = cur.read_u16_le()? as usize;
         let name = read_utf8(&mut cur, nlen, "invalid UTF-8 in payload field name")?;
         let val = match cur.read_u8()? {
-            TAG_KW => VVal::Keyword(read_str_u32(&mut cur, "invalid UTF-8 in payload keyword")?),
+            TAG_KW => {
+                PayloadValue::Keyword(read_str_u32(&mut cur, "invalid UTF-8 in payload keyword")?)
+            }
             TAG_NUM => {
                 let n = f64::from_le_bytes(cur.read_bytes::<8>()?);
                 if !n.is_finite() {
                     return Err(Error::corruption("non-finite numeric value in payload_doc"));
                 }
-                VVal::Numeric(n)
+                PayloadValue::Float(n)
             }
             TAG_BOOL => match cur.read_u8()? {
-                0 => VVal::Bool(false),
-                1 => VVal::Bool(true),
+                0 => PayloadValue::Bool(false),
+                1 => PayloadValue::Bool(true),
                 _ => return Err(Error::corruption("invalid bool tag in payload_doc")),
             },
             TAG_TAGS => {
@@ -101,7 +106,7 @@ pub fn decode_payload_doc(bytes: &[u8]) -> Result<Vec<(String, VVal)>> {
                 for _ in 0..tc {
                     tags.push(read_str_u32(&mut cur, "invalid UTF-8 in payload tag")?);
                 }
-                VVal::TagSet(tags)
+                PayloadValue::TagSet(tags)
             }
             _ => return Err(Error::corruption("unknown payload value tag")),
         };
@@ -112,15 +117,18 @@ pub fn decode_payload_doc(bytes: &[u8]) -> Result<Vec<(String, VVal)>> {
 }
 
 /// Extracts typed payload attributes declared in `schema.payload_indexes` from `item`.
-pub fn extract_payload_attrs(item: &Item, schema: &TableSchema) -> Result<Vec<(String, VVal)>> {
+pub fn extract_payload_attrs(
+    item: &Item,
+    schema: &TableSchema,
+) -> Result<Vec<(String, PayloadValue)>> {
     let mut out = Vec::new();
     for spec in &schema.payload_indexes {
         let Some(raw) = item.get(&spec.attribute) else {
             continue;
         };
         let val = match (spec.field_type, raw) {
-            (CType::Keyword, AttributeValue::S(s)) => VVal::Keyword(s.clone()),
-            (CType::Numeric, AttributeValue::N(n)) => {
+            (PayloadFieldType::Keyword, AttributeValue::S(s)) => PayloadValue::Keyword(s.clone()),
+            (PayloadFieldType::Numeric, AttributeValue::N(n)) => {
                 let p = n.trim().parse::<f64>().map_err(|_| {
                     Error::InvalidArgument("numeric payload attribute is not a valid f64".into())
                 })?;
@@ -129,11 +137,13 @@ pub fn extract_payload_attrs(item: &Item, schema: &TableSchema) -> Result<Vec<(S
                         "numeric payload attribute must be finite".into(),
                     ));
                 }
-                VVal::Numeric(p)
+                PayloadValue::Float(p)
             }
-            (CType::Bool, AttributeValue::Bool(b)) => VVal::Bool(*b),
-            (CType::TagSet, AttributeValue::Ss(tags)) => VVal::TagSet(tags.clone()),
-            (CType::TagSet, AttributeValue::L(elems)) => {
+            (PayloadFieldType::Bool, AttributeValue::Bool(b)) => PayloadValue::Bool(*b),
+            (PayloadFieldType::TagSet, AttributeValue::Ss(tags)) => {
+                PayloadValue::TagSet(tags.clone())
+            }
+            (PayloadFieldType::TagSet, AttributeValue::L(elems)) => {
                 let tags = elems
                     .iter()
                     .map(|e| match e {
@@ -143,7 +153,7 @@ pub fn extract_payload_attrs(item: &Item, schema: &TableSchema) -> Result<Vec<(S
                         )),
                     })
                     .collect::<Result<Vec<_>>>()?;
-                VVal::TagSet(tags)
+                PayloadValue::TagSet(tags)
             }
             _ => {
                 return Err(Error::InvalidArgument(

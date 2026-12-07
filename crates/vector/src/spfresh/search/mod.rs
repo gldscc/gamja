@@ -8,7 +8,7 @@ mod parallel;
 mod scratch;
 
 use super::{CentroidDirectory, PostingListId};
-use crate::{Error, Result};
+use crate::{DistanceMetricExt, Error, Result};
 
 #[cfg(test)]
 pub(crate) use exec::search_spfresh_with_cascade_serial;

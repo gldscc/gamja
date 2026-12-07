@@ -1,5 +1,7 @@
 use super::*;
-use model::Error;
+use model::{ChunkId, Error};
+
+const EPOCH_HDR: &[(&str, &str)] = &[(contracts::headers::OWNER_EPOCH, "1")];
 
 #[test]
 fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()> {
@@ -42,7 +44,7 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
     ));
 
     // Streaming 3MiB roundtrip + client/server max_stream_bytes limits.
-    let (_dir, be, srv, cli) = blob_server();
+    let (_dir, be, srv, cli) = object_server();
     let len = 3 * 1024 * 1024 + 17;
     struct Gen(usize);
     impl Read for Gen {
@@ -54,8 +56,14 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
             Ok(n)
         }
     }
-    let receipt = cli.prepare(DatasetId(7), OperationId(1), &mut Gen(len))?;
-    assert_eq!(receipt.logical_bytes, len as u64);
+    let obj = cli.put_object(
+        DatasetId(7),
+        "stream-3m",
+        &mut Gen(len),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    assert_eq!(obj.size, len as u64);
     let mut count = 0u64;
     struct Sink<'a>(&'a mut u64);
     impl Write for Sink<'_> {
@@ -68,66 +76,71 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
             Ok(())
         }
     }
-    cli.read_range(&receipt, 0, receipt.logical_bytes, &mut Sink(&mut count))?;
+    cli.get_range(&obj, 0, obj.size, &mut Sink(&mut count))?;
     assert_eq!(count, len as u64);
-    cli.apply_decision(&committed(&receipt))?;
-    assert_eq!(be.stats()?.committed_operations, 1);
 
     let mut scfg = ClientConfig::new(srv.address(), TOKEN);
     scfg.max_stream_bytes = 3;
     assert!(matches!(
-        BlobClient::with_config(scfg)?.prepare(DatasetId(7), OperationId(2), &mut &b"too long"[..]),
+        ObjectClient::with_config(scfg, 1)?.put_object(
+            DatasetId(7),
+            "too-long-client",
+            &mut &b"too long"[..],
+            ObjectCondition::Any,
+            &[]
+        ),
         Err(Error::ResourceExhausted(_))
     ));
     srv.shutdown()?;
     let mut ssrv_cfg = super::config();
     ssrv_cfg.max_stream_bytes = 3;
-    let ssrv = start_blob(ssrv_cfg, be)?;
+    let ssrv = start_objects(ssrv_cfg, be, 1)?;
     assert!(matches!(
-        BlobClient::new(ssrv.address(), TOKEN)?.prepare(
+        ObjectClient::with_config(ClientConfig::new(ssrv.address(), TOKEN), 1)?.put_object(
             DatasetId(7),
-            OperationId(3),
-            &mut &b"too long"[..]
+            "too-long-server",
+            &mut &b"too long"[..],
+            ObjectCondition::Any,
+            &[]
         ),
         Err(Error::ResourceExhausted(_) | Error::OutcomeUnknown(_))
     ));
     ssrv.shutdown()?;
 
-    // Lost reply, truncated upload, and stalled upload never publish and release slots cleanly.
+    // Lost reply, truncated upload, and stalled upload release slots cleanly.
     let (_d2, pool) = mk_pool();
-    let be2 = pool.blob();
+    let be2 = pool.user_objects();
     let mut cfg = config();
     cfg.request_timeout = Duration::from_millis(300);
-    let srv2 = start_blob(cfg, be2.clone())?;
-    let cli2 = BlobClient::new(srv2.address(), TOKEN)?;
-    let mk_prep = |op: u128, tail: &[u8]| -> Result<Vec<u8>> {
-        let mut e = Encoder::request(wire::PREPARE);
+    let srv2 = start_objects(cfg, be2, 1)?;
+    let cli2 = ObjectClient::with_config(ClientConfig::new(srv2.address(), TOKEN), 1)?;
+    let mk_put = |key: &str, tail: &[u8]| -> Result<Vec<u8>> {
+        let mut e = Encoder::request(wire::WRITE_OBJECT);
         e.dataset(DatasetId(7));
-        e.operation(OperationId(op));
+        e.string(key)?;
+        e.condition(ObjectCondition::Any);
+        e.metadata(&[])?;
         let mut b = e.finish()?;
         b.extend_from_slice(tail);
         Ok(b)
     };
     lost_reply(
         srv2.address(),
-        "/v1/blob/prepare",
-        &mk_prep(1, b"same bytes")?,
+        "/v1/objects/write",
+        &mk_put("lost", b"same bytes")?,
+        EPOCH_HDR,
     )?;
-    let r = super::retry_prepare(&cli2, OperationId(1), b"same bytes")?;
+    let obj = super::retry_put(&cli2, "lost", b"same bytes")?;
     let mut out = vec![];
-    cli2.read_range(&r, 0, r.logical_bytes, &mut out)?;
+    cli2.get_range(&obj, 0, obj.size, &mut out)?;
     assert_eq!(out, b"same bytes");
-    assert!(matches!(
-        cli2.prepare(DatasetId(7), OperationId(1), &mut &b"different"[..]),
-        Err(Error::Conflict(_))
-    ));
-    for (op, tail, half_close) in [(71u128, &b"partial"[..], true), (72, &b""[..], false)] {
+    for (key, tail, half_close) in [("k71", &b"partial"[..], true), ("k72", &b""[..], false)] {
         let mut s = send_frame(
             srv2.address(),
-            "/v1/blob/prepare",
-            &mk_prep(op, tail)?,
+            "/v1/objects/write",
+            &mk_put(key, tail)?,
             Some(TOKEN),
-            &[],
+            EPOCH_HDR,
             Some(10000),
             false,
         )?;
@@ -137,13 +150,9 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
         let _ = s.read_to_end(&mut vec![]);
     }
     assert_eq!(
-        super::retry_prepare(&cli2, OperationId(71), b"retry complete")?.content_hash,
-        ChunkId::from_bytes(b"retry complete")
+        super::retry_put(&cli2, "k71", b"retry complete")?.content_hash,
+        Some(ChunkId::from_bytes(b"retry complete"))
     );
-    assert_eq!(
-        super::retry_prepare(&cli2, OperationId(73), b"new request")?.logical_bytes,
-        11
-    );
-    assert_eq!(be2.stats()?.prepared_operations, 3);
+    assert_eq!(super::retry_put(&cli2, "k73", b"new request")?.size, 11);
     srv2.shutdown()
 }

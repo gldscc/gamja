@@ -1,6 +1,9 @@
 //! Order-preserving binary KV key encodings for SQL rows, secondary indexes, and sequences.
 
-use contracts::rdb::RdbValue;
+use contracts::{
+    rdb::RdbValue,
+    table::{encode_escaped_bytes, ordered_f64, ordered_i64},
+};
 
 /// Reserved RDB storage namespace prefix (distinct from `\x82branch*` and table keys).
 pub const RDB_NS_PREFIX: &[u8] = b"\x83rdb/";
@@ -82,18 +85,15 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
         }
         RdbValue::Int2(v) => {
             out.push(0x02);
-            let ordered = (*v as i64) ^ i64::MIN;
-            out.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered_i64(i64::from(*v)).to_be_bytes());
         }
         RdbValue::Int4(v) => {
             out.push(0x02);
-            let ordered = (*v as i64) ^ i64::MIN;
-            out.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered_i64(i64::from(*v)).to_be_bytes());
         }
         RdbValue::Int8(v) => {
             out.push(0x02);
-            let ordered = (*v) ^ i64::MIN;
-            out.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered_i64(*v).to_be_bytes());
         }
         RdbValue::Float4(v) => {
             out.push(0x03);
@@ -105,15 +105,15 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
         }
         RdbValue::Numeric(s) => {
             out.push(0x04);
-            encode_escaped_bytes(out, s.as_bytes());
+            encode_escaped_bytes(s.as_bytes(), out);
         }
         RdbValue::Text(s) | RdbValue::Jsonb(s) => {
             out.push(0x05);
-            encode_escaped_bytes(out, s.as_bytes());
+            encode_escaped_bytes(s.as_bytes(), out);
         }
         RdbValue::Bytea(b) => {
             out.push(0x06);
-            encode_escaped_bytes(out, b);
+            encode_escaped_bytes(b, out);
         }
         RdbValue::Uuid(u) => {
             out.push(0x07);
@@ -121,8 +121,7 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
         }
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
             out.push(0x08);
-            let ordered = (*us) ^ i64::MIN;
-            out.extend_from_slice(&ordered.to_be_bytes());
+            out.extend_from_slice(&ordered_i64(*us).to_be_bytes());
         }
         RdbValue::Vector(v) => {
             out.push(0x09);
@@ -139,32 +138,6 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
             }
         }
     }
-}
-
-fn ordered_f64(v: f64) -> u64 {
-    let bits = if v == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        v.to_bits()
-    };
-    if (bits >> 63) != 0 {
-        !bits
-    } else {
-        bits ^ (1u64 << 63)
-    }
-}
-
-fn encode_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &b in bytes {
-        if b == 0x00 {
-            out.push(0x00);
-            out.push(0xFF);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(0x00);
-    out.push(0x00);
 }
 
 #[cfg(test)]

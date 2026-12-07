@@ -4,8 +4,8 @@ use super::{
     dto::{MAX_VECTOR_NPROBE, MAX_VECTOR_TOP_K, VectorSearchHit},
     item::{validate_multi_vector, validate_sparse_vector},
     schema::{
-        MAX_SCHEMA_ATTR_NAME_BYTES, MAX_VECTOR_DIMENSION, TableId, validate_dynamo_identifier,
-        validate_schema_attr_name,
+        MAX_SCHEMA_ATTR_NAME_BYTES, MAX_VECTOR_DIMENSION, PayloadFieldType, TableId,
+        validate_dynamo_identifier, validate_schema_attr_name,
     },
 };
 use crate::serde_defaults::default_true;
@@ -33,17 +33,28 @@ pub const MAX_HYBRID_EF_SEARCH: usize = 4096;
 /// Scored table item returned by vector and multi-vector search queries.
 pub type ScoredTableItem = VectorSearchHit;
 
-/// Scalar value matched against a payload inverted index.
+/// Typed value stored in or matched against a payload inverted index.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PayloadValue {
     Keyword(String),
     Int(i64),
     Float(f64),
     Bool(bool),
+    TagSet(Vec<String>),
 }
 
 impl PayloadValue {
-    /// Validate string length bounds and finite floating-point representation.
+    /// Returns the corresponding [`PayloadFieldType`].
+    pub const fn field_type(&self) -> PayloadFieldType {
+        match self {
+            Self::Keyword(_) => PayloadFieldType::Keyword,
+            Self::Int(_) | Self::Float(_) => PayloadFieldType::Numeric,
+            Self::Bool(_) => PayloadFieldType::Bool,
+            Self::TagSet(_) => PayloadFieldType::TagSet,
+        }
+    }
+
+    /// Validate string length bounds, tag sets, and finite floating-point representation.
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Keyword(s) => {
@@ -63,6 +74,21 @@ impl PayloadValue {
                 }
                 Ok(())
             }
+            Self::TagSet(tags) => {
+                if tags.len() > MAX_PAYLOAD_LIST_LEN {
+                    return Err(Error::InvalidArgument(
+                        "payload TagSet exceeds 1024 tags".into(),
+                    ));
+                }
+                for tag in tags {
+                    if tag.len() > MAX_PAYLOAD_STR_BYTES {
+                        return Err(Error::InvalidArgument(
+                            "payload tag exceeds 4096 bytes".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -71,7 +97,7 @@ impl PayloadValue {
         match self {
             Self::Int(i) => Some(*i as f64),
             Self::Float(f) => Some(*f),
-            Self::Keyword(_) | Self::Bool(_) => None,
+            Self::Keyword(_) | Self::Bool(_) | Self::TagSet(_) => None,
         }
     }
 }
@@ -92,11 +118,22 @@ pub enum PayloadPredicate {
         min: Option<f64>,
         max: Option<f64>,
     },
+    RangeBounds {
+        attribute: String,
+        min: Option<f64>,
+        min_inclusive: bool,
+        max: Option<f64>,
+        max_inclusive: bool,
+    },
     BoolEq {
         attribute: String,
         value: bool,
     },
     TagContainsAny {
+        attribute: String,
+        tags: Vec<String>,
+    },
+    TagContainsAll {
         attribute: String,
         tags: Vec<String>,
     },
@@ -137,6 +174,12 @@ impl PayloadPredicate {
                 attribute,
                 min,
                 max,
+            }
+            | Self::RangeBounds {
+                attribute,
+                min,
+                max,
+                ..
             } => {
                 validate_payload_attr(attribute)?;
                 if min.is_none() && max.is_none() {
@@ -168,7 +211,7 @@ impl PayloadPredicate {
                 Ok(())
             }
             Self::BoolEq { attribute, .. } => validate_payload_attr(attribute),
-            Self::TagContainsAny { attribute, tags } => {
+            Self::TagContainsAny { attribute, tags } | Self::TagContainsAll { attribute, tags } => {
                 validate_payload_attr(attribute)?;
                 if tags.is_empty() || tags.len() > MAX_PAYLOAD_LIST_LEN {
                     return Err(Error::InvalidArgument(

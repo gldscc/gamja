@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
+contracts = { path = "../contracts", features = ["table"] }
 model = { path = "../model" }
 parking_lot.workspace = true
 

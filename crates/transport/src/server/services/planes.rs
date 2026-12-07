@@ -2,7 +2,7 @@
 
 use crate::server::{BlockAdminPeer, ControllerHandler, TableServices};
 use contracts::{
-    BlobPort, NamespacePort, ObjectService,
+    ObjectService,
     agent::AgentAdmin,
     block::BlockOwner,
     containers::{Directory, UploadActivity},
@@ -166,15 +166,13 @@ pub struct BlockServices {
     pub local_writer: Option<[u8; 16]>,
 }
 
-/// Foreground data, catalog, metadata, blob, and table services mounted on `:7000`.
+/// Foreground data, catalog, and table services mounted on `:7000`.
 #[derive(Clone, Default)]
 pub struct DataPlaneServices {
     pub objects: Option<ObjectServices>,
     pub files: Option<FilesServices>,
     pub catalog: Option<CatalogServices>,
     pub block: Option<BlockServices>,
-    pub metadata: Option<Arc<dyn NamespacePort + Send + Sync>>,
-    pub blob: Option<Arc<dyn BlobPort + Send + Sync>>,
     pub table: Option<TableServices>,
 }
 
@@ -184,8 +182,6 @@ impl DataPlaneServices {
             && self.files.is_none()
             && self.catalog.is_none()
             && self.block.is_none()
-            && self.metadata.is_none()
-            && self.blob.is_none()
             && self.table.is_none()
     }
 
@@ -206,16 +202,6 @@ impl DataPlaneServices {
 
     pub fn with_block(mut self, block: BlockServices) -> Self {
         self.block = Some(block);
-        self
-    }
-
-    pub fn with_metadata(mut self, metadata: Arc<dyn NamespacePort + Send + Sync>) -> Self {
-        self.metadata = Some(metadata);
-        self
-    }
-
-    pub fn with_blob(mut self, blob: Arc<dyn BlobPort + Send + Sync>) -> Self {
-        self.blob = Some(blob);
         self
     }
 

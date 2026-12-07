@@ -4,8 +4,7 @@ use super::{PreparedBranchScan, QueryPlan, RowVisitCtx, matches_payload_pred};
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
-        codec::to_vector_metric,
-        hybrid::codec::{convert_payload_predicate, extract_payload_attrs, to_bm25_params},
+        hybrid::codec::{extract_payload_attrs, to_bm25_params, validate_payload_predicate},
         sparse::ops::merge_query_weights,
     },
     keys,
@@ -18,7 +17,7 @@ use contracts::table::{
 use model::{Error, Result};
 use std::collections::HashMap;
 use vector::{
-    LinearNorm, PayloadPredicate as VPayloadPredicate,
+    DistanceMetricExt, LinearNorm,
     sparse::{HybridFuseHit, bm25_idf, bm25_tf},
 };
 use volume::Snapshot;
@@ -31,7 +30,6 @@ pub(super) struct HybridPrepared<'a> {
     req: &'a HybridQueryReq,
     dense_spec: Option<&'a VectorIndexSpec>,
     sparse_spec: Option<&'a SparseIndexSpec>,
-    v_pred: Option<VPayloadPredicate>,
 }
 
 pub(super) struct HybridState {
@@ -88,11 +86,9 @@ impl QueryPlan for HybridPlan {
                     )
                 })
                 .transpose()?;
-        let v_pred = req
-            .payload_filter
-            .as_ref()
-            .map(|p| convert_payload_predicate(p, schema))
-            .transpose()?;
+        if let Some(p) = req.payload_filter.as_ref() {
+            validate_payload_predicate(p, schema)?;
+        }
         let row_pfx = keys::row_prefix(req.table_id)?;
         let row_end = keys::prefix_end(&row_pfx);
         Ok(PreparedBranchScan {
@@ -102,7 +98,6 @@ impl QueryPlan for HybridPlan {
                 req,
                 dense_spec,
                 sparse_spec,
-                v_pred,
             },
             state: HybridState {
                 rows: Vec::new(),
@@ -119,7 +114,7 @@ impl QueryPlan for HybridPlan {
     ) -> Result<()> {
         let item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
         let idx = state.rows.len();
-        let matched = match &prepared.v_pred {
+        let matched = match prepared.req.payload_filter.as_ref() {
             Some(pred) => {
                 let attrs = extract_payload_attrs(&item, row.schema)?;
                 matches_payload_pred(&attrs, pred)
@@ -147,7 +142,7 @@ impl QueryPlan for HybridPlan {
 
         let mut dense_hits: Vec<(u64, f32)> = Vec::new();
         if let (Some(vidx), Some(qvec)) = (prepared.dense_spec, req.dense_vector.as_deref()) {
-            let metric = to_vector_metric(vidx.metric);
+            let metric = vidx.metric;
             for &idx in &state.matched_indices {
                 let (_, item) = &state.rows[idx];
                 if let Some(AttributeValue::V(v)) = item.get(&vidx.vector_attr)

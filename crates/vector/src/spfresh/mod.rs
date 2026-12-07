@@ -28,7 +28,9 @@ pub use search::{
     search_spfresh_cascade, search_spfresh_with_cascade, search_spfresh_with_rerank,
 };
 
-use crate::{DistanceMetric, Error, FwhtRotator, QuantizerKind, RawEncoding, Result};
+use crate::{
+    DistanceMetric, DistanceMetricExt, Error, FwhtRotator, QuantizerKind, RawEncoding, Result,
+};
 
 /// Magic bytes identifying an encoded SPFresh posting list (`GJSPFR01`).
 pub const POSTING_MAGIC: [u8; 8] = model::binary::Magic::VectorSpfreshPosting.as_8();

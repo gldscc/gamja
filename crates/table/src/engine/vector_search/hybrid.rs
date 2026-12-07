@@ -6,7 +6,6 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::to_vector_metric,
         hybrid::cache::{CachedPayloadIndex, resolve_doc_id_from_snap},
     },
     keys,
@@ -130,7 +129,7 @@ impl TableEngine {
         req: DenseHybridQuery<'_>,
     ) -> Result<DenseSourceScan> {
         let vidx_id = keys::deterministic_index_id(&req.vidx.name);
-        let metric = to_vector_metric(req.vidx.metric);
+        let metric = req.vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();

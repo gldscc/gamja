@@ -4,7 +4,6 @@
 
 mod escrow;
 mod reclaim;
-mod system;
 
 use parking_lot::Mutex;
 use std::sync::{
@@ -13,11 +12,17 @@ use std::sync::{
 };
 
 use model::CachePadded;
+pub use model::sys_mem::SystemMemory;
 
 use crate::{Error, PAGE_BYTES, Result};
 
 pub(crate) use reclaim::Reclaimer;
-pub use system::{MAX_AUTO_HOST_MEMORY_BYTES, MIN_AUTO_MEMORY_BYTES, SystemMemory};
+
+/// Minimum automatic memory budget floor (20 MiB) unless a container cgroup enforces less.
+pub const MIN_AUTO_MEMORY_BYTES: usize = 20 * 1024 * 1024;
+
+/// Default automatic soft ceiling (2 GiB) for uncapped bare-metal / VM hosts.
+pub const MAX_AUTO_HOST_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 pub(crate) const VIEW_BYTES: usize = 16 * 1024;
 pub(crate) const BACKEND_WORKING_BYTES: usize = 16 * 1024;
@@ -101,14 +106,50 @@ impl Limits {
         Ok(limits)
     }
 
-    /// Probe the current system's container cgroup and host memory bounds.
+    /// Compute the automatic `Limits::memory_bytes` budget from detected system memory:
+    /// - Cgroup-constrained container: 65% of effective limit (`O_DIRECT` avoids hidden OS page cache).
+    /// - Uncapped host: 25% of available/physical RAM, soft-capped at 2 GiB.
+    /// - Floored at `MIN_AUTO_MEMORY_BYTES` (20 MiB), unless the effective limit itself is
+    ///   smaller than 20 MiB, in which case it clamps down safely to `Limits::min_memory_bytes()`.
+    pub fn auto_budget_bytes(memory: SystemMemory) -> usize {
+        let min_valid = Self::min_memory_bytes() as u64;
+        let min_auto = MIN_AUTO_MEMORY_BYTES as u64;
+        let max_host = MAX_AUTO_HOST_MEMORY_BYTES as u64;
+
+        let raw = match (memory.cgroup_limit_bytes, memory.host_available_bytes) {
+            (Some(cg), host) => {
+                let effective = host.map_or(cg, |h| cg.min(h));
+                let scaled = (u128::from(effective) * 65 / 100) as u64;
+                if effective >= min_auto {
+                    scaled.max(min_auto).min(effective)
+                } else {
+                    scaled.max(min_valid)
+                }
+            }
+            (None, Some(host)) => {
+                let scaled = (host / 4).min(max_host);
+                if host >= min_auto {
+                    scaled.max(min_auto)
+                } else {
+                    scaled.max(min_valid)
+                }
+            }
+            (None, None) => min_auto,
+        };
+
+        let clamped = usize::try_from(raw).unwrap_or(usize::MAX);
+        let aligned = clamped - (clamped % PAGE_BYTES);
+        aligned.max(Self::min_memory_bytes())
+    }
+
+    /// Probe the current system's container cgroup and host memory bounds via [`model::sys_mem::detect`].
     pub fn detect_system_memory() -> SystemMemory {
-        system::detect_system_memory()
+        model::sys_mem::detect()
     }
 
     /// Derive validated `Limits` from an explicit `SystemMemory` snapshot.
     pub fn from_system_memory(memory: SystemMemory) -> Self {
-        let budget = memory.auto_budget_bytes().max(Self::min_memory_bytes());
+        let budget = Self::auto_budget_bytes(memory).max(Self::min_memory_bytes());
         Self::scaled_limits(budget)
     }
 

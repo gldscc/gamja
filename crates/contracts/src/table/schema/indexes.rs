@@ -10,10 +10,28 @@ use std::str::FromStr;
 
 /// Similarity metric used for approximate and exact vector ranking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum DistanceMetric {
-    Cosine,
-    Dot,
-    L2,
+    /// Squared Euclidean distance (`sum((a[i] - b[i])^2)`). Smaller is closer.
+    L2 = 0,
+    /// Cosine distance (`1.0 - cosine_similarity(a, b)`). Smaller is closer.
+    Cosine = 1,
+    /// Negative inner product (`-dot(a, b)`). Smaller means higher inner product.
+    Dot = 2,
+}
+
+impl DistanceMetric {
+    /// Decodes a metric tag byte, rejecting unknown values fail-closed.
+    pub fn from_u8(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::L2),
+            1 => Ok(Self::Cosine),
+            2 => Ok(Self::Dot),
+            _ => Err(Error::Corruption(
+                format!("unknown distance metric tag {tag}").into(),
+            )),
+        }
+    }
 }
 
 impl FromStr for DistanceMetric {
@@ -33,11 +51,27 @@ impl FromStr for DistanceMetric {
 
 /// Vector quantization representation stored inside IVF posting lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum QuantizationKind {
-    Float32,
-    Float16,
-    Int8Scalar,
-    RaBitQ4,
+    Float32 = 0,
+    Float16 = 1,
+    Int8Scalar = 2,
+    RaBitQ4 = 3,
+}
+
+impl QuantizationKind {
+    /// Decodes a quantizer tag byte, rejecting unknown values fail-closed.
+    pub fn from_u8(tag: u8) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Float32),
+            1 => Ok(Self::Float16),
+            2 => Ok(Self::Int8Scalar),
+            3 => Ok(Self::RaBitQ4),
+            _ => Err(Error::Corruption(
+                format!("unknown quantizer kind tag {tag}").into(),
+            )),
+        }
+    }
 }
 
 impl FromStr for QuantizationKind {

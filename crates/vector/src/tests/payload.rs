@@ -4,25 +4,24 @@ use std::sync::Arc;
 
 use crate::payload::{
     DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
-    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadQueryValue, PayloadValue,
-    plan_filter,
+    PayloadIndex, PayloadIndexLimits, PayloadPredicate, PayloadValue, plan_filter,
 };
 
 fn kw_eq(field: &str, v: &str) -> PayloadPredicate {
     PayloadPredicate::Eq {
-        field: field.into(),
-        value: PayloadQueryValue::Keyword(v.into()),
+        attribute: field.into(),
+        value: PayloadValue::Keyword(v.into()),
     }
 }
 fn bool_eq(field: &str, value: bool) -> PayloadPredicate {
     PayloadPredicate::BoolEq {
-        field: field.into(),
+        attribute: field.into(),
         value,
     }
 }
 fn range(field: &str, min: f64, min_inc: bool, max: f64, max_inc: bool) -> PayloadPredicate {
-    PayloadPredicate::Range {
-        field: field.into(),
+    PayloadPredicate::RangeBounds {
+        attribute: field.into(),
         min: Some(min),
         min_inclusive: min_inc,
         max: Some(max),
@@ -31,13 +30,13 @@ fn range(field: &str, min: f64, min_inc: bool, max: f64, max_inc: bool) -> Paylo
 }
 fn tags_all(field: &str, tags: &[&str]) -> PayloadPredicate {
     PayloadPredicate::TagContainsAll {
-        field: field.into(),
+        attribute: field.into(),
         tags: tags.iter().map(|&s| s.into()).collect(),
     }
 }
 fn tags_any(field: &str, tags: &[&str]) -> PayloadPredicate {
     PayloadPredicate::TagContainsAny {
-        field: field.into(),
+        attribute: field.into(),
         tags: tags.iter().map(|&s| s.into()).collect(),
     }
 }
@@ -58,7 +57,7 @@ fn payload_index_crud_predicates_and_optimizer_plans() {
             id,
             &[
                 ("category", PayloadValue::Keyword(cat.into())),
-                ("price", PayloadValue::Numeric(price)),
+                ("price", PayloadValue::Float(price)),
                 ("active", PayloadValue::Bool(act)),
                 (
                     "tags",
@@ -95,8 +94,8 @@ fn payload_index_crud_predicates_and_optimizer_plans() {
 
     let or_p = PayloadPredicate::Or(vec![
         PayloadPredicate::In {
-            field: "category".into(),
-            values: vec![PayloadQueryValue::Keyword("music".into())],
+            attribute: "category".into(),
+            values: vec![PayloadValue::Keyword("music".into())],
         },
         tags_any("tags", &["ai"]),
     ]);
@@ -123,7 +122,7 @@ fn payload_index_crud_predicates_and_optimizer_plans() {
             id,
             &[
                 ("tier", PayloadValue::Keyword(tier.into())),
-                ("score", PayloadValue::Numeric(id as f64)),
+                ("score", PayloadValue::Float(id as f64)),
             ],
         )
         .unwrap();
@@ -201,7 +200,7 @@ fn doc_id_set_mixed_and_and_arc_interning() {
             &[
                 ("tenant", PayloadValue::Keyword(tenant.into())),
                 ("active", PayloadValue::Bool(id % 2 == 0)),
-                ("score", PayloadValue::Numeric(id as f64)),
+                ("score", PayloadValue::Float(id as f64)),
                 ("tags", PayloadValue::TagSet(tags)),
                 (
                     "region",
@@ -241,10 +240,10 @@ fn doc_id_set_mixed_and_and_arc_interning() {
         PayloadPredicate::Or(vec![
             range("score", 0.0, true, 150.0, true),
             PayloadPredicate::In {
-                field: "tenant".into(),
+                attribute: "tenant".into(),
                 values: vec![
-                    PayloadQueryValue::Keyword("acme".into()),
-                    PayloadQueryValue::Keyword("beta".into()),
+                    PayloadValue::Keyword("acme".into()),
+                    PayloadValue::Keyword("beta".into()),
                 ],
             },
         ]),
@@ -305,7 +304,7 @@ fn doc_id_allocator_reuse_overflow_guard_and_compaction() {
                 ext,
                 &[
                     ("k", PayloadValue::Keyword(format!("v{round}"))),
-                    ("n", PayloadValue::Numeric(round as f64)),
+                    ("n", PayloadValue::Float(round as f64)),
                 ],
             )
             .unwrap();

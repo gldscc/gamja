@@ -1,7 +1,7 @@
 use super::LegExecCtx;
 use crate::{
     engine::{
-        codec::{SpfreshMapEntry, decode_vec_delta_into, to_vector_metric},
+        codec::{SpfreshMapEntry, decode_vec_delta_into},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_search::fusion::{DenseLegHits, FilterConstraint, FilterStage},
         vector_search::{CachedSpfreshIndex, DenseHybridQuery, LoadedSearchList},
@@ -12,7 +12,7 @@ use contracts::table::{TableKey, VectorIndexSpec};
 use model::Result;
 use std::{collections::HashMap, sync::Arc};
 use vector::{
-    DistanceMetric,
+    DistanceMetric, DistanceMetricExt,
     spfresh::{PostingListId, VectorRecordId},
 };
 
@@ -102,7 +102,7 @@ fn score_dense_prefilter_exact(
 ) -> Result<Vec<(u64, f32)>> {
     let vidx_id = keys::deterministic_index_id(&input.vidx.name);
     let dim = input.vidx.dimension as usize;
-    let metric = to_vector_metric(input.vidx.metric);
+    let metric = input.vidx.metric;
     let spfresh_opt = ctx
         .engine
         .get_or_open_spfresh_index(ctx.snap, ctx.table_id, vidx_id)?;

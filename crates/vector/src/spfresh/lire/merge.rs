@@ -6,7 +6,7 @@ use super::{
     PostingStorage,
     rebalance::{LireState, load_list_mut},
 };
-use crate::{Error, Result, spfresh::PostingListId};
+use crate::{DistanceMetricExt, Error, Result, spfresh::PostingListId};
 
 impl LireState {
     pub(super) fn run_merges<S: PostingStorage>(&mut self, storage: &mut S) -> Result<bool> {

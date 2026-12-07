@@ -234,13 +234,7 @@ impl TableEngine {
 
         let mut index = PayloadIndex::new();
         for spec in &schema.payload_indexes {
-            let ftype = match spec.field_type {
-                contracts::table::PayloadFieldType::Keyword => vector::PayloadFieldType::Keyword,
-                contracts::table::PayloadFieldType::Numeric => vector::PayloadFieldType::Numeric,
-                contracts::table::PayloadFieldType::Bool => vector::PayloadFieldType::Bool,
-                contracts::table::PayloadFieldType::TagSet => vector::PayloadFieldType::TagSet,
-            };
-            index.define_field(&spec.attribute, ftype)?;
+            index.define_field(&spec.attribute, spec.field_type)?;
         }
 
         let mut doc_to_key = HashMap::new();
@@ -359,10 +353,9 @@ impl TableEngine {
             return Ok(Arc::clone(cached));
         }
 
-        let metric = crate::engine::codec::to_vector_metric(spec.metric);
         let compression = to_mv_compression(spec.compression);
         let mut index =
-            MultiVectorIndex::with_metric(spec.dimensions as usize, compression, metric)?;
+            MultiVectorIndex::with_metric(spec.dimensions as usize, compression, spec.metric)?;
         let slab = self.slab_port().as_ref();
         let prefix = keys::mv_extent_index_prefix(table_id, mv_id)?;
         scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {

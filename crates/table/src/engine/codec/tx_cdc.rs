@@ -12,9 +12,9 @@ use crate::{
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, MAX_ITEM_BYTES, PartitionId,
-    QuantizationKind, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
-    decode_transact_action, encode_item_into_with_limit, encode_transact_action_into,
+    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, PartitionId, TableId, TableKey,
+    TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
+    encode_item_into_with_limit, encode_transact_action_into,
 };
 use model::{
     Error, Result,
@@ -351,25 +351,6 @@ fn read_opt_item(cur: &mut ByteCursor<'_>, max_item_bytes: usize) -> Result<Opti
             )?))
         }
         _ => Err(Error::corruption("invalid CDC opt tag")),
-    }
-}
-
-/// Converts contracts `DistanceMetric` into `vector::DistanceMetric`.
-pub const fn to_vector_metric(metric: DistanceMetric) -> vector::DistanceMetric {
-    match metric {
-        DistanceMetric::L2 => vector::DistanceMetric::L2,
-        DistanceMetric::Cosine => vector::DistanceMetric::Cosine,
-        DistanceMetric::Dot => vector::DistanceMetric::Dot,
-    }
-}
-
-/// Converts contracts `QuantizationKind` into `vector::QuantizerKind`.
-pub const fn to_vector_quantizer(q: QuantizationKind) -> vector::QuantizerKind {
-    match q {
-        QuantizationKind::Float32 => vector::QuantizerKind::Float32,
-        QuantizationKind::Float16 => vector::QuantizerKind::Float16,
-        QuantizationKind::Int8Scalar => vector::QuantizerKind::Int8Scalar,
-        QuantizationKind::RaBitQ4 => vector::QuantizerKind::RaBitQ4,
     }
 }
 
