@@ -23,8 +23,7 @@ use volume::Store;
 pub struct AgentBranchRpc {
     branches: BranchStore,
     slab: Arc<dyn SlabPort>,
-    table_runtime: Arc<TableRuntime>,
-    table_router: Option<Arc<MicroStoreTableRouter>>,
+    table_router: Arc<MicroStoreTableRouter>,
     block_router: Option<Arc<MicroStoreBlockRouter>>,
 }
 
@@ -32,32 +31,19 @@ impl AgentBranchRpc {
     pub fn new(
         store: Arc<Store>,
         slab: Arc<dyn SlabPort>,
-        table_runtime: Arc<TableRuntime>,
+        table_router: Arc<MicroStoreTableRouter>,
+        block_router: Option<Arc<MicroStoreBlockRouter>>,
     ) -> Self {
         Self {
             branches: BranchStore::new(store),
             slab,
-            table_runtime,
-            table_router: None,
-            block_router: None,
+            table_router,
+            block_router,
         }
-    }
-
-    pub fn with_microstore_routers(
-        mut self,
-        table_router: Option<Arc<MicroStoreTableRouter>>,
-        block_router: Option<Arc<MicroStoreBlockRouter>>,
-    ) -> Self {
-        self.table_router = table_router;
-        self.block_router = block_router;
-        self
     }
 
     fn table_runtime_for(&self, table_id: contracts::table::TableId) -> Result<Arc<TableRuntime>> {
-        match &self.table_router {
-            Some(router) => router.engine_for_table(table_id),
-            None => Ok(Arc::clone(&self.table_runtime)),
-        }
+        self.table_router.engine_for_table(table_id)
     }
 }
 

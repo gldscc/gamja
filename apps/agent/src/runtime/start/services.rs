@@ -3,8 +3,8 @@ use super::super::{
     admin::AgentAdminService,
     housekeeping::{NodeHousekeeping, NodeHousekeepingParams},
     microstore_routing::{
-        MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreObjectRouter,
-        MicroStoreTableRouter,
+        ApprovalBlockBinding, MicroStoreBlockRouter, MicroStoreBlockRouterConfig,
+        MicroStoreObjectRouter, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime,
@@ -16,7 +16,7 @@ use crate::{
     catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
-    table_runtime::{AgentAutoRagRpc, TableRuntime, TableRuntimeConfig},
+    table_runtime::{AgentAutoRagRpc, TableRuntimeConfig},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -30,7 +30,6 @@ use contracts::{
 };
 use model::Result;
 use parking_lot::Mutex;
-use pool::IntoPoolStorageAccess;
 use std::{
     sync::{Arc, atomic::AtomicU32},
     time::Instant,
@@ -49,8 +48,7 @@ pub(super) struct DataServices {
     pub(super) registry_objects: Arc<dyn ObjectService>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
-    pub(super) table_runtime: Arc<TableRuntime>,
-    pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
+    pub(super) table_router: Arc<MicroStoreTableRouter>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) ilm: Arc<AgentIlmRuntime>,
     pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
@@ -71,8 +69,8 @@ pub(super) fn init_data_services(
     storage: &StoragePlane,
 ) -> Result<(DataServices, MultiplexServices)> {
     let owner = &storage.owner;
+    let router = &storage.microstore_router;
     let opened_tables = open_table_services(owner.as_ref(), config, storage)?;
-    let table_runtime = opened_tables.table_runtime;
     let table_router = opened_tables.table_router;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
         Arc::clone(&opened_tables.table_port),
@@ -80,35 +78,40 @@ pub(super) fn init_data_services(
     ));
     let catalog = Catalog::open(
         owner.clone(),
+        Arc::clone(router),
         config,
         storage.root_files.clone(),
         uploads.clone(),
     )?;
 
-    let quota = Arc::new(AgentQuotaRuntime::new(
-        owner.raw_store().into_storage_access(),
-        catalog.clone(),
-    ));
+    let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone()));
 
-    let branched_user =
-        build_user_object_router(owner.as_ref(), config, storage, &catalog, &quota)?;
-    let storage_access = owner.raw_store().into_storage_access();
+    let branched_user = build_user_object_router(storage, &catalog, &quota)?;
     let ilm = Arc::new(AgentIlmRuntime::new(
-        storage_access.clone(),
+        Arc::clone(router),
         owner.runtime().clone(),
         catalog.clone(),
         branched_user.clone(),
         config.lifecycle.ilm_batch_size,
     ));
     let snapshot_scheduler = Arc::new(AgentSnapshotRuntime::new(
-        storage_access,
+        Arc::clone(router),
         owner.runtime().clone(),
         catalog.clone(),
         branched_user.clone(),
     ));
-    let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
-    let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
-    let registry_objects = owner.protocol_objects("registry")?;
+    let s3_parts: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::tenant_protocol(
+        Arc::clone(router),
+        "s3-parts",
+    )?);
+    let web_parts: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::tenant_protocol(
+        Arc::clone(router),
+        "web-multipart-parts",
+    )?);
+    let registry_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::protocol(
+        Arc::clone(router),
+        "registry",
+    )?);
 
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
@@ -124,21 +127,20 @@ pub(super) fn init_data_services(
     let housekeeping = open_housekeeping_engines(config, owner.as_ref(), storage)?;
 
     let sqs_extension = crate::runtime::sqs::build_sqs_extension(
-        owner.raw_store(),
+        Arc::clone(router),
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.ensure_port),
     );
     let rdb_extension =
         crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
-            single_store: owner.raw_store(),
-            microstore_router: storage.microstore_router.clone(),
+            microstore_router: Arc::clone(router),
             slab: Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
             table: opened_tables.table_port,
             ensure: opened_tables.ensure_port,
             sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
         });
-    let projection_rpc = Arc::new(AgentProjectionRpc::new(owner.pool().projection_store()));
+    let projection_rpc = Arc::new(AgentProjectionRpc::new(Arc::clone(router), catalog.clone()));
 
     let services = MultiplexServices::default()
         .with_files(files_services)
@@ -149,21 +151,14 @@ pub(super) fn init_data_services(
         .with_extension(&rdb_extension)?
         .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
-    let (block_handle, block_router, services) = attach_block_services(
-        config,
-        owner.as_ref(),
-        storage.microstore_router.as_ref(),
-        has_tls,
-        services,
-    )?;
-    let branch_rpc = Arc::new(
-        AgentBranchRpc::new(
-            owner.raw_store(),
-            Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-            Arc::clone(&table_runtime),
-        )
-        .with_microstore_routers(table_router.clone(), block_router.clone()),
-    );
+    let (block_handle, block_router, services) =
+        attach_block_services(config, owner.as_ref(), router, has_tls, services)?;
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        owner.raw_store(),
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        Arc::clone(&table_router),
+        block_router.clone(),
+    ));
     let services = services.with_extension(&BranchRpcExtension::new(branch_rpc))?;
 
     Ok((
@@ -173,7 +168,6 @@ pub(super) fn init_data_services(
             s3_parts,
             web_parts,
             registry_objects,
-            table_runtime,
             table_router,
             quota,
             ilm,
@@ -190,16 +184,13 @@ pub(super) fn init_data_services(
 }
 
 fn build_user_object_router(
-    owner: &pool::approval::Owner,
-    _config: &AgentConfig,
     storage: &StoragePlane,
     catalog: &Arc<Catalog>,
     quota: &Arc<AgentQuotaRuntime>,
 ) -> Result<Arc<dyn ObjectService>> {
-    let local_objects: Arc<dyn ObjectService> = match &storage.microstore_router {
-        Some(router) => Arc::new(MicroStoreObjectRouter::new(Arc::clone(router))),
-        None => owner.user_objects(),
-    };
+    let local_objects: Arc<dyn ObjectService> = Arc::new(MicroStoreObjectRouter::new(Arc::clone(
+        &storage.microstore_router,
+    )));
     let shared_root = storage
         .root_files
         .as_ref()
@@ -216,24 +207,16 @@ fn build_user_object_router(
         catalog: catalog.clone(),
         inner: user_router,
     });
-    let branched: Arc<dyn ObjectService> = match &storage.microstore_router {
-        Some(router) => Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
+    let branched: Arc<dyn ObjectService> =
+        Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
             admitted_user,
-            Arc::clone(router),
-        )),
-        None => Arc::new(crate::catalog::BranchObjectRouter::new(
-            admitted_user,
-            owner.raw_store(),
-            owner.pool().blob(),
-            owner.pool().metadata(),
-        )),
-    };
+            Arc::clone(&storage.microstore_router),
+        ));
     Ok(quota.wrap_objects(branched))
 }
 
 struct OpenedTableServices {
-    table_runtime: Arc<TableRuntime>,
-    table_router: Option<Arc<MicroStoreTableRouter>>,
+    table_router: Arc<MicroStoreTableRouter>,
     table_port: Arc<dyn TablePort>,
     directory_port: Arc<dyn contracts::table::PartitionDirectoryPort>,
     ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort>,
@@ -252,53 +235,25 @@ fn open_table_services(
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
         ..TableRuntimeConfig::default()
     };
-    let table_runtime = TableRuntime::open_with_slab_and_maintenance(
-        owner.raw_store(),
+    let routed = Arc::new(MicroStoreTableRouter::new(
+        Arc::clone(&storage.microstore_router),
         owner.runtime().clone(),
-        table_cfg.clone(),
+        table_cfg,
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-        |engine| Arc::new(crate::table_runtime::LocalGsiRecordSink::new(engine)),
         Some(storage.maintenance.clone()),
-    )?;
-    if let Some(router) = &storage.microstore_router {
-        let routed = Arc::new(MicroStoreTableRouter::new(
-            Arc::clone(router),
-            owner.runtime().clone(),
-            table_cfg,
-            Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-            Some(storage.maintenance.clone()),
-        ));
-        let table_port: Arc<dyn TablePort> = routed.clone();
-        let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
-        let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();
-        let services =
-            TableServices::from_ports(Arc::clone(&table_port), routed.clone(), routed.clone())
-                .with_directory(Arc::clone(&directory_port))
-                .with_split(routed.clone())
-                .with_platform_ensure(Arc::clone(&ensure_port));
-        return Ok(OpenedTableServices {
-            table_runtime,
-            table_router: Some(routed),
-            table_port,
-            directory_port,
-            ensure_port,
-            services,
-        });
-    }
-    let table_port: Arc<dyn TablePort> = table_runtime.clone();
-    let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = table_runtime.clone();
-    let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = table_runtime.clone();
-    let services = TableServices::from_ports(
-        Arc::clone(&table_port),
-        table_runtime.clone(),
-        table_runtime.clone(),
-    )
-    .with_directory(Arc::clone(&directory_port))
-    .with_split(table_runtime.clone())
-    .with_platform_ensure(Arc::clone(&ensure_port));
+    ));
+    // Eagerly initialize the primary shard engine so startup validates table config & inventory.
+    let _ = routed.primary_engine()?;
+    let table_port: Arc<dyn TablePort> = routed.clone();
+    let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
+    let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();
+    let services =
+        TableServices::from_ports(Arc::clone(&table_port), routed.clone(), routed.clone())
+            .with_directory(Arc::clone(&directory_port))
+            .with_split(routed.clone())
+            .with_platform_ensure(Arc::clone(&ensure_port));
     Ok(OpenedTableServices {
-        table_runtime,
-        table_router: None,
+        table_router: routed,
         table_port,
         directory_port,
         ensure_port,
@@ -314,19 +269,9 @@ fn build_files_services(
     let files_catalog = catalog.clone();
     let files_quota = quota.clone();
     let admit_catalog = catalog.clone();
-    let files_router = storage.microstore_router.clone();
-    let root_owner = Arc::clone(&storage.owner);
     let mut files_services = FilesServices::new()
         .with_resolver(Arc::new(move |dataset| {
-            let port = if let Some(router) = &files_router
-                && files_catalog.is_active_share(dataset)
-                && !root_owner.pool().contains_filesystem(dataset)?
-            {
-                let shard = router.shard_for_dataset_healthy(dataset)?;
-                shard.pool.files_port(dataset, true)?
-            } else {
-                files_catalog.files_port(dataset)?
-            };
+            let port = files_catalog.files_port(dataset)?;
             Ok(files_quota.wrap_files(dataset, port))
         }))
         .with_admission(Arc::new(move |dataset| admit_catalog.enter(dataset)));
@@ -368,12 +313,16 @@ fn open_housekeeping_engines(
         primary_store_id: owner.raw_store().id(),
         primary_gc,
         primary_scrubber,
-        router: Arc::clone(&storage.microstore_slot),
+        router: Arc::clone(&storage.microstore_router),
         gc_config,
         scrub_config: scrub_cfg,
         scrub_iops_limit: Arc::clone(&scrub_iops_limit),
     }));
-    let telemetry_engine = Arc::new(AgentTelemetryEngine::open(config, owner.raw_store())?);
+    let telemetry_engine = Arc::new(AgentTelemetryEngine::open(
+        config,
+        owner.raw_store(),
+        Arc::clone(&storage.microstore_router),
+    )?);
     let _ = telemetry_engine.sample_once();
     Ok(HousekeepingEngines {
         housekeeping,
@@ -382,16 +331,10 @@ fn open_housekeeping_engines(
     })
 }
 
-struct ResolvedBlockPorts {
-    router: Option<Arc<MicroStoreBlockRouter>>,
-    owner: Arc<dyn contracts::block::BlockOwner>,
-    admin: Arc<dyn contracts::block::BlockAdmin>,
-}
-
 fn attach_block_services(
     config: &AgentConfig,
     owner: &pool::approval::Owner,
-    microstore_router: Option<&Arc<pool::MicroStoreRouter>>,
+    microstore_router: &Arc<pool::MicroStoreRouter>,
     has_tls: bool,
     mut services: MultiplexServices,
 ) -> Result<(
@@ -414,46 +357,41 @@ fn attach_block_services(
         .as_deref()
         .map(parse_hex16)
         .transpose()?;
-    let resolved = match microstore_router {
-        Some(router) => {
-            let routed = Arc::new(MicroStoreBlockRouter::new(
-                Arc::clone(router),
-                MicroStoreBlockRouterConfig {
-                    shard_id: ShardId(block_cfg.shard),
-                    pool_id: owner.raw_store().id(),
-                    cold,
-                    standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
-                },
-            ));
-            ResolvedBlockPorts {
-                owner: routed.clone(),
-                admin: routed.clone(),
-                router: Some(routed),
-            }
-        }
-        None => ResolvedBlockPorts {
-            router: None,
+    let routed = Arc::new(
+        MicroStoreBlockRouter::new(
+            Arc::clone(microstore_router),
+            MicroStoreBlockRouterConfig {
+                shard_id: ShardId(block_cfg.shard),
+                pool_id: owner.raw_store().id(),
+                cold,
+                standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
+            },
+        )
+        .with_approval_binding(ApprovalBlockBinding {
+            store_id: owner.raw_store().id(),
             owner: handle.block_owner(),
             admin: handle.block_admin(),
-        },
-    };
+        }),
+    );
+    let block_owner: Arc<dyn contracts::block::BlockOwner> = routed.clone();
+    let block_admin: Arc<dyn contracts::block::BlockAdmin> = routed.clone();
     services = services.with_block(BlockServices {
-        owner: resolved.owner,
+        owner: block_owner,
         local_writer: if has_tls { None } else { local_writer },
     });
     if has_tls {
         let block_admin_peer = if let Some(admin_id) = block_cfg.admin_identity.as_deref() {
             BlockAdminPeer {
                 identity: parse_hex16(admin_id)?,
-                owner: resolved.admin,
+                owner: block_admin,
                 input_reserved: true,
             }
         } else {
-            BlockAdminPeer::role_authorized(resolved.admin, true)
+            BlockAdminPeer::role_authorized(block_admin, true)
         };
         services = services.with_block_admin(block_admin_peer);
     }
-    Ok((Some(handle), resolved.router, services))
+    Ok((Some(handle), Some(routed), services))
 }
 
 pub(super) fn init_replication_and_shield(
@@ -492,7 +430,7 @@ pub(super) fn init_replication_and_shield(
 
     let shield = Arc::new(AgentShieldRuntime::new(
         config.identity.node_id.clone(),
-        storage.owner.pool().blob(),
+        Arc::clone(&storage.microstore_router),
         data.catalog.clone(),
     ));
     let user_objects: Arc<dyn ObjectService> = shield.wrap_objects(data.branched_user.clone());
@@ -502,11 +440,11 @@ pub(super) fn init_replication_and_shield(
         .with_scope("tenant:web-multipart-parts", data.web_parts.clone())
         .with_scope("protocol:registry", data.registry_objects.clone());
 
-    data.table_runtime
+    data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
     let shield_for_rag = Arc::clone(&shield);
     let autorag_rpc = Arc::new(
-        AgentAutoRagRpc::new(data.table_runtime.auto_rag().clone()).with_shield_hook(Arc::new(
+        AgentAutoRagRpc::new(Arc::clone(&data.table_router)).with_shield_hook(Arc::new(
             move |evt| shield_for_rag.record_external_event(evt),
         )),
     );
@@ -524,6 +462,7 @@ pub(super) fn init_replication_and_shield(
         primary_affinity: config.storage.primary_affinity,
         pool: storage.owner.clone(),
         store: storage.owner.raw_store(),
+        microstore_router: Arc::clone(&storage.microstore_router),
         housekeeping: data.housekeeping.clone(),
         replication: replication.clone(),
         maintenance: storage.maintenance.clone(),

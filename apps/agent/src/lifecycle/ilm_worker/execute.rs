@@ -124,18 +124,19 @@ impl AgentIlmRuntime {
         version: ObjectVersion,
         now_ms: u64,
     ) -> Result<()> {
+        let storage = self.storage_for_dataset(dataset)?;
         let marker_key = ilm_cold_marker_key(dataset, key);
         let mut payload = [0u8; COLD_MARKER_LEN];
         payload[..32].copy_from_slice(&version.0);
         payload[32..40].copy_from_slice(&now_ms.to_be_bytes());
-        self.storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| {
+        storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| {
             tx.put(&marker_key, &payload)
         })
     }
 
     fn delete_cold_marker(&self, dataset: DatasetId, key: &str) -> Result<()> {
+        let storage = self.storage_for_dataset(dataset)?;
         let marker_key = ilm_cold_marker_key(dataset, key);
-        self.storage
-            .write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.delete(&marker_key))
+        storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.delete(&marker_key))
     }
 }

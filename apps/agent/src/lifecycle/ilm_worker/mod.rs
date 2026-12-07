@@ -19,7 +19,7 @@ use contracts::{
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, ObjectVersion, Result, time::now_ms};
 use parking_lot::Mutex;
-use pool::{IlmAction, IlmRule, PoolStorageAccess};
+use pool::{IlmAction, IlmRule, IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -124,9 +124,10 @@ impl IlmCounters {
     }
 }
 
-/// Agent-local ILM execution runtime backed by [`pool::IlmEvaluator`] and `ObjectService`.
+/// Agent-local ILM execution runtime backed by [`pool::IlmEvaluator`], [`MicroStoreRouter`],
+/// and `ObjectService`.
 pub struct AgentIlmRuntime {
-    pub(super) storage: Arc<dyn PoolStorageAccess>,
+    pub(super) router: Arc<MicroStoreRouter>,
     pub(super) pool_runtime: Arc<pool::approval::Runtime>,
     pub(super) catalog: Arc<Catalog>,
     pub(super) objects: Arc<dyn ObjectService>,
@@ -138,14 +139,14 @@ pub struct AgentIlmRuntime {
 
 impl AgentIlmRuntime {
     pub fn new(
-        storage: Arc<dyn PoolStorageAccess>,
+        router: Arc<MicroStoreRouter>,
         pool_runtime: Arc<pool::approval::Runtime>,
         catalog: Arc<Catalog>,
         objects: Arc<dyn ObjectService>,
         batch_size: usize,
     ) -> Self {
         Self {
-            storage,
+            router,
             pool_runtime,
             catalog,
             objects,
@@ -154,6 +155,14 @@ impl AgentIlmRuntime {
             cursors: Mutex::new(BTreeMap::new()),
             counters: IlmCounters::default(),
         }
+    }
+
+    pub(super) fn storage_for_dataset(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Arc<dyn PoolStorageAccess>> {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        Ok(Arc::clone(&shard.store).into_storage_access())
     }
 
     pub fn stats(&self) -> IlmStats {
@@ -222,7 +231,8 @@ impl AgentIlmRuntime {
         key: &str,
         version: ObjectVersion,
     ) -> Result<bool> {
-        let Some(raw) = self.storage.get(&ilm_cold_marker_key(dataset, key))? else {
+        let storage = self.storage_for_dataset(dataset)?;
+        let Some(raw) = storage.get(&ilm_cold_marker_key(dataset, key))? else {
             return Ok(false);
         };
         Ok(raw.len() == COLD_MARKER_LEN && raw[..32] == version.0)

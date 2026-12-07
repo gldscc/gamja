@@ -1,17 +1,40 @@
-//! Agent-side `:7000` `/v1/sqs/*` [`SqsRpcExtension`] constructor.
+//! Agent-side `:7000` `/v1/sqs/*` [`SqsRpcExtension`] constructor with deterministic
+//! multi-disk [`MicroStoreRouter`] shard routing (zero Disk-0 pinning).
+#![forbid(unsafe_code)]
 
 use contracts::{
     slab::SlabPort,
     table::{PlatformTableEnsurePort, TablePort},
 };
-use sqs::{SqsConfig, SqsEngine, SqsRpcExtension};
+use model::Result;
+use pool::MicroStoreRouter;
+use sqs::{SqsConfig, SqsEngine, SqsRpcExtension, SqsStoreRouter};
 use std::sync::Arc;
 use volume::Store;
 
-/// Build the `:7000` `/v1/sqs/*` RPC extension backed by `owner.raw_store()`,
+/// Deterministic multi-disk shard router delegating every queue's `OverlayWal` cells to
+/// [`MicroStoreRouter::shard_for_key_healthy`] across all healthy shards.
+pub struct MicroStoreSqsRouter {
+    router: Arc<MicroStoreRouter>,
+}
+
+impl MicroStoreSqsRouter {
+    pub fn new(router: Arc<MicroStoreRouter>) -> Self {
+        Self { router }
+    }
+}
+
+impl SqsStoreRouter for MicroStoreSqsRouter {
+    fn store_for_queue(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
+        let shard = self.router.shard_for_key_healthy(shard_key)?;
+        Ok(Arc::clone(&shard.store))
+    }
+}
+
+/// Build the `:7000` `/v1/sqs/*` RPC extension backed by unconditional [`MicroStoreRouter`],
 /// `storage.slab_plane.fabric`, and the node's `TablePort` + `PlatformTableEnsurePort`.
 pub fn build_sqs_extension(
-    store: Arc<Store>,
+    router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
     table: Arc<dyn TablePort>,
     ensure: Arc<dyn PlatformTableEnsurePort>,
@@ -27,6 +50,7 @@ pub fn build_sqs_extension(
     {
         config.endpoint_base = base;
     }
-    let engine = SqsEngine::open(store, slab, table, ensure, config);
+    let store_router: Arc<dyn SqsStoreRouter> = Arc::new(MicroStoreSqsRouter::new(router));
+    let engine = SqsEngine::open_with_router(store_router, slab, table, ensure, config);
     SqsRpcExtension::new(engine)
 }

@@ -88,6 +88,7 @@ impl AgentQuotaRuntime {
     /// are known upfront. Returns `Ok(true)` if any matched scope crossed its soft threshold.
     pub(super) fn admit_known_write(
         &self,
+        dataset: DatasetId,
         scopes: &[QuotaScope],
         net_add_bytes: u64,
         io_bytes: u64,
@@ -95,6 +96,7 @@ impl AgentQuotaRuntime {
         if scopes.is_empty() {
             return Ok(false);
         }
+        let storage = self.storage_for_dataset(dataset)?;
         // Check capacity across every matching scope first so a hard-limit rejection on a later
         // scope never drains rate-limit tokens on an earlier scope.
         for scope in scopes {
@@ -112,7 +114,7 @@ impl AgentQuotaRuntime {
         let mut warn = false;
         for scope in scopes {
             let adm = self.enforcer.admit_write_for_storage(
-                self.storage.as_ref(),
+                storage.as_ref(),
                 scope,
                 net_add_bytes,
                 net_add_bytes,
@@ -139,13 +141,15 @@ impl AgentQuotaRuntime {
     /// Returns `Ok(true)` if any scope reaches or exceeds its soft threshold.
     pub(super) fn check_capacity_for_scopes(
         &self,
+        dataset: DatasetId,
         scopes: &[QuotaScope],
         net_add_bytes: u64,
     ) -> Result<bool> {
         if scopes.is_empty() {
             return Ok(false);
         }
-        if self.storage.is_fenced() || self.storage.is_draining() {
+        let storage = self.storage_for_dataset(dataset)?;
+        if storage.is_fenced() || storage.is_draining() {
             return Err(Error::ResourceExhausted(
                 "pool storage is fenced or draining".into(),
             ));
@@ -187,13 +191,14 @@ impl AgentQuotaRuntime {
     /// IOPS budget) and return the strictest remaining byte headroom across `scopes`.
     pub(super) fn begin_streaming_write(
         &self,
+        dataset: DatasetId,
         scopes: &[QuotaScope],
         reclaim_bytes: u64,
     ) -> Result<Option<u64>> {
         if scopes.is_empty() {
             return Ok(None);
         }
-        let _ = self.admit_known_write(scopes, 0, 0)?;
+        let _ = self.admit_known_write(dataset, scopes, 0, 0)?;
         Ok(self.headroom_for_scopes(scopes, reclaim_bytes))
     }
 

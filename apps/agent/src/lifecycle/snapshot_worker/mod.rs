@@ -20,9 +20,10 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::SnapshotSchedule, security_shield::WormLockRecord};
 use gateway_kit::ShutdownSignal;
-use model::{Result, time::now_ms};
-use pool::{PoolStorageAccess, WormLockStore};
+use model::{DatasetId, Result, time::now_ms};
+use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess, WormLockStore};
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -101,10 +102,10 @@ impl SnapshotCounters {
     }
 }
 
-/// Agent-local scheduled snapshot executor backed by [`pool::SnapshotScheduleEvaluator`] and
-/// [`pool::WormLockStore`].
+/// Agent-local scheduled snapshot executor backed by [`pool::SnapshotScheduleEvaluator`],
+/// [`MicroStoreRouter`], and [`pool::WormLockStore`].
 pub struct AgentSnapshotRuntime {
-    pub(super) storage: Arc<dyn PoolStorageAccess>,
+    pub(super) router: Arc<MicroStoreRouter>,
     pub(super) pool_runtime: Arc<pool::approval::Runtime>,
     pub(super) catalog: Arc<Catalog>,
     pub(super) objects: Arc<dyn ObjectService>,
@@ -114,19 +115,35 @@ pub struct AgentSnapshotRuntime {
 
 impl AgentSnapshotRuntime {
     pub fn new(
-        storage: Arc<dyn PoolStorageAccess>,
+        router: Arc<MicroStoreRouter>,
         pool_runtime: Arc<pool::approval::Runtime>,
         catalog: Arc<Catalog>,
         objects: Arc<dyn ObjectService>,
     ) -> Self {
         Self {
-            storage,
+            router,
             pool_runtime,
             catalog,
             objects,
             schedules: ArcSwap::from_pointee(Vec::new()),
             counters: SnapshotCounters::default(),
         }
+    }
+
+    pub(super) fn storage_for_dataset(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Arc<dyn PoolStorageAccess>> {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        Ok(Arc::clone(&shard.store).into_storage_access())
+    }
+
+    pub(super) fn worm_store_for_dataset(&self, dataset: DatasetId) -> Result<WormLockStore> {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        Ok(WormLockStore::with_slab(
+            Arc::clone(&shard.store).into_storage_access(),
+            Arc::clone(shard.pool.blob().slab()),
+        ))
     }
 
     pub fn stats(&self) -> SnapshotSchedulerStats {
@@ -185,18 +202,22 @@ impl AgentSnapshotRuntime {
     }
 
     /// List all persisted scheduled snapshots currently stored for `schedule_id`, sorted oldest
-    /// to newest by `sealed_at_ms`.
+    /// to newest by `sealed_at_ms` across all healthy shards.
     pub fn list_schedule_snapshots(&self, schedule_id: &str) -> Result<Vec<WormLockRecord>> {
         let principal = scheduled_principal_id(schedule_id);
-        let worm = WormLockStore::new(Arc::clone(&self.storage));
-        let mut locks: Vec<WormLockRecord> = worm
-            .list_worm_locks()?
-            .into_iter()
-            .filter(|lock| {
-                lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
+        let mut seen = BTreeSet::new();
+        let mut locks = Vec::new();
+        for shard in self.router.healthy_shards() {
+            let worm = WormLockStore::new(Arc::clone(&shard.store).into_storage_access());
+            for lock in worm.list_worm_locks()? {
+                if lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
                     && lock.target.principal_id == principal
-            })
-            .collect();
+                    && seen.insert(lock.lock_id.clone())
+                {
+                    locks.push(lock);
+                }
+            }
+        }
         locks.sort_by(|a, b| {
             a.sealed_at_ms
                 .cmp(&b.sealed_at_ms)
@@ -226,8 +247,7 @@ impl AgentSnapshotRuntime {
         limits: exec::SnapshotCaptureLimits,
     ) -> Result<SnapshotTickReport> {
         let mut report = SnapshotTickReport::default();
-        if self.storage.is_fenced() || self.storage.is_draining() || self.pool_runtime.is_follower()
-        {
+        if self.pool_runtime.is_follower() {
             return Ok(report);
         }
 
@@ -236,9 +256,6 @@ impl AgentSnapshotRuntime {
             self.counters.record_tick(now_ms, &report);
             return Ok(report);
         }
-
-        let worm = WormLockStore::new(Arc::clone(&self.storage));
-        let existing_locks = worm.list_worm_locks()?;
 
         for schedule in schedules.iter() {
             if signal.is_some_and(ShutdownSignal::is_stopped) {
@@ -261,6 +278,12 @@ impl AgentSnapshotRuntime {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     break;
                 }
+                let target_storage = self.storage_for_dataset(target.dataset_id)?;
+                if target_storage.is_fenced() || target_storage.is_draining() {
+                    continue;
+                }
+                let worm = self.worm_store_for_dataset(target.dataset_id)?;
+                let existing_locks = worm.list_worm_locks()?;
                 let ctx = ScheduleEvalContext {
                     worm: &worm,
                     schedule,

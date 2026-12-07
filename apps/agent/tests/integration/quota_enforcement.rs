@@ -23,7 +23,6 @@ use pki::{CaAuthority, PeerRole, now_secs};
 use pool::{Pool, QuotaScope};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     io::Cursor,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -74,7 +73,6 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
 
     let mut cfg = base_cfg(&img, TOK, false);
     cfg.datasets.buckets_enabled = true;
-    cfg.datasets.buckets = BTreeMap::from([("analytics".into(), 10)]);
     let node = AgentNode::start(cfg)?;
 
     // Install TenantQuota matching bucket name "analytics" (soft=500, hard=1000, warn_at=80% -> 400).
@@ -82,8 +80,19 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
         .sync_from_quotas(&[quota("analytics", 500, 1_000)])?;
 
     let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let ds = DatasetId(
+        CatalogClient::with_config(cc.clone())?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: "analytics".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            })?
+            .dataset,
+    );
     let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
-    let ds = DatasetId(10);
     let scope = QuotaScope::tenant("analytics");
 
     // (a) Under-quota writes succeed (300 bytes via put_object_bytes, 300 bytes via streaming put_object).
@@ -410,7 +419,7 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
     )?;
 
     let mut cfg: gamja_agent::AgentConfig = toml::from_str(&format!(
-        "node_id=\"agent-quota-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=100\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[buckets]\ntenant-bucket=10\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        "node_id=\"agent-quota-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=100\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
         img.to_str().unwrap(),
         ctrl_srv.address(),
         pki_dir.to_str().unwrap(),
@@ -425,6 +434,23 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
         "initial quota rule must be synced from controller on startup"
     );
 
+    let cat = CatalogClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        &ca_pem,
+        &s3_cert,
+        &s3_key,
+    )?;
+    let ds = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "tenant-bucket".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?
+        .dataset,
+    );
     let objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -433,7 +459,6 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
         &s3_key,
     )?
     .with_scope("user")?;
-    let ds = DatasetId(10);
 
     // 1. Initial rule (hard_bytes=500): 400 bytes succeeds, additional 200 bytes fails closed.
     objs.put_object_bytes(ds, "obj1", &[1u8; 400], ObjectCondition::Missing, b"")?;

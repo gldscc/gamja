@@ -3404,3 +3404,68 @@ fn wave10b_gateways_spool_auth_guards() {
         "unexpected Wave 10B deploy hits: {deploy_hits:?}"
     );
 }
+
+const WAVE10A_AGENT_FORBIDDEN_TOKENS: &[&str] = &[
+    "microstore_shards_enabled",
+    "uses_microstore_router",
+    "hdd-000.img",
+    "Option<Arc<MicroStoreRouter>>",
+    "Option<Arc<pool::MicroStoreRouter>>",
+];
+
+fn scan_wave10a_agent_microstore_tokens(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for token in WAVE10A_AGENT_FORBIDDEN_TOKENS {
+            if code.contains(token) || compact.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 10A legacy microstore token `{token}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave10a_agent_microstore_guards() {
+    let root = workspace_root();
+    let mut paths = Vec::new();
+    collect_rs_files(&root.join("apps/agent/src"), &mut paths);
+    let mut violations = Vec::new();
+    for path in &paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave10a_agent_microstore_tokens(&rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 10A agent MicroStoreRouter unification guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all 4 banned symbols and ignores comments.
+    let sample = r#"
+        // microstore_shards_enabled uses_microstore_router hdd-000.img Option<Arc<MicroStoreRouter>>
+        struct Legacy {
+            microstore_shards_enabled: bool,
+            router: Option<Arc<MicroStoreRouter>>,
+        }
+        fn uses_microstore_router() -> &'static str { "hdd-000.img" }
+    "#;
+    let hits = scan_wave10a_agent_microstore_tokens("apps/agent/src/demo.rs", sample);
+    assert_eq!(hits.len(), 4, "unexpected Wave 10A guard hits: {hits:?}");
+}

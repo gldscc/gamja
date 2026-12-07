@@ -8,8 +8,8 @@ use contracts::{
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
-    BranchedObjectService, ObjectBranchStore, ObjectBranchView, SyncBlobPort, SyncNamespacePort,
-    decode_branch_object_key, encode_branch_object_key,
+    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
+    encode_branch_object_key,
 };
 use parking_lot::Mutex;
 use pool::{
@@ -90,41 +90,29 @@ impl ObjectBranchStore for PoolObjectBranchStore {
     }
 }
 
-enum BranchBackend {
-    Single(Arc<BranchedObjectService>),
-    Sharded {
-        router: Arc<MicroStoreRouter>,
-        inner: Arc<dyn ObjectService>,
-        shards: Mutex<HashMap<u32, Arc<BranchedObjectService>>>,
-    },
+struct ShardedBranchBackend {
+    router: Arc<MicroStoreRouter>,
+    inner: Arc<dyn ObjectService>,
+    shards: Mutex<HashMap<u32, Arc<BranchedObjectService>>>,
 }
 
-impl BranchBackend {
+impl ShardedBranchBackend {
     fn resolve(&self, dataset: DatasetId) -> Result<Arc<BranchedObjectService>> {
-        match self {
-            Self::Single(svc) => Ok(Arc::clone(svc)),
-            Self::Sharded {
-                router,
-                inner,
-                shards,
-            } => {
-                let shard = router.shard_for_dataset_healthy(dataset)?;
-                let mut guard = shards.lock();
-                if let Some(existing) = guard.get(&shard.shard_id) {
-                    return Ok(Arc::clone(existing));
-                }
-                let branch_store: Arc<dyn ObjectBranchStore> =
-                    Arc::new(PoolObjectBranchStore::new(Arc::clone(&shard.store)));
-                let svc = Arc::new(BranchedObjectService::new(
-                    Arc::clone(inner),
-                    branch_store,
-                    shard.pool.blob(),
-                    shard.pool.metadata(),
-                ));
-                guard.insert(shard.shard_id, Arc::clone(&svc));
-                Ok(svc)
-            }
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        let mut guard = self.shards.lock();
+        if let Some(existing) = guard.get(&shard.shard_id) {
+            return Ok(Arc::clone(existing));
         }
+        let branch_store: Arc<dyn ObjectBranchStore> =
+            Arc::new(PoolObjectBranchStore::new(Arc::clone(&shard.store)));
+        let svc = Arc::new(BranchedObjectService::new(
+            Arc::clone(&self.inner),
+            branch_store,
+            shard.pool.blob(),
+            shard.pool.metadata(),
+        ));
+        guard.insert(shard.shard_id, Arc::clone(&svc));
+        Ok(svc)
     }
 }
 
@@ -132,34 +120,15 @@ impl BranchBackend {
 /// branch-qualified requests route through [`BranchedObjectService`] + [`PoolObjectBranchStore`].
 pub struct BranchObjectRouter {
     inner: Arc<dyn ObjectService>,
-    backend: BranchBackend,
+    backend: ShardedBranchBackend,
 }
 
 impl BranchObjectRouter {
-    pub fn new(
-        inner: Arc<dyn ObjectService>,
-        store: Arc<Store>,
-        blob: Arc<dyn SyncBlobPort>,
-        namespace: Arc<dyn SyncNamespacePort>,
-    ) -> Self {
-        let branch_store: Arc<dyn ObjectBranchStore> = Arc::new(PoolObjectBranchStore::new(store));
-        let branched = Arc::new(BranchedObjectService::new(
-            Arc::clone(&inner),
-            branch_store,
-            blob,
-            namespace,
-        ));
-        Self {
-            inner,
-            backend: BranchBackend::Single(branched),
-        }
-    }
-
     /// Multi-disk constructor resolving `(store, blob, metadata)` per [`DatasetId`] from `router`.
     pub fn with_microstore(inner: Arc<dyn ObjectService>, router: Arc<MicroStoreRouter>) -> Self {
         Self {
             inner: Arc::clone(&inner),
-            backend: BranchBackend::Sharded {
+            backend: ShardedBranchBackend {
                 router,
                 inner,
                 shards: Mutex::new(HashMap::new()),

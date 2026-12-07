@@ -100,12 +100,6 @@ impl AgentConfig {
         env.set_bool(
             "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
             &mut self.security.allow_console_admin,
-        )?;
-        env.insert_u64_map(
-            "GAMJA_BUCKETS",
-            &mut self.datasets.buckets,
-            "GAMJA_BUCKETS entries must be <name>=<dataset_id>",
-            "invalid bucket dataset id",
         )
     }
 
@@ -197,10 +191,6 @@ impl AgentConfig {
             "GAMJA_SSD_SHARDS_PER_DISK",
             &mut self.storage.ssd_shards_per_disk,
             "invalid GAMJA_SSD_SHARDS_PER_DISK",
-        )?;
-        env.set_bool(
-            "GAMJA_MICROSTORE_ENABLED",
-            &mut self.storage.microstore_shards_enabled,
         )?;
         env.set_opt_str("GAMJA_ZONE", &mut self.storage.zone);
         if let Some(v) = env.get("GAMJA_TIER_ROLE") {

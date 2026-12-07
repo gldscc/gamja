@@ -36,7 +36,7 @@ impl AgentSnapshotRuntime {
         let principal = scheduled_principal_id(&sched_key);
         let interval_ms = ctx.schedule.interval_secs.saturating_mul(1000).max(1);
         let window_id = ctx.now_ms / interval_ms;
-        let durable_state = self.load_run_state(&sched_key)?;
+        let durable_state = self.load_run_state(ctx.target.dataset_id, &sched_key)?;
 
         let mut records: Vec<SnapshotRecord> = ctx
             .existing_locks
@@ -73,6 +73,7 @@ impl AgentSnapshotRuntime {
             match self.create_scheduled_snapshot_with_limits(ctx, &snap_id, &principal, limits) {
                 Ok(Some(created)) => {
                     self.save_run_state(
+                        ctx.target.dataset_id,
                         &sched_key,
                         ScheduleRunState {
                             last_run_ms: ctx.now_ms,
@@ -156,9 +157,14 @@ impl AgentSnapshotRuntime {
         Ok(())
     }
 
-    fn load_run_state(&self, schedule_key: &str) -> Result<Option<ScheduleRunState>> {
+    fn load_run_state(
+        &self,
+        dataset: model::DatasetId,
+        schedule_key: &str,
+    ) -> Result<Option<ScheduleRunState>> {
+        let storage = self.storage_for_dataset(dataset)?;
         let key = snap_sched_state_key(schedule_key);
-        let Some(raw) = self.storage.get(&key)? else {
+        let Some(raw) = storage.get(&key)? else {
             return Ok(None);
         };
         if raw.len() != SNAP_SCHED_STATE_LEN {
@@ -172,12 +178,17 @@ impl AgentSnapshotRuntime {
         }))
     }
 
-    fn save_run_state(&self, schedule_key: &str, state: ScheduleRunState) -> Result<()> {
+    fn save_run_state(
+        &self,
+        dataset: model::DatasetId,
+        schedule_key: &str,
+        state: ScheduleRunState,
+    ) -> Result<()> {
+        let storage = self.storage_for_dataset(dataset)?;
         let key = snap_sched_state_key(schedule_key);
         let mut buf = [0u8; SNAP_SCHED_STATE_LEN];
         buf[..8].copy_from_slice(&state.last_run_ms.to_be_bytes());
         buf[8..16].copy_from_slice(&state.last_window_id.to_be_bytes());
-        self.storage
-            .write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.put(&key, &buf))
+        storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.put(&key, &buf))
     }
 }

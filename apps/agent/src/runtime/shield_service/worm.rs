@@ -1,4 +1,5 @@
-//! WORM snapshot seal, restore, delete, and scope object collection for [`AgentShieldRpc`].
+//! WORM snapshot seal, restore, delete, and scope object collection for [`AgentShieldRpc`],
+//! routed across healthy [`pool::MicroStoreShard`]s by target dataset.
 
 use super::{super::shield::DEFAULT_AGENT_PRINCIPAL, AgentShieldRpc};
 use crate::lifecycle::resolve_target_datasets;
@@ -6,18 +7,33 @@ use contracts::{
     MAX_OBJECT_BATCH,
     security_shield::{MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, validate_path_safe_id},
 };
-use model::{Error, Result, time::now_ms};
+use model::{DatasetId, Error, Result, time::now_ms};
 use pool::{
-    SealWormSnapshotReq, WormLockStore, WormObjectInput, quota_ilm::is_internal_system_key,
+    MicroStoreShard, SealWormSnapshotReq, WormLockStore, WormObjectInput,
+    quota_ilm::is_internal_system_key,
 };
+use std::sync::Arc;
 use transport::{RestoreWormRequest, SealWormRequest};
 
 impl AgentShieldRpc {
-    fn worm_store(&self) -> WormLockStore {
+    fn worm_store_for_shard(shard: &MicroStoreShard) -> WormLockStore {
         WormLockStore::with_slab(
-            self.runtime.blob().store().clone(),
-            std::sync::Arc::clone(self.runtime.blob().slab()),
+            Arc::clone(&shard.store),
+            Arc::clone(shard.pool.blob().slab()),
         )
+    }
+
+    fn primary_worm_store(&self) -> Result<WormLockStore> {
+        let shards = self.runtime.router().healthy_shards();
+        let shard = shards.first().ok_or_else(|| {
+            Error::ResourceExhausted("no healthy micro-store shard available".into())
+        })?;
+        Ok(Self::worm_store_for_shard(shard))
+    }
+
+    fn worm_store_for_dataset(&self, dataset: DatasetId) -> Result<WormLockStore> {
+        let shard = self.runtime.router().shard_for_dataset_healthy(dataset)?;
+        Ok(Self::worm_store_for_shard(&shard))
     }
 
     pub(super) fn handle_worm_seal(&self, req: &SealWormRequest) -> Result<()> {
@@ -43,8 +59,14 @@ impl AgentShieldRpc {
             .sealed_by
             .clone()
             .unwrap_or_else(|| DEFAULT_AGENT_PRINCIPAL.to_owned());
-        let (objects, pinned_receipts) =
-            self.collect_scope_objects(&self.worm_store(), &req.target.scope)?;
+        let (selector, _) = split_scope_selector(&req.target.scope);
+        let targets = resolve_target_datasets(self.runtime.catalog(), selector);
+        let worm = if targets.len() == 1 {
+            self.worm_store_for_dataset(targets[0].dataset_id)?
+        } else {
+            self.primary_worm_store()?
+        };
+        let (objects, pinned_receipts) = self.collect_scope_objects(&req.target.scope)?;
         let seal_req = SealWormSnapshotReq {
             lock_id,
             target: req.target.clone(),
@@ -54,37 +76,53 @@ impl AgentShieldRpc {
             objects,
             pinned_receipts,
         };
-        let _ = self.worm_store().seal_worm_snapshot(&seal_req)?;
+        let _ = worm.seal_worm_snapshot(&seal_req)?;
         Ok(())
     }
 
     pub(super) fn handle_worm_restore(&self, req: &RestoreWormRequest) -> Result<()> {
         req.validate()?;
-        let worm = self.worm_store();
-        if let Some(objects) = self.runtime.objects() {
-            let _ = worm.restore_into_object_service(&req.lock_id, objects.as_ref())?;
-            return Ok(());
+        for shard in self.runtime.router().healthy_shards() {
+            let worm = Self::worm_store_for_shard(&shard);
+            let res = if let Some(objects) = self.runtime.objects() {
+                worm.restore_into_object_service(&req.lock_id, objects.as_ref())
+                    .map(|_| ())
+            } else {
+                worm.restore_from_worm_lock(&req.lock_id).and_then(|r| {
+                    if !r.objects.is_empty() {
+                        Err(Error::backend_message(
+                            "object service unavailable for WORM restore",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            match res {
+                Ok(()) => return Ok(()),
+                Err(Error::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
         }
-        let restored = worm.restore_from_worm_lock(&req.lock_id)?;
-        if !restored.objects.is_empty() {
-            return Err(Error::backend_message(
-                "object service unavailable for WORM restore",
-            ));
-        }
-        Ok(())
+        Err(Error::NotFound)
     }
 
     pub(super) fn handle_worm_delete(&self, lock_id: &str) -> Result<()> {
         validate_path_safe_id(lock_id, "invalid worm lock_id")?;
-        let _ = self
-            .worm_store()
-            .delete_or_expire_worm_lock(lock_id, now_ms())?;
-        Ok(())
+        let ts = now_ms();
+        for shard in self.runtime.router().healthy_shards() {
+            let worm = Self::worm_store_for_shard(&shard);
+            match worm.delete_or_expire_worm_lock(lock_id, ts) {
+                Ok(_) => return Ok(()),
+                Err(Error::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::NotFound)
     }
 
     fn collect_scope_objects(
         &self,
-        worm: &WormLockStore,
         scope: &str,
     ) -> Result<(Vec<WormObjectInput>, Vec<model::PreparedReceipt>)> {
         let Some(objects_svc) = self.runtime.objects() else {
@@ -95,11 +133,12 @@ impl AgentShieldRpc {
         if targets.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let snap = worm.snapshot()?;
         let mut objects = Vec::new();
         let mut pinned_receipts = Vec::new();
 
         for target in targets {
+            let worm = self.worm_store_for_dataset(target.dataset_id)?;
+            let snap = worm.snapshot()?;
             let mut after: Option<String> = None;
             loop {
                 let page = match objects_svc.list_objects(

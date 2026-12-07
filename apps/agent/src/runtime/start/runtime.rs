@@ -82,7 +82,7 @@ pub(super) fn start_rpc_and_metrics(
 
     let rpc_agent_admin = Arc::new(TableTelemetryAgentAdmin::new(
         repl_shield.admin.clone(),
-        data.table_runtime.clone(),
+        data.table_router.clone(),
     ));
     let services = services.with_agent_admin(rpc_agent_admin.clone());
 
@@ -91,7 +91,7 @@ pub(super) fn start_rpc_and_metrics(
     } else {
         start_multiplex(server_cfg, services)?
     };
-    data.table_runtime
+    data.table_router
         .attach_auto_rag_runtime(server.runtime_handle().clone());
     let rpc_addr = server.address();
     let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
@@ -108,7 +108,7 @@ pub(super) fn start_rpc_and_metrics(
         let admin_for_metrics = repl_shield.admin.clone();
         let store_for_metrics = storage.owner.raw_store();
         let rpc_for_metrics = rpc_metrics.clone();
-        let table_for_metrics = data.table_runtime.clone();
+        let table_for_metrics = data.table_router.clone();
         let handle = start_metrics_server(
             metrics_bind,
             Arc::new(move || {
@@ -224,8 +224,8 @@ pub(super) fn spawn_background_workers(
         telem_ref.sample_once().map(|_| ())
     })?;
 
-    // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
-    data.table_runtime.spawn_workers(&workers)?;
+    // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`, `AutoRagWorker`).
+    data.table_router.spawn_workers(&workers)?;
 
     // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
     if let Some(ctrl) = storage

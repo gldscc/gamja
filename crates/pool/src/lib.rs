@@ -208,7 +208,9 @@ pub use backup::{
     SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
     WormLockStore, WormObjectInput,
 };
-pub use microstore::{DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard};
+pub use microstore::{
+    DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryMicroStoreSpec,
+};
 pub use objects::journal::approval as object_approval;
 pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;

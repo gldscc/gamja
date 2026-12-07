@@ -13,15 +13,20 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
-use pool::{IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
-use std::collections::{BTreeMap, BTreeSet};
+use pool::{
+    IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, IntoPoolStorageAccess,
+    quota_ilm::is_internal_system_key,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 impl AgentIlmRuntime {
     /// Execute one bounded deterministic ILM sweep at `now_ms`, honoring optional `signal`.
     pub fn tick_at(&self, now_ms: u64, signal: Option<&ShutdownSignal>) -> Result<IlmTickReport> {
         let mut report = IlmTickReport::default();
-        if self.storage.is_fenced() || self.storage.is_draining() || self.pool_runtime.is_follower()
-        {
+        if self.pool_runtime.is_follower() {
             return Ok(report);
         }
 
@@ -32,7 +37,19 @@ impl AgentIlmRuntime {
             return Ok(report);
         }
 
-        let active_worm_locks = load_active_worm_locks(&self.storage, now_ms)?;
+        let mut active_worm_locks = Vec::new();
+        let mut seen_locks = BTreeSet::new();
+        for shard in self.router.healthy_shards() {
+            let shard_storage = Arc::clone(&shard.store).into_storage_access();
+            if shard_storage.is_fenced() || shard_storage.is_draining() {
+                continue;
+            }
+            for lock in load_active_worm_locks(&shard_storage, now_ms)? {
+                if seen_locks.insert(lock.lock_id.clone()) {
+                    active_worm_locks.push(lock);
+                }
+            }
+        }
         let mut active_keys: BTreeSet<(String, u64)> = BTreeSet::new();
         let mut stopped = false;
         for policy in policies.iter() {
@@ -148,8 +165,12 @@ impl AgentIlmRuntime {
             });
         }
 
+        let target_storage = self.storage_for_dataset(target.dataset_id)?;
+        if target_storage.is_fenced() || target_storage.is_draining() {
+            return Ok(false);
+        }
         let plan = IlmEvaluator::evaluate_for_storage(
-            self.storage.as_ref(),
+            target_storage.as_ref(),
             pool_rules,
             &candidates,
             now_ms,
@@ -189,7 +210,6 @@ mod tests {
         ops::{IlmAction as WireIlmAction, IlmRule as WireIlmRule},
     };
     use model::{DatasetId, ObjectCondition};
-    use pool::IntoPoolStorageAccess;
     use std::sync::Arc;
 
     fn test_policy(policy_id: &str, dataset: &str) -> IlmPolicy {
@@ -227,15 +247,17 @@ mod tests {
             }
         }
         let uploads = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
         let catalog = Catalog::open(
             owner.clone(),
+            Arc::clone(&router),
             &toml::from_str("devices = []").unwrap(),
             None,
             uploads,
         )?;
         let objects = owner.pool().user_objects();
         let runtime = AgentIlmRuntime::new(
-            owner.raw_store().into_storage_access(),
+            router,
             owner.runtime().clone(),
             catalog.clone(),
             objects.clone(),

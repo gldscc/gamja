@@ -7,11 +7,12 @@ use super::base_cfg;
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, DeviceOpRequest, NodeState},
+    containers::{Create, Directory, Kind as ContainerKind},
 };
 use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
-use std::{collections::BTreeMap, path::PathBuf};
-use transport::{AgentClient, ClientConfig, ObjectClient};
+use std::path::PathBuf;
+use transport::{AgentClient, CatalogClient, ClientConfig, ObjectClient};
 
 const TOK: &str = "gamja-agent-device-evacuation-token-32bytes";
 
@@ -41,7 +42,6 @@ fn start_agent(devices: Vec<PathBuf>, join_candidates: Vec<PathBuf>) -> Result<A
     cfg.datasets.devices = devices;
     cfg.datasets.join_candidates = join_candidates;
     cfg.datasets.buckets_enabled = true;
-    cfg.datasets.buckets = BTreeMap::from([("archive".into(), 10)]);
     AgentNode::start(cfg)
 }
 
@@ -115,11 +115,23 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             )
         })
         .collect();
+    let archive_ds = DatasetId(
+        CatalogClient::with_config(cc1.clone())?
+            .create(Create {
+                kind: ContainerKind::Bucket,
+                name: "archive".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+            })?
+            .dataset,
+    );
     let objs1 = ObjectClient::with_config(cc1, 1)?.with_scope("user")?;
     for (key, payload) in &objects {
         let written = objs1
             .put_object(
-                DatasetId(10),
+                archive_ds,
                 key,
                 &mut std::io::Cursor::new(payload),
                 ObjectCondition::Missing,
@@ -190,7 +202,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     let cc2 = ClientConfig::new(node2.rpc_addr(), TOK);
     let objs2 = ObjectClient::with_config(cc2.clone(), 1)?.with_scope("user")?;
     for (key, payload) in &objects {
-        let head = objs2.head_object(DatasetId(10), key).expect("head2");
+        let head = objs2.head_object(archive_ds, key).expect("head2");
         assert_eq!(read_all(&objs2, &head).expect("read2"), *payload);
     }
 
@@ -229,7 +241,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     let cc3 = ClientConfig::new(node3.rpc_addr(), TOK);
     let objs3 = ObjectClient::with_config(cc3, 1)?.with_scope("user")?;
     for (key, payload) in &objects {
-        let head = objs3.head_object(DatasetId(10), key).expect("head3");
+        let head = objs3.head_object(archive_ds, key).expect("head3");
         assert_eq!(read_all(&objs3, &head).expect("read3"), *payload);
     }
     node3.shutdown()

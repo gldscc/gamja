@@ -124,7 +124,10 @@ impl Catalog {
             {
                 continue;
             }
-            match self.pool.filesystem(DatasetId(d), false) {
+            let shard = self
+                .microstore_router
+                .shard_for_dataset_healthy(DatasetId(d))?;
+            match shard.filesystem(DatasetId(d), false) {
                 Ok(_) => continue,
                 Err(Error::NotFound) => return Ok(d),
                 Err(e) => return Err(e),
@@ -149,10 +152,15 @@ impl Catalog {
 
 impl Directory for Catalog {
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
+        self.refresh_from_store_if_stale()?;
         Ok(self.active.load().list(kind))
     }
 
     fn bucket(&self, name: &str) -> Result<DatasetId> {
+        if let Some(c) = self.active.load().get(Kind::Bucket, name) {
+            return Ok(DatasetId(c.dataset));
+        }
+        self.refresh_from_store_if_stale()?;
         self.active
             .load()
             .get(Kind::Bucket, name)
@@ -162,9 +170,13 @@ impl Directory for Catalog {
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
-        let active = self.active.load();
-        if !active.datasets.contains_key(&dataset.0) && self.root_nfs_dataset != Some(dataset.0) {
-            return Err(Error::NotFound);
+        if !self.active.load().datasets.contains_key(&dataset.0)
+            && self.root_nfs_dataset != Some(dataset.0)
+        {
+            self.refresh_from_store_if_stale()?;
+            if !self.active.load().datasets.contains_key(&dataset.0) {
+                return Err(Error::NotFound);
+            }
         }
         Ok(Box::new(lease))
     }
@@ -179,6 +191,7 @@ impl Directory for Catalog {
             ));
         }
         let _mutation = self.mutation.lock();
+        self.refresh_from_store_locked()?;
         self.ensure_active_capacity_and_unique(&r)?;
 
         let k = container_key(r.kind, &r.name);
@@ -236,6 +249,7 @@ impl Directory for Catalog {
 
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
         let _mutation = self.mutation.lock();
+        self.refresh_from_store_locked()?;
         let k = container_key(kind, name);
         let c = self
             .active

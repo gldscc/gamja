@@ -6,7 +6,11 @@ pub mod ops;
 
 use crate::{
     catalog::{QueueRecord, SqsCatalog},
-    cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
+    cell::{
+        QueueRuntime,
+        store::{CellDurableStore, SingleSqsStoreRouter, SqsStoreRouter},
+        wheel::TimingWheel,
+    },
 };
 use contracts::{
     slab::SlabPort,
@@ -53,7 +57,8 @@ impl Default for SqsConfig {
 pub struct SqsEngine {
     pub(crate) config: SqsConfig,
     pub(crate) catalog: Arc<SqsCatalog>,
-    pub(crate) durable: CellDurableStore,
+    pub(crate) store_router: Arc<dyn SqsStoreRouter>,
+    pub(crate) slab: Arc<dyn SlabPort>,
     pub(crate) wheel: Arc<Mutex<TimingWheel>>,
     pub(crate) wheel_wake: Arc<Notify>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
@@ -64,10 +69,27 @@ pub struct SqsEngine {
 }
 
 impl SqsEngine {
-    /// Construct a new [`SqsEngine`] backed by `volume::Store`, mandatory `Arc<dyn SlabPort>`,
+    /// Construct a new [`SqsEngine`] backed by a single `volume::Store`, mandatory `Arc<dyn SlabPort>`,
     /// and `_gamja.sqs.*` over `Arc<dyn TablePort>` + `Arc<dyn PlatformTableEnsurePort>`.
     pub fn open(
         store: Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        config: SqsConfig,
+    ) -> Arc<Self> {
+        Self::open_with_router(
+            Arc::new(SingleSqsStoreRouter::new(store)),
+            slab,
+            table,
+            ensure,
+            config,
+        )
+    }
+
+    /// Construct a new [`SqsEngine`] sharding queue `OverlayWal` cells across [`SqsStoreRouter`].
+    pub fn open_with_router(
+        store_router: Arc<dyn SqsStoreRouter>,
         slab: Arc<dyn SlabPort>,
         table: Arc<dyn TablePort>,
         ensure: Arc<dyn PlatformTableEnsurePort>,
@@ -79,7 +101,6 @@ impl SqsEngine {
             config.region.clone(),
             config.endpoint_base.clone(),
         ));
-        let durable = CellDurableStore::new(store, slab);
         let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms())));
         let wheel_wake = Arc::new(Notify::new());
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -87,7 +108,8 @@ impl SqsEngine {
         let engine = Arc::new(Self {
             config,
             catalog,
-            durable,
+            store_router,
+            slab,
             wheel,
             wheel_wake,
             runtimes: Mutex::new(HashMap::new()),
@@ -125,9 +147,14 @@ impl SqsEngine {
                 return Ok(Arc::clone(rt));
             }
         }
+        let store = self
+            .store_router
+            .store_for_queue(queue.pk.as_bytes())
+            .map_err(SqsError::from_model_error)?;
+        let durable = CellDurableStore::new(store, Arc::clone(&self.slab));
         let rt = Arc::new(QueueRuntime::open(
             queue,
-            self.durable.clone(),
+            durable,
             Arc::clone(&self.wheel),
             Arc::clone(&self.wheel_wake),
         )?);

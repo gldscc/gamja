@@ -1,19 +1,21 @@
 use contracts::{
     containers::UploadActivity,
-    table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
+    table::{
+        AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableKvOp, TableName,
+        TablePort, encode_tkv1_ops,
+    },
 };
 use model::{ChunkId, DatasetId, Error, Result};
 use parking_lot::Mutex;
+use pool::approval::Bytes;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
-    time::Duration,
 };
-use volume::{KvOp, Store};
+use volume::Store;
 
 const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const MAX_CATALOG_VALUE_BYTES: usize = 4096;
-const KV_COMMIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum KvCondition {
@@ -35,16 +37,20 @@ pub(super) fn put_kv(key: String, value: Vec<u8>) -> KvMutation {
     }
 }
 
-/// Atomic pure-KV store over `volume::Store::commit_kv_ops` for local container metadata.
+/// Atomic pure-KV store over Tier-1 replicated `pool::approval::Runtime::commit_table_kv_batch`
+/// (which delegates to `volume::Store::commit_kv_ops` on standalone and `ApprovalJournal` quorum
+/// replication on replicated groups) for cluster-durable container catalog metadata.
 pub(super) struct CatalogKv {
     store: Arc<Store>,
+    runtime: Arc<pool::approval::Runtime>,
     write_lock: Mutex<()>,
 }
 
 impl CatalogKv {
-    pub(super) fn new(store: Arc<Store>) -> Self {
+    pub(super) fn new(store: Arc<Store>, runtime: Arc<pool::approval::Runtime>) -> Self {
         Self {
             store,
+            runtime,
             write_lock: Mutex::new(()),
         }
     }
@@ -158,14 +164,16 @@ impl CatalogKv {
                 .transpose()?;
             encoded.push((full, val));
         }
-        let ops: Vec<KvOp<'_>> = encoded
+        let ops: Vec<TableKvOp<'_>> = encoded
             .iter()
             .map(|(k, v)| match v {
-                Some(bytes) => KvOp::Put(k.as_slice(), bytes.as_slice()),
-                None => KvOp::Delete(k.as_slice()),
+                Some(bytes) => TableKvOp::Put(k.as_slice(), bytes.as_slice()),
+                None => TableKvOp::Delete(k.as_slice()),
             })
             .collect();
-        self.store.commit_kv_ops(&ops, KV_COMMIT_WAIT)
+        let batch = encode_tkv1_ops(ops, 128)?;
+        self.runtime
+            .commit_table_kv_batch(DatasetId::SYSTEM.0, Bytes::from(batch))
     }
 }
 

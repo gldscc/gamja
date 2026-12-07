@@ -90,6 +90,11 @@ impl AutoRagRuntime {
         self.tokio_handle.store(Some(Arc::new(handle)));
     }
 
+    pub fn detach_runtime_handles(&self) {
+        self.reader.store(None);
+        self.tokio_handle.store(None);
+    }
+
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
         self.fastcdc.store(Arc::new(params));
     }

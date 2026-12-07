@@ -1,5 +1,5 @@
 use super::AgentAdminService;
-use crate::table_runtime::TableRuntime;
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use arc_swap::ArcSwapOption;
 use contracts::{
     agent::{
@@ -16,21 +16,21 @@ use std::sync::Arc;
 use transport::RpcMetrics;
 
 /// Decorator around [`AgentAdminService`] that enriches authenticated `/v1/agent/telemetry`
-/// responses with live [`TableTelemetrySummary`] from [`TableRuntime`] and `:7000` [`RpcMetrics`].
+/// responses with live [`TableTelemetrySummary`] from [`MicroStoreTableRouter`] and `:7000` [`RpcMetrics`].
 pub(in crate::runtime) struct TableTelemetryAgentAdmin {
     inner: Arc<AgentAdminService>,
-    table_runtime: Arc<TableRuntime>,
+    table_router: Arc<MicroStoreTableRouter>,
     rpc_metrics: ArcSwapOption<RpcMetrics>,
 }
 
 impl TableTelemetryAgentAdmin {
     pub(in crate::runtime) fn new(
         inner: Arc<AgentAdminService>,
-        table_runtime: Arc<TableRuntime>,
+        table_router: Arc<MicroStoreTableRouter>,
     ) -> Self {
         Self {
             inner,
-            table_runtime,
+            table_router,
             rpc_metrics: ArcSwapOption::empty(),
         }
     }
@@ -52,7 +52,7 @@ impl AgentAdmin for TableTelemetryAgentAdmin {
             .load()
             .as_deref()
             .map_or_else(TableTelemetrySummary::default, RpcMetrics::table_snapshot);
-        telemetry.table = Some(self.table_runtime.telemetry_snapshot(rpc_table));
+        telemetry.table = Some(self.table_router.telemetry_snapshot(rpc_table));
         Ok(telemetry)
     }
 
