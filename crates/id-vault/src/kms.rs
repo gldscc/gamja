@@ -5,7 +5,7 @@
 
 use crate::{
     audit::{AuditInput, AuditLog},
-    authz_bridge::{VaultAuthz, VerifiedCaller},
+    authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
     kms_crypto::{
         generate_key_material, kms_decode_header, kms_decrypt, kms_encrypt, sign_with_key,
@@ -60,7 +60,7 @@ pub(crate) struct KmsAliasRecord {
 pub struct KmsService {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
-    pub authz: Arc<VaultAuthz>,
+    pub authz: Arc<IamBridge>,
     pub audit: Arc<AuditLog>,
     pub region: String,
 }
@@ -69,7 +69,7 @@ impl KmsService {
     pub fn new(
         store: VaultStore,
         keys: Arc<KeyHierarchy>,
-        authz: Arc<VaultAuthz>,
+        authz: Arc<IamBridge>,
         audit: Arc<AuditLog>,
         region: impl Into<String>,
     ) -> Self {

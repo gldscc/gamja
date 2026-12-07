@@ -6,10 +6,14 @@ mod token;
 pub(crate) mod trust;
 pub mod user;
 
-pub(crate) use cache::{CachedServiceAccountInput, CachedSigningSession, StsSessionCache};
+pub(crate) use cache::{CachedSigningSession, CachedStaticKeyInput, StsSessionCache};
 pub(crate) use token::key;
 pub(super) use token::{Issued, validate_session_name};
-pub use token::{SigningCredential, SigningSession, TemporaryCredentials};
+pub use token::{
+    STS_ACCESS_KEY_LEN, STS_ACCESS_KEY_PREFIX, SigningCredential, SigningSession,
+    TemporaryCredentials, is_sts_access_key,
+};
+pub use trust::TrustEvalParams;
 pub use user::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
 
 use crate::{
@@ -33,6 +37,21 @@ pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AssumeWebIdentityParams<'a> {
     pub token: &'a str,
+    pub role_arn: &'a str,
+    pub session_name: &'a str,
+    pub duration_seconds: Option<u64>,
+    pub session_policy_json: Option<&'a str>,
+    pub tags: &'a [(String, String)],
+    pub transitive_tag_keys: &'a [String],
+    pub source_identity: Option<&'a str>,
+}
+
+/// Verified OIDC token identity passed into [`Authority::issue_verified_web_identity`].
+#[derive(Clone, Debug)]
+pub struct VerifiedWebIdentityInput<'a> {
+    pub identity: crate::identity::Identity,
+    pub token_exp: u64,
+    pub email_verified: Option<bool>,
     pub role_arn: &'a str,
     pub session_name: &'a str,
     pub duration_seconds: Option<u64>,
@@ -167,10 +186,89 @@ impl Authority {
         self.assume_web_identity_authz(params, role).await
     }
 
+    /// Verify an external OIDC / K8s workload JWT against configured external OIDC providers.
+    pub async fn verify_external_workload_token(
+        &self,
+        token: &str,
+    ) -> Result<(crate::identity::Identity, u64)> {
+        let _permit = self.enter()?;
+        self.verify_external(token, None).await
+    }
+
+    /// Evaluate a role's trust policy against `trust_principal` via `Authority::authorizer()`.
+    pub fn check_role_trust(
+        &self,
+        role: &RoleRecord,
+        trust_principal: &Principal,
+        params: &TrustEvalParams<'_>,
+    ) -> Result<()> {
+        trust::evaluate_role_trust(&self.authorizer, role, trust_principal, params)
+    }
+
+    /// Issue AWS-standard `ASIA...` STS credentials for a caller whose OIDC token was already
+    /// verified (e.g. by `gamja-id`'s OIDC 1.0 IdP or an external workload OIDC verifier).
+    pub async fn issue_verified_web_identity(
+        &self,
+        input: VerifiedWebIdentityInput<'_>,
+    ) -> Result<assume::AssumedRoleCredentials> {
+        let _permit = self.enter()?;
+        validate_session_name(input.session_name)?;
+        if let Some(policy_json) = input.session_policy_json {
+            compile_policy(policy_json, PolicyKind::Session)?;
+        }
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(input.role_arn)?
+            .ok_or(Error::Unauthorized)?;
+        let credentials = self
+            .issue_web_identity_for_role(
+                role,
+                input.identity,
+                input.token_exp,
+                input.email_verified,
+                AssumeWebIdentityParams {
+                    token: "",
+                    role_arn: input.role_arn,
+                    session_name: input.session_name,
+                    duration_seconds: input.duration_seconds,
+                    session_policy_json: input.session_policy_json,
+                    tags: input.tags,
+                    transitive_tag_keys: input.transitive_tag_keys,
+                    source_identity: input.source_identity,
+                },
+            )
+            .await?;
+        let assumed_role_id = format!("{}:{}", credentials.access_key_id, input.session_name);
+        let assumed_role_arn = format_assumed_role_user_arn(input.role_arn, input.session_name)?;
+        Ok(assume::AssumedRoleCredentials {
+            credentials,
+            assumed_role_id,
+            assumed_role_arn,
+        })
+    }
+
     async fn assume_web_identity_authz(
         &self,
         params: AssumeWebIdentityParams<'_>,
         role: RoleRecord,
+    ) -> Result<TemporaryCredentials> {
+        let (identity, token_exp) = self.verify_external(params.token, None).await?;
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<bool>().ok());
+        self.issue_web_identity_for_role(role, identity, token_exp, email_verified, params)
+            .await
+    }
+
+    async fn issue_web_identity_for_role(
+        &self,
+        role: RoleRecord,
+        mut identity: crate::identity::Identity,
+        token_exp: u64,
+        email_verified: Option<bool>,
+        params: AssumeWebIdentityParams<'_>,
     ) -> Result<TemporaryCredentials> {
         if !role.enabled {
             return Err(Error::Unauthorized);
@@ -183,11 +281,11 @@ impl Authority {
                 "invalid STS duration or role session name".into(),
             ));
         }
-        let (mut identity, token_exp) = self.verify_external(params.token, None).await?;
-        if self
-            .scim_enrichment(&identity)
-            .await?
-            .is_some_and(|s| !s.active)
+        if identity.provider != crate::identity::IdentityProvider::Local
+            && self
+                .scim_enrichment(&identity)
+                .await?
+                .is_some_and(|s| !s.active)
         {
             return Err(Error::Unauthorized);
         }
@@ -254,6 +352,7 @@ impl Authority {
                 now_secs,
                 request_tags: &merged.request,
                 external_id: None,
+                email_verified,
                 require_tag_session,
             },
         )?;
@@ -267,6 +366,7 @@ impl Authority {
             session_policy_json: params.session_policy_json.map(str::to_owned),
             chain_depth: 0,
             revocation_epoch: None,
+            email_verified,
         })
         .await
     }
@@ -293,8 +393,8 @@ impl Authority {
             }
             return Ok(Some(self.signing_session_from_cached(&cached)));
         }
-        if crate::service_account::is_service_account_key(access) {
-            return self.service_account_signing_session(access).await;
+        if crate::static_key::is_static_access_key(access) {
+            return self.static_key_signing_session(access).await;
         }
         let key = match key(access) {
             Ok(key) => key,
@@ -334,6 +434,7 @@ impl Authority {
             account_id: account_id.unwrap_or(DEFAULT_ACCOUNT_ID).to_owned(),
             user_id,
             session_name: Some(issued.session_name.clone()),
+            email_verified: issued.email_verified,
             identity: Some(Arc::new(issued.identity)),
             authz_principal: Some(authz_principal),
             #[cfg(test)]
@@ -384,7 +485,7 @@ impl Authority {
     }
 
     pub async fn lookup(&self, access: &str) -> Result<Option<SigningCredential>> {
-        if crate::service_account::is_service_account_key(access) {
+        if crate::static_key::is_static_access_key(access) {
             return Ok(self.signing_session(access).await?.map(|s| s.credential));
         }
         let _permit = self.enter()?;
@@ -403,7 +504,7 @@ impl Authority {
         action: &str,
         resource: &str,
     ) -> Result<bool> {
-        if crate::service_account::is_service_account_key(access) {
+        if crate::static_key::is_static_access_key(access) {
             if token.is_some() {
                 return Ok(false);
             }
@@ -440,6 +541,7 @@ impl Authority {
             let authz_p = build_inline_sts_principal(access, &issued)?;
             let mut req =
                 crate::authz::AuthzRequest::new(action, resource).with_inline_policy(inline_json);
+            req.email_verified = issued.email_verified;
             if let Some(sp_json) = issued.session_policy_json.as_deref() {
                 req = req.with_session_policy(sp_json);
             }
@@ -460,6 +562,7 @@ impl Authority {
         };
         let authz_p = trust::build_sts_authz_principal(access, &issued, &role, scim_active)?;
         let mut req = crate::authz::AuthzRequest::new(action, resource);
+        req.email_verified = issued.email_verified;
         if let Some(sp_json) = issued.session_policy_json.as_deref() {
             req = req.with_session_policy(sp_json);
         }
@@ -552,7 +655,7 @@ mod tests {
     }
 
     fn seed_issued(auth: &Authority, idx: u8, sub: &str, expires: u64) -> String {
-        let access = format!("GJAS{idx:032X}");
+        let access = format!("ASIA{idx:016X}");
         let issued = Issued {
             identity: Identity {
                 issuer: ISS.into(),
@@ -567,6 +670,7 @@ mod tests {
             session_policy_json: None,
             chain_depth: 0,
             revocation_epoch: None,
+            email_verified: None,
         };
         auth.records
             .save(&key(&access).unwrap(), &records::encode(&issued).unwrap())

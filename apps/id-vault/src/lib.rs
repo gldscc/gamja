@@ -1,11 +1,10 @@
-//! Standalone/Cluster `gamja-id` daemon (`:8084` HTTP + `:9090` probes).
+//! Cluster-native `gamja-id` daemon (`:8084` HTTP + `:9090` probes).
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod node;
-mod standalone;
 
-pub use config::{IdVaultAppConfig, VaultStorageMode};
+pub use config::IdVaultAppConfig;
 pub use node::{IdVaultNode, NodePhase};
 
 use gateway_kit::{AsyncGateway, CliSpec, GatewayRuntime};

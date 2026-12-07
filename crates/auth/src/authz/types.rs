@@ -335,6 +335,7 @@ pub struct AuthzRequest<'a> {
     pub resource_policy_json: Option<&'a str>,
     pub resource_policy_namespace: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
+    pub email_verified: Option<bool>,
     pub tag_loader: Option<LazyTagLoader<'a>>,
 }
 
@@ -359,6 +360,7 @@ impl<'a> AuthzRequest<'a> {
             resource_policy_json: None,
             resource_policy_namespace: None,
             allow_console_admin: None,
+            email_verified: None,
             tag_loader: None,
         }
     }

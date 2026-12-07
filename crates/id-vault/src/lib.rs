@@ -21,7 +21,8 @@ pub mod tables;
 
 use ::http::{HeaderMap, Method, Response};
 use audit::AuditLog;
-use authz_bridge::VaultAuthz;
+use auth::Authority;
+use authz_bridge::IamBridge;
 use bytes::Bytes;
 use crypto::{KeyHierarchy, UnsealProvider};
 use http_body_util::Full;
@@ -64,10 +65,11 @@ impl Default for IdVaultConfig {
 #[derive(Clone)]
 pub struct IdVaultService {
     pub store: VaultStore,
+    pub authority: Arc<Authority>,
     pub keys: Arc<KeyHierarchy>,
     pub audit: Arc<AuditLog>,
     pub dir: DirectoryService,
-    pub authz: Arc<VaultAuthz>,
+    pub iam: Arc<IamBridge>,
     pub email_verifier: Arc<EmailVerifier>,
     pub idp: Arc<OidcIdp>,
     pub sts: Arc<StsService>,
@@ -81,18 +83,16 @@ pub struct IdVaultService {
 impl IdVaultService {
     pub fn new(
         store: VaultStore,
+        authority: Arc<Authority>,
         unseal: Arc<dyn UnsealProvider>,
         cfg: IdVaultConfig,
         override_mail_sender: Option<Arc<dyn idp::MailSender>>,
     ) -> Arc<Self> {
+        authority.register_local_issuer(&cfg.issuer);
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));
         let dir = DirectoryService::new(store.clone(), Arc::clone(&keys));
-        let authz = Arc::new(VaultAuthz::new(
-            store.clone(),
-            Arc::clone(&keys),
-            &cfg.region,
-        ));
+        let iam = Arc::new(IamBridge::new(Arc::clone(&authority), &cfg.region));
         let email_verifier = Arc::new(EmailVerifier::new(
             store.clone(),
             dir.clone(),
@@ -110,37 +110,38 @@ impl IdVaultService {
         idp_inner.allow_loopback_webhooks = cfg.allow_loopback_webhooks;
         let idp = Arc::new(idp_inner);
         let sts = Arc::new(StsService::new(
-            Arc::clone(&authz),
+            Arc::clone(&iam),
             Arc::clone(&idp),
             Arc::clone(&audit),
         ));
         let secrets = Arc::new(SecretsManager::new(
             store.clone(),
             Arc::clone(&keys),
-            Arc::clone(&authz),
+            Arc::clone(&iam),
             Arc::clone(&audit),
             &cfg.region,
         ));
         let kms = Arc::new(KmsService::new(
             store.clone(),
             Arc::clone(&keys),
-            Arc::clone(&authz),
+            Arc::clone(&iam),
             Arc::clone(&audit),
             &cfg.region,
         ));
         let pki_ssh = Arc::new(PkiSshService::new(
             store.clone(),
             Arc::clone(&keys),
-            Arc::clone(&authz),
+            Arc::clone(&iam),
             Arc::clone(&audit),
             &cfg.region,
         ));
         Arc::new(Self {
             store,
+            authority,
             keys,
             audit,
             dir,
-            authz,
+            iam,
             email_verifier,
             idp,
             sts,

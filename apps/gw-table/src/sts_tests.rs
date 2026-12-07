@@ -13,7 +13,8 @@ use crate::{
 use auth::{
     Authority, Config, WorkloadOidcConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4 as auth_sign_v4},
+    sigv4::{SigV4Credentials, SigV4Request, sha256_hex, sign_v4 as auth_sign_v4},
+    sts::{AssumeWebIdentityParams, TemporaryCredentials, assume::AssumeRoleRequest},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::{
@@ -198,41 +199,77 @@ mod rs256 {
 fn now_secs() -> u64 {
     model::time::now_secs()
 }
-fn form_enc(ps: &[(&str, &str)]) -> Vec<u8> {
-    let pct = |s: &str| {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect::<String>()
-    };
-    ps.iter()
-        .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-        .into_bytes()
-}
-fn tag(xml: &str, t: &str) -> String {
-    let o = format!("<{t}>");
-    let i = xml.find(&o).unwrap() + o.len();
-    xml[i..i + xml[i..].find(&format!("</{t}>")).unwrap()].to_owned()
-}
 struct Creds(String, String, Option<String>);
 impl Creds {
-    fn from_xml(x: &str) -> Self {
+    fn from_temp(t: TemporaryCredentials) -> Self {
         Self(
-            tag(x, "AccessKeyId"),
-            tag(x, "SecretAccessKey"),
-            Some(tag(x, "SessionToken")),
+            t.access_key_id,
+            t.secret_access_key.expose_secret().to_owned(),
+            Some(t.session_token),
         )
     }
     fn no_tok(&self) -> Self {
         Self(self.0.clone(), self.1.clone(), None)
     }
+}
+
+async fn sts_assume_role_sigv4(
+    authority: &Authority,
+    c: &Creds,
+    params: AssumeRoleRequest<'_>,
+) -> Result<auth::sts::assume::AssumedRoleCredentials> {
+    let body = b"Action=AssumeRole&Version=2011-06-15";
+    let (host, dt, hash) = (
+        "sts.gamja.internal",
+        format_amz_date(now_secs()),
+        sha256_hex(body),
+    );
+    let mut sh = vec![
+        ("host", host),
+        (contracts::headers::amz::CONTENT_SHA256, &hash),
+        (contracts::headers::amz::DATE, &dt),
+    ];
+    if let Some(t) = c.2.as_deref() {
+        sh.push((contracts::headers::amz::SECURITY_TOKEN, t));
+    }
+    sh.sort_by_key(|a| a.0);
+    let az = auth_sign_v4(
+        SigV4Credentials {
+            access_key: &c.0,
+            secret_key: &c.1,
+            region: "us-east-1",
+            service: "sts",
+        },
+        "POST",
+        "/",
+        "",
+        &sh,
+        &dt,
+        &hash,
+    );
+    let mut hdrs = http::HeaderMap::new();
+    hdrs.insert("host", host.parse().unwrap());
+    hdrs.insert(contracts::headers::amz::DATE, dt.parse().unwrap());
+    hdrs.insert(
+        contracts::headers::amz::CONTENT_SHA256,
+        hash.parse().unwrap(),
+    );
+    if let Some(t) = c.2.as_deref() {
+        hdrs.insert(contracts::headers::amz::SECURITY_TOKEN, t.parse().unwrap());
+    }
+    hdrs.insert("authorization", az.parse().unwrap());
+    authority
+        .assume_role_sigv4(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &hdrs,
+                body,
+            },
+            params,
+        )
+        .await
 }
 
 async fn http(
@@ -345,14 +382,18 @@ async fn ddb(addr: SocketAddr, op: &str, c: &Creds, body: &Value) -> (u16, Value
     (st, serde_json::from_str(&s).unwrap_or(Value::Null))
 }
 async fn vec_q(addr: SocketAddr, c: &Creds, body: &Value) -> (u16, Value) {
+    let mut payload = body.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("TableName".into(), json!("orders"));
+    }
     let (st, s) = signed(
         addr,
-        "/v1/tables/orders/vectors/query",
+        "/",
         "application/json",
-        None,
+        Some("GamjaVector_20260101.QueryVectors"),
         "gamjavector",
         c,
-        &serde_json::to_vec(body).unwrap(),
+        &serde_json::to_vec(&payload).unwrap(),
     )
     .await;
     (st, serde_json::from_str(&s).unwrap_or(Value::Null))
@@ -543,29 +584,22 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         "k1",
     );
     let sp = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:GetItem","gamjavector:QueryVectors","sts:AssumeRole"],"Resource":["arn:aws:dynamodb:us-east-1:000000000000:table/orders","arn:aws:iam::123456789012:role/k8s-table-hop1"]}]}"#;
-    let (st, _, xml) = http(
-        auth_addr,
-        "POST",
-        "/sts",
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        &form_enc(&[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", r_ent),
-            ("RoleSessionName", "k8s-tbl"),
-            ("DurationSeconds", "1800"),
-            ("WebIdentityToken", &jwt),
-            ("Policy", sp),
-        ]),
-    )
-    .await;
-    assert_eq!(st, 200);
-    let c0 = Creds::from_xml(&xml);
-    assert!(c0.0.starts_with("GJAS"));
+    let c0 = Creds::from_temp(
+        auth.assume_web_identity_params(AssumeWebIdentityParams {
+            token: &jwt,
+            role_arn: r_ent,
+            session_name: "k8s-tbl",
+            duration_seconds: Some(1800),
+            session_policy_json: Some(sp),
+            ..Default::default()
+        })
+        .await?,
+    );
+    assert!(c0.0.starts_with("ASIA") && c0.0.len() == 20);
 
     let put_b = json!({"TableName":"orders","Item":{"pk":{"S":"ord-1"},"sk":{"N":"1"},"emb":{"V":[1.0,0.0]}}});
     let get_b = json!({"TableName":"orders","Key":{"pk":{"S":"ord-1"},"sk":{"N":"1"}}});
-    let vec_b = json!({"index_name":"emb_idx","vector":[1.0,0.0],"top_k":3});
+    let vec_b = json!({"IndexName":"emb_idx","Vector":[1.0,0.0],"TopK":3});
     let deny = Some(DynamoErrorCode::AccessDeniedException.wire_type());
     let unrec = Some(DynamoErrorCode::UnrecognizedClientException.wire_type());
 
@@ -573,7 +607,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
     let (st, r) = ddb(tbl, "GetItem", &c0, &get_b).await;
     assert_eq!((st, r["Item"]["pk"]["S"].as_str()), (200, Some("ord-1")));
     assert_eq!(
-        vec_q(tbl, &c0, &vec_b).await.1["hits"]
+        vec_q(tbl, &c0, &vec_b).await.1["Hits"]
             .as_array()
             .unwrap()
             .len(),
@@ -587,54 +621,41 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         assert_eq!((st, e["__type"].as_str()), (400, exp.as_deref()));
     }
 
-    let h1_f = form_enc(&[
-        ("Action", "AssumeRole"),
-        ("Version", "2011-06-15"),
-        ("RoleArn", r_h1),
-        ("RoleSessionName", "hop1-ro"),
-        ("DurationSeconds", "900"),
-        (
-            "Policy",
-            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:aws:dynamodb:us-east-1:000000000000:table/orders"}]}"#,
-        ),
-    ]);
-    let (st, h1_xml) = signed(
-        auth_addr,
-        "/sts",
-        "application/x-www-form-urlencoded",
-        None,
-        "sts",
-        &c0,
-        &h1_f,
-    )
-    .await;
-    assert_eq!(st, 200);
-    let c1 = Creds::from_xml(&h1_xml);
+    let c1 = Creds::from_temp(
+        sts_assume_role_sigv4(
+            &auth,
+            &c0,
+            AssumeRoleRequest {
+                role_arn: r_h1,
+                role_session_name: "hop1-ro",
+                duration_seconds: Some(900),
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:aws:dynamodb:us-east-1:000000000000:table/orders"}]}"#,
+                ),
+                ..Default::default()
+            },
+        )
+        .await?
+        .credentials,
+    );
     assert_eq!(ddb(tbl, "GetItem", &c1, &get_b).await.0, 200);
     assert_eq!(
         ddb(tbl, "PutItem", &c1, &put_b).await.1["__type"].as_str(),
         deny.as_deref()
     );
-    let h2_f = form_enc(&[
-        ("Action", "AssumeRole"),
-        ("Version", "2011-06-15"),
-        ("RoleArn", r_h2),
-        ("RoleSessionName", "hop2-denied"),
-    ]);
-    assert_eq!(
-        signed(
-            auth_addr,
-            "/sts",
-            "application/x-www-form-urlencoded",
-            None,
-            "sts",
+    assert!(matches!(
+        sts_assume_role_sigv4(
+            &auth,
             &c1,
-            &h2_f
+            AssumeRoleRequest {
+                role_arn: r_h2,
+                role_session_name: "hop2-denied",
+                ..Default::default()
+            },
         )
-        .await
-        .0,
-        403
-    );
+        .await,
+        Err(model::Error::Unauthorized)
+    ));
 
     // 1b. dynamodb:LeadingKeys row-level tenant isolation via PrincipalTag/tenant_id.
     let t_jwt = rs256::sign_jwt(
@@ -645,28 +666,18 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         }),
         "k1",
     );
-    let (st_t, _, xml_t) = http(
-        auth_addr,
-        "POST",
-        "/sts",
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        &form_enc(&[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            (
-                "RoleArn",
-                "arn:aws:iam::123456789012:role/tenant-ddb-worker",
-            ),
-            ("RoleSessionName", "acme-ddb"),
-            ("DurationSeconds", "1800"),
-            ("WebIdentityToken", &t_jwt),
-            ("Tags.member.1.Key", "tenant_id"),
-            ("Tags.member.1.Value", "acme"),
-        ]),
-    )
-    .await;
-    assert_eq!(st_t, 200);
-    let ct = Creds::from_xml(&xml_t);
+    let t_tags = [("tenant_id".to_owned(), "acme".to_owned())];
+    let ct = Creds::from_temp(
+        auth.assume_web_identity_params(AssumeWebIdentityParams {
+            token: &t_jwt,
+            role_arn: "arn:aws:iam::123456789012:role/tenant-ddb-worker",
+            session_name: "acme-ddb",
+            duration_seconds: Some(1800),
+            tags: &t_tags,
+            ..Default::default()
+        })
+        .await?,
+    );
     let acme_put = json!({"TableName":"orders","Item":{"pk":{"S":"acme"},"sk":{"N":"1"}}});
     let beta_put = json!({"TableName":"orders","Item":{"pk":{"S":"beta"},"sk":{"N":"1"}}});
     let acme_get = json!({"TableName":"orders","Key":{"pk":{"S":"acme"},"sk":{"N":"1"}}});
@@ -704,7 +715,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         );
     }
 
-    // 2. Managed SA (GJSA): allow, out-of-policy deny, quarantine, PATCH disable/narrow, DELETE.
+    // 2. Managed static IAM key (AKIA): allow, out-of-policy deny, quarantine, PATCH disable/narrow, DELETE.
     let org = "http://127.0.0.1:8080";
     let (st, hdrs, lbody) = http(
         auth_addr,
@@ -743,7 +754,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         let (st, _, r) = http(
             auth_addr,
             "POST",
-            "/auth/service-accounts",
+            "/auth/v1/static-keys",
             &ah,
             req.as_bytes(),
         )
@@ -756,7 +767,8 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
             None,
         );
         assert!(
-            c.0.starts_with("GJSA")
+            c.0.starts_with("AKIA")
+                && c.0.len() == 20
                 && ddb(tbl, "PutItem", &c, &put_b).await.0 == 200
                 && vec_q(tbl, &c, &vec_b).await.0 == 200
         );
@@ -799,7 +811,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
     auth.set_quarantine_block_reads(false);
     auth.replace_quarantine_list(vec![])?;
 
-    let pp = format!("/auth/service-accounts/{}", sa_p.0);
+    let pp = format!("/auth/v1/static-keys/{}", sa_p.0);
     assert_eq!(
         http(auth_addr, "PATCH", &pp, &ah, br#"{"disabled":true}"#)
             .await
@@ -826,7 +838,7 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         http(
             auth_addr,
             "DELETE",
-            &format!("/auth/service-accounts/{}", sa_d.0),
+            &format!("/auth/v1/static-keys/{}", sa_d.0),
             &ah[1..],
             b""
         )
@@ -902,7 +914,7 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     let (st, _, r) = http(
         seed_addr,
         "POST",
-        "/auth/service-accounts",
+        "/auth/v1/static-keys",
         &[
             ("Content-Type", "application/json"),
             ("Cookie", &ck),

@@ -149,7 +149,8 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         )
         .await?;
     assert!(
-        k8s_creds.access_key_id.starts_with("GJAS")
+        k8s_creds.access_key_id.starts_with("ASIA")
+            && k8s_creds.access_key_id.len() == 20
             && auth
                 .authorize(
                     &k8s_creds.access_key_id,

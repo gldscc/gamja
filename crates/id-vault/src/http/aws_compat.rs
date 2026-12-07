@@ -21,7 +21,7 @@ use model::{Error, Result, time::now_secs};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::IpAddr};
 
-pub fn handle_aws_and_vault_route(
+pub async fn handle_aws_and_vault_route(
     svc: &IdVaultService,
     method: &Method,
     path: &str,
@@ -43,7 +43,7 @@ pub fn handle_aws_and_vault_route(
                 body,
                 _remote_ip: remote_ip,
             };
-            let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]) {
+            let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
                 Ok(c) => c,
                 Err(e) => return amz_error_resp(&e),
             };
@@ -66,7 +66,7 @@ pub fn handle_aws_and_vault_route(
                 body,
                 _remote_ip: remote_ip,
             };
-            let caller = match verify_sigv4(svc, ctx, &["kms"]) {
+            let caller = match verify_sigv4(svc, ctx, &["kms"]).await {
                 Ok(c) => c,
                 Err(e) => return amz_error_resp(&e),
             };
@@ -97,12 +97,12 @@ pub fn handle_aws_and_vault_route(
                 body,
                 _remote_ip: remote_ip,
             };
-            match verify_sigv4(svc, ctx, &["sts"]) {
+            match verify_sigv4(svc, ctx, &["sts"]).await {
                 Ok(c) => Some(c),
                 Err(e) => return xml_error_resp(&e),
             }
         };
-        return match svc.sts.handle_query(&params, caller.as_ref()) {
+        return match svc.sts.handle_query(&params, caller.as_ref()).await {
             Ok(xml) => xml_resp(StatusCode::OK, xml),
             Err(e) => xml_error_resp(&e),
         };
@@ -118,7 +118,7 @@ pub fn handle_aws_and_vault_route(
             body,
             _remote_ip: remote_ip,
         };
-        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["secretsmanager"]) {
+        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["secretsmanager"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
@@ -162,7 +162,7 @@ pub fn handle_aws_and_vault_route(
             body,
             _remote_ip: remote_ip,
         };
-        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["pki"]) {
+        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["pki"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
@@ -189,7 +189,7 @@ pub fn handle_aws_and_vault_route(
             body,
             _remote_ip: remote_ip,
         };
-        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["ssh"]) {
+        let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["ssh"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
@@ -239,24 +239,26 @@ struct HttpReqCtx<'a> {
     _remote_ip: Option<IpAddr>,
 }
 
-fn verify_sigv4(
+async fn verify_sigv4(
     svc: &IdVaultService,
     ctx: HttpReqCtx<'_>,
     services: &[&str],
 ) -> Result<VerifiedCaller> {
-    svc.authz.verify_sigv4(
-        SigV4Request {
-            method: ctx.method.as_str(),
-            path: ctx.path,
-            query: ctx.query,
-            headers: ctx.headers,
-            body: ctx.body.as_ref(),
-        },
-        services,
-    )
+    svc.iam
+        .verify_sigv4(
+            SigV4Request {
+                method: ctx.method.as_str(),
+                path: ctx.path,
+                query: ctx.query,
+                headers: ctx.headers,
+                body: ctx.body.as_ref(),
+            },
+            services,
+        )
+        .await
 }
 
-fn authenticate_sigv4_or_bearer(
+async fn authenticate_sigv4_or_bearer(
     svc: &IdVaultService,
     ctx: HttpReqCtx<'_>,
     services: &[&str],
@@ -268,7 +270,7 @@ fn authenticate_sigv4_or_bearer(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.starts_with("AWS4-HMAC-SHA256"))
     {
-        return verify_sigv4(svc, ctx, services);
+        return verify_sigv4(svc, ctx, services).await;
     }
     let tok = bearer_or_vault_token(ctx.headers).ok_or(Error::Unauthorized)?;
     let claims = svc.idp.verify_access_token(tok)?;
@@ -313,6 +315,8 @@ fn authenticate_sigv4_or_bearer(
         email_verified: claims.email_verified,
         chain_depth: 0,
         expires_at_sec: Some(claims.exp),
+        access_key_id: None,
+        signing_session: None,
     })
 }
 

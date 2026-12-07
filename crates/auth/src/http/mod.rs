@@ -40,8 +40,7 @@ use tokio::{
     task::JoinHandle,
 };
 use wire::{
-    body, body_json, catalog_json, field, json, json_no_store_response, request_cookie, sts_error,
-    text,
+    body, body_json, catalog_json, field, json, json_no_store_response, request_cookie, text,
 };
 
 pub struct RunningServer {
@@ -190,14 +189,9 @@ impl Authority {
         ) {
             return text(403, "untrusted transport");
         }
-        let sts =
-            request.method() == http::Method::POST && matches!(request.uri().path(), "/" | "/sts");
         match self.route(request, peer).await {
             Ok(response) => response,
             Err(error) => {
-                if sts {
-                    return sts_error(&error);
-                }
                 let (status, message) = gateway_denial(&error);
                 text(status, message)
             }
@@ -271,9 +265,9 @@ impl Authority {
                 {
                     return Ok(response);
                 }
-                if path == "/auth/service-accounts" || path.starts_with("/auth/service-accounts/") {
+                if path == "/auth/v1/static-keys" || path.starts_with("/auth/v1/static-keys/") {
                     return self
-                        .handle_service_account_route(&method, &path, &cookie, &csrf, request)
+                        .handle_static_key_route(&method, &path, &cookie, &csrf, request)
                         .await;
                 }
                 let client_peer = front_door::TrustedProxy::from_slices(
@@ -281,7 +275,7 @@ impl Authority {
                     &self.config.network.trusted_proxy_cidrs,
                 )
                 .client_ip(peer, request.headers());
-                self.handle_auth_or_sts(
+                self.handle_auth_route(
                     request,
                     routes::AuthRouteContext {
                         peer: client_peer,
@@ -450,15 +444,15 @@ fn validate_http_route_request<B>(
     if query.len() > max_query {
         return Err(Error::InvalidArgument("query too long".into()));
     }
-    let service_account_mutation = matches!(*method, http::Method::PATCH | http::Method::DELETE)
-        && (path == "/auth/service-accounts" || path.starts_with("/auth/service-accounts/"));
+    let static_key_mutation = matches!(*method, http::Method::PATCH | http::Method::DELETE)
+        && (path == "/auth/v1/static-keys" || path.starts_with("/auth/v1/static-keys/"));
     let authz_mutation = matches!(
         *method,
         http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
     ) && path.starts_with("/auth/v1/authz/")
         && !request.headers().contains_key("authorization");
     if ((*method == http::Method::POST && !path.starts_with("/auth/v1/authz/"))
-        || service_account_mutation
+        || static_key_mutation
         || authz_mutation)
         && path != "/auth/saml/acs"
         && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))

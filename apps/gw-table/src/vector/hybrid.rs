@@ -24,24 +24,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use transport::PooledTableClient;
 
-/// Handle REST `POST /v1/vector/hybrid` or `POST /v1/tables/{table}/vectors/hybrid`.
-pub fn handle_rest_hybrid_search(
-    table_override: Option<&str>,
-    body: &Value,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    VectorSearchPipeline::<HybridPlan>::dispatch_http(
-        table_override,
-        body,
-        executor,
-        vector_backend,
-        admission,
-        false,
-    )
-}
-
 /// Handle `X-Amz-Target: GamjaVector_20260101.HybridSearch`.
 pub fn handle_target_hybrid_search(
     body: &Value,
@@ -56,24 +38,6 @@ pub fn handle_target_hybrid_search(
         vector_backend,
         admission,
         true,
-    )
-}
-
-/// Handle REST `POST /v1/vector/multivec` or `POST /v1/tables/{table}/vectors/multivec`.
-pub fn handle_rest_multivec_search(
-    table_override: Option<&str>,
-    body: &Value,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    VectorSearchPipeline::<MultiVecPlan>::dispatch_http(
-        table_override,
-        body,
-        executor,
-        vector_backend,
-        admission,
-        false,
     )
 }
 

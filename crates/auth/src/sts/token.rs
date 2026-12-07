@@ -42,6 +42,7 @@ pub struct SigningSession {
     pub(crate) account_id: String,
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
+    pub(crate) email_verified: Option<bool>,
 }
 
 impl SigningSession {
@@ -59,6 +60,10 @@ impl SigningSession {
 
     pub fn chain_depth(&self) -> u8 {
         self.chain_depth
+    }
+
+    pub fn email_verified(&self) -> Option<bool> {
+        self.email_verified
     }
 
     pub fn inline_policy_json(&self) -> Option<&str> {
@@ -119,6 +124,7 @@ impl SigningSession {
             return Ok(false);
         };
         let mut req = crate::authz::AuthzRequest::new(action, resource);
+        req.email_verified = self.email_verified;
         if let Some(inline) = &self.inline_policy_json {
             req = req.with_inline_policy(inline);
         }
@@ -146,17 +152,25 @@ pub(crate) struct Issued {
     pub(super) chain_depth: u8,
     #[serde(default)]
     pub(super) revocation_epoch: Option<u64>,
+    #[serde(default)]
+    pub(super) email_verified: Option<bool>,
 }
 
 pub(crate) const CREDENTIAL_PREFIX: &str = "auth/v1/credential/";
+pub const STS_ACCESS_KEY_PREFIX: &str = "ASIA";
+pub const STS_ACCESS_KEY_LEN: usize = 20;
 
-pub(crate) fn key(access: &str) -> Result<String> {
-    if access.len() != 36
-        || !access.starts_with("GJAS")
-        || !access[4..]
+/// Returns `true` iff `access` is a valid AWS-standard `ASIA` + 16 uppercase hex char key (`20` chars).
+pub fn is_sts_access_key(access: &str) -> bool {
+    access.len() == STS_ACCESS_KEY_LEN
+        && access.starts_with(STS_ACCESS_KEY_PREFIX)
+        && access[4..]
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
-    {
+}
+
+pub(crate) fn key(access: &str) -> Result<String> {
+    if !is_sts_access_key(access) {
         return Err(Error::Unauthorized);
     }
     Ok(format!("{CREDENTIAL_PREFIX}{access}"))
@@ -180,14 +194,11 @@ impl Authority {
         &self,
         issued: Issued,
     ) -> Result<TemporaryCredentials> {
-        let mut random = [0; 16];
+        let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(Error::backend)?;
         let access = format!(
-            "GJAS{}",
-            random
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<String>()
+            "{STS_ACCESS_KEY_PREFIX}{}",
+            model::hex::encode(&random).to_ascii_uppercase()
         );
         let principal = issued.identity.principal(&issued.role_arn);
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
@@ -352,6 +363,7 @@ impl Authority {
             account_id: cached.account_id.clone(),
             user_id: cached.user_id.clone(),
             session_name: cached.session_name.clone(),
+            email_verified: cached.email_verified,
         }
     }
 }

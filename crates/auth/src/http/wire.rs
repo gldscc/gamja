@@ -210,24 +210,6 @@ pub(super) fn set_cookie(
     );
     Ok(())
 }
-pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
-    let (status, code, message) = if let Some((status, message)) = super::quarantine_denial(error) {
-        (status, "AccessDenied", message)
-    } else {
-        let (status, code) = match error {
-            Error::Unauthorized => (403, "AccessDenied"),
-            Error::InvalidArgument(_) => (error.http_status(), "ValidationError"),
-            Error::ResourceExhausted(_) => (error.http_status(), "Throttling"),
-            _ => (503, "InternalFailure"),
-        };
-        (status, code, "Request denied")
-    };
-    let body = format!(
-        "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>{code}</Code><Message>{message}</Message></Error><RequestId>unavailable</RequestId></ErrorResponse>"
-    );
-    bytes_response(status, Some("text/xml; charset=utf-8"), Bytes::from(body))
-}
-
 pub(crate) fn iso8601(seconds: u64) -> String {
     model::time::format_rfc3339_utc(seconds)
 }
@@ -235,60 +217,6 @@ pub(crate) fn iso8601(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn sts_error_maps_variants_and_quarantine_with_xml_headers() {
-        let cases = [
-            (Error::Unauthorized, 403, "AccessDenied", "Request denied"),
-            (
-                Error::InvalidArgument("bad".into()),
-                400,
-                "ValidationError",
-                "Request denied",
-            ),
-            (
-                Error::invalid_input("invalid config", "missing field"),
-                400,
-                "ValidationError",
-                "Request denied",
-            ),
-            (
-                Error::ResourceExhausted("busy".into()),
-                429,
-                "Throttling",
-                "Request denied",
-            ),
-            (
-                Error::Conflict(contracts::QUARANTINED_MSG.into()),
-                403,
-                "AccessDenied",
-                contracts::QUARANTINED_MSG,
-            ),
-            (Error::NotFound, 503, "InternalFailure", "Request denied"),
-        ];
-        for (err, expected_status, expected_code, expected_msg) in cases {
-            let resp = sts_error(&err);
-            assert_eq!(resp.status().as_u16(), expected_status);
-            assert_eq!(
-                resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
-                "text/xml; charset=utf-8"
-            );
-            assert_eq!(
-                resp.headers().get(http::header::CACHE_CONTROL).unwrap(),
-                "no-store"
-            );
-            assert_eq!(
-                resp.headers()
-                    .get(http::header::X_CONTENT_TYPE_OPTIONS)
-                    .unwrap(),
-                "nosniff"
-            );
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let text = std::str::from_utf8(&bytes).unwrap();
-            assert!(text.contains(&format!("<Code>{expected_code}</Code>")));
-            assert!(text.contains(&format!("<Message>{expected_msg}</Message>")));
-        }
-    }
 
     #[test]
     fn iso8601_delegates_to_model_time_ssot() {

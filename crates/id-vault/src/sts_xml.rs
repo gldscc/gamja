@@ -5,9 +5,6 @@ use model::{Error, Result, encoding::xml_escape};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-pub(crate) const DEFAULT_STS_DURATION_SECS: u64 = 3600;
-const MIN_STS_DURATION_SECS: u64 = 900;
-
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct JwkEntry {
     pub kid: Option<String>,
@@ -83,33 +80,6 @@ pub(crate) fn req_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> 
         .ok_or_else(|| Error::InvalidArgument(format!("missing STS parameter: {key}").into()))
 }
 
-pub(crate) fn validate_session_name(name: &str) -> Result<()> {
-    if !(2..=64).contains(&name.len())
-        || !name.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'=' | b',' | b'.' | b'@' | b'-' | b'_')
-        })
-    {
-        return Err(Error::InvalidArgument("invalid RoleSessionName".into()));
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_duration(raw: Option<&String>, max_secs: u64) -> Result<u64> {
-    let dur = match raw {
-        None => DEFAULT_STS_DURATION_SECS,
-        Some(s) => s
-            .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("invalid DurationSeconds".into()))?,
-    };
-    let cap = max_secs.max(MIN_STS_DURATION_SECS);
-    if dur < MIN_STS_DURATION_SECS || dur > cap {
-        return Err(Error::InvalidArgument(
-            "DurationSeconds exceeds role MaxSessionDuration".into(),
-        ));
-    }
-    Ok(dur)
-}
-
 pub(crate) fn parse_sts_tags(
     params: &BTreeMap<String, String>,
 ) -> (Vec<(String, String)>, Vec<String>) {
@@ -142,10 +112,6 @@ pub(crate) fn parse_sts_tags(
         .collect();
     let trans = trans_by_idx.into_values().collect();
     (tags, trans)
-}
-
-pub(crate) fn tags_vec_to_map(tags: &[(String, String)]) -> BTreeMap<String, String> {
-    tags.iter().cloned().collect()
 }
 
 pub(crate) fn new_request_id() -> Result<String> {

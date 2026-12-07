@@ -1579,49 +1579,32 @@ impl Session {
         }
     }
     pub async fn login_web_identity_role(
-        origin: &str,
+        h: &TlsClusterHarness,
         role_arn: &str,
         jwt: &str,
         principal: &str,
     ) -> Self {
-        let c = Self::anon();
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs([
-                ("Action", "AssumeRoleWithWebIdentity"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", role_arn),
-                ("RoleSessionName", principal),
-                ("DurationSeconds", "3600"),
-                ("WebIdentityToken", jwt),
-            ])
-            .finish();
-        let r = c
-            .send(
-                transport::http_client::HttpRequest::post(format!("{origin}/sts"))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .unwrap()
-                    .body(body),
-            )
+        let creds = h
+            .node
+            .authority()
+            .unwrap()
+            .assume_web_identity_params(auth::sts::AssumeWebIdentityParams {
+                token: jwt,
+                role_arn,
+                session_name: principal,
+                duration_seconds: Some(3600),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        let txt = r.text().unwrap();
-        assert_eq!(r.status, 200, "AssumeRoleWithWebIdentity failed: {txt}");
-        let tag = |name: &str| -> String {
-            let start = format!("<{name}>");
-            let end = format!("</{name}>");
-            let rest = txt.split_once(&start).unwrap().1;
-            rest.split_once(&end).unwrap().0.to_owned()
-        };
-        let ak = tag("AccessKeyId");
-        let tok = tag("SessionToken");
         Self {
-            client: c,
-            origin: origin.into(),
+            client: Self::anon(),
+            origin: h.origin.clone(),
             cookie: String::new(),
             csrf: String::new(),
             principal: principal.into(),
-            access_key_id: Some(ak),
-            session_token: Some(tok),
+            access_key_id: Some(creds.access_key_id),
+            session_token: Some(creds.session_token),
         }
     }
     fn cookies(r: &transport::http_client::HttpResponse) -> Vec<String> {

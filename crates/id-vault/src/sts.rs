@@ -1,29 +1,20 @@
-//! Official AWS STS (`AWSSecurityTokenServiceV20110615`) Query XML engine.
+//! Official AWS STS (`AWSSecurityTokenServiceV20110615`) Query XML engine backed directly by
+//! `auth::Authority` (`_gamja.auth.{policies, sessions}`) with AWS-standard `ASIA...` credentials.
 //!
 //! Supports `AssumeRoleWithWebIdentity`, `AssumeRole`, and `GetCallerIdentity`.
 
 use crate::{
     audit::{AuditInput, AuditLog},
-    authz_bridge::{VaultAuthz, VaultStsSession, VerifiedCaller, merge_principal_tags, token_hash},
-    crypto::seal_aead,
+    authz_bridge::{IamBridge, VerifiedCaller},
     idp::{jwks::AwsTagsClaim, oauth::OidcIdp},
-    sts_xml::{
-        JwksDoc, jwk_to_decoding_key, new_request_id, parse_duration, parse_sts_tags, req_param,
-        tags_vec_to_map, validate_session_name,
-    },
+    sts_xml::{JwksDoc, jwk_to_decoding_key, new_request_id, parse_sts_tags, req_param},
 };
-use auth::authz::pure_eval::mint_principal;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+use auth::{
+    identity::{Identity, IdentityProvider},
+    sts::{VerifiedWebIdentityInput, assume::AssumeRoleRequest},
 };
-use contracts::{
-    authz::{
-        AuthMethod, AuthenticatedPrincipalSpec, PolicyKind, PrincipalKind, compile_policy,
-        format_assumed_role_user_arn, parse_arn,
-    },
-    iam_actions::sts as sts_act,
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::iam_actions::sts as sts_act;
 use jsonwebtoken::{Validation, decode, decode_header};
 use model::{
     Error, Result,
@@ -33,17 +24,15 @@ use model::{
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
-use zeroize::Zeroizing;
 
 pub use crate::sts_xml::format_sts_error_xml;
-
-const MAX_CHAIN_DEPTH: u8 = 4;
-const SYSTEM_TENANT: &str = "__system__";
 
 #[derive(Clone, Debug, Deserialize)]
 struct ExternalJwtClaims {
     iss: String,
     sub: String,
+    #[serde(default)]
+    exp: Option<u64>,
     #[serde(default)]
     aud: AudClaim,
     #[serde(default)]
@@ -75,16 +64,16 @@ impl AudClaim {
 
 #[derive(Clone)]
 pub struct StsService {
-    pub authz: Arc<VaultAuthz>,
+    pub iam: Arc<IamBridge>,
     pub idp: Arc<OidcIdp>,
     pub audit: Arc<AuditLog>,
     external_jwks: Arc<RwLock<BTreeMap<String, JwksDoc>>>,
 }
 
 impl StsService {
-    pub fn new(authz: Arc<VaultAuthz>, idp: Arc<OidcIdp>, audit: Arc<AuditLog>) -> Self {
+    pub fn new(iam: Arc<IamBridge>, idp: Arc<OidcIdp>, audit: Arc<AuditLog>) -> Self {
         Self {
-            authz,
+            iam,
             idp,
             audit,
             external_jwks: Arc::new(RwLock::new(BTreeMap::new())),
@@ -94,14 +83,14 @@ impl StsService {
     pub fn register_external_jwks(&self, issuer: &str, jwks_json: &str) -> Result<()> {
         let doc: JwksDoc = serde_json::from_str(jwks_json)
             .map_err(|_| Error::InvalidArgument("invalid JWKS".into()))?;
-        self.external_jwks
-            .write()
-            .insert(issuer.trim_end_matches('/').to_owned(), doc);
+        let norm = issuer.trim_end_matches('/');
+        self.external_jwks.write().insert(norm.to_owned(), doc);
+        self.iam.authority.register_local_issuer(norm);
         Ok(())
     }
 
     /// Dispatch a Query XML request (`application/x-www-form-urlencoded` or query params).
-    pub fn handle_query(
+    pub async fn handle_query(
         &self,
         params: &BTreeMap<String, String>,
         caller: Option<&VerifiedCaller>,
@@ -111,10 +100,10 @@ impl StsService {
             .map(String::as_str)
             .ok_or_else(|| Error::InvalidArgument("missing STS Action".into()))?;
         match action {
-            "AssumeRoleWithWebIdentity" => self.assume_role_with_web_identity(params),
+            "AssumeRoleWithWebIdentity" => self.assume_role_with_web_identity(params).await,
             "AssumeRole" => {
                 let verified = caller.ok_or(Error::Unauthorized)?;
-                self.assume_role(params, verified)
+                self.assume_role(params, verified).await
             }
             "GetCallerIdentity" => {
                 let verified = caller.ok_or(Error::Unauthorized)?;
@@ -126,110 +115,61 @@ impl StsService {
         }
     }
 
-    fn assume_role_with_web_identity(&self, params: &BTreeMap<String, String>) -> Result<String> {
+    async fn assume_role_with_web_identity(
+        &self,
+        params: &BTreeMap<String, String>,
+    ) -> Result<String> {
         let role_arn = req_param(params, "RoleArn")?;
         let session_name = req_param(params, "RoleSessionName")?;
         let token = req_param(params, "WebIdentityToken")?;
-        validate_session_name(session_name)?;
+        let duration_seconds = parse_optional_duration(params.get("DurationSeconds"))?;
+        let session_policy_json = params
+            .get("Policy")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let (explicit_tags, explicit_trans) = parse_sts_tags(params);
+        let source_identity = params
+            .get("SourceIdentity")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+
+        let token_info = self.verify_web_identity_token(token).await?;
+        let iss = token_info.identity.issuer.clone();
+        let sub = token_info.identity.subject.clone();
+        let aud_str = token_info.identity.aud.first().cloned().unwrap_or_default();
+
         let role = self
-            .authz
+            .iam
             .get_role_by_arn(role_arn)?
             .filter(|r| r.enabled)
             .ok_or(Error::Unauthorized)?;
-        let duration = parse_duration(params.get("DurationSeconds"), role.max_session_secs)?;
-        let session_policy = parse_session_policy(params.get("Policy"))?;
-        let (explicit_tags, explicit_trans) = parse_sts_tags(params);
 
-        let token_info = self.verify_web_identity_token(token)?;
-        let mut base_tags = BTreeMap::new();
-        let mut base_trans = Vec::new();
-        if let Some(aws_tags) = &token_info.aws_tags {
-            for (k, vals) in &aws_tags.principal_tags {
-                if let Some(first) = vals.first() {
-                    base_tags.insert(k.clone(), first.clone());
-                }
-            }
-            base_trans = aws_tags.transitive_tag_keys.clone();
-        }
-        let (merged_tags, merged_trans) =
-            merge_principal_tags(&base_tags, &base_trans, &explicit_tags, &explicit_trans)?;
-        let mut claims_map = BTreeMap::new();
-        if !token_info.groups.is_empty() {
-            claims_map.insert("groups".to_owned(), token_info.groups);
-        }
-        if let Some(ev) = token_info.email_verified {
-            claims_map.insert("email_verified".to_owned(), vec![ev.to_string()]);
-        }
-        let trust_principal = mint_principal(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: format!("arn:gamja:oidc::{}:sub/{}", role.namespace, token_info.sub),
-            namespace: role.namespace.clone(),
-            userid: token_info.sub.clone(),
-            role_name: Some(role.name.clone()),
-            role_session_name: Some(session_name.to_owned()),
-            source_identity: None,
-            issuer: Some(token_info.iss.clone()),
-            sub: Some(token_info.sub.clone()),
-            aud: token_info.aud.clone(),
-            tags: merged_tags.clone(),
-            transitive_tag_keys: merged_trans.clone(),
-            claims: claims_map.clone(),
-            auth_method: AuthMethod::OidcBearer,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: None,
-        })?;
-        self.authz
-            .check_role_trust(crate::authz_bridge::RoleTrustCheck {
-                role: &role,
-                trust_principal: &trust_principal,
-                action: sts_act::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                role_arn,
-                req_tags: &tags_vec_to_map(&explicit_tags),
-                external_id: None,
+        let assumed = self
+            .iam
+            .authority
+            .issue_verified_web_identity(VerifiedWebIdentityInput {
+                identity: token_info.identity,
+                token_exp: token_info.token_exp,
                 email_verified: token_info.email_verified,
-                require_tag_session: !explicit_tags.is_empty(),
-            })?;
-
-        let MintedStsSession {
-            access_key_id: ak,
-            secret_access_key: sk,
-            session_token: st,
-            expires_at: exp,
-            assumed_role_arn: assumed_arn,
-        } = self.mint_sts_session(MintStsInput {
-            role_arn,
-            namespace: &role.namespace,
-            role_name: &role.name,
-            session_name,
-            userid: &token_info.sub,
-            issuer: Some(token_info.iss.clone()),
-            sub: Some(token_info.sub.clone()),
-            aud: token_info.aud.clone(),
-            tags: merged_tags,
-            transitive_tag_keys: merged_trans,
-            source_identity: None,
-            claims: claims_map,
-            session_policy_json: session_policy,
-            email_verified: token_info.email_verified,
-            chain_depth: 0,
-            duration_secs: duration,
-        })?;
+                role_arn,
+                session_name,
+                duration_seconds,
+                session_policy_json,
+                tags: &explicit_tags,
+                transitive_tag_keys: &explicit_trans,
+                source_identity,
+            })
+            .await?;
 
         self.audit.record(AuditInput {
             tenant: &role.namespace,
-            actor: &token_info.sub,
+            actor: &sub,
             action: sts_act::ASSUME_ROLE_WITH_WEB_IDENTITY,
             target: role_arn,
             outcome: "ok",
         })?;
 
         let req_id = new_request_id()?;
-        let role_id = format!("{ak}:{session_name}");
-        let aud_str = token_info.aud.first().map(String::as_str).unwrap_or("");
         Ok(format!(
             "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
              <AssumeRoleWithWebIdentityResult>\
@@ -246,117 +186,71 @@ impl StsService {
              </AssumeRoleWithWebIdentityResult>\
              <ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata>\
              </AssumeRoleWithWebIdentityResponse>",
-            xml_escape(&ak),
-            xml_escape(&sk),
-            xml_escape(&st),
-            xml_escape(&format_rfc3339_utc(exp)),
-            xml_escape(&token_info.sub),
-            xml_escape(&role_id),
-            xml_escape(&assumed_arn),
-            xml_escape(&token_info.iss),
-            xml_escape(aud_str),
+            xml_escape(&assumed.credentials.access_key_id),
+            xml_escape(assumed.credentials.secret_access_key.expose_secret()),
+            xml_escape(&assumed.credentials.session_token),
+            xml_escape(&format_rfc3339_utc(assumed.credentials.expiration)),
+            xml_escape(&sub),
+            xml_escape(&assumed.assumed_role_id),
+            xml_escape(&assumed.assumed_role_arn),
+            xml_escape(&iss),
+            xml_escape(&aud_str),
             xml_escape(&req_id),
         ))
     }
 
-    fn assume_role(
+    async fn assume_role(
         &self,
         params: &BTreeMap<String, String>,
         caller: &VerifiedCaller,
     ) -> Result<String> {
         let role_arn = req_param(params, "RoleArn")?;
         let session_name = req_param(params, "RoleSessionName")?;
-        validate_session_name(session_name)?;
-        if caller.chain_depth >= MAX_CHAIN_DEPTH {
-            return Err(Error::Unauthorized);
-        }
-        let parsed = parse_arn(role_arn)?;
-        if parsed.service != "iam" {
-            return Err(Error::InvalidArgument("expected IAM role ARN".into()));
-        }
-        let (explicit_tags, explicit_trans) = parse_sts_tags(params);
-        let req_tag_map = tags_vec_to_map(&explicit_tags);
-        self.authz
-            .authorize_caller(caller, sts_act::ASSUME_ROLE, role_arn, &req_tag_map)?;
-        if !explicit_tags.is_empty() {
-            self.authz
-                .authorize_caller(caller, sts_act::TAG_SESSION, role_arn, &req_tag_map)?;
-        }
+        let duration_seconds = parse_optional_duration(params.get("DurationSeconds"))?;
+        let policy_json = params
+            .get("Policy")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let external_id = params
+            .get("ExternalId")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
         let source_identity = params
             .get("SourceIdentity")
-            .cloned()
-            .or_else(|| caller.principal.source_identity().map(str::to_owned));
-        if params.contains_key("SourceIdentity") {
-            self.authz.authorize_caller(
-                caller,
-                sts_act::SET_SOURCE_IDENTITY,
-                role_arn,
-                &req_tag_map,
-            )?;
-        }
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let (explicit_tags, explicit_trans) = parse_sts_tags(params);
 
-        // Enforce transitive tag preservation across AssumeRole chain.
-        let mut inherited_tags = BTreeMap::new();
-        let caller_trans = caller.principal.transitive_tag_keys();
-        for tk in caller_trans {
-            if req_tag_map.contains_key(tk) {
-                return Err(Error::Unauthorized);
-            }
-            if let Some(val) = caller.principal.tags().get(tk) {
-                inherited_tags.insert(tk.clone(), val.clone());
-            }
-        }
-        let (merged_tags, merged_trans) = merge_principal_tags(
-            &inherited_tags,
-            caller_trans,
-            &explicit_tags,
-            &explicit_trans,
-        )?;
+        let caller_ak = caller.access_key_id.as_deref().ok_or(Error::Unauthorized)?;
+        let signing_session = caller
+            .signing_session
+            .as_deref()
+            .ok_or(Error::Unauthorized)?;
 
         let role = self
-            .authz
+            .iam
             .get_role_by_arn(role_arn)?
             .filter(|r| r.enabled)
             .ok_or(Error::Unauthorized)?;
-        let duration = parse_duration(params.get("DurationSeconds"), role.max_session_secs)?;
-        let session_policy = parse_session_policy(params.get("Policy"))?;
-        let external_id = params.get("ExternalId").map(String::as_str);
-        self.authz
-            .check_role_trust(crate::authz_bridge::RoleTrustCheck {
-                role: &role,
-                trust_principal: &caller.principal,
-                action: sts_act::ASSUME_ROLE,
-                role_arn,
-                req_tags: &req_tag_map,
-                external_id,
-                email_verified: caller.email_verified,
-                require_tag_session: !explicit_tags.is_empty(),
-            })?;
 
-        let MintedStsSession {
-            access_key_id: ak,
-            secret_access_key: sk,
-            session_token: st,
-            expires_at: exp,
-            assumed_role_arn: assumed_arn,
-        } = self.mint_sts_session(MintStsInput {
-            role_arn,
-            namespace: &role.namespace,
-            role_name: &role.name,
-            session_name,
-            userid: caller.principal.userid(),
-            issuer: caller.principal.issuer().map(str::to_owned),
-            sub: caller.principal.sub().map(str::to_owned),
-            aud: caller.principal.aud().to_vec(),
-            tags: merged_tags,
-            transitive_tag_keys: merged_trans,
-            source_identity,
-            claims: caller.principal.claims().clone(),
-            session_policy_json: session_policy,
-            email_verified: caller.email_verified,
-            chain_depth: caller.chain_depth.saturating_add(1),
-            duration_secs: duration,
-        })?;
+        let assumed = self
+            .iam
+            .authority
+            .assume_role_with_session(
+                caller_ak,
+                signing_session,
+                AssumeRoleRequest {
+                    role_arn,
+                    role_session_name: session_name,
+                    duration_seconds,
+                    policy_json,
+                    external_id,
+                    tags: &explicit_tags,
+                    transitive_tag_keys: &explicit_trans,
+                    source_identity,
+                },
+            )
+            .await?;
 
         self.audit.record(AuditInput {
             tenant: &role.namespace,
@@ -367,7 +261,6 @@ impl StsService {
         })?;
 
         let req_id = new_request_id()?;
-        let role_id = format!("{ak}:{session_name}");
         Ok(format!(
             "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
              <AssumeRoleResult>\
@@ -381,12 +274,12 @@ impl StsService {
              </AssumeRoleResult>\
              <ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata>\
              </AssumeRoleResponse>",
-            xml_escape(&ak),
-            xml_escape(&sk),
-            xml_escape(&st),
-            xml_escape(&format_rfc3339_utc(exp)),
-            xml_escape(&role_id),
-            xml_escape(&assumed_arn),
+            xml_escape(&assumed.credentials.access_key_id),
+            xml_escape(assumed.credentials.secret_access_key.expose_secret()),
+            xml_escape(&assumed.credentials.session_token),
+            xml_escape(&format_rfc3339_utc(assumed.credentials.expiration)),
+            xml_escape(&assumed.assumed_role_id),
+            xml_escape(&assumed.assumed_role_arn),
             xml_escape(&req_id),
         ))
     }
@@ -416,17 +309,44 @@ impl StsService {
         ))
     }
 
-    fn verify_web_identity_token(&self, token: &str) -> Result<VerifiedTokenInfo> {
+    async fn verify_web_identity_token(&self, token: &str) -> Result<VerifiedTokenIdentity> {
+        // 1. Local gamja-id OIDC 1.0 IdP token.
         if let Ok(claims) = self.idp.verify_access_token(token) {
-            return Ok(VerifiedTokenInfo {
-                iss: claims.iss,
-                sub: claims.sub,
-                aud: vec![claims.aud],
-                email_verified: claims.email_verified,
-                groups: claims.groups,
-                aws_tags: claims.aws_tags,
-            });
+            return Ok(build_token_identity(
+                claims.iss,
+                claims.sub,
+                vec![claims.aud],
+                claims.exp.max(now_secs() + 1),
+                claims.email_verified,
+                claims.groups,
+                claims.aws_tags,
+            ));
         }
+
+        // 2. Registered static external JWKS (if configured for this issuer).
+        if let Ok(verified) = self.verify_registered_external_jwks(token) {
+            return Ok(verified);
+        }
+
+        // 3. Authority external OIDC / Kubernetes workload OIDC issuers.
+        let (identity, token_exp) = self
+            .iam
+            .authority
+            .verify_external_workload_token(token)
+            .await?;
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<bool>().ok());
+        Ok(VerifiedTokenIdentity {
+            identity,
+            token_exp,
+            email_verified,
+        })
+    }
+
+    fn verify_registered_external_jwks(&self, token: &str) -> Result<VerifiedTokenIdentity> {
         let hdr = decode_header(token).map_err(|_| Error::Unauthorized)?;
         let kid = hdr.kid.ok_or(Error::Unauthorized)?;
         let payload_b64 = token.split('.').nth(1).ok_or(Error::Unauthorized)?;
@@ -453,99 +373,78 @@ impl StsService {
         real_val.validate_aud = false;
         let verified = decode::<ExternalJwtClaims>(token, &dec_key, &real_val)
             .map_err(|_| Error::Unauthorized)?;
-        Ok(VerifiedTokenInfo {
-            iss: verified.claims.iss,
-            sub: verified.claims.sub,
-            aud: verified.claims.aud.into_vec(),
-            email_verified: verified.claims.email_verified,
-            groups: verified.claims.groups,
-            aws_tags: verified.claims.aws_tags,
-        })
-    }
-
-    fn mint_sts_session(&self, input: MintStsInput<'_>) -> Result<MintedStsSession> {
-        let mut rnd = [0u8; 48];
-        getrandom::fill(&mut rnd).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-        let ak = format!("ASIA{}", model::hex::encode(&rnd[..8]).to_ascii_uppercase());
-        let sk = Zeroizing::new(URL_SAFE_NO_PAD.encode(&rnd[8..38]));
-        let st = Zeroizing::new(URL_SAFE_NO_PAD.encode(&rnd[24..48]));
-        let exp = now_secs().saturating_add(input.duration_secs);
-        let dek = self.authz.keys.tenant_dek(SYSTEM_TENANT)?;
-        let aad = format!("sts-secret\0{ak}");
-        let sealed = seal_aead(&dek, aad.as_bytes(), sk.as_bytes(), 1)?;
-        let session = VaultStsSession {
-            access_key_id: ak.clone(),
-            secret_sealed_b64: STANDARD.encode(&sealed),
-            session_token_hash: token_hash(&st),
-            role_arn: input.role_arn.to_owned(),
-            namespace: input.namespace.to_owned(),
-            role_name: input.role_name.to_owned(),
-            session_name: input.session_name.to_owned(),
-            userid: input.userid.to_owned(),
-            issuer: input.issuer,
-            sub: input.sub,
-            aud: input.aud,
-            tags: input.tags,
-            transitive_tag_keys: input.transitive_tag_keys,
-            source_identity: input.source_identity,
-            claims: input.claims,
-            session_policy_json: input.session_policy_json,
-            email_verified: input.email_verified,
-            chain_depth: input.chain_depth,
-            expires_at_sec: exp,
-        };
-        self.authz.save_sts_session(&session)?;
-        let assumed_arn = format_assumed_role_user_arn(input.role_arn, input.session_name)?;
-        Ok(MintedStsSession {
-            access_key_id: ak,
-            secret_access_key: sk,
-            session_token: st,
-            expires_at: exp,
-            assumed_role_arn: assumed_arn,
-        })
+        let exp = verified.claims.exp.unwrap_or_else(|| now_secs() + 43_200);
+        Ok(build_token_identity(
+            verified.claims.iss,
+            verified.claims.sub,
+            verified.claims.aud.into_vec(),
+            exp,
+            verified.claims.email_verified,
+            verified.claims.groups,
+            verified.claims.aws_tags,
+        ))
     }
 }
 
-struct MintedStsSession {
-    access_key_id: String,
-    secret_access_key: Zeroizing<String>,
-    session_token: Zeroizing<String>,
-    expires_at: u64,
-    assumed_role_arn: String,
+struct VerifiedTokenIdentity {
+    identity: Identity,
+    token_exp: u64,
+    email_verified: Option<bool>,
 }
 
-struct VerifiedTokenInfo {
+fn build_token_identity(
     iss: String,
     sub: String,
     aud: Vec<String>,
+    token_exp: u64,
     email_verified: Option<bool>,
     groups: Vec<String>,
     aws_tags: Option<AwsTagsClaim>,
+) -> VerifiedTokenIdentity {
+    let mut tags = BTreeMap::new();
+    let mut transitive_tag_keys = Vec::new();
+    if let Some(aws) = aws_tags {
+        for (k, vals) in aws.principal_tags {
+            if let Some(first) = vals.into_iter().next() {
+                tags.insert(k, first);
+            }
+        }
+        transitive_tag_keys = aws.transitive_tag_keys;
+    }
+    let mut claims = BTreeMap::new();
+    if !groups.is_empty() {
+        claims.insert("groups".to_owned(), groups.clone());
+    }
+    if let Some(ev) = email_verified {
+        claims.insert("email_verified".to_owned(), vec![ev.to_string()]);
+    }
+    let identity = Identity {
+        provider: IdentityProvider::Oidc,
+        issuer: iss,
+        subject: sub,
+        email: None,
+        display_name: None,
+        groups,
+        roles: Vec::new(),
+        claims,
+        aud,
+        tags,
+        transitive_tag_keys,
+        source_identity: None,
+    };
+    VerifiedTokenIdentity {
+        identity,
+        token_exp,
+        email_verified,
+    }
 }
 
-struct MintStsInput<'a> {
-    role_arn: &'a str,
-    namespace: &'a str,
-    role_name: &'a str,
-    session_name: &'a str,
-    userid: &'a str,
-    issuer: Option<String>,
-    sub: Option<String>,
-    aud: Vec<String>,
-    tags: BTreeMap<String, String>,
-    transitive_tag_keys: Vec<String>,
-    source_identity: Option<String>,
-    claims: BTreeMap<String, Vec<String>>,
-    session_policy_json: Option<String>,
-    email_verified: Option<bool>,
-    chain_depth: u8,
-    duration_secs: u64,
-}
-
-fn parse_session_policy(raw: Option<&String>) -> Result<Option<String>> {
-    let Some(json) = raw.filter(|s| !s.is_empty()) else {
+fn parse_optional_duration(raw: Option<&String>) -> Result<Option<u64>> {
+    let Some(s) = raw.map(String::as_str).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    compile_policy(json, PolicyKind::Session)?;
-    Ok(Some(json.clone()))
+    let secs: u64 = s
+        .parse()
+        .map_err(|_| Error::InvalidArgument("invalid DurationSeconds".into()))?;
+    Ok(Some(secs))
 }

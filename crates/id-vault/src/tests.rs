@@ -1,6 +1,5 @@
 use crate::{
     IdVaultConfig, IdVaultService,
-    authz_bridge::{VaultPolicyRecord, VaultRoleRecord},
     crypto::{
         ShamirUnsealProvider, StaticAutoUnseal, UnsealProvider, shamir_reconstruct, shamir_split,
     },
@@ -13,7 +12,11 @@ use crate::{
     },
     tables::{VaultStore, ensure_vault_tables, platform_table_specs},
 };
-use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use auth::{
+    Authority, Config as AuthConfig,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, sha256_hex, sign_v4},
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -24,7 +27,8 @@ use contracts::{
     table::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        PlatformTableEnsurePort, TableId, TableName, TablePort, TableSchema,
+        PlatformTableClient, PlatformTableEnsurePort, ScanReq, TableId, TableName, TablePort,
+        TableSchema,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -201,25 +205,38 @@ impl contracts::slab::SlabPort for TestMemSlab {
     }
 }
 
-fn open_test_vault(
-    unseal: Arc<dyn UnsealProvider>,
-) -> Result<(TempDir, Arc<IdVaultService>, Arc<InMemoryMailSender>)> {
+struct TestVaultHandle {
+    _dir: TempDir,
+    svc: Arc<IdVaultService>,
+    mail: Arc<InMemoryMailSender>,
+    platform_tables: PlatformTableClient,
+}
+
+async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
     let vol = Arc::new(Store::new(group, Limits::default())?);
     let engine = Arc::new(TableEngine::new(vol, TestMemSlab::shared()));
-    let ensure = LocalTableEnsure {
+    let ensure = Arc::new(LocalTableEnsure {
         engine: Arc::clone(&engine),
-    };
-    let ids = ensure_vault_tables(&ensure, &ensure)?;
-    let ids2 = ensure_vault_tables(&ensure, &ensure)?;
+    });
+    let ids = ensure_vault_tables(ensure.as_ref(), ensure.as_ref())?;
+    let ids2 = ensure_vault_tables(ensure.as_ref(), ensure.as_ref())?;
     assert_eq!(ids, ids2);
     let table_port: Arc<dyn TablePort> = engine;
+    let platform_tables = PlatformTableClient::new(
+        Arc::clone(&table_port),
+        ensure.clone() as Arc<dyn PlatformTableEnsurePort>,
+    );
+    let mut auth_cfg = AuthConfig::new("https://id.gamja.test")?;
+    auth_cfg.authz.security_max_staleness_secs = 3600;
+    let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     let vstore = VaultStore::new(table_port, ids);
     let mail = Arc::new(InMemoryMailSender::default());
     let svc = IdVaultService::new(
         vstore,
+        authority,
         unseal,
         IdVaultConfig {
             issuer: "https://id.gamja.test".to_owned(),
@@ -229,7 +246,12 @@ fn open_test_vault(
         },
         Some(mail.clone()),
     );
-    Ok((dir, svc, mail))
+    Ok(TestVaultHandle {
+        _dir: dir,
+        svc,
+        mail,
+        platform_tables,
+    })
 }
 
 fn amz_date_now() -> String {
@@ -310,8 +332,8 @@ async fn call_sigv4(
     (status, bytes)
 }
 
-#[test]
-fn shamir_split_reconstruct_and_unseal_flow() -> Result<()> {
+#[tokio::test]
+async fn shamir_split_reconstruct_and_unseal_flow() -> Result<()> {
     let secret = [0x42u8; 32];
     let shares = shamir_split(&secret, 3, 5)?;
     assert_eq!(shares.len(), 5);
@@ -321,7 +343,8 @@ fn shamir_split_reconstruct_and_unseal_flow() -> Result<()> {
     assert_eq!(*rec, secret);
 
     let unseal = Arc::new(ShamirUnsealProvider::new(2, 3)?);
-    let (_dir, svc, _) = open_test_vault(unseal)?;
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
     assert!(svc.keys.is_sealed());
     let shares_out = svc.keys.init_shamir(2, 3)?;
     svc.keys.seal()?;
@@ -336,7 +359,8 @@ fn shamir_split_reconstruct_and_unseal_flow() -> Result<()> {
 #[tokio::test]
 async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> {
     let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x11u8; 32]));
-    let (_dir, svc, mail) = open_test_vault(unseal)?;
+    let h = open_test_vault(unseal).await?;
+    let (svc, mail) = (h.svc, h.mail);
     svc.bootstrap_auto_unseal()?;
 
     assert_eq!(platform_table_specs().tables.len(), 4);
@@ -482,7 +506,8 @@ async fn oidc_pkce_refresh_replay_email_domain_and_verification() -> Result<()> 
 #[tokio::test]
 async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
     let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x22u8; 32]));
-    let (_dir, svc, _) = open_test_vault(unseal)?;
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
     svc.bootstrap_auto_unseal()?;
 
     svc.dir.create_user(&CreateUserReq {
@@ -510,20 +535,34 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         },
         None,
     )?;
-    svc.authz.upsert_policy(&VaultPolicyRecord {
-        namespace: "acme".to_owned(),
-        name: "vault-full".to_owned(),
-        policy_json: json!({
-            "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Action": ["secretsmanager:*", "kms:*", "pki:*", "ssh:*", "sts:AssumeRole"],
-                "Resource": "*",
-                "Condition": { "StringEquals": { "aws:PrincipalTag/env": "prod" } }
-            }]
-        })
-        .to_string(),
-    })?;
+    let root = ActorAuthority::root();
+    svc.authority.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "acme".to_owned(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    svc.authority.authz_store().upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "acme".to_owned(),
+            name: "vault-full".to_owned(),
+            description: None,
+            policy_json: json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["secretsmanager:*", "kms:*", "pki:*", "ssh:*", "sts:AssumeRole"],
+                    "Resource": "*",
+                    "Condition": { "StringEquals": { "aws:PrincipalTag/env": "prod" } }
+                }]
+            })
+            .to_string(),
+        },
+    )?;
     let trust_json = json!({
         "Version": "2012-10-17",
         "Statement": [{
@@ -534,16 +573,22 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         }]
     })
     .to_string();
-    svc.authz.upsert_role(&VaultRoleRecord {
-        namespace: "acme".to_owned(),
-        name: "PlatformAdmin".to_owned(),
-        trust_policy_json: trust_json,
-        attached_policies: vec!["vault-full".to_owned()],
-        inline_policy_json: None,
-        permission_boundary: None,
-        max_session_secs: 3600,
-        enabled: true,
-    })?;
+    svc.authority.authz_store().upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "acme".to_owned(),
+            name: "PlatformAdmin".to_owned(),
+            description: None,
+            trust_policy_json: trust_json,
+            attached_policies: vec!["vault-full".to_owned()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    svc.authority.sync_authz_epoch()?;
 
     let verifier = "v1234567890123456789012345678901234567890123";
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -566,7 +611,7 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         .exchange_auth_code(&code, "cli", "http://localhost/cb", verifier)
         .expect("sts exchange_auth_code");
     let sim = svc.idp.simulate_token(
-        &svc.authz,
+        &svc.iam,
         &SimulateTokenReq {
             tenant: "acme".to_owned(),
             user_id: "alice".to_owned(),
@@ -871,5 +916,315 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
     assert_eq!(pki_s, StatusCode::OK);
 
     assert!(svc.audit.verify_chain()? >= 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_and_gateway_sigv4()
+-> Result<()> {
+    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x33u8; 32]));
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
+    svc.bootstrap_auto_unseal()?;
+
+    // 1. Create IAM namespace, policy, and role in shared `_gamja.auth.policies` via Authority.
+    let root = ActorAuthority::root();
+    svc.authority.authz_store().upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "acme".to_owned(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    svc.authority.authz_store().upsert_policy(
+        &root,
+        UpsertPolicyInput {
+            namespace: "acme".to_owned(),
+            name: "unified-s3-vault".to_owned(),
+            description: None,
+            policy_json: json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["s3:GetObject", "secretsmanager:*", "kms:*"],
+                    "Resource": "*"
+                }]
+            })
+            .to_string(),
+        },
+    )?;
+    svc.authority.authz_store().upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "acme".to_owned(),
+            name: "UnifiedRole".to_owned(),
+            description: None,
+            trust_policy_json: json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Principal": { "Federated": "https://id.gamja.test" },
+                    "Action": "sts:AssumeRoleWithWebIdentity"
+                }]
+            })
+            .to_string(),
+            attached_policies: vec!["unified-s3-vault".to_owned()],
+            inline_policy_json: None,
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+    svc.authority.sync_authz_epoch()?;
+
+    // 2. Mint OIDC token via IdVaultService and exchange via POST /sts -> AWS-standard `ASIA...`.
+    svc.dir.create_user(&CreateUserReq {
+        tenant: "acme".to_owned(),
+        user_id: "bob".to_owned(),
+        email: "bob@acme.test".to_owned(),
+        password: Some("StrongPass!1234".to_owned()),
+        email_verified: true,
+        principal_tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+    })?;
+    svc.dir.upsert_client(
+        OAuthClientRecord {
+            tenant: "acme".to_owned(),
+            client_id: "cli".to_owned(),
+            client_secret_hash: None,
+            redirect_uris: vec!["http://localhost/cb".to_owned()],
+            allowed_scopes: vec!["openid".to_owned()],
+            confidential: false,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            revocation_webhook_url: None,
+            enabled: true,
+            created_at_ms: now_ms(),
+        },
+        None,
+    )?;
+    let verifier = "v-unified-123456789012345678901234567890123456";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let code = svc.idp.issue_auth_code(&crate::idp::IssueAuthCodeReq {
+        tenant: "acme".to_owned(),
+        client_id: "cli".to_owned(),
+        user_id: "bob".to_owned(),
+        redirect_uri: "http://localhost/cb".to_owned(),
+        scope: "openid".to_owned(),
+        code_challenge: challenge,
+        code_challenge_method: "S256".to_owned(),
+        nonce: None,
+        session_tags: BTreeMap::new(),
+    })?;
+    let oidc_tok = svc
+        .idp
+        .exchange_auth_code(&code, "cli", "http://localhost/cb", verifier)?;
+    let sts_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("Action", "AssumeRoleWithWebIdentity")
+        .append_pair("Version", "2011-06-15")
+        .append_pair("RoleArn", "arn:gamja:iam::acme:role/UnifiedRole")
+        .append_pair("RoleSessionName", "bob-unified")
+        .append_pair("WebIdentityToken", &oidc_tok.access_token)
+        .finish();
+    let sts_resp = svc
+        .handle_raw(
+            &Method::POST,
+            "/sts",
+            &HeaderMap::new(),
+            Bytes::from(sts_body),
+            None,
+        )
+        .await;
+    assert_eq!(sts_resp.status(), StatusCode::OK);
+    let xml = String::from_utf8(
+        sts_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("xml")
+            .to_bytes()
+            .to_vec(),
+    )
+    .expect("utf8");
+    let doc = xmltree::Element::parse(xml.as_bytes()).expect("doc");
+    let creds = doc
+        .get_child("AssumeRoleWithWebIdentityResult")
+        .and_then(|r| r.get_child("Credentials"))
+        .expect("creds");
+    let ak = creds
+        .get_child("AccessKeyId")
+        .and_then(|e| e.get_text())
+        .expect("ak")
+        .into_owned();
+    let sk = creds
+        .get_child("SecretAccessKey")
+        .and_then(|e| e.get_text())
+        .expect("sk")
+        .into_owned();
+    let st = creds
+        .get_child("SessionToken")
+        .and_then(|e| e.get_text())
+        .expect("st")
+        .into_owned();
+    assert!(
+        auth::sts::is_sts_access_key(&ak),
+        "expected ASIA 20-char key, got {ak}"
+    );
+
+    // 3. `ASIA...` token authorizes Secrets Manager on `gamja-id` AND S3 SigV4 on a separate Gateway Authority!
+    let (sm_st, _) = call_sigv4(
+        &svc,
+        "secretsmanager",
+        "/",
+        Some("secretsmanager.CreateSecret"),
+        &ak,
+        &sk,
+        Some(&st),
+        serde_json::to_vec(&json!({"Name": "unified/db", "SecretString": "s3cr3t"})).expect("j"),
+        &[],
+    )
+    .await;
+    assert_eq!(sm_st, StatusCode::OK);
+
+    let mut gw_cfg = AuthConfig::new("https://gw-s3.gamja.test")?;
+    gw_cfg.authz.security_max_staleness_secs = 3600;
+    let gw_auth = Authority::new(h.platform_tables.clone(), gw_cfg).await?;
+    let gw_sess = gw_auth
+        .signing_session(&ak)
+        .await?
+        .expect("gateway Authority must resolve gamja-id ASIA STS session");
+    assert_eq!(gw_sess.credential.secret_key.expose_secret(), sk);
+    assert_eq!(
+        gw_sess.credential.session_token.as_deref(),
+        Some(st.as_str())
+    );
+    assert!(gw_sess.allows("s3:GetObject", "arn:aws:s3:::acme-bucket/report.parquet")?);
+    assert!(!gw_sess.allows("s3:DeleteObject", "arn:aws:s3:::acme-bucket/report.parquet")?);
+
+    // Verify full SigV4 S3 request signed with the `ASIA...` token against `SigV4Verifier`.
+    let date = amz_date_now();
+    let s3_sig = sign_v4(
+        SigV4Credentials {
+            access_key: &ak,
+            secret_key: &sk,
+            region: "us-east-1",
+            service: "s3",
+        },
+        "GET",
+        "/acme-bucket/report.parquet",
+        "",
+        &[
+            ("host", "s3.gamja.test"),
+            ("x-amz-date", &date),
+            ("x-amz-security-token", &st),
+        ],
+        &date,
+        &sha256_hex(b""),
+    );
+    let mut s3_hdrs = HeaderMap::new();
+    s3_hdrs.insert("host", HeaderValue::from_static("s3.gamja.test"));
+    s3_hdrs.insert("x-amz-date", HeaderValue::from_str(&date).expect("h"));
+    s3_hdrs.insert(
+        "x-amz-security-token",
+        HeaderValue::from_str(&st).expect("h"),
+    );
+    s3_hdrs.insert("authorization", HeaderValue::from_str(&s3_sig).expect("h"));
+    let verifier_s3 = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    let validated = verifier_s3
+        .parse_and_validate_at(
+            SigV4Request {
+                method: "GET",
+                path: "/acme-bucket/report.parquet",
+                query: "",
+                headers: &s3_hdrs,
+                body: b"",
+            },
+            now_secs(),
+        )
+        .expect("sigv4 parse");
+    validated
+        .verify_signature(gw_sess.credential.secret_key.expose_secret())
+        .expect("sigv4 verify");
+
+    // 4. Mint an `AKIA...` static IAM key via `/v1/sys/authz/static-key` -> works on BOTH `gamja-id` & Gateway!
+    let mut adm_hdrs = HeaderMap::new();
+    adm_hdrs.insert("authorization", HeaderValue::from_static("Bearer adm-tok"));
+    let sk_resp = svc
+        .handle_raw(
+            &Method::POST,
+            "/v1/sys/authz/static-key",
+            &adm_hdrs,
+            Bytes::from(
+                serde_json::to_vec(&json!({
+                    "name": "unified-ci",
+                    "namespace": "acme",
+                    "role_name": "UnifiedRole"
+                }))
+                .expect("j"),
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(sk_resp.status(), StatusCode::OK);
+    let sk_json: Value =
+        serde_json::from_slice(&sk_resp.into_body().collect().await.expect("b").to_bytes())
+            .expect("j");
+    let static_ak = sk_json["access_key"].as_str().expect("ak").to_owned();
+    let static_sk = sk_json["secret_access_key"]
+        .as_str()
+        .expect("sk")
+        .to_owned();
+    assert!(
+        auth::static_key::is_static_access_key(&static_ak),
+        "expected AKIA 20-char key, got {static_ak}"
+    );
+
+    let (kms_st, _) = call_sigv4(
+        &svc,
+        "kms",
+        "/",
+        Some("TrentService.CreateKey"),
+        &static_ak,
+        &static_sk,
+        None,
+        serde_json::to_vec(&json!({"KeySpec": "SYMMETRIC_DEFAULT"})).expect("j"),
+        &[],
+    )
+    .await;
+    assert_eq!(kms_st, StatusCode::OK);
+
+    let gw_static = gw_auth
+        .signing_session(&static_ak)
+        .await?
+        .expect("gateway Authority must resolve AKIA static key");
+    assert_eq!(gw_static.credential.session_token, None);
+    assert!(gw_static.allows("s3:GetObject", "arn:aws:s3:::acme-bucket/report.parquet")?);
+
+    // 5. Prove `_gamja.idp.{directory,tokens}` store ZERO `AUTHZ#` or `STS#` records.
+    for tid in [svc.store.ids.idp_directory, svc.store.ids.idp_tokens] {
+        let scan = svc.store.table.scan(&ScanReq {
+            table_id: tid,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            limit: 1000,
+            segment: 0,
+            total_segments: 1,
+            exclusive_start_key: None,
+        })?;
+        for item in &scan.items {
+            if let Some(contracts::table::AttributeValue::S(pk)) = item.get("pk") {
+                assert!(
+                    !pk.starts_with("AUTHZ#") && !pk.starts_with("STS#"),
+                    "forbidden legacy IAM/STS record in _gamja.idp.*: {pk}"
+                );
+            }
+        }
+    }
     Ok(())
 }

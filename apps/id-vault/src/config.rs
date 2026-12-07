@@ -32,13 +32,6 @@ const fn default_one() -> u8 {
     1
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VaultStorageMode {
-    Standalone,
-    Cluster,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdVaultAppConfig {
@@ -50,8 +43,6 @@ pub struct IdVaultAppConfig {
     pub issuer: String,
     #[serde(default = "default_region")]
     pub region: String,
-    #[serde(default)]
-    pub data_dir: Option<PathBuf>,
     #[serde(default)]
     pub auto_unseal_key: Option<String>,
     #[serde(default)]
@@ -85,7 +76,6 @@ impl Default for IdVaultAppConfig {
             metrics_bind: default_metrics_bind(),
             issuer: default_issuer(),
             region: default_region(),
-            data_dir: None,
             auto_unseal_key: None,
             auto_unseal_key_file: None,
             shamir_threshold: 1,
@@ -139,9 +129,6 @@ impl IdVaultAppConfig {
                     .map_err(|_| Error::InvalidArgument(BaseSpec::ID_VAULT.invalid_toml_err.into()))
             },
             |base, cfg| {
-                if let Some(ref mut p) = cfg.data_dir {
-                    resolve_relative_path(base, p);
-                }
                 if let Some(ref mut p) = cfg.auto_unseal_key_file {
                     resolve_relative_path(base, p);
                 }
@@ -174,7 +161,6 @@ impl IdVaultAppConfig {
         self.base_mut().apply_env(&env, &BaseSpec::ID_VAULT)?;
         env.set_str("GAMJA_ID_VAULT_ISSUER", &mut self.issuer);
         env.set_str("GAMJA_ID_VAULT_REGION", &mut self.region);
-        env.set_opt_path("GAMJA_ID_VAULT_DATA_DIR", &mut self.data_dir);
         env.set_opt_str("GAMJA_ID_VAULT_UNSEAL_KEY", &mut self.auto_unseal_key);
         env.set_opt_path(
             "GAMJA_ID_VAULT_UNSEAL_KEY_FILE",
@@ -195,21 +181,6 @@ impl IdVaultAppConfig {
             self.bootstrap = Some(BootstrapSettings::default());
         }
         Ok(())
-    }
-
-    pub fn storage_mode(&self) -> VaultStorageMode {
-        if self.bootstrap.is_some()
-            || std::env::var(gamja_env::CONTROLLER)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            || std::env::var(gamja_env::AGENT)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-        {
-            VaultStorageMode::Cluster
-        } else {
-            VaultStorageMode::Standalone
-        }
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {

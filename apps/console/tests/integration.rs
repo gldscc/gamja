@@ -254,11 +254,9 @@ POST /auth/v1/authz/roles | 200 | {}
 
         let jwt_a = sign_tenant_jwt(&iss, "tenant-a", "tenant-a", "a");
         let jwt_b = sign_tenant_jwt(&iss, "tenant-b", "tenant-b", "b");
-        let a = Session::login_web_identity_role(&h.origin, TENANT_RW_ROLE_ARN, &jwt_a, "tenant-a")
-            .await;
+        let a = Session::login_web_identity_role(&h, TENANT_RW_ROLE_ARN, &jwt_a, "tenant-a").await;
         let b =
-            Session::login_web_identity_role(&h.origin, TENANT_RO_VOL_ROLE_ARN, &jwt_b, "tenant-b")
-                .await;
+            Session::login_web_identity_role(&h, TENANT_RO_VOL_ROLE_ARN, &jwt_b, "tenant-b").await;
         for (id, own) in [(VOL_A_ID, &a.principal), (VOL_B_ID, &b.principal)] {
             h.branch_state
                 .seed_block_volume(contracts::block::BlockVolumeInfo {
@@ -728,7 +726,7 @@ POST /auth/v1/authz/roles | 200 | {}
 
     let viewer_jwt = sign_tenant_jwt(&iss, "viewer-user", "viewer", "v");
     let viewer = Session::login_web_identity_role(
-        &h.origin,
+        &h,
         "arn:gamja:iam::root:role/viewer",
         &viewer_jwt,
         "viewer-user",
@@ -756,7 +754,7 @@ GET /console/api/user/tables | 403
 
     let oadm_jwt = sign_tenant_jwt(&iss, "oidc-sre-admin", "root", "adm");
     let oadm = Session::login_web_identity_role(
-        &h.origin,
+        &h,
         "arn:gamja:iam::root:role/cluster-admin",
         &oadm_jwt,
         "oidc-sre-admin",
@@ -899,7 +897,7 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
         .await?
         .expect("WebIdentity RoleSession key must validate in Authority::signing_session");
     assert!(
-        s3_ak.starts_with("GJAS")
+        s3_ak.starts_with("ASIA")
             && s3_sess.credential.secret_key.expose_secret() == s3_sk
             && s3_sess.credential.session_token.as_deref() == Some(s3_tok.as_str())
             && s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
@@ -1226,7 +1224,7 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
 }
 
 #[tokio::test]
-async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result<()> {
+async fn console_workload_oidc_k8s_irsa_and_static_iam_keys() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
     let now = now_secs();
     let jwt = rs256::sign_jwt(
@@ -1239,6 +1237,7 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
         ),
         "rsa-test-1",
     );
+    // Embedded POST /sts is permanently purged from Console (`gamja-id` owns external STS).
     let form_body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("Action", "AssumeRoleWithWebIdentity"),
@@ -1247,10 +1246,6 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
             ("RoleSessionName", "k8s-pod-session"),
             ("DurationSeconds", "900"),
             ("WebIdentityToken", &jwt),
-            (
-                "Policy",
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#,
-            ),
         ])
         .finish();
     let sts = Session::anon()
@@ -1262,28 +1257,44 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
         )
         .await
         .unwrap();
-    let (st, xml) = (sts.status, sts.text().unwrap());
+    assert_eq!(sts.status, 404);
+
+    // Authority in-process WebIdentity minting produces AWS-standard 20-char `ASIA...` credentials.
+    let creds = fx
+        .h
+        .node
+        .authority()
+        .unwrap()
+        .assume_web_identity_params(auth::sts::AssumeWebIdentityParams {
+            token: &jwt,
+            role_arn: WORKLOAD_ROLE_ARN,
+            session_name: "k8s-pod-session",
+            duration_seconds: Some(900),
+            session_policy_json: Some(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#,
+            ),
+            ..Default::default()
+        })
+        .await?;
+    assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
+
+    // Unified static IAM key CRUD (`/auth/v1/static-keys`) mints AWS-standard 20-char `AKIA...` keys.
     let cr = fx
         .adm
         .post(
-            "/auth/service-accounts",
+            "/auth/v1/static-keys",
             r#"{"name":"ci-pipeline","description":"CI key","policy_json":"{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::prod-bucket/*\"}]}"}"#,
         )
         .await;
-    assert!(
-        st == 200
-            && xml.contains("<AccessKeyId>GJAS")
-            && xml.contains("<SessionToken>")
-            && cr.status == 201
-    );
+    assert_eq!(cr.status, 201);
     let key = cr.json::<Value>().unwrap()["access_key"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(key.starts_with("GJSA"));
+    assert!(auth::static_key::is_static_access_key(&key));
     fx.adm
         .run_cases(&format!(
-            "GET /auth/service-accounts | 200\nPATCH /auth/service-accounts/{key} | 200 | {{\"disabled\":true}} | {{\"disabled\":true}}\nDELETE /auth/service-accounts/{key} | 204"
+            "GET /auth/v1/static-keys | 200\nPATCH /auth/v1/static-keys/{key} | 200 | {{\"disabled\":true}} | {{\"disabled\":true}}\nDELETE /auth/v1/static-keys/{key} | 204"
         ))
         .await;
     fx.shutdown().await
@@ -1481,7 +1492,7 @@ POST /auth/v1/authz/roles | 200 | {}
 
     let ops_jwt = sign_tenant_jwt(&fx.iss, "ops-user", "root", "ops");
     let ops = Session::login_web_identity_role(
-        &fx.h.origin,
+        &fx.h,
         "arn:gamja:iam::root:role/ops-viewer",
         &ops_jwt,
         "ops-user",
@@ -1489,7 +1500,7 @@ POST /auth/v1/authz/roles | 200 | {}
     .await;
     let empty_jwt = sign_tenant_jwt(&fx.iss, "empty-user", "root", "none");
     let empty = Session::login_web_identity_role(
-        &fx.h.origin,
+        &fx.h,
         "arn:gamja:iam::root:role/no-perms",
         &empty_jwt,
         "empty-user",

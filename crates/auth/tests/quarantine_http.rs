@@ -2,8 +2,8 @@
 mod common;
 use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
 use common::{
-    Http, MockIdp, NullConsole, StubFiles, form_body, free_addr, loopback_cfg, mem_tables,
-    oidc_session, seed_role, share,
+    Http, MockIdp, NullConsole, StubFiles, free_addr, loopback_cfg, mem_tables, oidc_session,
+    seed_role, share,
 };
 use contracts::{
     QUARANTINED_MSG,
@@ -84,26 +84,11 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
 
     // Before quarantine: STS + SigV4 + mkdir succeed.
     let jwt = idp.token_for("mallory", "gamja-console", &["devs"]);
-    let sts = |sn: &str| {
-        let body = form_body(&[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", role_arn),
-            ("RoleSessionName", sn),
-            ("WebIdentityToken", jwt.as_str()),
-        ]);
-        h.send(
-            transport::http_client::HttpRequest::post(format!("{origin}/"))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .unwrap()
-                .body(body),
-        )
-    };
-    let sts_resp = sts("s1").await;
-    let sts_xml = sts_resp.text().unwrap();
-    let ak = &sts_xml
-        [sts_xml.find("<AccessKeyId>").unwrap() + 13..sts_xml.find("</AccessKeyId>").unwrap()];
-    let sig = auth.signing_session(ak).await?.unwrap();
+    let creds = auth
+        .assume_role_with_web_identity(&jwt, role_arn, "s1", 3600)
+        .await?;
+    assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
+    let sig = auth.signing_session(&creds.access_key_id).await?.unwrap();
     assert!(sig.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
     assert_eq!(
         h.post_st(
@@ -144,8 +129,15 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
             && auth.check_sigv4_allowed("mallory", "s3:GetObject").is_ok()
     );
 
-    let sts_blk = sts("s2").await;
-    assert!(sts_blk.status == 403 && sts_blk.text().unwrap().contains(QUARANTINED_MSG));
+    let sts_blk = auth
+        .assume_role_with_web_identity(&jwt, role_arn, "s2", 3600)
+        .await;
+    assert!(
+        sts_blk
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains(QUARANTINED_MSG)),
+        "expected quarantine error on STS, got {sts_blk:?}"
+    );
     for (p, body) in [
         (
             "/console/api/user/files/mkdir",

@@ -2,6 +2,8 @@ use super::*;
 use auth::{
     Authority, Config, WorkloadOidcConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
+    sigv4::SigV4Request,
+    sts::{AssumeWebIdentityParams, assume::AssumeRoleRequest},
 };
 use contracts::{
     security_shield::QuarantinedPrincipal,
@@ -122,25 +124,6 @@ mod rs256 {
     }
 }
 
-fn form_encode(params: &[(&str, &str)]) -> String {
-    let pct = |s: &str| -> String {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect()
-    };
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 async fn start_mock_oidc() -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
@@ -176,53 +159,59 @@ async fn start_mock_oidc() -> (String, tokio::task::JoinHandle<()>) {
     (issuer, task)
 }
 
-async fn sts_post(
-    client: &transport::http_client::HttpClient,
-    addr: SocketAddr,
-    cred: Option<(&str, &str, &str)>,
-    params: &[(&str, &str)],
-) -> transport::http_client::HttpResponse {
-    let body = form_encode(params);
-    let host = addr.to_string();
-    let mut req = transport::http_client::HttpRequest::post(format!("http://{host}/sts"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .unwrap();
-    if let Some((ak, sk, tok)) = cred {
-        let (date, hash) = (amz_date_now(), sha256_hex(body.as_bytes()));
-        let hdrs = [
-            ("host", host.as_str()),
-            (contracts::headers::amz::CONTENT_SHA256, &hash),
-            (contracts::headers::amz::DATE, &date),
-            (contracts::headers::amz::SECURITY_TOKEN, tok),
-        ];
-        let creds = SigV4Credentials {
+async fn sts_assume_role_sigv4(
+    authority: &Authority,
+    cred: (&str, &str, &str),
+    params: AssumeRoleRequest<'_>,
+) -> Result<auth::sts::assume::AssumedRoleCredentials> {
+    let (ak, sk, tok) = cred;
+    let body = b"Action=AssumeRole&Version=2011-06-15";
+    let (date, hash) = (amz_date_now(), sha256_hex(body));
+    let host = "sts.gamja.internal";
+    let hdrs = [
+        ("host", host),
+        (contracts::headers::amz::CONTENT_SHA256, &hash),
+        (contracts::headers::amz::DATE, &date),
+        (contracts::headers::amz::SECURITY_TOKEN, tok),
+    ];
+    let authz = sign_v4(
+        SigV4Credentials {
             access_key: ak,
             secret_key: sk,
             region: "us-east-1",
             service: "sts",
-        };
-        let authz = sign_v4(creds, "POST", "/sts", "", &hdrs, &date, &hash);
-        req = req
-            .header("host", &host)
-            .unwrap()
-            .header(contracts::headers::amz::DATE, &date)
-            .unwrap()
-            .header(contracts::headers::amz::CONTENT_SHA256, &hash)
-            .unwrap()
-            .header(contracts::headers::amz::SECURITY_TOKEN, tok)
-            .unwrap()
-            .header("authorization", &authz)
-            .unwrap();
-    }
-    client.send(req.body(body)).await.unwrap()
-}
-
-fn sts_creds(xml: &str) -> (String, String, String) {
-    (
-        xml_tag(xml, "AccessKeyId").into(),
-        xml_tag(xml, "SecretAccessKey").into(),
-        xml_tag(xml, "SessionToken").into(),
-    )
+        },
+        "POST",
+        "/",
+        "",
+        &hdrs,
+        &date,
+        &hash,
+    );
+    let mut header_map = transport::http_client::HeaderMap::new();
+    header_map.insert("host", host.parse().unwrap());
+    header_map.insert(contracts::headers::amz::DATE, date.parse().unwrap());
+    header_map.insert(
+        contracts::headers::amz::CONTENT_SHA256,
+        hash.parse().unwrap(),
+    );
+    header_map.insert(
+        contracts::headers::amz::SECURITY_TOKEN,
+        tok.parse().unwrap(),
+    );
+    header_map.insert("authorization", authz.parse().unwrap());
+    authority
+        .assume_role_sigv4(
+            SigV4Request {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &header_map,
+                body,
+            },
+            params,
+        )
+        .await
 }
 
 #[tokio::test]
@@ -342,24 +331,22 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     });
     let jwt = rs256::sign_jwt(&claims, "k8s-sa-kid-1");
     let pol0 = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","sts:AssumeRole"],"Resource":["arn:aws:s3:::prod/irsa/*","arn:aws:iam::123456789012:role/k8s-hop1"]}]}"#;
-    let r0 = sts_post(
-        &client,
-        auth_addr,
-        None,
-        &[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", r_entry),
-            ("RoleSessionName", "k8s-s3-session"),
-            ("DurationSeconds", "1800"),
-            ("WebIdentityToken", &jwt),
-            ("Policy", pol0),
-        ],
-    )
-    .await;
-    assert_eq!(r0.status, 200);
-    let (ak0, sk0, tok0) = sts_creds(r0.text().unwrap());
-    assert!(ak0.starts_with("GJAS"));
+    let r0 = authority
+        .assume_web_identity_params(AssumeWebIdentityParams {
+            token: &jwt,
+            role_arn: r_entry,
+            session_name: "k8s-s3-session",
+            duration_seconds: Some(1800),
+            session_policy_json: Some(pol0),
+            ..Default::default()
+        })
+        .await?;
+    let (ak0, sk0, tok0) = (
+        r0.access_key_id,
+        r0.secret_access_key.expose_secret().to_owned(),
+        r0.session_token,
+    );
+    assert!(ak0.starts_with("ASIA") && ak0.len() == 20);
     let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
     assert_eq!(
         s3("PUT", "/prod/irsa/hello.txt", b"irsa-payload", c0)
@@ -378,59 +365,56 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     );
 
     let pol1 = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod/irsa/*"}]}"#;
-    let r1 = sts_post(
-        &client,
-        auth_addr,
-        Some((&ak0, &sk0, &tok0)),
-        &[
-            ("Action", "AssumeRole"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", r_hop1),
-            ("RoleSessionName", "hop1-ro"),
-            ("DurationSeconds", "900"),
-            ("Policy", pol1),
-        ],
+    let r1 = sts_assume_role_sigv4(
+        &authority,
+        (&ak0, &sk0, &tok0),
+        AssumeRoleRequest {
+            role_arn: r_hop1,
+            role_session_name: "hop1-ro",
+            duration_seconds: Some(900),
+            policy_json: Some(pol1),
+            ..Default::default()
+        },
     )
-    .await;
-    assert_eq!(r1.status, 200);
-    let (ak1, sk1, tok1) = sts_creds(r1.text().unwrap());
+    .await?;
+    let (ak1, sk1, tok1) = (
+        r1.credentials.access_key_id,
+        r1.credentials.secret_access_key.expose_secret().to_owned(),
+        r1.credentials.session_token,
+    );
     let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
     assert_eq!(s3("GET", "/prod/irsa/hello.txt", b"", c1).await.status, 200);
     assert_eq!(
         s3("PUT", "/prod/irsa/blocked.txt", b"no", c1).await.status,
         403
     );
-    let r2 = sts_post(
-        &client,
-        auth_addr,
-        Some((&ak1, &sk1, &tok1)),
-        &[
-            ("Action", "AssumeRole"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", r_hop2),
-            ("RoleSessionName", "hop2"),
-        ],
+    let r2 = sts_assume_role_sigv4(
+        &authority,
+        (&ak1, &sk1, &tok1),
+        AssumeRoleRequest {
+            role_arn: r_hop2,
+            role_session_name: "hop2",
+            ..Default::default()
+        },
     )
     .await;
-    assert_eq!(r2.status, 403);
+    assert!(matches!(r2, Err(Error::Unauthorized)));
 
     // 1b. Bucket Policy API (?policy) + same-account Allow/Deny + s3:prefix / tenant_id isolation.
-    let admin_sts = sts_post(
-        &client,
-        auth_addr,
-        None,
-        &[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", r_entry),
-            ("RoleSessionName", "policy-admin"),
-            ("DurationSeconds", "1800"),
-            ("WebIdentityToken", &jwt),
-        ],
-    )
-    .await;
-    assert_eq!(admin_sts.status, 200);
-    let (adm_ak, adm_sk, adm_tok) = sts_creds(admin_sts.text().unwrap());
+    let admin_sts = authority
+        .assume_web_identity_params(AssumeWebIdentityParams {
+            token: &jwt,
+            role_arn: r_entry,
+            session_name: "policy-admin",
+            duration_seconds: Some(1800),
+            ..Default::default()
+        })
+        .await?;
+    let (adm_ak, adm_sk, adm_tok) = (
+        admin_sts.access_key_id,
+        admin_sts.secret_access_key.expose_secret().to_owned(),
+        admin_sts.session_token,
+    );
     let cadm = (adm_ak.as_str(), adm_sk.as_str(), Some(adm_tok.as_str()));
     assert_eq!(s3_q("GET", "/prod", "policy=", b"", cadm).await.status, 404);
     assert_eq!(
@@ -468,24 +452,22 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         "tenant_id": "acme"
     });
     let t_jwt = rs256::sign_jwt(&t_claims, "k8s-sa-kid-1");
-    let t_sts = sts_post(
-        &client,
-        auth_addr,
-        None,
-        &[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", "arn:aws:iam::123456789012:role/tenant-worker"),
-            ("RoleSessionName", "acme-worker"),
-            ("DurationSeconds", "1800"),
-            ("WebIdentityToken", &t_jwt),
-            ("Tags.member.1.Key", "tenant_id"),
-            ("Tags.member.1.Value", "acme"),
-        ],
-    )
-    .await;
-    assert_eq!(t_sts.status, 200);
-    let (tak, tsk, ttok) = sts_creds(t_sts.text().unwrap());
+    let t_tags = [("tenant_id".to_owned(), "acme".to_owned())];
+    let t_sts = authority
+        .assume_web_identity_params(AssumeWebIdentityParams {
+            token: &t_jwt,
+            role_arn: "arn:aws:iam::123456789012:role/tenant-worker",
+            session_name: "acme-worker",
+            duration_seconds: Some(1800),
+            tags: &t_tags,
+            ..Default::default()
+        })
+        .await?;
+    let (tak, tsk, ttok) = (
+        t_sts.access_key_id,
+        t_sts.secret_access_key.expose_secret().to_owned(),
+        t_sts.session_token,
+    );
     let ct = (tak.as_str(), tsk.as_str(), Some(ttok.as_str()));
     assert_eq!(
         s3("PUT", "/prod/acme/item.txt", b"ok", ct).await.status,
@@ -529,7 +511,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     // Once bucket policy is deleted, /prod/shared/* is denied again!
     assert_eq!(s3("GET", "/prod/shared/doc.txt", b"", ct).await.status, 403);
 
-    // 2. Managed Service Account (GJSA...) -> SigV4 S3 + quarantine + PATCH/DELETE revocation.
+    // 2. Managed static IAM key (AKIA...) -> SigV4 S3 + quarantine + PATCH/DELETE revocation.
     let origin = "http://127.0.0.1:8080";
     let lbody = serde_json::to_vec(
         &serde_json::json!({"username": "admin", "password": "GwS3-Admin-Pass-1234!"}),
@@ -582,7 +564,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     for name in ["s3-sa-patch", "s3-sa-del"] {
         let r = auth_call(
             transport::http_client::Method::POST,
-            "/auth/service-accounts".into(),
+            "/auth/v1/static-keys".into(),
             Some(serde_json::json!({"name": name, "description": "e2e", "policy_json": sa_pol})),
         )
         .await
@@ -593,7 +575,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
             v["access_key"].as_str().unwrap().to_owned(),
             v["secret_access_key"].as_str().unwrap().to_owned(),
         );
-        assert!(ak.starts_with("GJSA"));
+        assert!(ak.starts_with("AKIA") && ak.len() == 20);
         sas.push((ak, sk));
     }
     let ((p_ak, p_sk), (d_ak, d_sk)) = (&sas[0], &sas[1]);
@@ -652,14 +634,14 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
 
     let pr = auth_call(
         transport::http_client::Method::PATCH,
-        format!("/auth/service-accounts/{p_ak}"),
+        format!("/auth/v1/static-keys/{p_ak}"),
         Some(serde_json::json!({"disabled": true})),
     )
     .await
     .unwrap();
     let dr = auth_call(
         transport::http_client::Method::DELETE,
-        format!("/auth/service-accounts/{d_ak}"),
+        format!("/auth/v1/static-keys/{d_ak}"),
         None,
     )
     .await

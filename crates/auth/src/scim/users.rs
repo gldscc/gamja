@@ -225,7 +225,7 @@ impl Authority {
         self.delete_counted(Kind::ScimUser, &key, &raw).await?;
         self.invalidate_scim_cache();
         self.revoke_sts_for_scim_user(&user).await?;
-        self.revoke_service_accounts_for_scim_user(&user).await?;
+        self.revoke_static_keys_for_scim_user(&user).await?;
         self.bump_revocation_epoch_async().await?;
         Ok(scim_empty(204))
     }

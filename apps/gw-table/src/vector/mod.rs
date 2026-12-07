@@ -6,11 +6,5 @@ pub(crate) mod hybrid;
 pub(crate) mod pipeline;
 pub(crate) mod pushdown;
 
-pub use http::{
-    VectorGatewayBackend, handle_rest_vector_query, handle_target_compact_vectors,
-    handle_target_query_vectors,
-};
-pub use hybrid::{
-    handle_rest_hybrid_search, handle_rest_multivec_search, handle_target_hybrid_search,
-    handle_target_multivec_search,
-};
+pub use http::{VectorGatewayBackend, handle_target_compact_vectors, handle_target_query_vectors};
+pub use hybrid::{handle_target_hybrid_search, handle_target_multivec_search};

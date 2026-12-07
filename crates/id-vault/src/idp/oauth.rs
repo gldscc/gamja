@@ -3,7 +3,7 @@
 
 use crate::{
     audit::{AuditInput, AuditLog},
-    authz_bridge::VaultAuthz,
+    authz_bridge::IamBridge,
     crypto::KeyHierarchy,
     idp::{
         crypto_auth::verify_password,
@@ -480,10 +480,10 @@ impl OidcIdp {
 
     pub fn simulate_token(
         &self,
-        authz: &VaultAuthz,
+        iam: &IamBridge,
         req: &SimulateTokenReq,
     ) -> Result<SimulateTokenResp> {
-        simulate::simulate_token(self, authz, req)
+        simulate::simulate_token(self, iam, req)
     }
 
     fn mint_user_tokens(&self, req: &MintUserReq<'_>) -> Result<TokenResponse> {

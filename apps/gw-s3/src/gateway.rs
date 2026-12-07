@@ -223,12 +223,9 @@ impl S3GatewayNode {
             Arc::clone(&sync_tracker),
         )
         .await?;
-        if let Ok((notif_store, notif_sink)) =
-            crate::notification::build_notification_adapters(&pool)
-        {
-            s3_cfg.security.notification_store = Some(notif_store);
-            s3_cfg.security.notification_sink = Some(notif_sink);
-        }
+        let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
+        s3_cfg.security.notification_store = Some(notif_store);
+        s3_cfg.security.notification_sink = Some(notif_sink);
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;

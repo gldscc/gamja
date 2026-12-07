@@ -9,12 +9,13 @@ use contracts::authz::{
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
-pub(crate) struct TrustEvalParams<'a> {
+pub struct TrustEvalParams<'a> {
     pub action: &'a str,
     pub role_arn: &'a str,
     pub now_secs: u64,
     pub request_tags: &'a BTreeMap<String, String>,
     pub external_id: Option<&'a str>,
+    pub email_verified: Option<bool>,
     pub require_tag_session: bool,
 }
 
@@ -36,7 +37,8 @@ pub(crate) fn evaluate_role_trust(
     )
     .with_request_tags(params.request_tags)
     .with_external_id(params.external_id)
-    .with_target_role_name(Some(&role.name));
+    .with_target_role_name(Some(&role.name))
+    .with_email_verified(params.email_verified);
     if !evaluate_trust_policy(&trust_doc, &doc_id, &ctx, &mut NoTrace).is_allow() {
         return Err(Error::Unauthorized);
     }
@@ -49,7 +51,8 @@ pub(crate) fn evaluate_role_trust(
         )
         .with_request_tags(params.request_tags)
         .with_external_id(params.external_id)
-        .with_target_role_name(Some(&role.name));
+        .with_target_role_name(Some(&role.name))
+        .with_email_verified(params.email_verified);
         if !evaluate_trust_policy(&trust_doc, &doc_id, &tag_ctx, &mut NoTrace).is_allow() {
             return Err(Error::Unauthorized);
         }

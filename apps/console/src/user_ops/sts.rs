@@ -1,6 +1,6 @@
 //! Short-lived scoped STS credential issuance for User Space callers.
 //!
-//! Delegates strictly to `auth::Authority::issue_user_sts(...)` so all User Space `GJAS...`
+//! Delegates strictly to `auth::Authority::issue_user_sts(...)` so all User Space `ASIA...`
 //! credentials are persisted under the single STS authority and validated identically in
 //! `Authority::signing_session()`, `Authority::authorize()`, `Authority::revoke()`, and live
 //! `QuarantineSet` checks.

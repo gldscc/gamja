@@ -24,7 +24,7 @@ const STS_SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
 const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
 pub(super) const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
 
-pub(crate) struct CachedServiceAccountInput {
+pub(crate) struct CachedStaticKeyInput {
     pub(crate) access_key: String,
     pub(crate) secret_key: String,
     pub(crate) expires_at: Option<u64>,
@@ -50,12 +50,13 @@ pub(crate) struct CachedSigningSession {
     pub(crate) account_id: String,
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
+    pub(crate) email_verified: Option<bool>,
     #[cfg(test)]
     pub(crate) cached_at: Instant,
 }
 
 impl CachedSigningSession {
-    pub(crate) fn from_service_account(input: CachedServiceAccountInput) -> Self {
+    pub(crate) fn from_static_key(input: CachedStaticKeyInput) -> Self {
         let account_id = assume::parse_role_account_and_name(&input.role_arn)
             .0
             .unwrap_or(DEFAULT_ACCOUNT_ID)
@@ -75,6 +76,7 @@ impl CachedSigningSession {
             account_id,
             user_id,
             session_name: None,
+            email_verified: None,
             #[cfg(test)]
             cached_at: Instant::now(),
         }
@@ -273,6 +275,7 @@ mod tests {
                 account_id: DEFAULT_ACCOUNT_ID.into(),
                 user_id: ak.into(),
                 session_name: None,
+                email_verified: None,
                 cached_at: Instant::now(),
             })
         };
@@ -284,7 +287,7 @@ mod tests {
         );
         let (mut ka, mut kb) = (Vec::new(), Vec::new());
         for i in 0..32u8 {
-            let ak = format!("GJAS{i:032X}");
+            let ak = format!("ASIA{i:016X}");
             let role = if i % 2 == 0 { role_a } else { role_b };
             cache.insert_if_epoch(&ak, mk(&ak, role), cache.epoch());
             if i % 2 == 0 {
@@ -329,7 +332,7 @@ mod tests {
         assert!(cache.get(&ka[0]).is_some());
 
         for i in 0..250u16 {
-            let ak = format!("GJSA{i:032X}");
+            let ak = format!("AKIA{i:016X}");
             cache.insert_if_epoch(&ak, mk(&ak, role_b), cache.epoch());
         }
         assert!(cache.len() <= cache.capacity());
@@ -338,7 +341,7 @@ mod tests {
         let clock = AtomicClock::new(10_000);
         let ttl_cache =
             StsSessionCache::with_ttl_and_clock(64, Duration::from_millis(500), clock.clone());
-        let ak = "GJAS000000000000000000000000000000FF";
+        let ak = "ASIA00000000000000FF";
         ttl_cache.insert_if_epoch(ak, mk(ak, role_a), ttl_cache.epoch());
         assert!(ttl_cache.get(ak).is_some());
         clock.advance(499);

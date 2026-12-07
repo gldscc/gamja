@@ -8,7 +8,6 @@ use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MethodMatch {
-    Any,
     Get,
     Post,
     Put,
@@ -19,7 +18,6 @@ pub(super) enum MethodMatch {
 impl MethodMatch {
     fn matches(self, method: &Method) -> bool {
         match self {
-            Self::Any => true,
             Self::Get => *method == Method::GET || *method == Method::HEAD,
             Self::Post => *method == Method::POST,
             Self::Put => *method == Method::PUT,
@@ -172,14 +170,6 @@ pub(super) const fn psfx(
     )
 }
 
-/// Removed RBAC endpoints returning `404 Not Found`.
-pub(super) fn is_removed_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/auth/rbac" | "/auth/rbac/simulate" | "/auth/range" | "/auth/directory" | "/auth/mapping"
-    )
-}
-
 use MethodMatch as M;
 use PathMatch as P;
 use PolicyCheck as C;
@@ -307,19 +297,11 @@ pub(super) const AUTHZ_AND_IDENTITY_REQUIREMENTS: &[RouteRule] = &[
         P::Exact("/auth/v1/authz/capabilities"),
         C::Authenticated,
     ),
-    get("/auth/service-accounts", "iam:ListServiceAccounts"),
-    post("/auth/service-accounts", "iam:CreateServiceAccount"),
-    pfx(M::Get, "/auth/service-accounts/", "iam:GetServiceAccount"),
-    pfx(
-        M::Post,
-        "/auth/service-accounts/",
-        "iam:RotateServiceAccount",
-    ),
-    pfx(
-        M::Delete,
-        "/auth/service-accounts/",
-        "iam:DeleteServiceAccount",
-    ),
+    get("/auth/v1/static-keys", "iam:ListAccessKeys"),
+    post("/auth/v1/static-keys", "iam:CreateAccessKey"),
+    pfx(M::Get, "/auth/v1/static-keys/", "iam:ListAccessKeys"),
+    pfx(M::Post, "/auth/v1/static-keys/", "iam:CreateAccessKey"),
+    pfx(M::Delete, "/auth/v1/static-keys/", "iam:DeleteAccessKey"),
     post("/auth/dav/credentials", "webdav:Read"),
     post("/auth/scim/tokens", "cluster:ExternalAuthPut"),
     post("/auth/scim/tokens/revoke", "cluster:ExternalAuthPut"),
@@ -496,19 +478,6 @@ mod tests {
                     rule.path
                 );
             }
-        }
-    }
-
-    #[test]
-    fn removed_rbac_routes_are_blocked() {
-        for path in [
-            "/auth/rbac",
-            "/auth/rbac/simulate",
-            "/auth/range",
-            "/auth/directory",
-            "/auth/mapping",
-        ] {
-            assert!(is_removed_route(path), "expected {path} removed");
         }
     }
 

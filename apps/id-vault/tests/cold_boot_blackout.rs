@@ -17,7 +17,7 @@ use gamja_controller::{
 };
 use gamja_id::{
     IdVaultNode, NodePhase,
-    config::{BootstrapSettings, IdVaultAppConfig, VaultStorageMode},
+    config::{BootstrapSettings, IdVaultAppConfig},
 };
 use model::{
     Result,
@@ -160,7 +160,6 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         metrics_bind: Some(id_metrics_bind),
         issuer: format!("http://{id_bind}"),
         region: "us-east-1".to_owned(),
-        data_dir: None,
         auto_unseal_key: Some("11".repeat(32)),
         auto_unseal_key_file: None,
         shamir_threshold: 1,
@@ -175,7 +174,6 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         }),
         ..IdVaultAppConfig::default()
     };
-    assert_eq!(id_cfg.storage_mode(), VaultStorageMode::Cluster);
 
     let id_node = IdVaultNode::start(id_cfg).await?;
     let id_base = format!("http://{}", id_node.http_addr());
@@ -458,6 +456,10 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         .and_then(|e| e.get_text())
         .expect("ak")
         .into_owned();
+    assert!(
+        auth::sts::is_sts_access_key(&ak),
+        "expected AWS-standard 20-char ASIA key, got {ak}"
+    );
     let sk = creds
         .get_child("SecretAccessKey")
         .and_then(|e| e.get_text())
@@ -578,25 +580,92 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
 }
 
 #[tokio::test]
-async fn standalone_shamir_init_and_unseal_flow() -> Result<()> {
+async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let ctrl_port = free_port();
+    let ctrl_addr: SocketAddr = format!("127.0.0.1:{ctrl_port}").parse().expect("addr");
+    let ctrl_seed = format!("https://127.0.0.1:{ctrl_port}");
+    let ctrl_cfg = ControllerConfig {
+        cluster_id: "shamir-cluster".to_owned(),
+        group_id: ReplicaGroupId([2u8; 16]),
+        replica_id: ReplicaId([2u8; 16]),
+        node_id: "ctrl-shamir".to_owned(),
+        bind: ctrl_addr,
+        advertise_addr: ctrl_seed.clone(),
+        metrics_bind: None,
+        state_dir: dir.path().join("ctrl-state"),
+        peers: Vec::new(),
+        cert_dns_names: vec!["localhost".to_owned()],
+        cert_ip_addrs: vec!["127.0.0.1".to_owned()],
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+        failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+        failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+        allow_loopback_hooks: false,
+    };
+    let _init = init_cluster(std::slice::from_ref(&ctrl_cfg))?;
+    let seed_json = read_text(&ctrl_cfg.ca_seed_path(), 1024 * 1024)?;
+    let root: Value = serde_json::from_str(&seed_json).expect("seed");
+    let root_key: Vec<u8> = serde_json::from_value(root["root_key_pkcs8_der"].clone()).expect("rk");
+    let ca = CaAuthority::from_parts(
+        root["cluster_id"].as_str().expect("cid").to_owned(),
+        root["root_cert_pem"].as_str().expect("cpem"),
+        &root_key,
+    )?;
+    let agent_pki = dir.path().join("agent-pki");
+    let id_pki = dir.path().join("id-pki");
+    sign_and_write_leaf(&ca, &agent_pki, 200, PeerRole::Agent, "agent-shamir")?;
+    sign_and_write_leaf(&ca, &id_pki, 201, PeerRole::IdVault, "id-vault-shamir")?;
+
+    let ctrl_node = ControllerNode::start(ctrl_cfg)?;
+    let agent_img = dir.path().join("agent-shamir.img");
+    drop(pool::Pool::create_image(
+        &agent_img,
+        64 << 20,
+        volume::Limits::default(),
+    )?);
+    let agent_toml = format!(
+        "node_id=\"agent-shamir\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\n\
+         heartbeat_interval_ms=100\nmax_blocking_workers=2\n\
+         drain_timeout_seconds=5\nbuckets_enabled=true\nshares_enabled=false\n\
+         [cluster]\ncontroller_seeds=[{:?}]\npki_dir={:?}\n\
+         [gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        agent_img.to_str().expect("p"),
+        ctrl_seed,
+        agent_pki.to_str().expect("p"),
+    );
+    let mut agent_cfg: gamja_agent::config::AgentConfig =
+        toml::from_str(&agent_toml).expect("acfg");
+    agent_cfg.network.metrics_bind = None;
+    let agent_node = AgentNode::start(agent_cfg)?;
+
     let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
     let cfg = IdVaultAppConfig {
         bind,
         metrics_bind: None,
         issuer: format!("http://{bind}"),
         region: "us-east-1".to_owned(),
-        data_dir: Some(dir.path().join("vault-data")),
         auto_unseal_key: None,
         auto_unseal_key_file: None,
         shamir_threshold: 2,
         shamir_shares: 3,
         admin_token: None,
         allow_loopback_webhooks: true,
-        bootstrap: None,
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![ctrl_seed],
+            pki_dir: Some(id_pki),
+            node_id: Some("id-vault-shamir".to_owned()),
+            ..BootstrapSettings::default()
+        }),
         ..IdVaultAppConfig::default()
     };
     let node = IdVaultNode::start(cfg).await?;
+    let dl = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < dl && node.phase() == NodePhase::Bootstrapping {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(node.phase(), NodePhase::Sealed);
 
     let client = HttpClient::new(HttpClientConfig {
@@ -620,7 +689,7 @@ async fn standalone_shamir_init_and_unseal_flow() -> Result<()> {
     let keys = init_json["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 3);
 
-    // Seal, then unseal with 2 of 3 shares
+    // Seal, then unseal with 2 of 3 shares over cluster `:7000` storage.
     let _ = http_call(
         &client,
         Method::POST,
@@ -644,5 +713,7 @@ async fn standalone_shamir_init_and_unseal_flow() -> Result<()> {
     let (rst2, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
     assert_eq!(rst2, 200);
     node.shutdown().await?;
+    agent_node.shutdown()?;
+    ctrl_node.shutdown()?;
     Ok(())
 }

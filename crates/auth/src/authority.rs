@@ -8,10 +8,11 @@ use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::PlatformTableClient;
 use model::{CachePadded, Error, Result};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     net::IpAddr,
     sync::{
         Arc,
@@ -52,6 +53,7 @@ pub struct Authority {
     pub(crate) records: AuthTable,
     pub(crate) config: Config,
     pub(crate) external_auth: Arc<ArcSwap<ExternalAuthState>>,
+    pub(crate) trusted_local_issuers: Arc<RwLock<BTreeSet<String>>>,
     pub(crate) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) authz_store: Arc<authz::AuthzStore>,
     pub(crate) authorizer: Arc<authz::Authorizer>,
@@ -93,7 +95,9 @@ impl Authority {
         ));
         let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
+        let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
         let issuer_ext = initial_external_auth.clone();
+        let local_issuers_check = Arc::clone(&trusted_local_issuers);
         let authorizer = Arc::new(
             authz::Authorizer::new(
                 authz_store.clone(),
@@ -112,6 +116,9 @@ impl Authority {
             .with_issuer_check(Arc::new(move |issuer| {
                 let norm = issuer.trim_end_matches('/');
                 if matches!(norm, "" | "local" | "scim://directory" | "sts") {
+                    return true;
+                }
+                if local_issuers_check.read().contains(norm) {
                     return true;
                 }
                 let ext = issuer_ext.load();
@@ -137,6 +144,7 @@ impl Authority {
             records,
             config,
             external_auth: initial_external_auth,
+            trusted_local_issuers,
             quarantine,
             authz_store,
             authorizer,
@@ -289,6 +297,15 @@ impl Authority {
     /// Return the unified 4-stage [`authz::Authorizer`].
     pub fn authorizer(&self) -> &Arc<authz::Authorizer> {
         &self.authorizer
+    }
+
+    /// Register a trusted local issuer (such as `gamja-id`'s OIDC 1.0 IdP issuer URL)
+    /// so `Authorizer` Stage 1 always recognizes tokens issued by it.
+    pub fn register_local_issuer(&self, issuer: &str) {
+        let norm = issuer.trim().trim_end_matches('/');
+        if !norm.is_empty() {
+            self.trusted_local_issuers.write().insert(norm.to_owned());
+        }
     }
 
     /// Return the last security sync timestamp (epoch milliseconds) observed by this authority.

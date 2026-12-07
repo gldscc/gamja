@@ -71,6 +71,7 @@ impl Authority {
                                     now_secs,
                                     request_tags: &empty_tags,
                                     external_id: None,
+                                    email_verified: None,
                                     require_tag_session: false,
                                 },
                             )

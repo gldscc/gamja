@@ -1,25 +1,26 @@
 #![forbid(unsafe_code)]
-//! SCIM identity-lifecycle linkage cascading user deprovisioning to owned service accounts.
+//! SCIM user deletion hook revoking owned static IAM access keys (`AKIA...`).
 
-use super::{SA_PREFIX, ServiceAccountRecord};
+use super::{STATIC_KEY_PREFIX, StaticKeyRecord};
 use crate::{
     Authority,
     identity::IdentityProvider,
     records,
+    scim::{ScimUserRecord, matches_scim_user},
     table_store::{AuthRecordMutation, RecordCondition},
 };
 use model::{ChunkId, Error, Result};
 
 impl Authority {
-    pub(crate) async fn revoke_service_accounts_for_scim_user(
+    pub(crate) async fn revoke_static_keys_for_scim_user(
         &self,
-        user: &crate::scim::ScimUserRecord,
+        user: &ScimUserRecord,
     ) -> Result<()> {
-        let max_items = self.config.limits.max_service_accounts as usize;
+        let max_items = self.config.limits.max_static_keys as usize;
         let mut cursor = None;
         let mut scanned = 0usize;
         loop {
-            let page = self.list(SA_PREFIX, cursor, 128).await?;
+            let page = self.list(STATIC_KEY_PREFIX, cursor, 128).await?;
             for key in page.keys {
                 if scanned >= max_items {
                     break;
@@ -28,20 +29,21 @@ impl Authority {
                 match crate::cas::cas_mutate_authority(
                     self,
                     2,
-                    "service account scim revocation CAS contention",
+                    "static key scim revocation contention",
                     || async {
                         let Some((mut record, raw)) =
-                            self.json::<ServiceAccountRecord>(key.clone()).await?
+                            self.json::<StaticKeyRecord>(key.clone()).await?
                         else {
                             return Ok(crate::cas::CasStep::Done(()));
                         };
                         if record.revoked
                             || record.owner_identity.provider == IdentityProvider::Local
-                            || !crate::scim::matches_scim_user(user, &record.owner_identity)
+                            || !matches_scim_user(user, &record.owner_identity)
                         {
                             return Ok(crate::cas::CasStep::Done(()));
                         }
                         record.revoked = true;
+                        record.disabled = true;
                         Ok(crate::cas::CasStep::Apply {
                             changes: vec![AuthRecordMutation::put(
                                 key.clone(),

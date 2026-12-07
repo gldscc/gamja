@@ -1,7 +1,7 @@
 //! Token & IAM policy simulation (`POST /v1/idp/simulate-token`).
 
 use crate::{
-    authz_bridge::{RoleTrustCheck, VaultAuthz, VerifiedCaller, account_for_ns},
+    authz_bridge::{IamBridge, RoleTrustCheck, VerifiedCaller, account_for_ns},
     idp::{
         domain::is_email_allowed,
         jwks::{ClaimsInput, build_claims_struct},
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 pub fn simulate_token(
     idp: &OidcIdp,
-    authz: &VaultAuthz,
+    iam: &IamBridge,
     req: &SimulateTokenReq,
 ) -> Result<SimulateTokenResp> {
     let user = idp
@@ -59,7 +59,7 @@ pub fn simulate_token(
     let mut role_trust_allowed = None;
     let mut action_allowed = None;
     if let Some(role_arn) = &req.role_arn {
-        if let Some(role) = authz.get_role_by_arn(role_arn)? {
+        if let Some(role) = iam.get_role_by_arn(role_arn)? {
             let mut claim_map = BTreeMap::new();
             claim_map.insert("groups".to_owned(), groups.clone());
             claim_map.insert(
@@ -92,7 +92,7 @@ pub fn simulate_token(
                 service_account_id: None,
                 peer_node_id: None,
             })?;
-            let trust_ok = authz
+            let trust_ok = iam
                 .check_role_trust(RoleTrustCheck {
                     role: &role,
                     trust_principal: &principal,
@@ -115,10 +115,11 @@ pub fn simulate_token(
                     email_verified: Some(user.email_verified),
                     chain_depth: 0,
                     expires_at_sec: None,
+                    access_key_id: None,
+                    signing_session: None,
                 };
                 action_allowed = Some(
-                    authz
-                        .authorize_caller(&caller, action, resource, &req.session_tags)
+                    iam.authorize_caller(&caller, action, resource, &req.session_tags)
                         .is_ok(),
                 );
             }

@@ -3,7 +3,7 @@
 
 use crate::{
     audit::{AuditInput, AuditLog},
-    authz_bridge::{VaultAuthz, VerifiedCaller},
+    authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, open_aead, seal_aead, secret_aad},
     tables::{VaultStore, decode_payload},
 };
@@ -57,7 +57,7 @@ pub struct SecretRequestOpts {
 pub struct SecretsManager {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
-    pub authz: Arc<VaultAuthz>,
+    pub authz: Arc<IamBridge>,
     pub audit: Arc<AuditLog>,
     pub region: String,
 }
@@ -66,7 +66,7 @@ impl SecretsManager {
     pub fn new(
         store: VaultStore,
         keys: Arc<KeyHierarchy>,
-        authz: Arc<VaultAuthz>,
+        authz: Arc<IamBridge>,
         audit: Arc<AuditLog>,
         region: impl Into<String>,
     ) -> Self {

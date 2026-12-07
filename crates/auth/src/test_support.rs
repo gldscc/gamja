@@ -207,14 +207,6 @@ pub(crate) fn signed_sts_headers(
     map
 }
 
-pub(crate) fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].to_owned())
-}
-
 pub(crate) struct MockOidcIdp {
     pub issuer: String,
     key: SigningKey,

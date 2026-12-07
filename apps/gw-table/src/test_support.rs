@@ -530,12 +530,13 @@ pub async fn make_auth_verifier(policy_json: Option<&str>) -> (Arc<SigV4Verifier
         .await
         .unwrap();
     let created = authority
-        .create_service_account(
+        .create_static_key(
             &sess.cookie,
             &sess.csrf_token,
-            auth::service_account::CreateServiceAccountRequest {
-                name: "gw-table-test-sa".into(),
+            auth::static_key::CreateStaticKeyRequest {
+                name: "gw-table-test-key".into(),
                 description: "gw-table unit test".into(),
+                namespace: None,
                 role_arn: None,
                 policy_json: Some(policy_json.unwrap_or(ALLOW_ALL_TABLE_POLICY).to_owned()),
                 expires_at: None,

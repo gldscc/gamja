@@ -205,7 +205,7 @@ pub async fn handle_idp_route(
         }),
         (Method::POST, "/v1/idp/simulate-token") => {
             Some(match serde_json::from_slice::<SimulateTokenReq>(body) {
-                Ok(req) => match svc.idp.simulate_token(&svc.authz, &req) {
+                Ok(req) => match svc.idp.simulate_token(&svc.iam, &req) {
                     Ok(r) => json_resp(StatusCode::OK, &r),
                     Err(e) => json_error_response(&e),
                 },
