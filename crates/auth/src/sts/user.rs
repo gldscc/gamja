@@ -107,7 +107,7 @@ pub struct UserStsCredentials {
 }
 
 impl Authority {
-    /// Issue standard `GJAS...` temporary STS credentials for an authenticated Console user.
+    /// Issue AWS-standard `ASIA...` temporary STS credentials for an authenticated Console user.
     ///
     /// Persists a standard `Issued` record (`auth/v1/credential/<access_key>`) with a
     /// `PolicyScope::MultiService` scoped policy (`all` / `s3` / `dynamodb`) and canonical
@@ -193,6 +193,7 @@ impl Authority {
                 session_policy_json,
                 chain_depth: 0,
                 revocation_epoch: None,
+                email_verified: None,
             })
             .await?;
 
@@ -302,7 +303,7 @@ mod tests {
                 role_session_name: Some("ci-s3"),
             })
             .await?;
-        assert!(s3_creds.credentials.access_key_id.starts_with("GJAS"));
+        assert!(s3_creds.credentials.access_key_id.starts_with("ASIA"));
         assert_eq!(s3_creds.arn, "arn:gamja:sts::root:assumed-role/dev/ci-s3");
         let s3_signing = auth
             .signing_session(&s3_creds.credentials.access_key_id)

@@ -8,7 +8,7 @@ use crate::{
     gateway::GatewayApp,
     mapper::{TableControlPlane, dispatch_target},
     test_support::{StubPort, make_schema, make_verifier, split_dir, test_adm},
-    vector::{VectorGatewayBackend, handle_rest_vector_query, hybrid},
+    vector::{VectorGatewayBackend, handle_target_query_vectors, hybrid},
 };
 use contracts::table::{
     AttributeValue, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -392,19 +392,18 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         "main-t1"
     );
 
-    let vr = handle_rest_vector_query(
-        "items",
-        &json!({"BranchName":"feat-x","index_name":"vec-idx","vector":[0.0,1.0],"top_k":5}),
+    let vr = handle_target_query_vectors(
+        &json!({"TableName":"items","BranchName":"feat-x","IndexName":"vec-idx","Vector":[0.0,1.0],"TopK":5}),
         b.as_ref(),
         b.as_ref(),
         &adm,
     )
     .unwrap();
-    let hr = hybrid::handle_rest_hybrid_search(Some("items"), &json!({"BranchName":"feat-x","dense_index":"vec-idx","dense_vector":[0.0,1.0],"sparse_index":"bm25-idx","text_query":"branch","fusion":{"Rrf":{"k":60}},"top_k":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
+    let hr = hybrid::handle_target_hybrid_search(&json!({"TableName":"items","BranchName":"feat-x","DenseIndex":"vec-idx","DenseVector":[0.0,1.0],"SparseIndex":"bm25-idx","TextQuery":"branch","Fusion":{"Rrf":{"k":60}},"TopK":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
     assert_eq!(
         (
-            vr["hits"].as_array().unwrap().len(),
-            hr["items"].as_array().unwrap().len()
+            vr["Hits"].as_array().unwrap().len(),
+            hr["Items"].as_array().unwrap().len()
         ),
         (1, 1)
     );

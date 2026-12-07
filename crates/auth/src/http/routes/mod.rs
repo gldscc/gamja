@@ -1,8 +1,7 @@
-//! Route-domain dispatcher for OIDC/SAML, STS, SCIM, authz, and session endpoints.
+//! Route-domain dispatcher for OIDC/SAML, SCIM, authz, and session endpoints.
 
 mod oidc;
 mod session;
-mod sts;
 
 use crate::Authority;
 use bytes::Bytes;
@@ -24,7 +23,7 @@ pub(super) struct AuthRouteContext<'a> {
 }
 
 impl Authority {
-    pub(super) async fn handle_auth_or_sts<B>(
+    pub(super) async fn handle_auth_route<B>(
         &self,
         request: Request<B>,
         ctx: AuthRouteContext<'_>,
@@ -49,7 +48,6 @@ impl Authority {
             | ("POST", "/auth/logout")
             | ("POST", "/auth/admin/disable")
             | ("POST", "/auth/revoke") => self.handle_session_route(request, &ctx).await,
-            ("POST", "/") | ("POST", "/sts") => self.handle_sts_route(request).await,
             (_, p) if p.starts_with("/auth/v1/authz/") => {
                 self.handle_authz_route(
                     ctx.method, ctx.path, ctx.query, ctx.cookie, ctx.csrf, request,

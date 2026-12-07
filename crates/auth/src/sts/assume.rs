@@ -35,6 +35,7 @@ pub struct AssumeRoleRequest<'a> {
 }
 
 /// Issued credentials and AWS STS assumed-role identifiers returned by `AssumeRole`.
+#[derive(Debug)]
 pub struct AssumedRoleCredentials {
     pub credentials: TemporaryCredentials,
     pub assumed_role_id: String,
@@ -62,6 +63,34 @@ impl Authority {
         self.assume_role_sigv4_at(request, params, now).await
     }
 
+    /// Verify a SigV4 request against any allowed AWS service(s) (`sts`, `secretsmanager`, `kms`, etc.)
+    /// using the unified `_gamja.auth.sessions` (`ASIA...` STS + `AKIA...` static IAM keys) store.
+    pub async fn verify_sigv4_session(
+        &self,
+        request: SigV4Request<'_>,
+        region: &str,
+        allowed_services: &[&str],
+    ) -> Result<(String, SigningSession)> {
+        let _permit = self.enter()?;
+        let now_secs = crate::now()?;
+        self.verify_sigv4_session_at(request, region, allowed_services, now_secs)
+            .await
+    }
+
+    /// Assume a target IAM role using an already-authenticated [`SigningSession`]
+    /// (shared by both `Authority::assume_role_sigv4` and `gamja-id` `StsService`).
+    pub async fn assume_role_with_session(
+        &self,
+        caller_access_key: &str,
+        caller: &SigningSession,
+        params: AssumeRoleRequest<'_>,
+    ) -> Result<AssumedRoleCredentials> {
+        let _permit = self.enter()?;
+        let now_secs = crate::now()?;
+        self.assume_role_with_session_at(caller_access_key, caller, params, now_secs)
+            .await
+    }
+
     pub(crate) async fn assume_role_sigv4_at(
         &self,
         request: SigV4Request<'_>,
@@ -71,6 +100,18 @@ impl Authority {
         let (caller_access_key, caller) = self
             .authenticate_sts_caller_at(request, contracts::iam_actions::sts::ASSUME_ROLE, now_secs)
             .await?;
+        self.assume_role_with_session_at(&caller_access_key, &caller, params, now_secs)
+            .await
+    }
+
+    async fn assume_role_with_session_at(
+        &self,
+        caller_access_key: &str,
+        caller: &SigningSession,
+        params: AssumeRoleRequest<'_>,
+        now_secs: u64,
+    ) -> Result<AssumedRoleCredentials> {
+        caller.check_quarantine(contracts::iam_actions::sts::ASSUME_ROLE)?;
 
         if canonical_role_key(params.role_arn).is_err() {
             return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
@@ -98,7 +139,7 @@ impl Authority {
             .authz_store
             .resolve_role_by_arn(params.role_arn)?
             .ok_or(Error::Unauthorized)?;
-        self.assume_role_sigv4_authz(&caller_access_key, &caller, params, now_secs, role)
+        self.assume_role_sigv4_authz(caller_access_key, caller, params, now_secs, role)
             .await
     }
 
@@ -127,11 +168,22 @@ impl Authority {
         let mut inherited_transitive = Vec::new();
         if let Some(cid) = caller_identity {
             for k in &cid.transitive_tag_keys {
+                if params.tags.iter().any(|(ek, _)| ek == k) {
+                    return Err(Error::Unauthorized);
+                }
                 if let Some(v) = cid.tags.get(k) {
                     inherited_tags.insert(k.clone(), v.clone());
                     inherited_transitive.push(k.clone());
                 }
             }
+        }
+        if params.source_identity.is_some()
+            && !caller.allows(
+                contracts::iam_actions::sts::SET_SOURCE_IDENTITY,
+                params.role_arn,
+            )?
+        {
+            return Err(Error::Unauthorized);
         }
         let merged = trust::validate_and_merge_tags(
             &inherited_tags,
@@ -167,6 +219,7 @@ impl Authority {
                 now_secs,
                 request_tags: &merged.request,
                 external_id: params.external_id,
+                email_verified: caller.email_verified,
                 require_tag_session,
             },
         )?;
@@ -197,6 +250,7 @@ impl Authority {
                 session_policy_json: params.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
+                email_verified: caller.email_verified,
             })
             .await?;
 
@@ -239,13 +293,14 @@ impl Authority {
         })
     }
 
-    async fn authenticate_sts_caller_at(
+    async fn verify_sigv4_session_at(
         &self,
         request: SigV4Request<'_>,
-        action: &str,
+        region: &str,
+        allowed_services: &[&str],
         now_secs: u64,
     ) -> Result<(String, SigningSession)> {
-        let verifier = SigV4Verifier::new(STS_SIGV4_REGION, &["sts"], STS_SIGV4_CLOCK_SKEW_SECS);
+        let verifier = SigV4Verifier::new(region, allowed_services, STS_SIGV4_CLOCK_SKEW_SECS);
         let validated = verifier.parse_and_validate_at(request, now_secs)?;
         let supplied_token =
             single_optional_header(request.headers, contracts::headers::amz::SECURITY_TOKEN)?;
@@ -267,6 +322,18 @@ impl Authority {
             _ => return Err(Error::Unauthorized),
         }
         validated.verify_signature(session.credential.secret_key.expose_secret())?;
+        Ok((access_key, session))
+    }
+
+    async fn authenticate_sts_caller_at(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        now_secs: u64,
+    ) -> Result<(String, SigningSession)> {
+        let (access_key, session) = self
+            .verify_sigv4_session_at(request, STS_SIGV4_REGION, &["sts"], now_secs)
+            .await?;
         session.check_quarantine(action)?;
         Ok((access_key, session))
     }
@@ -337,13 +404,12 @@ mod tests {
     use crate::{
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         records,
-        sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-        sts::{CachedSigningSession, key as sts_key},
-        test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers, xml_tag},
+        sts::{AssumeWebIdentityParams, CachedSigningSession, key as sts_key},
+        test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers},
     };
     use contracts::security_shield::QuarantinedPrincipal;
     use serde_json::json;
-    use std::{net::SocketAddr, sync::Arc, time::Instant};
+    use std::{sync::Arc, time::Instant};
 
     const ENTRY: &str = "arn:gamja:iam::root:role/entry-app";
     const HOP1: &str = "arn:gamja:iam::root:role/hop-one";
@@ -385,94 +451,43 @@ mod tests {
             .unwrap();
     }
 
-    struct Sts(transport::http_client::HttpClient, SocketAddr);
     type Creds<'a> = (&'a str, &'a str, Option<&'a str>);
-    impl Sts {
-        async fn post(
-            &self,
-            path: &str,
-            (ak, sk, tok): Creds<'_>,
-            params: &[(&str, &str)],
-        ) -> transport::http_client::HttpResponse {
-            let body = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(params.iter().copied())
-                .finish();
-            let amz = crate::http::iso8601(crate::now().unwrap()).replace(['-', ':'], "");
-            let (hash, host) = (sha256_hex(body.as_bytes()), self.1.to_string());
-            let mut hdrs = vec![
-                ("host", host.as_str()),
-                (contracts::headers::amz::CONTENT_SHA256, &hash),
-                (contracts::headers::amz::DATE, &amz),
-            ];
-            if let Some(t) = tok {
-                hdrs.push((contracts::headers::amz::SECURITY_TOKEN, t));
-            }
-            let az = sign_v4(
-                SigV4Credentials {
-                    access_key: ak,
-                    secret_key: sk,
-                    region: "us-east-1",
-                    service: "sts",
-                },
-                "POST",
-                path,
-                "",
-                &hdrs,
-                &amz,
-                &hash,
-            );
-            let mut r =
-                transport::http_client::HttpRequest::post(format!("http://{}{path}", self.1))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .unwrap()
-                    .header(contracts::headers::amz::DATE, &amz)
-                    .unwrap()
-                    .header(contracts::headers::amz::CONTENT_SHA256, &hash)
-                    .unwrap()
-                    .header("authorization", &az)
-                    .unwrap();
-            if let Some(t) = tok {
-                r = r
-                    .header(contracts::headers::amz::SECURITY_TOKEN, t)
-                    .unwrap();
-            }
-            self.0.send(r.body(body)).await.unwrap()
-        }
-        async fn assume(
-            &self,
-            c: Creds<'_>,
-            role: &str,
-            sess: &str,
-            extra: &[(&str, &str)],
-        ) -> transport::http_client::HttpResponse {
-            let mut p = vec![
-                ("Action", "AssumeRole"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", role),
-                ("RoleSessionName", sess),
-            ];
-            p.extend_from_slice(extra);
-            self.post("/sts", c, &p).await
-        }
-        async fn gci(&self, path: &str, c: Creds<'_>) -> transport::http_client::HttpResponse {
-            self.post(
-                path,
-                c,
-                &[("Action", "GetCallerIdentity"), ("Version", "2011-06-15")],
-            )
-            .await
-        }
-    }
-    fn parse_creds(xml: &str) -> (String, String, String) {
-        (
-            xml_tag(xml, "AccessKeyId").unwrap(),
-            xml_tag(xml, "SecretAccessKey").unwrap(),
-            xml_tag(xml, "SessionToken").unwrap(),
+
+    async fn call_assume(
+        auth: &Authority,
+        c: Creds<'_>,
+        params: AssumeRoleRequest<'_>,
+    ) -> Result<AssumedRoleCredentials> {
+        let body = b"Action=AssumeRole&Version=2011-06-15";
+        let hdrs = signed_sts_headers(c.0, c.1, c.2, body);
+        auth.assume_role_sigv4(
+            SigV4Request {
+                method: "POST",
+                path: "/sts",
+                query: "",
+                headers: &hdrs,
+                body,
+            },
+            params,
         )
+        .await
+    }
+
+    async fn call_gci(auth: &Authority, c: Creds<'_>) -> Result<CallerIdentity> {
+        let body = b"Action=GetCallerIdentity&Version=2011-06-15";
+        let hdrs = signed_sts_headers(c.0, c.1, c.2, body);
+        auth.get_caller_identity_sigv4(SigV4Request {
+            method: "POST",
+            path: "/sts",
+            query: "",
+            headers: &hdrs,
+            body,
+        })
+        .await
     }
 
     #[tokio::test]
-    async fn http_sts_assumerole_chaining_session_policy_external_id_quarantine_and_caller_id() {
+    async fn sts_assumerole_chaining_session_policy_external_id_quarantine_and_caller_id() {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
         cfg.providers.bootstrap_admin_password =
@@ -501,42 +516,51 @@ mod tests {
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"*"},"Action":"sts:AssumeRole"}]}"#,
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#,
         );
+
+        // Verify embedded POST /sts and POST / are purged from Authority HTTP (404).
         let srv = auth
             .clone()
             .serve("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let sts = Sts(
-            transport::http_client::HttpClient::new(Default::default()).unwrap(),
-            srv.local_addr(),
-        );
-
-        // 1. AssumeRoleWithWebIdentity + narrowing Policy.
-        let epol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
-        let jwt0 = idp.sign_jwt("alice", &["devs"]);
-        let form0 = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs([
-                ("Action", "AssumeRoleWithWebIdentity"),
-                ("Version", "2011-06-15"),
-                ("RoleArn", ENTRY),
-                ("RoleSessionName", "web-entry"),
-                ("WebIdentityToken", jwt0.as_str()),
-                ("DurationSeconds", "1800"),
-                ("Policy", epol.as_str()),
-            ])
-            .finish();
-        let web = sts
-            .0
-            .send(
-                transport::http_client::HttpRequest::post(format!("http://{}/sts", sts.1))
+        let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
+        for path in ["/", "/sts"] {
+            let resp = client
+                .send(
+                    transport::http_client::HttpRequest::post(format!(
+                        "http://{}{path}",
+                        srv.local_addr()
+                    ))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .unwrap()
-                    .body(form0),
-            )
+                    .body(b"Action=GetCallerIdentity&Version=2011-06-15".to_vec()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 404, "expected 404 on purged {path}");
+        }
+        srv.shutdown().await.unwrap();
+
+        // 1. AssumeRoleWithWebIdentity + narrowing Policy -> AWS-standard ASIA... key.
+        let epol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
+        let jwt0 = idp.sign_jwt("alice", &["devs"]);
+        let w0 = auth
+            .assume_web_identity_params(AssumeWebIdentityParams {
+                token: &jwt0,
+                role_arn: ENTRY,
+                session_name: "web-entry",
+                duration_seconds: Some(1800),
+                session_policy_json: Some(&epol),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        assert_eq!(web.status, 200);
-        let (ak0, sk0, tok0) = parse_creds(web.text().unwrap());
+        assert!(crate::sts::is_sts_access_key(&w0.access_key_id));
+        let (ak0, sk0, tok0) = (
+            w0.access_key_id.clone(),
+            w0.secret_access_key.expose_secret().to_owned(),
+            w0.session_token.clone(),
+        );
         let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
         let s0 = auth.signing_session(&ak0).await.unwrap().unwrap();
         use contracts::iam_actions::s3 as s3_actions;
@@ -569,58 +593,103 @@ mod tests {
                     .unwrap()
         );
 
-        // 2. GetCallerIdentity via SigV4 POST /.
-        let gci = sts.gci("/", c0).await;
-        assert_eq!(gci.status, 200);
-        let gxml = gci.text().unwrap();
+        // 2. GetCallerIdentity via SigV4.
+        let gci = call_gci(&auth, c0).await.unwrap();
         assert_eq!(
             (
-                xml_tag(gxml, "Account").as_deref(),
-                xml_tag(gxml, "Arn").as_deref(),
-                xml_tag(gxml, "UserId").as_deref()
+                gci.account_id.as_str(),
+                gci.arn.as_str(),
+                gci.user_id.as_str()
             ),
             (
-                Some("root"),
-                Some("arn:gamja:sts::root:assumed-role/entry-app/web-entry"),
-                Some(format!("{ak0}:web-entry").as_str())
+                "root",
+                "arn:gamja:sts::root:assumed-role/entry-app/web-entry",
+                format!("{ak0}:web-entry").as_str()
             )
         );
 
-        // 3. ExternalId missing/wrong (403), bad TTL (400), untrusted caller (403).
-        for (role, extra, code) in [
-            (HOP1, &[][..], 403),
-            (HOP1, &[("ExternalId", "wrong")][..], 403),
-            (
-                HOP1,
-                &[("ExternalId", "ext-123"), ("DurationSeconds", "43201")][..],
-                400,
-            ),
-            (HOP2, &[][..], 403),
-        ] {
-            assert_eq!(sts.assume(c0, role, "h1", extra).await.status, code);
-        }
+        // 3. ExternalId missing/wrong (Unauthorized), bad TTL (InvalidArgument), untrusted caller (Unauthorized).
+        assert!(matches!(
+            call_assume(
+                &auth,
+                c0,
+                AssumeRoleRequest {
+                    role_arn: HOP1,
+                    role_session_name: "h1",
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            call_assume(
+                &auth,
+                c0,
+                AssumeRoleRequest {
+                    role_arn: HOP1,
+                    role_session_name: "h1",
+                    external_id: Some("wrong"),
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            call_assume(
+                &auth,
+                c0,
+                AssumeRoleRequest {
+                    role_arn: HOP1,
+                    role_session_name: "h1",
+                    external_id: Some("ext-123"),
+                    duration_seconds: Some(43201),
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            call_assume(
+                &auth,
+                c0,
+                AssumeRoleRequest {
+                    role_arn: HOP2,
+                    role_session_name: "h1",
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
 
         // 4. Hop 0->1 narrowing + non-escalation, hop 1->2, hop 2->3 denied (depth >= 2).
         let h1_pol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:DeleteObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
-        let h1 = sts
-            .assume(
-                c0,
-                HOP1,
-                "hop1-sess",
-                &[
-                    ("ExternalId", "ext-123"),
-                    ("DurationSeconds", "3600"),
-                    ("Policy", &h1_pol),
-                ],
-            )
-            .await;
-        assert_eq!(h1.status, 200);
-        let h1x = h1.text().unwrap();
+        let h1 = call_assume(
+            &auth,
+            c0,
+            AssumeRoleRequest {
+                role_arn: HOP1,
+                role_session_name: "hop1-sess",
+                duration_seconds: Some(3600),
+                policy_json: Some(&h1_pol),
+                external_id: Some("ext-123"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            xml_tag(h1x, "Arn").as_deref(),
-            Some("arn:gamja:sts::root:assumed-role/hop-one/hop1-sess")
+            h1.assumed_role_arn,
+            "arn:gamja:sts::root:assumed-role/hop-one/hop1-sess"
         );
-        let (ak1, sk1, tok1) = parse_creds(h1x);
+        let (ak1, sk1, tok1) = (
+            h1.credentials.access_key_id.clone(),
+            h1.credentials.secret_access_key.expose_secret().to_owned(),
+            h1.credentials.session_token.clone(),
+        );
         let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
         let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
         assert!(
@@ -636,11 +705,23 @@ mod tests {
                     .unwrap()
         );
 
-        let h2 = sts
-            .assume(c1, HOP2, "hop2-sess", &[("DurationSeconds", "900")])
-            .await;
-        assert_eq!(h2.status, 200);
-        let (ak2, sk2, tok2) = parse_creds(h2.text().unwrap());
+        let h2 = call_assume(
+            &auth,
+            c1,
+            AssumeRoleRequest {
+                role_arn: HOP2,
+                role_session_name: "hop2-sess",
+                duration_seconds: Some(900),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (ak2, sk2, tok2) = (
+            h2.credentials.access_key_id.clone(),
+            h2.credentials.secret_access_key.expose_secret().to_owned(),
+            h2.credentials.session_token.clone(),
+        );
         let c2 = (ak2.as_str(), sk2.as_str(), Some(tok2.as_str()));
         assert_eq!(
             auth.signing_session(&ak2)
@@ -650,7 +731,19 @@ mod tests {
                 .chain_depth(),
             2
         );
-        assert_eq!(sts.assume(c2, HOP3, "h3", &[]).await.status, 403);
+        assert!(matches!(
+            call_assume(
+                &auth,
+                c2,
+                AssumeRoleRequest {
+                    role_arn: HOP3,
+                    role_session_name: "h3",
+                    ..Default::default()
+                }
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
 
         // 5. Quarantine blocks GetCallerIdentity & AssumeRole, unquarantine restores.
         auth.quarantine_principal(QuarantinedPrincipal {
@@ -664,15 +757,30 @@ mod tests {
             quarantined_by: "t".into(),
         })
         .unwrap();
-        for r in [
-            sts.gci("/sts", c1).await,
-            sts.assume(c1, HOP2, "blk", &[]).await,
-        ] {
-            assert!(r.status == 403 && r.text().unwrap().contains(contracts::QUARANTINED_MSG));
-        }
         assert!(
-            auth.unquarantine_principal("alice").is_some()
-                && sts.gci("/sts", c1).await.status == 200
+            call_gci(&auth, c1)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(contracts::QUARANTINED_MSG)
+        );
+        assert!(
+            call_assume(
+                &auth,
+                c1,
+                AssumeRoleRequest {
+                    role_arn: HOP2,
+                    role_session_name: "blk",
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(contracts::QUARANTINED_MSG)
+        );
+        assert!(
+            auth.unquarantine_principal("alice").is_some() && call_gci(&auth, c1).await.is_ok()
         );
 
         // 6. Expiry rejects GetCallerIdentity; disabling role revokes hop1.
@@ -684,7 +792,10 @@ mod tests {
             .save(&k2, &records::encode(&issued2).unwrap())
             .unwrap();
         auth.sts_cache.invalidate_access(&ak2);
-        assert_eq!(sts.gci("/sts", c2).await.status, 403);
+        assert!(matches!(
+            call_gci(&auth, c2).await,
+            Err(Error::Unauthorized)
+        ));
 
         auth.authz_store()
             .upsert_role(
@@ -705,7 +816,6 @@ mod tests {
             .unwrap();
         auth.sts_cache.invalidate_role(HOP1);
         assert!(auth.signing_session(&ak1).await.unwrap().is_none());
-        srv.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -803,14 +913,14 @@ mod tests {
         }
 
         let (sak, ssk) = (
-            "GJSA00000000000000000000000000000001",
+            "AKIA0000000000000001",
             "static-secret-key-for-sts-caller-id-test",
         );
         auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
-            secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("sa:{sak}"),
+            secret_key: ssk.into(), session_token: None, expires_at: None, principal: format!("static:{sak}"),
             inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
             session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
-            account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, cached_at: Instant::now(),
+            account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None, cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
         let gbody = b"Action=GetCallerIdentity&Version=2011-06-15";
         let gh = signed_sts_headers(sak, ssk, None, gbody);

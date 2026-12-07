@@ -311,13 +311,29 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     assert_eq!((st, g["Item"]["pk"]["S"].as_str()), (200, Some("alpha")));
     let (st, v) = http_post_json(
         addr,
+        "/",
+        Some("GamjaVector_20260101.QueryVectors"),
+        Some("gamjavector"),
+        &json!({"TableName":"items","IndexName":"emb_idx","Vector":[1.0,0.0],"TopK":5}),
+    )
+    .await;
+    assert_eq!((st, v["Hits"].as_array().unwrap().len()), (200, 1));
+    // Purged custom REST vector path must be rejected (HTTP 400 ResourceNotFoundException).
+    let (st_old, err_old) = http_post_json(
+        addr,
         "/v1/tables/items/vectors/query",
         None,
         Some("gamjavector"),
         &json!({"index_name":"emb_idx","vector":[1.0,0.0],"top_k":5}),
     )
     .await;
-    assert_eq!((st, v["hits"].as_array().unwrap().len()), (200, 1));
+    assert_eq!(st_old, 400);
+    assert!(
+        err_old["__type"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ResourceNotFoundException")
+    );
 
     let mut cfg = TableGatewayConfig::default();
     assert!(cfg.validate().is_ok());
@@ -378,13 +394,8 @@ async fn gateway_rejects_table_name_alias_and_empty_table_sets_before_authz() {
             json!({ "table_name": "orders", "DenseIndex": "emb", "DenseVector": [1.0, 0.0] }),
         ),
         (
-            "/v1/vector/hybrid",
-            None,
-            json!({ "table_name": "orders", "DenseIndex": "emb", "DenseVector": [1.0, 0.0] }),
-        ),
-        (
-            "/v1/vector/multivec",
-            None,
+            "/",
+            Some("GamjaVector_20260101.MultiVectorSearch"),
             json!({ "table_name": "orders", "IndexName": "mv", "QueryVectors": [[1.0, 0.0]] }),
         ),
     ];

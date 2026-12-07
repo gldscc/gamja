@@ -1,16 +1,13 @@
 //! `gamja-id` live daemon: HTTP `:8084` listener, `:9090` probes, and
 //! arbitrary-order `Bootstrapping -> Sealed -> Ready` cold-boot reconciler.
 
-use crate::{
-    config::{IdVaultAppConfig, VaultStorageMode},
-    standalone::open_standalone_table_port,
-};
+use crate::config::IdVaultAppConfig;
 use bytes::Bytes;
-use contracts::{
-    agent::NodeState,
-    table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort},
+use contracts::{agent::NodeState, table::TablePort};
+use gateway_kit::{
+    DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway, listener_exit_future,
+    security::{open_gateway_authority, sync_security_state_tracked},
 };
-use gateway_kit::{GatewayDrainSpec, drain_async_gateway, listener_exit_future};
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
@@ -168,32 +165,12 @@ impl IdVaultNode {
             res
         });
 
-        let converge_task = match config.storage_mode() {
-            VaultStorageMode::Standalone => {
-                let data_dir = config
-                    .data_dir
-                    .clone()
-                    .unwrap_or_else(|| std::env::temp_dir().join("gamja-id-data"));
-                let (port, adapter) = open_standalone_table_port(&data_dir)?;
-                activate_vault(
-                    &slot,
-                    port,
-                    adapter.as_ref(),
-                    adapter.as_ref(),
-                    unseal,
-                    svc_cfg,
-                )?;
-                None
-            }
-            VaultStorageMode::Cluster => {
-                let boot_cfg = config.build_bootstrap_config()?;
-                let c_slot = Arc::clone(&slot);
-                let mut c_stop = stop_rx;
-                Some(tokio::spawn(async move {
-                    converge_cluster_loop(c_slot, boot_cfg, unseal, svc_cfg, &mut c_stop).await;
-                }))
-            }
-        };
+        let boot_cfg = config.build_bootstrap_config()?;
+        let c_slot = Arc::clone(&slot);
+        let mut c_stop = stop_rx;
+        let converge_task = Some(tokio::spawn(async move {
+            converge_cluster_loop(c_slot, boot_cfg, unseal, svc_cfg, &mut c_stop).await;
+        }));
 
         Ok(Self {
             http_addr,
@@ -259,18 +236,44 @@ fn build_unseal_provider(cfg: &IdVaultAppConfig) -> Result<Arc<dyn UnsealProvide
     )?))
 }
 
-fn activate_vault(
+async fn activate_cluster_vault(
     slot: &RuntimeSlot,
-    table: Arc<dyn TablePort>,
-    ensure: &dyn PlatformTableEnsurePort,
-    dir: &dyn PartitionDirectoryPort,
+    pool: &transport::AgentPool,
+    controller: Option<transport::ControllerClient>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
-) -> Result<()> {
-    let ids = ensure_vault_tables(ensure, dir)?;
-    let vstore = VaultStore::new(table, ids);
-    let svc = IdVaultService::new(vstore, unseal, svc_cfg, None);
-    let st = svc.bootstrap_auto_unseal()?;
+) -> Result<(
+    Arc<auth::Authority>,
+    Arc<gateway_kit::security::SecuritySyncTracker>,
+)> {
+    let client = Arc::new(PooledTableClient::for_platform(pool.clone(), controller));
+    let ensure_client = Arc::clone(&client);
+    let ids = tokio::task::spawn_blocking(move || {
+        ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())
+    })
+    .await
+    .map_err(|_| model::Error::ResourceExhausted("id-vault table ensure task failed".into()))??;
+
+    let origin = if svc_cfg.issuer.starts_with("https://") {
+        svc_cfg.issuer.as_str()
+    } else {
+        "https://gamja-id.internal"
+    };
+    let mut auth_cfg = auth::Config::new(origin)?;
+    auth_cfg.network.allow_insecure_loopback = svc_cfg.allow_loopback_webhooks;
+    let max_staleness = auth_cfg.authz.security_max_staleness_secs;
+    let (authority, tracker) = open_gateway_authority(pool, max_staleness, |tables| async move {
+        auth::Authority::new(tables, auth_cfg).await
+    })
+    .await?;
+
+    let tp: Arc<dyn TablePort> = client;
+    let vstore = VaultStore::new(tp, ids);
+    let svc = IdVaultService::new(vstore, Arc::clone(&authority), unseal, svc_cfg, None);
+    let svc_boot = Arc::clone(&svc);
+    let st = tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
+        .await
+        .map_err(|_| model::Error::ResourceExhausted("id-vault unseal task failed".into()))??;
     let next_phase = if st.sealed {
         NodePhase::Sealed
     } else {
@@ -278,7 +281,7 @@ fn activate_vault(
     };
     *slot.service.write() = Some(svc);
     slot.phase.store(next_phase as u8, Ordering::Release);
-    Ok(())
+    Ok((authority, tracker))
 }
 
 async fn converge_cluster_loop(
@@ -313,9 +316,9 @@ async fn converge_cluster_loop(
     let controller = handle.controller().cloned();
     *slot.bootstrap.lock() = Some(handle);
 
-    // Phase 2: Wait for AgentPool + EnsurePlatformTables (`_gamja.{idp,vault}.*`) with backoff
+    // Phase 2: Wait for AgentPool + EnsurePlatformTables (`_gamja.{idp,vault,auth}.*`) with backoff
     backoff = Duration::from_millis(50);
-    loop {
+    let (authority, tracker) = loop {
         if *stop.borrow() {
             return;
         }
@@ -325,31 +328,55 @@ async fn converge_cluster_loop(
                 .await
                 .is_ok_and(|r| r.is_ok());
 
-        if wait_ok {
-            let client = Arc::new(PooledTableClient::for_platform(
-                pool.clone(),
+        if wait_ok
+            && let Ok((auth, trk)) = activate_cluster_vault(
+                &slot,
+                &pool,
                 controller.clone(),
-            ));
-            let c2 = Arc::clone(&client);
-            let slot_ok = tokio::task::spawn_blocking({
-                let slot_ref = Arc::clone(&slot);
-                let u = Arc::clone(&unseal);
-                let cfg = svc_cfg.clone();
-                move || {
-                    let tp: Arc<dyn TablePort> = c2.clone();
-                    activate_vault(&slot_ref, tp, c2.as_ref(), c2.as_ref(), u, cfg)
-                }
-            })
-            .await;
-            if let Ok(Ok(())) = slot_ok {
-                return;
-            }
+                Arc::clone(&unseal),
+                svc_cfg.clone(),
+            )
+            .await
+        {
+            break (auth, trk);
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
             _ = stop.changed() => return,
         }
         backoff = (backoff * 2).min(max_backoff);
+    };
+
+    // Phase 3: Periodic unified quarantine + revocation-epoch + authz-epoch sync
+    let mut ticker = tokio::time::interval(DEFAULT_SECURITY_SYNC_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    return;
+                }
+            }
+            _ = ticker.tick() => {
+                let p = pool.clone();
+                let a = Arc::clone(&authority);
+                let t = Arc::clone(&tracker);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = sync_security_state_tracked(
+                        &t,
+                        &p,
+                        |records| a.replace_quarantine_list(records),
+                        || a.sync_revocation_epoch().map(|_| ()),
+                        || {
+                            let _ = a.sync_authz_epoch()?;
+                            a.authorizer().record_security_sync();
+                            Ok(())
+                        },
+                    );
+                })
+                .await;
+            }
+        }
     }
 }
 

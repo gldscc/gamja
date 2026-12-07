@@ -69,7 +69,7 @@ pub async fn dispatch_raw(
         );
     }
 
-    if let Some(resp) = handle_sys_route(svc, method, path, headers, &body) {
+    if let Some(resp) = handle_sys_route(svc, method, path, headers, &body).await {
         return resp;
     }
 
@@ -87,9 +87,10 @@ pub async fn dispatch_raw(
     }
 
     aws_compat::handle_aws_and_vault_route(svc, method, path, query, headers, &body, remote_ip)
+        .await
 }
 
-fn handle_sys_route(
+async fn handle_sys_route(
     svc: &IdVaultService,
     method: &Method,
     path: &str,
@@ -140,12 +141,13 @@ fn handle_sys_route(
             Err(e) => json_error_response(&e),
         }),
         (Method::POST, "/v1/sys/authz/manifest") => {
-            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None) {
+            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None).await
+            {
                 return Some(json_error_response(&e));
             }
             Some(
                 match serde_json::from_slice::<auth::authz::AuthzManifest>(body) {
-                    Ok(manifest) => match svc.authz.apply_manifest(manifest) {
+                    Ok(manifest) => match svc.iam.apply_manifest(manifest) {
                         Ok(()) => json_resp(StatusCode::OK, &json!({ "applied": true })),
                         Err(e) => json_error_response(&e),
                     },
@@ -156,12 +158,20 @@ fn handle_sys_route(
             )
         }
         (Method::POST, "/v1/sys/authz/static-key") => {
-            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None) {
+            if let Err(e) = require_admin_or_sigv4(svc, method, path, "", headers, body, None).await
+            {
                 return Some(json_error_response(&e));
             }
             Some(match parse_json(body) {
-                Ok(v) => match apply_static_key(svc, &v) {
-                    Ok(()) => json_resp(StatusCode::OK, &json!({ "created": true })),
+                Ok(v) => match apply_static_key(svc, &v).await {
+                    Ok(created) => json_resp(
+                        StatusCode::OK,
+                        &json!({
+                            "created": true,
+                            "access_key": created.access_key,
+                            "secret_access_key": created.secret_access_key.expose_secret(),
+                        }),
+                    ),
                     Err(e) => json_error_response(&e),
                 },
                 Err(e) => json_error_response(&e),
@@ -171,7 +181,7 @@ fn handle_sys_route(
     }
 }
 
-fn require_admin_or_sigv4(
+async fn require_admin_or_sigv4(
     svc: &IdVaultService,
     method: &Method,
     path: &str,
@@ -195,8 +205,9 @@ fn require_admin_or_sigv4(
         body: body.as_ref(),
     };
     let caller = svc
-        .authz
-        .verify_sigv4(sig_req, &["iam", "sts", "kms", "secretsmanager"])?;
+        .iam
+        .verify_sigv4(sig_req, &["iam", "sts", "kms", "secretsmanager"])
+        .await?;
     if caller.principal.namespace() == "root" {
         Ok(())
     } else {
@@ -204,20 +215,45 @@ fn require_admin_or_sigv4(
     }
 }
 
-fn apply_static_key(svc: &IdVaultService, v: &Value) -> Result<()> {
-    let ak = req_str(v, "access_key_id")?;
-    let sk = req_str(v, "secret_key")?;
+async fn apply_static_key(
+    svc: &IdVaultService,
+    v: &Value,
+) -> Result<auth::static_key::StaticKeyCreated> {
     let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("root");
-    let uid = v.get("userid").and_then(Value::as_str).unwrap_or("admin");
-    let role = v
-        .get("role_name")
+    let name = v
+        .get("name")
+        .or_else(|| v.get("userid"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("static-key");
+    let role_arn = v
+        .get("role_arn")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            v.get("role_name")
+                .and_then(Value::as_str)
+                .map(|r| format!("arn:gamja:iam::{ns}:role/{r}"))
+        });
+    let policy_json = v
+        .get("policy_json")
+        .or_else(|| v.get("inline_policy_json"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let inline = v
-        .get("inline_policy_json")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    svc.authz.create_static_key(ak, sk, ns, uid, role, inline)
+    svc.authority
+        .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+            name: name.to_owned(),
+            description: v
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            namespace: Some(ns.to_owned()),
+            role_arn,
+            policy_json,
+            expires_at: v.get("expires_at").and_then(Value::as_u64),
+        })
+        .await
 }
 
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {

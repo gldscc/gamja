@@ -59,7 +59,7 @@ use codec::{
     RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, parse_as_of_header,
     parse_branch_header, read_json_body, reject_as_of_for_unsupported_endpoint,
 };
-use requirements::{ResolvedRequirement, is_removed_route, resolve_route_requirement};
+use requirements::{ResolvedRequirement, resolve_route_requirement};
 
 /// Maximum concurrent Console HTTP/1.1 TCP connections.
 ///
@@ -258,26 +258,23 @@ impl RouterState {
             return into_http_reply(boxed_text(403, "untrusted transport"));
         }
         let path = req.uri().path();
-        if is_removed_route(path) {
-            return into_http_reply(map_error_response(&Error::NotFound));
-        }
         if is_console_ui_api_route(path) {
             into_http_reply(match self.handle_console_ui_api(req).await {
                 Ok(resp) => resp,
                 Err(err) => user::map_user_error_response(&err),
             })
-        } else if is_wave2_route(path) {
-            into_http_reply(match self.handle_wave2(req).await {
+        } else if is_admin_console_route(path) {
+            into_http_reply(match self.handle_admin_console_route(req).await {
                 Ok(resp) => resp,
                 Err(err) => user::map_user_error_response(&err),
             })
-        } else if user::is_user_wave25_route(path) {
-            into_http_reply(match self.handle_user_wave25(req).await {
+        } else if user::is_user_space_route(path) {
+            into_http_reply(match self.handle_user_space_route(req).await {
                 Ok(resp) => resp,
                 Err(err) => user::map_user_error_response(&err),
             })
         } else {
-            self.handle_authority_fallback(req, peer).await
+            self.delegate_to_authority(req, peer).await
         }
     }
 
@@ -307,7 +304,7 @@ impl RouterState {
         Ok(())
     }
 
-    async fn handle_authority_fallback(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    async fn delegate_to_authority(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
         let branch_hdr = match parse_branch_header(req.headers()) {
             Ok(v) => v,
             Err(err) => return into_http_reply(map_error_response(&err)),
@@ -363,7 +360,10 @@ impl RouterState {
         self.authority.handle_http_request(req, peer).await
     }
 
-    async fn handle_wave2(&self, req: Request<Incoming>) -> ApiResult<Response<BoxBody>> {
+    async fn handle_admin_console_route(
+        &self,
+        req: Request<Incoming>,
+    ) -> ApiResult<Response<BoxBody>> {
         let session = authorize_http_caller(
             &self.authority,
             req.method(),
@@ -495,7 +495,7 @@ impl RouterState {
     }
 }
 
-fn is_wave2_route(path: &str) -> bool {
+fn is_admin_console_route(path: &str) -> bool {
     path == "/console/api/autopilot"
         || path.starts_with("/console/api/autopilot/")
         || path == "/console/api/admin/branches"

@@ -518,11 +518,15 @@ async fn http_hybrid_multivec_rbac_and_non_hydrated_pushdown() {
         (200, Some("zeta"), p1_before)
     );
 
-    let (st, r) =
+    // Purged legacy REST hybrid path must be rejected (HTTP 400 ResourceNotFoundException).
+    let (st_legacy_hyb, err_legacy_hyb) =
         http_post_json(addr, "/v1/vector/hybrid", None, Some("gamjavector"), &hyb_j).await;
-    assert_eq!(
-        (st, r["items"][0]["key"]["pk"]["S"].as_str()),
-        (200, Some("zeta"))
+    assert_eq!(st_legacy_hyb, 400);
+    assert!(
+        err_legacy_hyb["__type"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ResourceNotFoundException")
     );
 
     let mv_j = json!({"TableName":"rag_tbl","IndexName":"colbert_idx","QueryVectors":[[1.0,0.0],[0.0,1.0]],"TopK":2,"Explain":true});
@@ -542,20 +546,30 @@ async fn http_hybrid_multivec_rbac_and_non_hydrated_pushdown() {
         ),
         (200, Some("zeta"), &json!(50))
     );
-    assert_eq!(
-        http_post_json(
-            addr,
-            "/v1/vector/multivec",
-            None,
-            Some("gamjavector"),
-            &mv_j
-        )
-        .await
-        .0,
-        200
+    let (st_legacy_mv, err_legacy_mv) = http_post_json(
+        addr,
+        "/v1/vector/multivec",
+        None,
+        Some("gamjavector"),
+        &mv_j,
+    )
+    .await;
+    assert_eq!(st_legacy_mv, 400);
+    assert!(
+        err_legacy_mv["__type"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ResourceNotFoundException")
     );
 
-    let (st, err) = http_post_json(addr, "/v1/vector/multivec", None, Some("gamjavector"), &json!({"TableName":"denied_tbl","IndexName":"colbert_idx","QueryVectors":[[1.0,0.0]],"TopK":1})).await;
+    let (st, err) = http_post_json(
+        addr,
+        "/",
+        Some("GamjaVector_20260101.MultiVectorSearch"),
+        Some("gamjavector"),
+        &json!({"TableName":"denied_tbl","IndexName":"colbert_idx","QueryVectors":[[1.0,0.0]],"TopK":1}),
+    )
+    .await;
     assert!(
         st == 400
             && err["__type"]

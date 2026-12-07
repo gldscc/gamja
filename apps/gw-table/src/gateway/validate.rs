@@ -1,42 +1,14 @@
 //! HTTP request parsing, size-limit enforcement, and route/header validation for `gamja-gw-table`.
 
-use crate::{
-    error::DynamoError,
-    mapper::{TableOpSpec, TargetOp},
-};
+use crate::error::DynamoError;
 use bytes::Bytes;
 use http::{HeaderMap, Method};
 use hyper::body::Incoming;
 use std::sync::Arc;
 
-/// Parsed HTTP endpoint route supported by `gamja-gw-table`.
+/// Parsed HTTP endpoint route supported by `gamja-gw-table` (`POST /` AWS Target JSON only).
 pub(super) enum RouteKind {
     DynamoPost,
-    VectorPost(RestVectorKind),
-}
-
-/// Sub-route variants under the REST vector search API.
-pub(super) enum RestVectorKind {
-    DenseQuery(Arc<str>),
-    Hybrid(Option<Arc<str>>),
-    MultiVec(Option<Arc<str>>),
-}
-
-impl RestVectorKind {
-    pub(super) const fn target_spec(&self) -> &'static TableOpSpec {
-        match self {
-            Self::DenseQuery(_) => TableOpSpec::for_op(TargetOp::QueryVectors),
-            Self::Hybrid(_) => TableOpSpec::for_op(TargetOp::HybridSearch),
-            Self::MultiVec(_) => TableOpSpec::for_op(TargetOp::MultiVectorSearch),
-        }
-    }
-
-    pub(super) fn path_table_name(&self) -> Option<&str> {
-        match self {
-            Self::DenseQuery(t) => Some(t.as_ref()),
-            Self::Hybrid(t) | Self::MultiVec(t) => t.as_deref(),
-        }
-    }
 }
 
 /// Collect a request body bounded by `max_body_bytes` into a zero-copy `Bytes` buffer.
@@ -51,7 +23,7 @@ pub(super) async fn collect_limited_body(
         })
 }
 
-/// Validate the HTTP method and match the endpoint path.
+/// Validate the HTTP method and match the endpoint path (`POST /` only).
 pub(super) fn parse_route(method: &Method, path: &str) -> Result<RouteKind, DynamoError> {
     if *method != Method::POST {
         return Err(DynamoError::validation("only HTTP POST is supported"));
@@ -59,42 +31,9 @@ pub(super) fn parse_route(method: &Method, path: &str) -> Result<RouteKind, Dyna
     if path == "/" {
         return Ok(RouteKind::DynamoPost);
     }
-    if let Some(kind) = parse_rest_vector_route(path) {
-        return Ok(RouteKind::VectorPost(kind));
-    }
     Err(DynamoError::not_found(format!(
         "unknown endpoint path '{path}'"
     )))
-}
-
-fn parse_rest_vector_route(path: &str) -> Option<RestVectorKind> {
-    if path == "/v1/vector/hybrid" {
-        return Some(RestVectorKind::Hybrid(None));
-    }
-    if path == "/v1/vector/multivec" {
-        return Some(RestVectorKind::MultiVec(None));
-    }
-    let rest = path.strip_prefix("/v1/tables/")?;
-    if let Some(table) = rest.strip_suffix("/vectors/query")
-        && is_single_segment(table)
-    {
-        return Some(RestVectorKind::DenseQuery(Arc::from(table)));
-    }
-    if let Some(table) = rest.strip_suffix("/vectors/hybrid")
-        && is_single_segment(table)
-    {
-        return Some(RestVectorKind::Hybrid(Some(Arc::from(table))));
-    }
-    if let Some(table) = rest.strip_suffix("/vectors/multivec")
-        && is_single_segment(table)
-    {
-        return Some(RestVectorKind::MultiVec(Some(Arc::from(table))));
-    }
-    None
-}
-
-fn is_single_segment(table: &str) -> bool {
-    !table.is_empty() && !table.contains('/')
 }
 
 /// Extract the `X-Amz-Target` header as a shared immutable string.

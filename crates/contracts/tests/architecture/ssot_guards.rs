@@ -3182,3 +3182,93 @@ fn wave7f_track3_multidisk_and_storage_guards() {
         1
     );
 }
+
+const WAVE7F_TRACK1_PURGED_PATHS: &[&str] = &[
+    "crates/auth/src/service_account",
+    "crates/auth/src/http/routes/sts.rs",
+    "apps/id-vault/src/standalone.rs",
+];
+
+const WAVE7F_TRACK1_FORBIDDEN_TOKENS: &[&str] = &[
+    "VaultStorageMode",
+    "VaultStsSession",
+    "VaultAuthz",
+    "GJAS",
+    "GJSA",
+    "is_removed_route",
+    "is_wave2_route",
+    "is_user_wave25_route",
+    "RouteKind::VectorPost",
+];
+
+fn scan_wave7f_track1_forbidden_tokens(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        for token in WAVE7F_TRACK1_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 7f Track-1 purged token `{token}`"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave7f_track1_auth_id_unification_guards() {
+    let root = workspace_root();
+    for removed in WAVE7F_TRACK1_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 7f Track-1 path must not be reintroduced"
+        );
+    }
+
+    let mut paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut paths);
+    }
+    let mut violations = Vec::new();
+    for path in &paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave7f_track1_forbidden_tokens(&rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 7f Track-1 auth/id-vault unification guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wave7f_track1_guard_detector_catches_violations_and_ignores_comments() {
+    let sample = r#"
+        // VaultStorageMode VaultStsSession VaultAuthz GJAS GJSA is_removed_route RouteKind::VectorPost
+        enum Bad { VaultStorageMode, VectorPost }
+        struct X(VaultStsSession, VaultAuthz);
+        fn bad() {
+            let _ = ("GJAS", "GJSA");
+            let _ = (is_removed_route, is_wave2_route, is_user_wave25_route);
+            let _ = RouteKind::VectorPost;
+        }
+    "#;
+    let hits = scan_wave7f_track1_forbidden_tokens("crates/auth/src/lib.rs", sample);
+    assert_eq!(hits.len(), 9, "unexpected Wave 7f Track-1 hits: {hits:?}");
+}

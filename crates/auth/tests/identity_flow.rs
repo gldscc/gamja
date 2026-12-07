@@ -125,10 +125,9 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     );
 
     let (srv, h) = serve(&restored).await;
+    // Embedded POST /sts is permanently purged from Authority HTTP (`gamja-id` owns external STS).
     let sts = sts_web(&h, role, &idp.token()).await;
-    assert_eq!(sts.status, 200);
-    let xml = sts.text().unwrap();
-    assert!(xml.contains("<SessionToken>") && xml.contains("<Expiration>20"));
+    assert_eq!(sts.status, 404);
     assert_eq!(
         h.post_st("/auth/admin/disable", None, json!({"disabled":true}))
             .await,
@@ -299,7 +298,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
                 ])),
         )
         .await;
-    assert!(bad.status == 400 && bad.text().unwrap().contains("<Code>ValidationError</Code>"));
+    assert_eq!(bad.status, 404);
     srv.shutdown().await.unwrap();
 
     let restored = Authority::new(state, loopback_cfg(ORG, Some("another-password")))
@@ -511,21 +510,38 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     idp.seed_role(&auth);
     let (srv, h) = serve(&auth).await;
     let role = "arn:aws:iam::123456789012:role/storage";
-    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 503);
+    assert!(matches!(
+        auth.assume_role_with_web_identity(&idp.token(), role, "http", 900)
+            .await,
+        Err(Error::Backend(_))
+    ));
     assert!(matches!(
         auth.verify_identity(&idp.token()).await,
         Err(Error::Backend(_))
     ));
-    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 503);
+    assert!(matches!(
+        auth.assume_role_with_web_identity(&idp.token(), role, "http", 900)
+            .await,
+        Err(Error::Backend(_))
+    ));
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 200);
+    let ok_cred = auth
+        .assume_role_with_web_identity(&idp.token(), role, "http", 900)
+        .await
+        .unwrap();
+    assert!(ok_cred.access_key_id.starts_with("ASIA"));
     let mut inv = idp.claims();
     inv["aud"] = "wrong".into();
     let bad = sign_eddsa(&idp.key, "test-key", &inv);
     assert!(
         matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
-            && sts_web(&h, role, &bad).await.status == 403
+            && matches!(
+                auth.assume_role_with_web_identity(&bad, role, "http", 900)
+                    .await,
+                Err(Error::Unauthorized)
+            )
     );
+    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 404);
     srv.shutdown().await.unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
 

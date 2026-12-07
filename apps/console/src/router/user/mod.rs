@@ -92,7 +92,7 @@ impl UserRouteCtx<'_> {
     }
 }
 
-pub(super) fn is_user_wave25_route(path: &str) -> bool {
+pub(super) fn is_user_space_route(path: &str) -> bool {
     EXACT_ROUTES.iter().any(|spec| spec.path == path) || match_domain_route(path).is_some()
 }
 
@@ -101,7 +101,7 @@ pub(super) fn map_user_error_response(err: &UserApiError) -> Response<BoxBody> {
 }
 
 impl RouterState {
-    pub(super) async fn handle_user_wave25(
+    pub(super) async fn handle_user_space_route(
         &self,
         req: Request<Incoming>,
     ) -> ApiResult<Response<BoxBody>> {
@@ -245,7 +245,7 @@ mod tests {
             "/console/api/user/autorag",
             "/console/api/user/autorag/pol-1/dlq",
         ] {
-            assert!(is_user_wave25_route(path), "expected match for {path}");
+            assert!(is_user_space_route(path), "expected match for {path}");
         }
 
         for path in [
@@ -254,7 +254,7 @@ mod tests {
             "/console/api/admin/branches",
             "/console/api/user/objects/copy/extra",
         ] {
-            assert!(!is_user_wave25_route(path), "unexpected match for {path}");
+            assert!(!is_user_space_route(path), "unexpected match for {path}");
         }
     }
 

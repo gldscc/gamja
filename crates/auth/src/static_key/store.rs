@@ -1,0 +1,454 @@
+#![forbid(unsafe_code)]
+//! Persistent CRUD and secret derivation for AWS-standard `AKIA...` static IAM access keys.
+
+use super::{
+    CreateStaticKeyRequest, STATIC_KEY_COUNTER_KEY, STATIC_KEY_PREFIX, StaticKeyCreated,
+    StaticKeyRecord, StaticKeySummary, UpdateStaticKeyRequest, compile_policy_json,
+    generate_access_key, generate_secret_salt, normalize_namespace, static_storage_key,
+    validate_description, validate_name,
+};
+use crate::{
+    Authority,
+    identity::{Identity, IdentityProvider},
+    records,
+    table_store::{AuthRecordMutation, RecordCondition},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use model::{ChunkId, Error, Result};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticKeyCounter {
+    count: u64,
+}
+
+struct PersistStaticKeyInput {
+    name: String,
+    description: String,
+    namespace: String,
+    owner_identity: Identity,
+    role_arn: Option<String>,
+    policy_json: Option<String>,
+    expires_at: Option<u64>,
+    created_at: u64,
+}
+
+impl Authority {
+    pub(crate) fn derive_static_key_secret(
+        &self,
+        access_key: &str,
+        secret_salt: &[u8; 16],
+    ) -> Zeroizing<String> {
+        let mut msg = Vec::with_capacity(access_key.len() + 1 + secret_salt.len());
+        msg.extend_from_slice(access_key.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(secret_salt);
+        let mac = Zeroizing::new(self.signature("static-key-secret", &msg));
+        msg.zeroize();
+        Zeroizing::new(STANDARD.encode(*mac))
+    }
+
+    fn static_key_owner_identity(
+        access: &crate::user::Access,
+        identity: Option<Identity>,
+    ) -> Identity {
+        identity.unwrap_or_else(|| Identity {
+            provider: IdentityProvider::Local,
+            issuer: "local".to_owned(),
+            subject: access.principal.clone(),
+            ..Identity::default()
+        })
+    }
+
+    async fn create_static_key_counted(&self, record: &StaticKeyRecord) -> Result<()> {
+        let bytes = records::encode(record)?;
+        let key = static_storage_key(&record.access_key)?;
+        for _ in 0..4 {
+            let (count, condition) = match self
+                .json::<StaticKeyCounter>(STATIC_KEY_COUNTER_KEY.into())
+                .await?
+            {
+                Some((counter, raw)) => (
+                    counter.count,
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                ),
+                None => (0, RecordCondition::Missing),
+            };
+            if count >= self.config.limits.max_static_keys {
+                return Err(Error::ResourceExhausted(
+                    "static access key limit reached".into(),
+                ));
+            }
+            let next = count
+                .checked_add(1)
+                .ok_or_else(|| Error::Corruption("static access key count overflow".into()))?;
+            let changes = vec![
+                AuthRecordMutation::put(
+                    STATIC_KEY_COUNTER_KEY,
+                    condition,
+                    records::encode(&StaticKeyCounter { count: next })?,
+                ),
+                AuthRecordMutation::put(key.clone(), RecordCondition::Missing, bytes.clone()),
+            ];
+            match self.apply(changes).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => {
+                    if self.load(key.clone(), records::MAX_RECORD).await?.is_some() {
+                        return Err(Error::Conflict("static access key already exists".into()));
+                    }
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    if self
+                        .load(key.clone(), records::MAX_RECORD)
+                        .await?
+                        .as_deref()
+                        == Some(bytes.as_slice())
+                    {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "static access key counter contention".into(),
+        ))
+    }
+
+    /// Create an AWS-standard `AKIA...` static IAM access key (`POST /auth/v1/static-keys`).
+    ///
+    /// Returns the plaintext `secret_access_key` exactly once in [`StaticKeyCreated`].
+    pub async fn create_static_key(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        req: CreateStaticKeyRequest,
+    ) -> Result<StaticKeyCreated> {
+        let _permit = self.enter()?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
+        self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+
+        let name = validate_name(&req.name)?;
+        let description = validate_description(&req.description)?;
+        let namespace = normalize_namespace(req.namespace.as_deref())?;
+        let created_at = crate::now()?;
+        if let Some(exp) = req.expires_at
+            && exp <= created_at
+        {
+            return Err(Error::InvalidArgument(
+                "static access key expires_at must be in the future".into(),
+            ));
+        }
+        if let Some(policy) = &req.policy_json {
+            compile_policy_json(policy)?;
+        }
+
+        let target_arn = req
+            .role_arn
+            .as_deref()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("arn:gamja:iam::{namespace}:static/{name}"));
+        if !access.allows("iam:CreateAccessKey", &target_arn) {
+            return Err(Error::Unauthorized);
+        }
+
+        let owner_identity = Self::static_key_owner_identity(&access, identity_opt);
+        if let Some(role_arn) = &req.role_arn {
+            if contracts::authz::canonical_role_key(role_arn).is_err() {
+                return Err(Error::InvalidArgument("invalid static key role_arn".into()));
+            }
+            let role = self
+                .authz_store
+                .resolve_role_by_arn(role_arn)?
+                .filter(|r| r.enabled)
+                .ok_or(Error::Unauthorized)?;
+            if !access.is_admin && !access.allows("iam:PassRole", &role.arn()) {
+                return Err(Error::Unauthorized);
+            }
+        }
+
+        self.persist_static_key(PersistStaticKeyInput {
+            name,
+            description,
+            namespace,
+            owner_identity,
+            role_arn: req.role_arn,
+            policy_json: req.policy_json,
+            expires_at: req.expires_at,
+            created_at,
+        })
+        .await
+    }
+
+    /// Create an AWS-standard `AKIA...` static IAM access key as root/system authority
+    /// (used by `gamja-id` admin provisioning and bootstrap fixtures).
+    pub async fn create_static_key_as_root(
+        &self,
+        req: CreateStaticKeyRequest,
+    ) -> Result<StaticKeyCreated> {
+        let _permit = self.enter()?;
+        let name = validate_name(&req.name)?;
+        let description = validate_description(&req.description)?;
+        let namespace = normalize_namespace(req.namespace.as_deref())?;
+        let created_at = crate::now()?;
+        if let Some(exp) = req.expires_at
+            && exp <= created_at
+        {
+            return Err(Error::InvalidArgument(
+                "static access key expires_at must be in the future".into(),
+            ));
+        }
+        if let Some(policy) = &req.policy_json {
+            compile_policy_json(policy)?;
+        }
+        if let Some(role_arn) = &req.role_arn {
+            if contracts::authz::canonical_role_key(role_arn).is_err() {
+                return Err(Error::InvalidArgument("invalid static key role_arn".into()));
+            }
+            let _ = self
+                .authz_store
+                .resolve_role_by_arn(role_arn)?
+                .filter(|r| r.enabled)
+                .ok_or(Error::Unauthorized)?;
+        }
+        let owner_identity = Identity {
+            provider: IdentityProvider::Local,
+            issuer: "local".to_owned(),
+            subject: format!("root:{name}"),
+            ..Identity::default()
+        };
+        self.persist_static_key(PersistStaticKeyInput {
+            name,
+            description,
+            namespace,
+            owner_identity,
+            role_arn: req.role_arn,
+            policy_json: req.policy_json,
+            expires_at: req.expires_at,
+            created_at,
+        })
+        .await
+    }
+
+    async fn persist_static_key(&self, input: PersistStaticKeyInput) -> Result<StaticKeyCreated> {
+        let access_key = generate_access_key()?;
+        let secret_salt = generate_secret_salt()?;
+        let record = StaticKeyRecord {
+            access_key: access_key.clone(),
+            name: input.name,
+            description: input.description,
+            namespace: input.namespace,
+            owner_subject: input.owner_identity.subject.clone(),
+            owner_identity: input.owner_identity,
+            role_arn: input.role_arn,
+            policy_json: input.policy_json,
+            secret_salt,
+            created_at: input.created_at,
+            expires_at: input.expires_at,
+            disabled: false,
+            revoked: false,
+        };
+        self.create_static_key_counted(&record).await?;
+
+        let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
+        Ok(StaticKeyCreated {
+            access_key: record.access_key.clone(),
+            secret_access_key: contracts::SecretString::new(secret.as_str()),
+            name: record.name.clone(),
+            description: record.description.clone(),
+            namespace: record.namespace.clone(),
+            owner_subject: record.owner_subject.clone(),
+            owner_provider: record.owner_identity.provider,
+            owner_issuer: record.owner_identity.issuer.clone(),
+            role_arn: record.role_arn.clone(),
+            policy_json: record.policy_json.clone(),
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+            disabled: record.disabled,
+            revoked: record.revoked,
+        })
+    }
+
+    /// List static IAM access keys visible to the caller (owner-only or all for admins).
+    pub async fn list_static_keys(&self, cookie: &str) -> Result<Vec<StaticKeySummary>> {
+        let _permit = self.enter()?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, None).await?;
+        self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        let caller = Self::static_key_owner_identity(&access, identity_opt);
+
+        let max_items = self.config.limits.max_static_keys as usize;
+        let mut out = Vec::new();
+        let mut cursor = None;
+        let mut scanned = 0usize;
+        loop {
+            let page = self.list(STATIC_KEY_PREFIX, cursor, 128).await?;
+            for key in page.keys {
+                if scanned >= max_items {
+                    break;
+                }
+                scanned += 1;
+                if let Some((record, _)) = self.json::<StaticKeyRecord>(key).await?
+                    && (access.is_admin || record.is_owned_by(&caller))
+                {
+                    out.push(record.to_summary());
+                }
+            }
+            if page.next_cursor.is_none() || scanned >= max_items {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.access_key.cmp(&b.access_key))
+        });
+        Ok(out)
+    }
+
+    /// Inspect one static IAM access key (owner or admin only; never returns secrets).
+    pub async fn get_static_key(&self, cookie: &str, access_key: &str) -> Result<StaticKeySummary> {
+        let _permit = self.enter()?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, None).await?;
+        self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        let caller = Self::static_key_owner_identity(&access, identity_opt);
+
+        let key = static_storage_key(access_key)?;
+        let (record, _) = self
+            .json::<StaticKeyRecord>(key)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if !access.is_admin && !record.is_owned_by(&caller) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(record.to_summary())
+    }
+
+    /// Mutate metadata, inline policy, expiry, or disabled state on a static IAM access key.
+    pub async fn update_static_key(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        access_key: &str,
+        req: UpdateStaticKeyRequest,
+    ) -> Result<StaticKeySummary> {
+        let _permit = self.enter()?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
+        self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+        let caller = Self::static_key_owner_identity(&access, identity_opt);
+
+        let new_name = req.name.as_deref().map(validate_name).transpose()?;
+        let new_description = req
+            .description
+            .as_deref()
+            .map(validate_description)
+            .transpose()?;
+        if let Some(Some(policy)) = &req.policy_json {
+            compile_policy_json(policy)?;
+        }
+        let now = crate::now()?;
+        if let Some(Some(exp)) = req.expires_at
+            && exp <= now
+        {
+            return Err(Error::InvalidArgument(
+                "static access key expires_at must be in the future".into(),
+            ));
+        }
+
+        let key = static_storage_key(access_key)?;
+        let summary = crate::cas::cas_mutate_authority(
+            self,
+            crate::cas::DEFAULT_CAS_RETRIES,
+            "static access key update contention",
+            || async {
+                let (mut record, raw) = self
+                    .json::<StaticKeyRecord>(key.clone())
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                if !access.is_admin && !record.is_owned_by(&caller) {
+                    return Err(Error::Unauthorized);
+                }
+                if record.revoked {
+                    return Err(Error::Conflict(
+                        "cannot modify revoked static access key".into(),
+                    ));
+                }
+                if let Some(ref name) = new_name {
+                    record.name = name.clone();
+                }
+                if let Some(ref desc) = new_description {
+                    record.description = desc.clone();
+                }
+                if let Some(ref policy_opt) = req.policy_json {
+                    record.policy_json = policy_opt.clone();
+                }
+                if let Some(exp_opt) = req.expires_at {
+                    record.expires_at = exp_opt;
+                }
+                if let Some(disabled) = req.disabled {
+                    record.disabled = disabled;
+                }
+                let summary = record.to_summary();
+                Ok(crate::cas::CasStep::Apply {
+                    changes: vec![AuthRecordMutation::put(
+                        key.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        records::encode(&record)?,
+                    )],
+                    output: summary,
+                })
+            },
+        )
+        .await?;
+        self.bump_revocation_epoch_for_access(access_key).await?;
+        Ok(summary)
+    }
+
+    /// Permanently revoke a static IAM access key (`DELETE /auth/v1/static-keys/{access_key}`).
+    pub async fn revoke_static_key(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        access_key: &str,
+    ) -> Result<()> {
+        let _permit = self.enter()?;
+        let (access, identity_opt) = self.session_access_with_context(cookie, Some(csrf)).await?;
+        self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+        let caller = Self::static_key_owner_identity(&access, identity_opt);
+
+        let key = static_storage_key(access_key)?;
+        crate::cas::cas_mutate_authority(
+            self,
+            crate::cas::DEFAULT_CAS_RETRIES,
+            "static access key revocation contention",
+            || async {
+                let (mut record, raw) = self
+                    .json::<StaticKeyRecord>(key.clone())
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                if !access.is_admin && !record.is_owned_by(&caller) {
+                    return Err(Error::Unauthorized);
+                }
+                if record.revoked {
+                    return Ok(crate::cas::CasStep::Done(()));
+                }
+                record.revoked = true;
+                record.disabled = true;
+                Ok(crate::cas::CasStep::Apply {
+                    changes: vec![AuthRecordMutation::put(
+                        key.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        records::encode(&record)?,
+                    )],
+                    output: (),
+                })
+            },
+        )
+        .await?;
+        self.bump_revocation_epoch_for_access(access_key).await?;
+        Ok(())
+    }
+}

@@ -1,4 +1,4 @@
-//! Vector search and compaction HTTP adapters (`GamjaVector_20260101.*` and `POST /v1/tables/{table}/vectors/query`).
+//! Vector search and compaction HTTP adapters (`GamjaVector_20260101.*`).
 
 use super::{
     pipeline::{QueryPlan, VectorSearchPipeline, apply_hydrated_hits},
@@ -37,24 +37,6 @@ pub trait VectorGatewayBackend: Send + Sync {
     fn branch_vector_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         None
     }
-}
-
-/// Handle REST `POST /v1/tables/{table}/vectors/query`.
-pub fn handle_rest_vector_query(
-    table_name: &str,
-    body: &Value,
-    executor: &dyn PartitionExecutor,
-    vector_backend: &dyn VectorGatewayBackend,
-    admission: &TableAdmissionController,
-) -> Result<Value, DynamoError> {
-    VectorSearchPipeline::<DensePlan>::dispatch_http(
-        Some(table_name),
-        body,
-        executor,
-        vector_backend,
-        admission,
-        false,
-    )
 }
 
 /// Handle `X-Amz-Target: GamjaVector_20260101.QueryVectors`.

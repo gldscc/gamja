@@ -2,7 +2,7 @@
 
 use crate::{
     audit::{AuditInput, AuditLog},
-    authz_bridge::{VaultAuthz, VerifiedCaller},
+    authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
     tables::VaultStore,
 };
@@ -90,7 +90,7 @@ pub struct SignSshResponse {
 pub struct PkiSshService {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
-    pub authz: Arc<VaultAuthz>,
+    pub authz: Arc<IamBridge>,
     pub audit: Arc<AuditLog>,
     pub region: String,
 }
@@ -99,7 +99,7 @@ impl PkiSshService {
     pub fn new(
         store: VaultStore,
         keys: Arc<KeyHierarchy>,
-        authz: Arc<VaultAuthz>,
+        authz: Arc<IamBridge>,
         audit: Arc<AuditLog>,
         region: impl Into<String>,
     ) -> Self {

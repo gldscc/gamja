@@ -42,12 +42,13 @@ async fn create_test_sa(
         .await
         .unwrap();
     let created = authority
-        .create_service_account(
+        .create_static_key(
             &sess.cookie,
             &sess.csrf_token,
-            auth::service_account::CreateServiceAccountRequest {
+            auth::static_key::CreateStaticKeyRequest {
                 name: name.into(),
                 description: "gw-s3 integration test".into(),
+                namespace: None,
                 role_arn: None,
                 policy_json: Some(policy_json.to_owned()),
                 expires_at: None,
@@ -299,7 +300,7 @@ impl Harness {
         let mut cfg = base_cfg(&dir.path().join("spool"), agent.address());
         adjust(&mut cfg);
         let gw = S3GatewayNode::start(cfg).await?;
-        let principal = format!("sa:{ak}");
+        let principal = format!("static:{ak}");
         Ok(Self {
             _dir: dir,
             agent,

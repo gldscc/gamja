@@ -1,18 +1,13 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
-use super::validate::{
-    RestVectorKind, RouteKind, collect_limited_body, extract_amz_target, parse_route,
-};
+use super::validate::{RouteKind, collect_limited_body, extract_amz_target, parse_route};
 use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
     mapper::{TableControlPlane, TargetOp, dispatch_target, inspect_target_auth},
-    vector::{
-        VectorGatewayBackend, handle_rest_hybrid_search, handle_rest_multivec_search,
-        handle_rest_vector_query,
-    },
+    vector::VectorGatewayBackend,
 };
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
@@ -32,17 +27,6 @@ use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
 };
-
-struct VectorPostRequest<'a> {
-    method: &'a str,
-    path: &'a str,
-    query: &'a str,
-    headers: &'a http::HeaderMap,
-    body_bytes: &'a Bytes,
-    kind: RestVectorKind,
-    source_ip: Option<std::net::IpAddr>,
-    req_id: &'a str,
-}
 
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
@@ -119,19 +103,6 @@ impl GatewayApp {
                 };
                 self.handle_dynamo_post(request, source_ip, &req_id).await
             }
-            RouteKind::VectorPost(kind) => {
-                self.handle_vector_post(VectorPostRequest {
-                    method,
-                    path,
-                    query,
-                    headers: &parts.headers,
-                    body_bytes: &body_bytes,
-                    kind,
-                    source_ip,
-                    req_id: &req_id,
-                })
-                .await
-            }
         }
     }
 
@@ -196,107 +167,6 @@ impl GatewayApp {
                     app.coordinator.as_ref(),
                     app.admission.as_ref(),
                 )
-            },
-        )
-        .await
-    }
-
-    async fn handle_vector_post(
-        self: &Arc<Self>,
-        req: VectorPostRequest<'_>,
-    ) -> Response<Full<Bytes>> {
-        let VectorPostRequest {
-            method,
-            path,
-            query,
-            headers,
-            body_bytes,
-            kind,
-            source_ip,
-            req_id,
-        } = req;
-        let json_body: Value = match transport::parse_json_body(body_bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                return DynamoErrorMapper::to_http_response(
-                    &DynamoErrorMapper::from_model_error(err),
-                    req_id,
-                );
-            }
-        };
-        let spec = kind.target_spec();
-        let tables: Vec<&str> = match kind.path_table_name() {
-            Some(t) => {
-                if t.trim().is_empty() {
-                    return DynamoErrorMapper::to_http_response(
-                        &DynamoError::validation("request requires TableName"),
-                        req_id,
-                    );
-                }
-                vec![t]
-            }
-            None => match spec.tables(&json_body) {
-                Ok(t) => t,
-                Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
-            },
-        };
-        let request = SigV4Request {
-            method,
-            path,
-            query,
-            headers,
-            body: body_bytes,
-        };
-        let auth_ctx = TableAuthContext {
-            op: Some(spec.op),
-            body: Some(&json_body),
-            executor: Some(&self.executor),
-            source_ip,
-            secure_transport: Some(false),
-        };
-        if let Err(err) = self
-            .authorize_tables(
-                request,
-                spec.iam_action,
-                &tables,
-                spec.is_table_scoped(),
-                spec.is_write(),
-                &auth_ctx,
-            )
-            .await
-        {
-            return DynamoErrorMapper::to_http_response(&err, req_id);
-        }
-
-        let is_write = spec.is_write();
-        let app = Arc::clone(self);
-        run_blocking_request(
-            self.request_timeout,
-            is_write,
-            "application/json",
-            req_id,
-            move || match kind {
-                RestVectorKind::DenseQuery(tbl) => handle_rest_vector_query(
-                    &tbl,
-                    &json_body,
-                    app.executor.as_ref(),
-                    app.vector_backend.as_ref(),
-                    app.admission.as_ref(),
-                ),
-                RestVectorKind::Hybrid(opt_tbl) => handle_rest_hybrid_search(
-                    opt_tbl.as_deref(),
-                    &json_body,
-                    app.executor.as_ref(),
-                    app.vector_backend.as_ref(),
-                    app.admission.as_ref(),
-                ),
-                RestVectorKind::MultiVec(opt_tbl) => handle_rest_multivec_search(
-                    opt_tbl.as_deref(),
-                    &json_body,
-                    app.executor.as_ref(),
-                    app.vector_backend.as_ref(),
-                    app.admission.as_ref(),
-                ),
             },
         )
         .await

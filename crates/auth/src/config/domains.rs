@@ -84,7 +84,7 @@ impl AuthNetworkConfig {
     }
 }
 
-/// Session, temporary credential, login flow, and service-account capacity and TTL bounds.
+/// Session, temporary credential, login flow, and static access key capacity and TTL bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthSessionLimits {
     pub session_ttl: Duration,
@@ -92,7 +92,7 @@ pub struct AuthSessionLimits {
     pub max_sessions: u64,
     pub max_credentials: u64,
     pub max_flows: u64,
-    pub max_service_accounts: u64,
+    pub max_static_keys: u64,
 }
 
 impl Default for AuthSessionLimits {
@@ -103,7 +103,7 @@ impl Default for AuthSessionLimits {
             max_sessions: 4096,
             max_credentials: 4096,
             max_flows: 1024,
-            max_service_accounts: 2048,
+            max_static_keys: 2048,
         }
     }
 }
@@ -120,8 +120,8 @@ impl AuthSessionLimits {
             || self.max_credentials > 65536
             || self.max_flows == 0
             || self.max_flows > 8192
-            || self.max_service_accounts == 0
-            || self.max_service_accounts > 65536
+            || self.max_static_keys == 0
+            || self.max_static_keys > 65536
         {
             return Err(Error::InvalidArgument(
                 "invalid authority configuration or TLS origin".into(),

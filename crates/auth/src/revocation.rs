@@ -196,8 +196,8 @@ mod tests {
         Config, ScimConfig,
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         identity::{Identity, IdentityProvider},
-        service_account::{CreateServiceAccountRequest, UpdateServiceAccountRequest},
         session::Principal,
+        static_key::{CreateStaticKeyRequest, UpdateStaticKeyRequest},
         test_support::MockOidcIdp,
     };
     use contracts::{
@@ -252,7 +252,7 @@ mod tests {
                     description: None,
                     trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice","bob"]}}}]}"#.into(),
                     attached_policies: vec![],
-                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateServiceAccount","iam:PassRole"],"Resource":"*"}]}"#.into()),
+                    inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","iam:CreateAccessKey","iam:PassRole"],"Resource":"*"}]}"#.into()),
                     permission_boundary: None,
                     max_session_secs: 3600,
                     allow_console_admin: false,
@@ -350,12 +350,13 @@ mod tests {
             })
             .await?;
         let sa = console
-            .create_service_account(
+            .create_static_key(
                 &alice_session.cookie,
                 &alice_session.csrf_token,
-                CreateServiceAccountRequest {
+                CreateStaticKeyRequest {
                     name: "alice-sa".into(),
                     description: "workload".into(),
+                    namespace: None,
                     role_arn: Some(ROLE.into()),
                     policy_json: None,
                     expires_at: None,
@@ -395,20 +396,21 @@ mod tests {
         assert!(gateway.signing_session(&sa.access_key).await?.is_some());
 
         console
-            .revoke_service_account(&admin.cookie, &admin.csrf_token, &sa.access_key)
+            .revoke_static_key(&admin.cookie, &admin.csrf_token, &sa.access_key)
             .await?;
         assert!(gateway.sync_revocation_epoch()?);
         assert!(!gateway.sync_revocation_epoch()?);
         assert!(gateway.signing_session(&sa.access_key).await?.is_none());
 
-        // 4. Create a second SA, warm Gateway cache, then disable it via update_service_account.
+        // 4. Create a second static key, warm Gateway cache, then disable it via update_static_key.
         let sa2 = console
-            .create_service_account(
+            .create_static_key(
                 &alice_session.cookie,
                 &alice_session.csrf_token,
-                CreateServiceAccountRequest {
+                CreateStaticKeyRequest {
                     name: "alice-sa-2".into(),
                     description: "workload-2".into(),
+                    namespace: None,
                     role_arn: Some(ROLE.into()),
                     policy_json: None,
                     expires_at: None,
@@ -417,11 +419,11 @@ mod tests {
             .await?;
         assert!(gateway.signing_session(&sa2.access_key).await?.is_some());
         console
-            .update_service_account(
+            .update_static_key(
                 &admin.cookie,
                 &admin.csrf_token,
                 &sa2.access_key,
-                UpdateServiceAccountRequest {
+                UpdateStaticKeyRequest {
                     name: None,
                     description: None,
                     policy_json: None,

@@ -60,9 +60,23 @@ async fn vec_q(
     tbl: &str,
     body: &Value,
 ) -> Value {
-    let raw = serde_json::to_vec(body).unwrap();
-    let p = format!("/v1/tables/{tbl}/vectors/query");
-    let (s, b) = sigv4_request(c, a, "gamjavector", ak, sk, "POST", &p, None, &raw).await;
+    let mut payload = body.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("TableName".into(), json!(tbl));
+    }
+    let raw = serde_json::to_vec(&payload).unwrap();
+    let (s, b) = sigv4_request(
+        c,
+        a,
+        "gamjavector",
+        ak,
+        sk,
+        "POST",
+        "/",
+        Some("GamjaVector_20260101.QueryVectors"),
+        &raw,
+    )
+    .await;
     assert_eq!(s, 200, "vec query failed: {}", String::from_utf8_lossy(&b));
     serde_json::from_slice(&b).unwrap()
 }
@@ -269,11 +283,11 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
                 sc.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(CmpOrdering::Equal));
                 let truth: BTreeSet<_> = sc.iter().take(10).map(|(sk, _)| *sk).collect();
                 let resp = vec_q(&http, gw, &ak, &sk, tbl, &json!({"IndexName":"emb_idx","PartitionKey":"tenant-a","Vector":qv,"TopK":10,"Nprobe":4,"Oversample":32,"FilterExpression":"category = :c","ExpressionAttributeValues":{":c":{"S":"keep"}}})).await;
-                let hits = resp["hits"].as_array().unwrap();
+                let hits = resp["Hits"].as_array().unwrap();
                 assert_eq!(hits.len(), 10);
                 for h in hits {
-                    assert!(h["key"]["pk"]["S"] == "tenant-a" && h["item"]["category"]["S"] == "keep");
-                    if truth.contains(&h["item"]["sk"]["N"].as_str().unwrap().parse::<usize>().unwrap()) { hits_ok += 1; }
+                    assert!(h["Key"]["pk"]["S"] == "tenant-a" && h["Item"]["category"]["S"] == "keep");
+                    if truth.contains(&h["Item"]["sk"]["N"].as_str().unwrap().parse::<usize>().unwrap()) { hits_ok += 1; }
                 }
             }
             assert!((hits_ok as f64) / 200.0 >= 0.90, "Recall@10 {q} < 0.90");

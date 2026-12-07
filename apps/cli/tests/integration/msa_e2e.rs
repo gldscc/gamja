@@ -401,7 +401,7 @@ async fn create_sa(
 ) -> (String, String) {
     let r = c
         .send(
-            HttpRequest::post(format!("{con_o}/auth/service-accounts"))
+            HttpRequest::post(format!("{con_o}/auth/v1/static-keys"))
                 .header("origin", con_o)
                 .unwrap()
                 .header("cookie", ck)
@@ -424,7 +424,7 @@ async fn create_sa(
     assert_eq!(
         r.status,
         201,
-        "create service account failed: {}",
+        "create static key failed: {}",
         r.text().unwrap_or_default()
     );
     let v: Value = r.json().unwrap();

@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
-//! Signing-session verification, policy resolution, and cache hydration for `GJSA...` keys.
+//! Signing-session verification, policy resolution, and cache hydration for `AKIA...` static keys.
 
-use super::{ServiceAccountRecord, compile_policy_json, is_service_account_key, sa_storage_key};
+use super::{StaticKeyRecord, compile_policy_json, is_static_access_key, static_storage_key};
 use crate::{
     Authority,
     authz::AuthzStore,
     identity::IdentityProvider,
     records,
-    sts::{CachedServiceAccountInput, CachedSigningSession, SigningSession},
+    sts::{CachedSigningSession, CachedStaticKeyInput, SigningSession},
     table_store::AuthTable,
 };
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
@@ -17,27 +17,27 @@ use std::sync::Arc;
 const DENY_ALL_POLICY_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
-struct ResolvedServiceAccount {
-    record: ServiceAccountRecord,
+struct ResolvedStaticKey {
+    record: StaticKeyRecord,
     inline_policy_json: Option<String>,
     session_policy_json: Option<String>,
     authz_principal: Principal,
 }
 
 impl Authority {
-    /// Resolve and cache a `GJSA...` service account signing session on cache miss.
+    /// Resolve and cache an `AKIA...` static IAM access key signing session on cache miss.
     ///
     /// Callers must already hold `self.enter()` admission and have checked `self.sts_cache`.
-    pub(crate) async fn service_account_signing_session(
+    pub(crate) async fn static_key_signing_session(
         &self,
         access: &str,
     ) -> Result<Option<SigningSession>> {
-        if !is_service_account_key(access) {
+        if !is_static_access_key(access) {
             return Ok(None);
         }
 
         let cache_epoch = self.sts_cache.epoch();
-        let storage_key = sa_storage_key(access)?;
+        let storage_key = static_storage_key(access)?;
         let permit = self
             .state_slots
             .clone()
@@ -49,7 +49,7 @@ impl Authority {
 
         let Some(resolved) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            load_service_account_bundle(&store, &authz_store, &storage_key, &access_owned)
+            load_static_key_bundle(&store, &authz_store, &storage_key, &access_owned)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))??
@@ -68,27 +68,27 @@ impl Authority {
             return Ok(None);
         }
 
-        Ok(Some(self.cache_service_account_session(
+        Ok(Some(self.cache_static_key_session(
             access,
             resolved,
             cache_epoch,
         )))
     }
 
-    fn cache_service_account_session(
+    fn cache_static_key_session(
         &self,
         access: &str,
-        resolved: ResolvedServiceAccount,
+        resolved: ResolvedStaticKey,
         cache_epoch: u64,
     ) -> SigningSession {
         let record = &resolved.record;
-        let secret = self.derive_service_account_secret(&record.access_key, &record.secret_salt);
-        let cached = Arc::new(CachedSigningSession::from_service_account(
-            CachedServiceAccountInput {
+        let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
+        let cached = Arc::new(CachedSigningSession::from_static_key(
+            CachedStaticKeyInput {
                 access_key: record.access_key.clone(),
                 secret_key: secret.as_str().to_owned(),
                 expires_at: record.expires_at,
-                principal: format!("sa:{}", record.access_key),
+                principal: format!("static:{}", record.access_key),
                 role_arn: record.role_arn.clone().unwrap_or_default(),
                 identity: record.owner_identity.clone(),
                 inline_policy_json: resolved.inline_policy_json,
@@ -102,15 +102,15 @@ impl Authority {
     }
 }
 
-fn load_service_account_bundle(
+fn load_static_key_bundle(
     store: &AuthTable,
     authz_store: &AuthzStore,
     storage_key: &str,
     access_owned: &str,
-) -> Result<Option<ResolvedServiceAccount>> {
+) -> Result<Option<ResolvedStaticKey>> {
     let mut record_opt = None;
     store.read_inline(&mut |lookup| {
-        record_opt = load_active_service_account(&|k| lookup(k), storage_key, access_owned)?;
+        record_opt = load_active_static_key(&|k| lookup(k), storage_key, access_owned)?;
         Ok(())
     })?;
     let Some(record) = record_opt else {
@@ -119,7 +119,7 @@ fn load_service_account_bundle(
 
     if let Some(policy_json) = &record.policy_json {
         compile_policy_json(policy_json)
-            .map_err(|_| Error::Corruption("invalid stored service account policy".into()))?;
+            .map_err(|_| Error::Corruption("invalid stored static key policy".into()))?;
     }
 
     if let Some(role_arn) = &record.role_arn {
@@ -151,16 +151,16 @@ fn load_service_account_bundle(
             tags: record.owner_identity.tags.clone(),
             transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
             claims: crate::authz::principal_claims(&record.owner_identity),
-            auth_method: AuthMethod::SigV4,
+            auth_method: AuthMethod::StaticKey,
             expires_at: record.expires_at,
             revocation_epoch: None,
             scim_active: true,
             access_key_id: Some(record.access_key.clone()),
-            service_account_id: Some(record.access_key.clone()),
+            service_account_id: None,
             peer_node_id: None,
         })?;
         let session_policy_json = record.policy_json.clone();
-        return Ok(Some(ResolvedServiceAccount {
+        return Ok(Some(ResolvedStaticKey {
             record,
             inline_policy_json: None,
             session_policy_json,
@@ -170,8 +170,11 @@ fn load_service_account_bundle(
 
     let authz_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::StaticKey,
-        arn: format!("arn:gamja:iam::root:static/{}", record.access_key),
-        namespace: "root".to_owned(),
+        arn: format!(
+            "arn:gamja:iam::{}:static/{}",
+            record.namespace, record.access_key
+        ),
+        namespace: record.namespace.clone(),
         userid: record.access_key.clone(),
         role_name: None,
         role_session_name: Some(record.access_key.clone()),
@@ -184,12 +187,12 @@ fn load_service_account_bundle(
         tags: record.owner_identity.tags.clone(),
         transitive_tag_keys: record.owner_identity.transitive_tag_keys.clone(),
         claims: crate::authz::principal_claims(&record.owner_identity),
-        auth_method: AuthMethod::SigV4,
+        auth_method: AuthMethod::StaticKey,
         expires_at: record.expires_at,
         revocation_epoch: None,
         scim_active: true,
         access_key_id: Some(record.access_key.clone()),
-        service_account_id: Some(record.access_key.clone()),
+        service_account_id: None,
         peer_node_id: None,
     })?;
     let inline_policy_json = Some(
@@ -198,7 +201,7 @@ fn load_service_account_bundle(
             .clone()
             .unwrap_or_else(|| DENY_ALL_POLICY_JSON.to_owned()),
     );
-    Ok(Some(ResolvedServiceAccount {
+    Ok(Some(ResolvedStaticKey {
         record,
         inline_policy_json,
         session_policy_json: None,
@@ -206,32 +209,31 @@ fn load_service_account_bundle(
     }))
 }
 
-fn load_active_service_account(
+fn load_active_static_key(
     lookup: &dyn Fn(&str) -> Result<Option<Vec<u8>>>,
     storage_key: &str,
     access_owned: &str,
-) -> Result<Option<ServiceAccountRecord>> {
+) -> Result<Option<StaticKeyRecord>> {
     let Some(raw) = lookup(storage_key)? else {
         return Ok(None);
     };
-    let record: ServiceAccountRecord = records::decode(&raw)?;
+    let record: StaticKeyRecord = records::decode(&raw)?;
     drop(raw);
     if record.access_key != access_owned {
-        return Err(Error::Corruption("service account key mismatch".into()));
+        return Err(Error::Corruption("static access key mismatch".into()));
     }
     record
         .owner_identity
         .validate()
-        .map_err(|_| Error::Corruption("invalid stored service account identity".into()))?;
+        .map_err(|_| Error::Corruption("invalid stored static key identity".into()))?;
     let now = crate::now()?;
     if record.disabled || record.revoked || record.expires_at.is_some_and(|exp| exp <= now) {
         return Ok(None);
     }
 
-    if record.owner_identity.provider == IdentityProvider::Local {
-        let Some(admin_raw) = lookup("auth/v1/admin")? else {
-            return Ok(None);
-        };
+    if record.owner_identity.provider == IdentityProvider::Local
+        && let Some(admin_raw) = lookup("auth/v1/admin")?
+    {
         let admin: crate::local::Admin = records::decode(&admin_raw)?;
         if admin.disabled {
             return Ok(None);

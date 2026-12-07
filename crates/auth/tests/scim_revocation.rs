@@ -3,7 +3,7 @@ mod common;
 
 use auth::{
     Authority, ScimConfig,
-    service_account::CreateServiceAccountRequest,
+    static_key::CreateStaticKeyRequest,
     sts::{IssueUserStsRequest, UserStsScope},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -168,7 +168,7 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
             }]
         })
         .to_string(),
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject","s3:PutObject","s3:DeleteObject","iam:CreateServiceAccount"],"Resource":["arn:aws:s3:::team-a","arn:aws:s3:::team-a/*","*"]}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject","s3:PutObject","s3:DeleteObject","iam:CreateAccessKey"],"Resource":["arn:aws:s3:::team-a","arn:aws:s3:::team-a/*","*"]}]}"#,
         false,
     );
     let server = auth.clone().serve(addr).await.unwrap();
@@ -249,12 +249,13 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         .await
         .unwrap();
     let alice_sa = auth
-        .create_service_account(
+        .create_static_key(
             &alice_cookie,
             &alice_csrf,
-            CreateServiceAccountRequest {
+            CreateStaticKeyRequest {
                 name: "alice-worker".into(),
                 description: "alice workload".into(),
+                namespace: None,
                 role_arn: None,
                 policy_json: Some(sa_policy.into()),
                 expires_at: None,
@@ -274,12 +275,13 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         .await
         .unwrap();
     let bob_sa = auth
-        .create_service_account(
+        .create_static_key(
             &bob_cookie,
             &bob_csrf,
-            CreateServiceAccountRequest {
+            CreateStaticKeyRequest {
                 name: "bob-worker".into(),
                 description: "bob workload".into(),
+                namespace: None,
                 role_arn: None,
                 policy_json: Some(sa_policy.into()),
                 expires_at: None,
@@ -299,12 +301,13 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         .await
         .unwrap();
     let admin_sa = auth
-        .create_service_account(
+        .create_static_key(
             admin_cookie,
             admin_csrf,
-            CreateServiceAccountRequest {
+            CreateStaticKeyRequest {
                 name: "admin-worker".into(),
                 description: "admin workload".into(),
+                namespace: None,
                 role_arn: None,
                 policy_json: Some(sa_policy.into()),
                 expires_at: None,

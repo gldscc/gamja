@@ -282,7 +282,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
             .url
             .contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
     );
-    assert!(put_presigned.url.contains("X-Amz-Credential=GJAS"));
+    assert!(put_presigned.url.contains("X-Amz-Credential=ASIA"));
     assert!(put_presigned.url.contains("X-Amz-Security-Token="));
     assert!(put_presigned.url.contains("X-Amz-SignedHeaders=host"));
     assert!(put_presigned.url.contains("X-Amz-Signature="));
@@ -332,7 +332,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         .unwrap();
     assert_eq!(bad_resp.status.as_u16(), 403);
 
-    // Revoking the issued GJAS STS credential immediately invalidates the presigned URL.
+    // Revoking the issued ASIA STS credential immediately invalidates the presigned URL.
     let parsed = url::Url::parse(&get_presigned.url).unwrap();
     let cred_param = parsed
         .query_pairs()
@@ -341,7 +341,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         .1
         .into_owned();
     let access_key = cred_param.split('/').next().unwrap();
-    assert!(access_key.starts_with("GJAS"));
+    assert!(access_key.starts_with("ASIA"));
     authority
         .revoke(&admin_sess.cookie, &admin_sess.csrf_token, access_key)
         .await

@@ -312,12 +312,13 @@ mod tests {
             .await
             .unwrap();
         let created = authority
-            .create_service_account(
+            .create_static_key(
                 &sess.cookie,
                 &sess.csrf_token,
-                auth::service_account::CreateServiceAccountRequest {
+                auth::static_key::CreateStaticKeyRequest {
                     name: "s3-shield-unit".into(),
                     description: "unit".into(),
+                    namespace: None,
                     role_arn: None,
                     policy_json: Some(
                         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":["arn:aws:s3:::docs","arn:aws:s3:::docs/*"]}]}"#.into(),
@@ -328,7 +329,7 @@ mod tests {
             .await
             .unwrap();
         let ak = created.access_key;
-        let expected_principal = format!("sa:{ak}");
+        let expected_principal = format!("static:{ak}");
 
         let quarantine = Arc::new(contracts::QuarantineSet::new());
         let writers = Arc::new(RecentWriterTracker::new());

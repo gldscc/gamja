@@ -15,9 +15,9 @@ mod records;
 pub mod revocation;
 pub mod saml;
 pub mod scim;
-pub mod service_account;
 pub mod session;
 pub mod sigv4;
+pub mod static_key;
 pub mod sts;
 mod table_store;
 #[cfg(test)]

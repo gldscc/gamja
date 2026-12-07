@@ -573,4 +573,5 @@ fn build_request_context<'a>(
         .with_s3_list(req.s3_prefix, req.s3_delimiter, req.s3_max_keys)
         .with_leading_keys(leading_keys)
         .with_allow_console_admin(req.allow_console_admin)
+        .with_email_verified(req.email_verified)
 }

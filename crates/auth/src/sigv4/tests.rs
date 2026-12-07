@@ -295,7 +295,7 @@ fn presign_v4_matches_aws_official_s3_vector_and_handles_sts_sorting_and_encodin
     // STS session token + non-default port + special characters + extra query + extra header.
     let sts_url = presign_v4(SigV4PresignRequest {
         credentials: SigV4Credentials {
-            access_key: "GJASTESTKEY123",
+            access_key: "ASIATESTKEY123",
             secret_key: SK,
             region: "us-east-1",
             service: "s3",
@@ -319,7 +319,7 @@ fn presign_v4_matches_aws_official_s3_vector_and_handles_sts_sorting_and_encodin
     assert!(signed_q.contains("X-Amz-SignedHeaders=content-type%3Bhost"));
     assert!(signed_q.starts_with(
         "X-Amz-Algorithm=AWS4-HMAC-SHA256&\
-         X-Amz-Credential=GJASTESTKEY123%2F20231114%2Fus-east-1%2Fs3%2Faws4_request&\
+         X-Amz-Credential=ASIATESTKEY123%2F20231114%2Fus-east-1%2Fs3%2Faws4_request&\
          X-Amz-Date=20231114T221320Z&\
          X-Amz-Expires=300&\
          X-Amz-Security-Token=tok%2B%2F%3D123&\

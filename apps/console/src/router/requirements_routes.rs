@@ -21,7 +21,6 @@ pub(super) const CORE_AND_USER_REQUIREMENTS: &[RouteRule] = &[
     rule(M::Get, P::Exact("/auth/saml/metadata"), C::Public),
     rule(M::Get, P::Exact("/auth/saml/start"), C::Public),
     rule(M::Post, P::Exact("/auth/saml/acs"), C::Public),
-    rule(M::Any, P::Exact("/sts"), C::Public),
     rule(M::Get, P::Exact("/auth/session"), C::Authenticated),
     // Core cluster & 2-step guarded admin ops routes.
     get("/console/api/snapshot", "cluster:Snapshot"),

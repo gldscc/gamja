@@ -6,7 +6,7 @@ use crate::{
     Authority, OidcConfig,
     sigv4::SigV4Request,
     sts::{AssumeWebIdentityParams, assume::AssumeRoleRequest},
-    test_support::{CountingMemTable, loopback_cfg, mem_tables, signed_sts_headers, xml_tag},
+    test_support::{CountingMemTable, loopback_cfg, mem_tables, signed_sts_headers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::PlatformTableClient;
@@ -1013,33 +1013,22 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
         .await,
         Err(Error::Unauthorized)
     ));
-    let server = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await?;
-    let base = format!("http://{}", server.local_addr());
-    let cli = HttpClient::new(Default::default())?;
-    let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("Action", "AssumeRoleWithWebIdentity")
-        .append_pair("Version", "2011-06-15")
-        .append_pair("RoleArn", "arn:gamja:iam::eng:role/taggable")
-        .append_pair("RoleSessionName", "gamja-sess")
-        .append_pair("DurationSeconds", "300")
-        .append_pair("WebIdentityToken", &jwt)
-        .append_pair("Tags.member.1.Key", "env")
-        .append_pair("Tags.member.1.Value", "stage")
-        .finish();
-    let resp = cli
-        .send(
-            HttpRequest::post(format!("{base}/sts"))
-                .header("content-type", "application/x-www-form-urlencoded")?
-                .body(form),
-        )
+    let tagged = auth
+        .assume_web_identity_params(AssumeWebIdentityParams {
+            token: &jwt,
+            role_arn: "arn:gamja:iam::eng:role/taggable",
+            session_name: "gamja-sess",
+            duration_seconds: Some(300),
+            tags: &explicit_tags,
+            ..Default::default()
+        })
         .await?;
-    assert_eq!(resp.status, 200);
-    let xml = resp.text()?;
+    assert!(crate::sts::is_sts_access_key(&tagged.access_key_id));
+    let tagged_sess = auth.signing_session(&tagged.access_key_id).await?.unwrap();
     assert_eq!(
-        xml_tag(xml, "Arn").as_deref(),
-        Some("arn:gamja:sts::eng:assumed-role/taggable/gamja-sess")
+        tagged_sess.authz_principal().unwrap().arn(),
+        "arn:gamja:sts::eng:assumed-role/taggable/gamja-sess"
     );
-    server.shutdown().await?;
 
     // 4. SigV4 AssumeRole chaining propagates transitive `tenant_id` & `source_identity`, drops non-transitive `dept`.
     let sigv4_body = url::form_urlencoded::Serializer::new(String::new())

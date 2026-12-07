@@ -133,11 +133,6 @@ impl TargetSpec {
         &TABLE_OP_SPECS[op as usize]
     }
 
-    /// Whether this operation mutates state.
-    pub const fn is_write(&self) -> bool {
-        self.access_mode.is_write()
-    }
-
     /// Whether authorization requires at least one concrete target table name.
     pub const fn is_table_scoped(&self) -> bool {
         !matches!(self.table_scope, TableScope::None)

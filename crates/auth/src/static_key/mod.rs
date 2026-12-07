@@ -1,4 +1,5 @@
-//! Managed Workload Service Accounts (`GJSA...`) with per-record salted secret derivation.
+#![forbid(unsafe_code)]
+//! AWS-standard Static IAM Access Keys (`AKIA...`, 20 chars) persisted in `_gamja.auth.sessions`.
 
 mod routes;
 mod scim_link;
@@ -6,30 +7,37 @@ mod store;
 mod verify;
 
 use crate::identity::{Identity, IdentityProvider};
-use contracts::authz::{CompiledPolicy, PolicyKind, compile_policy};
+use contracts::authz::{CompiledPolicy, PolicyKind, compile_policy, validate_namespace};
 use model::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use zeroize::Zeroize;
 
-pub(crate) const SA_PREFIX: &str = "auth/v1/sa/";
-pub(crate) const SA_COUNTER_KEY: &str = "auth/v1/sa_counter";
-pub const SA_ACCESS_KEY_PREFIX: &str = "GJSA";
-pub const MAX_SA_NAME_BYTES: usize = 64;
-const MAX_SA_RAW_NAME_BYTES: usize = 128;
-pub const MAX_SA_DESCRIPTION_BYTES: usize = 512;
+pub(crate) const STATIC_KEY_PREFIX: &str = "auth/v1/static/";
+pub(crate) const STATIC_KEY_COUNTER_KEY: &str = "auth/v1/static_counter";
+pub const STATIC_ACCESS_KEY_PREFIX: &str = "AKIA";
+pub const STATIC_ACCESS_KEY_LEN: usize = 20;
+pub const MAX_STATIC_KEY_NAME_BYTES: usize = 64;
+const MAX_STATIC_KEY_RAW_NAME_BYTES: usize = 128;
+pub const MAX_STATIC_KEY_DESCRIPTION_BYTES: usize = 512;
 
-/// Stored managed service account record (`auth/v1/sa/<access_key>`).
+fn default_root_namespace() -> String {
+    "root".to_owned()
+}
+
+/// Stored static IAM access key record (`auth/v1/static/AKIA...`).
 ///
 /// The plaintext secret access key is never persisted; it is derived on demand from
-/// `Authority::signature("sa-secret", ...)` and this per-record `secret_salt`.
+/// `Authority::signature("static-key-secret", ...)` and this per-record `secret_salt`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServiceAccountRecord {
+pub struct StaticKeyRecord {
     pub access_key: String,
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_root_namespace")]
+    pub namespace: String,
     pub owner_subject: String,
     pub owner_identity: Identity,
     #[serde(default)]
@@ -46,12 +54,13 @@ pub struct ServiceAccountRecord {
     pub revoked: bool,
 }
 
-impl fmt::Debug for ServiceAccountRecord {
+impl fmt::Debug for StaticKeyRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServiceAccountRecord")
+        f.debug_struct("StaticKeyRecord")
             .field("access_key", &self.access_key)
             .field("name", &self.name)
             .field("description", &self.description)
+            .field("namespace", &self.namespace)
             .field("owner_subject", &self.owner_subject)
             .field("owner_identity", &self.owner_identity)
             .field("role_arn", &self.role_arn)
@@ -65,18 +74,19 @@ impl fmt::Debug for ServiceAccountRecord {
     }
 }
 
-impl Drop for ServiceAccountRecord {
+impl Drop for StaticKeyRecord {
     fn drop(&mut self) {
         self.secret_salt.zeroize();
     }
 }
 
-impl ServiceAccountRecord {
-    pub(crate) fn to_summary(&self) -> ServiceAccountSummary {
+impl StaticKeyRecord {
+    pub(crate) fn to_summary(&self) -> StaticKeySummary {
         let Self {
             access_key,
             name,
             description,
+            namespace,
             owner_subject,
             owner_identity,
             role_arn,
@@ -87,10 +97,11 @@ impl ServiceAccountRecord {
             disabled,
             revoked,
         } = self;
-        ServiceAccountSummary {
+        StaticKeySummary {
             access_key: access_key.clone(),
             name: name.clone(),
             description: description.clone(),
+            namespace: namespace.clone(),
             owner_subject: owner_subject.clone(),
             owner_provider: owner_identity.provider,
             owner_issuer: owner_identity.issuer.clone(),
@@ -111,12 +122,13 @@ impl ServiceAccountRecord {
     }
 }
 
-/// Non-secret managed service account view returned by list, get, and update APIs.
+/// Non-secret static IAM access key view returned by list, get, and update APIs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceAccountSummary {
+pub struct StaticKeySummary {
     pub access_key: String,
     pub name: String,
     pub description: String,
+    pub namespace: String,
     pub owner_subject: String,
     pub owner_provider: IdentityProvider,
     pub owner_issuer: String,
@@ -128,14 +140,15 @@ pub struct ServiceAccountSummary {
     pub revoked: bool,
 }
 
-/// One-time response returned only when creating a managed service account.
+/// One-time response returned only when creating a static IAM access key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ServiceAccountCreated {
+pub struct StaticKeyCreated {
     pub access_key: String,
     #[serde(serialize_with = "contracts::secret::serialize_exposed")]
     pub secret_access_key: contracts::SecretString,
     pub name: String,
     pub description: String,
+    pub namespace: String,
     pub owner_subject: String,
     pub owner_provider: IdentityProvider,
     pub owner_issuer: String,
@@ -147,13 +160,15 @@ pub struct ServiceAccountCreated {
     pub revoked: bool,
 }
 
-/// Request payload for `POST /auth/service-accounts`.
-#[derive(Clone, Debug, Deserialize)]
+/// Request payload for creating a static IAM access key (`POST /auth/v1/static-keys`).
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateServiceAccountRequest {
+pub struct CreateStaticKeyRequest {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub role_arn: Option<String>,
     #[serde(default)]
@@ -162,10 +177,10 @@ pub struct CreateServiceAccountRequest {
     pub expires_at: Option<u64>,
 }
 
-/// Request payload for `PATCH /auth/service-accounts/{access_key}`.
+/// Request payload for updating a static IAM access key (`PATCH /auth/v1/static-keys/{access_key}`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct UpdateServiceAccountRequest {
+pub struct UpdateStaticKeyRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -188,29 +203,27 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-/// Returns `true` iff `access` is a valid `GJSA` + 32 uppercase hex character access key.
-pub fn is_service_account_key(access: &str) -> bool {
-    access.len() == 36
-        && access.starts_with(SA_ACCESS_KEY_PREFIX)
+/// Returns `true` iff `access` is a valid AWS-standard `AKIA` + 16 uppercase hex char key (`20` chars).
+pub fn is_static_access_key(access: &str) -> bool {
+    access.len() == STATIC_ACCESS_KEY_LEN
+        && access.starts_with(STATIC_ACCESS_KEY_PREFIX)
         && access[4..]
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
 }
 
-pub(crate) fn sa_storage_key(access_key: &str) -> Result<String> {
-    if !is_service_account_key(access_key) {
-        return Err(Error::InvalidArgument(
-            "invalid service account access key".into(),
-        ));
+pub(crate) fn static_storage_key(access_key: &str) -> Result<String> {
+    if !is_static_access_key(access_key) {
+        return Err(Error::InvalidArgument("invalid static access key".into()));
     }
-    Ok(format!("{SA_PREFIX}{access_key}"))
+    Ok(format!("{STATIC_KEY_PREFIX}{access_key}"))
 }
 
 pub(crate) fn generate_access_key() -> Result<String> {
-    let mut random = [0u8; 16];
+    let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(Error::backend)?;
     let hex = model::hex::encode(&random).to_ascii_uppercase();
-    Ok(format!("{SA_ACCESS_KEY_PREFIX}{hex}"))
+    Ok(format!("{STATIC_ACCESS_KEY_PREFIX}{hex}"))
 }
 
 pub(crate) fn generate_secret_salt() -> Result<[u8; 16]> {
@@ -220,27 +233,34 @@ pub(crate) fn generate_secret_salt() -> Result<[u8; 16]> {
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<String> {
-    if name.len() > MAX_SA_RAW_NAME_BYTES || name.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(
-            "invalid service account name".into(),
-        ));
+    if name.len() > MAX_STATIC_KEY_RAW_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(Error::InvalidArgument("invalid static key name".into()));
     }
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SA_NAME_BYTES {
-        return Err(Error::InvalidArgument(
-            "invalid service account name".into(),
-        ));
+    if trimmed.is_empty() || trimmed.len() > MAX_STATIC_KEY_NAME_BYTES {
+        return Err(Error::InvalidArgument("invalid static key name".into()));
     }
     Ok(trimmed.to_owned())
 }
 
 pub(crate) fn validate_description(description: &str) -> Result<String> {
-    if description.len() > MAX_SA_DESCRIPTION_BYTES || description.chars().any(char::is_control) {
+    if description.len() > MAX_STATIC_KEY_DESCRIPTION_BYTES
+        || description.chars().any(char::is_control)
+    {
         return Err(Error::InvalidArgument(
-            "invalid service account description".into(),
+            "invalid static key description".into(),
         ));
     }
     Ok(description.trim().to_owned())
+}
+
+pub(crate) fn normalize_namespace(ns: Option<&str>) -> Result<String> {
+    let resolved = ns
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("root");
+    validate_namespace(resolved)?;
+    Ok(resolved.to_owned())
 }
 
 pub(crate) fn compile_policy_json(json: &str) -> Result<CompiledPolicy> {
