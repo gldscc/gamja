@@ -557,7 +557,7 @@ impl QuorumReplica for ReplicaApplier {
         }
         let _guard = self.apply_lock.lock();
         let candidate_log = LogCursor::new(request.last_term, request.last_order);
-        let up_to_date = candidate_log >= self.last_log();
+        let up_to_date = crate::election::is_log_up_to_date(candidate_log, self.last_log());
         let (meta, granted) = self
             .state
             .cast_vote(request.term, request.candidate, up_to_date)?;

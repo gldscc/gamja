@@ -153,7 +153,7 @@ pub(crate) struct Admission {
     pub(super) journal_slots: Option<usize>,
     read_views: Arc<ReadViewRegistry>,
     pub waiters: usize,
-    pub(super) queue: Option<Box<queue::CommitQueue>>,
+    pub(super) queue: Box<queue::CommitQueue>,
     pub(super) journal_waiters: usize,
 }
 
@@ -172,7 +172,7 @@ impl Admission {
             journal_slots: None,
             read_views,
             waiters: 0,
-            queue: None,
+            queue: Box::new(queue::CommitQueue::new_unleased()),
             journal_waiters: 0,
         }
     }

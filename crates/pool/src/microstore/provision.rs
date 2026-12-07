@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use volume::{Limits, device::Group};
+use volume::{Limits, StoreRuntimeProfile, device::Group};
 
 pub(super) fn open_disk_shards(
     config: &MicroStoreConfig,
@@ -55,6 +55,7 @@ pub(super) fn open_disk_shards(
             image_capacity,
             config.limits.clone(),
             fabric.cloned(),
+            &config.runtime_profile,
         )?);
         owner.runtime().set_shard_id(shard_id);
         let store = owner.raw_store();
@@ -138,6 +139,7 @@ fn open_or_create_owner(
     image_capacity: u64,
     limits: Limits,
     fabric: Option<Arc<SlabFabric>>,
+    profile: &StoreRuntimeProfile,
 ) -> Result<Owner> {
     let Some(primary) = paths.first() else {
         return Err(Error::InvalidArgument(
@@ -146,13 +148,14 @@ fn open_or_create_owner(
     };
     match fs::metadata(primary) {
         Ok(meta) if meta.is_file() => {
-            Owner::open_for_serving_with_fabric(paths, approval_dir, limits, fabric)
+            Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
         }
-        Ok(_) => match Owner::open_for_serving_with_fabric(
+        Ok(_) => match Owner::open_for_serving_with_profile(
             paths,
             approval_dir,
             limits.clone(),
             fabric.clone(),
+            profile,
         ) {
             Ok(owner) => Ok(owner),
             Err(_) if paths.len() == 1 => {
@@ -164,7 +167,7 @@ fn open_or_create_owner(
                     fabric.clone(),
                 )?;
                 drop(pool);
-                Owner::open_for_serving_with_fabric(paths, approval_dir, limits, fabric)
+                Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
             }
             Err(err) => Err(err),
         },
@@ -185,7 +188,7 @@ fn open_or_create_owner(
                 fabric.clone(),
             )?;
             drop(pool);
-            Owner::open_for_serving_with_fabric(paths, approval_dir, limits, fabric)
+            Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
         }
         Err(err) => Err(err.into()),
     }

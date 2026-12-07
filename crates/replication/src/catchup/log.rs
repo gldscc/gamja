@@ -15,6 +15,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{IoSlice, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use volume::Store;
 
@@ -50,6 +51,8 @@ pub(super) struct SegmentAppendTarget<'a> {
     pub dir: &'a Path,
     pub segment_target_bytes: u64,
     pub max_bytes: u64,
+    pub max_evictable_order: u64,
+    pub syncs: &'a AtomicU64,
 }
 
 /// Owned BLAKE3-sealed frame payload and metadata queued for group commit.
@@ -210,6 +213,7 @@ fn write_and_sync_frames(
     file: &mut File,
     start_offset: u64,
     frames: &[EncodedFrame<'_>],
+    syncs: &AtomicU64,
 ) -> Result<()> {
     file.seek(SeekFrom::Start(start_offset))?;
     let mut slices = Vec::with_capacity(frames.len() * 2);
@@ -225,6 +229,7 @@ fn write_and_sync_frames(
         let _ = file.set_len(start_offset);
         return Err(Error::Io(err));
     }
+    syncs.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -273,6 +278,7 @@ fn commit_existing_segment_chunk(
     start_offset: u64,
     active_file: &mut Option<File>,
     chunk: &[EncodedFrame<'_>],
+    syncs: &AtomicU64,
 ) -> Result<u64> {
     let (indices, new_len) = build_frame_indices(chunk, start_offset)?;
     let file = match active_file.as_mut() {
@@ -282,7 +288,7 @@ fn commit_existing_segment_chunk(
             active_file.insert(opened)
         }
     };
-    write_and_sync_frames(file, start_offset, chunk)?;
+    write_and_sync_frames(file, start_offset, chunk, syncs)?;
 
     let added_bytes = new_len - start_offset;
     let first_order = chunk[0].first_order;
@@ -324,7 +330,7 @@ fn commit_new_segment_chunk(
         let _ = fs::remove_file(&path);
         return Err(err);
     }
-    if let Err(err) = write_and_sync_frames(&mut file, 0, chunk) {
+    if let Err(err) = write_and_sync_frames(&mut file, 0, chunk, target.syncs) {
         drop(file);
         let _ = fs::remove_file(&path);
         return Err(err);
@@ -367,6 +373,7 @@ pub(super) fn commit_frames_to_segments(
                 start_offset,
                 &mut active_file,
                 &frames[cursor..end],
+                target.syncs,
             );
             (end, res)
         } else {
@@ -399,7 +406,7 @@ pub(super) fn commit_frames_to_segments(
         if active_file.is_some() {
             inner.active_file = active_file;
         }
-        evict_excess_segments(&mut inner, target.max_bytes)
+        evict_excess_segments(&mut inner, target.max_bytes, target.max_evictable_order)
     };
     unlink_evicted_segments(target.dir, evicted_paths);
 

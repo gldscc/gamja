@@ -1619,3 +1619,114 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
 
     node.shutdown()
 }
+
+#[test]
+fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("qos-k4.img");
+    let lim = Limits::for_memory_budget(32 << 20)?;
+    drop(Pool::create_image(&img, 32 << 20, lim.clone())?);
+
+    let mut cfg = base_cfg(&img, false);
+    cfg.limits = MemoryLimits {
+        memory_bytes: Some(32 << 20),
+        ..MemoryLimits::default()
+    };
+    cfg.datasets.buckets_enabled = true;
+    cfg.storage.journal_wait_ms = 250;
+    cfg.storage.media_class = MediaClass::Nvme;
+    cfg.storage.nvme_shards_per_disk = 4;
+    cfg.storage.memtable_budget_bytes = Some(4 << 20);
+    cfg.storage.wal_group_commit_max = Some(96);
+
+    let expected_per_shard_memtable = ((4usize << 20) / 4).clamp(64 * 1024, lim.memory_bytes);
+    let node = AgentNode::start(cfg)?;
+    let router = node.microstore_router();
+    assert_eq!(router.shards().len(), 4);
+
+    let assert_all_shards = |expected_count: usize| -> Result<()> {
+        let shards = router.shards();
+        assert_eq!(shards.len(), expected_count);
+        let shared_admission = shards[0]
+            .store
+            .node_journal_admission()
+            .expect("shard 0 must have shared NodeJournalAdmission attached");
+        for (idx, shard) in shards.iter().enumerate() {
+            assert_eq!(shard.shard_id as usize, idx);
+            let dev_stats = shard.store.device_io_stats()?;
+            assert!(
+                !dev_stats.is_empty(),
+                "shard {idx} must have DeviceQueue unconditionally active"
+            );
+            assert_eq!(dev_stats[0].max_inflight, lim.max_read_views);
+            assert_eq!(dev_stats[0].max_transfer_bytes, lim.max_transfer_bytes);
+            assert!(
+                shard.store.commit_queue_stats().enabled,
+                "shard {idx} must have CommitQueue unconditionally active"
+            );
+            let shard_adm = shard
+                .store
+                .node_journal_admission()
+                .expect("every shard must share NodeJournalAdmission");
+            assert!(
+                Arc::ptr_eq(shared_admission, shard_adm),
+                "shard {idx} must share the exact same NodeJournalAdmission instance as shard 0"
+            );
+            assert!(
+                shard.store.journal_queue_stats().enabled,
+                "shard {idx} journal queue must be enabled when journal_wait_ms > 0"
+            );
+            assert_eq!(
+                shard.store.overlay_flush_threshold_bytes(),
+                expected_per_shard_memtable,
+                "shard {idx} must use per-shard Zero-Knob memtable budget"
+            );
+            assert_eq!(
+                shard.store.wal_group_commit_max(),
+                96,
+                "shard {idx} must use Zero-Knob wal_group_commit_max"
+            );
+        }
+        Ok(())
+    };
+
+    assert_all_shards(4)?;
+
+    // Dynamically add a 2-shard NVMe disk and verify hot-added shards receive identical QoS parity.
+    let added = node.add_microstore_disk(DiskSpec {
+        disk_id: "nvme-extra".into(),
+        control_path: dir.path().join("nvme-extra"),
+        devices: vec![],
+        media_class: MediaClass::Nvme,
+        shards_override: Some(2),
+    })?;
+    assert_eq!(added.len(), 2);
+    assert_all_shards(6)?;
+
+    // Write & read through all shards via the live RPC surface to prove coordinated I/O operates cleanly.
+    let cat = test_pki().catalog(node.rpc_addr())?;
+    let created = contracts::containers::Directory::create(
+        &cat,
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "qos-parity-bkt".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        },
+    )?;
+    let ds = DatasetId(created.dataset);
+    let obj_client = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    for i in 0..16 {
+        let key = format!("obj-{i:02}");
+        let body = format!("payload-{i:02}");
+        obj_client.put_object_bytes(ds, &key, body.as_bytes(), ObjectCondition::Missing, &[])?;
+        let info = obj_client.head_object(ds, &key)?;
+        let mut out = Vec::new();
+        obj_client.get_range(&info, 0, info.size, &mut out)?;
+        assert_eq!(out, body.as_bytes());
+    }
+
+    node.shutdown()
+}

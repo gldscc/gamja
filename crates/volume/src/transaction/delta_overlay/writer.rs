@@ -139,6 +139,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn wal_group_commit_max(&self) -> usize {
+        self.inner.delta_overlay.group_committer.max_group_ops()
+    }
+
     pub fn overlay_flush_threshold_bytes(&self) -> usize {
         self.inner
             .delta_overlay

@@ -26,8 +26,14 @@ use contracts::replication::{
 use log::{Inner, OwnedEncodedFrame, SegmentAppendTarget, ensure_dir, load_segments_from_dir};
 use model::{Error, Result};
 use parking_lot::Mutex;
-use retention::{segment_target_bytes, validate_max_bytes};
-use std::{path::PathBuf, sync::Arc};
+use retention::{read_batch_at, segment_target_bytes, truncate_segments_from, validate_max_bytes};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use volume::Store;
 
 /// Default maximum disk budget for the Tier 1 catch-up log (64 MiB).
@@ -42,6 +48,7 @@ pub struct CatchupLog {
     store: Arc<Store>,
     max_bytes: u64,
     segment_target_bytes: u64,
+    syncs: Arc<AtomicU64>,
     inner: Mutex<Inner>,
     combiner: GroupCommitter,
 }
@@ -108,6 +115,7 @@ impl CatchupLog {
             store,
             max_bytes,
             segment_target_bytes,
+            syncs: Arc::new(AtomicU64::new(0)),
             inner: Mutex::new(Inner {
                 segments,
                 active_file,
@@ -119,12 +127,49 @@ impl CatchupLog {
         })
     }
 
-    fn append_target(&self) -> SegmentAppendTarget<'_> {
+    fn append_target(&self, max_evictable_order: u64) -> SegmentAppendTarget<'_> {
         SegmentAppendTarget {
             dir: &self.dir,
             segment_target_bytes: self.segment_target_bytes,
             max_bytes: self.max_bytes,
+            max_evictable_order,
+            syncs: &self.syncs,
         }
+    }
+
+    /// Total durable data sync operations executed by this catch-up log since open.
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
+    }
+
+    /// Share the lock-free durable sync counter (e.g. for wait-free store telemetry).
+    pub fn sync_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.syncs)
+    }
+
+    /// Return `(last_order, last_entry_term)` of the newest retained frame in `O(1)`.
+    pub fn last_cursor(&self) -> Option<(u64, AuthorityTerm)> {
+        let guard = self.inner.lock();
+        let last_frame = guard.segments.back()?.frames.last()?;
+        Some((last_frame.last_order, last_frame.entry_term))
+    }
+
+    /// Read and BLAKE3-verify the single retained [`ReplicatedBatch`] containing `order`.
+    pub fn get_batch(&self, order: u64) -> Result<Option<ReplicatedBatch>> {
+        read_batch_at(self, order)
+    }
+
+    /// Durably truncate all uncommitted entries with `order >= from_order` (`from_order > committed_order`).
+    pub fn truncate_from(&self, from_order: u64, committed_order: u64) -> Result<()> {
+        let _barrier = self.combiner.acquire_exclusive();
+        let mut inner = self.inner.lock();
+        truncate_segments_from(
+            &self.dir,
+            &mut inner,
+            from_order,
+            committed_order,
+            &self.syncs,
+        )
     }
 
     pub fn earliest_retained_order(&self) -> u64 {
@@ -186,6 +231,16 @@ impl CatchupLog {
     /// Durably append one validated [`ReplicatedBatch`] to the catch-up log.
     /// Idempotent if the exact `[first_order..=last_order]` batch with identical digest is already present.
     pub fn append(&self, batch: &ReplicatedBatch) -> Result<()> {
+        self.append_with_commit_floor(batch, u64::MAX)
+    }
+
+    /// Durably append one validated [`ReplicatedBatch`] while ensuring segment eviction never
+    /// unlinks any segment containing entries above `committed_order`.
+    pub fn append_with_commit_floor(
+        &self,
+        batch: &ReplicatedBatch,
+        committed_order: u64,
+    ) -> Result<()> {
         batch.validate()?;
         let first_order = batch.first_order();
         let last_order = batch.last_order();
@@ -211,6 +266,7 @@ impl CatchupLog {
                 header,
                 body,
             },
+            committed_order,
         )
     }
 
@@ -615,6 +671,43 @@ mod tests {
         assert_eq!(log.last_order(), 3);
         let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
         assert_eq!(reopened.last_order(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn truncate_from_commit_floor_and_get_batch_preserve_raft_safety() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-truncate");
+        let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
+
+        for order in 1..=6u64 {
+            // Keep committed_order = 2 so segments containing orders > 2 are never evicted.
+            log.append_with_commit_floor(&test_batch(order, 16 * 1024), 2)?;
+        }
+        assert!(log.sync_count() >= 6);
+        assert_eq!(log.last_cursor(), Some((6, AuthorityTerm(1))));
+        assert_eq!(log.get_batch(4)?.unwrap().last_order(), 4);
+
+        // Truncating committed orders must fail closed.
+        assert!(matches!(log.truncate_from(2, 2), Err(Error::Conflict(_))));
+        // Truncate uncommitted suffix [4..=6].
+        log.truncate_from(4, 2)?;
+        assert_eq!(log.last_order(), 3);
+        assert!(log.get_batch(4)?.is_none());
+        assert_eq!(log.get_batch(3)?.unwrap().last_order(), 3);
+
+        // Append replacement entry at order 4 in higher term 2.
+        let mut replacement = test_batch(4, 2048);
+        replacement.term = AuthorityTerm(2);
+        replacement.entry_term = AuthorityTerm(2);
+        replacement.prev_term = AuthorityTerm(1);
+        log.append_with_commit_floor(&replacement, 2)?;
+        assert_eq!(log.last_cursor(), Some((4, AuthorityTerm(2))));
+
+        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened.last_cursor(), Some((4, AuthorityTerm(2))));
+        assert_eq!(reopened.get_batch(4)?.unwrap().entry_term, AuthorityTerm(2));
         Ok(())
     }
 }

@@ -96,16 +96,12 @@ impl Store {
         let blocked = admission.writers != 0
             || admission.overlay_writers != 0
             || admission.exclusive_cow_writer
-            || (admission.waiters != 0
-                && (admission.queue.is_some()
-                    || model::io::current() == model::io::Class::Background));
-        if let Some(queue) = &mut admission.queue {
-            let class = model::io::current();
-            if blocked {
-                queue.deny(class);
-            } else {
-                queue.start(class);
-            }
+            || admission.waiters != 0;
+        let class = model::io::current();
+        if blocked {
+            admission.queue.deny(class);
+        } else {
+            admission.queue.start(class);
         }
         if blocked {
             return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));
@@ -175,38 +171,10 @@ impl Store {
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
         let waiting = self.inner.reserve(1024, crate::budget::Class::General)?;
-        let mut admission = self.inner.lock_admission()?;
-        if admission.queue.is_some() {
-            return self.wait_queued_writer(admission, deadline);
-        }
-        if self.is_fenced() {
-            return Err(fenced());
-        }
-        if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".into()));
-        }
-        if admission.writers == 0
-            && admission.overlay_writers == 0
-            && !admission.exclusive_cow_writer
-        {
-            admission.writers = 1;
-            admission.exclusive_cow_writer = true;
-            drop(admission);
-            drop(waiting);
-            return Ok(Permit::new_cow_writer(self.inner.clone()));
-        }
-        if admission.waiters + admission.journal_waiters >= self.limits().max_write_waiters {
-            return Err(Store::raw_writer_contention(Store::RAW_WRITER_WAITER_LIMIT));
-        }
-        admission = self.wait_admission_loop(admission, deadline, true, |state| {
-            state.writers == 0 && state.overlay_writers == 0 && !state.exclusive_cow_writer
-        })?;
-        admission.writers = 1;
-        admission.exclusive_cow_writer = true;
-        self.inner.changed.notify_all();
-        drop(admission);
+        let admission = self.inner.lock_admission()?;
+        let permit = self.wait_queued_writer(admission, deadline)?;
         drop(waiting);
-        Ok(Permit::new_cow_writer(self.inner.clone()))
+        Ok(permit)
     }
 
     fn wait_flush_writer_permit(&self, timeout: Duration) -> Result<Permit> {
@@ -301,11 +269,8 @@ impl Store {
             && waiting == 0;
         let fenced_before_admission = self.is_fenced();
         let draining = admission.is_closed();
-        let Some(queue) = admission.queue.as_mut() else {
-            return Err(Error::Conflict("writer commit queue is not enabled".into()));
-        };
         if fenced_before_admission || draining {
-            queue.deny(class);
+            admission.queue.deny(class);
             return Err(if fenced_before_admission {
                 fenced()
             } else {
@@ -313,11 +278,14 @@ impl Store {
             });
         }
         if immediately {
-            queue.start(class);
+            admission.queue.start(class);
             admission.writers = 1;
             admission.exclusive_cow_writer = true;
         } else {
-            let ticket = queue.push(class, waiting, limit, Store::RAW_WRITER_WAITER_LIMIT)?;
+            let ticket =
+                admission
+                    .queue
+                    .push(class, waiting, limit, Store::RAW_WRITER_WAITER_LIMIT)?;
             let began = Instant::now();
             admission.waiters += 1;
             admission.cow_waiters += 1;
@@ -337,10 +305,7 @@ impl Store {
                 if admission.writers == 0
                     && admission.overlay_writers == 0
                     && !admission.exclusive_cow_writer
-                    && admission
-                        .queue
-                        .as_ref()
-                        .is_some_and(|queue| queue.is_next(ticket))
+                    && admission.queue.is_next(ticket)
                 {
                     break Ok(());
                 }
@@ -354,9 +319,9 @@ impl Store {
             };
             admission.waiters -= 1;
             admission.cow_waiters -= 1;
-            if let Some(queue) = admission.queue.as_mut() {
-                queue.finish(ticket, began.elapsed(), result.is_ok());
-            }
+            admission
+                .queue
+                .finish(ticket, began.elapsed(), result.is_ok());
             if let Err(error) = result {
                 self.inner.changed.notify_all();
                 return Err(error);

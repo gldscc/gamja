@@ -1,7 +1,7 @@
 use super::{
     ConsensusEngine,
     peers::{CatchUpTask, LeaderEnvelope, repair_from},
-    types::{ConsensusRole, random_duration_ms, random_election_timeout},
+    types::{ConsensusRole, random_election_timeout},
 };
 use crate::store::ControllerCommand;
 use contracts::{
@@ -11,6 +11,7 @@ use contracts::{
 use gateway_kit::ShutdownSignal;
 use model::Error;
 use pki::now_ms;
+use replication::{VoteTally, VoteTallyOutcome};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -97,12 +98,11 @@ impl ConsensusEngine {
             )
         };
 
-        let quorum = self.config.quorum();
         let total_peers = self.peers.len();
         let deadline = Instant::now() + Duration::from_millis(450);
         let rx = self.dispatcher.dispatch_vote(vote_req, deadline);
 
-        let mut votes = 1usize; // self vote
+        let mut tally = VoteTally::new(AuthorityTerm(new_term), 1 + total_peers);
         let mut received = 0usize;
         let mut any_responded = false;
 
@@ -115,25 +115,25 @@ impl ConsensusEngine {
                 Ok((_, Ok(reply))) => {
                     received += 1;
                     any_responded = true;
-                    if reply.term.0 > new_term {
-                        if let Err(err) = self.step_down_to_term(reply.term.0, None, None) {
-                            model::log::error(
-                                "gamja-controller",
-                                "failed to persist higher term on vote reply",
-                                &[
-                                    model::log::Field::u64("term", reply.term.0),
-                                    model::log::Field::display("error", &err),
-                                ],
-                            );
+                    match tally.record_reply(reply) {
+                        VoteTallyOutcome::Superseded { higher_term } => {
+                            if let Err(err) = self.step_down_to_term(higher_term.0, None, None) {
+                                model::log::error(
+                                    "gamja-controller",
+                                    "failed to persist higher term on vote reply",
+                                    &[
+                                        model::log::Field::u64("term", higher_term.0),
+                                        model::log::Field::display("error", &err),
+                                    ],
+                                );
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    if reply.granted {
-                        votes += 1;
-                        if votes >= quorum {
+                        VoteTallyOutcome::Won { .. } => {
                             self.promote_to_leader(new_term);
                             return;
                         }
+                        VoteTallyOutcome::Pending { .. } => {}
                     }
                 }
                 Ok((_, Err(_))) => {
@@ -147,7 +147,7 @@ impl ConsensusEngine {
         let mut st = self.state.lock();
         if st.role == ConsensusRole::Candidate && st.current_term == new_term {
             let retry = if any_responded {
-                random_duration_ms(150, 450)
+                replication::random_election_timeout(150, 450)
             } else {
                 random_election_timeout(&self.config)
             };

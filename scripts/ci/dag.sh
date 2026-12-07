@@ -32,7 +32,7 @@ check_forbidden() {
 }
 
 echo "Verifying strict MSA Cargo DAG isolation across all 14 binaries..."
-check_forbidden gamja-controller  all    pool replication filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault
+check_forbidden gamja-controller  all    pool filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault
 check_forbidden gamja-agent       all    s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-s3       all    pool replication volume kv filesystem erasure table rdb vector nfs registry webdav dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-nfs      all    pool replication volume kv filesystem erasure table rdb vector s3 registry webdav auth dashboard tonic hooks autopilot id-vault

@@ -152,6 +152,10 @@ impl GroupCommitter {
         self.max_group_ops.store(max_ops.max(1), Ordering::Relaxed);
     }
 
+    pub(super) fn max_group_ops(&self) -> usize {
+        self.max_group_ops.load(Ordering::Relaxed)
+    }
+
     fn lock_queue(&self, inner: &Inner) -> Result<MutexGuard<'_, GroupQueue>> {
         self.queue.lock().map_err(|_| {
             inner.fenced.store(true, Ordering::Release);

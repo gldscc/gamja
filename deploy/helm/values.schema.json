@@ -102,7 +102,6 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "coordinatedIo": { "type": "boolean" },
             "journalWaitMs": { "type": "integer", "minimum": 0, "maximum": 2000 }
           }
         },

@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["tier2-slab"]
+tier2-slab = ["dep:erasure", "dep:zstd"]
+
 [dependencies]
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["control"] }
-erasure = { path = "../erasure" }
+erasure = { path = "../erasure", optional = true }
 placement = { path = "../placement" }
 volume = { path = "../volume" }
 arc-swap.workspace = true
@@ -17,7 +21,7 @@ bytes.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
-zstd = { workspace = true, features = ["rust-backend"] }
+zstd = { workspace = true, features = ["rust-backend"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

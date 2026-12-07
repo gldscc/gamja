@@ -1027,6 +1027,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "pki",
  "placement",
+ "replication",
  "serde",
  "serde_json",
  "tempfile",

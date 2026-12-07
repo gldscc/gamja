@@ -335,17 +335,12 @@ impl Store {
         match kind {
             Kind::Writer => {
                 // A nonblocking writer must not take a released slot ahead of queued writers.
-                let blocked = admission.writers != 0
-                    || (admission.waiters != 0
-                        && (admission.queue.is_some()
-                            || model::io::current() == model::io::Class::Background));
-                if let Some(queue) = &mut admission.queue {
-                    let class = model::io::current();
-                    if blocked {
-                        queue.deny(class);
-                    } else {
-                        queue.start(class);
-                    }
+                let blocked = admission.writers != 0 || admission.waiters != 0;
+                let class = model::io::current();
+                if blocked {
+                    admission.queue.deny(class);
+                } else {
+                    admission.queue.start(class);
                 }
                 if blocked {
                     return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));

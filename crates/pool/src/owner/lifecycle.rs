@@ -153,6 +153,16 @@ impl Pool {
         Ok(store)
     }
 
+    pub fn open_store_with_profile(
+        group: Group,
+        limits: Limits,
+        profile: &volume::StoreRuntimeProfile,
+    ) -> Result<Arc<Store>> {
+        let store = Arc::new(Store::new_with_profile(group, limits, profile)?);
+        format::check(store.get(FORMAT_KEY)?.as_deref())?;
+        Ok(store)
+    }
+
     pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
         Self::from_open_store_with_slab(store, approval_dir, None)
     }

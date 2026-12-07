@@ -94,15 +94,39 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let pki_material = bootstrap_handle.as_ref().and_then(BootstrapHandle::pki);
     let static_tls = config.read_static_tls()?;
 
+    let planned_disks = config
+        .storage
+        .resolve_microstore_disks(&config.datasets.devices);
+    let probe_config = config.storage.build_microstore_config(
+        None,
+        limits.clone(),
+        volume::StoreRuntimeProfile::from_limits(&limits),
+    );
+    let mut planned_shards = 0usize;
+    for disk in &planned_disks {
+        planned_shards = planned_shards.saturating_add(probe_config.shard_count_for(disk)?);
+    }
+    let planned_shards = planned_shards.max(1);
+    let per_shard_memtable_budget =
+        usize::try_from(zero_knob.memtable_budget_bytes / planned_shards as u64)
+            .unwrap_or(usize::MAX)
+            .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
+
     let raw_store = pool::Pool::open_store(
         volume::device::Group::open(&config.datasets.devices)?,
         limits.clone(),
     )?;
-    let memtable_budget = usize::try_from(zero_knob.memtable_budget_bytes)
-        .unwrap_or(usize::MAX)
-        .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
-    raw_store.set_overlay_flush_threshold_bytes(memtable_budget)?;
-    raw_store.set_wal_group_commit_max(zero_knob.wal_group_commit_max)?;
+    let node_journal_admission = raw_store.create_node_journal_admission(
+        limits.max_write_waiters,
+        Duration::from_millis(config.storage.journal_wait_ms),
+    )?;
+    let runtime_profile = volume::StoreRuntimeProfile {
+        per_shard_memtable_budget,
+        wal_group_commit_max: zero_knob.wal_group_commit_max,
+        node_journal_admission: Some(node_journal_admission),
+        device_queue_limits: volume::DeviceQueueLimits::from_limits(&limits),
+    };
+    raw_store.apply_runtime_profile(&runtime_profile)?;
     let pool_id = raw_store.id();
     if let Some(expected) = config.expected_group()?
         && pool_id != expected
@@ -139,36 +163,24 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         Some(Arc::clone(&slab_plane.fabric)),
     )?);
 
-    if config.storage.journal_wait_ms != 0 {
-        let admission = owner.raw_store().create_node_journal_admission(
-            limits.max_write_waiters,
-            Duration::from_millis(config.storage.journal_wait_ms),
-        )?;
-        owner.raw_store().attach_node_journal_admission(admission)?;
-    }
-    let credits = if config.storage.coordinated_io {
-        let store = owner.raw_store();
-        store.enable_device_queue_with_limits(&limits)?;
-        store.enable_commit_queue()?;
-        Some(Credits::new(
-            config.network.max_blocking_workers,
-            limits.memory_bytes,
-            limits.max_transfer_bytes,
-            [
-                config.block.is_some(),
-                config.datasets.buckets_enabled,
-                config.datasets.shares_enabled || config.nfs_root.is_some(),
-            ],
-        )?)
-    } else {
-        None
-    };
+    let credits = Some(Credits::new(
+        config.network.max_blocking_workers,
+        limits.memory_bytes,
+        limits.max_transfer_bytes,
+        [
+            config.block.is_some(),
+            config.datasets.buckets_enabled,
+            config.datasets.shares_enabled || config.nfs_root.is_some(),
+        ],
+    )?);
 
     let heartbeat_wake = ShutdownSignal::new();
     let maintenance = ActiveMaintenanceTracker::new();
     let tree_state = Arc::new(TreeSyncState::new(config.identity.node_id.clone()));
 
-    let microstore_config = config.storage.build_microstore_config(None, limits);
+    let microstore_config = config
+        .storage
+        .build_microstore_config(None, limits, runtime_profile);
     let microstore_router = open_microstore_router(config, &owner, &slab_plane, microstore_config)?;
     microstore_router.install_shard_replication_router();
     slab_plane.attach_microstore_router(&microstore_router);
