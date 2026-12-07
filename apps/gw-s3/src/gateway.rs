@@ -138,6 +138,9 @@ async fn build_s3_config(
     }
     s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
     s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
+    if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms)? {
+        s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);
+    }
     s3_cfg.security.trusted_proxy_ips = config.access.auth.trusted_proxy_ips.clone();
     s3_cfg.security.trusted_proxy_cidrs = config.access.auth.trusted_proxy_cidrs.clone();
     s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(

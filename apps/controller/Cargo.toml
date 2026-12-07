@@ -19,6 +19,7 @@ volume = { path = "../../crates/volume" }
 blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

@@ -24,6 +24,7 @@ MSA_COMPONENTS = (
     "gw-webdav",
     "gw-table",
     "gw-sqs",
+    "id-vault",
     "csi",
     "cli",
 )
@@ -39,6 +40,7 @@ REQUIRED_BINARIES = (
     "gamja-gw-webdav",
     "gamja-gw-table",
     "gamja-gw-sqs",
+    "gamja-id",
     "gamja-csi",
     "gamja",
 )
@@ -130,6 +132,7 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-gw-webdav": "gamja-gw-webdav",
         "gamja-gw-table": "gamja-gw-table",
         "gamja-gw-sqs": "gamja-gw-sqs",
+        "gamja-id": "gamja-id",
     }
     binary_name = binary_map.get(service_name)
     if not binary_name:
@@ -160,6 +163,7 @@ def check_docker(bin_dir: Path):
         ("webdav", ["-f", "compose.yaml", "--profile", "webdav"], set(), {"gamja-gw-webdav"}),
         ("table", ["-f", "compose.yaml", "--profile", "table"], set(), {"gamja-gw-table"}),
         ("sqs", ["-f", "compose.yaml", "--profile", "sqs"], set(), {"gamja-gw-sqs"}),
+        ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
         ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
          {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-proxy"}),
         ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
@@ -327,6 +331,28 @@ def check_helm_autopilot(bin_dir: Path):
     print("Helm autopilot opt-in (default=false, enabled=true, check-config, 443/11434 egress isolation) verified.")
 
 
+def check_helm_id_vault(bin_dir: Path):
+    import tempfile
+    default_docs = render_helm_docs("--set", "networkPolicy.enabled=true")
+    default_names = {(d["kind"], d["metadata"]["name"]) for d in default_docs}
+    if ("Deployment", "test-gamja-id-vault") in default_names or ("Service", "test-gamja-id-vault") in default_names:
+        raise SystemExit("Helm default render must keep idVault.enabled=false")
+    default_cm = next(d["data"] for d in default_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    if "id-vault.toml" in default_cm:
+        raise SystemExit("Helm default render must omit id-vault.toml when idVault.enabled=false")
+
+    enabled_docs = render_helm_docs("--set", "idVault.enabled=true", "--set", "networkPolicy.enabled=true")
+    enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
+    if ("Deployment", "test-gamja-id-vault") not in enabled_by_id or ("Service", "test-gamja-id-vault") not in enabled_by_id:
+        raise SystemExit("Helm --set idVault.enabled=true must render Deployment & Service for gamja-id")
+    enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    with tempfile.TemporaryDirectory(prefix="gamja-helm-id-") as d:
+        cfg_path = Path(d) / "id-vault.toml"
+        cfg_path.write_text(enabled_cm["id-vault.toml"])
+        run([str(bin_dir / "gamja-id"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+    print("Helm idVault opt-in (default=false, enabled=true, check-config, NetworkPolicy) verified.")
+
+
 def check_helm(bin_dir: Path):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
@@ -334,6 +360,7 @@ def check_helm(bin_dir: Path):
     output = run([sys.executable, str(ROOT / "deploy/helm/tests/check.py")], environment=environment)
     print(output.strip())
     check_helm_autopilot(bin_dir)
+    check_helm_id_vault(bin_dir)
 
 
 def main():

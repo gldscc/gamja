@@ -240,6 +240,12 @@ define_magics! {
     ControllerCommandMutation => b"CTL1",
     /// CSI kernel block-map persistence header (`apps/csi/src/kernel_map.rs`).
     CsiBlockMap => b"GJBLKMAP",
+
+    // --- Identity & Vault/KMS (crates/id-vault) ---
+    /// Sealed AEAD envelope stored in `_gamja.vault.*` (`crates/id-vault/src/crypto.rs`).
+    IdVaultSealedEnvelope => b"GJIVE01",
+    /// Self-identifying AWS KMS ciphertext envelope (`crates/id-vault/src/crypto.rs`).
+    IdVaultKmsCiphertext => b"GJIVK01",
 }
 
 impl Magic {
@@ -343,7 +349,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 91);
+        assert_eq!(Magic::ALL.len(), 93);
     }
 
     #[test]

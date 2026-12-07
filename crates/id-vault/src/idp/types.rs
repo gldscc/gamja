@@ -1,0 +1,200 @@
+//! Directory, OIDC 1.0 / OAuth 2.1, JIT group, PrincipalTag, and EmailDomainPolicy DTOs.
+
+use crate::idp::domain::canonicalize_domain_pattern;
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Validate an AWS/Gamja PrincipalTag key (`^[a-z0-9][a-z0-9_-]{0,62}$`).
+pub fn validate_principal_tag_key(key: &str) -> Result<()> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 63
+        || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(Error::InvalidArgument(
+            "principal tag key must match ^[a-z0-9][a-z0-9_-]{0,62}$".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_principal_tags(tags: &BTreeMap<String, String>) -> Result<()> {
+    if tags.len() > contracts::authz::MAX_PRINCIPAL_TAGS {
+        return Err(Error::InvalidArgument("principal tags exceed limit".into()));
+    }
+    for (k, v) in tags {
+        validate_principal_tag_key(k)?;
+        if v.len() > 256 || v.chars().any(char::is_control) {
+            return Err(Error::InvalidArgument("invalid principal tag value".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Email domain allowlist policy; empty `allowed_email_domains` allows all valid domains (`*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailDomainPolicy {
+    #[serde(default)]
+    pub allowed_email_domains: Vec<String>,
+}
+
+impl EmailDomainPolicy {
+    pub fn canonicalize_and_validate(&mut self) -> Result<()> {
+        let mut out = Vec::with_capacity(self.allowed_email_domains.len());
+        for pat in &self.allowed_email_domains {
+            let canon = canonicalize_domain_pattern(pat)?;
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+        self.allowed_email_domains = out;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantRecord {
+    pub tenant: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub email_policy: EmailDomainPolicy,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserStatus {
+    Active,
+    Suspended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCredential {
+    pub credential_id_b64: String,
+    pub alg: String,
+    pub pubkey_b64: String,
+    pub sign_count: u32,
+    pub rp_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRecord {
+    pub tenant: String,
+    pub user_id: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub email_verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_sealed_b64: Option<String>,
+    #[serde(default)]
+    pub passkeys: Vec<PasskeyCredential>,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transitive_tag_keys: Vec<String>,
+    pub status: UserStatus,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRecord {
+    pub tenant: String,
+    pub group_name: String,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMembership {
+    pub tenant: String,
+    pub user_id: String,
+    pub group_name: String,
+    /// Optional UNIX seconds expiry for time-bound JIT group memberships (reaped via `TtlSpec`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_sec: Option<u64>,
+    pub granted_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientRecord {
+    pub tenant: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_hash: Option<String>,
+    pub confidential: bool,
+    pub redirect_uris: Vec<String>,
+    pub allowed_scopes: Vec<String>,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transitive_tag_keys: Vec<String>,
+    #[serde(default)]
+    pub revocation_webhook_url: Option<String>,
+    pub enabled: bool,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_token_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceAuthReply {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SimulateTokenReq {
+    pub tenant: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub session_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub role_arn: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SimulateTokenResp {
+    pub claims: serde_json::Value,
+    pub groups: Vec<String>,
+    pub email_allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_trust_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_allowed: Option<bool>,
+}

@@ -1,0 +1,304 @@
+//! Rate-limited 6-digit OTP + magic-link email verification (`15m` TTL, `<= 5` tries).
+
+use crate::{
+    audit::{AuditInput, AuditLog},
+    idp::{
+        directory::DirectoryService,
+        domain::{canonicalize_email, is_email_allowed},
+        mail::{MailMessage, MailSender, load_email_settings, send_with_settings},
+    },
+    tables::{VaultStore, set_ttl},
+};
+use constant_time_eq::constant_time_eq_32;
+use model::{
+    Error, Result,
+    cache::ShardedTtlClockCache,
+    time::{now_ms, now_secs},
+};
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
+
+const VERIFICATION_TTL_SECS: u64 = 15 * 60;
+const MAX_VERIFY_ATTEMPTS: u32 = 5;
+const RATE_LIMIT_CAP: usize = 4096;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_SENDS_PER_WINDOW: u32 = 5;
+const PK_EMAIL_VER_PREFIX: &str = "EMAIL_VERIFY#";
+const SK_META: &str = "META";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredEmailVerification {
+    tenant: String,
+    user_id: String,
+    target_email: String,
+    otp_salted_hash: [u8; 32],
+    magic_salted_hash: [u8; 32],
+    salt: [u8; 16],
+    attempts: u32,
+    expires_at_sec: u64,
+    consumed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SendVerificationReq {
+    pub tenant: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub client_ip: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SendVerificationResp {
+    pub sent_to: String,
+    pub expires_in_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug_otp: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct VerifyEmailReq {
+    pub tenant: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub otp: Option<String>,
+    #[serde(default)]
+    pub magic_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VerifyEmailResp {
+    pub verified: bool,
+    pub email: String,
+    pub email_verified_at_ms: u64,
+}
+
+fn salted_hash(salt: &[u8; 16], secret: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"gamja-id-email-verify-v1");
+    h.update(salt);
+    h.update(secret.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+pub struct EmailVerifier {
+    store: VaultStore,
+    dir: DirectoryService,
+    audit: Arc<AuditLog>,
+    issuer: String,
+    rate_limits: ShardedTtlClockCache<String, u32>,
+    override_sender: Option<Arc<dyn MailSender>>,
+}
+
+impl EmailVerifier {
+    pub fn new(
+        store: VaultStore,
+        dir: DirectoryService,
+        audit: Arc<AuditLog>,
+        issuer: String,
+        override_sender: Option<Arc<dyn MailSender>>,
+    ) -> Self {
+        Self {
+            store,
+            dir,
+            audit,
+            issuer,
+            rate_limits: ShardedTtlClockCache::new(RATE_LIMIT_CAP, RATE_LIMIT_WINDOW),
+            override_sender,
+        }
+    }
+
+    fn check_rate_limit(&self, key: &str) -> Result<()> {
+        let count = self.rate_limits.get(key).unwrap_or(0);
+        if count >= MAX_SENDS_PER_WINDOW {
+            return Err(Error::ResourceExhausted(
+                "email verification rate limit exceeded".into(),
+            ));
+        }
+        self.rate_limits.insert(key.to_owned(), count + 1);
+        Ok(())
+    }
+
+    pub async fn send_verification(
+        &self,
+        keys: &crate::crypto::KeyHierarchy,
+        req: &SendVerificationReq,
+    ) -> Result<SendVerificationResp> {
+        let mut user = self
+            .dir
+            .get_user(&req.tenant, &req.user_id)?
+            .ok_or(Error::NotFound)?;
+        let raw_email = req.email.as_deref().unwrap_or(&user.email);
+        let (target_email, _) = canonicalize_email(raw_email)?;
+
+        // Gate 1: Enforce tenant allowed_email_domains BEFORE consuming mail quota.
+        let tenant = self.dir.get_or_default_tenant(&req.tenant)?;
+        if !is_email_allowed(&target_email, &tenant.email_policy.allowed_email_domains)? {
+            return Err(Error::Unauthorized);
+        }
+
+        self.check_rate_limit(&format!("addr:{}:{target_email}", req.tenant))?;
+        if let Some(ip) = &req.client_ip {
+            self.check_rate_limit(&format!("ip:{ip}"))?;
+        }
+
+        if req.email.is_some() && target_email != user.email {
+            user.pending_email = Some(target_email.clone());
+            user.updated_at_ms = now_ms();
+            self.dir.put_user(&user)?;
+        }
+
+        let mut rand_bytes = [0u8; 32];
+        getrandom::fill(&mut rand_bytes).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&rand_bytes[..16]);
+        let otp_num = u32::from_be_bytes([
+            rand_bytes[16],
+            rand_bytes[17],
+            rand_bytes[18],
+            rand_bytes[19],
+        ]) % 1_000_000;
+        let otp = format!("{otp_num:06}");
+        let magic_token = model::hex::encode(&rand_bytes[20..]);
+        let exp = now_secs().saturating_add(VERIFICATION_TTL_SECS);
+
+        let rec = StoredEmailVerification {
+            tenant: req.tenant.clone(),
+            user_id: req.user_id.clone(),
+            target_email: target_email.clone(),
+            otp_salted_hash: salted_hash(&salt, &otp),
+            magic_salted_hash: salted_hash(&salt, &magic_token),
+            salt,
+            attempts: 0,
+            expires_at_sec: exp,
+            consumed: false,
+        };
+        let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
+        self.store
+            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+                set_ttl(item, Some(exp));
+            })?;
+
+        let settings = load_email_settings(&self.store, &req.tenant)?;
+        let from = settings
+            .as_ref()
+            .map(|s| s.from_address.clone())
+            .unwrap_or_else(|| "noreply@gamja.local".to_owned());
+        let link = format!(
+            "{}/v1/idp/email/verify?tenant={}&user_id={}&magic_token={}",
+            self.issuer.trim_end_matches('/'),
+            req.tenant,
+            req.user_id,
+            magic_token
+        );
+        let msg = MailMessage {
+            from,
+            to: target_email.clone(),
+            subject: "Verify your Gamja email address".to_owned(),
+            text_body: format!(
+                "Verification code: {otp}\nMagic link: {link}\nExpires in 15 minutes."
+            ),
+        };
+
+        if let Some(cfg) = settings {
+            send_with_settings(keys, &cfg, &msg, self.override_sender.as_ref()).await?;
+        } else if let Some(sender) = &self.override_sender {
+            sender.send(&msg).await?;
+        } else {
+            return Err(Error::InvalidArgument(
+                "email delivery settings not configured".into(),
+            ));
+        }
+
+        self.audit.record(AuditInput {
+            tenant: &req.tenant,
+            actor: &req.user_id,
+            action: "idp:SendEmailVerification",
+            target: &target_email,
+            outcome: "ok",
+        })?;
+
+        Ok(SendVerificationResp {
+            sent_to: target_email,
+            expires_in_secs: VERIFICATION_TTL_SECS,
+            debug_otp: None,
+        })
+    }
+
+    pub fn verify_code(&self, req: &VerifyEmailReq) -> Result<VerifyEmailResp> {
+        let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
+        let mut rec: StoredEmailVerification = self
+            .store
+            .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
+            .ok_or(Error::Unauthorized)?;
+        if rec.consumed || rec.expires_at_sec <= now_secs() || rec.attempts >= MAX_VERIFY_ATTEMPTS {
+            return Err(Error::Unauthorized);
+        }
+
+        // Gate 2: Re-check domain allowlist at verification redemption.
+        let tenant = self.dir.get_or_default_tenant(&req.tenant)?;
+        if !is_email_allowed(
+            &rec.target_email,
+            &tenant.email_policy.allowed_email_domains,
+        )? {
+            return Err(Error::Unauthorized);
+        }
+
+        let matched = if let Some(otp) = &req.otp {
+            constant_time_eq_32(&rec.otp_salted_hash, &salted_hash(&rec.salt, otp.trim()))
+        } else if let Some(tok) = &req.magic_token {
+            constant_time_eq_32(&rec.magic_salted_hash, &salted_hash(&rec.salt, tok.trim()))
+        } else {
+            return Err(Error::InvalidArgument("otp or magic_token required".into()));
+        };
+
+        if !matched {
+            rec.attempts = rec.attempts.saturating_add(1);
+            if rec.attempts >= MAX_VERIFY_ATTEMPTS {
+                rec.consumed = true;
+            }
+            let exp = Some(rec.expires_at_sec);
+            self.store
+                .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+                    set_ttl(item, exp);
+                })?;
+            return Err(Error::Unauthorized);
+        }
+
+        rec.consumed = true;
+        let exp = Some(rec.expires_at_sec);
+        self.store
+            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+                set_ttl(item, exp);
+            })?;
+
+        let mut user = self
+            .dir
+            .get_user(&req.tenant, &req.user_id)?
+            .ok_or(Error::NotFound)?;
+        let verified_at = now_ms();
+        if user.pending_email.as_deref() == Some(&rec.target_email) {
+            user.email = rec.target_email.clone();
+            user.pending_email = None;
+        }
+        user.email_verified = true;
+        user.email_verified_at_ms = Some(verified_at);
+        user.updated_at_ms = verified_at;
+        self.dir.put_user(&user)?;
+
+        self.audit.record(AuditInput {
+            tenant: &req.tenant,
+            actor: &req.user_id,
+            action: "idp:VerifyEmail",
+            target: &user.email,
+            outcome: "ok",
+        })?;
+
+        Ok(VerifyEmailResp {
+            verified: true,
+            email: user.email,
+            email_verified_at_ms: verified_at,
+        })
+    }
+}

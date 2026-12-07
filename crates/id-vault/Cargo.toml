@@ -1,0 +1,49 @@
+[package]
+name = "id-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+auth = { path = "../auth" }
+contracts = { path = "../contracts", features = ["object", "table", "control"] }
+model = { path = "../model" }
+pki = { path = "../pki" }
+transport = { path = "../transport" }
+argon2 = { workspace = true, features = ["zeroize"] }
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+constant_time_eq.workspace = true
+ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
+getrandom.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+parking_lot.workspace = true
+pem-rfc7468 = { workspace = true, features = ["alloc"] }
+ring.workspace = true
+rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
+url.workspace = true
+webpki-roots.workspace = true
+xmltree.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+contracts = { path = "../contracts", features = ["test-support"] }
+table = { path = "../table" }
+tempfile.workspace = true
+volume = { path = "../volume", features = ["test-fast-sync"] }
+
+[lints]
+workspace = true

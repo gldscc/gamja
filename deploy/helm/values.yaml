@@ -36,6 +36,10 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-sqs
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  idVault:
+    repository: ghcr.io/gldscc/gamja-id
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   cli:
     repository: ghcr.io/gldscc/gamja-cli
     tag: "0.2.0"
@@ -70,6 +74,7 @@ connection:
     gwWebdav: ""
     gwTable: ""
     gwSqs: ""
+    idVault: ""
   # Required in `mode: direct`: existing Secret holding static ca.crt, tls.crt, tls.key.
   directTlsSecret: ""
 
@@ -484,6 +489,39 @@ sqs:
     targetCPUUtilizationPercentage: 75
     targetMemoryUtilizationPercentage: null
     behavior: {}
+
+# Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics)
+idVault:
+  enabled: false
+  replicaCount: 1
+  port: 8084
+  metricsPort: 9090
+  issuer: ""
+  region: us-east-1
+  shamirThreshold: 1
+  shamirShares: 1
+  maxConnections: 64
+  maxBlockingWorkers: 16
+  drainTimeoutSeconds: 30
+  unsealKeySecret:
+    name: ""
+    key: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 128Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 1Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
 
 # Existing Secret references only (never renders Secret manifests or plaintext values).
 secrets:

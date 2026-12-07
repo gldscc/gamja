@@ -3,6 +3,7 @@
 
 pub mod authentication;
 pub mod bucket;
+pub mod kms;
 pub mod multipart;
 pub mod notification;
 pub mod object;
@@ -14,6 +15,7 @@ pub use authentication::authenticate_in_process;
 pub use authentication::provider::{
     CredentialProvider, RequestCredential, S3AuthContext, S3LazyTagLoader, SigningCredential,
 };
+pub use kms::{GeneratedDataKey, SseKmsPort};
 pub use server::{
     Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision, MiddlewareError,
     PersistentState, RequestMeta, RequestScope, S3AdmissionConfig, S3LimitsConfig,

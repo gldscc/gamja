@@ -70,12 +70,17 @@ impl Gateway {
                 .map_err(storage_error)?;
             let meta = read_meta(&read.object)?;
             req.condition.evaluate_read(&meta.etag)?;
+            let is_sse_kms = meta.metadata.contains_key(crate::kms::META_SSE_ALG);
             let full_size = read.object.size;
-            let range = match req.range {
-                Some(range) => range
-                    .check(full_size)
-                    .map_err(|_| s3s::s3_error!(InvalidRange))?,
-                None => 0..full_size,
+            let range = if is_sse_kms {
+                0..full_size
+            } else {
+                match req.range {
+                    Some(range) => range
+                        .check(full_size)
+                        .map_err(|_| s3s::s3_error!(InvalidRange))?,
+                    None => 0..full_size,
+                }
             };
             let length = range.end - range.start;
             if length == 0 {
@@ -89,7 +94,7 @@ impl Gateway {
                     },
                 });
             }
-            if length <= inline_limit
+            if (is_sse_kms || length <= inline_limit)
                 && let Ok(len_usize) = usize::try_from(length)
             {
                 let charge = match memory_reserve.as_ref() {

@@ -384,6 +384,17 @@ pub fn renew_pop_message(spiffe_uri: &str, pubkey_sec1: &[u8]) -> Vec<u8> {
     msg
 }
 
+/// Canonical Kubernetes SA enrollment PoP transcript:
+/// `"gamja-enroll-k8s-pop-v1" || blake3(jwt) || pubkey`.
+pub fn enroll_k8s_pop_message(jwt: &str, pubkey_sec1: &[u8]) -> Vec<u8> {
+    let jwt_hash = blake3::hash(jwt.as_bytes());
+    let mut msg = Vec::with_capacity(23 + 32 + pubkey_sec1.len());
+    msg.extend_from_slice(b"gamja-enroll-k8s-pop-v1");
+    msg.extend_from_slice(jwt_hash.as_bytes());
+    msg.extend_from_slice(pubkey_sec1);
+    msg
+}
+
 /// Verify an ECDSA P-256 Proof-of-Possession signature against an uncompressed SEC1 public key.
 pub fn verify_pop(pubkey_sec1: &[u8], pop_message: &[u8], pop_signature: &[u8]) -> Result<()> {
     validate_sec1_pubkey(pubkey_sec1)?;

@@ -2925,3 +2925,38 @@ fn foundation_c_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comme
     let hits = scan_foundation_c_prod_purged_locks("crates/replication/src/lib.rs", sample);
     assert_eq!(hits.len(), 11, "unexpected Foundation-C hits: {hits:?}");
 }
+
+#[test]
+fn id_vault_isolation_and_table_port_only_ssot_guards() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if rel.starts_with("apps/controller/src/") || rel.starts_with("apps/agent/src/") {
+            violations.extend(scan_forbidden_identifiers(
+                rel,
+                &content,
+                &["id_vault"],
+                "`gamja-controller` and `gamja-agent` must never depend on `id-vault`",
+            ));
+        }
+        if rel.starts_with("crates/id-vault/src/") || rel.starts_with("apps/id-vault/src/") {
+            violations.extend(scan_forbidden_identifiers(
+                rel,
+                &content,
+                &["StateStore"],
+                "`id-vault` and `gamja-id` must persist exclusively through `TablePort` (no `StateStore`)",
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "id-vault SSOT isolation violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}

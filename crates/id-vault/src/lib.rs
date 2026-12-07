@@ -1,0 +1,176 @@
+#![forbid(unsafe_code)]
+//! `gamja-id` domain engine: platform-managed `_gamja.{idp,vault}.*` tables (`Arc<dyn TablePort>`),
+//! envelope encryption, fail-closed BLAKE3 audit chain, OIDC 1.0/OAuth 2.1 + verified email,
+//! AWS STS, AWS Secrets Manager, AWS KMS, and Dynamic PKI/SSH CA.
+
+pub mod audit;
+pub mod authz_bridge;
+pub mod crypto;
+pub mod http;
+pub mod idp;
+pub mod kms;
+pub mod kms_crypto;
+mod kms_ops;
+pub mod pki_ssh;
+pub mod secrets;
+mod secrets_ops;
+pub mod shamir;
+pub mod sts;
+mod sts_xml;
+pub mod tables;
+
+use ::http::{HeaderMap, Method, Response};
+use audit::AuditLog;
+use authz_bridge::VaultAuthz;
+use bytes::Bytes;
+use crypto::{KeyHierarchy, UnsealProvider};
+use http_body_util::Full;
+use idp::{DirectoryService, OidcIdp, verify_email::EmailVerifier};
+use kms::KmsService;
+use model::Result;
+use pki_ssh::PkiSshService;
+use secrets::SecretsManager;
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use sts::StsService;
+use tables::VaultStore;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug)]
+pub struct IdVaultConfig {
+    pub issuer: String,
+    pub region: String,
+    pub admin_token: Option<Zeroizing<String>>,
+    pub allow_loopback_webhooks: bool,
+}
+
+impl Default for IdVaultConfig {
+    fn default() -> Self {
+        Self {
+            issuer: "http://127.0.0.1:8084".to_owned(),
+            region: "us-east-1".to_owned(),
+            admin_token: None,
+            allow_loopback_webhooks: false,
+        }
+    }
+}
+
+/// Complete `id-vault` service wired uniformly over `VaultStore` (`Arc<dyn TablePort>`).
+#[derive(Clone)]
+pub struct IdVaultService {
+    pub store: VaultStore,
+    pub keys: Arc<KeyHierarchy>,
+    pub audit: Arc<AuditLog>,
+    pub dir: DirectoryService,
+    pub authz: Arc<VaultAuthz>,
+    pub email_verifier: Arc<EmailVerifier>,
+    pub idp: Arc<OidcIdp>,
+    pub sts: Arc<StsService>,
+    pub secrets: Arc<SecretsManager>,
+    pub kms: Arc<KmsService>,
+    pub pki_ssh: Arc<PkiSshService>,
+    pub admin_token: Option<Zeroizing<String>>,
+    pub ready_flag: Arc<AtomicBool>,
+}
+
+impl IdVaultService {
+    pub fn new(
+        store: VaultStore,
+        unseal: Arc<dyn UnsealProvider>,
+        cfg: IdVaultConfig,
+        override_mail_sender: Option<Arc<dyn idp::MailSender>>,
+    ) -> Arc<Self> {
+        let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
+        let audit = Arc::new(AuditLog::new(store.clone()));
+        let dir = DirectoryService::new(store.clone(), Arc::clone(&keys));
+        let authz = Arc::new(VaultAuthz::new(
+            store.clone(),
+            Arc::clone(&keys),
+            &cfg.region,
+        ));
+        let email_verifier = Arc::new(EmailVerifier::new(
+            store.clone(),
+            dir.clone(),
+            Arc::clone(&audit),
+            cfg.issuer.clone(),
+            override_mail_sender,
+        ));
+        let mut idp_inner = OidcIdp::new(
+            cfg.issuer,
+            store.clone(),
+            Arc::clone(&keys),
+            dir.clone(),
+            Arc::clone(&audit),
+        );
+        idp_inner.allow_loopback_webhooks = cfg.allow_loopback_webhooks;
+        let idp = Arc::new(idp_inner);
+        let sts = Arc::new(StsService::new(
+            Arc::clone(&authz),
+            Arc::clone(&idp),
+            Arc::clone(&audit),
+        ));
+        let secrets = Arc::new(SecretsManager::new(
+            store.clone(),
+            Arc::clone(&keys),
+            Arc::clone(&authz),
+            Arc::clone(&audit),
+            &cfg.region,
+        ));
+        let kms = Arc::new(KmsService::new(
+            store.clone(),
+            Arc::clone(&keys),
+            Arc::clone(&authz),
+            Arc::clone(&audit),
+            &cfg.region,
+        ));
+        let pki_ssh = Arc::new(PkiSshService::new(
+            store.clone(),
+            Arc::clone(&keys),
+            Arc::clone(&authz),
+            Arc::clone(&audit),
+            &cfg.region,
+        ));
+        Arc::new(Self {
+            store,
+            keys,
+            audit,
+            dir,
+            authz,
+            email_verifier,
+            idp,
+            sts,
+            secrets,
+            kms,
+            pki_ssh,
+            admin_token: cfg.admin_token,
+            ready_flag: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready_flag.store(ready, Ordering::Release);
+    }
+
+    pub fn bootstrap_auto_unseal(&self) -> Result<crypto::SealStatus> {
+        self.keys.try_bootstrap_auto_unseal()
+    }
+
+    pub async fn handle_raw(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        remote_ip: Option<IpAddr>,
+    ) -> Response<Full<Bytes>> {
+        http::dispatch_raw(self, method, path_and_query, headers, body, remote_ip).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

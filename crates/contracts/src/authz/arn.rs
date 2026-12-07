@@ -198,6 +198,41 @@ fn validate_resource_by_service(service: &str, namespace: &str, resource: &str) 
                 ));
             }
         }
+        "secretsmanager" => {
+            let Some(tail) = resource.strip_prefix("secret:") else {
+                return Err(Error::InvalidArgument(
+                    "SecretsManager ARN requires secret:<name>".into(),
+                ));
+            };
+            if tail.is_empty() || has_unsafe_path_segments(tail) {
+                return Err(Error::InvalidArgument(
+                    "invalid SecretsManager secret ARN".into(),
+                ));
+            }
+        }
+        "kms" => {
+            let Some(tail) = resource
+                .strip_prefix("key/")
+                .or_else(|| resource.strip_prefix("alias/"))
+            else {
+                return Err(Error::InvalidArgument(
+                    "KMS ARN requires key/<id> or alias/<name>".into(),
+                ));
+            };
+            if tail.is_empty() || has_unsafe_path_segments(tail) {
+                return Err(Error::InvalidArgument("invalid KMS ARN resource".into()));
+            }
+        }
+        "pki" | "ssh" => {
+            let Some(tail) = resource.strip_prefix("role/") else {
+                return Err(Error::InvalidArgument(
+                    "PKI/SSH ARN requires role/<name>".into(),
+                ));
+            };
+            if tail.is_empty() || has_unsafe_path_segments(tail) {
+                return Err(Error::InvalidArgument("invalid PKI/SSH role ARN".into()));
+            }
+        }
         _ => {
             if resource.split('/').any(|seg| seg == "..") {
                 return Err(Error::InvalidArgument(

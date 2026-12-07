@@ -1,0 +1,302 @@
+//! Directory CRUD over `_gamja.idp.directory` (Tenants, Users, Groups, JIT memberships, M2M Clients).
+
+use crate::{
+    crypto::{KeyHierarchy, seal_aead},
+    idp::{
+        crypto_auth::hash_password,
+        domain::{canonicalize_email, is_email_allowed},
+        types::{
+            EmailDomainPolicy, GroupMembership, GroupRecord, OAuthClientRecord, PasskeyCredential,
+            TenantRecord, UserRecord, UserStatus, validate_principal_tags,
+        },
+    },
+    tables::{VaultStore, decode_payload, set_ttl},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use contracts::table::AttributeValue;
+use model::{
+    Error, Result,
+    time::{now_ms, now_secs},
+};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::Arc};
+
+const PK_TENANT_PREFIX: &str = "TENANT#";
+const PK_USER_PREFIX: &str = "USER#";
+const PK_GROUP_PREFIX: &str = "GROUP#";
+const PK_MEMBER_PREFIX: &str = "MEMBER#";
+const PK_CLIENT_PREFIX: &str = "CLIENT#";
+const SK_META: &str = "META";
+const SYSTEM_TENANT: &str = "__system__";
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreateUserReq {
+    pub tenant: String,
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transitive_tag_keys: Vec<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+}
+
+#[derive(Clone)]
+pub struct DirectoryService {
+    pub store: VaultStore,
+    pub keys: Arc<KeyHierarchy>,
+}
+
+impl DirectoryService {
+    pub fn new(store: VaultStore, keys: Arc<KeyHierarchy>) -> Self {
+        Self { store, keys }
+    }
+
+    pub fn upsert_tenant(
+        &self,
+        tenant: &str,
+        mut policy: EmailDomainPolicy,
+    ) -> Result<TenantRecord> {
+        policy.canonicalize_and_validate()?;
+        let rec = TenantRecord {
+            tenant: tenant.to_owned(),
+            display_name: None,
+            email_policy: policy,
+            created_at_ms: now_ms(),
+        };
+        let pk = format!("{PK_TENANT_PREFIX}{tenant}");
+        self.store
+            .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |_| {})?;
+        Ok(rec)
+    }
+
+    pub fn get_or_default_tenant(&self, tenant: &str) -> Result<TenantRecord> {
+        let pk = format!("{PK_TENANT_PREFIX}{tenant}");
+        if let Some(rec) =
+            self.store
+                .get_json::<TenantRecord>(self.store.ids.idp_directory, &pk, SK_META)?
+        {
+            return Ok(rec);
+        }
+        Ok(TenantRecord {
+            tenant: tenant.to_owned(),
+            display_name: None,
+            email_policy: EmailDomainPolicy::default(),
+            created_at_ms: 0,
+        })
+    }
+
+    pub fn create_user(&self, req: &CreateUserReq) -> Result<UserRecord> {
+        let (email, _) = canonicalize_email(&req.email)?;
+        validate_principal_tags(&req.principal_tags)?;
+        let tenant = self.get_or_default_tenant(&req.tenant)?;
+        if !is_email_allowed(&email, &tenant.email_policy.allowed_email_domains)? {
+            return Err(Error::Unauthorized);
+        }
+        let password_hash = req.password.as_deref().map(hash_password).transpose()?;
+        let now = now_ms();
+        let user = UserRecord {
+            tenant: req.tenant.clone(),
+            user_id: req.user_id.clone(),
+            email,
+            email_verified: req.email_verified,
+            email_verified_at_ms: req.email_verified.then_some(now),
+            pending_email: None,
+            password_hash,
+            totp_sealed_b64: None,
+            passkeys: Vec::new(),
+            principal_tags: req.principal_tags.clone(),
+            transitive_tag_keys: req.transitive_tag_keys.clone(),
+            status: UserStatus::Active,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        self.put_user(&user)?;
+        Ok(user)
+    }
+
+    pub fn put_user(&self, user: &UserRecord) -> Result<()> {
+        validate_principal_tags(&user.principal_tags)?;
+        let pk = format!("{PK_USER_PREFIX}{}#{}", user.tenant, user.user_id);
+        let gsi_email = format!("{}#{}", user.tenant, user.email);
+        self.store
+            .put_json(self.store.ids.idp_directory, &pk, SK_META, user, |item| {
+                item.insert("gsi_email_pk".to_owned(), AttributeValue::S(gsi_email));
+            })
+    }
+
+    pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
+        let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
+        self.store
+            .get_json(self.store.ids.idp_directory, &pk, SK_META)
+    }
+
+    pub fn find_user_by_email(&self, tenant: &str, email: &str) -> Result<Option<UserRecord>> {
+        let (canon, _) = canonicalize_email(email)?;
+        let items = self.store.query_gsi(
+            self.store.ids.idp_directory,
+            "gsi_email",
+            "gsi_email_pk",
+            &format!("{tenant}#{canon}"),
+            1,
+        )?;
+        items.first().map(decode_payload).transpose()
+    }
+
+    pub fn set_user_totp_secret(&self, tenant: &str, user_id: &str, secret: &[u8]) -> Result<()> {
+        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
+        let dek = self.keys.tenant_dek(SYSTEM_TENANT)?;
+        let aad = format!("user-totp\0{tenant}\0{user_id}");
+        let sealed = seal_aead(&dek, aad.as_bytes(), secret, 1)?;
+        user.totp_sealed_b64 = Some(STANDARD.encode(&sealed));
+        user.updated_at_ms = now_ms();
+        self.put_user(&user)
+    }
+
+    pub fn add_user_passkey(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        cred: PasskeyCredential,
+    ) -> Result<()> {
+        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
+        user.passkeys
+            .retain(|p| p.credential_id_b64 != cred.credential_id_b64);
+        user.passkeys.push(cred);
+        user.updated_at_ms = now_ms();
+        self.put_user(&user)
+    }
+
+    pub fn set_user_status(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        status: UserStatus,
+    ) -> Result<UserRecord> {
+        let mut user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
+        user.status = status;
+        user.updated_at_ms = now_ms();
+        self.put_user(&user)?;
+        Ok(user)
+    }
+
+    pub fn create_group(
+        &self,
+        tenant: &str,
+        group_name: &str,
+        principal_tags: BTreeMap<String, String>,
+    ) -> Result<GroupRecord> {
+        validate_principal_tags(&principal_tags)?;
+        let rec = GroupRecord {
+            tenant: tenant.to_owned(),
+            group_name: group_name.to_owned(),
+            principal_tags,
+            created_at_ms: now_ms(),
+        };
+        let pk = format!("{PK_GROUP_PREFIX}{tenant}#{group_name}");
+        self.store
+            .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |item| {
+                item.insert(
+                    "gsi_tenant_group_pk".to_owned(),
+                    AttributeValue::S(format!("{tenant}#{group_name}")),
+                );
+            })?;
+        Ok(rec)
+    }
+
+    pub fn add_group_membership(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        group_name: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<GroupMembership> {
+        let expires_at_sec = ttl_secs.map(|d| now_secs().saturating_add(d));
+        let mem = GroupMembership {
+            tenant: tenant.to_owned(),
+            user_id: user_id.to_owned(),
+            group_name: group_name.to_owned(),
+            expires_at_sec,
+            granted_at_ms: now_ms(),
+        };
+        let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
+        self.store.put_json(
+            self.store.ids.idp_directory,
+            &pk,
+            group_name,
+            &mem,
+            |item| {
+                set_ttl(item, expires_at_sec);
+                item.insert(
+                    "gsi_tenant_group_pk".to_owned(),
+                    AttributeValue::S(format!("{tenant}#{group_name}")),
+                );
+            },
+        )?;
+        Ok(mem)
+    }
+
+    /// Resolve active (non-expired JIT) group memberships and merged group PrincipalTags for a user.
+    pub fn effective_groups_and_tags(
+        &self,
+        tenant: &str,
+        user_id: &str,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
+        let items = self
+            .store
+            .query_pk(self.store.ids.idp_directory, &pk, None, true, 256)?;
+        let now = now_secs();
+        let mut groups = Vec::new();
+        let mut tags = BTreeMap::new();
+        for item in items {
+            let mem: GroupMembership = decode_payload(&item)?;
+            if mem.expires_at_sec.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            let gpk = format!("{PK_GROUP_PREFIX}{tenant}#{}", mem.group_name);
+            if let Some(grp) =
+                self.store
+                    .get_json::<GroupRecord>(self.store.ids.idp_directory, &gpk, SK_META)?
+            {
+                for (k, v) in grp.principal_tags {
+                    tags.insert(k, v);
+                }
+            }
+            groups.push(mem.group_name);
+        }
+        Ok((groups, tags))
+    }
+
+    pub fn upsert_client(
+        &self,
+        mut client: OAuthClientRecord,
+        raw_secret: Option<&str>,
+    ) -> Result<OAuthClientRecord> {
+        validate_principal_tags(&client.principal_tags)?;
+        if let Some(secret) = raw_secret {
+            client.client_secret_hash = Some(hash_password(secret)?);
+        }
+        let pk = format!("{PK_CLIENT_PREFIX}{}#{}", client.tenant, client.client_id);
+        let gsi_cid = format!("{}#{}", client.tenant, client.client_id);
+        self.store.put_json(
+            self.store.ids.idp_directory,
+            &pk,
+            SK_META,
+            &client,
+            |item| {
+                item.insert("gsi_client_id_pk".to_owned(), AttributeValue::S(gsi_cid));
+            },
+        )?;
+        Ok(client)
+    }
+
+    pub fn get_client(&self, tenant: &str, client_id: &str) -> Result<Option<OAuthClientRecord>> {
+        let pk = format!("{PK_CLIENT_PREFIX}{tenant}#{client_id}");
+        self.store
+            .get_json(self.store.ids.idp_directory, &pk, SK_META)
+    }
+}

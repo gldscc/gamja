@@ -1,0 +1,23 @@
+{{- if and .Values.daemon.enabled .Values.idVault.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-id-vault
+  labels:
+    {{- include "gamja.componentLabels" (list . "id-vault") | nindent 4 }}
+    gamja.io/metrics: "true"
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "id-vault") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ int .Values.idVault.port }}
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.idVault.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

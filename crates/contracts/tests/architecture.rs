@@ -77,6 +77,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("nfs", Layer::L5Protocols),
     ("registry", Layer::L5Protocols),
     ("webdav", Layer::L5Protocols),
+    ("id-vault", Layer::L5Protocols),
     // L6: MSA binaries & benchmark CLI
     ("gamja", Layer::L6Binaries),
     ("gamja-agent", Layer::L6Binaries),
@@ -90,6 +91,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-gw-sqs", Layer::L6Binaries),
     ("gamja-gw-table", Layer::L6Binaries),
     ("gamja-gw-webdav", Layer::L6Binaries),
+    ("gamja-id", Layer::L6Binaries),
     ("bench", Layer::L6Binaries),
 ];
 
@@ -130,6 +132,7 @@ const PROTOCOL_AND_CONTROL: &[&str] = &[
     "nfs",
     "registry",
     "webdav",
+    "id-vault",
 ];
 
 const PROTOCOL_GATEWAYS: &[&str] = &[
@@ -435,6 +438,16 @@ fn layer_constitution_and_domain_isolation() {
         let deps = transitive_workspace_deps(gw, &members);
         assert_forbidden_deps(gw, &deps, gateway_forbidden_storage, &mut violations);
     }
+
+    let ctrl_deps = transitive_workspace_deps("gamja-controller", &members);
+    assert_forbidden_deps(
+        "gamja-controller",
+        &ctrl_deps,
+        &["id-vault"],
+        &mut violations,
+    );
+    let agent_deps = transitive_workspace_deps("gamja-agent", &members);
+    assert_forbidden_deps("gamja-agent", &agent_deps, &["id-vault"], &mut violations);
 
     assert!(
         violations.is_empty(),

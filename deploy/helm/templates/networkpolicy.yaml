@@ -220,6 +220,66 @@ spec:
         {{- end }}
       {{- end }}
 {{- end }}
+{{- if .Values.idVault.enabled }}
+---
+# Internal IdP + Vault Secrets/KMS/STS (`gamja-id`): cluster-internal peer ingress/egress only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-id-vault
+  labels:
+    {{- include "gamja.componentLabels" (list . "id-vault") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "id-vault") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/part-of: gamja
+        {{- with .Values.networkPolicy.internalPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - {port: {{ int .Values.idVault.port }}, protocol: TCP}
+    {{- if $hasMetrics }}
+    - from:
+        {{- range .Values.networkPolicy.metricsCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+        {{- if or (ne .Values.networkPolicy.metricsNamespaceSelector nil) (ne .Values.networkPolicy.metricsPodSelector nil) }}
+        - {{- if ne .Values.networkPolicy.metricsNamespaceSelector nil }}
+          namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.networkPolicy.metricsPodSelector nil }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.metricsPodSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - {port: {{ int .Values.idVault.metricsPort }}, protocol: TCP}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/part-of: gamja
+        {{- with .Values.networkPolicy.internalPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- end }}
 {{- if .Values.nfs.enabled }}
 ---
 # Zone 1 (trusted NFS CIDR only): NFS TCP :2049 is never inherited from HTTP Ingress.

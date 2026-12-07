@@ -42,6 +42,7 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   gw-webdav    -> gamja-gw-webdav    (WebDAV gateway)
   gw-table     -> gamja-gw-table     (DynamoDB-compatible Table & Vector gateway)
   gw-sqs       -> gamja-gw-sqs       (AWS SQS dual-wire queue gateway)
+  id-vault     -> gamja-id           (OIDC IdP, Secrets Manager, KMS, STS, PKI/SSH Vault)
   csi          -> gamja-csi          (Block CSI controller & node)
   cli          -> gamja              (slim operator CLI & MSA E2E)
 
@@ -75,6 +76,7 @@ resolve_pkg() {
     gw-webdav)   echo "gamja-gw-webdav" ;;
     gw-table)    echo "gamja-gw-table" ;;
     gw-sqs)      echo "gamja-gw-sqs" ;;
+    id-vault)    echo "gamja-id" ;;
     csi)         echo "gamja-csi" ;;
     cli)         echo "gamja" ;;
     *)           echo "$1" ;;
@@ -120,6 +122,7 @@ build_msa_bins() {
     -p gamja-gw-webdav \
     -p gamja-gw-table \
     -p gamja-gw-sqs \
+    -p gamja-id \
     -p gamja-csi \
     -p gamja \
     ${1+"$@"}
@@ -137,6 +140,7 @@ docker_image_tag() {
     gw-webdav)   echo "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" ;;
     gw-table)    echo "${GAMJA_GW_TABLE_IMAGE:-gamja-gw-table:local}" ;;
     gw-sqs)      echo "${GAMJA_GW_SQS_IMAGE:-gamja-gw-sqs:local}" ;;
+    id-vault)    echo "${GAMJA_ID_VAULT_IMAGE:-gamja-id:local}" ;;
     csi)         echo "${GAMJA_CSI_IMAGE:-gamja-csi:local}" ;;
     cli)         echo "${GAMJA_CLI_IMAGE:-gamja-cli:local}" ;;
     *)           return 1 ;;
@@ -144,7 +148,7 @@ docker_image_tag() {
 }
 
 build_docker() {
-  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs csi cli)
+  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs id-vault csi cli)
   if [[ $# -gt 0 && "$1" != -* ]]; then
     if docker_image_tag "$1" >/dev/null 2>&1; then
       components=("$1")

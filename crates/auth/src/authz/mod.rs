@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod cache;
 pub mod denial;
 pub mod http;
+pub mod pure_eval;
 pub mod store;
 pub mod types;
 

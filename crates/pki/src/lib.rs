@@ -23,7 +23,8 @@ mod tests;
 
 pub use ca::{
     CaAuthority, CaRootMaterial, GeneratedKeypair, LeafCertSpec, SignedLeafCert,
-    enroll_pop_message, generate_keypair_and_pop, generate_root_ca, renew_pop_message, verify_pop,
+    enroll_k8s_pop_message, enroll_pop_message, generate_keypair_and_pop, generate_root_ca,
+    renew_pop_message, verify_pop,
 };
 pub use contracts::controller::{
     MAX_NODE_ID_BYTES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, SPIFFE_ROLE_PREFIX,

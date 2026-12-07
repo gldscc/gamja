@@ -23,23 +23,68 @@ pub(crate) async fn get(
         req.input.if_unmodified_since,
     )?;
     let had_range = req.input.range.is_some();
-    let prepared = gateway
+    let mut prepared = gateway
         .open_get(super::io::GetReadRequest {
             dataset,
-            key: req.input.key,
+            key: req.input.key.clone(),
             range: req.input.range,
             condition,
         })
         .await?;
+    let sse = crate::kms::strip_and_extract_sse_meta(&mut prepared.meta.metadata)?;
     let meta = prepared.meta;
     let etag = ETag::Strong(meta.etag);
-    let full = prepared.full_size;
-    let range = prepared.range;
+    let (full, range, body, sse_alg_out, sse_kid_out) = if let Some(sse) = sse {
+        let kms = gateway
+            .state
+            .config
+            .security
+            .sse_kms
+            .as_ref()
+            .ok_or_else(|| s3s::s3_error!(NotImplemented, "SSE-KMS is not configured"))?;
+        let cipher_bytes = match prepared.body {
+            super::io::GetReadBody::Inline { bytes, .. } => bytes,
+            super::io::GetReadBody::Stream(_) => {
+                return Err(s3s::s3_error!(
+                    InternalError,
+                    "unexpected streamed SSE-KMS body"
+                ));
+            }
+        };
+        let plain = crate::kms::decrypt_sse_kms_payload(
+            kms.as_ref(),
+            &req.input.bucket,
+            &req.input.key,
+            &sse,
+            &cipher_bytes,
+        )
+        .await?;
+        let full = plain.len() as u64;
+        let range = match req.input.range {
+            Some(r) => r.check(full).map_err(|_| s3s::s3_error!(InvalidRange))?,
+            None => 0..full,
+        };
+        let slice = bytes::Bytes::copy_from_slice(&plain[range.start as usize..range.end as usize]);
+        (
+            full,
+            range,
+            StreamingBlob::from(slice),
+            Some(ServerSideEncryption::from_static(
+                crate::kms::SSE_ALGORITHM_KMS,
+            )),
+            Some(sse.kms_key_id),
+        )
+    } else {
+        let full = prepared.full_size;
+        let range = prepared.range;
+        let length = range.end - range.start;
+        let body = gateway.finish_get_body(prepared.body, range.start, length)?;
+        (full, range, body, None, None)
+    };
     let length = range.end - range.start;
     let content_encoding =
         super::encoding::normalize(req.input.response_content_encoding.as_deref(), false)?
             .or(meta.content_encoding);
-    let body = gateway.finish_get_body(prepared.body, range.start, length)?;
     let mut response = S3Response::new(GetObjectOutput {
         body: Some(body),
         content_length: Some(length as i64),
@@ -49,6 +94,8 @@ pub(crate) async fn get(
         e_tag: Some(etag),
         last_modified: Some(timestamp(meta.modified)),
         accept_ranges: Some("bytes".to_owned()),
+        server_side_encryption: sse_alg_out,
+        ssekms_key_id: sse_kid_out,
         checksum_crc32: req
             .input
             .checksum_mode
@@ -109,11 +156,19 @@ pub(crate) async fn head(
         req.input.if_modified_since,
         req.input.if_unmodified_since,
     )?;
-    let (object, meta) = gateway.head_with_meta(dataset, req.input.key).await?;
+    let (object, mut meta) = gateway.head_with_meta(dataset, req.input.key).await?;
     condition.evaluate_read(&meta.etag)?;
+    let sse = crate::kms::strip_and_extract_sse_meta(&mut meta.metadata)?;
+    let content_length = sse
+        .as_ref()
+        .map_or(object.size as i64, |s| s.plain_len as i64);
+    let sse_alg_out = sse
+        .as_ref()
+        .map(|_| ServerSideEncryption::from_static(crate::kms::SSE_ALGORITHM_KMS));
+    let sse_kid_out = sse.map(|s| s.kms_key_id);
     let etag = ETag::Strong(meta.etag);
     let response = S3Response::new(HeadObjectOutput {
-        content_length: Some(object.size as i64),
+        content_length: Some(content_length),
         content_type: Some(meta.content_type),
         content_encoding: super::encoding::normalize(
             req.input.response_content_encoding.as_deref(),
@@ -124,6 +179,8 @@ pub(crate) async fn head(
         e_tag: Some(etag.clone()),
         last_modified: Some(timestamp(meta.modified)),
         accept_ranges: Some("bytes".to_owned()),
+        server_side_encryption: sse_alg_out,
+        ssekms_key_id: sse_kid_out,
         checksum_crc32: req
             .input
             .checksum_mode

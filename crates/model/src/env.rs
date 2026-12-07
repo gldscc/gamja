@@ -51,6 +51,12 @@ pub const REGISTRY_PUBLIC_ORIGIN: &str = "GAMJA_REGISTRY_PUBLIC_ORIGIN";
 pub const WEBDAV_BIND: &str = "GAMJA_WEBDAV_BIND";
 pub const TABLE_BIND: &str = "GAMJA_TABLE_BIND";
 pub const SQS_BIND: &str = "GAMJA_SQS_BIND";
+pub const ID_VAULT_BIND: &str = "GAMJA_ID_VAULT_BIND";
+pub const ID_VAULT_URL: &str = "GAMJA_ID_VAULT_URL";
+pub const KMS_ENDPOINT: &str = "GAMJA_KMS_ENDPOINT";
+pub const K8S_ENROLL_TOKEN_FILE: &str = "GAMJA_K8S_ENROLL_TOKEN_FILE";
+pub const VAULT_ADDR: &str = "GAMJA_VAULT_ADDR";
+pub const VAULT_TOKEN: &str = "GAMJA_VAULT_TOKEN";
 
 // Structured daemon logging
 pub const LOG_FORMAT: &str = "GAMJA_LOG_FORMAT";

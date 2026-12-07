@@ -29,12 +29,18 @@ pub enum LocalCommand {
     Context,
     Storage,
     Probe,
+    Vault,
 }
 
 #[cfg(test)]
 impl LocalCommand {
-    pub const ALL: &'static [Self] =
-        &[Self::Completions, Self::Context, Self::Storage, Self::Probe];
+    pub const ALL: &'static [Self] = &[
+        Self::Completions,
+        Self::Context,
+        Self::Storage,
+        Self::Probe,
+        Self::Vault,
+    ];
 }
 
 /// Remote control-plane, agent, console, and autopilot commands routed via `remote`.
@@ -526,6 +532,22 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         default_output: OutputFormat::Table,
         dispatch: CommandDispatch::Local(LocalCommand::Storage),
     },
+    CliCommandSpec {
+        name: "vault",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Manage gamja-id secrets, unseal, login, and env-injected runs",
+        usage_lines: &[
+            "vault init [--threshold <k>] [--shares <n>] [--addr <url>]",
+            "vault unseal <idx:b64_share> [--addr <url>]",
+            "vault login [--role <role> --jwt <token> | --username <u> --password <p>]",
+            "vault get <path> [--key <field>] [--addr <url>]",
+            "vault put <path> <k=v>... [--json <json>] [--addr <url>]",
+            "vault run --path <path> [--path <path>...] -- <cmd> [args...]",
+        ],
+        subcommands: &["init", "unseal", "login", "get", "put", "run"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Vault),
+    },
 ];
 
 const USAGE_HEADER: &str =
@@ -669,7 +691,8 @@ mod tests {
                 LocalCommand::Completions
                 | LocalCommand::Context
                 | LocalCommand::Storage
-                | LocalCommand::Probe => {}
+                | LocalCommand::Probe
+                | LocalCommand::Vault => {}
             }
         }
         for &cmd in RemoteCommand::ALL {

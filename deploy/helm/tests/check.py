@@ -76,6 +76,7 @@ def validate_all_msa_configs(bin_dir: Path, docs):
         "gw-webdav.toml": "gamja-gw-webdav",
         "gw-table.toml": "gamja-gw-table",
         "gw-sqs.toml": "gamja-gw-sqs",
+        "id-vault.toml": "gamja-id",
     }
     env = clean_gamja_env()
     with tempfile.TemporaryDirectory(prefix="gamja-msa-cfg-") as directory:

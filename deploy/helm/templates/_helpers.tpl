@@ -286,6 +286,8 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   {{- end -}}
 {{- end -}}
 {{- if eq (int .Values.autopilot.port) (int .Values.autopilot.metricsPort) }}{{ fail "autopilot.port and autopilot.metricsPort must differ" }}{{ end -}}
+{{- if eq (int .Values.idVault.port) (int .Values.idVault.metricsPort) }}{{ fail "idVault.port and idVault.metricsPort must differ" }}{{ end -}}
+{{- if ne (empty .Values.idVault.unsealKeySecret.name) (empty .Values.idVault.unsealKeySecret.key) }}{{ fail "idVault.unsealKeySecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.ingestTokenSecret.name) (empty .Values.autopilot.ingestTokenSecret.key) }}{{ fail "autopilot.ingestTokenSecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.operatorTokenSecret.name) (empty .Values.autopilot.operatorTokenSecret.key) }}{{ fail "autopilot.operatorTokenSecret requires both name and key when set" }}{{ end -}}
@@ -333,6 +335,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   (dict "name" "webdav" "pdb" .Values.webdav.podDisruptionBudget)
   (dict "name" "table" "pdb" .Values.table.podDisruptionBudget)
   (dict "name" "sqs" "pdb" .Values.sqs.podDisruptionBudget)
+  (dict "name" "idVault" "pdb" .Values.idVault.podDisruptionBudget)
 -}}
 {{- range $item := $pdbChecks -}}
   {{- if and $item.pdb (ne $item.pdb.minAvailable nil) (ne $item.pdb.maxUnavailable nil) -}}

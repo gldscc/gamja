@@ -133,6 +133,19 @@ impl BaseSpec {
             "SQS bind and metrics_bind cannot share a port",
         ],
     );
+
+    pub const ID_VAULT: Self = Self::standard(
+        "gamja-id",
+        env::ID_VAULT_BIND,
+        [
+            "invalid GAMJA_ID_VAULT_BIND",
+            "gamja-id config exceeds 128 KiB",
+            "gamja-id config must be UTF-8",
+            "invalid gamja-id TOML config",
+            "invalid gamja-id resource limits",
+            "id-vault bind and metrics_bind cannot share a port",
+        ],
+    );
 }
 
 /// Deserialization helper for gateways composing [`BaseConfig`] with a service-specific
