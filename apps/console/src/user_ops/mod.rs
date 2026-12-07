@@ -47,6 +47,7 @@ pub struct UserOpsService {
     pub(crate) ops: Arc<OpsProxyService>,
     pub(crate) bucket_storage: Arc<RemoteBucketStorage>,
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
+    pub(crate) user_registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
     pub(crate) user_state: Arc<dyn UserStateBackend>,
     pub(crate) branches: BranchCatalogService,
     pub(crate) block_volumes: BlockVolumeCatalog,
@@ -86,6 +87,7 @@ impl UserOpsService {
             ops,
             bucket_storage,
             file_share_storage,
+            user_registry: None,
             user_state,
             branches: BranchCatalogService::new(branch_client.clone()),
             block_volumes: BlockVolumeCatalog::new(branch_client),
@@ -123,6 +125,14 @@ impl UserOpsService {
     #[cfg(test)]
     pub(crate) fn with_user_state_backend(mut self, backend: Arc<dyn UserStateBackend>) -> Self {
         self.user_state = backend;
+        self
+    }
+
+    pub fn with_registry(
+        mut self,
+        registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
+    ) -> Self {
+        self.user_registry = registry;
         self
     }
 

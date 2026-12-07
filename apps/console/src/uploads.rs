@@ -2,7 +2,7 @@
 //! `PooledObjectClient("user")`, `PooledObjectClient("tenant:web-multipart-parts")`,
 //! `PlatformTableClient` (`_gamja.s3.*`), and `PooledCatalogClient`.
 
-use auth::user::uploads::{Body, Command, Uploads, Work};
+use crate::user_storage::uploads::{Body, Command, Uploads, Work};
 use contracts::{
     ObjectService,
     containers::{Container, Directory},

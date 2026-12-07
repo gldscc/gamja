@@ -21,6 +21,26 @@ const STS_SIGV4_CLOCK_SKEW_SECS: u64 = 300;
 /// Maximum allowed role-chaining depth (`chain_depth < 2`, yielding at most depth 2).
 pub const MAX_ROLE_CHAIN_DEPTH: u8 = 2;
 
+/// Detailed error returned by [`Authority::verify_sigv4_session_detailed`].
+#[derive(Debug)]
+pub enum SigV4SessionError {
+    SigV4(crate::sigv4::SigV4Error),
+    InvalidHeader(&'static str),
+    UnknownAccessKey,
+    Expired,
+    InvalidSecurityToken,
+    Backend(Error),
+}
+
+impl From<SigV4SessionError> for Error {
+    fn from(err: SigV4SessionError) -> Self {
+        match err {
+            SigV4SessionError::Backend(e) => e,
+            _ => Error::Unauthorized,
+        }
+    }
+}
+
 /// Input parameters for SigV4-authenticated `sts:AssumeRole`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AssumeRoleRequest<'a> {
@@ -75,6 +95,28 @@ impl Authority {
         let now_secs = crate::now()?;
         self.verify_sigv4_session_at(request, region, allowed_services, now_secs)
             .await
+    }
+
+    /// Verify a SigV4 request with explicit clock skew and timestamp, returning a typed
+    /// [`SigV4SessionError`] so stateless gateways can map exact AWS protocol errors without
+    /// duplicating credential/token/signature verification logic.
+    pub async fn verify_sigv4_session_detailed(
+        &self,
+        request: SigV4Request<'_>,
+        region: &str,
+        allowed_services: &[&str],
+        max_clock_skew_secs: u64,
+        now_secs: u64,
+    ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
+        let _permit = self.enter().map_err(SigV4SessionError::Backend)?;
+        self.verify_sigv4_session_detailed_inner(
+            request,
+            region,
+            allowed_services,
+            max_clock_skew_secs,
+            now_secs,
+        )
+        .await
     }
 
     /// Assume a target IAM role using an already-authenticated [`SigningSession`]
@@ -293,6 +335,46 @@ impl Authority {
         })
     }
 
+    async fn verify_sigv4_session_detailed_inner(
+        &self,
+        request: SigV4Request<'_>,
+        region: &str,
+        allowed_services: &[&str],
+        max_clock_skew_secs: u64,
+        now_secs: u64,
+    ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
+        let verifier = SigV4Verifier::new(region, allowed_services, max_clock_skew_secs);
+        let validated = verifier
+            .parse_and_validate_at(request, now_secs)
+            .map_err(SigV4SessionError::SigV4)?;
+        let supplied_token = single_optional_header_detailed(
+            request.headers,
+            contracts::headers::amz::SECURITY_TOKEN,
+        )?;
+        let access_key = validated.access_key().to_owned();
+        let session = self
+            .signing_session_inner(&access_key)
+            .await
+            .map_err(SigV4SessionError::Backend)?
+            .ok_or(SigV4SessionError::UnknownAccessKey)?;
+        if session
+            .credential
+            .expires_at
+            .is_some_and(|exp| exp <= now_secs)
+        {
+            return Err(SigV4SessionError::Expired);
+        }
+        match (session.credential.session_token.as_deref(), supplied_token) {
+            (Some(expected), Some(actual)) if ct_eq(expected.as_bytes(), actual.as_bytes()) => {}
+            (None, None) => {}
+            _ => return Err(SigV4SessionError::InvalidSecurityToken),
+        }
+        validated
+            .verify_signature(session.credential.secret_key.expose_secret())
+            .map_err(SigV4SessionError::SigV4)?;
+        Ok((access_key, session))
+    }
+
     async fn verify_sigv4_session_at(
         &self,
         request: SigV4Request<'_>,
@@ -300,29 +382,15 @@ impl Authority {
         allowed_services: &[&str],
         now_secs: u64,
     ) -> Result<(String, SigningSession)> {
-        let verifier = SigV4Verifier::new(region, allowed_services, STS_SIGV4_CLOCK_SKEW_SECS);
-        let validated = verifier.parse_and_validate_at(request, now_secs)?;
-        let supplied_token =
-            single_optional_header(request.headers, contracts::headers::amz::SECURITY_TOKEN)?;
-        let access_key = validated.access_key().to_owned();
-        let session = self
-            .signing_session_inner(&access_key)
-            .await?
-            .ok_or(Error::Unauthorized)?;
-        if session
-            .credential
-            .expires_at
-            .is_some_and(|exp| exp <= now_secs)
-        {
-            return Err(Error::Unauthorized);
-        }
-        match (session.credential.session_token.as_deref(), supplied_token) {
-            (Some(expected), Some(actual)) if ct_eq(expected.as_bytes(), actual.as_bytes()) => {}
-            (None, None) => {}
-            _ => return Err(Error::Unauthorized),
-        }
-        validated.verify_signature(session.credential.secret_key.expose_secret())?;
-        Ok((access_key, session))
+        self.verify_sigv4_session_detailed_inner(
+            request,
+            region,
+            allowed_services,
+            STS_SIGV4_CLOCK_SKEW_SECS,
+            now_secs,
+        )
+        .await
+        .map_err(Error::from)
     }
 
     async fn authenticate_sts_caller_at(
@@ -384,18 +452,21 @@ pub(super) fn build_caller_identity_arn(
     format!("arn:aws:iam::{account}:user/{user_id}")
 }
 
-fn single_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
+fn single_optional_header_detailed<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> std::result::Result<Option<&'a str>, SigV4SessionError> {
     let mut values = headers.get_all(name).iter();
     let Some(first) = values.next() else {
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err(Error::InvalidArgument("duplicate request header".into()));
+        return Err(SigV4SessionError::InvalidHeader("duplicate request header"));
     }
     first
         .to_str()
         .map(Some)
-        .map_err(|_| Error::InvalidArgument("non-ASCII request header".into()))
+        .map_err(|_| SigV4SessionError::InvalidHeader("non-ASCII request header"))
 }
 
 #[cfg(test)]

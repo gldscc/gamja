@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use auth::PlatformTableClient;
+use auth::http::console::ConsoleUi;
 use contracts::table::{
     AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, ConditionExpr, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
@@ -298,40 +299,36 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     config.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
         "isolated-dashboard-test-password".into(),
     ));
-    config.ports.console = Some(ui);
     let authority = auth::Authority::new(mem_tables(), config).await?;
-    let server = authority.serve(address).await?;
-    use transport::http_client::{HttpClient, HttpRequest, Method};
+    let server = authority.clone().serve(address).await?;
+    use transport::http_client::{HttpClient, HttpRequest};
     let client = HttpClient::new(Default::default()).unwrap();
-    let shell = client
-        .send(HttpRequest::get(format!("{origin}/console/")))
-        .await
-        .unwrap();
-    assert!(shell.status.is_success());
-    assert!(
-        shell.headers["content-security-policy"]
-            .to_str()
-            .unwrap()
-            .contains("script-src 'self'")
-    );
-    let shell_body = shell.text().unwrap();
+
+    // ConsoleUi assets are served from the embedded bundle.
+    let shell = ui.asset("/console/").expect("console shell asset");
+    assert!(shell.content_type.starts_with("text/html"));
+    let shell_body = std::str::from_utf8(shell.bytes).unwrap();
     assert!(shell_body.contains("/console/assets/console.js"));
     assert!(shell_body.contains("/console/assets/console.css"));
     assert!(shell_body.contains("<div id=\"root\"></div>"));
-    let unauth = client
-        .send(HttpRequest::get(format!("{origin}/console/api/snapshot")))
-        .await
-        .unwrap();
-    assert_eq!(unauth.status, 401);
-    let forgery = client
-        .send(
-            HttpRequest::get(format!("{origin}/console/api/snapshot"))
-                .header("Cookie", "gamja_session=forged")
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(forgery.status, 401);
+    assert!(ui.asset("/console/assets/unknown.js").is_none());
+    let not_found_asset = ui.asset("/console/404").expect("console 404 asset");
+    assert!(not_found_asset.content_type.starts_with("text/html"));
+    let not_found_body = std::str::from_utf8(not_found_asset.bytes).unwrap();
+    assert!(not_found_body.contains("Page not found"));
+    assert!(not_found_body.contains("/console/#/overview"));
+    let script = ui
+        .asset("/console/assets/console.js")
+        .expect("console.js asset");
+    assert!(script.content_type.starts_with("text/javascript"));
+    let styles = ui
+        .asset("/console/assets/console.css")
+        .expect("console.css asset");
+    assert!(styles.content_type.starts_with("text/css"));
+
+    // Authority rejects unauthenticated/forged sessions and issues real HttpOnly session + CSRF.
+    assert!(authority.console_session("").await.is_err());
+    assert!(authority.console_session("forged").await.is_err());
     let login = client
         .send(
             HttpRequest::post(format!("{origin}/auth/local/login"))
@@ -347,36 +344,16 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     assert!(raw.contains("HttpOnly"));
     let cookie = raw.split(';').next().unwrap().to_owned();
     let session: serde_json::Value = login.json().unwrap();
-    let preview = |token: &str| {
-        HttpRequest::post(format!("{origin}/console/api/placement/preview"))
-            .header("Origin", &origin)
-            .unwrap()
-            .header("Cookie", &cookie)
-            .unwrap()
-            .header("X-CSRF-Token", token)
-            .unwrap()
-            .body("{\"revision\":1}")
-    };
-    assert_eq!(client.send(preview("forged")).await.unwrap().status, 401);
-    let planned = client
-        .send(preview(session["csrf_token"].as_str().unwrap()))
-        .await
-        .unwrap();
-    assert_eq!(planned.status, 200);
-    assert_eq!(planned.headers["cache-control"], "no-store");
-    assert_eq!(planned.json::<serde_json::Value>().unwrap()["revision"], 1);
+    let cookie_val = session["cookie"].as_str().unwrap();
+    assert!(authority.console_session(cookie_val).await.is_ok());
+
+    // Dashboard preview_placement and cached snapshot reads never rescan storage.
+    let planned_bytes = ui.preview_placement(b"{\"revision\":1}".to_vec()).await?;
+    let planned: serde_json::Value = serde_json::from_slice(&planned_bytes).unwrap();
+    assert_eq!(planned["revision"], 1);
     for _ in 0..3 {
-        let response = client
-            .send(
-                HttpRequest::get(format!("{origin}/console/api/snapshot"))
-                    .header("Cookie", &cookie)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(response.status.is_success());
-        assert_eq!(response.headers["cache-control"], "no-store");
-        let value: Snapshot = response.json().unwrap();
+        let bytes = ui.snapshot().await?;
+        let value: Snapshot = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value.devices.len(), 3);
         assert_eq!(value.source, "preview");
     }
@@ -385,91 +362,8 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
         1,
         "page reads must not rescan storage"
     );
-    let missing = client
-        .send(HttpRequest::get(format!(
-            "{origin}/console/assets/unknown.js"
-        )))
-        .await
-        .unwrap();
-    assert_eq!(missing.status, 404);
-    for method in [Method::GET, Method::HEAD] {
-        let missing_page = client
-            .send(HttpRequest::new(
-                method.clone(),
-                format!("{origin}/console/missing"),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(missing_page.status, 404);
-        assert!(
-            missing_page.headers["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/html")
-        );
-        assert!(missing_page.headers.contains_key("content-security-policy"));
-        let body = missing_page.text().unwrap();
-        if method == Method::GET {
-            assert!(body.contains("Page not found"));
-            assert!(body.contains("/console/#/overview"));
-        } else {
-            assert!(body.is_empty());
-        }
-    }
-    let missing_api = client
-        .send(HttpRequest::get(format!("{origin}/console/api/unknown")))
-        .await
-        .unwrap();
-    assert_eq!(missing_api.status, 404);
-    assert!(!missing_api.text().unwrap().contains("<!doctype html>"));
-    let script = client
-        .send(HttpRequest::get(format!(
-            "{origin}/console/assets/console.js"
-        )))
-        .await
-        .unwrap();
-    assert!(script.status.is_success());
-    assert!(
-        script.headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/javascript")
-    );
-    let styles = client
-        .send(HttpRequest::get(format!(
-            "{origin}/console/assets/console.css"
-        )))
-        .await
-        .unwrap();
-    assert!(styles.status.is_success());
-    assert!(
-        styles.headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/css")
-    );
-    for method in [Method::GET, Method::HEAD] {
-        let not_found_asset = client
-            .send(HttpRequest::new(
-                method.clone(),
-                format!("{origin}/console/404"),
-            ))
-            .await
-            .unwrap();
-        assert!(not_found_asset.status.is_success() || not_found_asset.status == 404);
-        assert!(
-            not_found_asset.headers["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/html")
-        );
-        let body = not_found_asset.text().unwrap();
-        if method == Method::GET {
-            assert!(body.contains("Page not found"));
-        } else {
-            assert!(body.is_empty());
-        }
-    }
+
+    // Logout requires CSRF and invalidates the session.
     let no_csrf = client
         .send(
             HttpRequest::post(format!("{origin}/auth/logout"))
@@ -494,18 +388,7 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
         .await
         .unwrap();
     assert_eq!(logout.status, 204);
-    assert_eq!(
-        client
-            .send(
-                HttpRequest::get(format!("{origin}/console/api/snapshot"))
-                    .header("Cookie", &cookie)
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
-            .status,
-        401
-    );
+    assert!(authority.console_session(cookie_val).await.is_err());
     server.shutdown().await?;
     Ok(())
 }
@@ -535,10 +418,6 @@ async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> 
         assets_dir.display()
     );
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = port.local_addr()?;
-    drop(port);
-    let origin = format!("http://{address}");
     let ui = Dashboard::new(
         Arc::new(Fixture(Arc::new(AtomicUsize::new(0)))),
         Settings {
@@ -547,56 +426,24 @@ async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> 
         },
     )
     .await?;
-    let mut config = auth::Config::new(&origin)?;
-    config.network.allow_insecure_loopback = true;
-    config.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
-        "isolated-dashboard-test-password".into(),
-    ));
-    config.ports.console = Some(ui);
-    let authority = auth::Authority::new(mem_tables(), config).await?;
-    let server = authority.serve(address).await?;
-    use transport::http_client::{HttpClient, HttpRequest};
-    let client = HttpClient::new(Default::default()).unwrap();
 
-    let entry = client
-        .send(HttpRequest::get(format!(
-            "{origin}/console/assets/console.js"
-        )))
-        .await
-        .unwrap();
-    assert_eq!(entry.status, 200);
-    assert!(
-        entry.headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/javascript")
-    );
+    let entry = ui
+        .asset("/console/assets/console.js")
+        .expect("console.js asset");
+    assert!(entry.content_type.starts_with("text/javascript"));
 
     for (name, expected_bytes) in &split_chunks {
-        let resp = client
-            .send(HttpRequest::get(format!("{origin}/console/assets/{name}")))
-            .await
-            .unwrap();
-        assert_eq!(resp.status, 200, "chunk {name} should return 200 OK");
+        let asset = ui
+            .asset(&format!("/console/assets/{name}"))
+            .unwrap_or_else(|| panic!("chunk {name} should be present"));
         assert!(
-            resp.headers["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/javascript"),
+            asset.content_type.starts_with("text/javascript"),
             "chunk {name} should have text/javascript content-type"
         );
-        assert_eq!(resp.body.as_ref(), expected_bytes.as_slice());
+        assert_eq!(asset.bytes, expected_bytes.as_slice());
     }
 
-    let unknown = client
-        .send(HttpRequest::get(format!(
-            "{origin}/console/assets/unknown.js"
-        )))
-        .await
-        .unwrap();
-    assert_eq!(unknown.status, 404);
-
-    server.shutdown().await?;
+    assert!(ui.asset("/console/assets/unknown.js").is_none());
     Ok(())
 }
 

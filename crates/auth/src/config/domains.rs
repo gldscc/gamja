@@ -1,8 +1,7 @@
 //! Cohesive domain sub-configurations and validation helpers for [`super::Config`].
 
 use crate::{
-    ExternalAuthState, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz, http, oidc,
-    user, webdav,
+    ExternalAuthState, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz, oidc, webdav,
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
@@ -19,6 +18,8 @@ pub struct AuthNetworkConfig {
     pub trusted_proxy_ips: Vec<IpAddr>,
     /// Explicit proxy networks for dynamic ingress Pod addresses; pair with network policy.
     pub trusted_proxy_cidrs: Vec<ipnet::IpNet>,
+    /// When `true`, browser `Accept: text/html` OIDC/SAML callbacks redirect to `/console/`.
+    pub console_redirect_enabled: bool,
 }
 
 impl AuthNetworkConfig {
@@ -31,6 +32,7 @@ impl AuthNetworkConfig {
             allow_insecure_loopback: false,
             trusted_proxy_ips: Vec::new(),
             trusted_proxy_cidrs: Vec::new(),
+            console_redirect_enabled: false,
         })
     }
 
@@ -180,19 +182,10 @@ impl AuthIdentityProviders {
     }
 }
 
-/// Optional storage, console UI, WebDAV, container, and memory-reservation ports wired into [`crate::Authority`].
+/// Optional WebDAV, memory-reservation, and denial-telemetry ports wired into [`crate::Authority`].
 #[derive(Default)]
 pub struct AuthBackendPorts {
-    pub user_registry: Option<Arc<dyn user::registry::Registry>>,
-    pub user_objects: Option<Arc<dyn user::storage::Storage>>,
-    pub user_files: Option<Arc<dyn user::storage::Storage>>,
-    pub user_catalog: Option<Arc<dyn user::Catalog>>,
-    pub user_usage: Option<Arc<dyn contracts::usage::StorageUsageProvider>>,
-    /// Optional static console and read-only telemetry, served by the same authenticated listener.
-    pub console: Option<Arc<dyn http::console::ConsoleUi>>,
-    pub uploads: Option<Arc<dyn user::uploads::Uploads>>,
     pub webdav: Option<Arc<dyn webdav::Service>>,
-    pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     pub authz_denial_sink: Option<authz::DenialEventSink>,
 }

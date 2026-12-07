@@ -1,13 +1,13 @@
 //! Permission-filtered storage usage collection over rollup-backed telemetry providers.
 
 use super::scan::{scan_bucket_filtered, scan_share_filtered};
-use crate::{
+use crate::user_storage::{
+    Catalog as UserCatalog,
+    registry::{Grants, Registry as UserRegistry},
+};
+use auth::{
     identity::Identity,
-    user::{
-        Access, Catalog as UserCatalog,
-        registry::{Grants, Registry as UserRegistry},
-        storage::Storage as UserStorage,
-    },
+    user::{Access, storage::Storage as UserStorage},
 };
 use contracts::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageProvider,
@@ -257,9 +257,15 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             vec!["should-not-be-scanned".into()]
         }
-        fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<crate::user::Page> {
+        fn list(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<crate::user_storage::Page> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(crate::user::Page {
+            Ok(crate::user_storage::Page {
                 objects: Vec::new(),
                 next_cursor: None,
             })
@@ -293,14 +299,15 @@ mod tests {
     }
 
     fn admin_access() -> Access {
-        let authz_store = std::sync::Arc::new(
-            crate::authz::AuthzStore::new(crate::test_support::mem_tables(), Default::default())
-                .unwrap(),
-        );
-        let authorizer = std::sync::Arc::new(crate::authz::Authorizer::new(
+        let tables = contracts::table::PlatformTableClient::from_unified(std::sync::Arc::new(
+            contracts::test_support::MemTable::new(),
+        ));
+        let authz_store =
+            std::sync::Arc::new(auth::authz::AuthzStore::new(tables, Default::default()).unwrap());
+        let authorizer = std::sync::Arc::new(auth::authz::Authorizer::new(
             authz_store,
             std::sync::Arc::new(contracts::QuarantineSet::new()),
-            std::sync::Arc::new(crate::authz::DenialEmitter::new(
+            std::sync::Arc::new(auth::authz::DenialEmitter::new(
                 std::time::Duration::from_secs(60),
                 None,
             )),

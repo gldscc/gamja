@@ -153,9 +153,6 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let effective = enrich_identity_with_scim(identity, scim.as_ref());
-        if role_arn == "oidc:registry" {
-            return self.registry_access_context(effective);
-        }
         self.role_access_context(role_arn, effective).await
     }
 
@@ -171,33 +168,6 @@ impl Authority {
                 .is_some_and(|s| s.core.entity_id == identity.issuer),
             IdentityProvider::Scim | IdentityProvider::Local => false,
         })
-    }
-
-    fn registry_access_context(
-        &self,
-        effective: Identity,
-    ) -> Result<(crate::user::Access, Option<Identity>)> {
-        let port = self
-            .config
-            .ports
-            .user_registry
-            .as_ref()
-            .ok_or(Error::Unauthorized)?;
-        let grants = port.grants(&effective, None);
-        if !grants.any_access {
-            return Err(Error::Unauthorized);
-        }
-        let access = crate::user::Access {
-            is_admin: false,
-            principal: effective.subject.clone(),
-            upload_owner: effective.principal("web-upload"),
-            role: Some("Registry".into()),
-            authz_principal: None,
-            authorizer: Arc::clone(&self.authorizer),
-            registry_only: true,
-            revision: Some(port.policy_revision().into()),
-        };
-        Ok((access, Some(effective)))
     }
 
     async fn role_access_context(
@@ -388,80 +358,7 @@ mod tests {
     use crate::{
         authz::{ActorAuthority, UpsertRoleInput},
         test_support::{loopback_cfg, mem_tables},
-        user::registry::{Grants, Registry as UserRegistry},
     };
-    use contracts::registry::{Image, Manifest, Page, Registry};
-
-    struct StubRegistry {
-        any_access: bool,
-    }
-
-    impl Registry for StubRegistry {
-        fn repositories(&self, _: &str, _: Option<&str>, _: usize) -> Result<Page<String>> {
-            Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            })
-        }
-        fn images(&self, _: &str, _: bool, _: Option<&str>, _: usize) -> Result<Page<Image>> {
-            Ok(Page {
-                items: Vec::new(),
-                next_cursor: None,
-            })
-        }
-        fn manifest(&self, _: &str, _: &str) -> Result<Manifest> {
-            Err(Error::NotFound)
-        }
-        fn create_repository(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl UserRegistry for StubRegistry {
-        fn endpoint(&self) -> &str {
-            "https://registry.example.test"
-        }
-        fn policy_revision(&self) -> &str {
-            "rev-1"
-        }
-        fn grants(&self, _: &Identity, _: Option<&str>) -> Grants {
-            Grants {
-                any_access: self.any_access,
-                ..Default::default()
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn registry_access_context_denies_storage_actions() {
-        let store = mem_tables();
-        let mut cfg = loopback_cfg();
-        cfg.ports.user_registry = Some(Arc::new(StubRegistry { any_access: true }));
-        let auth = Authority::new(store, cfg).await.unwrap();
-
-        let id = Identity {
-            provider: IdentityProvider::Oidc,
-            issuer: "https://idp.example".into(),
-            subject: "alice".into(),
-            ..Default::default()
-        };
-        let (access, _) = auth.registry_access_context(id).unwrap();
-        assert!(!access.is_admin);
-        assert_eq!(access.role.as_deref(), Some("Registry"));
-        assert_eq!(access.revision.as_deref(), Some("rev-1"));
-
-        for (action, resource) in [
-            ("s3:GetObject", "arn:aws:s3:::bucket/key"),
-            ("s3:PutObject", "arn:aws:s3:::bucket/key"),
-            ("s3:ListBucket", "arn:aws:s3:::bucket"),
-            ("dynamodb:GetItem", "arn:aws:dynamodb:us-east-1:0:table/t"),
-        ] {
-            assert!(!access.allows(action, resource));
-        }
-    }
 
     #[tokio::test]
     async fn role_access_context_enforces_authz_role_policies() {

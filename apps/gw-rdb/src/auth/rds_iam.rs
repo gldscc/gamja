@@ -5,7 +5,6 @@
 //! `auth::authz::Authorizer` (`Action = "rds-db:connect"`,
 //! `Resource = "arn:aws:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>"`).
 
-use super::scram::hmac_sha256;
 use auth::{
     authz::{Authorizer, AuthzRequest},
     sigv4::{SIGV4_ALGORITHM, UNSIGNED_PAYLOAD, derive_signing_key, hex_decode_32, sha256_hex},
@@ -17,7 +16,7 @@ use contracts::{
 };
 use gateway_kit::security::SecuritySyncTracker;
 use model::{
-    crypto::{ct_eq, ct_eq_32},
+    crypto::{ct_eq, ct_eq_32, hmac_sha256},
     encoding::uri_encode,
     time::{now_ms, now_secs, parse_amz_date_utc},
 };

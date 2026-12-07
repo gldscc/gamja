@@ -1,13 +1,8 @@
 use super::{SigV4Error, SigV4ErrorKind};
-use sha2::{Digest, Sha256};
-
-pub(super) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    crate::hmac_sha256_parts(key, &[msg])
-}
 
 /// Compute lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    model::hex::encode(&Sha256::digest(bytes))
+    model::hex::encode(&model::crypto::sha256(bytes))
 }
 
 /// Decode a 64-character hex string into `[u8; 32]`.

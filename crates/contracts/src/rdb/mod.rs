@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod error;
 pub mod ports;
+pub mod scram;
 pub mod types;
 pub mod vector_text;
 
@@ -13,6 +14,10 @@ pub use codec::{
 };
 pub use error::{RdbError, RdbErrorCode, RdbResult};
 pub use ports::{RdbFuture, RdbPort};
+pub use scram::{
+    SCRAM_ITERATIONS, ScramServerFirst, ScramVerifier, hash_scram_sha256,
+    hash_scram_sha256_with_salt,
+};
 pub use types::{
     RdbBatchExecuteResp, RdbBeginTxResp, RdbBranchSpec, RdbColumnMeta, RdbColumnType,
     RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest,

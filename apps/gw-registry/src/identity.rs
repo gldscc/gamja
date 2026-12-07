@@ -43,8 +43,12 @@ impl IdentityAuthorizer {
         })
     }
 
-    fn transport(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
-        self.proxy.verify_host_and_transport(
+    fn transport(
+        &self,
+        peer: IpAddr,
+        headers: &HeaderMap,
+    ) -> Result<auth::http::front_door::FrontDoorTransport> {
+        self.proxy.verify_host_and_resolve_transport(
             peer,
             &self.host,
             self.default_port,
@@ -78,7 +82,7 @@ impl Authorizer for IdentityAuthorizer {
         repository: Option<&str>,
         action: Action,
     ) -> Result<Option<String>> {
-        let secure_proxy = self.transport(peer, headers)?;
+        let transport = self.transport(peer, headers)?;
         if self.sync_tracker.is_stale_configured(now_ms()) {
             return Ok(None);
         }
@@ -88,8 +92,8 @@ impl Authorizer for IdentityAuthorizer {
         };
         let (iam_action, resource) = iam_action_and_resource(action, repository);
         let mut req = auth::authz::AuthzRequest::new(iam_action, &resource);
-        req.source_ip = Some(self.proxy.client_ip(peer, headers));
-        req.secure_transport = Some(secure_proxy);
+        req.source_ip = transport.source_ip;
+        req.secure_transport = transport.secure_transport;
         let decision = self
             .roles
             .authority()

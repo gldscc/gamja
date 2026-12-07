@@ -9,7 +9,7 @@ use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use model::{Error, ErrorKind, Result};
 use serde_json::{Value, json};
@@ -196,7 +196,6 @@ async fn require_admin_or_sigv4(
     {
         return Ok(());
     }
-    let _ = remote_ip;
     let sig_req = SigV4Request {
         method: method.as_str(),
         path,
@@ -206,7 +205,7 @@ async fn require_admin_or_sigv4(
     };
     let caller = svc
         .iam
-        .verify_sigv4(sig_req, &["iam", "sts", "kms", "secretsmanager"])
+        .verify_sigv4_with_peer(sig_req, &["iam", "sts", "kms", "secretsmanager"], remote_ip)
         .await?;
     if caller.principal.namespace() == "root" {
         Ok(())
@@ -360,19 +359,8 @@ pub(crate) fn status_for_error(err: &Error) -> StatusCode {
     }
 }
 
-async fn collect_limited(mut body: Incoming, max_bytes: usize) -> Result<Bytes> {
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame =
-            frame.map_err(|e| Error::InvalidArgument(format!("HTTP body read: {e}").into()))?;
-        if let Ok(chunk) = frame.into_data() {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(Error::InvalidArgument(
-                    "HTTP body exceeds size limit".into(),
-                ));
-            }
-            out.extend_from_slice(&chunk);
-        }
-    }
-    Ok(Bytes::from(out))
+async fn collect_limited(body: Incoming, max_bytes: usize) -> Result<Bytes> {
+    transport::read_bounded_body(body, max_bytes)
+        .await
+        .map_err(|_| Error::InvalidArgument("HTTP body exceeds size limit".into()))
 }

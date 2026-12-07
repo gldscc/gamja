@@ -116,20 +116,53 @@ impl UserOpsService {
             "registry push denied",
         )
         .await?;
-        let created = self
-            .authority
-            .create_user_registry_repository(&auth.cookie, &auth.csrf_token, &req.repository)
-            .await
-            .map_err(|err| match err {
-                Error::Unauthorized => {
-                    crate::shared::error_mapper::UserApiError::Forbidden("registry push denied")
+        let Some(port) = self.user_registry.clone() else {
+            return Ok(serde_json::json!({
+                "configured": false,
+                "items": [],
+                "next_cursor": null
+            }));
+        };
+        let map_unauth = |err: Error| match err {
+            Error::Unauthorized => {
+                crate::shared::error_mapper::UserApiError::Forbidden("registry push denied")
+            }
+            other => crate::shared::error_mapper::UserApiError::Core(other),
+        };
+        if !auth.cookie.is_empty() {
+            let policy = self
+                .authority
+                .resolve_session_access(&auth.cookie, Some(&auth.csrf_token))
+                .await
+                .map_err(map_unauth)?;
+            self.authority
+                .check_principal_write_allowed(&policy.principal, Some(&policy.upload_owner))?;
+            if let Some(identity) = self
+                .authority
+                .resolve_session_identity(&auth.cookie)
+                .await
+                .map_err(map_unauth)?
+            {
+                let grants = port.grants(&identity, Some(&req.repository));
+                if !grants.push {
+                    return Err(crate::shared::error_mapper::UserApiError::Forbidden(
+                        "registry push denied",
+                    ));
                 }
-                other => crate::shared::error_mapper::UserApiError::Core(other),
-            })?;
-        Ok(if created {
-            serde_json::json!({ "ok": true })
+            }
         } else {
-            serde_json::json!({ "configured": false, "items": [], "next_cursor": null })
+            self.authority
+                .check_principal_write_allowed("sts-caller", None)?;
+        }
+        let permit = self.authority.try_acquire_catalog_slot()?;
+        let repo = req.repository;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            port.create_repository(&repo)
         })
+        .await
+        .map_err(|_| Error::ResourceExhausted("registry metadata worker failed".into()))?
+        .map_err(map_unauth)?;
+        Ok(serde_json::json!({ "ok": true }))
     }
 }

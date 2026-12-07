@@ -1,35 +1,33 @@
-//! Bounded HTTP/1 management and STS endpoint. TLS terminates at an explicit trusted proxy.
-pub mod console;
-mod containers;
+//! Bounded HTTP/1 management, OIDC/SAML/SCIM, static-key, STS, and WebDAV endpoint.
+//! TLS terminates at an explicit trusted proxy.
+//!
+//! All `/console/*` and `/console/api/*` Console UI & user-storage handlers live in `apps/console`
+//! so stateless gateways (`gw-s3`, `gw-table`, `gw-sqs`, `gw-rdb`, `gw-registry`, `gw-webdav`,
+//! `id-vault`) never compile or link Console UI/storage routing code.
+
 mod denial;
 pub mod front_door;
 #[cfg(test)]
 mod proxy_tests;
-mod registry;
 pub mod role_session;
 mod routes;
-mod storage;
-mod usage;
-mod user;
 mod webdav;
-pub(crate) mod wire;
+pub mod wire;
 
+pub use contracts::console;
 pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
 pub use wire::text_plain_response;
 pub(crate) use wire::{form, iso8601};
 
-/// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
-pub type HttpReply = storage::transfer::Reply;
-
 use crate::Authority;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
-use serde::Deserialize;
 use std::{
     convert::Infallible,
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -39,9 +37,15 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
-use wire::{
-    body, body_json, catalog_json, field, json, json_no_store_response, request_cookie, text,
-};
+use wire::{body, json, request_cookie, text};
+
+/// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
+pub type HttpReply = Response<UnsyncBoxBody<Bytes, io::Error>>;
+
+/// Convert a buffered `Response<Full<Bytes>>` into a boxed [`HttpReply`].
+pub fn boxed_reply(response: Response<Full<Bytes>>) -> HttpReply {
+    response.map(|b| b.map_err(|never| match never {}).boxed_unsync())
+}
 
 pub struct RunningServer {
     address: SocketAddr,
@@ -128,11 +132,7 @@ impl Authority {
         })
     }
     fn request_timeout(path: &str) -> Duration {
-        if path.ends_with("/upload")
-            || path.ends_with("/command")
-            || path.starts_with("/console/api/user/uploads/")
-            || path.starts_with("/dav")
-        {
+        if path.starts_with("/dav") {
             Duration::from_secs(600)
         } else {
             Duration::from_secs(10)
@@ -140,16 +140,15 @@ impl Authority {
     }
 
     /// Dispatch a single HTTP/1.1 request in-process with identical transport, admission,
-    /// per-route deadline, CSRF, Origin, RBAC, and security-header semantics as [`Self::serve`].
+    /// per-route deadline, CSRF, Origin, IAM, and security-header semantics as [`Self::serve`].
     pub async fn handle_http_request(&self, request: Request<Incoming>, peer: IpAddr) -> HttpReply {
         let timeout = Self::request_timeout(request.uri().path());
         tokio::time::timeout(timeout, self.handle(request, peer))
             .await
-            .unwrap_or_else(|_| storage::transfer::boxed(text(503, "request deadline exceeded")))
+            .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
     }
 
-    /// Dispatch a buffered in-process HTTP request (e.g. console command delegation) directly
-    /// through [`Authority`] without a loopback TCP listener or socket hop.
+    /// Dispatch a buffered in-process HTTP request directly through [`Authority`].
     pub async fn handle_buffered_http_request(
         &self,
         request: Request<Full<Bytes>>,
@@ -165,16 +164,9 @@ impl Authority {
         if request.uri().path() == "/dav" || request.uri().path().starts_with("/dav/") {
             return self.dav_response(request, peer).await;
         }
-        if matches!(request.method(), &http::Method::GET | &http::Method::HEAD)
-            && matches!(
-                request.uri().path(),
-                "/console/api/user/files/download" | "/console/api/user/objects/download"
-            )
-        {
-            return self.handle_file_download(request, peer).await;
-        }
-        storage::transfer::boxed(self.handle_buffered(request, peer).await)
+        boxed_reply(self.handle_buffered(request, peer).await)
     }
+
     async fn handle_buffered<B>(&self, request: Request<B>, peer: IpAddr) -> Response<Full<Bytes>>
     where
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
@@ -197,6 +189,7 @@ impl Authority {
             }
         }
     }
+
     async fn route<B>(&self, request: Request<B>, peer: IpAddr) -> Result<Response<Full<Bytes>>>
     where
         B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
@@ -214,84 +207,35 @@ impl Authority {
             .unwrap_or("")
             .to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
-        let console_navigation = self.config.ports.console.is_some()
+        let console_navigation = self.config.network.console_redirect_enabled
             && front_door::single_header(request.headers(), "accept")
                 .is_some_and(|v| v.contains("text/html"));
         validate_http_route_request(&method, &path, &query, &request, &self.config)?;
 
-        match (method.clone(), path.as_str()) {
-            (http::Method::POST, "/auth/dav/credentials") => {
-                self.dav_credentials_response(request, &cookie, &csrf).await
-            }
-            (http::Method::POST, "/console/api/placement/preview") => {
-                self.console_placement_preview_response(request, &cookie, &csrf)
-                    .await
-            }
-            (http::Method::POST, "/console/api/operations") => {
-                self.console_operations_response(request, &cookie, &csrf)
-                    .await
-            }
-            (http::Method::POST, "/console/api/admin/ops/preview" | "/console/api/admin/ops") => {
-                self.console_admin_ops_response(request, &cookie, &csrf, &path)
-                    .await
-            }
-            (http::Method::POST, "/console/api/user/containers") => {
-                self.containers_response(request, &cookie, &csrf).await
-            }
-            (_, p) if p.starts_with("/console/api/user/registry/") => {
-                if method != http::Method::POST {
-                    return Err(Error::NotFound);
-                }
-                self.registry_response(request, &cookie, &csrf).await
-            }
-            (
-                http::Method::POST,
-                "/console/api/user/uploads/command" | "/console/api/user/uploads/part",
-            ) => self.upload_response(request, &cookie, &csrf).await,
-            (_, p)
-                if p.starts_with("/console/api/user/files/")
-                    || p.starts_with("/console/api/user/objects/") =>
-            {
-                self.file_response(request, &cookie, &csrf, &path).await
-            }
-            (http::Method::GET, "/console/api/user/usage") => self.user_usage(&cookie).await,
-            (http::Method::GET | http::Method::POST, "/console/api/user/catalog") => {
-                self.user_catalog(request, &cookie, &csrf, &query).await
-            }
-            _ => {
-                if let Some(response) = self
-                    .console_response(&method, &path, &query, &cookie)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                if path == "/auth/v1/static-keys" || path.starts_with("/auth/v1/static-keys/") {
-                    return self
-                        .handle_static_key_route(&method, &path, &cookie, &csrf, request)
-                        .await;
-                }
-                let client_peer = front_door::TrustedProxy::from_slices(
-                    &self.config.network.trusted_proxy_ips,
-                    &self.config.network.trusted_proxy_cidrs,
-                )
-                .client_ip(peer, request.headers());
-                self.handle_auth_route(
-                    request,
-                    routes::AuthRouteContext {
-                        peer: client_peer,
-                        method: &method,
-                        path: &path,
-                        query: &query,
-                        cookie: &cookie,
-                        pending: &pending,
-                        saml_pending: &saml_pending,
-                        csrf: &csrf,
-                        console_navigation,
-                    },
-                )
-                .await
-            }
+        if method == http::Method::POST && path == "/auth/dav/credentials" {
+            return self.dav_credentials_response(request, &cookie, &csrf).await;
         }
+        if path == "/auth/v1/static-keys" || path.starts_with("/auth/v1/static-keys/") {
+            return self
+                .handle_static_key_route(&method, &path, &cookie, &csrf, request)
+                .await;
+        }
+        let client_peer = self.trusted_proxy().client_ip(peer, request.headers());
+        self.handle_auth_route(
+            request,
+            routes::AuthRouteContext {
+                peer: client_peer,
+                method: &method,
+                path: &path,
+                query: &query,
+                cookie: &cookie,
+                pending: &pending,
+                saml_pending: &saml_pending,
+                csrf: &csrf,
+                console_navigation,
+            },
+        )
+        .await
     }
 
     async fn handle_scim_http<B>(
@@ -318,112 +262,6 @@ impl Authority {
         self.handle_scim(method, path, &query, auth_header.as_deref(), &body_bytes)
             .await
     }
-
-    async fn console_placement_preview_response<B>(
-        &self,
-        request: Request<B>,
-        cookie: &str,
-        csrf: &str,
-    ) -> Result<Response<Full<Bytes>>>
-    where
-        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
-    {
-        self.require_console_action(cookie, Some(csrf), "cluster:Topology", "*")
-            .await?;
-        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
-        let value = console
-            .preview_placement(body(request).await?.to_vec())
-            .await?;
-        json_no_store_response(value, usize::MAX, "placement preview exceeds bounds")
-    }
-
-    async fn console_operations_response<B>(
-        &self,
-        request: Request<B>,
-        cookie: &str,
-        csrf: &str,
-    ) -> Result<Response<Full<Bytes>>>
-    where
-        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
-    {
-        let (_, access) = self
-            .require_console_action(cookie, Some(csrf), "cluster:Snapshot", "*")
-            .await?;
-        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
-        let bytes = body(request).await?;
-        if bytes.len() > 4096 {
-            return Err(Error::InvalidArgument(
-                "management request exceeds4KiB".into(),
-            ));
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidArgument("invalid operation request".into()))?;
-        let op_name = parsed["command"]["operation"].as_str().unwrap_or("");
-        let (action, resource) = match op_name {
-            "drain" => ("nodes:Drain", "arn:gamja:nodes:::node/*"),
-            "approve" | "join" => ("nodes:Enroll", "arn:gamja:nodes:::node/*"),
-            "grow" | "add" => ("devices:Add", "arn:gamja:devices:::device/*"),
-            "replace" => ("devices:Replace", "arn:gamja:devices:::device/*"),
-            "remove" => ("devices:Remove", "arn:gamja:devices:::device/*"),
-            "format" => ("devices:Format", "arn:gamja:devices:::device/*"),
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unknown operation permission".into(),
-                ));
-            }
-        };
-        if !access.allows(action, resource) {
-            return Err(Error::Unauthorized);
-        }
-        let value = console.command(bytes.to_vec()).await?;
-        let mut response = json_no_store_response(value, 4096, "management reply exceeds4KiB")?;
-        *response.status_mut() = http::StatusCode::ACCEPTED;
-        Ok(response)
-    }
-
-    async fn console_admin_ops_response<B>(
-        &self,
-        request: Request<B>,
-        cookie: &str,
-        csrf: &str,
-        path: &str,
-    ) -> Result<Response<Full<Bytes>>>
-    where
-        B: BodyExt<Data = Bytes> + Send + Sync + Unpin + 'static,
-        B::Error: std::error::Error + Send + Sync + 'static,
-    {
-        let (session_id, access) = self
-            .require_console_action(cookie, Some(csrf), "cluster:Snapshot", "*")
-            .await?;
-        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
-        let bytes = body(request).await?;
-        if bytes.len() > 16 * 1024 {
-            return Err(Error::InvalidArgument(
-                "admin op request exceeds 16 KiB".into(),
-            ));
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidArgument("invalid admin op request JSON".into()))?;
-        let op: contracts::ops::ConsoleAdminOp = serde_json::from_value(parsed["op"].clone())
-            .map_err(|_| Error::InvalidArgument("unknown admin operation".into()))?;
-        let (action, _) = op.requirement();
-        let resource = op.resource_arn();
-        if !access.allows(action, &resource) {
-            return Err(Error::Unauthorized);
-        }
-        let reply = if path == "/console/api/admin/ops/preview" {
-            console
-                .preview_admin_op(access.principal, session_id, bytes.to_vec())
-                .await?
-        } else {
-            console
-                .execute_admin_op(access.principal, session_id, bytes.to_vec())
-                .await?
-        };
-        json_no_store_response(reply, 64 * 1024, "admin op reply exceeds 64 KiB")
-    }
 }
 
 fn validate_http_route_request<B>(
@@ -433,15 +271,7 @@ fn validate_http_route_request<B>(
     request: &Request<B>,
     config: &crate::Config,
 ) -> Result<()> {
-    let max_query = if path == "/console/api/user/catalog"
-        || path.starts_with("/console/api/user/files/")
-        || path.starts_with("/console/api/user/objects/")
-    {
-        14 * 1024
-    } else {
-        8192
-    };
-    if query.len() > max_query {
+    if query.len() > 8192 {
         return Err(Error::InvalidArgument("query too long".into()));
     }
     let static_key_mutation = matches!(*method, http::Method::PATCH | http::Method::DELETE)
@@ -456,7 +286,7 @@ fn validate_http_route_request<B>(
         || authz_mutation)
         && path != "/auth/saml/acs"
         && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))
-        && (path.starts_with("/auth/") || path.starts_with("/console/api/"))
+        && path.starts_with("/auth/")
     {
         let origin_guard = front_door::CsrfOriginGuard::new(
             &config.network.public_origin.origin().ascii_serialization(),

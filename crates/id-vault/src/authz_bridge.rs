@@ -6,12 +6,14 @@
 use auth::{
     Authority,
     authz::{ActorAuthority, AuthzManifest, AuthzRequest, RoleRecord, apply_manifest},
+    http::front_door::FrontDoorTransport,
     sigv4::SigV4Request,
     sts::{SigningSession, TrustEvalParams},
 };
 use contracts::authz::Principal;
+use http::HeaderMap;
 use model::{Error, Result, time::now_secs};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// Authenticated caller resolved via `Authority` (either SigV4 `ASIA...`/`AKIA...` or OIDC Bearer).
 #[derive(Clone)]
@@ -26,6 +28,8 @@ pub struct VerifiedCaller {
     pub expires_at_sec: Option<u64>,
     pub access_key_id: Option<String>,
     pub signing_session: Option<Arc<SigningSession>>,
+    pub source_ip: Option<IpAddr>,
+    pub secure_transport: Option<bool>,
 }
 
 pub struct RoleTrustCheck<'a> {
@@ -69,12 +73,36 @@ impl IamBridge {
         Ok(())
     }
 
+    /// Resolve effective `aws:SourceIp` and `aws:SecureTransport` via `Authority::trusted_proxy`.
+    pub fn resolve_transport(
+        &self,
+        peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+        direct_tls: bool,
+    ) -> FrontDoorTransport {
+        self.authority
+            .trusted_proxy()
+            .resolve_transport(peer_ip, headers, direct_tls)
+    }
+
     /// Verify a SigV4 request (`ASIA...` STS session or `AKIA...` static IAM key) via `Authority`.
     pub async fn verify_sigv4(
         &self,
         req: SigV4Request<'_>,
         allowed_services: &[&str],
     ) -> Result<VerifiedCaller> {
+        self.verify_sigv4_with_peer(req, allowed_services, None)
+            .await
+    }
+
+    /// Verify a SigV4 request and attach front-door `source_ip` + `aws:SecureTransport` metadata.
+    pub async fn verify_sigv4_with_peer(
+        &self,
+        req: SigV4Request<'_>,
+        allowed_services: &[&str],
+        peer_ip: Option<IpAddr>,
+    ) -> Result<VerifiedCaller> {
+        let transport = self.resolve_transport(peer_ip, req.headers, false);
         let (access_key, session) = self
             .authority
             .verify_sigv4_session(req, &self.region, allowed_services)
@@ -101,6 +129,8 @@ impl IamBridge {
             expires_at_sec,
             access_key_id: Some(access_key),
             signing_session: Some(Arc::new(session)),
+            source_ip: transport.source_ip,
+            secure_transport: transport.secure_transport,
         })
     }
 
@@ -146,6 +176,8 @@ impl IamBridge {
             return Err(Error::Unauthorized);
         }
         let mut req = AuthzRequest::new(action, resource);
+        req.source_ip = caller.source_ip;
+        req.secure_transport = caller.secure_transport;
         req.request_tags = req_tags;
         req.inline_policy_json = caller.inline_policy_json.as_deref();
         req.session_policy_json = caller.session_policy_json.as_deref();

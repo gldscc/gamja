@@ -13,11 +13,11 @@ impl Space {
         }
     }
 }
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) fn storage_port(&self, space: Space) -> Result<Arc<dyn Storage>> {
         match space {
-            Space::Files => self.config.ports.user_files.clone(),
-            Space::Objects => self.config.ports.user_objects.clone(),
+            Space::Files => self.user_files.clone(),
+            Space::Objects => self.user_objects.clone(),
         }
         .ok_or(Error::NotFound)
     }
@@ -28,15 +28,12 @@ impl Authority {
         f: impl FnOnce(Arc<dyn Storage>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let files = self.storage_port(space)?;
-        let slots = if transfer {
-            &self.file_slots
+        let permit = if transfer {
+            self.authority.try_acquire_file_slot()
         } else {
-            &self.catalog_slots
-        };
-        let permit = slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("storage workers busy".into()))?;
+            self.authority.try_acquire_catalog_slot()
+        }
+        .map_err(|_| Error::ResourceExhausted("storage workers busy".into()))?;
         if transfer {
             return super::transfer::spawn_sync(move || {
                 let result = f(files);
@@ -62,7 +59,7 @@ impl Authority {
         share: &str,
         path: &str,
         action: &str,
-    ) -> Result<crate::user::Access> {
+    ) -> Result<auth::user::Access> {
         if space == Space::Files {
             validate_path(path)?;
         } else if path.is_empty() || path.len() > 4096 || path.contains('\0') {
@@ -76,11 +73,13 @@ impl Authority {
         {
             return Err(Error::InvalidArgument("invalid storage id".into()));
         }
-        let access = self.session_access(cookie, csrf).await?;
+        let access = self.authority.resolve_session_access(cookie, csrf).await?;
         if matches!(action, "put" | "mkdir" | "delete") {
-            self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
+            self.authority
+                .check_principal_write_allowed(&access.principal, Some(&access.upload_owner))?;
         } else {
-            self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+            self.authority
+                .check_principal_read_allowed(&access.principal, Some(&access.upload_owner))?;
         }
         let allowed = match space {
             Space::Files => {

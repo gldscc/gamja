@@ -14,6 +14,7 @@
 //! computed alongside the parsed SPIFFE principal for Block writer authorization.
 
 mod ca;
+pub mod jwks;
 pub mod tls;
 mod token;
 mod x509;
@@ -29,6 +30,10 @@ pub use ca::{
 pub use contracts::controller::{
     MAX_NODE_ID_BYTES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, SPIFFE_ROLE_PREFIX,
     SPIFFE_TRUST_DOMAIN, validate_cluster_id, validate_node_id,
+};
+pub use jwks::{
+    AudClaim, DecodedJwk, JwkEntry, JwkKeyKind, JwksDoc, jwk_to_decoding_key, parse_jwks,
+    verify_jwt_with_jwks,
 };
 pub use tls::{
     ALPN_HTTP11, ClientTlsConfig, client_tls_ca, client_tls_webpki, client_tls_with,

@@ -3,12 +3,13 @@
 use super::{
     SIGV4_ALGORITHM, SigV4Credentials, UNSIGNED_PAYLOAD,
     canonical::{canonical_uri, normalize_header_value},
-    crypto::{hmac_sha256, sha256_hex},
+    crypto::sha256_hex,
     derive_signing_key,
 };
 use contracts::headers::amz;
 use model::{
     Error, Result,
+    crypto::hmac_sha256,
     encoding::{uri_encode, uri_encode_bytes},
 };
 use std::{collections::BTreeMap, fmt};

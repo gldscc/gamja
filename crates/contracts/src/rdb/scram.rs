@@ -1,15 +1,14 @@
-//! Pure-Rust RFC 5802 / RFC 7677 `SCRAM-SHA-256` server handshake and verifier.
+//! Canonical RFC 5802 / RFC 7677 / PostgreSQL `SCRAM-SHA-256` verifier & server handshake SSOT.
 
+use super::{RdbError, RdbErrorCode, RdbResult};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
-use hmac::{Hmac, KeyInit, Mac};
-use model::crypto::ct_eq;
-use sha2::{Digest, Sha256};
+use model::crypto::{ct_eq, hmac_sha256, pbkdf2_hmac_sha256, sha256};
 
-type HmacSha256 = Hmac<Sha256>;
+/// Default PBKDF2-HMAC-SHA256 iteration count matching PostgreSQL 16+.
+pub const SCRAM_ITERATIONS: u32 = 4096;
 
 /// Parsed PostgreSQL `SCRAM-SHA-256$<iters>:<salt_b64>$<StoredKey_b64>:<ServerKey_b64>` verifier.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScramVerifier {
     pub iterations: u32,
     pub salt_b64: String,
@@ -28,6 +27,44 @@ pub struct ScramServerFirst {
 }
 
 impl ScramVerifier {
+    /// Generate a fresh random-salted SCRAM-SHA-256 verifier using [`SCRAM_ITERATIONS`].
+    pub fn generate(password: &str) -> RdbResult<Self> {
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt)
+            .map_err(|_| RdbError::internal("failed to generate SCRAM salt"))?;
+        Ok(Self::from_password_with_salt(
+            password,
+            &salt,
+            SCRAM_ITERATIONS,
+        ))
+    }
+
+    /// Deterministically derive a SCRAM-SHA-256 verifier from `password`, `salt`, and `iterations`.
+    pub fn from_password_with_salt(password: &str, salt: &[u8], iterations: u32) -> Self {
+        let iterations = iterations.max(1);
+        let salted = pbkdf2_hmac_sha256(password.as_bytes(), salt, iterations);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let server_key = hmac_sha256(&salted, b"Server Key");
+        Self {
+            iterations,
+            salt_b64: B64.encode(salt),
+            stored_key,
+            server_key,
+        }
+    }
+
+    /// Format as PostgreSQL `SCRAM-SHA-256$<iters>:<salt_b64>$<StoredKey_b64>:<ServerKey_b64>`.
+    pub fn format(&self) -> String {
+        format!(
+            "SCRAM-SHA-256${}:{}${}:{}",
+            self.iterations,
+            self.salt_b64,
+            B64.encode(self.stored_key),
+            B64.encode(self.server_key)
+        )
+    }
+
     /// Parse a PostgreSQL `SCRAM-SHA-256$...` verifier string from `_gamja.rdb.roles`.
     pub fn parse(raw: &str) -> RdbResult<Self> {
         let rest = raw
@@ -62,14 +99,14 @@ impl ScramVerifier {
     }
 
     /// Verify a plaintext password against this SCRAM verifier (used only when cleartext
-    /// password auth was negotiated for a dual-mode `rds_iam` role).
+    /// password auth was negotiated for a dual-mode `rds_iam` role or RDS Data API secret).
     pub fn verify_cleartext(&self, password: &str) -> bool {
         let Ok(salt) = B64.decode(&self.salt_b64) else {
             return false;
         };
         let salted = pbkdf2_hmac_sha256(password.as_bytes(), &salt, self.iterations);
         let client_key = hmac_sha256(&salted, b"Client Key");
-        let computed_stored: [u8; 32] = Sha256::digest(client_key).into();
+        let computed_stored = sha256(&client_key);
         ct_eq(&computed_stored, &self.stored_key)
     }
 
@@ -146,7 +183,7 @@ impl ScramServerFirst {
         for i in 0..32 {
             client_key[i] = client_proof[i] ^ client_sig[i];
         }
-        let computed_stored: [u8; 32] = Sha256::digest(client_key).into();
+        let computed_stored = sha256(&client_key);
         if !ct_eq(&computed_stored, &self.verifier.stored_key) {
             return Err(RdbError::new(
                 RdbErrorCode::InvalidPassword,
@@ -157,6 +194,16 @@ impl ScramServerFirst {
         let server_sig = hmac_sha256(&self.verifier.server_key, auth_message.as_bytes());
         Ok(format!("v={}", B64.encode(server_sig)))
     }
+}
+
+/// Generate a PostgreSQL-compatible `SCRAM-SHA-256$<iters>:<salt_b64>$<StoredKey_b64>:<ServerKey_b64>` verifier.
+pub fn hash_scram_sha256(password: &str) -> RdbResult<String> {
+    Ok(ScramVerifier::generate(password)?.format())
+}
+
+/// Deterministic SCRAM-SHA-256 verifier derivation given explicit salt & iteration count.
+pub fn hash_scram_sha256_with_salt(password: &str, salt: &[u8], iterations: u32) -> String {
+    ScramVerifier::from_password_with_salt(password, salt, iterations).format()
 }
 
 fn split_gs2_header(msg: &str) -> RdbResult<(&str, &str)> {
@@ -186,26 +233,39 @@ fn decode_key_32(b64: &str) -> RdbResult<[u8; 32]> {
         .map_err(|_| RdbError::new(RdbErrorCode::InvalidPassword, "invalid SCRAM key length"))
 }
 
-pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = match HmacSha256::new_from_slice(key) {
-        Ok(m) => m,
-        Err(_) => unreachable!("HMAC accepts keys of any size"),
-    };
-    mac.update(msg);
-    mac.finalize().into_bytes().into()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(salt.len() + 4);
-    msg.extend_from_slice(salt);
-    msg.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &msg);
-    let mut out = u;
-    for _ in 1..iterations.max(1) {
-        u = hmac_sha256(password, &u);
-        for (acc, byte) in out.iter_mut().zip(u.iter()) {
-            *acc ^= *byte;
+    #[test]
+    fn scram_roundtrip_parse_format_verify_and_handshake() {
+        let formatted = hash_scram_sha256_with_salt("secret123", b"0123456789abcdef", 4096);
+        assert!(formatted.starts_with("SCRAM-SHA-256$4096:"));
+        let parsed = ScramVerifier::parse(&formatted).expect("parse formatted verifier");
+        assert_eq!(parsed.format(), formatted);
+        assert!(parsed.verify_cleartext("secret123"));
+        assert!(!parsed.verify_cleartext("wrong"));
+
+        let first = parsed
+            .begin_handshake("n,,n=alice,r=clientnonce")
+            .expect("begin handshake");
+        let without_proof = format!("c=biws,r={}", first.combined_nonce);
+        let auth_msg = format!(
+            "{},{},{}",
+            first.client_first_bare, first.server_first_message, without_proof
+        );
+        let salted = pbkdf2_hmac_sha256(b"secret123", b"0123456789abcdef", 4096);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+        let mut proof = [0u8; 32];
+        for i in 0..32 {
+            proof[i] = client_key[i] ^ client_sig[i];
         }
+        let client_final = format!("{without_proof},p={}", B64.encode(proof));
+        let server_final = first
+            .finish_handshake(&client_final)
+            .expect("finish handshake");
+        assert!(server_final.starts_with("v="));
     }
-    out
 }

@@ -12,7 +12,7 @@ use auth::{
 };
 use contracts::authz::Principal;
 use gateway_kit::security::SecuritySyncTracker;
-use http::{HeaderMap, StatusCode, header};
+use http::{StatusCode, header};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming};
 use model::{Error, Result, time::now_ms};
@@ -116,7 +116,11 @@ impl WebdavRoleGateway {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("WebDAV request limit reached".into()))?;
-        let secure_transport = self.verify_transport(peer, request.headers())?;
+        let transport = self.proxy.verify_transport_or_loopback(
+            peer,
+            request.headers(),
+            self.allow_insecure_loopback,
+        )?;
         if self.sync_tracker.is_stale_configured(now_ms()) {
             return Err(Error::Unauthorized);
         }
@@ -135,8 +139,8 @@ impl WebdavRoleGateway {
         let permissions = Arc::new(RoleWebdavPermissions {
             authority: Arc::clone(self.roles.authority()),
             principal: session.principal,
-            source_ip: Some(self.proxy.client_ip(peer, headers)),
-            secure_transport: Some(secure_transport),
+            source_ip: transport.source_ip,
+            secure_transport: transport.secure_transport,
         });
         let owner = session.principal_id;
         let origin = self.origin_guard.public_origin().to_owned();
@@ -151,17 +155,6 @@ impl WebdavRoleGateway {
                 },
             )
             .await
-    }
-
-    fn verify_transport(&self, peer: IpAddr, headers: &HeaderMap) -> Result<bool> {
-        let trusted_proxy = self.proxy.trusts_peer(peer);
-        if !self.proxy.accepts_transport(peer, headers)
-            || (!trusted_proxy
-                && (!self.allow_insecure_loopback || headers.contains_key("x-forwarded-proto")))
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(trusted_proxy)
     }
 }
 

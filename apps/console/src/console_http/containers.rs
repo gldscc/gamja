@@ -14,7 +14,7 @@ struct Command {
     gid: Option<u32>,
     mode: Option<u32>,
 }
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) async fn containers_response<B>(
         &self,
         request: Request<B>,
@@ -25,31 +25,24 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _request = self.enter()?;
-        let a = self.session_access(cookie, Some(csrf)).await?;
+        let _request = self.authority.enter_http_request()?;
+        let a = self
+            .authority
+            .resolve_session_access(cookie, Some(csrf))
+            .await?;
         let command: Command = body_json(request).await?;
         let is_bucket = command.kind == Kind::Bucket;
-        let port = self
-            .config
-            .ports
-            .containers
-            .clone()
-            .ok_or(Error::NotFound)?;
-        let permit = self
-            .catalog_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("catalog workers busy".into()))?;
+        let port = self.containers.clone().ok_or(Error::NotFound)?;
+        let permit = self.authority.try_acquire_catalog_slot()?;
         if !["list", "create", "delete"].contains(&command.operation.as_str()) {
             return Err(Error::InvalidArgument("invalid container operation".into()));
         }
         if command.operation != "list" {
-            self.check_write_allowed(&a.principal, Some(&a.upload_owner))?;
+            self.authority
+                .check_principal_write_allowed(&a.principal, Some(&a.upload_owner))?;
         } else {
-            self.check_read_allowed(&a.principal, Some(&a.upload_owner))?;
+            self.authority
+                .check_principal_read_allowed(&a.principal, Some(&a.upload_owner))?;
         }
         if command.operation != "list"
             && !a.allows_container(is_bucket, &command.operation, &command.name)

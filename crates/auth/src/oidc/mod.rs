@@ -16,6 +16,7 @@ pub use jsonwebtoken::Algorithm as JwtAlgorithm;
 use jsonwebtoken::{Algorithm, DecodingKey};
 use model::{Error, Result};
 use parking_lot::Mutex as SyncMutex;
+pub(crate) use pki::jwks::DecodedJwk as CachedKey;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -150,58 +151,6 @@ impl<'a> IssuerSpec<'a> {
             allow_http,
             allow_explicit_override,
         )
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum KeyKind {
-    Rsa,
-    EcP256,
-    EcP384,
-    Ed25519,
-}
-
-impl KeyKind {
-    fn supports(self, algorithm: Algorithm) -> bool {
-        match self {
-            Self::Rsa => matches!(
-                algorithm,
-                Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
-            ),
-            Self::EcP256 => algorithm == Algorithm::ES256,
-            Self::EcP384 => algorithm == Algorithm::ES384,
-            Self::Ed25519 => algorithm == Algorithm::EdDSA,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct CachedKey {
-    kid: String,
-    kind: KeyKind,
-    pinned_alg: Option<Algorithm>,
-    key: DecodingKey,
-}
-
-impl CachedKey {
-    pub(crate) fn new(
-        kid: String,
-        kind: KeyKind,
-        pinned_alg: Option<Algorithm>,
-        key: DecodingKey,
-    ) -> Self {
-        Self {
-            kid,
-            kind,
-            pinned_alg,
-            key,
-        }
-    }
-
-    pub(crate) fn matches(&self, kid: &str, algorithm: Algorithm) -> bool {
-        self.kid == kid
-            && self.kind.supports(algorithm)
-            && self.pinned_alg.is_none_or(|pinned| pinned == algorithm)
     }
 }
 

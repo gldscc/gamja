@@ -75,8 +75,6 @@ impl WebdavGatewayNode {
         )?);
 
         let mut auth_cfg = config.build_auth_config()?;
-        auth_cfg.ports.containers = Some(catalog);
-        auth_cfg.ports.user_files = Some(remote_storage);
         auth_cfg.ports.webdav = Some(Arc::clone(&dav_gateway) as _);
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;

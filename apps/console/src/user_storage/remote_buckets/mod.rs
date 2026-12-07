@@ -4,19 +4,14 @@
 //! Uses lock-free TTL-cached container lists (`ContainerListCache` backed by `ArcSwapOption`)
 //! and canonical `contracts::object_meta` encoding with zero protocol-crate dependencies.
 
-mod delegate;
 #[cfg(test)]
 mod tests;
 mod usage;
 
-pub use crate::user::remote_files::{ContainerListCache, SHARE_CACHE_TTL as BUCKET_CACHE_TTL};
-#[doc(hidden)]
-pub use model::Result as StorageResult;
+pub use auth::user::remote_files::{ContainerListCache, SHARE_CACHE_TTL as BUCKET_CACHE_TTL};
 
-use crate::user::{
-    Catalog as UserCatalog, Entry, Page,
-    storage::{Directory as ListingDir, MoveOutcome, Node, Share, Storage},
-};
+use super::catalog::{Catalog as UserCatalog, Entry, Page};
+use auth::user::storage::{Directory as ListingDir, MoveOutcome, Node, Share, Storage};
 use contracts::{
     ObjectService,
     containers::{Container, Directory as ContainerDirectory, Kind as ContainerKind},

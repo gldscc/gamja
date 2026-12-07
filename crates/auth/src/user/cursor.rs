@@ -13,7 +13,7 @@ impl Authority {
         .map(LessSafeKey::new)
         .map_err(|_| Error::Unauthorized)
     }
-    pub(crate) fn seal_cursor(
+    pub fn seal_cursor(
         &self,
         cookie: &str,
         bucket: &str,
@@ -41,7 +41,7 @@ impl Authority {
         token.extend(bytes);
         Ok(format!("c1.{}", URL_SAFE_NO_PAD.encode(token)))
     }
-    pub(crate) fn open_cursor(
+    pub fn open_cursor(
         &self,
         cookie: &str,
         bucket: &str,

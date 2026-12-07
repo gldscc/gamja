@@ -25,11 +25,7 @@ use super::{
     request,
 };
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ClientTransportMeta {
-    pub(crate) source_ip: Option<IpAddr>,
-    pub(crate) secure_transport: Option<bool>,
-}
+pub(crate) use auth::http::front_door::FrontDoorTransport as ClientTransportMeta;
 
 struct HttpRuntime {
     service: S3Service,
@@ -38,8 +34,7 @@ struct HttpRuntime {
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
-    trusted_proxy_ips: Vec<IpAddr>,
-    trusted_proxy_cidrs: Vec<contracts::authz::CidrBlock>,
+    trusted_proxy: auth::http::front_door::TrustedProxy,
     timeout: Duration,
     window: usize,
 }
@@ -157,12 +152,17 @@ fn build_http_runtime(
                 .min(cfg.limits.max_connections),
         ),
     ));
-    let trusted_proxy_cidrs = cfg
-        .security
-        .trusted_proxy_cidrs
-        .iter()
-        .filter_map(|cidr| contracts::authz::CidrBlock::parse(cidr).ok())
-        .collect();
+    let trusted_proxy = auth::http::front_door::TrustedProxy::parse(
+        cfg.security.trusted_proxy_ips.clone(),
+        &cfg.security.trusted_proxy_cidrs,
+        "invalid S3 trusted proxy CIDR",
+    )
+    .unwrap_or_else(|_| {
+        auth::http::front_door::TrustedProxy::new(
+            cfg.security.trusted_proxy_ips.clone(),
+            Vec::new(),
+        )
+    });
     HttpRuntime {
         service,
         requests,
@@ -170,8 +170,7 @@ fn build_http_runtime(
         ingress,
         credits: cfg.admission.node_credits.clone(),
         middleware,
-        trusted_proxy_ips: cfg.security.trusted_proxy_ips.clone(),
-        trusted_proxy_cidrs,
+        trusted_proxy,
         timeout: cfg.limits.request_timeout,
         window: cfg.limits.stream_buffer_bytes * cfg.limits.stream_buffer_count,
     }
@@ -302,12 +301,9 @@ async fn handle_http_request(
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
     }
-    let transport_meta = resolve_transport_meta(
-        peer_ip,
-        request.headers(),
-        &runtime.trusted_proxy_ips,
-        &runtime.trusted_proxy_cidrs,
-    );
+    let transport_meta = runtime
+        .trusted_proxy
+        .resolve_transport(peer_ip, request.headers(), false);
     request.extensions_mut().insert(transport_meta);
     let call = runtime.service.call(request.map(Body::from));
     let scope = decision.scope;
@@ -461,40 +457,4 @@ fn timeout_response() -> http::Response<Body> {
         http::StatusCode::REQUEST_TIMEOUT,
         "<Error><Code>RequestTimeout</Code></Error>",
     )
-}
-
-fn resolve_transport_meta(
-    peer_ip: Option<IpAddr>,
-    headers: &http::HeaderMap,
-    trusted_ips: &[IpAddr],
-    trusted_cidrs: &[contracts::authz::CidrBlock],
-) -> ClientTransportMeta {
-    let trusted = peer_ip.is_some_and(|ip| {
-        trusted_ips.contains(&ip) || trusted_cidrs.iter().any(|cidr| cidr.contains(ip))
-    });
-    let mut source_ip = peer_ip;
-    let mut secure_transport = Some(false);
-    if trusted {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next()
-            && let Ok(parsed) = first.trim().parse::<IpAddr>()
-        {
-            source_ip = Some(parsed);
-        }
-        if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-        {
-            let first = proto.split(',').next().unwrap_or("").trim();
-            if first.eq_ignore_ascii_case("https") {
-                secure_transport = Some(true);
-            } else if first.eq_ignore_ascii_case("http") {
-                secure_transport = Some(false);
-            }
-        }
-    }
-    ClientTransportMeta {
-        source_ip,
-        secure_transport,
-    }
 }

@@ -23,7 +23,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use model::{Error, Result};
+use model::Result;
 use parking_lot::Mutex;
 use ring::{
     rand::SystemRandom,
@@ -46,129 +46,6 @@ use std::{
 
 pub fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
-}
-
-pub struct NullConsole;
-impl auth::http::console::ConsoleUi for NullConsole {
-    fn asset(&self, _: &str) -> Option<auth::http::console::ConsoleAsset> {
-        None
-    }
-    fn snapshot(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async { Ok(b"{}".to_vec()) })
-    }
-}
-
-pub struct StubFiles {
-    pub shares: Vec<auth::user::storage::Share>,
-    pub tree: BTreeMap<(String, String), Vec<auth::user::storage::Node>>,
-}
-impl StubFiles {
-    pub fn shares_only(shares: Vec<auth::user::storage::Share>) -> Self {
-        Self {
-            shares,
-            tree: BTreeMap::new(),
-        }
-    }
-}
-impl auth::user::storage::Storage for StubFiles {
-    fn shares(&self) -> Vec<auth::user::storage::Share> {
-        self.shares.clone()
-    }
-    fn list(
-        &self,
-        id: &str,
-        p: &str,
-        a: Option<&str>,
-        l: usize,
-    ) -> Result<auth::user::storage::Directory> {
-        let mut entries: Vec<_> = self
-            .tree
-            .get(&(id.into(), p.into()))
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|n| a.is_none_or(|x| n.name.as_str() > x))
-            .take(l + 1)
-            .collect();
-        let next_cursor = (entries.len() > l)
-            .then(|| {
-                entries.pop();
-                entries.last().map(|n| n.name.clone())
-            })
-            .flatten();
-        Ok(auth::user::storage::Directory {
-            entries,
-            next_cursor,
-            version: "1".into(),
-        })
-    }
-    fn stat(&self, _: &str, p: &str) -> Result<auth::user::storage::Node> {
-        Ok(node(p, "directory", 0))
-    }
-    fn download(&self, _: &str, _: &str, _: &str, _: &mut dyn std::io::Write) -> Result<()> {
-        Err(Error::NotFound)
-    }
-    fn upload(
-        &self,
-        _: &str,
-        _: &str,
-        _: &mut dyn std::io::Read,
-    ) -> Result<auth::user::storage::Node> {
-        Err(Error::NotFound)
-    }
-    fn replace(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &mut dyn std::io::Read,
-        _: &str,
-    ) -> Result<auth::user::storage::Node> {
-        Err(Error::NotFound)
-    }
-    fn mkdir(&self, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-    fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-    fn copy(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &std::sync::atomic::AtomicBool,
-    ) -> Result<auth::user::storage::Node> {
-        Err(Error::NotFound)
-    }
-    fn move_item(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &std::sync::atomic::AtomicBool,
-    ) -> Result<auth::user::storage::MoveOutcome> {
-        Err(Error::NotFound)
-    }
-}
-
-pub fn node(path: &str, kind: &str, size: u64) -> auth::user::storage::Node {
-    auth::user::storage::Node {
-        name: path.rsplit('/').next().unwrap_or("").into(),
-        kind: kind.into(),
-        size,
-        modified_unix_seconds: 1_700_000_000,
-        mode: 0o755,
-        uid: 0,
-        gid: 0,
-        version: "1".into(),
-    }
 }
 
 pub struct Http {
@@ -339,17 +216,6 @@ pub fn seed_default_storage_role(auth: &Authority, issuer: &str, allow_console_a
         allow_console_admin,
     );
 }
-pub fn share(id: &str, name: &str, ro: bool, exp: &str) -> auth::user::storage::Share {
-    auth::user::storage::Share {
-        id: id.into(),
-        name: name.into(),
-        host: "127.0.0.1".into(),
-        port: 2049,
-        read_only: ro,
-        export_path: exp.into(),
-    }
-}
-
 pub fn ed25519_keypair(seed: u8, kid: &str) -> (SigningKey, Value) {
     let key = SigningKey::from_bytes(&[seed; 32]);
     let jwk = json!({"kty":"OKP","crv":"Ed25519","kid":kid,"alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())});

@@ -16,7 +16,7 @@ struct Command {
     target: Option<String>,
     target_share: Option<String>,
 }
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) async fn storage_command<B>(
         &self,
         request: Request<B>,

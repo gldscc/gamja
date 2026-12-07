@@ -12,9 +12,8 @@ pub use model::hex::encode as hex_encode_lower;
 pub use presign::{MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, presign_v4};
 
 use canonical::{build_string_to_sign, now_secs, parse_authorization, verify_payload_hash};
-use crypto::hmac_sha256;
 use http::HeaderMap;
-use model::crypto::ct_eq_32;
+use model::crypto::{ct_eq_32, hmac_sha256};
 use std::fmt;
 use zeroize::Zeroizing;
 

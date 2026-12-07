@@ -6,9 +6,13 @@
 pub mod cli;
 pub mod config;
 pub mod defaults;
+#[cfg(feature = "http-server")]
+pub mod http;
 pub mod lifecycle;
 pub mod runtime;
 pub mod security;
+#[cfg(feature = "sigv4")]
+pub mod sigv4;
 pub mod supervisor;
 
 #[cfg(test)]
@@ -89,6 +93,8 @@ pub use security::{
     DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
     open_gateway_authority, sync_security_state, sync_security_state_tracked,
 };
+#[cfg(feature = "sigv4")]
+pub use security::{FrontDoorTransport, TrustedProxy};
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };

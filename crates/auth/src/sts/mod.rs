@@ -6,6 +6,7 @@ mod token;
 pub(crate) mod trust;
 pub mod user;
 
+pub use assume::SigV4SessionError;
 pub(crate) use cache::{CachedSigningSession, CachedStaticKeyInput, StsSessionCache};
 pub(crate) use token::key;
 pub(super) use token::{Issued, validate_session_name};

@@ -100,6 +100,7 @@ dependencies = [
  "jsonwebtoken",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "ring",
  "serde",
  "serde_json",
@@ -390,6 +391,7 @@ name = "contracts"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "getrandom 0.4.3",
@@ -984,6 +986,8 @@ dependencies = [
  "bytes",
  "contracts",
  "dashboard",
+ "ed25519-dalek",
+ "futures-util",
  "gateway-kit",
  "getrandom 0.4.3",
  "hmac",
@@ -993,6 +997,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "jsonwebtoken",
  "model",
  "parking_lot 0.13.0",
  "pki",
@@ -1304,12 +1309,19 @@ dependencies = [
 name = "gateway-kit"
 version = "0.1.0"
 dependencies = [
+ "auth",
+ "bytes",
  "contracts",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "model",
  "parking_lot 0.13.0",
  "pki",
  "serde",
  "serde_json",
+ "streaming",
  "tempfile",
  "tokio",
  "transport",
@@ -2017,8 +2029,10 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "hmac",
  "parking_lot 0.13.0",
  "rustix",
+ "sha2",
 ]
 
 [[package]]
@@ -2335,16 +2349,21 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "pki"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "constant_time_eq 0.6.2",
  "contracts",
  "der",
+ "ed25519-dalek",
  "getrandom 0.4.3",
+ "jsonwebtoken",
  "model",
  "pem-rfc7468",
  "ring",
  "rustls",
  "rustls-webpki",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio-rustls",
  "webpki-roots",

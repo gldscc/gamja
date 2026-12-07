@@ -1,8 +1,8 @@
 use super::{
-    buckets::RemoteBucketStorage,
+    Catalog as UserCatalog, RemoteBucketStorage,
     shares::{CONTAINER_CACHE_TTL, FilesPortFactory, RemoteFileShareStorage},
 };
-use auth::user::{Catalog as UserCatalog, storage::Storage};
+use auth::user::storage::Storage;
 use contracts::{
     ObjectService,
     containers::{Container, Create, Directory as ContainerDirectory, Kind as CK},
@@ -253,9 +253,9 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
     );
     st.invalidate_cache();
     assert!(st.supports_mkdir("alpha") && cat.calls() == (2, 2));
-    st.set_buckets_ttl(Duration::ZERO);
+    st.set_cache_ttl(Duration::ZERO);
     assert!(st.buckets().len() == 1 && cat.calls().0 == 3);
-    st.set_buckets_ttl(CONTAINER_CACHE_TTL);
+    st.set_cache_ttl(CONTAINER_CACHE_TTL);
     cat.buckets
         .write()
         .push(ctr(CK::Bucket, "beta", 2, 1, false));

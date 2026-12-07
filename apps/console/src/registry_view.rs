@@ -1,7 +1,8 @@
 //! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
 //! and `PlatformTableClient` (`_gamja.registry.*`) (zero local storage state).
 
-use auth::{identity::Identity, user::registry::Grants};
+use crate::user_storage::registry::{Grants, Registry as ConsoleUserRegistry};
+use auth::identity::Identity;
 use contracts::{
     ObjectService,
     registry::{Image, Manifest, Page, Registry},
@@ -241,7 +242,7 @@ impl Registry for RemoteRegistryView {
     }
 }
 
-impl auth::user::registry::Registry for RemoteRegistryView {
+impl ConsoleUserRegistry for RemoteRegistryView {
     fn has_native_grants(&self) -> bool {
         false
     }

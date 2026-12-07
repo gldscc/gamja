@@ -1,5 +1,5 @@
 //! Console registry permissions are the intersection of OIDC RBAC and native repository grants.
-use crate::identity::Identity;
+use auth::identity::Identity;
 use serde::Serialize;
 #[derive(Default, Serialize)]
 pub struct Grants {

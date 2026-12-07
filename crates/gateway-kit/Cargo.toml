@@ -5,13 +5,25 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+sigv4 = ["dep:auth", "dep:http"]
+http-server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:streaming"]
+
 [dependencies]
+auth = { path = "../auth", optional = true }
+bytes = { workspace = true, optional = true }
 contracts = { path = "../contracts", features = ["control", "table"] }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 model = { path = "../model" }
+streaming = { path = "../streaming", optional = true }
 transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
 url = { workspace = true }
 parking_lot.workspace = true
 

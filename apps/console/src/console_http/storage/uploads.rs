@@ -1,8 +1,8 @@
 use super::*;
-use crate::user::uploads::{Body, Command};
+use crate::user_storage::uploads::{Body, Command};
 use futures_util::StreamExt;
-impl Authority {
-    pub(in crate::http) async fn upload_response<B>(
+impl ConsoleHttpHandler {
+    pub(in crate::console_http) async fn upload_response<B>(
         &self,
         request: Request<B>,
         cookie: &str,
@@ -12,8 +12,8 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Send + Sync + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
-        let _request = self.enter()?;
-        let port = self.config.ports.uploads.clone().ok_or(Error::NotFound)?;
+        let _request = self.authority.enter_http_request()?;
+        let port = self.uploads.clone().ok_or(Error::NotFound)?;
         let part = request.uri().path().ends_with("/part");
         let q = if part {
             let fields = form(request.uri().query().unwrap_or("").as_bytes())?;
@@ -60,9 +60,8 @@ impl Authority {
             .ok_or(Error::InvalidArgument("SHA-256 required".into()))?
             .to_owned();
         let _transfer = self
-            .file_slots
-            .clone()
-            .try_acquire_owned()
+            .authority
+            .try_acquire_file_slot()
             .map_err(|_| Error::ResourceExhausted("upload transfers busy".into()))?;
         let body: Body = Box::pin(
             request
@@ -91,7 +90,10 @@ impl Authority {
             Space::Files
         };
         if q.operation == "list" {
-            let a = self.session_access(cookie, Some(csrf)).await?;
+            let a = self
+                .authority
+                .resolve_session_access(cookie, Some(csrf))
+                .await?;
             let allowed = if q.kind == contracts::containers::Kind::Bucket {
                 a.allows(
                     contracts::iam_actions::s3::LIST_BUCKET,
@@ -127,25 +129,33 @@ impl Authority {
         csrf: &str,
     ) -> Result<Response<Full<Bytes>>> {
         let owner = self.upload_access(&q, cookie, csrf).await?;
-        let port = self.config.ports.uploads.clone().ok_or(Error::NotFound)?;
+        let port = self.uploads.clone().ok_or(Error::NotFound)?;
         let _permit = self
-            .file_slots
-            .clone()
-            .try_acquire_owned()
+            .authority
+            .try_acquire_file_slot()
             .map_err(|_| Error::ResourceExhausted("upload workers busy".into()))?;
         let listing = q.operation == "list";
         let kind = q.kind;
         let share = q.share.clone();
         let scope = format!("uploads:{}:{}", kind.prefix(), share);
         let prefix = q.path.clone();
-        let access = self.session_access(cookie, Some(csrf)).await?;
+        let access = self
+            .authority
+            .resolve_session_access(cookie, Some(csrf))
+            .await?;
         let revision = access.revision.clone().unwrap_or_default();
         if listing && let Some(token) = q.after.take() {
-            q.after = Some(self.open_cursor(cookie, &scope, &prefix, &revision, &token)?);
+            q.after = Some(
+                self.authority
+                    .open_cursor(cookie, &scope, &prefix, &revision, &token)?,
+            );
         }
         let mut result = port.command(owner, q).await?;
         if listing {
-            let a = self.session_access(cookie, Some(csrf)).await?;
+            let a = self
+                .authority
+                .resolve_session_access(cookie, Some(csrf))
+                .await?;
             if let Some(sessions) = result.get_mut("sessions").and_then(|v| v.as_array_mut()) {
                 sessions.retain(|s| {
                     s.get("path").and_then(|p| p.as_str()).is_some_and(|path| {
@@ -163,6 +173,7 @@ impl Authority {
         }
         if listing && let Some(cursor) = result.get("next_cursor").and_then(|v| v.as_str()) {
             result["next_cursor"] = self
+                .authority
                 .seal_cursor(cookie, &scope, &prefix, &revision, cursor)?
                 .into();
         }
