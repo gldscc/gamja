@@ -27,10 +27,24 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
     selector.is_none_or(BranchSelector::is_main_latest)
 }
 
+fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
+    let mut latest = snap.generation();
+    if let Some(main_last) = snap.get_with(keys::MAIN_LAST_GEN, |raw| {
+        if raw.len() == 8 {
+            model::binary::read_u64_be(raw)
+        } else {
+            Err(Error::Corruption("invalid main last_write_gen".into()))
+        }
+    })? {
+        latest = latest.max(main_last);
+    }
+    Ok(latest)
+}
+
 /// Resolve an [`AsOfPoint`] against a `volume::Snapshot` into a store generation.
 pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> {
     as_of.validate()?;
-    let current_gen = snap.generation();
+    let current_gen = effective_latest_gen(snap)?;
     match as_of {
         AsOfPoint::Latest => Ok(current_gen),
         AsOfPoint::Generation(g) => {
@@ -89,9 +103,6 @@ pub fn read_base_at(
         && base.generation() == as_of_gen
     {
         return Ok(base.get(key)?.map(Bytes::from_owner));
-    }
-    if snap.generation() == as_of_gen {
-        return Ok(snap.get(key)?.map(Bytes::from_owner));
     }
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;

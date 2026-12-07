@@ -900,6 +900,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
             trace::TracePolicy {
                 has_block_references: survey.block_references != 0,
                 verify_manifests: false,
+                extent_visitors: &[],
                 check: &|| Ok(()),
             },
             &mut stats,
@@ -929,6 +930,7 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
                 trace::TracePolicy {
                     has_block_references: survey.block_references != 0,
                     verify_manifests: true,
+                    extent_visitors: &[],
                     check: &|| Ok(()),
                 },
                 &mut stats,

@@ -313,7 +313,7 @@ impl QueueRuntime {
             None
         };
         let message_id = format_message_id(seq, now);
-        let payload = self.durable.store_payload(&req.message_body)?;
+        let (payload, slab_guard) = self.durable.store_payload_staged(&req.message_body)?;
         let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
         let stored = StoredMessageRecord {
@@ -347,14 +347,12 @@ impl QueueRuntime {
                 },
             )
         });
-        if let Err(err) = self.durable.put_message(
+        self.durable.put_message(
             &self.qhash,
             &stored,
             dedup_rec.as_ref().map(|(k, v)| (*k, v)),
-        ) {
-            self.durable.release_payload(&payload);
-            return Err(err);
-        }
+        )?;
+        let _ = slab_guard.disarm_after_kv_commit();
 
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
         let mut w = self.wheel.lock();

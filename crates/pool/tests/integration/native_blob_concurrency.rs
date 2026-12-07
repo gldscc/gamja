@@ -1,7 +1,6 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
 use model::{DatasetId, Error, OperationId, Result};
-use pool::blob::NativeBlob;
 use std::{
     io::{self, Read},
     sync::{
@@ -53,7 +52,7 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
     };
     let group = Group::create_image(&path, 32 << 20)?;
     let store = Arc::new(Store::new(group, limits)?);
-    let blob = NativeBlob::initialize(store.clone())?;
+    let blob = super::native_blob_support::init_test_blob(store.clone(), &path)?;
     let (started, receiver) = mpsc::channel();
     let (mut threads, mut releases) = (Vec::new(), Vec::new());
     for op in 1..=64u128 {
@@ -112,11 +111,12 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
         max_result_bytes: 1 << 20,
         ..Limits::default()
     };
+    let pressure_path = directory.path().join("pressure.img");
     let store = Arc::new(Store::new(
-        Group::create_image(directory.path().join("pressure.img"), 64 << 20)?,
+        Group::create_image(&pressure_path, 64 << 20)?,
         limits,
     )?);
-    let blob = NativeBlob::initialize(store.clone())?;
+    let blob = super::native_blob_support::init_test_blob(store.clone(), &pressure_path)?;
     let _pressure = store.reserve_memory(5 << 20)?;
     let observed = Arc::new(AtomicBool::new(false));
     assert!(matches!(

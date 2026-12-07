@@ -2,6 +2,11 @@
 mod mark;
 pub mod online;
 pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
+pub use trace::{
+    BlockExtentRootVisitor, BranchExtentRootVisitor, FilesExtentRootVisitor,
+    ObjectsExtentRootVisitor, WormExtentRootVisitor, default_pool_extent_visitors,
+    trace_snapshot_extent_roots,
+};
 mod prune;
 mod repack;
 pub use repack::repack_indexed;
@@ -38,6 +43,7 @@ pub struct Stats {
     pub output_rows: u64,
     pub marked_operations: u64,
     pub marked_shared_manifests: u64,
+    pub traced_extent_roots: u64,
     pub scratch_pages: u64,
     pub pruned_manifest_blocks: u64,
     pub pruned_shared_manifests: u64,
@@ -235,6 +241,7 @@ fn collect_marked(
                 trace::TracePolicy {
                     has_block_references: survey.block_references != 0,
                     verify_manifests: true,
+                    extent_visitors: &[],
                     check: &|| Ok(()),
                 },
                 &mut stats,

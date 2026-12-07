@@ -1,7 +1,7 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
-use pool::blob::{NativeBlob, StageKind};
+use pool::blob::StageKind;
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -243,7 +243,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         Group::open(std::slice::from_ref(&path))?,
         Limits::default(),
     )?);
-    let blob = NativeBlob::open(store)?;
+    let blob = super::native_blob_support::open_test_blob(store, &path)?;
     assert!(matches!(
         blob.prepare(DatasetId(7), OperationId(9), &mut &b"changed prefix"[..]),
         Err(Error::Conflict(_))

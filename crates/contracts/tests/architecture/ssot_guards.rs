@@ -5155,3 +5155,142 @@ fn wave14c_kv_sqs_scan_rpc_guards() {
         1
     );
 }
+
+const POOL_BLOB_MOD_REL: &str = "crates/pool/src/blob/mod.rs";
+const RDB_SRC_PREFIX: &str = "crates/rdb/src/";
+const TABLE_SRC_PREFIX: &str = "crates/table/src/";
+
+fn scan_wave14b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        if rel == POOL_BLOB_MOD_REL && idents.contains(&"default_local_slab") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden production `default_local_slab` in `NativeBlob` (mandatory explicit `Arc<dyn SlabPort>` / `Arc<SlabFabric>`; temp-dir slab helper is strictly `#[cfg(test)]`)"
+            ));
+        }
+        if rel.starts_with(RDB_SRC_PREFIX) {
+            for forbidden in ["RDB_HIST_PREFIX", "RDB_TS_PREFIX"] {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden bespoke RDB history prefix `{forbidden}` (unify onto canonical `crates/branch` SSOT)"
+                    ));
+                }
+            }
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) && idents.contains(&"SlabCommitGuard") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `SlabCommitGuard` in `crates/table` (use canonical `contracts::slab::ScopedSlabWrite` / `StagedExtents`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14b_rdb_branch_slab_gc_guards() {
+    let root = workspace_root();
+
+    // Positive SSOT presence checks.
+    for required in [
+        "crates/contracts/src/slab/guard.rs",
+        "crates/contracts/src/slab/roots.rs",
+        "crates/branch/src/pin_cache.rs",
+        "crates/rdb/src/storage/gc_roots.rs",
+        "crates/rdb/src/exec/ddl/reclaim.rs",
+        "crates/table/src/engine/gc_roots.rs",
+        "crates/pool/src/gc/trace/extent_roots.rs",
+    ] {
+        assert!(
+            root.join(required).exists(),
+            "{required}: expected Wave 14B canonical SSOT module to exist"
+        );
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut saw_pool_blob_mod = false;
+    let mut rdb_files = 0usize;
+    let mut table_files = 0usize;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == POOL_BLOB_MOD_REL {
+            saw_pool_blob_mod = true;
+        }
+        if rel.starts_with(RDB_SRC_PREFIX) {
+            rdb_files += 1;
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) {
+            table_files += 1;
+        }
+        if rel == POOL_BLOB_MOD_REL
+            || rel.starts_with(RDB_SRC_PREFIX)
+            || rel.starts_with(TABLE_SRC_PREFIX)
+        {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave14b_rust_source(rel, &content));
+        }
+    }
+
+    assert!(saw_pool_blob_mod, "missing `{POOL_BLOB_MOD_REL}`");
+    assert!(
+        rdb_files >= 10,
+        "expected >= 10 production files under `{RDB_SRC_PREFIX}`"
+    );
+    assert!(
+        table_files >= 10,
+        "expected >= 10 production files under `{TABLE_SRC_PREFIX}`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 14B RDB branch / mandatory SlabPort / ScopedSlabWrite SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches synthetic regressions in production lines and ignores comments/strings/tests.
+    let bad_blob = r#"
+        // default_local_slab in comments must be ignored.
+        pub fn initialize(store: Arc<Store>) -> Result<Self> {
+            let _ = "default_local_slab";
+            let slab = default_local_slab(&store)?;
+            Ok(slab)
+        }
+        #[cfg(test)]
+        fn default_local_slab(store: &Store) {}
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source(POOL_BLOB_MOD_REL, bad_blob).len(),
+        1
+    );
+
+    let bad_rdb = r#"
+        // RDB_HIST_PREFIX and RDB_TS_PREFIX in comments are ignored.
+        const RDB_HIST_PREFIX: &[u8] = b"\x83rdb_hist/";
+        const RDB_TS_PREFIX: &[u8] = b"\x83rdb_ts/";
+        #[cfg(test)]
+        mod tests {
+            const RDB_HIST_PREFIX: &[u8] = b"test";
+        }
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source("crates/rdb/src/storage/branch_io/mod.rs", bad_rdb).len(),
+        2
+    );
+
+    let bad_table = r#"
+        // SlabCommitGuard in comments is ignored.
+        struct SlabCommitGuard<'a>(&'a dyn SlabPort);
+        #[cfg(test)]
+        mod tests {
+            struct SlabCommitGuard;
+        }
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source("crates/table/src/engine/vector_tiering/mod.rs", bad_table).len(),
+        1
+    );
+}

@@ -244,7 +244,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let group = volume::device::Group::create_image(&abort_path, 32 << 20).unwrap();
         let store =
             std::sync::Arc::new(volume::Store::new(group, volume::Limits::default()).unwrap());
-        let blob = pool::blob::NativeBlob::initialize(store.clone()).unwrap();
+        let blob = super::native_blob_support::init_test_blob(store.clone(), &abort_path).unwrap();
         let orig = blob
             .prepare(dataset, OperationId(55), &mut &large_body[..])
             .unwrap();
@@ -278,12 +278,12 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     }
     let store = std::sync::Arc::new(
         volume::Store::new(
-            volume::device::Group::open(&[abort_path]).unwrap(),
+            volume::device::Group::open(std::slice::from_ref(&abort_path)).unwrap(),
             volume::Limits::default(),
         )
         .unwrap(),
     );
-    let blob = pool::blob::NativeBlob::open(store).unwrap();
+    let blob = super::native_blob_support::open_test_blob(store, &abort_path).unwrap();
     let mut out = Vec::new();
     blob.read_range(&alias_receipt, 0, alias_receipt.logical_bytes, &mut out)
         .unwrap();

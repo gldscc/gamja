@@ -1,10 +1,13 @@
 use super::super::mark::MarkTable;
 use super::super::*;
 use super::mark::{mark_block_pin, mark_operation, mark_root_receipt};
+use contracts::slab::ExtentRootVisitor;
+use std::sync::Arc;
 
 pub(crate) struct TracePolicy<'a> {
     pub has_block_references: bool,
     pub verify_manifests: bool,
+    pub extent_visitors: &'a [Arc<dyn ExtentRootVisitor>],
     pub check: &'a dyn Fn() -> Result<()>,
 }
 
@@ -113,6 +116,18 @@ pub(crate) fn live_set(
         has_block_pins = true;
         Ok(())
     })?;
+
+    // 6. Trace registered external `ExtentRootVisitor` domains (Table, RDB, SQS, etc.)
+    //    so GC and reverse-scrubbing validate 100% of live `SlabPort` `ExtentPtr` roots.
+    let store_id = Some(source.id());
+    for visitor in policy.extent_visitors {
+        visitor.visit_extent_roots(store_id, &mut |root: contracts::slab::TracedExtentRoot| {
+            (policy.check)()?;
+            root.ptr.validate()?;
+            stats.traced_extent_roots = stats.traced_extent_roots.saturating_add(1);
+            Ok(())
+        })?;
+    }
 
     Ok(TraceOutcome { has_block_pins })
 }

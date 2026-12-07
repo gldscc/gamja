@@ -19,4 +19,7 @@ pub mod vector_idx;
 
 pub use catalog::{RdbCatalog, RoleMeta, TableMeta};
 pub use exec::{RdbConfig, RdbEngine};
-pub use storage::{RdbStoreRouter, SingleStoreRouter, shard_key_for_table};
+pub use storage::{
+    RdbExtentRootVisitor, RdbStoreRouter, SingleStoreRouter, shard_key_for_table,
+    visit_rdb_snapshot_extents,
+};

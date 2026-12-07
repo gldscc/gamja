@@ -272,10 +272,10 @@ impl TableEngine {
         raw: &[u8],
         now_ms: u64,
     ) -> Result<()> {
-        let slab = tx.slab_port();
         let ptrs = decode_slab_row_ptrs(raw)?;
         if !ptrs.is_empty() {
-            let _ = slab.pin_batch(&ptrs)?;
+            let pinned = tx.slab_port().pin_batch(&ptrs)?;
+            tx.track_staged_extents(&pinned);
         }
         let needs_secondary = !schema.lsis.is_empty()
             || schema.ttl.as_ref().is_some_and(|t| t.enabled)

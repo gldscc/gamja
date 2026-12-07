@@ -54,6 +54,11 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    TruncateTable {
+        schema: Option<String>,
+        name: String,
+        restart_identity: bool,
+    },
     CreateIndex {
         name: String,
         if_not_exists: bool,

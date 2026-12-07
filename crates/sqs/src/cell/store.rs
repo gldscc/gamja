@@ -7,13 +7,17 @@ use super::codec::{
 };
 use crate::extended::SLAB_SPILL_THRESHOLD_BYTES;
 use contracts::{
-    slab::SlabPort,
+    slab::{
+        ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, ScopedSlabWrite, SlabPort,
+        TracedExtentRoot,
+    },
     sqs::{SqsError, SqsResult},
 };
 use std::{sync::Arc, time::Duration};
-use volume::{KvOp, Store};
+use volume::{KvOp, Snapshot, Store, tree::MAX_SCAN};
 
 const SQS_KEY_PREFIX: &[u8] = b"SQS1\0";
+const SQS_MSG_GLOBAL_PREFIX: &[u8] = b"SQS1\0m\0";
 const KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Compute deterministic 8-byte queue hash used as the prefix for all KV entries of `queue_pk`.
@@ -99,13 +103,22 @@ impl CellDurableStore {
         Self { store, slab }
     }
 
-    pub fn store_payload(&self, body: &str) -> SqsResult<PayloadStorage> {
+    /// Store `body` inline or spilled to `SlabPort` wrapped in a [`ScopedSlabWrite`] RAII
+    /// rollback guard so any subsequent `commit_kv_ops` failure releases the extent automatically.
+    pub fn store_payload_staged(
+        &self,
+        body: &str,
+    ) -> SqsResult<(PayloadStorage, ScopedSlabWrite<'_>)> {
         let bytes = body.as_bytes();
         if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES {
-            Ok(PayloadStorage::Inline(bytes.to_vec()))
+            Ok((
+                PayloadStorage::Inline(bytes.to_vec()),
+                ScopedSlabWrite::new(self.slab.as_ref()),
+            ))
         } else {
-            let ptr = self.slab.put(bytes).map_err(SqsError::from_model_error)?;
-            Ok(PayloadStorage::Slab(ptr))
+            let (ptr, guard) = ScopedSlabWrite::put_staged(self.slab.as_ref(), bytes)
+                .map_err(SqsError::from_model_error)?;
+            Ok((PayloadStorage::Slab(ptr), guard))
         }
     }
 
@@ -232,5 +245,238 @@ impl CellDurableStore {
             })
             .map_err(SqsError::from_model_error)?;
         Ok((msgs, dedups))
+    }
+}
+
+/// Unified [`ExtentRootVisitor`] tracing all live `SlabPort` payload extents referenced by
+/// SQS queue cell message records (`SQS1\0m\0*`).
+pub struct SqsExtentRootVisitor {
+    stores: Vec<Arc<Store>>,
+}
+
+impl SqsExtentRootVisitor {
+    pub fn new(stores: Vec<Arc<Store>>) -> Self {
+        Self { stores }
+    }
+
+    pub fn for_store(store: Arc<Store>) -> Self {
+        Self {
+            stores: vec![store],
+        }
+    }
+}
+
+impl ExtentRootVisitor for SqsExtentRootVisitor {
+    fn domain(&self) -> ExtentRootDomain {
+        ExtentRootDomain::Sqs
+    }
+
+    fn visit_extent_roots(
+        &self,
+        store_id: Option<[u8; 16]>,
+        sink: &mut dyn ExtentRootSink,
+    ) -> model::Result<()> {
+        for store in &self.stores {
+            if store_id.is_some_and(|wanted| store.id() != wanted) {
+                continue;
+            }
+            let snap = store.snapshot()?;
+            visit_sqs_snapshot_extents(&snap, sink)?;
+        }
+        Ok(())
+    }
+}
+
+/// Trace every live `SlabPort` [`ExtentPtr`] referenced by SQS messages in `snap`.
+pub fn visit_sqs_snapshot_extents(
+    snap: &Snapshot,
+    sink: &mut dyn ExtentRootSink,
+) -> model::Result<()> {
+    if !snap.may_contain_prefix(SQS_MSG_GLOBAL_PREFIX) {
+        return Ok(());
+    }
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(SQS_MSG_GLOBAL_PREFIX, after.as_deref(), MAX_SCAN)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        let len = page.entries.len();
+        after = page.entries.last().map(|(k, _)| k.clone());
+        for (_, val) in &page.entries {
+            if let CellKvRecord::Message(msg) = decode_cell_record(val)?
+                && let PayloadStorage::Slab(ptr) = msg.payload
+            {
+                sink.visit_extent(TracedExtentRoot {
+                    domain: ExtentRootDomain::Sqs,
+                    ptr,
+                })?;
+            }
+        }
+        if len < MAX_SCAN {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId};
+    use model::cdc::Sketch;
+    use parking_lot::Mutex;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        io::Read,
+    };
+    use volume::{Limits, device::Group};
+
+    #[derive(Default)]
+    struct CountingSlab {
+        live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
+        next_off: Mutex<u32>,
+    }
+
+    impl CountingSlab {
+        fn live_refs(&self) -> usize {
+            self.live.lock().values().map(|(_, rc)| *rc).sum()
+        }
+        fn live_offsets(&self) -> BTreeSet<u32> {
+            self.live.lock().keys().copied().collect()
+        }
+    }
+
+    impl SlabPort for CountingSlab {
+        fn put(&self, raw: &[u8]) -> model::Result<ExtentPtr> {
+            let mut off = self.next_off.lock();
+            let cur = *off;
+            *off = cur.saturating_add(raw.len() as u32 + 32);
+            self.live
+                .lock()
+                .insert(cur, (Bytes::copy_from_slice(raw), 1));
+            Ok(ExtentPtr {
+                content_id: ContentId::from_bytes(raw),
+                slab_id: SlabId(7),
+                byte_offset: cur,
+                stored_len: raw.len() as u32,
+                raw_len: raw.len() as u32,
+                codec: Codec::Raw,
+                delta_base: None,
+            })
+        }
+        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> model::Result<Vec<ExtentPtr>> {
+            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+        }
+        fn put_stream(&self, _input: &mut dyn Read) -> model::Result<Vec<ExtentPtr>> {
+            Ok(Vec::new())
+        }
+        fn put_aligned(&self, raw: &[u8], _frame: usize) -> model::Result<Vec<ExtentPtr>> {
+            Ok(vec![self.put(raw)?])
+        }
+        fn pin(&self, ptr: &ExtentPtr) -> model::Result<ExtentPtr> {
+            if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
+                *rc += 1;
+            }
+            Ok(*ptr)
+        }
+        fn get(&self, ptr: &ExtentPtr) -> model::Result<Bytes> {
+            self.live
+                .lock()
+                .get(&ptr.byte_offset)
+                .map(|(b, _)| b.clone())
+                .ok_or(model::Error::NotFound)
+        }
+        fn get_batch(&self, ptrs: &[ExtentPtr]) -> model::Result<Vec<Bytes>> {
+            ptrs.iter().map(|p| self.get(p)).collect()
+        }
+        fn release(&self, ptr: &ExtentPtr) -> model::Result<()> {
+            let mut map = self.live.lock();
+            if let Some((_, rc)) = map.get_mut(&ptr.byte_offset) {
+                *rc = rc.saturating_sub(1);
+                if *rc == 0 {
+                    map.remove(&ptr.byte_offset);
+                }
+            }
+            Ok(())
+        }
+        fn compact(&self) -> model::Result<CompactReport> {
+            Ok(CompactReport::default())
+        }
+    }
+
+    #[test]
+    fn scoped_slab_write_rolls_back_on_error_and_visitor_traces_spilled_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("sqs-store.img");
+        let group = Group::create_image(&img, 16 << 20).unwrap();
+        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let slab = Arc::new(CountingSlab::default());
+        let cell_store =
+            CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+
+        // 1. Error-path rollback: dropping `ScopedSlabWrite` without `disarm_after_kv_commit`
+        //    automatically releases the spilled slab extent (0 leaked extents).
+        let big_body = "x".repeat(SLAB_SPILL_THRESHOLD_BYTES + 1024);
+        {
+            let (storage, _guard) = cell_store.store_payload_staged(&big_body).unwrap();
+            assert!(matches!(storage, PayloadStorage::Slab(_)));
+            assert_eq!(slab.live_refs(), 1);
+            // Simulate KV commit error -> `_guard` drops armed!
+        }
+        assert_eq!(
+            slab.live_refs(),
+            0,
+            "ScopedSlabWrite drop must release staged SQS extent on KV commit error"
+        );
+
+        // 2. Committed spilled message + inline message: `SqsExtentRootVisitor` must trace 100%
+        //    of slab-backed SQS extents and ignore inline messages.
+        let (spilled_storage, spilled_guard) = cell_store.store_payload_staged(&big_body).unwrap();
+        let qhash = queue_hash("default/orders");
+        let msg = StoredMessageRecord {
+            seq: 1,
+            cell: 0,
+            message_id: "m-1".into(),
+            sent_ts_ms: 100,
+            visible_at_ms: 100,
+            receive_count: 0,
+            first_receive_ts_ms: None,
+            group_id: None,
+            dedup_id: None,
+            sequence_number: None,
+            md5_of_body: "0".repeat(32),
+            md5_of_attributes: None,
+            md5_of_system_attributes: None,
+            message_attributes: BTreeMap::new(),
+            message_system_attributes: BTreeMap::new(),
+            payload: spilled_storage,
+        };
+        cell_store.put_message(&qhash, &msg, None).unwrap();
+        spilled_guard.disarm_after_kv_commit();
+
+        let (inline_storage, inline_guard) = cell_store.store_payload_staged("small").unwrap();
+        let inline_msg = StoredMessageRecord {
+            seq: 2,
+            message_id: "m-2".into(),
+            payload: inline_storage,
+            ..msg
+        };
+        cell_store.put_message(&qhash, &inline_msg, None).unwrap();
+        inline_guard.disarm_after_kv_commit();
+
+        let visitor = SqsExtentRootVisitor::for_store(Arc::clone(&store));
+        assert_eq!(visitor.domain(), ExtentRootDomain::Sqs);
+        let mut traced = BTreeSet::new();
+        visitor
+            .visit_extent_roots(Some(store.id()), &mut |root: TracedExtentRoot| {
+                assert_eq!(root.domain, ExtentRootDomain::Sqs);
+                traced.insert(root.ptr.byte_offset);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(traced, slab.live_offsets());
+        assert_eq!(traced.len(), 1);
     }
 }

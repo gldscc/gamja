@@ -245,6 +245,9 @@ impl Parser {
         if self.consume_kw("DROP") {
             return self.parse_drop();
         }
+        if self.consume_kw("TRUNCATE") {
+            return self.parse_truncate();
+        }
         if self.consume_kw("GRANT") {
             return self.parse_grant_or_revoke(true);
         }

@@ -1,9 +1,10 @@
 use super::{
-    MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
-    batch::{release_extents, write_manifest},
+    NativeBlob, StreamChunkBatcher, WRITER_WAIT,
+    batch::write_manifest,
     format::{SharedManifest, Stage, StageKind},
-    keys, slice_stream,
+    keys,
     stage::transaction_stage,
+    stream_fastcdc_with_sketch,
 };
 use contracts::slab::ExtentPtr;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -13,9 +14,8 @@ use volume::Snapshot;
 impl NativeBlob {
     /// Streams a brand-new operation without an upfront `claim()` transaction.
     ///
-    /// Small blobs that reach EOF within the first batch commit manifest and
-    /// `StageKind::Prepared` in a single atomic transaction after writing bulk chunks to
-    /// `SlabFabric`; larger streams claim lazily before flushing the first batch.
+    /// Uses single-pass `FastCDC` + `Sketch` (`StreamChunkBatcher`) and [`contracts::slab::ScopedSlabWrite`]
+    /// RAII rollback guards so any error before KV commit releases staged extents automatically.
     pub(super) fn prepare_fast_path(
         &self,
         dataset: DatasetId,
@@ -26,11 +26,10 @@ impl NativeBlob {
         let mut state: Option<Stage> = None;
         let mut position = 0u64;
         let mut hasher = blake3::Hasher::new();
-        let mut pending_raw: Vec<Vec<u8>> = Vec::with_capacity(16);
-        let mut batch_bytes = 0usize;
-        slice_stream(input, |raw| {
+        let mut batcher = StreamChunkBatcher::new();
+        stream_fastcdc_with_sketch(input, |raw, sketch| {
             hasher.update(raw);
-            if pending_raw.len() == 16 || batch_bytes + raw.len() > MAX_SMALL_BYTES {
+            if batcher.should_flush_before(raw.len()) {
                 let claimed = match &mut state {
                     Some(claimed) => claimed,
                     None => {
@@ -46,15 +45,11 @@ impl NativeBlob {
                         state.insert(claimed)
                     }
                 };
-                let mut ptrs = self.store_raw_batch(&mut pending_raw)?;
-                if let Err(err) = self.flush_batch(dataset, operation, claimed, &mut ptrs, None) {
-                    release_extents(self.inner.slab.as_ref(), &ptrs);
-                    return Err(err);
-                }
-                batch_bytes = 0;
+                let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
+                self.flush_batch(dataset, operation, claimed, guard.extents(), None)?;
+                let _ = guard.disarm_after_kv_commit();
             }
-            pending_raw.push(raw.to_vec());
-            batch_bytes += raw.len();
+            batcher.push(raw, sketch);
             position = position
                 .checked_add(raw.len() as u64)
                 .ok_or(Error::InvalidArgument(
@@ -62,54 +57,40 @@ impl NativeBlob {
                 ))?;
             Ok(())
         })?;
-        let mut ptrs = self.store_raw_batch(&mut pending_raw)?;
+        let guard = batcher.flush_into_scoped(self.inner.slab.as_ref())?;
         let hash = ChunkId(*hasher.finalize().as_bytes());
         if let Some(mut claimed) = state {
-            let res = self.finalize_pending_stream(
+            let receipt = self.finalize_pending_stream(
                 dataset,
                 operation,
                 &mut claimed,
-                &mut ptrs,
+                guard.extents(),
                 position,
                 hash,
-            );
-            if res.is_err() {
-                release_extents(self.inner.slab.as_ref(), &ptrs);
-            }
-            return res;
+            )?;
+            let _ = guard.disarm_after_kv_commit();
+            return Ok(receipt);
         }
-        let tail_bytes = ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>();
+        let tail_bytes = guard
+            .extents()
+            .iter()
+            .map(|ptr| u64::from(ptr.raw_len))
+            .sum::<u64>();
         if tail_bytes != position {
-            release_extents(self.inner.slab.as_ref(), &ptrs);
             return Err(Error::corruption(
                 "native stream progress does not match input",
             ));
         }
-        let res = self.oneshot_prepare(dataset, operation, &mut ptrs, position, hash);
-        if res.is_err() {
-            release_extents(self.inner.slab.as_ref(), &ptrs);
-        }
-        res
-    }
-
-    pub(super) fn store_raw_batch(&self, pending: &mut Vec<Vec<u8>>) -> Result<Vec<ExtentPtr>> {
-        if pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        let batch: Vec<(&[u8], model::cdc::Sketch)> = pending
-            .iter()
-            .map(|raw| (raw.as_slice(), model::cdc::GearTable::DEFAULT.sketch(raw)))
-            .collect();
-        let ptrs = self.inner.slab.put_batch(&batch)?;
-        pending.clear();
-        Ok(ptrs)
+        let receipt = self.oneshot_prepare(dataset, operation, guard.extents(), position, hash)?;
+        let _ = guard.disarm_after_kv_commit();
+        Ok(receipt)
     }
 
     fn oneshot_prepare(
         &self,
         dataset: DatasetId,
         operation: OperationId,
-        ptrs: &mut Vec<ExtentPtr>,
+        ptrs: &[ExtentPtr],
         logical: u64,
         hash: ChunkId,
     ) -> Result<PreparedReceipt> {
@@ -144,7 +125,6 @@ impl NativeBlob {
         }
         tx.put(&keys::stage(dataset, operation), &stage.encode())?;
         tx.commit()?;
-        ptrs.clear();
         Ok(receipt)
     }
 }

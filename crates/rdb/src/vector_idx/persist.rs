@@ -9,7 +9,7 @@
 use crate::catalog::IndexMethod;
 use contracts::{
     rdb::{RdbError, RdbResult},
-    slab::{ExtentPtr, SlabPort},
+    slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
 };
 use model::binary::{ByteCursor, checked_u32_len};
 use std::collections::BTreeMap;
@@ -302,7 +302,8 @@ pub(super) fn persist_full_index(
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+    let (new_ptr, slab_guard) =
+        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
 
     let mut manifest = batch.manifest.clone();
     manifest.dir_extent_ptr = Some(new_ptr);
@@ -313,38 +314,18 @@ pub(super) fn persist_full_index(
         owned_ops.push((old_k, None));
     }
     for (&list_id, list) in batch.lists {
-        let encoded = match list.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(RdbError::from_model_error(err));
-            }
-        };
+        let encoded = list.encode().map_err(RdbError::from_model_error)?;
         owned_ops.push((posting_key(batch.key, list_id), Some(encoded)));
     }
     for (rec_id, rec) in batch.records {
-        let encoded = match encode_record(rec) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(err);
-            }
-        };
+        let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
-    let manifest_bytes = match encode_manifest(&manifest) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = slab.release(&new_ptr);
-            return Err(err);
-        }
-    };
+    let manifest_bytes = encode_manifest(&manifest)?;
     owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
 
-    if let Err(err) = commit_owned_ops(store, &owned_ops) {
-        let _ = slab.release(&new_ptr);
-        return Err(err);
-    }
+    commit_owned_ops(store, &owned_ops)?;
+    let _ = slab_guard.disarm_after_kv_commit();
     if let Some(old) = old_ptr
         && old != new_ptr
     {
@@ -365,7 +346,8 @@ pub(super) fn persist_delta(
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+    let (new_ptr, slab_guard) =
+        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
 
     let mut manifest = batch.manifest.clone();
     manifest.dir_extent_ptr = Some(new_ptr);
@@ -378,44 +360,24 @@ pub(super) fn persist_delta(
             + 1,
     );
     for list in batch.updated_lists {
-        let encoded = match list.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(RdbError::from_model_error(err));
-            }
-        };
+        let encoded = list.encode().map_err(RdbError::from_model_error)?;
         owned_ops.push((posting_key(batch.key, list.list_id), Some(encoded)));
     }
     for &list_id in batch.deleted_list_ids {
         owned_ops.push((posting_key(batch.key, list_id), None));
     }
     for (rec_id, rec) in batch.put_records {
-        let encoded = match encode_record(rec) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(err);
-            }
-        };
+        let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
     for &rec_id in batch.delete_record_ids {
         owned_ops.push((record_key(batch.key, rec_id), None));
     }
-    let manifest_bytes = match encode_manifest(&manifest) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = slab.release(&new_ptr);
-            return Err(err);
-        }
-    };
+    let manifest_bytes = encode_manifest(&manifest)?;
     owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
 
-    if let Err(err) = commit_owned_ops(store, &owned_ops) {
-        let _ = slab.release(&new_ptr);
-        return Err(err);
-    }
+    commit_owned_ops(store, &owned_ops)?;
+    let _ = slab_guard.disarm_after_kv_commit();
     if let Some(old) = old_ptr
         && *old != new_ptr
     {

@@ -822,7 +822,8 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
         )
         .await
         .unwrap();
-    let gen_v1 = h.engine.current_commit_seq();
+    let gen_v1 = h.engine.pin_time_travel("rdb/pin_v1").unwrap();
+    assert_eq!(gen_v1, h.engine.current_commit_seq());
 
     // Update prod to v2
     h.engine
@@ -1353,12 +1354,12 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
         eng.execute_statement(&s, "INSERT INTO kv (id, val) VALUES (1, 'v1')", &[])
             .await
             .unwrap();
-        let seq1 = eng.current_commit_seq();
+        let seq1 = eng.pin_time_travel("rdb/pin_seq1").unwrap();
         assert!(seq1 > 1);
         eng.execute_statement(&s, "UPDATE kv SET val = 'v2' WHERE id = 1", &[])
             .await
             .unwrap();
-        let seq2 = eng.current_commit_seq();
+        let seq2 = eng.pin_time_travel("rdb/pin_seq2").unwrap();
         assert!(seq2 > seq1);
         (seq1, seq2)
     };

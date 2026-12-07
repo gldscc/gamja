@@ -882,3 +882,146 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         );
     }
 }
+
+#[test]
+fn online_gc_unified_extent_root_visitors_trace_builtin_and_registered_domains() {
+    use contracts::slab::{
+        Codec, ContentId, ExtentPtr, ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, SlabId,
+        TracedExtentRoot,
+    };
+
+    struct SyntheticDomainVisitor {
+        domain: ExtentRootDomain,
+        ptr: ExtentPtr,
+        invocations: Arc<AtomicU64>,
+    }
+
+    impl ExtentRootVisitor for SyntheticDomainVisitor {
+        fn domain(&self) -> ExtentRootDomain {
+            self.domain
+        }
+
+        fn visit_extent_roots(
+            &self,
+            _store_id: Option<[u8; 16]>,
+            sink: &mut dyn ExtentRootSink,
+        ) -> Result<()> {
+            self.invocations.fetch_add(1, Ordering::Relaxed);
+            sink.visit_extent(TracedExtentRoot {
+                domain: self.domain,
+                ptr: self.ptr,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let image = create_image(
+        dir.path(),
+        "gc-roots.img",
+        256 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let pool =
+        Arc::new(Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap());
+    let objects = pool.user_objects();
+    let payload = bytes(200_000, 11);
+    objects
+        .put_object(
+            DatasetId(1),
+            "slab-backed-obj",
+            &mut Cursor::new(&payload),
+            ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap();
+
+    // Register external domain visitors (Table, Rdb, Sqs) onto OnlineGcEngine alongside
+    // the built-in Pool visitors (Objects, Files, Block, Branch, Worm).
+    let synthetic_ptr = |tag: u8, off: u32| ExtentPtr {
+        content_id: ContentId::from_bytes(&[tag; 16]),
+        slab_id: SlabId(u64::from(tag)),
+        byte_offset: off,
+        stored_len: 4096,
+        raw_len: 4096,
+        codec: Codec::Raw,
+        delta_base: None,
+    };
+    let invocations = Arc::new(AtomicU64::new(0));
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())
+        .unwrap()
+        .with_extent_visitor(Arc::new(SyntheticDomainVisitor {
+            domain: ExtentRootDomain::Table,
+            ptr: synthetic_ptr(1, 64),
+            invocations: Arc::clone(&invocations),
+        }))
+        .with_extent_visitor(Arc::new(SyntheticDomainVisitor {
+            domain: ExtentRootDomain::Rdb,
+            ptr: synthetic_ptr(2, 128),
+            invocations: Arc::clone(&invocations),
+        }))
+        .with_extent_visitor(Arc::new(SyntheticDomainVisitor {
+            domain: ExtentRootDomain::Sqs,
+            ptr: synthetic_ptr(3, 192),
+            invocations: Arc::clone(&invocations),
+        }));
+
+    // Verify default_pool_extent_visitors covers all 5 core Pool domains.
+    let builtin = pool::gc::default_pool_extent_visitors(pool.raw_store());
+    let builtin_domains: Vec<ExtentRootDomain> = builtin.iter().map(|v| v.domain()).collect();
+    assert_eq!(
+        builtin_domains,
+        vec![
+            ExtentRootDomain::Objects,
+            ExtentRootDomain::Files,
+            ExtentRootDomain::Block,
+            ExtentRootDomain::Branch,
+            ExtentRootDomain::Worm,
+        ]
+    );
+
+    // Audit all 8 domains through OnlineGcEngine::audit_live_extent_roots!
+    let snap = pool.raw_store().snapshot().unwrap();
+    let roots = engine.audit_live_extent_roots(&snap).unwrap();
+    drop(snap);
+    let mut seen_domains = std::collections::BTreeSet::new();
+    for root in &roots {
+        root.ptr.validate().unwrap();
+        seen_domains.insert(root.domain);
+    }
+    let count = roots.len();
+    assert!(
+        count >= 4,
+        "expected >= 1 object slab extent + 3 registered domain extents, got {count}"
+    );
+    assert!(seen_domains.contains(&ExtentRootDomain::Objects));
+    assert!(seen_domains.contains(&ExtentRootDomain::Table));
+    assert!(seen_domains.contains(&ExtentRootDomain::Rdb));
+    assert!(seen_domains.contains(&ExtentRootDomain::Sqs));
+    assert_eq!(invocations.load(Ordering::Relaxed), 3);
+
+    // Also run an OnlineGcEngine pass so `trace::live_set` exercises all registered visitors end-to-end.
+    pool.raw_store()
+        .transaction(|tx| tx.append_bytes(&payload).map(|_| ()))
+        .unwrap();
+    pool.raw_store().seal_active_data_segments().unwrap();
+    let run = engine
+        .run_once_with_usage_override(
+            OnlineGcRequest {
+                mark_timeout_ms: 30_000,
+                dry_run: false,
+            },
+            Some(85),
+        )
+        .unwrap();
+    assert!(
+        run.ran,
+        "expected OnlineGcEngine pass to execute: {:?}",
+        run.detail
+    );
+    assert_eq!(
+        invocations.load(Ordering::Relaxed),
+        6,
+        "trace::live_set inside OnlineGcEngine::run_once must invoke all 3 registered external visitors"
+    );
+}

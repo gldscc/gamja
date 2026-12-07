@@ -8,7 +8,7 @@ use crate::{
     sql::parse_expr_str,
     storage::{
         keys::{encode_order_key, index_entry_key, sequence_key, table_row_key, table_row_prefix},
-        tuple::{collect_toast_ptrs, decode_tuple, encode_tuple},
+        tuple::{decode_tuple, encode_tuple},
     },
 };
 use contracts::rdb::{RdbError, RdbResult, RdbSessionContext, RdbValue};
@@ -263,8 +263,7 @@ impl RdbEngine {
             inp.old_pk.to_vec()
         };
         let new_row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &new_pk);
-        let old_ptrs = collect_toast_ptrs(inp.old_bytes, dctx.col_types)
-            .map_err(RdbError::from_model_error)?;
+        let _ = inp.old_bytes;
         let enc = encode_tuple(
             dctx.tbl.schema_version,
             dctx.col_types,
@@ -277,8 +276,7 @@ impl RdbEngine {
                 tx.stage_delete(inp.old_row_key.to_vec());
             }
             tx.stage_put(new_row_key, enc.bytes);
-            tx.allocated_toast.extend(enc.allocated_toast_ptrs);
-            tx.retired_toast.extend(old_ptrs);
+            tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
             Ok(())
         })?;
         self.write_index_entries_in_tx(dctx, &new_pk, inp.new_vals)

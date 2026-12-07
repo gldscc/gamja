@@ -4,7 +4,7 @@ use super::{
     format::{Block, MAX_BLOCK_CHUNKS},
     keys,
 };
-use contracts::slab::{ContentId, ExtentPtr, SlabPort};
+use contracts::slab::{ContentId, ExtentPtr, ScopedSlabWrite, SlabPort};
 use model::{
     DatasetId, Error, OperationId, Result,
     cdc::{GearTable, Sketch},
@@ -47,70 +47,58 @@ pub(crate) fn materialize_and_store_extents(
     let slab = blob.inner.slab.as_ref();
     let total_chunks: usize = sources.iter().map(|s| s.len()).sum();
     let mut slots: Vec<Option<ExtentPtr>> = vec![None; total_chunks];
-    let mut acquired: Vec<ExtentPtr> = Vec::with_capacity(total_chunks);
+    let mut guard = ScopedSlabWrite::with_capacity(slab, total_chunks);
     let mut pending_puts: Vec<PendingPut<'_>> = Vec::new();
 
-    let result = (|| -> Result<()> {
-        let mut flat_idx = 0usize;
-        for chunks in sources {
-            for chunk in *chunks {
-                if let Some(staged_ptr) = chunk.staged {
-                    // Ownership stays with caller's MaterializedGuard until transaction commit.
-                    slots[flat_idx] = Some(staged_ptr);
-                } else if let Some(verified_ptr) = chunk.verified {
-                    let pinned = slab.pin(&verified_ptr).map_err(|err| match err {
-                        Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
-                        other => other,
-                    })?;
-                    acquired.push(pinned);
-                    slots[flat_idx] = Some(pinned);
-                } else if let Some(payload) = &chunk.payload {
-                    let raw = payload.as_slice();
-                    let sketch = if chunk.sketch == Sketch::ZERO && !raw.is_empty() {
-                        GearTable::DEFAULT.sketch(raw)
-                    } else {
-                        chunk.sketch
-                    };
-                    pending_puts.push(PendingPut {
-                        slot_idx: flat_idx,
-                        raw,
-                        sketch,
-                    });
-                } else if let Some(ptr) = blob
-                    .fabric()
-                    .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)))
-                {
-                    if ptr.raw_len != chunk.logical {
-                        return Err(Error::corruption("slab deduplicated chunk length differs"));
-                    }
-                    let pinned = slab.pin(&ptr).map_err(|err| match err {
-                        Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
-                        other => other,
-                    })?;
-                    acquired.push(pinned);
-                    slots[flat_idx] = Some(pinned);
+    let mut flat_idx = 0usize;
+    for chunks in sources {
+        for chunk in *chunks {
+            if let Some(staged_ptr) = chunk.staged {
+                // Ownership stays with caller's MaterializedGuard until transaction commit.
+                slots[flat_idx] = Some(staged_ptr);
+            } else if let Some(verified_ptr) = chunk.verified {
+                let pinned = guard.pin(&verified_ptr).map_err(|err| match err {
+                    Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
+                    other => other,
+                })?;
+                slots[flat_idx] = Some(pinned);
+            } else if let Some(payload) = &chunk.payload {
+                let raw = payload.as_slice();
+                let sketch = if chunk.sketch == Sketch::ZERO && !raw.is_empty() {
+                    GearTable::DEFAULT.sketch(raw)
                 } else {
-                    return Err(Error::corruption("encoded chunk has no content source"));
+                    chunk.sketch
+                };
+                pending_puts.push(PendingPut {
+                    slot_idx: flat_idx,
+                    raw,
+                    sketch,
+                });
+            } else if let Some(ptr) = blob
+                .fabric()
+                .and_then(|f| f.cas_index().lookup_live_ptr(ContentId(chunk.hash.0)))
+            {
+                if ptr.raw_len != chunk.logical {
+                    return Err(Error::corruption("slab deduplicated chunk length differs"));
                 }
-                flat_idx += 1;
+                let pinned = guard.pin(&ptr).map_err(|err| match err {
+                    Error::NotFound => Error::from(super::gc::ChunkRetired::PrepareAgain),
+                    other => other,
+                })?;
+                slots[flat_idx] = Some(pinned);
+            } else {
+                return Err(Error::corruption("encoded chunk has no content source"));
             }
+            flat_idx += 1;
         }
+    }
 
-        if !pending_puts.is_empty() {
-            let refs: Vec<(&[u8], Sketch)> =
-                pending_puts.iter().map(|p| (p.raw, p.sketch)).collect();
-            let put_ptrs = slab.put_batch(&refs)?;
-            acquired.extend_from_slice(&put_ptrs);
-            for (pending, ptr) in pending_puts.iter().zip(put_ptrs) {
-                slots[pending.slot_idx] = Some(ptr);
-            }
+    if !pending_puts.is_empty() {
+        let refs: Vec<(&[u8], Sketch)> = pending_puts.iter().map(|p| (p.raw, p.sketch)).collect();
+        let put_ptrs = guard.put_batch(&refs)?;
+        for (pending, ptr) in pending_puts.iter().zip(put_ptrs) {
+            slots[pending.slot_idx] = Some(ptr);
         }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        release_extents(slab, &acquired);
-        return Err(err);
     }
 
     let mut stored_all: Vec<Vec<ExtentPtr>> = Vec::with_capacity(sources.len());
@@ -126,6 +114,7 @@ pub(crate) fn materialize_and_store_extents(
         }
         stored_all.push(group);
     }
+    let _ = guard.disarm_after_kv_commit();
     Ok(stored_all)
 }
 

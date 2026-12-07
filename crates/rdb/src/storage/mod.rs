@@ -3,8 +3,11 @@
 //! and zero-copy `0ms` COW SQL branching + `AS OF SYSTEM TIME` via `crates/branch`.
 
 pub mod branch_io;
+pub mod gc_roots;
 pub mod keys;
 pub mod tuple;
+
+pub use gc_roots::{RdbExtentRootVisitor, visit_rdb_snapshot_extents};
 
 use model::Result;
 use std::sync::Arc;

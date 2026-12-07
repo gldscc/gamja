@@ -9,12 +9,15 @@ use crate::{
         },
         hybrid::codec::{ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket},
         store_io,
-        vector_tiering::{ColdSealReport, SlabCommitGuard, approx_sparse_bucket_mem_bytes},
+        vector_tiering::{ColdSealReport, approx_sparse_bucket_mem_bytes},
         write_tx::TableWriteTx,
     },
     keys,
 };
-use contracts::{slab::SlabPort, table::TableId};
+use contracts::{
+    slab::{ScopedSlabWrite, SlabPort},
+    table::TableId,
+};
 use model::{Error, Result, io};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -123,7 +126,7 @@ impl TableEngine {
         let mut buckets = existing_cold
             .as_ref()
             .map_or_else(BTreeMap::new, |c| c.buckets.clone());
-        let mut slab_guard = SlabCommitGuard::new(slab);
+        let mut slab_guard = ScopedSlabWrite::new(slab);
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
@@ -132,7 +135,7 @@ impl TableEngine {
             let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
             let bytes = decode_raw_or_slab(slab, &raw)?;
             sealed_bytes = sealed_bytes.saturating_add(bytes.len() as u64);
-            let ptr = slab_guard.put_chunk(&bytes)?;
+            let ptr = slab_guard.put(&bytes)?;
             if let Some(old_ptr) = buckets.insert(bucket_id, ptr) {
                 replaced_ptrs.push(old_ptr);
             }
@@ -177,7 +180,7 @@ impl TableEngine {
             Ok(())
         })?;
 
-        slab_guard.disarm();
+        let _ = slab_guard.disarm_after_kv_commit();
         let post_gen = self.store.generation()?;
         self.invalidate_sparse_index(table_id, sidx_id);
         let perf = self.cold_runtime.perf();

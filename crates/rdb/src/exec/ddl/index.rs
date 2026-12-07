@@ -79,16 +79,8 @@ impl RdbEngine {
         let store = self.store_for_table(root_db_id, tbl.table_oid)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         let prefix = table_row_prefix(root_db_id, tbl.table_oid);
-        let base_seq = db.branch_id.as_ref().map(|_| db.base_snapshot_seq);
-        let existing_rows = scan_prefix_all(
-            &store,
-            &snap,
-            db.branch_id.as_deref(),
-            base_seq,
-            None,
-            &prefix,
-        )
-        .map_err(RdbError::from_model_error)?;
+        let existing_rows = scan_prefix_all(&store, &snap, db.branch_id.as_deref(), None, &prefix)
+            .map_err(RdbError::from_model_error)?;
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
 
